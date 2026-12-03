@@ -31,7 +31,7 @@ TARGET ?= cpu
 BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/release/*' | head -1)
 
 .PHONY: help install lint format test test-db-up test-db-down dev-up dev-down \
-	complexity complexity-diff ty-baseline trivy-fs trivy-image sbom
+	dev-key complexity complexity-diff ty-baseline trivy-fs trivy-image sbom
 
 help:  ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t 18
@@ -61,6 +61,13 @@ test-db-down:  ## Stop and remove the test PostgreSQL
 
 dev-up:  ## Start the dev stack: PostgreSQL :5454, API :8037 (PROFILES for realtime, daemon)
 	$(DEV_COMPOSE) $(PROFILES) up -d --build
+
+# Prints the key once; the database keeps only its hash. Client names are unique, so each
+# run makes a new client dev-admin-<timestamp>; a NAME=... that exists is refused (add a
+# key to it with `specivo-speech keys add-key --name NAME` instead).
+NAME ?= dev-admin-$(shell date +%Y%m%d%H%M%S)
+dev-key:  ## New admin key for the dev stack; client dev-admin-<timestamp> per run, or NAME=... (must be new)
+	$(DEV_COMPOSE) exec api specivo-speech keys create --name "$(NAME)" --scopes admin
 
 dev-down:  ## Stop the dev stack (volumes are kept)
 	$(DEV_COMPOSE) --profile realtime --profile daemon down

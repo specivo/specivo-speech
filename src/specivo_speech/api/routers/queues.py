@@ -12,7 +12,6 @@ from specivo_speech.api.database import get_db
 from specivo_speech.api.models import (
     File,
     FileStatusCount,
-    PostAction,
     Queue,
     QueueCreate,
     QueueListItem,
@@ -22,7 +21,6 @@ from specivo_speech.api.models import (
     QueueWithFilesResponse,
 )
 from specivo_speech.api.storage import remove_file_artifacts
-from specivo_speech.core.settings import Settings, get_settings
 from specivo_speech.registry import model_registry as reg
 
 router = APIRouter(
@@ -42,18 +40,6 @@ def _validate_model_selection(model, language, diarize_method) -> None:
         reg.validate_combo(model, language, diarize_method)
     except reg.ComboError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-
-
-_SHUTDOWN_ACTIONS = {PostAction.shutdown, PostAction.shutdown_delete}
-
-
-def _validate_post_action(post_action: PostAction | None, settings: Settings) -> None:
-    """Refuse a host-shutdown post-action where machine control is off."""
-    if post_action in _SHUTDOWN_ACTIONS and not settings.machine_control_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"post_action '{post_action.value}' is not allowed: machine control is disabled on this deployment",
-        )
 
 
 def _build_file_counts(files: list[File]) -> FileStatusCount:
@@ -101,9 +87,7 @@ async def list_queues(db: Annotated[AsyncSession, Depends(get_db)]) -> QueueList
 async def create_queue(
     payload: QueueCreate,
     db: Annotated[AsyncSession, Depends(get_db)],
-    settings: Annotated[Settings, Depends(get_settings)],
 ) -> QueueResponse:
-    _validate_post_action(payload.post_action, settings)
     existing = await db.execute(select(Queue).where(Queue.name == payload.name))
     if existing.scalar_one_or_none() is not None:
         raise HTTPException(
@@ -120,8 +104,6 @@ async def create_queue(
         language=payload.language,
         quality=payload.quality,
         no_diarize=payload.no_diarize,
-        dual_lang=payload.dual_lang,
-        post_action=payload.post_action,
         model=payload.model,
         diarize_method=payload.diarize_method,
     )
@@ -156,9 +138,7 @@ async def update_queue(
     queue_id: uuid.UUID,
     payload: QueueUpdate,
     db: Annotated[AsyncSession, Depends(get_db)],
-    settings: Annotated[Settings, Depends(get_settings)],
 ) -> QueueResponse:
-    _validate_post_action(payload.post_action, settings)
     result = await db.execute(select(Queue).where(Queue.id == queue_id))
     queue = result.scalar_one_or_none()
     if queue is None:
@@ -196,12 +176,11 @@ async def update_queue(
 async def delete_queue(
     queue_id: uuid.UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
-    settings: Annotated[Settings, Depends(get_settings)],
 ) -> None:
-    """Delete the queue; the database cascades to its files, segments and samples.
+    """Delete the queue; the database cascades to its files.
 
-    The files' uploads, transcripts and speaker samples are then removed from disk,
-    as DELETE /files/{id} does for one file.
+    The files' uploads and transcripts are then removed from disk, as
+    DELETE /files/{id} does for one file.
     """
     result = await db.execute(select(Queue).where(Queue.id == queue_id))
     queue = result.scalar_one_or_none()
@@ -209,14 +188,14 @@ async def delete_queue(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Queue not found")
 
     artifacts = (
-        await db.execute(select(File.id, File.stored_path, File.transcript_path).where(File.queue_id == queue_id))
+        await db.execute(select(File.stored_path, File.transcript_path).where(File.queue_id == queue_id))
     ).all()
 
     await db.delete(queue)
     await db.commit()
 
-    for file_id, stored_path, transcript_path in artifacts:
-        remove_file_artifacts(file_id, stored_path, transcript_path, settings.samples_dir)
+    for stored_path, transcript_path in artifacts:
+        remove_file_artifacts(stored_path, transcript_path)
 
 
 @router.post("/{queue_id}/reorder", status_code=status.HTTP_204_NO_CONTENT)

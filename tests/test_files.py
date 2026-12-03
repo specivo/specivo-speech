@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from httpx import AsyncClient
 
@@ -38,10 +39,22 @@ class TestUploadFile:
         file_resp = await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())
         assert file_resp.json()["language"] == "en"
 
-    async def test_upload_with_dual_lang(self, client: AsyncClient):
-        result = await upload_file(client, "dual-q", dual_lang="th,en")
-        file_resp = await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())
-        assert file_resp.json()["dual_lang"] == "th,en"
+    async def test_dual_lang_is_gone(self, client: AsyncClient):
+        result = await upload_file(client, "mixed-q", language="th", dual_lang="th,en")
+        body = (await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())).json()
+        assert "dual_lang" not in body
+        assert body["language"] == "th"
+
+    async def test_recording_time_is_not_parsed_from_the_file_name(self, client: AsyncClient):
+        result = await upload_file(client, "rec-q", filename="20260801040304.m4a")
+        body = (await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())).json()
+        assert body["recording_datetime"] is None
+
+    async def test_recording_time_from_the_form(self, client: AsyncClient):
+        result = await upload_file(client, "rec-q2", recording_datetime="2026-08-01T04:03:04+07:00")
+        body = (await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())).json()
+        sent = datetime(2026, 8, 1, 4, 3, 4, tzinfo=timezone(timedelta(hours=7)))
+        assert datetime.fromisoformat(body["recording_datetime"]) == sent
 
     async def test_upload_with_no_diarize(self, client: AsyncClient):
         result = await upload_file(client, "nodiar-q", no_diarize="true")
@@ -155,7 +168,6 @@ class TestGetTranscript:
                 "original_name": "test.mp3",
                 "duration_secs": 60.0,
                 "detected_language": "en",
-                "dual_lang": None,
                 "transcribed_at": "2026-03-01T14:30:00Z",
                 "model_name": "large-v3",
                 "no_diarize": True,
@@ -246,13 +258,12 @@ class TestTranscriptVersions:
         finally:
             os.unlink(path)
 
-    async def test_v1_requested(self, client, db_session):
+    async def test_version_1_is_not_offered(self, client, db_session):
         file_id, path = await self._with_transcript(client, db_session, self._V2)
         try:
             body = (await client.get(f"/api/v1/files/{file_id}/transcript?v=1", headers=auth_headers())).json()
-            assert body["v"] == 1
-            assert [w["word"] for w in body["words"]] == ["Good", "evening."]
-            assert "words" not in body["segments"][0]
+            assert body["v"] == 2
+            assert "words" not in body
         finally:
             os.unlink(path)
 

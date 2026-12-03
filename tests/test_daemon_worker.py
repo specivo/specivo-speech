@@ -1,7 +1,7 @@
 """Tests for daemon worker DB logic.
 
 Tests the worker's SQL queries, parameter resolution, file status transitions,
-queue completion detection, and post-action logic. Transcription functions are
+and queue completion detection. Transcription functions are
 mocked since GPU is not available in test environment.
 """
 
@@ -38,7 +38,6 @@ def conn():
                 ('models_loaded', 'true'),
                 ('current_file_id', ''),
                 ('log_retention_days', '30'),
-                ('shutdown_delay_secs', '60'),
                 ('default_language', 'auto'),
                 ('default_quality', 'best')
         """)
@@ -47,15 +46,13 @@ def conn():
     c.close()
 
 
-def _create_queue(
-    conn, name="test-q", language=None, quality=None, dual_lang=None, no_diarize=None, priority=100, post_action="none"
-):
+def _create_queue(conn, name="test-q", language=None, quality=None, no_diarize=None, priority=100):
     q_id = str(uuid.uuid4())
     with conn.cursor() as cur:
         cur.execute(
-            """INSERT INTO queues (id, name, language, quality, dual_lang, no_diarize, priority, post_action)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s::post_action)""",
-            (q_id, name, language, quality, dual_lang, no_diarize, priority, post_action),
+            """INSERT INTO queues (id, name, language, quality, no_diarize, priority)
+               VALUES (%s, %s, %s, %s, %s, %s)""",
+            (q_id, name, language, quality, no_diarize, priority),
         )
     conn.commit()
     return q_id
@@ -67,7 +64,6 @@ def _create_file(
     original_name="test.mp3",
     language=None,
     quality=None,
-    dual_lang=None,
     no_diarize=None,
     position=0,
     status="pending",
@@ -77,9 +73,9 @@ def _create_file(
     with conn.cursor() as cur:
         cur.execute(
             """INSERT INTO files (id, queue_id, original_name, stored_path, file_size_bytes,
-                                  language, quality, dual_lang, no_diarize, position, status)
-               VALUES (%s, %s, %s, %s, 1000, %s, %s, %s, %s, %s, %s::file_status)""",
-            (f_id, queue_id, original_name, stored_path, language, quality, dual_lang, no_diarize, position, status),
+                                  language, quality, no_diarize, position, status)
+               VALUES (%s, %s, %s, %s, 1000, %s, %s, %s, %s, %s::file_status)""",
+            (f_id, queue_id, original_name, stored_path, language, quality, no_diarize, position, status),
         )
     conn.commit()
     return f_id
@@ -91,7 +87,6 @@ from specivo_speech.workers.daemon import (
     _check_queue_complete,
     _get_setting,
     _log_event,
-    _resolve_dual_lang,
     _resolve_language,
     _resolve_no_diarize,
     _resolve_quality,
@@ -131,15 +126,6 @@ class TestParameterResolution:
 
     def test_no_diarize_defaults_false(self):
         assert _resolve_no_diarize(None, None) is False
-
-    def test_dual_lang_file_overrides_queue(self):
-        assert _resolve_dual_lang("th,en", "th,ru") == "th,en"
-
-    def test_dual_lang_falls_back_to_queue(self):
-        assert _resolve_dual_lang(None, "th,en") == "th,en"
-
-    def test_dual_lang_none_when_unset(self):
-        assert _resolve_dual_lang(None, None) is None
 
 
 class TestFileStatusTransitions:
@@ -337,7 +323,7 @@ class TestNextFileSQL:
         conn.commit()
 
     def test_returns_queue_defaults(self, conn):
-        q_id = _create_queue(conn, "defaults-q", language="th", quality="turbo", dual_lang="th,en", no_diarize=True)
+        q_id = _create_queue(conn, "defaults-q", language="th", quality="turbo", no_diarize=True)
         _create_file(conn, q_id, "test.mp3")
 
         with conn.cursor() as cur:
@@ -347,7 +333,7 @@ class TestNextFileSQL:
 
         assert row["q_language"] == "th"
         assert row["q_quality"] == "turbo"
-        assert row["q_dual_lang"] == "th,en"
+        assert "q_dual_lang" not in row and "q_post_action" not in row
         assert row["q_no_diarize"] is True
 
 
@@ -378,50 +364,3 @@ class TestSettingsHelpers:
 
     def test_get_missing_setting(self, conn):
         assert _get_setting(conn, "nonexistent") is None
-
-
-class TestIngestSegmentsV2:
-    def test_words_and_text_raw_are_stored_per_segment(self, conn):
-        from specivo_speech.workers.daemon import _ingest_segments
-
-        q_id = _create_queue(conn)
-        f_id = _create_file(conn, q_id)
-        words = [
-            {"w": "Good", "start": 1.0, "end": 1.4, "conf": None},
-            {"w": "evening.", "start": 1.6, "end": 2.5, "conf": None},
-        ]
-        transcript = {
-            "v": 2,
-            "meta": {"detected_language": "en"},
-            "segments": [
-                {
-                    "id": 0,
-                    "start": 1.0,
-                    "end": 2.5,
-                    "text": "Good evening.",
-                    "text_raw": "good evening",
-                    "speaker": None,
-                    "words": words,
-                    "word_count": 2,
-                },
-                {
-                    "id": 1,
-                    "start": 3.0,
-                    "end": 4.0,
-                    "text": "hi",
-                    "text_raw": None,
-                    "speaker": None,
-                    "words": None,
-                    "word_count": 1,
-                },
-            ],
-        }
-
-        assert _ingest_segments(conn, f_id, transcript) == 2
-
-        with conn.cursor() as cur:
-            cur.execute("SELECT position, text_raw, words FROM segments WHERE file_id = %s ORDER BY position", (f_id,))
-            rows = cur.fetchall()
-        assert rows[0]["text_raw"] == "good evening"
-        assert rows[0]["words"] == words
-        assert rows[1]["text_raw"] is None and rows[1]["words"] is None

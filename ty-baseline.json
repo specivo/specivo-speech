@@ -1,14 +1,6 @@
 {
   "version": 0,
   "files": {
-    "src/specivo_speech/api/routers/admin.py": [
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 8,
-        "endColumn": 21,
-        "lineCount": 1
-      }
-    ],
     "src/specivo_speech/engines/gigaam_engine.py": [
       {
         "rule": "missing-union-attribute",
@@ -101,42 +93,6 @@
         "startColumn": 35,
         "endColumn": 68,
         "lineCount": 1
-      },
-      {
-        "rule": "deprecated",
-        "startColumn": 41,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "deprecated",
-        "startColumn": 41,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 23,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 23,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-callable",
-        "startColumn": 35,
-        "endColumn": 68,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 71,
-        "endColumn": 84,
-        "lineCount": 1
       }
     ],
     "src/specivo_speech/realtime/main.py": [
@@ -152,14 +108,6 @@
         "rule": "missing-union-attribute",
         "startColumn": 16,
         "endColumn": 42,
-        "lineCount": 1
-      }
-    ],
-    "src/specivo_speech/transcript/builder.py": [
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 50,
-        "endColumn": 80,
         "lineCount": 1
       }
     ],
@@ -366,186 +314,6 @@
       }
     ],
     "tests/test_realtime.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 32,
-        "endColumn": 99,
-        "lineCount": 1
-      },
       {
         "rule": "invalid-assignment",
         "startColumn": 8,

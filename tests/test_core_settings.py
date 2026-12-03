@@ -28,7 +28,6 @@ _DAEMON_VARS = (
     "PRELOAD_MODEL",
     "MODEL_IDLE_UNLOAD_SECS",
     "MIGRATE_ON_START",
-    "MACHINE_CONTROL_ENABLED",
     "CLAIM_HEARTBEAT_SECS",
     "STALE_CLAIM_SECS",
     "MAX_FILE_RETRIES",
@@ -44,7 +43,7 @@ _DAEMON_VARS = (
 @pytest.fixture
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
     """No settings variables from the test run or the developer's shell; fresh caches."""
-    for name in (*_DAEMON_VARS, "ENVIRONMENT", "API_KEY", "HOST", "PORT", "MODEL"):
+    for name in (*_DAEMON_VARS, "ENVIRONMENT", "HOST", "PORT", "MODEL"):
         monkeypatch.delenv(name, raising=False)
     for name in ("REALTIME_HOST", "REALTIME_PORT", "REALTIME_MODEL"):
         monkeypatch.delenv(name, raising=False)
@@ -67,7 +66,6 @@ def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     assert s.preload_model is True
     assert s.model_idle_unload_secs == 0.0
     assert s.migrate_on_start is True
-    assert s.machine_control_enabled is True
     assert (s.claim_heartbeat_secs, s.stale_claim_secs) == (30, 300)
     assert (s.max_file_retries, s.retry_backoff_secs, s.retry_backoff_max_secs) == (2, 60, 3600)
     assert (s.hf_token, s.whisper_threads, s.torch_num_threads, s.gigaam_batch_size) == (None, 8, None, None)
@@ -75,8 +73,12 @@ def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     assert s.postgres_password == ""
 
 
-def test_api_key_defaults_to_no_legacy_key(clean_env: pytest.MonkeyPatch) -> None:
-    assert Settings().api_key == ""
+@pytest.mark.parametrize("variable", ["API_KEY", "WEB_UI_ENABLED", "MACHINE_CONTROL_ENABLED", "SAMPLES_DIR"])
+def test_removed_settings_are_not_read(clean_env: pytest.MonkeyPatch, variable: str) -> None:
+    clean_env.setenv(variable, "1")
+    for cls in _ALL_CLASSES:
+        assert variable not in {f.alias for f in cls.model_fields.values()}
+        assert not any(variable.lower() == name for name in cls.model_fields)
 
 
 # --- names -----------------------------------------------------------------------
@@ -109,9 +111,7 @@ def test_field_names_are_not_accepted_as_arguments(clean_env: pytest.MonkeyPatch
     [
         (DatabaseSettings, "POSTGRES_PORT", "postgres_port", 5432),
         (DatabaseSettings, "POSTGRES_USER", "postgres_user", "transcribe"),
-        (Settings, "API_KEY", "api_key", ""),
         (Settings, "MAX_UPLOAD_BYTES", "max_upload_bytes", 2 * 1024**3),
-        (Settings, "WEB_UI_ENABLED", "web_ui_enabled", True),
         (RealtimeSettings, "REALTIME_PORT", "port", 8000),
         (RealtimeSettings, "RECOGNIZE_MAX_SECONDS", "max_seconds", 45.0),
         (EngineSettings, "TORCH_NUM_THREADS", "torch_num_threads", None),
@@ -150,10 +150,10 @@ def test_every_class_ignores_empty_variables() -> None:
     ],
 )
 def test_daemon_flags_are_true_unless_0_false_no_off(clean_env, raw: str, expected: bool) -> None:
-    clean_env.setenv("MACHINE_CONTROL_ENABLED", raw)
     clean_env.setenv("PRELOAD_MODEL", raw)
+    clean_env.setenv("MIGRATE_ON_START", raw)
     s = DaemonSettings()
-    assert (s.machine_control_enabled, s.preload_model) == (expected, expected)
+    assert (s.preload_model, s.migrate_on_start) == (expected, expected)
 
 
 # --- database password rule --------------------------------------------------------
@@ -232,7 +232,7 @@ def test_environment_variables_win_over_the_env_file(clean_env: pytest.MonkeyPat
 
 
 def test_tests_never_read_a_dotenv_in_the_working_directory(clean_env, tmp_path, monkeypatch) -> None:
-    (tmp_path / ".env").write_text("DEVICE=cpu\nAPI_KEY=from-a-developer-file\n")
+    (tmp_path / ".env").write_text("DEVICE=cpu\nMAX_UPLOAD_BYTES=1024\n")
     monkeypatch.chdir(tmp_path)
     assert DaemonSettings().device == "cuda"
-    assert Settings().api_key == ""
+    assert Settings().max_upload_bytes == 2 * 1024**3

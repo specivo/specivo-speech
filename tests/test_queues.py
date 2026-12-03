@@ -15,7 +15,6 @@ class TestCreateQueue:
         assert q["language"] == "th"
         assert q["priority"] == 10
         assert q["status"] == "active"
-        assert q["post_action"] == "none"
 
     async def test_create_queue_defaults(self, client: AsyncClient):
         q = await create_queue(client, "default-queue")
@@ -24,11 +23,7 @@ class TestCreateQueue:
         assert q["language"] is None
         assert q["quality"] is None
         assert q["no_diarize"] is None
-        assert q["dual_lang"] is None
-
-    async def test_create_queue_with_dual_lang(self, client: AsyncClient):
-        q = await create_queue(client, "dual-queue", dual_lang="th,en")
-        assert q["dual_lang"] == "th,en"
+        assert "dual_lang" not in q
 
     async def test_create_duplicate_queue_409(self, client: AsyncClient):
         await create_queue(client, "dup-queue")
@@ -39,9 +34,13 @@ class TestCreateQueue:
         )
         assert resp.status_code == 409
 
-    async def test_create_queue_with_post_action(self, client: AsyncClient):
-        q = await create_queue(client, "shutdown-queue", post_action="shutdown")
-        assert q["post_action"] == "shutdown"
+    async def test_post_action_is_gone(self, client: AsyncClient):
+        # The field is ignored: a queue has no action that runs when it completes.
+        q = await create_queue(client, "plain-queue", post_action="shutdown")
+        assert "post_action" not in q
+        resp = await client.patch(f"/api/v1/queues/{q['id']}", json={"post_action": "shutdown"}, headers=auth_headers())
+        assert resp.status_code == 200
+        assert "post_action" not in resp.json()
 
 
 class TestListQueues:

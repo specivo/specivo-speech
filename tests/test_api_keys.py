@@ -1,4 +1,4 @@
-"""API keys in tables, scopes on the routers, and the legacy shared key."""
+"""API keys in tables, scopes on the routers, and the key command."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ def test_parse_scopes_rejects_unknown_and_empty():
 
 def test_generated_keys_are_unique_and_only_hash_is_stored(pg):
     key = keys.create_client(pg, "c1", ["read"])
-    assert key.startswith(keys.KEY_PREFIX) and len(key) > 40
+    assert key.startswith("ssk_") and keys.KEY_PREFIX == "ssk_" and len(key) > 40
     with pg.cursor() as cur:
         cur.execute("SELECT prefix, key_hash FROM api_keys")
         prefix, key_hash = cur.fetchone()
@@ -116,23 +116,21 @@ async def test_last_used_is_recorded(unauth_client, pg):
         assert cur.fetchone()[0] is not None
 
 
-# --- legacy shared key ------------------------------------------------------
+# --- no other kind of key -----------------------------------------------------
 
 
-def _settings_with(**over) -> Settings:
-    return get_test_settings().model_copy(update=over)
+@pytest.mark.parametrize("environment", ["production", "development"])
+async def test_only_table_keys_are_accepted(unauth_client, monkeypatch, environment):
+    # The old shared-key variable and its development default open nothing, in any environment.
+    monkeypatch.setenv("API_KEY", "dev-api-key")
+    app.dependency_overrides[get_settings] = lambda: get_test_settings().model_copy(update={"environment": environment})
+    for token in ("dev-api-key", "test-api-key", keys.KEY_PREFIX):
+        resp = await unauth_client.get("/api/v1/queues", headers=_h(token))
+        assert resp.status_code == 401, token
 
 
-async def test_legacy_key_has_every_scope(client):
-    # the `client` fixture authenticates with the configured API_KEY
-    assert (await client.get("/api/v1/settings", headers=_h("test-api-key"))).status_code == 200
-
-
-@pytest.mark.parametrize("environment,expected", [("production", 401), ("development", 200)])
-async def test_default_dev_key_only_in_development(unauth_client, environment, expected):
-    app.dependency_overrides[get_settings] = lambda: _settings_with(api_key="dev-api-key", environment=environment)
-    resp = await unauth_client.get("/api/v1/queues", headers=_h("dev-api-key"))
-    assert resp.status_code == expected
+async def test_api_key_is_not_a_setting():
+    assert "api_key" not in Settings.model_fields
 
 
 # --- CLI ----------------------------------------------------------------------
@@ -151,6 +149,10 @@ def test_cli_create_list_revoke(pg, capsys, monkeypatch):
     assert keys.main(["create", "--name", "cli-client", "--scopes", "recognize"]) == 0
     key = capsys.readouterr().out.strip()
     assert key.startswith(keys.KEY_PREFIX)
+
+    # a second create with the same name is refused with a hint, not a traceback
+    assert keys.main(["create", "--name", "cli-client", "--scopes", "recognize"]) == 1
+    assert "add-key --name cli-client" in capsys.readouterr().err
 
     assert keys.main(["list"]) == 0
     listing = capsys.readouterr().out

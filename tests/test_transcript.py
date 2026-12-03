@@ -1,12 +1,9 @@
 """Tests for specivo_speech.transcript.builder module.
 
-Tests JSON builder, quality scores, speaker stats, datetime parsing,
-and JSON-to-markdown roundtrip.
+Tests JSON builder, quality scores, speaker stats and JSON-to-markdown.
 """
 
 from __future__ import annotations
-
-from datetime import datetime
 
 import pytest
 
@@ -16,32 +13,8 @@ from specivo_speech.transcript.builder import (
     compute_speaker_stats,
     json_to_markdown,
     normalize_word,
-    parse_recording_datetime,
-    to_v1,
     without_words,
 )
-
-# ---------------------------------------------------------------------------
-# parse_recording_datetime
-# ---------------------------------------------------------------------------
-
-
-class TestParseRecordingDatetime:
-    def test_compact_pattern(self):
-        dt = parse_recording_datetime("20260801040304.m4a")
-        assert dt == datetime(2026, 8, 1, 4, 3, 4)
-
-    def test_embedded_pattern(self):
-        dt = parse_recording_datetime("recording_20260801040304_xyz.mp3")
-        assert dt == datetime(2026, 8, 1, 4, 3, 4)
-
-    def test_no_match(self):
-        assert parse_recording_datetime("lesson_05.mp3") is None
-
-    def test_invalid_date(self):
-        # Month 99 is invalid
-        assert parse_recording_datetime("20269901010101.m4a") is None
-
 
 # ---------------------------------------------------------------------------
 # compute_quality_scores
@@ -92,8 +65,7 @@ class TestComputeQualityScores:
         # No segments with no_speech_prob > 0.6
         assert scores["high_nospeech_ratio"] == pytest.approx(0.0, abs=0.01)
         assert scores["words_per_minute"] is not None
-        assert scores["thai_script_ratio"] is not None
-        assert scores["thai_script_ratio"] > 0
+        assert "thai_script_ratio" not in scores
 
     def test_high_nospeech_ratio(self):
         """Segments with high no_speech_prob should be counted."""
@@ -184,9 +156,7 @@ class TestBuildTranscriptJson:
             raw=raw,
             file_id="test-uuid",
             original_name="lesson.mp3",
-            queue_name="thai-lessons",
             language="th",
-            dual_lang=None,
             no_diarize=False,
             device="cuda",
             transcribe_secs=5.0,
@@ -195,14 +165,13 @@ class TestBuildTranscriptJson:
         assert result["v"] == 2
         assert result["meta"]["file_id"] == "test-uuid"
         assert result["meta"]["original_name"] == "lesson.mp3"
-        assert result["meta"]["queue_name"] == "thai-lessons"
-        assert result["meta"]["content_source"] == "thai-lessons"
+        assert "queue_name" not in result["meta"] and "content_source" not in result["meta"]
         assert result["meta"]["model_name"] == "large-v3"
         assert result["meta"]["device"] == "cuda"
         assert result["meta"]["compute_type"] == "float16"
         assert result["meta"]["detected_language"] == "th"
         assert result["meta"]["languages_requested"] == ["th"]
-        assert result["meta"]["dual_lang"] is None
+        assert "dual_lang" not in result["meta"]
         assert result["meta"]["no_diarize"] is False
         assert result["meta"]["aligned"] is True  # segments have words
         assert result["meta"]["diarized"] is True  # segments have speaker + no_diarize=False
@@ -231,9 +200,7 @@ class TestBuildTranscriptJson:
             raw=raw,
             file_id="test-uuid",
             original_name="long.mp3",
-            queue_name="q",
             language="th",
-            dual_lang=None,
             no_diarize=False,
             device="cpu",
             transcribe_secs=120.0,
@@ -241,37 +208,18 @@ class TestBuildTranscriptJson:
         # v1 dropped words over 30 minutes; v2 keeps them for any length
         assert len(result["segments"][0]["words"]) == 2
 
-    def test_dual_lang(self):
-        raw = self._make_raw()
-        raw["dual_lang"] = ("th", "en")
-        result = build_transcript_json(
-            raw=raw,
-            file_id="test-uuid",
-            original_name="lesson.mp3",
-            queue_name="q",
-            language="th",
-            dual_lang="th,en",
-            no_diarize=False,
-            device="cuda",
-            transcribe_secs=5.0,
-        )
-        assert result["meta"]["dual_lang"] == "th,en"
-        assert result["meta"]["languages_requested"] == ["th", "en"]
-
-    def test_recording_datetime_from_filename(self):
+    def test_recording_datetime_is_not_parsed_from_the_file_name(self):
         raw = self._make_raw()
         result = build_transcript_json(
             raw=raw,
             file_id="test-uuid",
             original_name="20260801040304.m4a",
-            queue_name="q",
             language="th",
-            dual_lang=None,
             no_diarize=False,
             device="cpu",
             transcribe_secs=5.0,
         )
-        assert result["meta"]["recording_datetime"] == "2026-08-01T04:03:04"
+        assert result["meta"]["recording_datetime"] is None
 
     def test_recording_datetime_explicit(self):
         raw = self._make_raw()
@@ -279,9 +227,7 @@ class TestBuildTranscriptJson:
             raw=raw,
             file_id="test-uuid",
             original_name="lesson.mp3",
-            queue_name="q",
             language="th",
-            dual_lang=None,
             no_diarize=False,
             device="cpu",
             transcribe_secs=5.0,
@@ -300,9 +246,7 @@ class TestBuildTranscriptJson:
             raw=raw,
             file_id="id",
             original_name="f.mp3",
-            queue_name="q",
             language="en",
-            dual_lang=None,
             no_diarize=False,
             device="cpu",
             transcribe_secs=1.0,
@@ -317,9 +261,7 @@ class TestBuildTranscriptJson:
             raw=raw,
             file_id="id",
             original_name="f.mp3",
-            queue_name="q",
             language="th",
-            dual_lang=None,
             no_diarize=True,
             device="cpu",
             transcribe_secs=1.0,
@@ -337,9 +279,7 @@ class TestBuildTranscriptJson:
             raw=raw,
             file_id="id",
             original_name="f.mp3",
-            queue_name="q",
             language="en",
-            dual_lang=None,
             no_diarize=False,
             device="cpu",
             transcribe_secs=1.0,
@@ -357,9 +297,7 @@ class TestBuildTranscriptJson:
             raw=raw,
             file_id="id",
             original_name="f.mp3",
-            queue_name="q",
             language="en",
-            dual_lang=None,
             no_diarize=False,
             device="cpu",
             transcribe_secs=1.0,
@@ -377,9 +315,7 @@ class TestBuildTranscriptJson:
             raw=raw,
             file_id="id",
             original_name="f.mp3",
-            queue_name="q",
             language="en",
-            dual_lang=None,
             no_diarize=False,
             device="cpu",
             transcribe_secs=1.0,
@@ -392,9 +328,7 @@ class TestBuildTranscriptJson:
             raw=raw,
             file_id="id",
             original_name="f.mp3",
-            queue_name="q",
             language="th",
-            dual_lang=None,
             no_diarize=False,
             device="cpu",
             transcribe_secs=1.0,
@@ -415,7 +349,6 @@ class TestJsonToMarkdown:
                 "original_name": "lesson.mp3",
                 "duration_secs": 60.0,
                 "detected_language": "th",
-                "dual_lang": None,
                 "transcribed_at": "2026-03-01T14:30:00Z",
                 "model_name": "large-v3",
                 "no_diarize": False,
@@ -442,7 +375,6 @@ class TestJsonToMarkdown:
                 "original_name": "lecture.mp3",
                 "duration_secs": 120.0,
                 "detected_language": "en",
-                "dual_lang": None,
                 "transcribed_at": "2026-03-01T14:30:00Z",
                 "model_name": "large-v3",
                 "no_diarize": True,
@@ -458,28 +390,6 @@ class TestJsonToMarkdown:
         assert "[SPEAKER" not in md
         assert "Hello everyone Welcome to the lecture" in md
         assert "pyannote" not in md
-
-    def test_dual_lang(self):
-        transcript = {
-            "v": 1,
-            "meta": {
-                "original_name": "lesson.mp3",
-                "duration_secs": 60.0,
-                "detected_language": "th",
-                "dual_lang": "th,en",
-                "transcribed_at": "2026-03-01T14:30:00Z",
-                "model_name": "large-v3",
-                "no_diarize": False,
-                "speaker_stats": {"count": 1, "speakers": {}},
-            },
-            "segments": [
-                {"text": "สวัสดี", "speaker": "SPEAKER_00"},
-                {"text": "Hello", "speaker": "SPEAKER_00"},
-            ],
-        }
-        md = json_to_markdown(transcript)
-        assert "**Language:** th+en" in md
-        assert "dual-language mode: th+en" in md
 
 
 # ---------------------------------------------------------------------------
@@ -518,9 +428,7 @@ def _v2_transcript():
         raw=raw,
         file_id="f",
         original_name="talk.mp3",
-        queue_name="q",
         language="en",
-        dual_lang=None,
         no_diarize=True,
         device="cpu",
         transcribe_secs=1.0,
@@ -552,9 +460,7 @@ class TestFormatV2:
             raw=raw,
             file_id="f",
             original_name="a.mp3",
-            queue_name=None,
             language="en",
-            dual_lang=None,
             no_diarize=True,
             device="cpu",
             transcribe_secs=0.1,
@@ -564,18 +470,6 @@ class TestFormatV2:
 
     def test_unaligned_whisper_word_keeps_null_times(self):
         assert normalize_word({"word": " 1990"}) == {"w": "1990", "start": None, "end": None, "conf": None}
-
-    def test_to_v1_builds_top_level_words_with_segment_ids(self):
-        v1 = to_v1(_v2_transcript())
-        assert v1["v"] == 1
-        assert "words" not in v1["segments"][0] and "text_raw" not in v1["segments"][0]
-        assert [w["word"] for w in v1["words"]] == ["Good", "evening.", "Begin."]
-        assert [w["segment_id"] for w in v1["words"]] == [0, 0, 1]
-        assert "word_timestamps" not in v1["meta"]
-
-    def test_to_v1_leaves_v1_alone(self):
-        old = {"v": 1, "meta": {}, "segments": [], "words": None}
-        assert to_v1(old) is old
 
     def test_without_words(self):
         t = without_words(_v2_transcript())

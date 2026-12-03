@@ -38,7 +38,7 @@ def conn():
             INSERT INTO settings (key, value) VALUES
                 ('daemon_status', 'idle'), ('models_loaded', 'false'),
                 ('current_file_id', ''), ('log_retention_days', '30'),
-                ('shutdown_delay_secs', '60'), ('default_language', 'auto'),
+                ('default_language', 'auto'),
                 ('default_quality', 'best'), ('default_model', 'gigaam-v4-ctc')
         """)
     c.commit()
@@ -561,5 +561,5 @@ class TestReusedQueue:
         _create_file(conn, q, "first.mp3", status="completed")
         _create_file(conn, q, "late.mp3", position=1)
 
-        assert worker._mark_queue_completed(conn, q, "none") is False
+        assert worker._mark_queue_completed(conn, q) is False
         assert _queue_status(conn, q) == "active"

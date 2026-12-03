@@ -1,5 +1,7 @@
 # GPU VM profile: PostgreSQL, the API and the CUDA batch daemon on one rented GPU
 # machine. Needs the NVIDIA container toolkit. An example; deployment is reworked later.
+# Clients authenticate with scoped keys made by the key command, e.g.
+#   docker compose exec api specivo-speech keys create --name uploader --scopes batch
 # PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
 x-db-env: &db-env
   POSTGRES_USER: ${POSTGRES_USER:-transcribe}
@@ -29,12 +31,10 @@ services:
       target: api
     environment:
       <<: *db-env
-      API_KEY: ${API_KEY:?set API_KEY}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
     volumes:
       - uploads:/data/uploads
       - transcripts:/data/transcripts
-      - samples:/data/samples
     ports:
       - "${HTTP_PORT:-8000}:8000"
     depends_on:
@@ -52,7 +52,6 @@ services:
     volumes:
       - uploads:/data/uploads
       - transcripts:/data/transcripts
-      - samples:/data/samples
       - huggingface:/home/app/.cache/huggingface
     depends_on:
       postgres: {condition: service_healthy}
@@ -68,5 +67,4 @@ volumes:
   postgres_data:
   uploads:
   transcripts:
-  samples:
   huggingface:

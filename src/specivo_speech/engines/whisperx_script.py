@@ -2,8 +2,6 @@
 
 Universal media transcription: load audio -> transcribe -> align -> diarize -> output .md
 Supports individual files, directory scanning, recursive mode, and speaker diarization.
-Dual-language mode (--dual-lang) for mixed-language content: transcribes twice and merges
-segments by script detection (e.g., Thai script vs Latin for th+en lessons).
 
 Runs on Apple Silicon too: whisperx on CPU (int8), pyannote diarization on MPS.
 
@@ -20,7 +18,6 @@ USAGE:
     python -m specivo_speech.engines.whisperx_script -d /path/to/audio/ -R -l th
     python -m specivo_speech.engines.whisperx_script lecture.mp4 --no-diarize -q turbo
     python -m specivo_speech.engines.whisperx_script -d /path/to/meetings/ -l en -o /output/
-    python -m specivo_speech.engines.whisperx_script lesson.mp3 --dual-lang th,en
 
 INPUT MODES:
     File arguments:   whisperx_script recording.mp3 interview.m4a
@@ -32,10 +29,6 @@ OPTIONS:
     -R              Recursive directory scan (requires -d)
     -o DIR          Output directory (default: same directory as source file)
     -l LANG         Language code: th, ru, en, auto (default: auto)
-    --dual-lang L1,L2  Dual-language mode: transcribe with L1 and L2, merge by
-                    script detection (e.g., --dual-lang th,en). Mutually exclusive
-                    with -l. Loads two whisperx models; picks Thai-pass segments
-                    when Thai script is detected, English-pass segments otherwise.
     -q QUALITY      Quality preset: best, turbo, medium, small, base (default: best)
     -m MODEL        Whisper model size to pass to whisperx (overrides -q)
     --no-diarize    Skip speaker diarization
@@ -68,7 +61,6 @@ import argparse
 import atexit
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -590,287 +582,10 @@ def transcribe_file(
     return md_path
 
 
-def transcribe_file_dual_raw(
-    filepath: Path,
-    model_name: str,
-    align_data_lang1: tuple | None,
-    align_data_lang2: tuple | None,
-    diarize_pipeline: object | None,
-    lang1: str,
-    lang2: str,
-    device: str = "cpu",
-    compute_type: str = "float16",
-    threads: int = 8,
-) -> dict:
-    """Run dual-language transcription pipeline, returning raw whisperx data.
-
-    Returns dict with keys:
-        result: merged whisperx result dict (segments, words, etc.)
-        detected_language: str (e.g. "th")
-        model_name: str
-        duration_secs: float
-        dual_lang: tuple[str, str]
-    """
-    import gc
-
-    import soundfile as sf
-    import torch
-    import whisperx
-    from whisperx.diarize import assign_word_speakers
-
-    stem = filepath.stem
-
-    tmp_wav_path: Path | None = None
-    try:
-        # --- Step 1: Load audio ---
-        is_video = is_video_file(filepath)
-        if is_video:
-            _print(f"{YELLOW}    [1/6] Extracting audio from video...{NC}")
-            tmp_wav_path = Path(tempfile.mktemp(suffix=".wav", prefix=f"atx_{stem}_"))
-            if not extract_audio_from_video(filepath, tmp_wav_path):
-                raise RuntimeError("Audio extraction from video failed")
-            audio_path = tmp_wav_path
-        else:
-            audio_path = filepath
-
-        _print(f"{YELLOW}    [{'2' if is_video else '1'}/6] Loading audio...{NC}")
-        audio = whisperx.load_audio(str(audio_path), sr=16000)
-
-        # Save a temp WAV for diarization (it needs a file path)
-        if diarize_pipeline is not None and tmp_wav_path is None:
-            tmp_wav_path = Path(tempfile.mktemp(suffix=".wav", prefix=f"atx_{stem}_"))
-            sf.write(str(tmp_wav_path), audio, 16000)
-
-        # --- Step 2: Transcribe pass 1 (lang1) ---
-        _print(f"{YELLOW}    [2/6] Transcribing pass 1 (lang={lang1})...{NC}")
-        t0 = time.monotonic()
-        whisper_model = load_whisperx_model(model_name, lang1, threads, device=device, compute_type=compute_type)
-        result_lang1 = whisper_model.transcribe(audio, batch_size=16)
-        elapsed = time.monotonic() - t0
-        _print(f"{GREEN}    Pass 1 transcribed in {format_elapsed(elapsed)}{NC}")
-
-        # Free VRAM before loading second model
-        del whisper_model
-        gc.collect()
-        if device == "cuda":
-            torch.cuda.empty_cache()
-
-        # --- Step 3: Transcribe pass 2 (lang2) ---
-        _print(f"{YELLOW}    [3/6] Transcribing pass 2 (lang={lang2})...{NC}")
-        t0 = time.monotonic()
-        whisper_model = load_whisperx_model(model_name, lang2, threads, device=device, compute_type=compute_type)
-        result_lang2 = whisper_model.transcribe(audio, batch_size=16)
-        elapsed = time.monotonic() - t0
-        _print(f"{GREEN}    Pass 2 transcribed in {format_elapsed(elapsed)}{NC}")
-
-        # Free VRAM — alignment models are much smaller
-        _saved_model_name = _get_model_name(whisper_model)
-        del whisper_model
-        gc.collect()
-        if device == "cuda":
-            torch.cuda.empty_cache()
-
-        # --- Step 4: Align both passes ---
-        _print(f"{YELLOW}    [4/6] Aligning transcripts...{NC}")
-        t0 = time.monotonic()
-
-        # Align pass 1
-        if align_data_lang1 is not None:
-            try:
-                model_a1, metadata1 = align_data_lang1
-                result_lang1 = whisperx.align(
-                    result_lang1["segments"],
-                    model_a1,
-                    metadata1,
-                    audio,
-                    device=device,
-                    return_char_alignments=False,
-                )
-            except Exception as e:
-                _print(f"{YELLOW}    Alignment for {lang1} failed: {e}{NC}")
-
-        # Align pass 2
-        if align_data_lang2 is not None:
-            try:
-                model_a2, metadata2 = align_data_lang2
-                result_lang2 = whisperx.align(
-                    result_lang2["segments"],
-                    model_a2,
-                    metadata2,
-                    audio,
-                    device=device,
-                    return_char_alignments=False,
-                )
-            except Exception as e:
-                _print(f"{YELLOW}    Alignment for {lang2} failed: {e}{NC}")
-
-        elapsed = time.monotonic() - t0
-        _print(f"{GREEN}    Aligned in {format_elapsed(elapsed)}{NC}")
-
-        # --- Step 5: Merge segments ---
-        _print(f"{YELLOW}    [5/6] Merging dual-language segments...{NC}")
-        segments_lang1 = result_lang1.get("segments", [])
-        segments_lang2 = result_lang2.get("segments", [])
-        merged_segments = merge_dual_lang_segments(segments_lang1, segments_lang2)
-        _print(
-            f"{GREEN}    Merged: {len(segments_lang1)} ({lang1}) + "
-            f"{len(segments_lang2)} ({lang2}) -> {len(merged_segments)} segments{NC}"
-        )
-
-        # Build a result dict compatible with diarization
-        merged_result = {"segments": merged_segments}
-
-        # --- Step 6: Diarize ---
-        if diarize_pipeline is not None:
-            wav_for_diarize = str(tmp_wav_path) if tmp_wav_path else str(audio_path)
-            _print(f"{YELLOW}    [6/6] Diarizing speakers...{NC}")
-            t0 = time.monotonic()
-            try:
-                diarize_segments = diarize_pipeline(wav_for_diarize)
-                merged_result = assign_word_speakers(diarize_segments, merged_result)
-                elapsed = time.monotonic() - t0
-                _print(f"{GREEN}    Diarized in {format_elapsed(elapsed)}{NC}")
-            except Exception as e:
-                _print(f"{YELLOW}    Diarization failed: {e} — continuing without speakers{NC}")
-        else:
-            _print(f"{YELLOW}    [6/6] Diarization skipped{NC}")
-
-        duration_secs = get_duration_seconds(filepath)
-        return {
-            "result": merged_result,
-            "detected_language": lang1,
-            "model_name": _saved_model_name,
-            "duration_secs": duration_secs,
-            "dual_lang": (lang1, lang2),
-        }
-
-    finally:
-        # Clean up temp WAV
-        if tmp_wav_path and tmp_wav_path.exists():
-            tmp_wav_path.unlink()
-
-
-def transcribe_file_dual(
-    filepath: Path,
-    model_name: str,
-    align_data_lang1: tuple | None,
-    align_data_lang2: tuple | None,
-    diarize_pipeline: object | None,
-    lang1: str,
-    lang2: str,
-    output_dir: Path | None,
-    device: str = "cpu",
-    compute_type: str = "float16",
-    threads: int = 8,
-) -> Path:
-    """Run dual-language transcription pipeline on a single file.
-
-    Returns path to the generated .md file.
-    Raises Exception on failure.
-    """
-    raw = transcribe_file_dual_raw(
-        filepath=filepath,
-        model_name=model_name,
-        align_data_lang1=align_data_lang1,
-        align_data_lang2=align_data_lang2,
-        diarize_pipeline=diarize_pipeline,
-        lang1=lang1,
-        lang2=lang2,
-        device=device,
-        compute_type=compute_type,
-        threads=threads,
-    )
-
-    stem = filepath.stem
-    out_dir = output_dir if output_dir else filepath.parent
-    md_path = out_dir / f"{stem}.md"
-
-    dual_label = f"{lang1}+{lang2}"
-    md_content = generate_markdown(
-        filename=filepath.name,
-        source_path=filepath,
-        duration=format_duration(raw["duration_secs"]),
-        language=dual_label,
-        segments=raw["result"].get("segments", []),
-        has_speakers=diarize_pipeline is not None,
-        model_name=raw["model_name"],
-        dual_lang=(lang1, lang2),
-    )
-    md_path.write_text(md_content, encoding="utf-8")
-    _print(f"{GREEN}    Done -> {md_path.name}{NC}")
-    return md_path
-
-
 def _get_model_name(model: object) -> str:
     """Extract model name string for the footer."""
     # whisperx model doesn't expose name easily; fallback to generic
     return getattr(model, "model_name", "whisperx")
-
-
-# ---------------------------------------------------------------------------
-# Dual-language segment merging
-# ---------------------------------------------------------------------------
-
-_THAI_RE = re.compile(r"[\u0E00-\u0E7F]")
-
-
-def _contains_thai(text: str) -> bool:
-    """Return True if text contains any Thai Unicode characters."""
-    return bool(_THAI_RE.search(text))
-
-
-def _segments_overlap(seg_a: dict, seg_b: dict, min_overlap: float = 0.3) -> bool:
-    """Check if two segments overlap by at least min_overlap seconds."""
-    overlap_start = max(seg_a["start"], seg_b["start"])
-    overlap_end = min(seg_a["end"], seg_b["end"])
-    overlap = overlap_end - overlap_start
-    return overlap >= min_overlap
-
-
-def merge_dual_lang_segments(
-    segments_lang1: list[dict],
-    segments_lang2: list[dict],
-) -> list[dict]:
-    """Merge segments from two transcription passes by language detection.
-
-    For each segment from lang1 (primary, e.g., Thai):
-    - If it contains Thai characters, keep it (Thai was correctly transcribed)
-    - Otherwise, find overlapping segment(s) from lang2 (e.g., English) and use those
-
-    Returns a merged list of segments sorted by start time.
-    """
-    merged: list[dict] = []
-    # Track which lang2 segments have been used
-    used_lang2: set[int] = set()
-
-    for seg1 in segments_lang1:
-        text1 = seg1.get("text", "").strip()
-
-        if _contains_thai(text1):
-            # Thai text detected: keep the lang1 version
-            merged.append(seg1)
-        else:
-            # No Thai text: find overlapping lang2 segments for clean English
-            found_overlap = False
-            for j, seg2 in enumerate(segments_lang2):
-                if j in used_lang2:
-                    continue
-                if _segments_overlap(seg1, seg2):
-                    text2 = seg2.get("text", "").strip()
-                    if text2:
-                        # Copy lang2 segment but preserve timing from overlap region
-                        merged_seg = dict(seg2)
-                        merged.append(merged_seg)
-                        used_lang2.add(j)
-                        found_overlap = True
-
-            if not found_overlap:
-                # No overlapping lang2 segment found: keep lang1 as fallback
-                merged.append(seg1)
-
-    # Sort by start time to produce a coherent timeline
-    merged.sort(key=lambda s: s.get("start", 0.0))
-    return merged
 
 
 def generate_markdown(
@@ -881,7 +596,6 @@ def generate_markdown(
     segments: list[dict],
     has_speakers: bool,
     model_name: str,
-    dual_lang: tuple[str, str] | None = None,
 ) -> str:
     """Generate Markdown transcript from whisperx segments."""
     stem = Path(filename).stem
@@ -911,8 +625,6 @@ def generate_markdown(
     footer = f"*Transcribed with whisperx ({model_name})"
     if has_speakers:
         footer += " + pyannote speaker diarization"
-    if dual_lang:
-        footer += f" | dual-language mode: {dual_lang[0]}+{dual_lang[1]}"
     footer += "*"
     lines.append(footer)
     lines.append("")
@@ -1031,14 +743,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-d", "--dir", dest="scan_dir", help="Scan directory for audio/video files")
     parser.add_argument("-R", "--recursive", action="store_true", help="Recursive directory scan (requires -d)")
     parser.add_argument("-o", "--output", dest="output_dir", help="Output directory (default: same as source)")
-    lang_group = parser.add_mutually_exclusive_group()
-    lang_group.add_argument("-l", "--lang", default="auto", help="Language code: th, ru, en, auto (default: auto)")
-    lang_group.add_argument(
-        "--dual-lang",
-        dest="dual_lang",
-        metavar="LANG1,LANG2",
-        help="Dual-language mode: transcribe twice and merge (e.g., th,en)",
-    )
+    parser.add_argument("-l", "--lang", default="auto", help="Language code: th, ru, en, auto (default: auto)")
     parser.add_argument(
         "-q", "--quality", default="best", choices=QUALITY_PRESETS.keys(), help="Quality preset (default: best)"
     )
@@ -1072,15 +777,6 @@ def parse_args() -> argparse.Namespace:
 
     if not args.files and not args.scan_dir:
         parser.error("Provide file arguments or use -d DIR")
-
-    # Validate --dual-lang format
-    if args.dual_lang:
-        parts = args.dual_lang.split(",")
-        if len(parts) != 2 or not all(p.strip() for p in parts):
-            parser.error("--dual-lang requires exactly two language codes separated by comma (e.g., th,en)")
-        args.dual_lang_pair = (parts[0].strip(), parts[1].strip())
-    else:
-        args.dual_lang_pair = None
 
     return args
 
@@ -1142,15 +838,13 @@ def main() -> None:
         sys.exit(0)
 
     total = len(files)
-    dual_lang_pair = args.dual_lang_pair  # None or (lang1, lang2)
-    language = args.lang  # used in single-lang mode
+    language = args.lang
 
     # Print header
-    lang_display = f"{dual_lang_pair[0]}+{dual_lang_pair[1]} (dual)" if dual_lang_pair else language
     _print(f"{BLUE}=== Audio/Video Transcription Pipeline ==={NC}")
     _print(f"Files:        {total}")
     _print(f"Model:        {model_name}")
-    _print(f"Language:     {lang_display}")
+    _print(f"Language:     {language}")
     _print(f"Threads:      {args.threads}")
     _print(f"Device:       {device} (transcribe={transcribe_device}, diarize={diarize_device})")
     _print(f"Diarization:  {'off' if args.no_diarize else 'on'}")
@@ -1165,7 +859,7 @@ def main() -> None:
         "session_start",
         total_files=total,
         model=model_name,
-        language=lang_display,
+        language=language,
         device=device,
         diarization=not args.no_diarize,
     )
@@ -1174,34 +868,19 @@ def main() -> None:
     _print(f"{BLUE}--- Loading models ---{NC}")
     t_models_start = time.monotonic()
 
-    # Dual-lang mode: only pre-load alignment models (small); whisperx model loaded per-pass
-    align_data_lang1: tuple | None = None
-    align_data_lang2: tuple | None = None
-
-    if dual_lang_pair:
-        lang1, lang2 = dual_lang_pair
-        _print(f"{BLUE}Dual-language mode: pre-loading alignment models for {lang1} and {lang2}{NC}")
-        _print(f"{BLUE}(Whisperx model will be loaded per-pass to conserve VRAM){NC}")
-
-        align_data_lang1 = load_align_model(lang1, custom_model=args.align_model, device=align_device)
-        align_data_lang2 = load_align_model(lang2, device=align_device)
-
-    # Single-lang mode: load one whisperx model + one alignment model
-    whisper_model = None
+    # One whisperx model and one alignment model
     align_data: tuple | None = None
+    whisper_model = load_whisperx_model(
+        model_name,
+        language,
+        args.threads,
+        device=transcribe_device,
+        compute_type=compute_type,
+    )
+    if language != "auto":
+        align_data = load_align_model(language, custom_model=args.align_model, device=align_device)
 
-    if not dual_lang_pair:
-        whisper_model = load_whisperx_model(
-            model_name,
-            language,
-            args.threads,
-            device=transcribe_device,
-            compute_type=compute_type,
-        )
-        if language != "auto":
-            align_data = load_align_model(language, custom_model=args.align_model, device=align_device)
-
-    # Load diarization pipeline (shared by both modes)
+    # Load diarization pipeline
     diarize_pipeline = None
     if not args.no_diarize:
         diarize_pipeline = load_diarization_pipeline(device=diarize_device)
@@ -1268,30 +947,15 @@ def main() -> None:
         # Process file
         t_file_start = time.monotonic()
         try:
-            if dual_lang_pair:
-                transcribe_file_dual(
-                    filepath=filepath,
-                    model_name=model_name,
-                    align_data_lang1=align_data_lang1,
-                    align_data_lang2=align_data_lang2,
-                    diarize_pipeline=diarize_pipeline,
-                    lang1=dual_lang_pair[0],
-                    lang2=dual_lang_pair[1],
-                    output_dir=output_dir,
-                    device=transcribe_device,
-                    compute_type=compute_type,
-                    threads=args.threads,
-                )
-            else:
-                transcribe_file(
-                    filepath=filepath,
-                    whisper_model=whisper_model,
-                    align_data=align_data,
-                    diarize_pipeline=diarize_pipeline,
-                    language=language,
-                    output_dir=output_dir,
-                    device=align_device,
-                )
+            transcribe_file(
+                filepath=filepath,
+                whisper_model=whisper_model,
+                align_data=align_data,
+                diarize_pipeline=diarize_pipeline,
+                language=language,
+                output_dir=output_dir,
+                device=align_device,
+            )
             file_elapsed = time.monotonic() - t_file_start
             _print(f"{GREEN}    Total: {format_elapsed(file_elapsed)}{NC}")
             success += 1
