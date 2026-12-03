@@ -35,12 +35,6 @@ class QueueStatus(str, enum.Enum):
     archived = "archived"
 
 
-class PostAction(str, enum.Enum):
-    none = "none"
-    shutdown = "shutdown"
-    shutdown_delete = "shutdown_delete"
-
-
 class FileStatus(str, enum.Enum):
     pending = "pending"
     converting = "converting"
@@ -78,19 +72,12 @@ class Queue(Base):
         server_default="active",
     )
     priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100, server_default="100")
-    post_action: Mapped[PostAction] = mapped_column(
-        SAEnum(PostAction, name="post_action", create_type=False),
-        nullable=False,
-        default=PostAction.none,
-        server_default="none",
-    )
     chain_after_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("queues.id", ondelete="SET NULL"), nullable=True
     )
     language: Mapped[str | None] = mapped_column(Text, nullable=True)
     quality: Mapped[str | None] = mapped_column(Text, nullable=True)
     no_diarize: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    dual_lang: Mapped[str | None] = mapped_column(Text, nullable=True)
     model: Mapped[str | None] = mapped_column(Text, nullable=True)
     diarize_method: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, server_default=func.now())
@@ -100,7 +87,7 @@ class Queue(Base):
     completed_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ, nullable=True)
 
     # files.queue_id is NOT NULL ... ON DELETE CASCADE: let the database delete them (and
-    # their segments, samples, annotations); never let the ORM null the column.
+    # their logs); never let the ORM null the column.
     files: Mapped[list["File"]] = relationship(
         "File",
         back_populates="queue",
@@ -125,7 +112,6 @@ class File(Base):
     language: Mapped[str | None] = mapped_column(Text, nullable=True)
     quality: Mapped[str | None] = mapped_column(Text, nullable=True)
     no_diarize: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    dual_lang: Mapped[str | None] = mapped_column(Text, nullable=True)
     model: Mapped[str | None] = mapped_column(Text, nullable=True)
     diarize_method: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[FileStatus] = mapped_column(
@@ -152,20 +138,9 @@ class File(Base):
     heartbeat_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ, nullable=True)
     next_attempt_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ, nullable=True)
 
-    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
-    title: Mapped[str | None] = mapped_column(Text, nullable=True)
-
     queue: Mapped["Queue"] = relationship("Queue", back_populates="files")
-    # FK actions from the migrations: logs.file_id ON DELETE SET NULL, segments.file_id
-    # NOT NULL ON DELETE CASCADE. passive_deletes leaves both to the database.
+    # logs.file_id is ON DELETE SET NULL; passive_deletes leaves it to the database.
     logs: Mapped[list["Log"]] = relationship("Log", back_populates="file", lazy="select", passive_deletes=True)
-    segments: Mapped[list["Segment"]] = relationship(
-        "Segment",
-        back_populates="file",
-        lazy="select",
-        cascade="all, delete-orphan",
-        passive_deletes=True,
-    )
 
 
 class Log(Base):
@@ -191,53 +166,6 @@ class Log(Base):
     file: Mapped["File | None"] = relationship("File", back_populates="logs")
 
 
-class Person(Base):
-    __tablename__ = "persons"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    name: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
-    external_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        TIMESTAMPTZ, nullable=False, server_default=func.now(), onupdate=func.now()
-    )
-
-    samples: Mapped[list["SpeakerSample"]] = relationship(
-        "SpeakerSample",
-        back_populates="person",
-        lazy="select",
-        passive_deletes=True,  # speaker_samples.person_id ON DELETE SET NULL
-    )
-
-
-class SpeakerSample(Base):
-    __tablename__ = "speaker_samples"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    file_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("files.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    speaker_label: Mapped[str] = mapped_column(Text, nullable=False)
-    sample_index: Mapped[int] = mapped_column(Integer, nullable=False)
-    stored_path: Mapped[str] = mapped_column(Text, nullable=False)
-    start_sec: Mapped[float] = mapped_column(Double, nullable=False)
-    end_sec: Mapped[float] = mapped_column(Double, nullable=False)
-    duration_sec: Mapped[float] = mapped_column(Double, nullable=False)
-    file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    person_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("persons.id", ondelete="SET NULL"),
-        nullable=True,
-    )
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, server_default=func.now())
-
-    file: Mapped["File"] = relationship("File", lazy="select")
-    person: Mapped["Person | None"] = relationship("Person", back_populates="samples", lazy="select")
-
-
 class Setting(Base):
     __tablename__ = "settings"
 
@@ -246,130 +174,6 @@ class Setting(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMPTZ, nullable=False, server_default=func.now(), onupdate=func.now()
     )
-
-
-class Segment(Base):
-    __tablename__ = "segments"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    file_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("files.id", ondelete="CASCADE"), nullable=False
-    )
-    position: Mapped[int] = mapped_column(Integer, nullable=False)
-    start_sec: Mapped[float] = mapped_column(Double, nullable=False)
-    end_sec: Mapped[float] = mapped_column(Double, nullable=False)
-    text: Mapped[str] = mapped_column(Text, nullable=False)
-    word_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    language: Mapped[str | None] = mapped_column(Text, nullable=True)
-    speaker: Mapped[str | None] = mapped_column(Text, nullable=True)
-    person_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("persons.id", ondelete="SET NULL"), nullable=True
-    )
-    avg_logprob: Mapped[float | None] = mapped_column(Double, nullable=True)
-    no_speech_prob: Mapped[float | None] = mapped_column(Double, nullable=True)
-    compression_ratio: Mapped[float | None] = mapped_column(Double, nullable=True)
-    text_raw: Mapped[str | None] = mapped_column(Text, nullable=True)
-    words: Mapped[list | None] = mapped_column(JSONB, nullable=True)
-    human_text: Mapped[str | None] = mapped_column(Text, nullable=True)
-    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
-    reviewed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
-    reviewed_at: Mapped[datetime | None] = mapped_column(TIMESTAMPTZ, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        TIMESTAMPTZ, nullable=False, server_default=func.now(), onupdate=func.now()
-    )
-
-    file: Mapped["File"] = relationship("File", back_populates="segments")
-    person: Mapped["Person | None"] = relationship("Person", lazy="select")
-
-
-class TagDefinition(Base):
-    __tablename__ = "tag_definitions"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    namespace: Mapped[str] = mapped_column(Text, nullable=False)
-    key: Mapped[str] = mapped_column(Text, nullable=False)
-    label: Mapped[str] = mapped_column(Text, nullable=False)
-    description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    color: Mapped[str | None] = mapped_column(Text, nullable=True)
-    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, server_default=func.now())
-
-
-class FileAnnotation(Base):
-    __tablename__ = "file_annotations"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    file_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("files.id", ondelete="CASCADE"), nullable=False
-    )
-    tag_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tag_definitions.id", ondelete="SET NULL"), nullable=True
-    )
-    tag_value: Mapped[str | None] = mapped_column(Text, nullable=True)
-    key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    value: Mapped[str | None] = mapped_column(Text, nullable=True)
-    attributes: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    source: Mapped[str] = mapped_column(Text, nullable=False, default="human", server_default="human")
-    confidence: Mapped[float | None] = mapped_column(Double, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        TIMESTAMPTZ, nullable=False, server_default=func.now(), onupdate=func.now()
-    )
-
-
-class SegmentAnnotation(Base):
-    __tablename__ = "segment_annotations"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    segment_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("segments.id", ondelete="CASCADE"), nullable=False
-    )
-    file_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("files.id", ondelete="CASCADE"), nullable=False
-    )
-    tag_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tag_definitions.id", ondelete="SET NULL"), nullable=True
-    )
-    tag_value: Mapped[str | None] = mapped_column(Text, nullable=True)
-    key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    value: Mapped[str | None] = mapped_column(Text, nullable=True)
-    attributes: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    char_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    char_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    source: Mapped[str] = mapped_column(Text, nullable=False, default="human", server_default="human")
-    confidence: Mapped[float | None] = mapped_column(Double, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        TIMESTAMPTZ, nullable=False, server_default=func.now(), onupdate=func.now()
-    )
-
-
-class Collection(Base):
-    __tablename__ = "collections"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    name: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
-    description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    attributes: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        TIMESTAMPTZ, nullable=False, server_default=func.now(), onupdate=func.now()
-    )
-
-
-class CollectionFile(Base):
-    __tablename__ = "collection_files"
-
-    collection_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("collections.id", ondelete="CASCADE"), primary_key=True
-    )
-    file_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("files.id", ondelete="CASCADE"), primary_key=True
-    )
-    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    added_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, server_default=func.now())
 
 
 # ---------------------------------------------------------------------------
@@ -383,21 +187,17 @@ class QueueCreate(BaseModel):
     language: str | None = None
     quality: str | None = None
     no_diarize: bool | None = None
-    dual_lang: str | None = None
     model: str | None = None
     diarize_method: str | None = None
-    post_action: PostAction = PostAction.none
 
 
 class QueueUpdate(BaseModel):
     status: QueueStatus | None = None
     priority: int | None = None
-    post_action: PostAction | None = None
     chain_after_id: uuid.UUID | None = None
     language: str | None = None
     quality: str | None = None
     no_diarize: bool | None = None
-    dual_lang: str | None = None
     model: str | None = None
     diarize_method: str | None = None
 
@@ -419,12 +219,10 @@ class QueueResponse(BaseModel):
     name: str
     status: QueueStatus
     priority: int
-    post_action: PostAction
     chain_after_id: uuid.UUID | None
     language: str | None
     quality: str | None
     no_diarize: bool | None
-    dual_lang: str | None
     model: str | None
     diarize_method: str | None
     created_at: datetime
@@ -457,7 +255,6 @@ class FileResponse(BaseModel):
     language: str | None
     quality: str | None
     no_diarize: bool | None
-    dual_lang: str | None
     model: str | None
     diarize_method: str | None
     status: FileStatus
@@ -529,7 +326,11 @@ class QueueSummary(BaseModel):
     archived: int = 0
 
 
-class HealthResponse(BaseModel):
+class LivenessResponse(BaseModel):
+    status: str = "ok"
+
+
+class AdminStatusResponse(BaseModel):
     daemon_status: str
     models_loaded: bool
     current_file_id: str | None
@@ -564,178 +365,9 @@ class SettingResponse(BaseModel):
     updated_at: datetime
 
 
-class ShutdownRequest(BaseModel):
-    cancel: bool = False
-
-
-class ShutdownResponse(BaseModel):
-    status: str
-    message: str
-
-
-# ---------------------------------------------------------------------------
-# Speaker / Person schemas
-# ---------------------------------------------------------------------------
-
-
-class PersonCreate(BaseModel):
-    name: str
-    notes: str | None = None
-
-
-class PersonUpdate(BaseModel):
-    name: str | None = None
-    notes: str | None = None
-
-
-class PersonResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    name: str
-    external_id: str | None
-    notes: str | None
-    created_at: datetime
-    updated_at: datetime
-
-
-class SpeakerSampleResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    file_id: uuid.UUID
-    speaker_label: str
-    sample_index: int
-    start_sec: float
-    end_sec: float
-    duration_sec: float
-    file_size_bytes: int
-    person_id: uuid.UUID | None
-    created_at: datetime
-
-
-class SpeakerWithSamples(BaseModel):
-    speaker_label: str
-    samples: list[SpeakerSampleResponse]
-    person: PersonResponse | None = None
-
-
-class FileSpeakersResponse(BaseModel):
-    file_id: uuid.UUID
-    speakers: list[SpeakerWithSamples]
-
-
-class PersonWithSamplesResponse(PersonResponse):
-    samples: list[SpeakerSampleResponse] = Field(default_factory=list)
-
-
-class AssignPersonRequest(BaseModel):
-    person_id: uuid.UUID
-
-
-# ---------------------------------------------------------------------------
-# Segment schemas
-# ---------------------------------------------------------------------------
-
-
-class SegmentResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    file_id: uuid.UUID
-    position: int
-    start_sec: float
-    end_sec: float
-    text: str
-    word_count: int
-    language: str | None
-    speaker: str | None
-    person_id: uuid.UUID | None
-    avg_logprob: float | None
-    no_speech_prob: float | None
-    compression_ratio: float | None
-    text_raw: str | None = None
-    # [{"w", "start", "end", "conf"}]; returned only with ?words=true
-    words: list[dict] | None = None
-    human_text: str | None
-    notes: str | None
-    reviewed: bool
-    reviewed_at: datetime | None
-    created_at: datetime
-    updated_at: datetime
-
-
-class SegmentUpdate(BaseModel):
-    human_text: str | None = None
-    notes: str | None = None
-    reviewed: bool | None = None
-    person_id: uuid.UUID | None = None
-
-
-class TagDefinitionResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    namespace: str
-    key: str
-    label: str
-    description: str | None
-    color: str | None
-    sort_order: int
-    is_active: bool
-    created_at: datetime
-
-
-class FileAnnotationResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    file_id: uuid.UUID
-    tag_id: uuid.UUID | None
-    tag_value: str | None
-    key: str | None
-    value: str | None
-    attributes: dict[str, Any] | None
-    source: str
-    confidence: float | None
-    created_at: datetime
-    updated_at: datetime
-
-
-class SegmentAnnotationResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    segment_id: uuid.UUID
-    file_id: uuid.UUID
-    tag_id: uuid.UUID | None
-    tag_value: str | None
-    key: str | None
-    value: str | None
-    attributes: dict[str, Any] | None
-    char_start: int | None
-    char_end: int | None
-    source: str
-    confidence: float | None
-    created_at: datetime
-    updated_at: datetime
-
-
-class CollectionResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    name: str
-    description: str | None
-    attributes: dict[str, Any] | None
-    created_at: datetime
-    updated_at: datetime
-
-
 class SettingUpdate(BaseModel):
     value: str
 
 
 # Rebuild models that have forward references
 QueueWithFilesResponse.model_rebuild()
-PersonWithSamplesResponse.model_rebuild()

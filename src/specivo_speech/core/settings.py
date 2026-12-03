@@ -30,8 +30,6 @@ from typing import Annotated, Any
 from pydantic import BeforeValidator, Field, computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# The documented development key. Accepted only with ENVIRONMENT=development.
-DEFAULT_API_KEY = "dev-api-key"
 # The development database password of the compose files and the tests. Refused, like
 # an empty password, outside ENVIRONMENT=development.
 DEV_DATABASE_PASSWORD = "devpassword"
@@ -72,8 +70,7 @@ class DatabaseSettings(BaseSettings):
 
     model_config = _COMMON
 
-    # "development" allows the development defaults (database password, API key);
-    # anything else refuses them.
+    # "development" allows the development database password; anything else refuses it.
     environment: str = Field(default="production", alias="ENVIRONMENT")
     postgres_user: str = Field(default="transcribe", alias="POSTGRES_USER")
     postgres_password: str = Field(default="", alias="POSTGRES_PASSWORD")
@@ -118,23 +115,15 @@ class Settings(DatabaseSettings):
 
     model_config = _COMMON
 
-    # Legacy shared key with every scope; real clients get keys from `specivo-speech keys`.
-    # Unset or empty: no legacy key. DEFAULT_API_KEY is accepted only in development.
-    api_key: str = Field(default="", alias="API_KEY")
     max_upload_bytes: int = Field(default=2 * 1024 * 1024 * 1024, alias="MAX_UPLOAD_BYTES")  # 2 GB
-    web_ui_enabled: bool = Field(default=True, alias="WEB_UI_ENABLED")
     # Apply pending schema migrations at start (store.migrate). Turn off when a
     # deployment runs `specivo-speech migrate` as a separate step.
     migrate_on_start: bool = Field(default=True, alias="MIGRATE_ON_START")
-    # Power the host off (POST /admin/shutdown, queue post_action shutdown*): right on a
-    # rented GPU VM, wrong on a shared server. The daemon reads the same variable.
-    machine_control_enabled: bool = Field(default=True, alias="MACHINE_CONTROL_ENABLED")
 
-    # Read from UPLOAD_DIR, TRANSCRIPT_DIR and SAMPLES_DIR (field names). The daemon reads
-    # UPLOADS_DIR and TRANSCRIPTS_DIR (see DaemonSettings).
+    # Read from UPLOAD_DIR and TRANSCRIPT_DIR (field names). The daemon reads UPLOADS_DIR
+    # and TRANSCRIPTS_DIR (see DaemonSettings).
     upload_dir: str = "/data/uploads"
     transcript_dir: str = "/data/transcripts"
-    samples_dir: str = "/data/samples"
 
 
 @lru_cache
@@ -215,7 +204,6 @@ class DaemonSettings(EngineSettings, DatabaseSettings):
     diarize_device: str | None = Field(default=None, alias="DIARIZE_DEVICE")
     uploads_dir: str = Field(default="/data/uploads", alias="UPLOADS_DIR")
     transcripts_dir: str = Field(default="/data/transcripts", alias="TRANSCRIPTS_DIR")
-    samples_dir: str = Field(default="/data/samples", alias="SAMPLES_DIR")
     # Unset: the registry's default model.
     default_model: str | None = Field(default=None, alias="DEFAULT_MODEL")
     # Load the default model at start (true) or with the first file (false).
@@ -223,7 +211,6 @@ class DaemonSettings(EngineSettings, DatabaseSettings):
     # Release the model after this many idle seconds; 0 keeps it loaded.
     model_idle_unload_secs: float = Field(default=0.0, alias="MODEL_IDLE_UNLOAD_SECS")
     migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")
-    machine_control_enabled: EnvFlag = Field(default=True, alias="MACHINE_CONTROL_ENABLED")
     # File claims and retries (see queue.claims.RecoveryConfig).
     claim_heartbeat_secs: int = Field(default=30, alias="CLAIM_HEARTBEAT_SECS")
     stale_claim_secs: int = Field(default=300, alias="STALE_CLAIM_SECS")

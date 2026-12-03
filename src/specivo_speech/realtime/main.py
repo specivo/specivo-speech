@@ -24,14 +24,14 @@ from email.parser import BytesParser
 from email.policy import HTTP
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from specivo_speech.api.auth import authenticate
 from specivo_speech.api.database import AsyncSessionLocal
-from specivo_speech.core.settings import RealtimeSettings, Settings, get_realtime_settings, get_settings
+from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
 from specivo_speech.realtime import audio
 from specivo_speech.realtime.service import (
     Busy,
@@ -203,7 +203,6 @@ def create_app(
     @app.post(RECOGNIZE_PATH)
     async def recognize(
         request: Request,
-        settings: Settings = Depends(get_settings),
         model: str | None = Query(default=None),
         language: str | None = Query(default=None),
         words: bool = Query(default=False),
@@ -217,7 +216,7 @@ def create_app(
         request.state.timings = timings  # read by the failure log line
 
         async with request.app.state.session_factory() as db:
-            await _authorize(request, settings, db)
+            await _authorize(request, db)
 
         svc: RecognizeService | None = request.app.state.service
         if svc is None or not svc.ready:
@@ -311,10 +310,10 @@ def create_app(
     return app
 
 
-async def _authorize(request: Request, settings: Settings, db: AsyncSession) -> None:
+async def _authorize(request: Request, db: AsyncSession) -> None:
     header = request.headers.get("authorization", "")
     token = header[7:].strip() if header.lower().startswith("bearer ") else None
-    principal = await authenticate(token, settings, db)
+    principal = await authenticate(token, db)
     if principal is None:
         raise RecognizeError(401, "unauthorized", "invalid or missing API key", {"WWW-Authenticate": "Bearer"})
     if not principal.allows("recognize"):

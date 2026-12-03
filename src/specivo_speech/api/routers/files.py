@@ -74,7 +74,6 @@ async def upload_file(
     language: str | None = Form(default=None),
     quality: str | None = Form(default=None),
     no_diarize: bool | None = Form(default=None),
-    dual_lang: str | None = Form(default=None),
     model: str | None = Form(default=None),
     diarize_method: str | None = Form(default=None),
     recording_datetime: str | None = Form(default=None),
@@ -130,17 +129,13 @@ async def upload_file(
     reopened = reopen_if_completed(queue)
     position = await _next_position(db, queue.id)
 
-    # Parse recording_datetime from form field or fallback to filename
+    # The recording time, when the client sends one (ISO 8601); ignored when unparsable.
     rec_dt = None
     if recording_datetime:
         try:
             rec_dt = datetime.fromisoformat(recording_datetime)
         except (ValueError, TypeError):
             pass
-    if rec_dt is None:
-        from specivo_speech.transcript.builder import parse_recording_datetime
-
-        rec_dt = parse_recording_datetime(original_name)
 
     db_file = File(
         id=file_id,
@@ -151,7 +146,6 @@ async def upload_file(
         language=language,
         quality=quality,
         no_diarize=no_diarize,
-        dual_lang=dual_lang,
         model=model,
         diarize_method=diarize_method,
         position=position,
@@ -216,8 +210,6 @@ async def get_file(
             response.quality = queue.quality
         if response.no_diarize is None:
             response.no_diarize = queue.no_diarize
-        if response.dual_lang is None:
-            response.dual_lang = queue.dual_lang
         if response.model is None:
             response.model = queue.model
         if response.diarize_method is None:
@@ -288,7 +280,6 @@ async def get_transcript(
     file_id: uuid.UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
     format: str = Query(default="json", pattern="^(json|md)$"),
-    v: int | None = Query(default=None, ge=1, le=2, description="Transcript format version; default: as stored"),
     words: bool = Query(default=True, description="Include word timings (JSON only)"),
 ) -> Response:
     result = await db.execute(select(File).where(File.id == file_id))
@@ -338,14 +329,10 @@ async def get_transcript(
 
     # Default: serve as JSON
     if transcript_path.suffix == ".json":
-        if v is not None or not words:
-            from specivo_speech.transcript.builder import to_v1, without_words
+        if not words:
+            from specivo_speech.transcript.builder import without_words
 
-            data = json.loads(content)
-            if v == 1:
-                data = to_v1(data)
-            if not words:
-                data = without_words(data)
+            data = without_words(json.loads(content))
             content = json.dumps(data, ensure_ascii=False).encode("utf-8")
         return Response(
             content=content,
@@ -381,7 +368,6 @@ async def get_file_logs(
 async def delete_file(
     file_id: uuid.UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
-    settings: Annotated[Settings, Depends(get_settings)],
 ) -> None:
     result = await db.execute(select(File).where(File.id == file_id))
     db_file = result.scalar_one_or_none()
@@ -395,4 +381,4 @@ async def delete_file(
     await db.commit()
 
     # Clean up disk files after DB commit succeeds
-    remove_file_artifacts(file_id, stored_path, transcript_path, settings.samples_dir)
+    remove_file_artifacts(stored_path, transcript_path)

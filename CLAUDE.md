@@ -38,6 +38,7 @@ make test-db-up               # test PostgreSQL on localhost:5455 (tmpfs, projec
 make test                     # the whole suite; ARGS="tests/test_x.py" for a part
 make test-db-down
 make dev-up / dev-down        # dev stack (project specivo-speech-dev); PROFILES="--profile realtime --profile daemon"
+make dev-key                  # an admin key for the dev stack (keys are only made with `specivo-speech keys`)
 make complexity               # cognitive complexity of the whole package (complexipy)
 make complexity-diff          # structure check of this change against the release branch
 make trivy-fs                 # Trivy: lockfile, Dockerfile, secrets

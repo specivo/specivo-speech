@@ -1,13 +1,13 @@
 # Local development stack: make dev-up / dev-down (compose project specivo-speech-dev).
 #
 #   PostgreSQL   localhost:5454
-#   API          http://localhost:8037   (ENVIRONMENT=development: the key dev-api-key works)
+#   API          http://localhost:8037   (a key: make dev-key)
 #   realtime     http://localhost:8038   (profile realtime: make dev-up PROFILES="--profile realtime")
 #   daemon       no port                 (profile daemon, CPU engines incl. WhisperX)
 #
 # PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
 x-db-env: &db-env
-  # Development defaults (database password, API key) are accepted only here.
+  # The development database password is accepted only here.
   ENVIRONMENT: development
   POSTGRES_USER: ${POSTGRES_USER:-transcribe}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpassword}
@@ -39,12 +39,10 @@ services:
     command: ["specivo-speech", "api"]
     environment:
       <<: *db-env
-      API_KEY: ${API_KEY:-dev-api-key}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
     volumes:
       - uploads:/data/uploads
       - transcripts:/data/transcripts
-      - samples:/data/samples
     ports:
       - "127.0.0.1:${DEV_HTTP_PORT:-8037}:8000"
     depends_on:
@@ -81,11 +79,9 @@ services:
       HF_TOKEN: ${HF_TOKEN:-}
       DEFAULT_MODEL: ${DEFAULT_MODEL:-}
       TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-}
-      MACHINE_CONTROL_ENABLED: "false"
     volumes:
       - uploads:/data/uploads
       - transcripts:/data/transcripts
-      - samples:/data/samples
       - huggingface:/home/app/.cache/huggingface
       - gigaam:/home/app/.cache/gigaam
     depends_on:
@@ -95,6 +91,5 @@ volumes:
   postgres_data:
   uploads:
   transcripts:
-  samples:
   huggingface:
   gigaam:

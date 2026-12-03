@@ -2,17 +2,14 @@
 
 import json
 import logging
-import os
 import threading
 import time
 from pathlib import Path
 
 import psycopg2
 import psycopg2.extensions
-import psycopg2.extras
 
-from specivo_speech.core.errors import PermanentFileError, SourceMissing
-from specivo_speech.core.settings import load_daemon_settings, load_engine_settings
+from specivo_speech.core.errors import SourceMissing
 from specivo_speech.queue import claims
 from specivo_speech.registry import model_registry as reg
 from specivo_speech.store import db
@@ -39,16 +36,13 @@ SELECT
     f.language    AS f_language,
     f.quality     AS f_quality,
     f.no_diarize  AS f_no_diarize,
-    f.dual_lang   AS f_dual_lang,
     q.language    AS q_language,
     q.quality     AS q_quality,
     q.no_diarize  AS q_no_diarize,
-    q.dual_lang   AS q_dual_lang,
     f.model          AS f_model,
     f.diarize_method AS f_diarize_method,
     q.model          AS q_model,
-    q.diarize_method AS q_diarize_method,
-    q.post_action AS q_post_action
+    q.diarize_method AS q_diarize_method
 FROM files f
 JOIN queues q ON f.queue_id = q.id
 WHERE f.status = 'pending'
@@ -221,14 +215,6 @@ def _resolve_no_diarize(
     return False
 
 
-def _resolve_dual_lang(
-    f_dual_lang: str | None,
-    q_dual_lang: str | None,
-) -> str | None:
-    """Return effective dual_lang spec (e.g. 'th,en') or None for single-lang mode."""
-    return f_dual_lang or q_dual_lang or None
-
-
 def _resolve_model_ids(
     f_model: str | None,
     q_model: str | None,
@@ -279,7 +265,7 @@ def _resolve_diarize_method(
 
 
 # ---------------------------------------------------------------------------
-# Queue completion and post-actions
+# Queue completion
 # ---------------------------------------------------------------------------
 
 
@@ -297,7 +283,6 @@ def _check_queue_complete(
 def _mark_queue_completed(
     conn: psycopg2.extensions.connection,
     queue_id: str,
-    post_action: str,
 ) -> bool:
     """Mark the queue completed unless a file is still to do. Returns True when marked.
 
@@ -319,152 +304,22 @@ def _mark_queue_completed(
     conn.commit()
     if not marked:
         return False
-    _log_event(conn, "queue_complete", queue_id=queue_id, data={"post_action": post_action})
-    log.info("Queue %s marked completed (post_action=%s)", queue_id, post_action)
+    _log_event(conn, "queue_complete", queue_id=queue_id)
+    log.info("Queue %s marked completed", queue_id)
     return True
-
-
-def machine_control_enabled() -> bool:
-    """MACHINE_CONTROL_ENABLED (default true): may this daemon power off its host?
-
-    Right on a rented GPU VM that should stop costing money when its queue is done;
-    wrong on a shared server, where the CPU profile turns it off. Read on every use so
-    a test (or an operator restarting with a new environment) sees the current value.
-    """
-    return load_daemon_settings().machine_control_enabled
-
-
-def _shutdown_host(delay_secs: int) -> None:
-    """Schedule a power-off of the host through shutdown(8), in whole minutes."""
-    delay_min = max(1, delay_secs // 60)
-    os.system(f"shutdown -h +{delay_min}")
-
-
-def _execute_post_action(
-    conn: psycopg2.extensions.connection,
-    queue_id: str,
-    post_action: str,
-) -> bool:
-    """Run the queue's post-action. Returns True when a host shutdown was scheduled."""
-    if post_action == "none":
-        return False
-
-    if post_action in ("shutdown", "shutdown_delete") and not machine_control_enabled():
-        log.warning("Post-action %s of queue %s ignored: MACHINE_CONTROL_ENABLED is false", post_action, queue_id)
-        _log_event(
-            conn,
-            "post_action_ignored",
-            level="warning",
-            queue_id=queue_id,
-            data={"action": post_action, "reason": "machine control disabled"},
-        )
-        return False
-
-    shutdown_delay = int(_get_setting(conn, "shutdown_delay_secs") or "60")
-    _log_event(
-        conn,
-        "post_action",
-        queue_id=queue_id,
-        data={"action": post_action, "delay_secs": shutdown_delay},
-    )
-
-    if post_action in ("shutdown", "shutdown_delete"):
-        _update_setting(conn, "daemon_status", "shutting_down")
-        log.info("Post-action: %s — scheduling shutdown in %ds", post_action, shutdown_delay)
-        _shutdown_host(shutdown_delay)
-        return True
-    return False
 
 
 def _complete_queue_if_done(
     conn: psycopg2.extensions.connection,
     queue_id: str,
-    post_action: str | None = None,
 ) -> bool:
-    """Mark the queue completed when no file is left to do; run its post-action.
+    """Mark the queue completed when no file is left to do. Returns True when marked.
 
-    A file waiting for a retry is ``pending``, so it keeps its queue open. Returns
-    True when the post-action scheduled a host shutdown.
+    A file waiting for a retry is ``pending``, so it keeps its queue open.
     """
     if not _check_queue_complete(conn, queue_id):
         return False
-    if post_action is None:
-        with conn.cursor() as cur:
-            cur.execute("SELECT post_action::text AS post_action FROM queues WHERE id = %s", (queue_id,))
-            row = cur.fetchone()
-        conn.commit()
-        if row is None:
-            return False
-        post_action = row["post_action"]
-    if not _mark_queue_completed(conn, queue_id, post_action):
-        return False
-    return _execute_post_action(conn, queue_id, post_action)
-
-
-# ---------------------------------------------------------------------------
-# Segment ingestion
-# ---------------------------------------------------------------------------
-
-
-def _ingest_segments(
-    conn: psycopg2.extensions.connection,
-    file_id: str,
-    transcript: dict,
-) -> int:
-    """Insert transcript segments into the segments table. Returns count."""
-    segments = transcript.get("segments", [])
-    if not segments:
-        return 0
-
-    meta = transcript.get("meta", {})
-    detected_language = meta.get("detected_language")
-
-    rows = []
-    for seg in segments:
-        position = seg.get("id", 0)
-        text = seg.get("text", "").strip()
-        rows.append(
-            (
-                file_id,
-                position,
-                seg.get("start", 0.0),
-                seg.get("end", 0.0),
-                text,
-                seg.get("word_count", len(text.split()) if text else 0),
-                seg.get("language", detected_language),
-                seg.get("speaker"),
-                seg.get("avg_logprob"),
-                seg.get("no_speech_prob"),
-                seg.get("compression_ratio"),
-                seg.get("text_raw"),
-                psycopg2.extras.Json(seg["words"]) if seg.get("words") else None,
-            )
-        )
-
-    # execute_values sends one INSERT per 100 rows: keep them in one transaction.
-    with db.transaction(conn), conn.cursor() as cur:
-        psycopg2.extras.execute_values(
-            cur,
-            """
-            INSERT INTO segments
-                (file_id, position, start_sec, end_sec, text, word_count,
-                 language, speaker, avg_logprob, no_speech_prob, compression_ratio,
-                 text_raw, words)
-            VALUES %s
-            ON CONFLICT (file_id, position) DO UPDATE SET
-                start_sec = EXCLUDED.start_sec,
-                end_sec = EXCLUDED.end_sec,
-                text = EXCLUDED.text,
-                word_count = EXCLUDED.word_count,
-                speaker = EXCLUDED.speaker,
-                text_raw = EXCLUDED.text_raw,
-                words = EXCLUDED.words,
-                updated_at = NOW()
-            """,
-            rows,
-            template="(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        )
-    return len(rows)
+    return _mark_queue_completed(conn, queue_id)
 
 
 # ---------------------------------------------------------------------------
@@ -492,17 +347,6 @@ def _cleanup_uploaded_file(
 # ---------------------------------------------------------------------------
 # Single-file processing
 # ---------------------------------------------------------------------------
-
-
-def _get_queue_name(
-    conn: psycopg2.extensions.connection,
-    queue_id: str,
-) -> str | None:
-    """Look up queue name by ID."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT name FROM queues WHERE id = %s", (queue_id,))
-        row = cur.fetchone()
-    return row["name"] if row else None
 
 
 def _get_recording_datetime(
@@ -607,16 +451,13 @@ def _process_single(
     )
 
     # Build JSON transcript
-    queue_name = _get_queue_name(conn, queue_id)
     recording_dt = _get_recording_datetime(conn, file_id)
 
     transcript = build_transcript_json(
         raw=raw,
         file_id=file_id,
         original_name=file_row["original_name"],
-        queue_name=queue_name,
         language=language,
-        dual_lang=None,
         no_diarize=(diarize_method == "none"),
         device=manager._device,
         transcribe_secs=transcribe_secs,
@@ -631,13 +472,6 @@ def _process_single(
     dest_path = transcripts_dir / f"{file_id}.json"
     dest_path.write_text(json.dumps(transcript, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Ingest segments into database
-    try:
-        seg_count = _ingest_segments(conn, file_id, transcript)
-        log.info("Ingested %d segments for file %s", seg_count, file_id)
-    except Exception as exc:
-        log.warning("Segment ingestion failed for %s: %s", file_id, exc)
-
     _set_file_status(
         conn,
         file_id,
@@ -656,20 +490,6 @@ def _process_single(
             "transcribe_secs": round(transcribe_secs, 1),
         },
     )
-
-    # Extract speaker samples (before source file is deleted)
-    if diarize_method != "none":
-        extract_enabled = (_get_setting(conn, "extract_speaker_samples") or "true").lower() == "true"
-        if extract_enabled:
-            try:
-                from specivo_speech.workers.samples import extract_speaker_samples, select_speaker_samples
-
-                samples_dir = Path(load_daemon_settings().samples_dir)
-                sample_ranges = select_speaker_samples(transcript)
-                if sample_ranges:
-                    extract_speaker_samples(conn, filepath, samples_dir, file_id, sample_ranges)
-            except Exception as exc:
-                log.warning("Speaker sample extraction failed for %s: %s", file_id, exc)
 
     # Delete uploaded media file to free disk space
     _cleanup_uploaded_file(conn, filepath, file_id)
@@ -680,177 +500,6 @@ def _process_single(
         transcribe_secs,
         model_id,
         language,
-    )
-
-
-def _process_dual(
-    conn: psycopg2.extensions.connection,
-    file_row: dict,
-    dual_lang_spec: str,
-    manager,
-    transcripts_dir: Path,
-    uploads_dir: Path,
-) -> None:
-    """Process one file in dual-language mode (whisperx-only)."""
-    from specivo_speech.engines.whisperx_script import get_duration_seconds, transcribe_file_dual_raw
-    from specivo_speech.transcript.builder import build_transcript_json
-
-    file_id = str(file_row["id"])
-    queue_id = str(file_row["queue_id"])
-    stored_path = file_row["stored_path"]
-
-    filepath = _source_path(stored_path, uploads_dir)
-
-    # Parse dual_lang spec, e.g. "th,en"
-    parts = [p.strip() for p in dual_lang_spec.split(",") if p.strip()]
-    if len(parts) != 2:
-        raise PermanentFileError(f"dual_lang must be 'L1,L2', got: {dual_lang_spec!r}")
-    lang1, lang2 = parts
-
-    # Dual-language mode is whisperx-only: resolve + load the model, then borrow
-    # its alignment models and diarization pipeline for the two-pass path.
-    model_id = _resolve_model(
-        conn,
-        file_row["f_model"],
-        file_row["q_model"],
-        file_row["f_quality"],
-        file_row["q_quality"],
-    )
-    spec = manager.ensure(model_id)
-    _set_models_loaded(conn, manager)
-    if spec.engine != "whisperx":
-        raise PermanentFileError(f"dual-language mode requires a whisperx model, got '{model_id}'")
-    engine = manager.current_engine()  # WhisperXEngine
-
-    no_diarize = _resolve_no_diarize(file_row["f_no_diarize"], file_row["q_no_diarize"])
-    effective_pipeline = None if no_diarize else engine.diarize_pipeline
-
-    align_data_lang1 = engine.align_models.get(lang1)
-    align_data_lang2 = engine.align_models.get(lang2)
-
-    threads = load_engine_settings().whisper_threads
-
-    # Get duration (started_at was set when the file was claimed)
-    duration = get_duration_seconds(filepath)
-    _set_file_status(conn, file_id, "converting", duration_secs=duration)
-    _log_event(
-        conn,
-        "file_start",
-        file_id=file_id,
-        queue_id=queue_id,
-        data={
-            "filename": file_row["original_name"],
-            "model": model_id,
-            "dual_lang": dual_lang_spec,
-            "duration_secs": duration,
-        },
-    )
-
-    _set_file_status(conn, file_id, "transcribing")
-    _log_event(
-        conn,
-        "transcribe_start",
-        file_id=file_id,
-        queue_id=queue_id,
-        data={"model": model_id, "dual_lang": dual_lang_spec, "no_diarize": no_diarize},
-    )
-
-    t0 = time.monotonic()
-    raw = transcribe_file_dual_raw(
-        filepath=filepath,
-        model_name=reg.whisper_model_name(spec),
-        align_data_lang1=align_data_lang1,
-        align_data_lang2=align_data_lang2,
-        diarize_pipeline=effective_pipeline,
-        lang1=lang1,
-        lang2=lang2,
-        device=manager._device,
-        compute_type=manager._compute_type,
-        threads=threads,
-    )
-    transcribe_secs = time.monotonic() - t0
-
-    _log_event(
-        conn,
-        "transcribe_done",
-        file_id=file_id,
-        queue_id=queue_id,
-        data={"transcribe_secs": round(transcribe_secs, 1)},
-    )
-
-    # Build JSON transcript
-    queue_name = _get_queue_name(conn, queue_id)
-    recording_dt = _get_recording_datetime(conn, file_id)
-
-    transcript = build_transcript_json(
-        raw=raw,
-        file_id=file_id,
-        original_name=file_row["original_name"],
-        queue_name=queue_name,
-        language=lang1,
-        dual_lang=dual_lang_spec,
-        no_diarize=no_diarize,
-        device=manager._device,
-        transcribe_secs=transcribe_secs,
-        recording_datetime=recording_dt,
-        compute_type=manager._compute_type,
-        model_id=model_id,
-        diarize_method=("none" if no_diarize else "pyannote"),
-    )
-
-    # Write JSON to transcripts dir
-    transcripts_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = transcripts_dir / f"{file_id}.json"
-    dest_path.write_text(json.dumps(transcript, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    # Ingest segments into database
-    try:
-        seg_count = _ingest_segments(conn, file_id, transcript)
-        log.info("Ingested %d segments for file %s", seg_count, file_id)
-    except Exception as exc:
-        log.warning("Segment ingestion failed for %s: %s", file_id, exc)
-
-    _set_file_status(
-        conn,
-        file_id,
-        "completed",
-        transcript_path=str(dest_path),
-        transcribe_secs=transcribe_secs,
-        completed_at="NOW()",
-    )
-    _log_event(
-        conn,
-        "file_complete",
-        file_id=file_id,
-        queue_id=queue_id,
-        data={
-            "transcript_path": str(dest_path),
-            "transcribe_secs": round(transcribe_secs, 1),
-        },
-    )
-
-    # Extract speaker samples (before source file is deleted)
-    if not no_diarize:
-        extract_enabled = (_get_setting(conn, "extract_speaker_samples") or "true").lower() == "true"
-        if extract_enabled:
-            try:
-                from specivo_speech.workers.samples import extract_speaker_samples, select_speaker_samples
-
-                samples_dir = Path(load_daemon_settings().samples_dir)
-                sample_ranges = select_speaker_samples(transcript)
-                if sample_ranges:
-                    extract_speaker_samples(conn, filepath, samples_dir, file_id, sample_ranges)
-            except Exception as exc:
-                log.warning("Speaker sample extraction failed for %s: %s", file_id, exc)
-
-    # Delete uploaded media file to free disk space
-    _cleanup_uploaded_file(conn, filepath, file_id)
-
-    log.info(
-        "File %s (dual %s) completed in %.1fs",
-        file_row["original_name"],
-        dual_lang_spec,
-        transcribe_secs,
     )
 
 
@@ -885,29 +534,6 @@ def _maybe_cleanup_logs(conn: psycopg2.extensions.connection) -> None:
 # ---------------------------------------------------------------------------
 # Main worker loop
 # ---------------------------------------------------------------------------
-
-
-def _handle_remote_shutdown(conn, shutdown_flag: threading.Event) -> bool:
-    """Act on ``daemon_status = shutdown_requested`` (set by POST /admin/shutdown).
-
-    Returns True when the loop should stop. With machine control off the request is
-    ignored, logged, and the status is put back, even if an older API wrote it.
-    """
-    if _get_setting(conn, "daemon_status") != "shutdown_requested":
-        return False
-    if not machine_control_enabled():
-        log.warning("Remote shutdown request ignored: MACHINE_CONTROL_ENABLED is false")
-        _update_setting(conn, "daemon_status", "idle")
-        _log_event(
-            conn, "shutdown_ignored", level="warning", data={"source": "api", "reason": "machine control disabled"}
-        )
-        return False
-    log.info("Remote shutdown requested — finishing up")
-    _update_setting(conn, "daemon_status", "shutting_down")
-    _log_event(conn, "shutdown_requested", data={"source": "api"})
-    _shutdown_host(int(_get_setting(conn, "shutdown_delay_secs") or "60"))
-    shutdown_flag.set()
-    return True
 
 
 def _recover_files(conn, rows: list[dict], reason: str) -> None:
@@ -1151,14 +777,6 @@ def _poll_and_process(
 
     Connection errors propagate to the loop, which reconnects.
     """
-    try:
-        if _handle_remote_shutdown(conn, shutdown_flag):
-            return False
-    except db.CONNECTION_ERRORS:
-        raise
-    except Exception as exc:
-        log.warning("Could not check shutdown setting: %s", exc)
-
     _maybe_cleanup_logs(conn)
 
     file_row = claims.claim_next(conn, NEXT_FILE_SQL, claimant)
@@ -1169,7 +787,6 @@ def _poll_and_process(
 
     file_id = str(file_row["id"])
     queue_id = str(file_row["queue_id"])
-    post_action = file_row.get("q_post_action", "none")
     if file_row.get("queue_reopened"):
         log.info("Queue %s reopened: file %s was added after it completed", queue_id, file_id)
         _log_event(conn, "queue_reopened", queue_id=queue_id, file_id=file_id, data={"source": "daemon"})
@@ -1189,9 +806,7 @@ def _poll_and_process(
 
     # --- Check queue completion ---
     try:
-        if _complete_queue_if_done(conn, queue_id, post_action):
-            # The OS will stop the process; leave the loop before its SIGTERM.
-            shutdown_flag.set()
+        _complete_queue_if_done(conn, queue_id)
     except db.CONNECTION_ERRORS:
         raise
     except Exception as exc:
@@ -1210,20 +825,9 @@ def _process_claimed(
         _update_setting(conn, "current_file_id", file_id)
         log.info("Processing file: %s  (id=%s queue=%s)", file_row["original_name"], file_id, queue_id)
 
-        dual_lang_spec = _resolve_dual_lang(file_row["f_dual_lang"], file_row["q_dual_lang"])
-        if dual_lang_spec:
-            _process_dual(
-                conn=conn,
-                file_row=file_row,
-                dual_lang_spec=dual_lang_spec,
-                manager=manager,
-                transcripts_dir=transcripts_dir,
-                uploads_dir=uploads_dir,
-            )
-        else:
-            _process_single(
-                conn=conn, file_row=file_row, manager=manager, transcripts_dir=transcripts_dir, uploads_dir=uploads_dir
-            )
+        _process_single(
+            conn=conn, file_row=file_row, manager=manager, transcripts_dir=transcripts_dir, uploads_dir=uploads_dir
+        )
     except Exception as exc:
         log.exception("Error processing file %s: %s", file_id, exc)
         _record_attempt_failure(conn, file_id, queue_id, exc, recovery)

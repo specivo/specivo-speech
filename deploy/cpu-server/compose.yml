@@ -9,7 +9,6 @@
 #   not a transaction pooler: asyncpg's statement cache and the migration runner need it.
 # - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
 #   CPU weight, so the host's other services keep priority.
-# - Never powers off the host (MACHINE_CONTROL_ENABLED is false for every service).
 # - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
 x-common: &common
   image: ${SPECIVO_SPEECH_IMAGE:-specivo/specivo-speech}:${IMAGE_TAG:?set IMAGE_TAG}
@@ -31,7 +30,6 @@ services:
     command: ["specivo-speech", "api", "--no-access-log"]
     environment:
       MIGRATE_ON_START: "true"
-      MACHINE_CONTROL_ENABLED: "false"
     cpus: 0.5
     mem_limit: 512m
     memswap_limit: 512m
@@ -78,7 +76,6 @@ services:
       DEVICE: cpu
       COMPUTE_TYPE: int8
       DEFAULT_MODEL: gigaam-v4-ctc
-      MACHINE_CONTROL_ENABLED: "false"
     cpus: 1.5
     mem_limit: 2560m
     memswap_limit: 2560m

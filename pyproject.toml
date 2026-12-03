@@ -43,7 +43,6 @@ server = [
     "psutil==6.1.1",
     "httpx==0.28.1",
     "aiofiles==24.1.0",
-    "jinja2==3.1.5",
     "psycopg2-binary==2.9.10",   # migration runner (store/migrate.py), daemon, keys
 ]
 
@@ -204,16 +203,14 @@ extend-immutable-calls = [
 # rules stay on for every other file; remove an entry when its module is split
 # (the work package that rewrites it).
 [tool.ruff.lint.per-file-ignores]
-"src/specivo_speech/api/routers/files.py" = ["C901", "PLR09"]
+"src/specivo_speech/api/routers/files.py" = ["PLR09"]
 "src/specivo_speech/api/routers/logs.py" = ["PLR09"]
-"src/specivo_speech/api/routers/segments.py" = ["PLR09"]
-"src/specivo_speech/api/routers/speakers.py" = ["B904", "PLR09"]
 "src/specivo_speech/engines/whisperx_script.py" = ["C901", "E402", "PLR09"]
 "src/specivo_speech/realtime/main.py" = ["C901", "PLR09"]
 "src/specivo_speech/realtime/service.py" = ["PLR09"]
-"src/specivo_speech/transcript/builder.py" = ["C901", "PLR09"]
+"src/specivo_speech/transcript/builder.py" = ["PLR09"]
 "src/specivo_speech/workers/daemon_main.py" = ["C901", "PLR09"]
-"src/specivo_speech/workers/daemon.py" = ["C901", "PLR09"]
+"src/specivo_speech/workers/daemon.py" = ["PLR09"]
 "tests/**" = ["E402", "PLR09"]
 
 [tool.ruff.lint.isort]

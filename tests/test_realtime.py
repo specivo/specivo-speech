@@ -177,8 +177,11 @@ async def test_missing_and_wrong_scope_keys(db_session, pg):
         _assert_error(await c.post(URL, content=_wav(), headers={"Content-Type": "audio/wav"}), 401, "unauthorized")
         _assert_error(await c.post(URL, content=_wav(), headers=_h(keys.generate_key())), 401, "unauthorized")
         _assert_error(await c.post(URL, content=_wav(), headers=_h(batch)), 403, "forbidden")
-        # the legacy shared key carries every scope
-        assert (await c.post(URL, content=_wav(), headers=_h("test-api-key"))).status_code == 200
+        # a token that is not a stored key (the old shared-key default) is refused
+        _assert_error(await c.post(URL, content=_wav(), headers=_h("dev-api-key")), 401, "unauthorized")
+        # the admin scope carries every scope
+        admin = keys.create_client(pg, "operator", ["admin"])
+        assert (await c.post(URL, content=_wav(), headers=_h(admin))).status_code == 200
 
 
 async def test_unsupported_media_type(db_session, recognize_key):

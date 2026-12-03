@@ -6,8 +6,7 @@ preserves timestamps, confidence scores, word timings and quality metrics.
 Format version 2 (current): every segment carries its own ``words`` list
 (``{"w", "start", "end", "conf"}``) for files of any length, plus ``text_raw``
 and ``speaker``, which are ``null`` when the engine cannot fill them. There is
-no top-level ``words`` list. ``to_v1()`` derives the old version 1 shape for
-clients that still need it; ``without_words()`` drops word lists.
+no top-level ``words`` list. ``without_words()`` drops word lists.
 
 Also provides json_to_markdown() for generating markdown views on demand.
 """
@@ -20,44 +19,13 @@ from typing import Any
 
 SCHEMA_VERSION = 2
 
-# Thai Unicode range for script detection
-_THAI_RE = re.compile(r"[\u0E00-\u0E7F]")
-
-# Regex for extracting datetime from filenames like 20260801040304.m4a
-_FILENAME_DT_RE = re.compile(r"(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})")
-
-
-def parse_recording_datetime(filename: str) -> datetime | None:
-    """Extract recording datetime from filename.
-
-    Supports patterns:
-        20260801040304.m4a  -> 2026-08-01T04:03:04
-        recording_20260801040304_xyz.mp3 -> 2026-08-01T04:03:04
-
-    Returns None if no datetime pattern found.
-    """
-    m = _FILENAME_DT_RE.search(filename)
-    if not m:
-        return None
-    try:
-        return datetime(
-            int(m.group(1)),
-            int(m.group(2)),
-            int(m.group(3)),
-            int(m.group(4)),
-            int(m.group(5)),
-            int(m.group(6)),
-        )
-    except ValueError:
-        return None
-
 
 def compute_quality_scores(segments: list[dict]) -> dict[str, float | None]:
     """Derive quality metrics from raw whisperx segments.
 
     Returns dict with: mean_logprob, mean_no_speech_prob,
     mean_compression_ratio, low_confidence_ratio, high_nospeech_ratio,
-    words_per_minute, thai_script_ratio.
+    words_per_minute.
     """
     if not segments:
         return {
@@ -67,7 +35,6 @@ def compute_quality_scores(segments: list[dict]) -> dict[str, float | None]:
             "low_confidence_ratio": None,
             "high_nospeech_ratio": None,
             "words_per_minute": None,
-            "thai_script_ratio": None,
         }
 
     logprobs = [s["avg_logprob"] for s in segments if "avg_logprob" in s]
@@ -97,12 +64,6 @@ def compute_quality_scores(segments: list[dict]) -> dict[str, float | None]:
     else:
         wpm = None
 
-    # Thai script ratio
-    thai_chars = len(_THAI_RE.findall(total_text))
-    # Count all non-whitespace chars
-    non_ws = len(re.sub(r"\s", "", total_text))
-    thai_ratio = thai_chars / non_ws if non_ws > 0 else None
-
     return {
         "mean_logprob": round(sum(logprobs) / len(logprobs), 4) if logprobs else None,
         "mean_no_speech_prob": round(sum(no_speech) / len(no_speech), 4) if no_speech else None,
@@ -110,7 +71,6 @@ def compute_quality_scores(segments: list[dict]) -> dict[str, float | None]:
         "low_confidence_ratio": round(low_confidence_ratio, 4) if low_confidence_ratio is not None else None,
         "high_nospeech_ratio": round(high_nospeech_ratio, 4) if high_nospeech_ratio is not None else None,
         "words_per_minute": round(wpm, 1) if wpm is not None else None,
-        "thai_script_ratio": round(thai_ratio, 4) if thai_ratio is not None else None,
     }
 
 
@@ -161,9 +121,7 @@ def build_transcript_json(
     raw: dict,
     file_id: str,
     original_name: str,
-    queue_name: str | None,
     language: str,
-    dual_lang: tuple[str, str] | str | None,
     no_diarize: bool,
     device: str,
     transcribe_secs: float,
@@ -177,18 +135,14 @@ def build_transcript_json(
     Parameters
     ----------
     raw : dict
-        Output from transcribe_file_raw() or transcribe_file_dual_raw().
+        Output of an engine's transcribe().
         Keys: result, detected_language, model_name, duration_secs.
     file_id : str
         UUID of the file in the database.
     original_name : str
         Original filename.
-    queue_name : str | None
-        Name of the processing queue.
     language : str
         Requested language code.
-    dual_lang : tuple or str or None
-        Dual language spec (e.g. ("th", "en") or "th,en") or None.
     no_diarize : bool
         Whether diarization was disabled.
     device : str
@@ -196,7 +150,7 @@ def build_transcript_json(
     transcribe_secs : float
         Wall-clock seconds for transcription.
     recording_datetime : datetime | str | None
-        Recording datetime from upload or filename parsing.
+        Recording time sent by the client with the upload, or None.
     compute_type : str | None
         Compute type used for whisperx (e.g. "float16", "int8").
     model_id : str | None
@@ -211,30 +165,12 @@ def build_transcript_json(
     detected_language = raw["detected_language"]
     model_name = raw["model_name"]
 
-    # Normalize dual_lang
-    if isinstance(dual_lang, str) and "," in dual_lang:
-        dual_lang_tuple: tuple[str, str] | None = tuple(dual_lang.split(",", 1))  # type: ignore[assignment]
-    elif isinstance(dual_lang, (list, tuple)):
-        dual_lang_tuple = tuple(dual_lang)  # type: ignore[assignment]
-    else:
-        dual_lang_tuple = None
-
-    # Languages requested
-    if dual_lang_tuple:
-        languages_requested = list(dual_lang_tuple)
-    else:
-        languages_requested = [language]
-
-    # Recording datetime
+    # Recording datetime (only as sent by the client)
     rec_dt: str | None = None
     if isinstance(recording_datetime, datetime):
         rec_dt = recording_datetime.isoformat()
     elif isinstance(recording_datetime, str) and recording_datetime:
         rec_dt = recording_datetime
-    else:
-        parsed = parse_recording_datetime(original_name)
-        if parsed:
-            rec_dt = parsed.isoformat()
 
     # Build structured segments
     structured_segments = []
@@ -278,11 +214,6 @@ def build_transcript_json(
     # Speaker stats
     speaker_stats = compute_speaker_stats(segments)
 
-    # Dual lang format for JSON
-    dual_lang_str: str | None = None
-    if dual_lang_tuple:
-        dual_lang_str = f"{dual_lang_tuple[0]},{dual_lang_tuple[1]}"
-
     # Top-level counts
     total_word_count = sum(s["word_count"] for s in structured_segments)
 
@@ -291,8 +222,6 @@ def build_transcript_json(
         "meta": {
             "file_id": file_id,
             "original_name": original_name,
-            "queue_name": queue_name,
-            "content_source": queue_name,
             "duration_secs": round(duration_secs, 1),
             "transcribe_secs": round(transcribe_secs, 1),
             "recording_datetime": rec_dt,
@@ -303,8 +232,7 @@ def build_transcript_json(
             "device": device,
             "compute_type": compute_type,
             "detected_language": detected_language,
-            "languages_requested": languages_requested,
-            "dual_lang": dual_lang_str,
+            "languages_requested": [language],
             "no_diarize": no_diarize,
             "aligned": has_alignment,
             "word_timestamps": has_alignment,
@@ -340,44 +268,11 @@ def normalize_word(w: dict) -> dict[str, Any]:
 
 
 def without_words(transcript: dict) -> dict:
-    """Return a copy of a v2 transcript with the per-segment word lists removed."""
-    if transcript.get("v", 1) < 2:
-        out = dict(transcript)
-        out.pop("words", None)
-        return out
+    """Return a copy of a transcript with the per-segment word lists removed."""
     return {
         **transcript,
         "segments": [{k: v for k, v in seg.items() if k != "words"} for seg in transcript.get("segments", [])],
     }
-
-
-def to_v1(transcript: dict) -> dict:
-    """Derive the version 1 shape from a v2 transcript (v1 input is returned as is).
-
-    Version 1 has no per-segment words or text_raw and one top-level ``words`` list
-    whose entries carry ``word``, ``start``, ``end``, optional ``score`` and
-    ``speaker``, and the ``segment_id`` they belong to. Unlike the old writer this
-    keeps words for files of any length.
-    """
-    if transcript.get("v", 1) < 2:
-        return transcript
-    segments_v1 = []
-    words_v1: list[dict] = []
-    for seg in transcript.get("segments", []):
-        seg_v1 = {k: v for k, v in seg.items() if k not in ("words", "text_raw")}
-        if seg_v1.get("speaker") is None:
-            seg_v1.pop("speaker", None)
-        segments_v1.append(seg_v1)
-        for w in seg.get("words") or []:
-            entry: dict[str, Any] = {"word": w.get("w", ""), "start": w.get("start"), "end": w.get("end")}
-            if seg.get("speaker"):
-                entry["speaker"] = seg["speaker"]
-            if w.get("conf") is not None:
-                entry["score"] = w["conf"]
-            entry["segment_id"] = seg.get("id")
-            words_v1.append(entry)
-    meta = {k: v for k, v in transcript.get("meta", {}).items() if k not in ("word_timestamps", "punctuation")}
-    return {"v": 1, "meta": meta, "segments": segments_v1, "words": words_v1 or None}
 
 
 def json_to_markdown(transcript_json: dict) -> str:
@@ -394,13 +289,7 @@ def json_to_markdown(transcript_json: dict) -> str:
     duration_secs = meta.get("duration_secs", 0)
     duration_str = _format_duration(duration_secs)
 
-    # Language label
-    dual_lang = meta.get("dual_lang")
-    if dual_lang:
-        parts = dual_lang.split(",")
-        language = f"{parts[0]}+{parts[1]}" if len(parts) == 2 else dual_lang
-    else:
-        language = meta.get("detected_language", "auto")
+    language = meta.get("detected_language", "auto")
 
     transcribed_at = meta.get("transcribed_at", "")
     if transcribed_at:
@@ -440,10 +329,6 @@ def json_to_markdown(transcript_json: dict) -> str:
     footer = f"*Transcribed with {_engine_label(meta)} ({model_name})"
     if has_speakers and not no_diarize:
         footer += " + pyannote speaker diarization"
-    if dual_lang:
-        parts = dual_lang.split(",")
-        if len(parts) == 2:
-            footer += f" | dual-language mode: {parts[0]}+{parts[1]}"
     footer += "*"
     lines.append(footer)
     lines.append("")

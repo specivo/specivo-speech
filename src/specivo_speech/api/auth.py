@@ -1,9 +1,7 @@
 """Bearer-key authentication with scopes.
 
-Keys live in ``api_clients``/``api_keys`` (see core/keys.py). The ``API_KEY`` setting,
-when set, is still accepted as a legacy key with every scope, so the web pages and old
-clients keep working; its known default ``dev-api-key`` is accepted only with
-``ENVIRONMENT=development``.
+Keys live in ``api_clients``/``api_keys`` (see core/keys.py) and are made with
+``specivo-speech keys``. There is no other kind of key.
 
 Routers declare what they need with ``scoped(read=..., write=...)``: GET and HEAD need
 the read scope, every other method the write scope. The realtime worker uses
@@ -12,7 +10,6 @@ the read scope, every other method the write scope. The realtime worker uses
 
 from __future__ import annotations
 
-import hmac
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -23,7 +20,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from specivo_speech.api.database import get_db
 from specivo_speech.core import keys
-from specivo_speech.core.settings import DEFAULT_API_KEY, Settings, get_settings
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -47,25 +43,14 @@ _TOUCH_SQL = text(
 class Principal:
     client: str
     scopes: frozenset[str]
-    legacy: bool = False
 
     def allows(self, scope: str) -> bool:
         return keys.has_scope(self.scopes, scope)
 
 
-def legacy_key_accepted(settings: Settings) -> bool:
-    if not settings.api_key:
-        return False
-    return settings.api_key != DEFAULT_API_KEY or settings.environment == "development"
-
-
-async def authenticate(token: str | None, settings: Settings, db: AsyncSession) -> Principal | None:
+async def authenticate(token: str | None, db: AsyncSession) -> Principal | None:
     """Resolve a bearer token to a principal, or None when it is not a valid key."""
-    if not token:
-        return None
-    if legacy_key_accepted(settings) and hmac.compare_digest(token, settings.api_key):
-        return Principal(client="legacy-api-key", scopes=frozenset(keys.SCOPES), legacy=True)
-    if not token.startswith(keys.KEY_PREFIX):
+    if not token or not token.startswith(keys.KEY_PREFIX):
         return None
     row = (await db.execute(_LOOKUP_SQL, {"key_hash": keys.hash_key(token)})).mappings().first()
     if row is None:
@@ -89,10 +74,9 @@ def scoped(read: str, write: str):
     async def dependency(
         request: Request,
         credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer_scheme)],
-        settings: Annotated[Settings, Depends(get_settings)],
         db: Annotated[AsyncSession, Depends(get_db)],
     ) -> Principal:
-        principal = await authenticate(credentials.credentials if credentials else None, settings, db)
+        principal = await authenticate(credentials.credentials if credentials else None, db)
         if principal is None:
             raise _unauthorized()
         needed = read if request.method in ("GET", "HEAD") else write

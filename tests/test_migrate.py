@@ -71,7 +71,13 @@ def test_empty_database_reaches_current_schema(empty_db):
 
     assert applied == [m.version for m in migrate.discover()]
     assert {"model", "diarize_method"} <= _columns(empty_db, "files")
-    assert {"words", "text_raw"} <= _columns(empty_db, "segments")
+    assert not {"dual_lang", "summary", "title"} & _columns(empty_db, "files")
+    assert not {"dual_lang", "post_action"} & _columns(empty_db, "queues")
+    dropped = ("segments", "persons", "speaker_samples", "tag_definitions", "file_annotations")
+    dropped += ("segment_annotations", "collections", "collection_files")
+    for table in dropped:
+        assert _query(empty_db, f"SELECT to_regclass('public.{table}') IS NULL") == [(True,)], table
+    assert _query(empty_db, "SELECT count(*) FROM pg_type WHERE typname = 'post_action'") == [(0,)]
     assert {"claimed_by", "heartbeat_at", "next_attempt_at"} <= _columns(empty_db, "files")
     assert _query(empty_db, "SELECT to_regclass('public.api_keys') IS NOT NULL") == [(True,)]
     assert _query(empty_db, "SELECT value FROM settings WHERE key = 'default_model'") == [("whisper-large-v3",)]

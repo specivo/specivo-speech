@@ -43,13 +43,14 @@ os.environ.setdefault("POSTGRES_PORT", "5455")
 os.environ.setdefault("POSTGRES_USER", "transcribe")
 os.environ.setdefault("POSTGRES_PASSWORD", "devpassword")
 os.environ.setdefault("POSTGRES_DB", "transcribe")
-os.environ.setdefault("API_KEY", "test-api-key")
 
 from specivo_speech.api.database import get_db
 from specivo_speech.api.main import app
+from specivo_speech.core import keys
 from specivo_speech.core.settings import Settings, get_settings
 
-TEST_API_KEY = "test-api-key"
+# A scoped key with the admin scope (every scope), stored by the `client` fixture.
+TEST_API_KEY = keys.KEY_PREFIX + "test-admin-key-for-the-api-tests"
 _PG_PORT = os.environ.get("POSTGRES_PORT", "5455")
 TEST_DB_URL = f"postgresql+asyncpg://transcribe:devpassword@localhost:{_PG_PORT}/transcribe"
 TEST_PG_DSN = f"host=localhost port={_PG_PORT} user=transcribe password=devpassword dbname=transcribe"
@@ -64,7 +65,6 @@ def get_test_settings() -> Settings:
         POSTGRES_USER="transcribe",
         POSTGRES_PASSWORD="devpassword",
         POSTGRES_DB="transcribe",
-        API_KEY=TEST_API_KEY,
         upload_dir="/tmp/test-uploads",
         transcript_dir="/tmp/test-transcripts",
     )
@@ -92,13 +92,7 @@ async def db_session() -> AsyncGenerator[AsyncSession]:
     async with engine.begin() as conn:
         # Truncate all tables and re-insert default settings
         await conn.execute(
-            text(
-                "TRUNCATE segment_annotations, file_annotations, segments,"
-                " collection_files, collections, tag_definitions,"
-                " speaker_samples, persons, logs, files, queues, settings,"
-                " api_keys, api_clients"
-                " RESTART IDENTITY CASCADE"
-            )
+            text("TRUNCATE logs, files, queues, settings, api_keys, api_clients RESTART IDENTITY CASCADE")
         )
         await conn.execute(
             text("""
@@ -107,11 +101,9 @@ async def db_session() -> AsyncGenerator[AsyncSession]:
                 ('models_loaded', 'false'),
                 ('current_file_id', ''),
                 ('log_retention_days', '30'),
-                ('shutdown_delay_secs', '60'),
                 ('default_language', 'auto'),
                 ('default_quality', 'best'),
                 ('delete_source_after_complete', 'true'),
-                ('extract_speaker_samples', 'true'),
                 ('after_processed', 'keep_locally'),
                 ('whisper_model', 'large-v3'),
                 ('whisper_models_dir', ''),
@@ -130,9 +122,24 @@ async def db_session() -> AsyncGenerator[AsyncSession]:
         await engine.dispose()
 
 
+async def _store_test_key(db_session: AsyncSession) -> None:
+    """Store TEST_API_KEY as the key of an admin client (``auth_headers()`` sends it)."""
+    client_id = (
+        await db_session.execute(
+            text("INSERT INTO api_clients (name, scopes) VALUES ('api-tests', ARRAY['admin']) RETURNING id")
+        )
+    ).scalar_one()
+    await db_session.execute(
+        text("INSERT INTO api_keys (client_id, prefix, key_hash) VALUES (:client_id, :prefix, :key_hash)"),
+        {"client_id": client_id, "prefix": keys.key_prefix(TEST_API_KEY), "key_hash": keys.hash_key(TEST_API_KEY)},
+    )
+    await db_session.commit()
+
+
 @pytest_asyncio.fixture
 async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient]:
-    """Async HTTP client with DB session override."""
+    """Async HTTP client with DB session override; ``auth_headers()`` carries an admin key."""
+    await _store_test_key(db_session)
 
     async def _override_get_db() -> AsyncGenerator[AsyncSession]:
         yield db_session

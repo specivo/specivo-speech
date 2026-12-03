@@ -8,6 +8,7 @@ connections a 1-second limit and an engine slower than that.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import wave
@@ -41,7 +42,7 @@ def conn():
             INSERT INTO settings (key, value) VALUES
                 ('daemon_status', 'idle'), ('models_loaded', 'false'),
                 ('current_file_id', ''), ('log_retention_days', '30'),
-                ('shutdown_delay_secs', '60'), ('default_language', 'auto'),
+                ('default_language', 'auto'),
                 ('default_quality', 'best'), ('default_model', 'gigaam-v4-ctc'),
                 ('delete_source_after_complete', 'false')
         """)
@@ -193,8 +194,9 @@ def test_slow_model_load_and_transcription_survive_idle_transaction_limit(conn, 
     # no connection of the worker had a transaction open while the engine worked
     assert engine.statuses and all(s == IDLE for s in engine.statuses), engine.statuses
     with conn.cursor() as cur:
-        cur.execute("SELECT count(*) AS n FROM segments WHERE file_id = %s", (f,))
-        assert cur.fetchone()["n"] == 1
+        cur.execute("SELECT transcript_path FROM files WHERE id = %s", (f,))
+        transcript = json.loads(Path(cur.fetchone()["transcript_path"]).read_text())
+        assert len(transcript["segments"]) == 1
         cur.execute("SELECT status::text AS s FROM queues WHERE id = %s", (q,))
         assert cur.fetchone()["s"] == "completed"
     conn.commit()

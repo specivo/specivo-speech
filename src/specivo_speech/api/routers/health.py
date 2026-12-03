@@ -1,91 +1,18 @@
-import subprocess
-from typing import Annotated
+"""Liveness for load balancers and container health checks.
 
-import psutil
-from fastapi import APIRouter, Depends
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+``GET /health`` needs no key and answers ``{"status": "ok"}`` and nothing else, so an
+unauthenticated caller learns only that the process is up. The service details are at
+``GET /admin/status`` (admin scope, see ``routers/admin.py``).
+"""
 
-from specivo_speech.api.database import get_db
-from specivo_speech.api.models import (
-    DiskUsage,
-    File,
-    FileStatusCount,
-    GpuInfo,
-    HealthResponse,
-    Queue,
-    QueueSummary,
-    Setting,
-)
+from fastapi import APIRouter
+
+from specivo_speech.api.models import LivenessResponse
 
 router = APIRouter(tags=["health"])
 
 
-def _get_gpu_info() -> GpuInfo:
-    try:
-        result = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,memory.total,memory.used,utilization.gpu",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            return GpuInfo(available=True, info=result.stdout.strip())
-        return GpuInfo(available=False)
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return GpuInfo(available=False)
-
-
-def _get_disk_usage(path: str) -> DiskUsage | None:
-    try:
-        usage = psutil.disk_usage(path)
-        gb = 1024**3
-        return DiskUsage(
-            total_gb=round(usage.total / gb, 2),
-            used_gb=round(usage.used / gb, 2),
-            free_gb=round(usage.free / gb, 2),
-            percent=usage.percent,
-        )
-    except (FileNotFoundError, PermissionError):
-        return None
-
-
-@router.get("/health", response_model=HealthResponse)
-async def health_check(db: Annotated[AsyncSession, Depends(get_db)]) -> HealthResponse:
-    # Fetch settings
-    settings_result = await db.execute(
-        select(Setting).where(Setting.key.in_(["daemon_status", "models_loaded", "current_file_id"]))
-    )
-    settings_map: dict[str, str] = {row.key: row.value for row in settings_result.scalars()}
-
-    daemon_status = settings_map.get("daemon_status", "unknown")
-    models_loaded = settings_map.get("models_loaded", "false").lower() == "true"
-    current_file_id = settings_map.get("current_file_id") or None
-    if current_file_id == "":
-        current_file_id = None
-
-    # Queue summary
-    queue_counts_result = await db.execute(select(Queue.status, func.count(Queue.id)).group_by(Queue.status))
-    queue_summary = QueueSummary()
-    for status_val, count in queue_counts_result:
-        setattr(queue_summary, status_val.value, count)
-
-    # File summary
-    file_counts_result = await db.execute(select(File.status, func.count(File.id)).group_by(File.status))
-    file_summary = FileStatusCount()
-    for status_val, count in file_counts_result:
-        setattr(file_summary, status_val.value, count)
-
-    return HealthResponse(
-        daemon_status=daemon_status,
-        models_loaded=models_loaded,
-        current_file_id=current_file_id,
-        gpu_info=_get_gpu_info(),
-        disk_usage=_get_disk_usage("/data"),
-        queue_summary=queue_summary,
-        file_summary=file_summary,
-    )
+@router.get("/health", response_model=LivenessResponse)
+async def health_check() -> LivenessResponse:
+    """Liveness: the process answers. No key needed, no details."""
+    return LivenessResponse()

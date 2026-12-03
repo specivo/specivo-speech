@@ -7,9 +7,9 @@ is nothing to guess. The plain key is printed once, at creation.
 Scopes:
 
 ``recognize``  POST /api/v1/recognize only
-``read``       GET on queues, files, transcripts, segments, logs, models, speakers
+``read``       GET on queues, files, transcripts, logs and models
 ``batch``      everything ``read`` allows, plus uploads and changes
-``admin``      everything, including settings and the admin endpoints
+``admin``      everything, including settings and GET /admin/status
 
 Usage (connection settings from POSTGRES_*, as for ``specivo-speech migrate``)::
 
