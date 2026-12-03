@@ -1,0 +1,285 @@
+[project]
+name = "specivo-speech"
+version = "0.1.0"
+description = "Self-hosted speech-to-text HTTP service: batch transcription and realtime recognition"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Specivo contributors" }]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+
+# Base install: settings and the command. No server, no ML libraries: every process
+# installs one of the extras below.
+dependencies = [
+    "pydantic==2.10.4",
+    "pydantic-settings==2.7.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/specivo/specivo-speech"
+Repository = "https://github.com/specivo/specivo-speech"
+Issues = "https://github.com/specivo/specivo-speech/issues"
+
+[project.scripts]
+specivo-speech = "specivo_speech.cli.main:main"
+
+[project.optional-dependencies]
+
+# --------------------------------------------------------------------------
+# Server: the API (specivo_speech.api), the migration runner and the key command.
+# The `api` image target installs this alone.
+# --------------------------------------------------------------------------
+server = [
+    "fastapi==0.115.6",
+    "uvicorn[standard]==0.34.0",
+    "asyncpg==0.30.0",
+    "sqlalchemy[asyncio]==2.0.36",
+    "python-multipart==0.0.19",
+    "psutil==6.1.1",
+    "httpx==0.28.1",
+    "aiofiles==24.1.0",
+    "jinja2==3.1.5",
+    "psycopg2-binary==2.9.10",   # migration runner (store/migrate.py), daemon, keys
+]
+
+# --------------------------------------------------------------------------
+# Batch daemon engines, CUDA. Torch is routed to the cu128 index when this extra is
+# active (see [tool.uv.sources]). Torch version is dictated by whisperx 3.8.5
+# (torch~=2.8.0). The `cuda` image target installs it.
+# --------------------------------------------------------------------------
+daemon = [
+    "torch~=2.8.0",
+    "torchaudio~=2.8.0",
+    "torchvision~=0.23.0",
+    "faster-whisper>=1.2.0",
+    "ctranslate2>=4.5.0",
+    "pyannote.audio>=4.0.0",
+    "whisperx==3.8.5",
+    "soundfile==0.13.1",
+    "psutil==6.1.1",
+    "psycopg2-binary==2.9.10",
+    "sqlalchemy==2.0.36",
+    "transformers>=4.48.0",
+]
+
+# --------------------------------------------------------------------------
+# Batch daemon engines, CPU only (Linux CPU and Apple Silicon with MPS). Torch comes
+# from the pytorch-cpu index, which also hosts arm64 macOS wheels.
+# --------------------------------------------------------------------------
+daemon-cpu = [
+    "gigaam==1.0.0",            # pinned to a git commit in [tool.uv.sources]
+    "torch~=2.8.0",
+    "torchaudio~=2.8.0",
+    "torchvision~=0.23.0",
+    "faster-whisper>=1.2.0",
+    "ctranslate2>=4.5.0",
+    "pyannote.audio>=4.0.0",
+    "whisperx==3.8.5",
+    "soundfile==0.13.1",
+    "psutil==6.1.1",
+    "psycopg2-binary==2.9.10",
+    "sqlalchemy==2.0.36",
+    "transformers>=4.48.0",
+]
+
+# --------------------------------------------------------------------------
+# GigaAM only, no WhisperX: a small CPU image for the realtime worker and a GigaAM
+# daemon. The `cpu` image target installs it with `server`. Torch from pytorch-cpu.
+# --------------------------------------------------------------------------
+gigaam = [
+    "gigaam==1.0.0",
+    "torch~=2.8.0",
+    "torchaudio~=2.8.0",        # gigaam.preprocess imports it
+    "soundfile==0.13.1",
+    "psutil==6.1.1",
+    "psycopg2-binary==2.9.10",
+    "sqlalchemy==2.0.36",
+]
+
+# --------------------------------------------------------------------------
+# Development: tests, lint, types, layer contracts, structure check.
+# --------------------------------------------------------------------------
+dev = [
+    "pytest==8.3.4",
+    "pytest-asyncio==0.24.0",
+    "ruff>=0.17.6",
+    "ty>=1.1",
+    "import-linter>=2.17",
+    "complexipy>=9",
+]
+
+# --------------------------------------------------------------------------
+# uv tooling configuration
+# --------------------------------------------------------------------------
+[tool.uv]
+
+# `daemon` (cu128) pins torch against a different wheel index than `daemon-cpu` and
+# `gigaam` (cpu), so it cannot share an install with them. uv forks resolution per
+# conflicting extra; `uv sync --extra <one>` picks one.
+conflicts = [
+    [{ extra = "daemon" }, { extra = "daemon-cpu" }],
+    [{ extra = "daemon" }, { extra = "gigaam" }],
+]
+
+# sentencepiece 0.2.0 has no cp313 wheels. Python 3.14 stays blocked by whisperx (<3.14,
+# torch~=2.8.0 has no cp314 wheels) and gigaam's onnxruntime pin.
+constraint-dependencies = ["sentencepiece>=0.2.1"]
+
+# Mirror upstream whisperx's override: torchcodec has no aarch64-linux wheels.
+override-dependencies = [
+    "torchcodec>=0.6.0,<0.8.0; (sys_platform == 'linux' and platform_machine == 'x86_64') or sys_platform == 'darwin' or sys_platform == 'win32'",
+]
+
+# PyTorch wheel indexes. `explicit = true`: only packages routed here by
+# [tool.uv.sources] come from them.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+# Per-package source routing, extra-scoped. whisperx comes from PyPI (3.8.5): its git
+# repository declares its own torch sources, which tangle with this routing.
+[tool.uv.sources]
+# GigaAM is not on PyPI at 1.0.0; pinned to a verified commit.
+gigaam = { git = "https://github.com/salute-developers/GigaAM", rev = "e9bbf2e773eedd217c6f0d3b89b9728c41332b7d" }
+torch = [
+    { index = "pytorch-cu128", extra = "daemon" },
+    { index = "pytorch-cpu", extra = "daemon-cpu" },
+    { index = "pytorch-cpu", extra = "gigaam" },
+]
+torchaudio = [
+    { index = "pytorch-cu128", extra = "daemon" },
+    { index = "pytorch-cpu", extra = "daemon-cpu" },
+    { index = "pytorch-cpu", extra = "gigaam" },
+]
+torchvision = [
+    { index = "pytorch-cu128", extra = "daemon" },
+    { index = "pytorch-cpu", extra = "daemon-cpu" },
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/specivo_speech"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+# --------------------------------------------------------------------------
+# ruff
+# --------------------------------------------------------------------------
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C90", "PLR09"]
+# UP042: StrEnum formats differently from (str, Enum) under str() and format().
+ignore = ["UP042"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Depends", "fastapi.File", "fastapi.Form", "fastapi.Query", "fastapi.Security",
+]
+
+# Code moved unchanged from the earlier service. The complexity and argument-count
+# rules stay on for every other file; remove an entry when its module is split
+# (the work package that rewrites it).
+[tool.ruff.lint.per-file-ignores]
+"src/specivo_speech/api/routers/files.py" = ["C901", "PLR09"]
+"src/specivo_speech/api/routers/logs.py" = ["PLR09"]
+"src/specivo_speech/api/routers/segments.py" = ["PLR09"]
+"src/specivo_speech/api/routers/speakers.py" = ["B904", "PLR09"]
+"src/specivo_speech/engines/whisperx_script.py" = ["C901", "E402", "PLR09"]
+"src/specivo_speech/realtime/main.py" = ["C901", "PLR09"]
+"src/specivo_speech/realtime/service.py" = ["PLR09"]
+"src/specivo_speech/transcript/builder.py" = ["C901", "PLR09"]
+"src/specivo_speech/workers/daemon_main.py" = ["C901", "PLR09"]
+"src/specivo_speech/workers/daemon.py" = ["C901", "PLR09"]
+"tests/**" = ["E402", "PLR09"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["specivo_speech"]
+
+# --------------------------------------------------------------------------
+# ty (type checker)
+# --------------------------------------------------------------------------
+[tool.ty]
+# Diagnostics of the moved code (preview feature of ty 1.x): only new ones fail.
+# Shrink it as packages rewrite the modules: `make ty-baseline` after fixing.
+baseline = "ty-baseline.json"
+
+[tool.ty.environment]
+python-version = "3.13"
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+# --------------------------------------------------------------------------
+# import-linter: the import rules of the design that already hold
+# --------------------------------------------------------------------------
+[tool.importlinter]
+root_package = "specivo_speech"
+include_external_packages = false
+
+[[tool.importlinter.contracts]]
+name = "transcript imports nothing from store or api"
+type = "forbidden"
+source_modules = ["specivo_speech.transcript"]
+forbidden_modules = ["specivo_speech.store", "specivo_speech.api"]
+
+[[tool.importlinter.contracts]]
+name = "engines import only core and registry"
+type = "forbidden"
+source_modules = ["specivo_speech.engines"]
+forbidden_modules = [
+    "specivo_speech.api",
+    "specivo_speech.store",
+    "specivo_speech.queue",
+    "specivo_speech.workers",
+    "specivo_speech.realtime",
+    "specivo_speech.transcript",
+    "specivo_speech.media",
+    "specivo_speech.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "api never imports an engine"
+type = "forbidden"
+source_modules = ["specivo_speech.api"]
+forbidden_modules = ["specivo_speech.engines", "specivo_speech.workers"]
+
+[[tool.importlinter.contracts]]
+name = "core imports nothing else of the package"
+type = "forbidden"
+source_modules = ["specivo_speech.core"]
+forbidden_modules = [
+    "specivo_speech.api",
+    "specivo_speech.store",
+    "specivo_speech.queue",
+    "specivo_speech.registry",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.transcript",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+]

@@ -1,0 +1,103 @@
+# CPU server profile: API, realtime worker and batch daemon from the `cpu` image, on a
+# shared host next to other services. An example; deployment is reworked later.
+#
+# - No published ports: clients join the network `speech_net` and call
+#   http://speech-api:8000 and http://speech-realtime:8000.
+# - Configuration: copy .env.example from the repository root to .env next to this file.
+# - PostgreSQL is an existing server, reached through the external network `db_net`;
+#   connection settings come from .env (see .env.example). A direct session connection,
+#   not a transaction pooler: asyncpg's statement cache and the migration runner need it.
+# - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
+#   CPU weight, so the host's other services keep priority.
+# - Never powers off the host (MACHINE_CONTROL_ENABLED is false for every service).
+# - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
+x-common: &common
+  image: ${SPECIVO_SPEECH_IMAGE:-specivo/specivo-speech}:${IMAGE_TAG:?set IMAGE_TAG}
+  env_file: .env
+  restart: unless-stopped
+  oom_score_adj: 500
+  pids_limit: 256
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3", compress: "true"}
+
+services:
+  speech-api:
+    <<: *common
+    command: ["specivo-speech", "api", "--no-access-log"]
+    environment:
+      MIGRATE_ON_START: "true"
+      MACHINE_CONTROL_ENABLED: "false"
+    cpus: 0.5
+    mem_limit: 512m
+    memswap_limit: 512m
+    volumes:
+      - uploads:/data/uploads
+      - transcripts:/data/transcripts
+    networks: [db_net, speech_net]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  speech-realtime:
+    <<: *common
+    command: ["specivo-speech", "realtime"]
+    environment:
+      REALTIME_PORT: "8000"
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpu_shares: 1024
+    volumes:
+      - gigaam:/home/app/.cache/gigaam
+    networks: [db_net, speech_net]
+    depends_on:
+      speech-api: {condition: service_healthy}   # schema migrated before keys are read
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/recognize/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 180s   # the first start may download the 450 MB checkpoint
+
+  speech-daemon:
+    <<: *common
+    # A fixed host name makes the daemon's file claims (host:pid:token) recognisable
+    # after the container is recreated, so a file cut off by a restart is taken again at
+    # once instead of after STALE_CLAIM_SECS. Only valid with a single daemon replica.
+    hostname: speech-daemon
+    command: ["specivo-speech", "daemon"]
+    environment:
+      DEVICE: cpu
+      COMPUTE_TYPE: int8
+      DEFAULT_MODEL: gigaam-v4-ctc
+      MACHINE_CONTROL_ENABLED: "false"
+    cpus: 1.5
+    mem_limit: 2560m
+    memswap_limit: 2560m
+    cpu_shares: 256
+    volumes:
+      - uploads:/data/uploads
+      - transcripts:/data/transcripts
+      - gigaam:/home/app/.cache/gigaam
+    networks: [db_net]
+    depends_on:
+      speech-api: {condition: service_healthy}
+
+volumes:
+  uploads:
+  transcripts:
+  gigaam:
+
+networks:
+  db_net:
+    external: true
+  speech_net:
+    external: true

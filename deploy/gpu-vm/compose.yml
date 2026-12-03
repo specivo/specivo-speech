@@ -1,0 +1,72 @@
+# GPU VM profile: PostgreSQL, the API and the CUDA batch daemon on one rented GPU
+# machine. Needs the NVIDIA container toolkit. An example; deployment is reworked later.
+# PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
+x-db-env: &db-env
+  POSTGRES_USER: ${POSTGRES_USER:-transcribe}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+  POSTGRES_DB: ${POSTGRES_DB:-transcribe}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+
+services:
+  postgres:
+    image: ${SPECIVO_SPEECH_PG_IMAGE:-postgres:19}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-transcribe}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-transcribe}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transcribe}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ../..
+      target: api
+    environment:
+      <<: *db-env
+      API_KEY: ${API_KEY:?set API_KEY}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
+    volumes:
+      - uploads:/data/uploads
+      - transcripts:/data/transcripts
+      - samples:/data/samples
+    ports:
+      - "${HTTP_PORT:-8000}:8000"
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  daemon:
+    build:
+      context: ../..
+      target: cuda
+    environment:
+      <<: *db-env
+      DEVICE: ${DEVICE:-cuda}
+      COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - uploads:/data/uploads
+      - transcripts:/data/transcripts
+      - samples:/data/samples
+      - huggingface:/home/app/.cache/huggingface
+    depends_on:
+      postgres: {condition: service_healthy}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  postgres_data:
+  uploads:
+  transcripts:
+  samples:
+  huggingface:

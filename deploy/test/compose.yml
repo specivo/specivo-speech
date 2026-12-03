@@ -1,0 +1,19 @@
+# PostgreSQL for the test suite: data on tmpfs, nothing kept between runs.
+# make test-db-up / test-db-down (compose project specivo-speech-test).
+services:
+  test-db:
+    image: ${SPECIVO_SPEECH_PG_IMAGE:-postgres:19}
+    environment:
+      POSTGRES_USER: transcribe
+      POSTGRES_PASSWORD: devpassword
+      POSTGRES_DB: transcribe
+    command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+    tmpfs:
+      - /var/lib/postgresql:size=512m
+    ports:
+      - "127.0.0.1:${TEST_POSTGRES_PORT:-5455}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U transcribe -d transcribe"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
