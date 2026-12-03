@@ -1,0 +1,99 @@
+# Specivo Speech: development commands. `make help` lists them.
+#
+# Ports (local machine):  dev API 8037, dev realtime 8038, dev PostgreSQL 5454,
+#                         test PostgreSQL 5455.
+
+RUN = uv run --frozen
+# The extras of the development environment: the API, the CPU engines (mocked in the
+# tests, but imported) and the dev tools.
+EXTRAS = --extra server --extra daemon-cpu --extra dev
+
+# PostgreSQL image of the test and dev stacks.
+SPECIVO_SPEECH_PG_IMAGE ?= postgres:19
+export SPECIVO_SPEECH_PG_IMAGE
+
+TEST_COMPOSE = docker compose -p specivo-speech-test -f deploy/test/compose.yml
+DEV_COMPOSE = docker compose -p specivo-speech-dev -f deploy/local/compose.yml
+# Optional dev services: make dev-up PROFILES="--profile realtime --profile daemon"
+PROFILES ?=
+
+# The test database (deploy/test/compose.yml). Override to use another server.
+TEST_DB_ENV = ENVIRONMENT=$${ENVIRONMENT:-development} POSTGRES_HOST=$${POSTGRES_HOST:-localhost} POSTGRES_PORT=$${POSTGRES_PORT:-5455} \
+	POSTGRES_USER=$${POSTGRES_USER:-transcribe} POSTGRES_PASSWORD=$${POSTGRES_PASSWORD:-devpassword} \
+	POSTGRES_DB=$${POSTGRES_DB:-transcribe}
+
+# Version from pyproject.toml: the one version source.
+VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
+# Image target of trivy-image and sbom: api, cpu or cuda.
+TARGET ?= cpu
+
+# The release branch this branch was cut from (newest local release/*).
+BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/release/*' | head -1)
+
+.PHONY: help install lint format test test-db-up test-db-down dev-up dev-down \
+	complexity complexity-diff ty-baseline trivy-fs trivy-image sbom
+
+help:  ## List the targets
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t 18
+
+install:  ## Install the dev environment into .venv (server, CPU engines, dev tools)
+	uv sync --frozen $(EXTRAS)
+
+lint:  ## ruff, ruff format --check, ty, import-linter
+	$(RUN) ruff check .
+	$(RUN) ruff format --check .
+	$(RUN) ty check
+	$(RUN) lint-imports
+
+format:  ## Fix lint findings that ruff can fix, and format
+	$(RUN) ruff check --fix .
+	$(RUN) ruff format .
+
+test:  ## The test suite against the test database (make test-db-up first)
+	@echo "Test database: $(TEST_DB_ENV)" | sed 's/POSTGRES_PASSWORD=[^ ]*/POSTGRES_PASSWORD=***/'
+	$(TEST_DB_ENV) $(RUN) pytest -q $(ARGS)
+
+test-db-up:  ## Start the test PostgreSQL on localhost:5455 (tmpfs)
+	$(TEST_COMPOSE) up -d --wait
+
+test-db-down:  ## Stop and remove the test PostgreSQL
+	$(TEST_COMPOSE) down -v
+
+dev-up:  ## Start the dev stack: PostgreSQL :5454, API :8037 (PROFILES for realtime, daemon)
+	$(DEV_COMPOSE) $(PROFILES) up -d --build
+
+dev-down:  ## Stop the dev stack (volumes are kept)
+	$(DEV_COMPOSE) --profile realtime --profile daemon down
+
+complexity:  ## Functions above cognitive complexity 15 in the whole package (complexipy)
+	-$(RUN) complexipy src/specivo_speech --failed --sort desc --plain
+
+# Structure check of the current change only (committed or not) against BASE:
+# functions above cognitive complexity 15 that are new or more complex, new
+# complexity noqa, modules over 800 lines that grew. Run it once the code and its
+# tests are written, before the first test run. Never fails.
+complexity-diff:  ## Structure check of this change against BASE (a report, never fails)
+	-$(RUN) python scripts/complexity_diff.py --base "$(BASE)"
+
+ty-baseline:  ## Rewrite ty-baseline.json after fixing baselined type diagnostics
+	$(RUN) ty check --update-baseline
+
+trivy-fs:  ## Trivy scan of the repository (lockfile, Dockerfile, secrets)
+	trivy fs --scanners vuln,misconfig,secret .
+
+trivy-image:  ## Local release gate: build TARGET (default cpu) for linux/amd64 and scan it
+	docker buildx build --platform linux/amd64 --target $(TARGET) --load \
+		-t specivo-speech-release-scan:local .
+	trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+		--exit-code 1 specivo-speech-release-scan:local
+
+# CycloneDX SBOM of an image built on this machine: inventory only, no vulnerability
+# data. Scans specivo/specivo-speech:<VERSION>-<TARGET> unless IMAGE=... is given.
+# The file is not signed.
+sbom:  ## CycloneDX SBOM of a local image (IMAGE=... overrides the default name)
+	@set -e; \
+	IMG=$${IMAGE:-specivo/specivo-speech:$(VERSION)-$(TARGET)}; \
+	OUT=specivo-speech-$(VERSION)-$(TARGET).cdx.json; \
+	rm -f $$OUT; \
+	trivy image --config trivy.yaml --scanners license --format cyclonedx --output $$OUT "$$IMG"; \
+	echo "SBOM written: $$OUT"
