@@ -84,20 +84,25 @@ class GigaAMEngine(Engine):
         self._model = None
         _free_memory()
 
+    def _loaded_model(self):
+        """The loaded model; a call before ``load()`` (or after ``unload()``) is a bug."""
+        if self._model is None:
+            raise RuntimeError("GigaAM model is not loaded: call load() first")
+        return self._model
+
     def transcribe(self, filepath: Path, language: str, diarize_method: str) -> dict:
         with tempfile.TemporaryDirectory(prefix="gigaam-") as tmp:
             wav = Path(tmp) / "audio.wav"
             _to_wav(filepath, wav)
             duration = _wav_duration(wav)
+            model = self._loaded_model()
             if duration <= SHORT_FORM_MAX_SECS:
-                result = self._model.transcribe(str(wav), word_timestamps=True)
+                result = model.transcribe(str(wav), word_timestamps=True)
                 heads = _short_heads(result)
             else:
                 heads = self._longform_by_length(str(wav))
                 if heads is None:
-                    result = self._model.transcribe_longform(
-                        str(wav), word_timestamps=True, fr_batch_size=self._batch_size
-                    )
+                    result = model.transcribe_longform(str(wav), word_timestamps=True, fr_batch_size=self._batch_size)
                     heads = _longform_heads(result)
 
         segments = words_to_sentences(heads.get("e2e") or heads.get(""), heads.get("raw"))
@@ -131,8 +136,9 @@ class GigaAMEngine(Engine):
         import torch
         from torch.utils.data import DataLoader
 
-        model = self._model
-        segments, bounds = segment_audio_file(wav_path, SAMPLE_RATE, device=getattr(model, "_device", self._device))
+        model = self._loaded_model()
+        vad_device = torch.device(getattr(model, "_device", self._device))
+        segments, bounds = segment_audio_file(wav_path, SAMPLE_RATE, device=vad_device)
         if not segments:
             return {}
         order = sorted(range(len(segments)), key=lambda i: segments[i].shape[-1])
@@ -173,7 +179,7 @@ class GigaAMEngine(Engine):
         """
         import torch
 
-        model = self._model
+        model = self._loaded_model()
         wav = torch.as_tensor(pcm, dtype=torch.float32).to(self._device).unsqueeze(0)
         length = torch.full([1], wav.shape[-1], device=self._device)
         with torch.inference_mode():

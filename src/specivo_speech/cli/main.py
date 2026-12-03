@@ -1,20 +1,31 @@
 """The ``specivo-speech`` command: one entry point for every process.
 
-    specivo-speech api [--host H] [--port P] [--reload] [--no-access-log]
+    specivo-speech api [--host H] [--port P] [--reload] [--no-access-log] [PROXY FLAGS]
     specivo-speech daemon
-    specivo-speech realtime
+    specivo-speech realtime [PROXY FLAGS]
     specivo-speech migrate [--status]
     specivo-speech keys create --name NAME --scopes recognize
     specivo-speech fetch-models [MODEL_ID ...]
 
-Each subcommand imports its process lazily, so the base install (no server, no ML
-libraries) can still print the help.
+Every subcommand has its own argument parser: ``--help`` prints its usage and exits
+before any process starts or any database connection is made, and an unknown argument
+is refused with exit code 2. Each subcommand imports its process lazily, so the base
+install (no server, no ML libraries) can still print the help.
+
+PROXY FLAGS (both HTTP servers): --root-path PATH, --[no-]proxy-headers,
+--forwarded-allow-ips IPS; left out, ROOT_PATH, PROXY_HEADERS and FORWARDED_ALLOW_IPS
+apply.
 """
 
 from __future__ import annotations
 
+import argparse
 import sys
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from specivo_speech.core.settings import ProxySettings
 
 USAGE = """usage: specivo-speech COMMAND [ARGS...]
 
@@ -25,34 +36,91 @@ commands:
   migrate       apply database schema migrations (--status lists them)
   keys          manage API clients and keys
   fetch-models  download model weights into the engine cache
+
+`specivo-speech COMMAND --help` describes a command.
 """
+
+_SETTINGS_HINT = "Settings come from the environment and .env (see .env.example)."
+
+
+def _parser(name: str, description: str) -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(prog=f"specivo-speech {name}", description=f"{description} {_SETTINGS_HINT}")
+
+
+def _add_proxy_flags(parser: argparse.ArgumentParser) -> None:
+    """Reverse-proxy flags of both HTTP servers; left out, the settings apply."""
+    group = parser.add_argument_group("behind a reverse proxy")
+    group.add_argument(
+        "--root-path",
+        default=None,
+        help="path prefix the proxy serves this server under, e.g. /speech (default: ROOT_PATH, empty)",
+    )
+    group.add_argument(
+        "--proxy-headers",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="trust X-Forwarded-For/-Proto from --forwarded-allow-ips (default: PROXY_HEADERS, on)",
+    )
+    group.add_argument(
+        "--forwarded-allow-ips",
+        default=None,
+        help="comma-separated addresses whose forwarded headers are trusted, or '*' "
+        "(default: FORWARDED_ALLOW_IPS, 127.0.0.1)",
+    )
+
+
+def proxy_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    """The proxy flags as given (None: not given), for ``ProxySettings.uvicorn_proxy_options``."""
+    return {
+        "root_path": args.root_path,
+        "proxy_headers": args.proxy_headers,
+        "forwarded_allow_ips": args.forwarded_allow_ips,
+    }
+
+
+def api_parser() -> argparse.ArgumentParser:
+    """Flags of ``specivo-speech api``."""
+    parser = _parser("api", "Run the HTTP API.")
+    parser.add_argument("--host", default="0.0.0.0", help="address to listen on (default: %(default)s)")
+    parser.add_argument("--port", type=int, default=8000, help="port to listen on (default: %(default)s)")
+    parser.add_argument("--reload", action="store_true", help="reload on code changes (development)")
+    parser.add_argument("--no-access-log", action="store_true", help="do not log each request")
+    _add_proxy_flags(parser)
+    return parser
+
+
+def realtime_parser() -> argparse.ArgumentParser:
+    """Flags of ``specivo-speech realtime`` (host and port come from the settings)."""
+    parser = _parser("realtime", "Run the realtime recognize worker (host and port: REALTIME_HOST, REALTIME_PORT).")
+    _add_proxy_flags(parser)
+    return parser
+
+
+def api_options(args: argparse.Namespace, settings: ProxySettings) -> dict[str, Any]:
+    """``uvicorn.run`` keyword arguments of the API: the flags given, else the settings."""
+    return {
+        "host": args.host,
+        "port": args.port,
+        "reload": args.reload,
+        "access_log": not args.no_access_log,
+        **settings.uvicorn_proxy_options(**proxy_overrides(args)),
+    }
 
 
 def _api(argv: Sequence[str]) -> int:
-    import argparse
-
+    args = api_parser().parse_args(list(argv))
     import uvicorn
 
-    parser = argparse.ArgumentParser(prog="specivo-speech api", description="Run the HTTP API.")
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--reload", action="store_true", help="reload on code changes (development)")
-    parser.add_argument("--no-access-log", action="store_true")
-    args = parser.parse_args(list(argv))
     from specivo_speech.core.settings import get_settings
 
-    get_settings().require_database_password()
-    uvicorn.run(
-        "specivo_speech.api.main:app",
-        host=args.host,
-        port=args.port,
-        reload=args.reload,
-        access_log=not args.no_access_log,
-    )
+    settings = get_settings()
+    settings.require_database_password()
+    uvicorn.run("specivo_speech.api.main:app", **api_options(args, settings))
     return 0
 
 
 def _daemon(argv: Sequence[str]) -> int:
+    _parser("daemon", "Run the batch transcription daemon until SIGTERM or SIGINT.").parse_args(list(argv))
     from specivo_speech.workers.daemon_main import main
 
     main()
@@ -60,9 +128,10 @@ def _daemon(argv: Sequence[str]) -> int:
 
 
 def _realtime(argv: Sequence[str]) -> int:
+    args = realtime_parser().parse_args(list(argv))
     from specivo_speech.realtime.__main__ import main
 
-    main()
+    main(proxy_overrides(args))
     return 0
 
 

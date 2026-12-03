@@ -13,8 +13,14 @@
 # token is a build argument: run `specivo-speech fetch-models` against the cache
 # volume, or let the engine download on first load.
 
-ARG PYTHON_IMAGE=python:3.13-slim
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.10.4
+# Base images pinned by digest (multi-platform index), so a rebuild gets the same
+# bytes. To update: `docker buildx imagetools inspect <image:tag>` and copy the
+# top-level Digest; keep the tag in the comment. The uv version matches `version:` of
+# setup-uv in .github/workflows/ci.yml.
+# python:3.13-slim
+ARG PYTHON_IMAGE=python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+# ghcr.io/astral-sh/uv:0.10.4
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.10.4@sha256:4cac394b6b72846f8a85a7a0e577c6d61d4e17fe2ccee65d9451a8b3c9efb4ac
 
 FROM ${UV_IMAGE} AS uv
 

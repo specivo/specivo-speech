@@ -19,7 +19,11 @@ libraries mocked.
 Rules:
 
 - **Settings:** every environment variable is read in `core/settings.py` and nowhere
-  else.
+  else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+  connections use `database_url` (built with `URL.create`) or `psycopg_params()`
+  (keyword arguments), never a hand-formatted connection string.
+- **Command:** each `specivo-speech` subcommand has its own argparse parser; `--help`
+  must not start a process or connect to the database.
 - **Migrations:** plain SQL files `store/migrations/NNN_name.sql`, applied in order by
   `specivo-speech migrate` (or on start) and recorded with a checksum. Until the first
   release is published, the schema is one initial migration (`001_initial.sql`) and

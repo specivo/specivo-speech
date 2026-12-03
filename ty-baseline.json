@@ -1,87 +1,7 @@
 {
   "version": 0,
   "files": {
-    "src/specivo_speech/engines/gigaam_engine.py": [
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 25,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-callable",
-        "startColumn": 25,
-        "endColumn": 79,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 29,
-        "endColumn": 60,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-callable",
-        "startColumn": 29,
-        "endColumn": 21,
-        "lineCount": 3
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 69,
-        "endColumn": 115,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 39,
-        "endColumn": 52,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 26,
-        "endColumn": 39,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-callable",
-        "startColumn": 26,
-        "endColumn": 77,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 35,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 22,
-        "endColumn": 35,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-callable",
-        "startColumn": 22,
-        "endColumn": 82,
-        "lineCount": 1
-      }
-    ],
     "src/specivo_speech/engines/whisperx_script.py": [
-      {
-        "rule": "deprecated",
-        "startColumn": 41,
-        "endColumn": 47,
-        "lineCount": 1
-      },
-      {
-        "rule": "deprecated",
-        "startColumn": 41,
-        "endColumn": 47,
-        "lineCount": 1
-      },
       {
         "rule": "missing-attribute",
         "startColumn": 17,
@@ -100,14 +20,6 @@
         "rule": "invalid-explicit-return",
         "startColumn": 19,
         "endColumn": 55,
-        "lineCount": 1
-      }
-    ],
-    "src/specivo_speech/realtime/service.py": [
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 16,
-        "endColumn": 42,
         "lineCount": 1
       }
     ],

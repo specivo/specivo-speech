@@ -30,11 +30,11 @@ async def lifespan(app: FastAPI):
     if settings.migrate_on_start:
         from specivo_speech.store.migrate import run_migrations
 
-        await asyncio.to_thread(run_migrations, settings.psycopg_dsn)
+        await asyncio.to_thread(run_migrations, settings.psycopg_params())
 
     # Ensure the upload and transcript directories exist
-    Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
-    Path(settings.transcript_dir).mkdir(parents=True, exist_ok=True)
+    Path(settings.uploads_dir).mkdir(parents=True, exist_ok=True)
+    Path(settings.transcripts_dir).mkdir(parents=True, exist_ok=True)
 
     yield
 

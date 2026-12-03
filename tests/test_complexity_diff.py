@@ -180,6 +180,19 @@ class TestMain:
         assert "src/specivo_speech/new.py:1: route - cognitive 16, new" in out
         assert "kept" not in out
 
+    def test_checks_the_scripts_directory_too(
+        self, repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        (repo / "scripts").mkdir()
+        (repo / "scripts" / "tool.py").write_text(_branchy("report", 16))
+        (repo / "docs").mkdir()
+        (repo / "docs" / "example.py").write_text(_branchy("sample", 16))
+        monkeypatch.chdir(repo)
+        assert cd.main(["--base", "release/9.9.9"]) == 0
+        out = capsys.readouterr().out
+        assert "scripts/tool.py:1: report - cognitive 16, new" in out
+        assert "sample" not in out
+
     def test_unknown_base_exits_2_without_a_traceback(
         self, repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:

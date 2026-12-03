@@ -23,10 +23,10 @@ import hashlib
 import logging
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-
-import psycopg2
+from typing import Any
 
 log = logging.getLogger("migrate")
 
@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 )
 """
+
+
+# Where to connect: keyword arguments of ``psycopg2.connect``
+# (``DatabaseSettings.psycopg_params``). No connection strings: a value with a space or
+# a quote would need escaping.
+ConnectParams = Mapping[str, Any]
 
 
 class MigrationError(RuntimeError):
@@ -79,11 +85,17 @@ def discover(migrations_dir: Path = MIGRATIONS_DIR) -> list[Migration]:
     return [found[v] for v in sorted(found)]
 
 
-def dsn_from_env() -> str:
-    """libpq connection string from POSTGRES_* (core.settings.DatabaseSettings)."""
+def connect_params_from_env() -> dict[str, Any]:
+    """``psycopg2.connect`` arguments from POSTGRES_* (core.settings.DatabaseSettings)."""
     from specivo_speech.core.settings import load_database_settings
 
-    return load_database_settings().psycopg_dsn
+    return load_database_settings().psycopg_params()
+
+
+def _connect(params: ConnectParams | None):
+    import psycopg2  # server extra; imported here so `migrate --help` needs no driver
+
+    return psycopg2.connect(**(connect_params_from_env() if params is None else params))
 
 
 def _applied(cur) -> dict[str, str]:
@@ -91,10 +103,13 @@ def _applied(cur) -> dict[str, str]:
     return {row[0]: row[1] for row in cur.fetchall()}
 
 
-def run_migrations(dsn: str | None = None, migrations_dir: Path = MIGRATIONS_DIR) -> list[str]:
-    """Apply pending migrations. Returns the versions applied in this call."""
+def run_migrations(params: ConnectParams | None = None, migrations_dir: Path = MIGRATIONS_DIR) -> list[str]:
+    """Apply pending migrations. Returns the versions applied in this call.
+
+    ``params`` (``psycopg2.connect`` keyword arguments) default to the POSTGRES_* settings.
+    """
     migrations = discover(migrations_dir)
-    conn = psycopg2.connect(dsn or dsn_from_env())
+    conn = _connect(params)
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_lock(%s)", (_LOCK_KEY,))
@@ -140,10 +155,10 @@ def _run_locked(conn, migrations: list[Migration]) -> list[str]:
     return done
 
 
-def status(dsn: str | None = None, migrations_dir: Path = MIGRATIONS_DIR) -> list[tuple[str, str, str]]:
+def status(params: ConnectParams | None = None, migrations_dir: Path = MIGRATIONS_DIR) -> list[tuple[str, str, str]]:
     """Return (version, name, state) per migration; state is applied or pending."""
     migrations = discover(migrations_dir)
-    conn = psycopg2.connect(dsn or dsn_from_env())
+    conn = _connect(params)
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass('public.schema_migrations') IS NOT NULL")
@@ -163,7 +178,7 @@ def migrate_on_start_enabled() -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Apply database schema migrations.")
+    parser = argparse.ArgumentParser(prog="specivo-speech migrate", description="Apply database schema migrations.")
     parser.add_argument("--status", action="store_true", help="list migrations and their state")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")

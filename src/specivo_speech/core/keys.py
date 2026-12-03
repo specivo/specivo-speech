@@ -158,11 +158,9 @@ def _create(conn, name: str, scopes: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    import psycopg2
-
     from specivo_speech.core.settings import load_database_settings
 
-    ap = argparse.ArgumentParser(description="Manage API clients and keys.")
+    ap = argparse.ArgumentParser(prog="specivo-speech keys", description="Manage API clients and keys.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("create", help="create a client and its first key")
     p.add_argument("--name", required=True)
@@ -176,10 +174,12 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(cmd, help=f"{cmd} a client and all of its keys")
         p.add_argument("--name", required=True)
     args = ap.parse_args(argv)
+    # The server extra's driver: imported after parsing, so `keys --help` needs none.
+    import psycopg2
 
     database = load_database_settings()
     database.require_database_password()
-    conn = psycopg2.connect(database.psycopg_dsn)
+    conn = psycopg2.connect(**database.psycopg_params())
     try:
         if args.cmd == "create":
             return _create(conn, args.name, args.scopes)

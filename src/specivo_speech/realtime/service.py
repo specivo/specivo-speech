@@ -63,6 +63,8 @@ class GigaAMRecognizer:
         self._engine = engine
 
     def recognize(self, pcm: np.ndarray, word_timestamps: bool) -> Recognition:
+        if self._engine is None:
+            raise RuntimeError(f"model '{self.model_id}' is not loaded: call load() first")
         heads = self._engine.recognize_pcm(pcm, word_timestamps)
         e2e_text, e2e_words = heads.get("e2e") or heads.get("") or ("", [])
         raw_text, raw_words = heads.get("raw") or (e2e_text.lower(), e2e_words)

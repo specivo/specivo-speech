@@ -1,8 +1,8 @@
 """Structure check for the current change: only what it added or made worse.
 
 ``make complexity`` reports the whole package, so a new problem drowns in old
-debt. This script compares the Python files under ``src/specivo_speech/`` that
-changed since the merge base with ``BASE`` (committed, staged, unstaged and
+debt. This script compares the Python files under ``src/specivo_speech/`` and
+``scripts/`` that changed since the merge base with ``BASE`` (committed, staged, unstaged and
 untracked work alike) against their version on the base, and lists:
 
   * functions above the cognitive complexity limit (complexipy's default, 15)
@@ -33,7 +33,8 @@ from dataclasses import dataclass
 
 from complexipy import code_complexity
 
-PACKAGE = "src/specivo_speech"
+# The trees whose Python files are checked: the package and the developer scripts.
+CHECKED_DIRS = ("src/specivo_speech", "scripts")
 DEFAULT_MAX_COMPLEXITY = 15
 DEFAULT_MAX_LINES = 800
 # Markers that hide complexity: ruff's (C901, PLR09xx) and complexipy's own.
@@ -107,10 +108,10 @@ def parse_name_status(name_status: str, untracked: Iterable[str] = ()) -> Change
 
 
 def changes_since(merge_base: str) -> Changes:
-    """Python files under the package changed since ``merge_base``, untracked included."""
-    pathspec = f"{PACKAGE}/*.py"
-    name_status = _git("diff", "--name-status", "-M", "-z", merge_base, "--", pathspec)
-    untracked = _git("ls-files", "--others", "--exclude-standard", "-z", "--", pathspec)
+    """Python files under ``CHECKED_DIRS`` changed since ``merge_base``, untracked included."""
+    pathspecs = [f"{directory}/*.py" for directory in CHECKED_DIRS]
+    name_status = _git("diff", "--name-status", "-M", "-z", merge_base, "--", *pathspecs)
+    untracked = _git("ls-files", "--others", "--exclude-standard", "-z", "--", *pathspecs)
     return parse_name_status(name_status, filter(None, untracked.split("\0")))
 
 

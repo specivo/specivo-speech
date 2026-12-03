@@ -254,6 +254,13 @@ def is_video_file(filepath: Path) -> bool:
     return filepath.suffix.lower() in VIDEO_EXTENSIONS
 
 
+def _temp_wav(stem: str) -> Path:
+    """A new, empty temporary WAV file, created atomically. The caller removes it."""
+    fd, name = tempfile.mkstemp(suffix=".wav", prefix=f"atx_{stem}_")
+    os.close(fd)
+    return Path(name)
+
+
 def extract_audio_from_video(video_path: Path, output_wav: Path) -> bool:
     """Extract audio from video file to 16kHz mono WAV via ffmpeg."""
     try:
@@ -382,7 +389,7 @@ def load_diarization_pipeline(hf_token: str | None = None, device: str | None = 
     if token is None:
         from specivo_speech.core.settings import load_engine_settings
 
-        token = load_engine_settings().hf_token
+        token = load_engine_settings().hf_token_value()
     if token is None:
         # Try reading from huggingface-cli login token file
         hf_token_path = Path.home() / ".cache" / "huggingface" / "token"
@@ -438,7 +445,7 @@ def transcribe_file_raw(
     try:
         if is_video_file(filepath):
             _print(f"{YELLOW}    [1/4] Extracting audio from video...{NC}")
-            tmp_wav_path = Path(tempfile.mktemp(suffix=".wav", prefix=f"atx_{stem}_"))
+            tmp_wav_path = _temp_wav(stem)
             if not extract_audio_from_video(filepath, tmp_wav_path):
                 raise RuntimeError("Audio extraction from video failed")
             audio_path = tmp_wav_path
@@ -450,7 +457,7 @@ def transcribe_file_raw(
 
         # Save a temp WAV for diarization (it needs a file path)
         if diarize_pipeline is not None and tmp_wav_path is None:
-            tmp_wav_path = Path(tempfile.mktemp(suffix=".wav", prefix=f"atx_{stem}_"))
+            tmp_wav_path = _temp_wav(stem)
             sf.write(str(tmp_wav_path), audio, 16000)
         elif diarize_pipeline is not None and tmp_wav_path is not None:
             # Video case: tmp_wav_path already exists from extraction
