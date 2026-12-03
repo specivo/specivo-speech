@@ -1,0 +1,238 @@
+"""core.settings: names, defaults, empty values, flags and the database password rule."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from specivo_speech.core.settings import (
+    ConfigurationError,
+    DaemonSettings,
+    DatabaseSettings,
+    EngineSettings,
+    RealtimeSettings,
+    Settings,
+    get_realtime_settings,
+    get_settings,
+)
+
+_ALL_CLASSES = (DatabaseSettings, Settings, RealtimeSettings, EngineSettings, DaemonSettings)
+
+_DAEMON_VARS = (
+    "DEVICE",
+    "COMPUTE_TYPE",
+    "DIARIZE_DEVICE",
+    "DEFAULT_MODEL",
+    "PRELOAD_MODEL",
+    "MODEL_IDLE_UNLOAD_SECS",
+    "MIGRATE_ON_START",
+    "MACHINE_CONTROL_ENABLED",
+    "CLAIM_HEARTBEAT_SECS",
+    "STALE_CLAIM_SECS",
+    "MAX_FILE_RETRIES",
+    "RETRY_BACKOFF_SECS",
+    "RETRY_BACKOFF_MAX_SECS",
+    "HF_TOKEN",
+    "WHISPER_THREADS",
+    "TORCH_NUM_THREADS",
+    "GIGAAM_BATCH_SIZE",
+)
+
+
+@pytest.fixture
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
+    """No settings variables from the test run or the developer's shell; fresh caches."""
+    for name in (*_DAEMON_VARS, "ENVIRONMENT", "API_KEY", "HOST", "PORT", "MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("REALTIME_HOST", "REALTIME_PORT", "REALTIME_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB", "POSTGRES_HOST", "POSTGRES_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    get_realtime_settings.cache_clear()
+    yield monkeypatch
+    get_settings.cache_clear()
+    get_realtime_settings.cache_clear()
+
+
+# --- defaults ------------------------------------------------------------------
+
+
+def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
+    s = DaemonSettings()
+    assert (s.device, s.compute_type, s.diarize_device) == ("cuda", "float16", None)
+    assert s.default_model is None
+    assert s.preload_model is True
+    assert s.model_idle_unload_secs == 0.0
+    assert s.migrate_on_start is True
+    assert s.machine_control_enabled is True
+    assert (s.claim_heartbeat_secs, s.stale_claim_secs) == (30, 300)
+    assert (s.max_file_retries, s.retry_backoff_secs, s.retry_backoff_max_secs) == (2, 60, 3600)
+    assert (s.hf_token, s.whisper_threads, s.torch_num_threads, s.gigaam_batch_size) == (None, 8, None, None)
+    assert s.environment == "production"
+    assert s.postgres_password == ""
+
+
+def test_api_key_defaults_to_no_legacy_key(clean_env: pytest.MonkeyPatch) -> None:
+    assert Settings().api_key == ""
+
+
+# --- names -----------------------------------------------------------------------
+
+
+def test_settings_are_found_by_variable_name_only(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("HOST", "192.0.2.10")
+    clean_env.setenv("PORT", "9999")
+    clean_env.setenv("MODEL", "whisper-large-v3")
+    s = RealtimeSettings()
+    assert (s.host, s.port, s.model) == ("0.0.0.0", 8000, "gigaam-v4-ctc")
+
+    clean_env.setenv("REALTIME_HOST", "127.0.0.1")
+    clean_env.setenv("REALTIME_PORT", "8100")
+    clean_env.setenv("REALTIME_MODEL", "whisper-large-v3")
+    s = RealtimeSettings()
+    assert (s.host, s.port, s.model) == ("127.0.0.1", 8100, "whisper-large-v3")
+
+
+def test_field_names_are_not_accepted_as_arguments(clean_env: pytest.MonkeyPatch) -> None:
+    assert RealtimeSettings(port=9999).port == 8000
+    assert RealtimeSettings(REALTIME_PORT=9999).port == 9999
+
+
+# --- empty values ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cls", "variable", "attribute", "default"),
+    [
+        (DatabaseSettings, "POSTGRES_PORT", "postgres_port", 5432),
+        (DatabaseSettings, "POSTGRES_USER", "postgres_user", "transcribe"),
+        (Settings, "API_KEY", "api_key", ""),
+        (Settings, "MAX_UPLOAD_BYTES", "max_upload_bytes", 2 * 1024**3),
+        (Settings, "WEB_UI_ENABLED", "web_ui_enabled", True),
+        (RealtimeSettings, "REALTIME_PORT", "port", 8000),
+        (RealtimeSettings, "RECOGNIZE_MAX_SECONDS", "max_seconds", 45.0),
+        (EngineSettings, "TORCH_NUM_THREADS", "torch_num_threads", None),
+        (EngineSettings, "WHISPER_THREADS", "whisper_threads", 8),
+        (DaemonSettings, "DEFAULT_MODEL", "default_model", None),
+        (DaemonSettings, "PRELOAD_MODEL", "preload_model", True),
+        (DaemonSettings, "STALE_CLAIM_SECS", "stale_claim_secs", 300),
+    ],
+)
+def test_an_empty_variable_counts_as_unset(clean_env, cls, variable, attribute, default) -> None:
+    clean_env.setenv(variable, "")
+    assert getattr(cls(), attribute) == default
+
+
+def test_every_class_ignores_empty_variables() -> None:
+    assert all(cls.model_config.get("env_ignore_empty") is True for cls in _ALL_CLASSES)
+
+
+# --- flags -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0", False),
+        ("false", False),
+        ("FALSE", False),
+        ("no", False),
+        ("off", False),
+        (" Off ", False),
+        ("1", True),
+        ("true", True),
+        ("yes", True),
+        ("on", True),
+        ("anything", True),
+    ],
+)
+def test_daemon_flags_are_true_unless_0_false_no_off(clean_env, raw: str, expected: bool) -> None:
+    clean_env.setenv("MACHINE_CONTROL_ENABLED", raw)
+    clean_env.setenv("PRELOAD_MODEL", raw)
+    s = DaemonSettings()
+    assert (s.machine_control_enabled, s.preload_model) == (expected, expected)
+
+
+# --- database password rule --------------------------------------------------------
+
+
+@pytest.mark.parametrize("password", [None, "", "devpassword"])
+@pytest.mark.parametrize("cls", [DatabaseSettings, Settings, DaemonSettings])
+def test_outside_development_a_real_password_is_required(clean_env, cls, password: str | None) -> None:
+    clean_env.setenv("ENVIRONMENT", "production")
+    if password is not None:
+        clean_env.setenv("POSTGRES_PASSWORD", password)
+    with pytest.raises(ConfigurationError, match="POSTGRES_PASSWORD"):
+        cls().require_database_password()
+
+
+def test_a_real_password_is_accepted(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("ENVIRONMENT", "production")
+    clean_env.setenv("POSTGRES_PASSWORD", "a-real-secret")
+    DatabaseSettings().require_database_password()
+
+
+@pytest.mark.parametrize("password", [None, "devpassword"])
+def test_development_accepts_the_development_password(clean_env, password: str | None) -> None:
+    clean_env.setenv("ENVIRONMENT", "development")
+    if password is not None:
+        clean_env.setenv("POSTGRES_PASSWORD", password)
+    DatabaseSettings().require_database_password()
+
+
+def test_daemon_main_refuses_to_start_without_a_password(clean_env: pytest.MonkeyPatch) -> None:
+    from specivo_speech.workers import daemon_main
+
+    clean_env.setenv("ENVIRONMENT", "production")
+    with pytest.raises(ConfigurationError, match="POSTGRES_PASSWORD"):
+        daemon_main.main()
+
+
+@pytest.mark.parametrize("argv", [["migrate"], ["migrate", "--status"], ["keys", "list"], ["realtime"]])
+def test_commands_refuse_to_start_without_a_password(clean_env, capsys, argv: list[str]) -> None:
+    from specivo_speech.cli.main import main
+
+    clean_env.setenv("ENVIRONMENT", "production")
+    assert main(argv) == 2
+    assert "POSTGRES_PASSWORD" in capsys.readouterr().err
+
+
+def test_api_command_refuses_to_start_without_a_password(clean_env, capsys, monkeypatch) -> None:
+    import uvicorn
+
+    from specivo_speech.cli.main import main
+
+    started: list[str] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: started.append("run"))
+    clean_env.setenv("ENVIRONMENT", "production")
+    assert main(["api"]) == 2
+    assert started == []
+    assert "POSTGRES_PASSWORD" in capsys.readouterr().err
+
+
+# --- .env ----------------------------------------------------------------------------
+
+
+def test_env_file_is_read_when_given(clean_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("POSTGRES_PASSWORD=from-file\nDEVICE=cpu\nSTALE_CLAIM_SECS=\nREALTIME_PORT=8200\n")
+    daemon = DaemonSettings(_env_file=env_file)
+    assert (daemon.postgres_password, daemon.device, daemon.stale_claim_secs) == ("from-file", "cpu", 300)
+    assert RealtimeSettings(_env_file=env_file).port == 8200
+
+
+def test_environment_variables_win_over_the_env_file(clean_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("DEVICE=cpu\n")
+    clean_env.setenv("DEVICE", "cuda")
+    assert DaemonSettings(_env_file=env_file).device == "cuda"
+
+
+def test_tests_never_read_a_dotenv_in_the_working_directory(clean_env, tmp_path, monkeypatch) -> None:
+    (tmp_path / ".env").write_text("DEVICE=cpu\nAPI_KEY=from-a-developer-file\n")
+    monkeypatch.chdir(tmp_path)
+    assert DaemonSettings().device == "cuda"
+    assert Settings().api_key == ""
