@@ -69,3 +69,26 @@ class TestAdminStatus:
         data = (await client.get(STATUS_URL, headers=auth_headers())).json()
         assert data["queue_summary"]["active"] == 1
         assert data["file_summary"]["pending"] == 1
+
+    async def test_gpu_and_disk_probes_run_off_the_event_loop(self, client: AsyncClient, monkeypatch):
+        import threading
+
+        from specivo_speech.api.models import GpuInfo
+        from specivo_speech.api.routers import admin
+
+        loop_thread = threading.get_ident()
+        seen: list[int] = []
+
+        def gpu() -> GpuInfo:
+            seen.append(threading.get_ident())
+            return GpuInfo(available=False)
+
+        def disk(path: str):
+            seen.append(threading.get_ident())
+            return None
+
+        monkeypatch.setattr(admin, "_get_gpu_info", gpu)
+        monkeypatch.setattr(admin, "_get_disk_usage", disk)
+        resp = await client.get(STATUS_URL, headers=auth_headers())
+        assert resp.status_code == 200
+        assert len(seen) == 2 and loop_thread not in seen

@@ -4,6 +4,7 @@
 daemon state, the current file, GPU and disk usage, and the queue and file counts.
 """
 
+import asyncio
 import subprocess
 from typing import Annotated
 
@@ -83,12 +84,16 @@ async def admin_status(db: Annotated[AsyncSession, Depends(get_db)]) -> AdminSta
     for status_val, count in file_counts_result:
         setattr(file_summary, status_val.value, count)
 
+    # nvidia-smi may take seconds and statvfs may block on a network mount: off the loop.
+    gpu_info, disk_usage = await asyncio.gather(
+        asyncio.to_thread(_get_gpu_info), asyncio.to_thread(_get_disk_usage, "/data")
+    )
     return AdminStatusResponse(
         daemon_status=daemon_status,
         models_loaded=models_loaded,
         current_file_id=current_file_id,
-        gpu_info=_get_gpu_info(),
-        disk_usage=_get_disk_usage("/data"),
+        gpu_info=gpu_info,
+        disk_usage=disk_usage,
         queue_summary=queue_summary,
         file_summary=file_summary,
     )

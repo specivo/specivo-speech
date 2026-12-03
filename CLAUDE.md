@@ -19,8 +19,12 @@ Rules:
 - **Settings:** every environment variable is read in `core/settings.py` and nowhere
   else.
 - **Migrations:** plain SQL files `store/migrations/NNN_name.sql`, applied in order by
-  `specivo-speech migrate` (or on start) and recorded with a checksum. Never edit an
-  applied file; add the next number.
+  `specivo-speech migrate` (or on start) and recorded with a checksum. Until the first
+  release is published, the schema is one initial migration (`001_initial.sql`) and
+  schema changes are made in it, in place; dev and test databases must be recreated
+  after a schema change (`make dev-down` and remove the dev volumes; `make
+  test-db-down`). From the first published release on, an applied migration is never
+  edited: every change is a new migration with the next number.
 - **Imports:** checked by import-linter (`[tool.importlinter]` in `pyproject.toml`):
   `transcript` imports nothing from `store` or `api`; `engines` import only `core` and
   `registry`; `api` never imports an engine; `core` imports nothing else of the package.
@@ -38,7 +42,7 @@ make test-db-up               # test PostgreSQL on localhost:5455 (tmpfs, projec
 make test                     # the whole suite; ARGS="tests/test_x.py" for a part
 make test-db-down
 make dev-up / dev-down        # dev stack (project specivo-speech-dev); PROFILES="--profile realtime --profile daemon"
-make dev-key                  # an admin key for the dev stack (keys are only made with `specivo-speech keys`)
+make dev-key [NAME=..]        # a new admin key for the dev stack, each run a new client (keys only via `specivo-speech keys`)
 make complexity               # cognitive complexity of the whole package (complexipy)
 make complexity-diff          # structure check of this change against the release branch
 make trivy-fs                 # Trivy: lockfile, Dockerfile, secrets

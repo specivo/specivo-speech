@@ -245,7 +245,9 @@ async def test_not_ready_until_warm_up(db_session, recognize_key):
         assert resp.headers["Retry-After"]
         service.load_and_warm_up()  # fake model: loads and warms up instantly
         health = await c.get(f"{URL}/health")
-    assert health.status_code == 200 and health.json()["models"] == ["gigaam-v4-ctc"]
+        status = await c.get(f"{URL}/status", headers=_h(recognize_key))
+    assert health.status_code == 200 and health.json() == {"status": "ok"}
+    assert status.status_code == 200 and status.json()["models"] == ["gigaam-v4-ctc"]
 
 
 async def test_busy_when_waiting_room_is_full(db_session, recognize_key):
@@ -513,11 +515,38 @@ async def test_keep_warm_failure_does_not_stop_the_task(caplog):
     assert "keep-warm recognition failed: RuntimeError" in caplog.text
 
 
-async def test_health_reports_idle_seconds(db_session):
+async def test_status_reports_idle_seconds(db_session, recognize_key):
     app, _ = _make(db_session)
     async with _client(app) as c:
-        body = (await c.get(f"{URL}/health")).json()
+        body = (await c.get(f"{URL}/status", headers=_h(recognize_key))).json()
     assert isinstance(body["idle_secs"], int)
+    assert body["status"] == "ready" and body["waiting"] == 0 and body["load_error"] is None
+
+
+async def test_health_without_key_says_only_ok(db_session):
+    app, _ = _make(db_session)
+    async with _client(app) as c:
+        resp = await c.get(f"{URL}/health")
+    assert resp.status_code == 200 and resp.json() == {"status": "ok"}
+
+
+async def test_health_while_loading_hides_the_load_error(db_session):
+    app, service = _make(db_session, ready=False)
+    service.load_error = "RuntimeError: weights missing at a private path"
+    async with _client(app) as c:
+        resp = await c.get(f"{URL}/health")
+    _assert_error(resp, 503, "not_ready")
+    assert "private path" not in resp.text
+
+
+async def test_status_needs_a_recognize_or_admin_key(db_session, pg):
+    batch = keys.create_client(pg, "uploader", ["batch"])
+    admin = keys.create_client(pg, "operator", ["admin"])
+    app, _ = _make(db_session)
+    async with _client(app) as c:
+        _assert_error(await c.get(f"{URL}/status"), 401, "unauthorized")
+        _assert_error(await c.get(f"{URL}/status", headers=_h(batch)), 403, "forbidden")
+        assert (await c.get(f"{URL}/status", headers=_h(admin))).status_code == 200
 
 
 # --- failure logs ------------------------------------------------------------------

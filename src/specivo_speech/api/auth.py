@@ -39,6 +39,11 @@ _TOUCH_SQL = text(
 )
 
 
+# Every route dependency that checks a scoped key. The route inventory tests assert that
+# each route except the health endpoints carries one of them.
+KEY_CHECKS: set = set()
+
+
 @dataclass(frozen=True)
 class Principal:
     client: str
@@ -85,6 +90,7 @@ def scoped(read: str, write: str):
         request.state.principal = principal
         return principal
 
+    KEY_CHECKS.add(dependency)
     return dependency
 
 

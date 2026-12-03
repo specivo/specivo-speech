@@ -24,12 +24,12 @@ from email.parser import BytesParser
 from email.policy import HTTP
 from typing import Literal
 
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from specivo_speech.api.auth import authenticate
+from specivo_speech.api.auth import KEY_CHECKS, authenticate
 from specivo_speech.api.database import AsyncSessionLocal
 from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
 from specivo_speech.realtime import audio
@@ -83,6 +83,8 @@ def _error_response(
 
 
 RECOGNIZE_PATH = "/api/v1/recognize"
+HEALTH_PATH = "/api/v1/recognize/health"
+STATUS_PATH = "/api/v1/recognize/status"
 
 
 def _log_failure(request: Request, status: int, started: float) -> None:
@@ -187,20 +189,10 @@ def create_app(
         log.error("request %s failed: %s", getattr(request.state, "request_id", "-"), type(exc).__name__)
         return _error_response(request, 500, "internal", "internal error")
 
-    @app.get("/api/v1/recognize/health")
-    async def health(request: Request):
-        svc: RecognizeService | None = request.app.state.service
-        if svc is None or not svc.ready:
-            message = svc.load_error if svc and svc.load_error else "model is loading"
-            return _error_response(request, 503, "not_ready", message)
-        return {
-            "status": "ready",
-            "models": svc.model_ids,
-            "waiting": svc.gate.waiting,
-            "idle_secs": int(svc.idle_secs),
-        }
+    app.add_api_route(HEALTH_PATH, _health, methods=["GET"])
+    app.add_api_route(STATUS_PATH, _status, methods=["GET"], dependencies=[Depends(require_recognize)])
 
-    @app.post(RECOGNIZE_PATH)
+    @app.post(RECOGNIZE_PATH, dependencies=[Depends(require_recognize)])
     async def recognize(
         request: Request,
         model: str | None = Query(default=None),
@@ -214,9 +206,6 @@ def create_app(
         deadline = t_start + cfg.deadline_secs
         timings: dict[str, int] = {}
         request.state.timings = timings  # read by the failure log line
-
-        async with request.app.state.session_factory() as db:
-            await _authorize(request, db)
 
         svc: RecognizeService | None = request.app.state.service
         if svc is None or not svc.ready:
@@ -308,6 +297,45 @@ def create_app(
         )
 
     return app
+
+
+async def _health(request: Request):
+    """No key: ``{"status": "ok"}`` once the model is warm, 503 ``not_ready`` before.
+
+    Says nothing else (no models, queue or load error); the details are at
+    ``GET /api/v1/recognize/status`` with a ``recognize`` (or ``admin``) key.
+    """
+    svc: RecognizeService | None = request.app.state.service
+    if svc is None or not svc.ready:
+        return _error_response(request, 503, "not_ready", "model is loading")
+    return {"status": "ok"}
+
+
+async def _status(request: Request):
+    """Models, waiting requests, idle time and load error; needs the ``recognize`` scope."""
+    svc: RecognizeService | None = request.app.state.service
+    if svc is None:
+        return {"status": "not_ready", "models": [], "waiting": 0, "idle_secs": 0, "load_error": None}
+    return {
+        "status": "ready" if svc.ready else "not_ready",
+        "models": svc.model_ids,
+        "waiting": svc.gate.waiting,
+        "idle_secs": int(svc.idle_secs),
+        "load_error": svc.load_error,
+    }
+
+
+async def require_recognize(request: Request) -> None:
+    """Route dependency: a stored key with the ``recognize`` scope, in this worker's error format.
+
+    The key check opens its own short session, so no connection is held while the
+    request waits for the model or runs inference.
+    """
+    async with request.app.state.session_factory() as db:
+        await _authorize(request, db)
+
+
+KEY_CHECKS.add(require_recognize)
 
 
 async def _authorize(request: Request, db: AsyncSession) -> None:

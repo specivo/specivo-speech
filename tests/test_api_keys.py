@@ -45,7 +45,7 @@ def test_parse_scopes_rejects_unknown_and_empty():
 
 def test_generated_keys_are_unique_and_only_hash_is_stored(pg):
     key = keys.create_client(pg, "c1", ["read"])
-    assert key.startswith(keys.KEY_PREFIX) and len(key) > 40
+    assert key.startswith("ssk_") and keys.KEY_PREFIX == "ssk_" and len(key) > 40
     with pg.cursor() as cur:
         cur.execute("SELECT prefix, key_hash FROM api_keys")
         prefix, key_hash = cur.fetchone()
@@ -149,6 +149,10 @@ def test_cli_create_list_revoke(pg, capsys, monkeypatch):
     assert keys.main(["create", "--name", "cli-client", "--scopes", "recognize"]) == 0
     key = capsys.readouterr().out.strip()
     assert key.startswith(keys.KEY_PREFIX)
+
+    # a second create with the same name is refused with a hint, not a traceback
+    assert keys.main(["create", "--name", "cli-client", "--scopes", "recognize"]) == 1
+    assert "add-key --name cli-client" in capsys.readouterr().err
 
     assert keys.main(["list"]) == 0
     listing = capsys.readouterr().out

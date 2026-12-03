@@ -16,7 +16,7 @@ Usage (connection settings from POSTGRES_*, as for ``specivo-speech migrate``)::
     specivo-speech keys create --name phone-bridge --scopes recognize
     specivo-speech keys add-key --name phone-bridge      # second key, for rotation
     specivo-speech keys list
-    specivo-speech keys revoke rtk_AbCd1234
+    specivo-speech keys revoke ssk_AbCd1234
     specivo-speech keys disable --name phone-bridge      # all of its keys stop working
 """
 
@@ -37,7 +37,7 @@ _IMPLIES: dict[str, frozenset[str]] = {
     "recognize": frozenset({"recognize"}),
 }
 
-KEY_PREFIX = "rtk_"
+KEY_PREFIX = "ssk_"
 _PREFIX_LEN = len(KEY_PREFIX) + 8
 
 
@@ -136,6 +136,27 @@ def list_keys(conn) -> list[tuple]:
         return cur.fetchall()
 
 
+def _create(conn, name: str, scopes: str) -> int:
+    """``keys create``: print the new key; refuse a name that exists with a hint."""
+    import psycopg2
+    from psycopg2 import errorcodes
+
+    try:
+        key = create_client(conn, name, parse_scopes(scopes))
+    except psycopg2.IntegrityError as exc:
+        if exc.pgcode != errorcodes.UNIQUE_VIOLATION:
+            raise
+        print(
+            f"error: a client named {name!r} exists; add a key to it with "
+            f"`specivo-speech keys add-key --name {name}` or pick another name",
+            file=sys.stderr,
+        )
+        return 1
+    print(key)
+    print("Store this key now; it is not shown again.", file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     import psycopg2
 
@@ -161,10 +182,8 @@ def main(argv: list[str] | None = None) -> int:
     conn = psycopg2.connect(database.psycopg_dsn)
     try:
         if args.cmd == "create":
-            key = create_client(conn, args.name, parse_scopes(args.scopes))
-            print(key)
-            print("Store this key now; it is not shown again.", file=sys.stderr)
-        elif args.cmd == "add-key":
+            return _create(conn, args.name, args.scopes)
+        if args.cmd == "add-key":
             print(add_key(conn, args.name))
             print("Store this key now; it is not shown again.", file=sys.stderr)
         elif args.cmd == "list":
