@@ -2,18 +2,30 @@
 
 from __future__ import annotations
 
-import importlib
 import signal
+import subprocess
+import sys
 
 import pytest
 
 from specivo_speech.workers import daemon_main
 
+_CHECK_IMPORT = """
+import signal
+before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+import specivo_speech.workers.daemon_main
+after = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+print("unchanged" if after == before else f"changed: {after!r}")
+"""
+
 
 def test_importing_the_daemon_leaves_signal_handlers_alone() -> None:
-    before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
-    importlib.reload(daemon_main)
-    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+    """In a fresh process, where nothing imported the daemon before."""
+    done = subprocess.run(
+        [sys.executable, "-c", _CHECK_IMPORT], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "unchanged"
 
 
 def test_main_installs_the_handlers_while_it_runs_and_restores_them(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import uuid
 from collections.abc import Iterator
 
@@ -14,7 +13,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from specivo_speech.core.settings import DatabaseSettings, Settings
 from specivo_speech.store.migrate import status
-from tests.conftest import TEST_PG_DSN
+from tests.conftest import TEST_PG_PARAMS
 
 # Space, @, /, : and % in one password.
 PASSWORD = "a b@c/d:e%41f"
@@ -22,30 +21,37 @@ PASSWORD = "a b@c/d:e%41f"
 
 @pytest.fixture
 def awkward_role() -> Iterator[str]:
-    """A throw-away login role whose password holds every awkward character."""
+    """A throw-away login role whose password holds every awkward character.
+
+    Dropped in ``finally`` (if it exists), so a failure half-way never leaves it behind.
+    """
     role = f"speech_url_{uuid.uuid4().hex[:8]}"
-    admin = psycopg2.connect(TEST_PG_DSN)
+    name = sql.Identifier(role)
+    admin = psycopg2.connect(**TEST_PG_PARAMS)
     admin.autocommit = True
     try:
         with admin.cursor() as cur:
-            cur.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD %s").format(sql.Identifier(role)), (PASSWORD,))
-            cur.execute(sql.SQL("GRANT SELECT ON schema_migrations TO {}").format(sql.Identifier(role)))
+            cur.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD %s").format(name), (PASSWORD,))
+            cur.execute(sql.SQL("GRANT SELECT ON schema_migrations TO {}").format(name))
         yield role
-        with admin.cursor() as cur:
-            cur.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
-            cur.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
     finally:
+        with admin.cursor() as cur:
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
+            if cur.fetchone():
+                cur.execute(sql.SQL("DROP OWNED BY {}").format(name))
+            cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(name))
         admin.close()
 
 
 def _settings(cls, role: str):
+    """Settings of ``role`` on the test database: the same host and port as the admin."""
     return cls(
         ENVIRONMENT="production",
-        POSTGRES_HOST=os.environ.get("POSTGRES_HOST", "localhost"),
-        POSTGRES_PORT=int(os.environ.get("POSTGRES_PORT", "5455")),
+        POSTGRES_HOST=TEST_PG_PARAMS["host"],
+        POSTGRES_PORT=TEST_PG_PARAMS["port"],
         POSTGRES_USER=role,
         POSTGRES_PASSWORD=PASSWORD,
-        POSTGRES_DB=os.environ.get("POSTGRES_DB", "transcribe"),
+        POSTGRES_DB=TEST_PG_PARAMS["dbname"],
     )
 
 

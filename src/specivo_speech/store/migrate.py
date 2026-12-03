@@ -46,9 +46,10 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 """
 
 
-# Where to connect: keyword arguments of ``psycopg2.connect`` (what the processes
-# pass, see ``DatabaseSettings.psycopg_params``) or a libpq connection string.
-ConnectTarget = Mapping[str, Any] | str
+# Where to connect: keyword arguments of ``psycopg2.connect``
+# (``DatabaseSettings.psycopg_params``). No connection strings: a value with a space or
+# a quote would need escaping.
+ConnectParams = Mapping[str, Any]
 
 
 class MigrationError(RuntimeError):
@@ -91,13 +92,10 @@ def connect_params_from_env() -> dict[str, Any]:
     return load_database_settings().psycopg_params()
 
 
-def _connect(target: ConnectTarget | None):
+def _connect(params: ConnectParams | None):
     import psycopg2  # server extra; imported here so `migrate --help` needs no driver
 
-    target = connect_params_from_env() if target is None else target
-    if isinstance(target, str):
-        return psycopg2.connect(target)
-    return psycopg2.connect(**target)
+    return psycopg2.connect(**(connect_params_from_env() if params is None else params))
 
 
 def _applied(cur) -> dict[str, str]:
@@ -105,13 +103,13 @@ def _applied(cur) -> dict[str, str]:
     return {row[0]: row[1] for row in cur.fetchall()}
 
 
-def run_migrations(target: ConnectTarget | None = None, migrations_dir: Path = MIGRATIONS_DIR) -> list[str]:
+def run_migrations(params: ConnectParams | None = None, migrations_dir: Path = MIGRATIONS_DIR) -> list[str]:
     """Apply pending migrations. Returns the versions applied in this call.
 
-    ``target`` defaults to the POSTGRES_* settings.
+    ``params`` (``psycopg2.connect`` keyword arguments) default to the POSTGRES_* settings.
     """
     migrations = discover(migrations_dir)
-    conn = _connect(target)
+    conn = _connect(params)
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_lock(%s)", (_LOCK_KEY,))
@@ -157,10 +155,10 @@ def _run_locked(conn, migrations: list[Migration]) -> list[str]:
     return done
 
 
-def status(target: ConnectTarget | None = None, migrations_dir: Path = MIGRATIONS_DIR) -> list[tuple[str, str, str]]:
+def status(params: ConnectParams | None = None, migrations_dir: Path = MIGRATIONS_DIR) -> list[tuple[str, str, str]]:
     """Return (version, name, state) per migration; state is applied or pending."""
     migrations = discover(migrations_dir)
-    conn = _connect(target)
+    conn = _connect(params)
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass('public.schema_migrations') IS NOT NULL")

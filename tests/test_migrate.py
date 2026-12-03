@@ -2,37 +2,38 @@
 
 from __future__ import annotations
 
-import os
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import psycopg2
 import pytest
 
 from specivo_speech.store import migrate
+from tests.conftest import TEST_PG_PARAMS
 
-_PG_PORT = os.environ.get("POSTGRES_PORT", "5455")
-_ADMIN_DSN = f"host=localhost port={_PG_PORT} user=transcribe password=devpassword dbname=postgres"
+_ADMIN = {**TEST_PG_PARAMS, "dbname": "postgres"}
 
 
 @pytest.fixture
-def empty_db():
-    """Create an empty database for one test and drop it afterwards."""
+def empty_db() -> Iterator[dict[str, Any]]:
+    """Create an empty database for one test and drop it afterwards; yields its connect params."""
     name = f"migrate_test_{uuid.uuid4().hex[:10]}"
-    admin = psycopg2.connect(_ADMIN_DSN)
+    admin = psycopg2.connect(**_ADMIN)
     admin.autocommit = True
     with admin.cursor() as cur:
         cur.execute(f'CREATE DATABASE "{name}"')
     try:
-        yield f"host=localhost port={_PG_PORT} user=transcribe password=devpassword dbname={name}"
+        yield {**TEST_PG_PARAMS, "dbname": name}
     finally:
         with admin.cursor() as cur:
             cur.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
         admin.close()
 
 
-def _query(dsn: str, sql: str):
-    conn = psycopg2.connect(dsn)
+def _query(params: dict[str, Any], sql: str):
+    conn = psycopg2.connect(**params)
     try:
         with conn.cursor() as cur:
             cur.execute(sql)
@@ -41,9 +42,9 @@ def _query(dsn: str, sql: str):
         conn.close()
 
 
-def _columns(dsn: str, table: str) -> set[str]:
+def _columns(params: dict[str, Any], table: str) -> set[str]:
     return {
-        r[0] for r in _query(dsn, f"SELECT column_name FROM information_schema.columns WHERE table_name = '{table}'")
+        r[0] for r in _query(params, f"SELECT column_name FROM information_schema.columns WHERE table_name = '{table}'")
     }
 
 
