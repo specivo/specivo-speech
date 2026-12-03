@@ -13,6 +13,7 @@ defaults are the ones the processes used before they shared this module.
 - ``EngineSettings``: what the engines read when they load a model.
 - ``DatabaseSettings``: the connection alone, for the migration and key commands.
 - ``DataDirSettings``: the upload and transcript directories (API and daemon).
+- ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
 
 Rules shared by every class:
 
@@ -141,7 +142,39 @@ class DataDirSettings(BaseSettings):
     transcripts_dir: str = Field(default="/data/transcripts", alias="TRANSCRIPTS_DIR")
 
 
-class Settings(DataDirSettings, DatabaseSettings):
+class ProxySettings(BaseSettings):
+    """Running behind a reverse proxy: shared by both HTTP servers (API and realtime).
+
+    ``specivo-speech api`` and ``specivo-speech realtime`` pass these to uvicorn; the
+    flags --root-path, --[no-]proxy-headers and --forwarded-allow-ips override them.
+    The defaults are uvicorn's own.
+    """
+
+    model_config = _COMMON
+
+    # The path prefix the proxy serves the server under, e.g. /speech; empty: the root.
+    root_path: str = Field(default="", alias="ROOT_PATH")
+    # Trust X-Forwarded-For / X-Forwarded-Proto from the addresses below.
+    proxy_headers: bool = Field(default=True, alias="PROXY_HEADERS")
+    # Comma-separated addresses or networks whose forwarded headers are trusted; "*"
+    # trusts every client (only when nothing but the proxy can reach the server).
+    forwarded_allow_ips: str = Field(default="127.0.0.1", alias="FORWARDED_ALLOW_IPS")
+
+    def uvicorn_proxy_options(
+        self,
+        root_path: str | None = None,
+        proxy_headers: bool | None = None,
+        forwarded_allow_ips: str | None = None,
+    ) -> dict[str, Any]:
+        """``uvicorn.run`` keyword arguments: each value given wins over its setting."""
+        return {
+            "root_path": self.root_path if root_path is None else root_path,
+            "proxy_headers": self.proxy_headers if proxy_headers is None else proxy_headers,
+            "forwarded_allow_ips": self.forwarded_allow_ips if forwarded_allow_ips is None else forwarded_allow_ips,
+        }
+
+
+class Settings(ProxySettings, DataDirSettings, DatabaseSettings):
     """The API process."""
 
     model_config = _COMMON
@@ -151,23 +184,13 @@ class Settings(DataDirSettings, DatabaseSettings):
     # deployment runs `specivo-speech migrate` as a separate step.
     migrate_on_start: bool = Field(default=True, alias="MIGRATE_ON_START")
 
-    # Behind a reverse proxy (``specivo-speech api`` passes these to uvicorn; flags of
-    # the same names override them). The path prefix the proxy serves the API under,
-    # e.g. /speech; empty: served at the root.
-    api_root_path: str = Field(default="", alias="API_ROOT_PATH")
-    # Trust X-Forwarded-For / X-Forwarded-Proto from the addresses below.
-    api_proxy_headers: bool = Field(default=True, alias="API_PROXY_HEADERS")
-    # Comma-separated addresses or networks whose forwarded headers are trusted; "*"
-    # trusts every client (only when nothing but the proxy can reach the API).
-    api_forwarded_allow_ips: str = Field(default="127.0.0.1", alias="API_FORWARDED_ALLOW_IPS")
-
 
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
 
 
-class RealtimeSettings(BaseSettings):
+class RealtimeSettings(ProxySettings):
     """The realtime recognize worker (database and keys: ``Settings``)."""
 
     model_config = _COMMON

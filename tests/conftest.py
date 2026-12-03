@@ -27,6 +27,7 @@ def _ignore_dotenv() -> None:
     for cls in (
         _settings_module.DatabaseSettings,
         _settings_module.DataDirSettings,
+        _settings_module.ProxySettings,
         _settings_module.Settings,
         _settings_module.RealtimeSettings,
         _settings_module.EngineSettings,
@@ -52,17 +53,28 @@ from specivo_speech.core.settings import Settings, get_settings
 
 # A scoped key with the admin scope (every scope), stored by the `client` fixture.
 TEST_API_KEY = keys.KEY_PREFIX + "test-admin-key-for-the-api-tests"
+# The one source of the test database's address: POSTGRES_HOST / POSTGRES_PORT.
+TEST_PG_HOST = os.environ.get("POSTGRES_HOST", "localhost")
 _PG_PORT = os.environ.get("POSTGRES_PORT", "5455")
-TEST_DB_URL = f"postgresql+asyncpg://transcribe:devpassword@localhost:{_PG_PORT}/transcribe"
-TEST_PG_DSN = f"host=localhost port={_PG_PORT} user=transcribe password=devpassword dbname=transcribe"
+TEST_PG_PORT = int(_PG_PORT)
+# psycopg2.connect keyword arguments of the test database (the migration runner takes these).
+TEST_PG_PARAMS: dict[str, str | int] = {
+    "host": TEST_PG_HOST,
+    "port": TEST_PG_PORT,
+    "user": "transcribe",
+    "password": "devpassword",
+    "dbname": "transcribe",
+}
+TEST_DB_URL = f"postgresql+asyncpg://transcribe:devpassword@{TEST_PG_HOST}:{_PG_PORT}/transcribe"
+TEST_PG_DSN = f"host={TEST_PG_HOST} port={_PG_PORT} user=transcribe password=devpassword dbname=transcribe"
 
 
 def get_test_settings() -> Settings:
     # Settings are found by their variable names only (no field names).
     return Settings(
         ENVIRONMENT="production",
-        POSTGRES_HOST="localhost",
-        POSTGRES_PORT=int(_PG_PORT),
+        POSTGRES_HOST=TEST_PG_HOST,
+        POSTGRES_PORT=TEST_PG_PORT,
         POSTGRES_USER="transcribe",
         POSTGRES_PASSWORD="devpassword",
         POSTGRES_DB="transcribe",
@@ -82,7 +94,7 @@ def _migrated_schema() -> None:
     """Bring the test database to the current schema once per test session."""
     from specivo_speech.store.migrate import run_migrations
 
-    run_migrations(TEST_PG_DSN)
+    run_migrations(TEST_PG_PARAMS)
 
 
 @pytest_asyncio.fixture

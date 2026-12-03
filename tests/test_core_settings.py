@@ -13,13 +13,22 @@ from specivo_speech.core.settings import (
     DatabaseSettings,
     DataDirSettings,
     EngineSettings,
+    ProxySettings,
     RealtimeSettings,
     Settings,
     get_realtime_settings,
     get_settings,
 )
 
-_ALL_CLASSES = (DatabaseSettings, DataDirSettings, Settings, RealtimeSettings, EngineSettings, DaemonSettings)
+_ALL_CLASSES = (
+    DatabaseSettings,
+    DataDirSettings,
+    ProxySettings,
+    Settings,
+    RealtimeSettings,
+    EngineSettings,
+    DaemonSettings,
+)
 
 _DAEMON_VARS = (
     "DEVICE",
@@ -41,7 +50,7 @@ _DAEMON_VARS = (
 )
 
 _DIR_VARS = ("UPLOADS_DIR", "TRANSCRIPTS_DIR", "UPLOAD_DIR", "TRANSCRIPT_DIR")
-_PROXY_VARS = ("API_ROOT_PATH", "API_PROXY_HEADERS", "API_FORWARDED_ALLOW_IPS")
+_PROXY_VARS = ("ROOT_PATH", "PROXY_HEADERS", "FORWARDED_ALLOW_IPS")
 
 
 @pytest.fixture
@@ -329,18 +338,26 @@ def test_the_old_api_directory_names_are_not_read(clean_env: pytest.MonkeyPatch)
 # --- reverse proxy -------------------------------------------------------------------------
 
 
-def test_proxy_settings_default_to_uvicorn_defaults(clean_env: pytest.MonkeyPatch) -> None:
-    s = Settings()
-    assert (s.api_root_path, s.api_proxy_headers, s.api_forwarded_allow_ips) == ("", True, "127.0.0.1")
+@pytest.mark.parametrize("cls", [Settings, RealtimeSettings])
+def test_proxy_settings_default_to_uvicorn_defaults(clean_env: pytest.MonkeyPatch, cls) -> None:
+    s = cls()
+    assert (s.root_path, s.proxy_headers, s.forwarded_allow_ips) == ("", True, "127.0.0.1")
 
 
-def test_proxy_settings_from_the_environment(clean_env: pytest.MonkeyPatch) -> None:
-    clean_env.setenv("API_ROOT_PATH", "/speech")
-    clean_env.setenv("API_PROXY_HEADERS", "false")
-    clean_env.setenv("API_FORWARDED_ALLOW_IPS", "192.0.2.1,198.51.100.0/24")
-    s = Settings()
-    assert (s.api_root_path, s.api_proxy_headers, s.api_forwarded_allow_ips) == (
-        "/speech",
-        False,
-        "192.0.2.1,198.51.100.0/24",
-    )
+def test_both_servers_read_the_same_proxy_variables(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("ROOT_PATH", "/speech")
+    clean_env.setenv("PROXY_HEADERS", "false")
+    clean_env.setenv("FORWARDED_ALLOW_IPS", "192.0.2.1,198.51.100.0/24")
+    for s in (Settings(), RealtimeSettings()):
+        assert s.uvicorn_proxy_options() == {
+            "root_path": "/speech",
+            "proxy_headers": False,
+            "forwarded_allow_ips": "192.0.2.1,198.51.100.0/24",
+        }
+
+
+@pytest.mark.parametrize("variable", ["API_ROOT_PATH", "API_PROXY_HEADERS", "API_FORWARDED_ALLOW_IPS"])
+def test_prefixed_proxy_names_are_not_read(clean_env: pytest.MonkeyPatch, variable: str) -> None:
+    clean_env.setenv(variable, "0")
+    defaults = {"root_path": "", "proxy_headers": True, "forwarded_allow_ips": "127.0.0.1"}
+    assert Settings().uvicorn_proxy_options() == defaults
