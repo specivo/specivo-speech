@@ -26,6 +26,7 @@ def _ignore_dotenv() -> None:
     """
     for cls in (
         _settings_module.DatabaseSettings,
+        _settings_module.DataDirSettings,
         _settings_module.Settings,
         _settings_module.RealtimeSettings,
         _settings_module.EngineSettings,
@@ -65,8 +66,8 @@ def get_test_settings() -> Settings:
         POSTGRES_USER="transcribe",
         POSTGRES_PASSWORD="devpassword",
         POSTGRES_DB="transcribe",
-        upload_dir="/tmp/test-uploads",
-        transcript_dir="/tmp/test-transcripts",
+        UPLOADS_DIR="/tmp/test-uploads",
+        TRANSCRIPTS_DIR="/tmp/test-transcripts",
     )
 
 

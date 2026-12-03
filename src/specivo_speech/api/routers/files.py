@@ -88,7 +88,7 @@ async def upload_file(
             detail=f"File exceeds maximum size of {settings.max_upload_bytes} bytes",
         )
 
-    upload_dir = Path(settings.upload_dir)
+    upload_dir = Path(settings.uploads_dir)
     upload_dir.mkdir(parents=True, exist_ok=True)
 
     original_name = file.filename or "upload"

@@ -6,6 +6,9 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import Any
 
 import psycopg2
 import psycopg2.extras
@@ -31,8 +34,20 @@ def _handle_signal(signum: int, _frame) -> None:
     shutdown_flag.set()
 
 
-signal.signal(signal.SIGTERM, _handle_signal)
-signal.signal(signal.SIGINT, _handle_signal)
+@contextmanager
+def _shutdown_on_signals() -> Generator[None]:
+    """SIGTERM and SIGINT request a graceful shutdown while the daemon runs.
+
+    Installed by ``main()``, not at import, so importing this module (tests, the
+    command's help) leaves the process's handlers alone; the previous handlers come
+    back when the daemon stops.
+    """
+    previous = {sig: signal.signal(sig, _handle_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 # ---------------------------------------------------------------------------
@@ -40,14 +55,14 @@ signal.signal(signal.SIGINT, _handle_signal)
 # ---------------------------------------------------------------------------
 
 
-def _build_dsn() -> str:
-    return load_daemon_settings().psycopg_dsn
+def _connect_params() -> dict[str, Any]:
+    return load_daemon_settings().psycopg_params()
 
 
 def get_db_connection() -> psycopg2.extensions.connection:
     """Open a new psycopg2 connection using environment variables."""
     conn = psycopg2.connect(
-        _build_dsn(),
+        **_connect_params(),
         cursor_factory=psycopg2.extras.RealDictCursor,
     )
     # Autocommit: no statement may leave a transaction open while the daemon loads a
@@ -125,6 +140,12 @@ def wait_for_postgres(max_wait_secs: int = 60) -> psycopg2.extensions.connection
 
 
 def main() -> None:
+    """Run the daemon until SIGTERM or SIGINT."""
+    with _shutdown_on_signals():
+        _run()
+
+
+def _run() -> None:
     log.info("Daemon starting")
 
     # --- Environment ---
@@ -132,7 +153,7 @@ def main() -> None:
     settings.require_database_password()
     device = settings.device
     compute_type = settings.compute_type
-    hf_token = settings.hf_token
+    hf_token = settings.hf_token_value()
     diarize_device = settings.diarize_device
 
     uploads_dir = settings.uploads_dir
@@ -146,7 +167,7 @@ def main() -> None:
     from specivo_speech.store.migrate import migrate_on_start_enabled, run_migrations
 
     if migrate_on_start_enabled():
-        applied = run_migrations(_build_dsn())
+        applied = run_migrations(_connect_params())
         if applied:
             log.info("Applied migrations: %s", ", ".join(applied))
 

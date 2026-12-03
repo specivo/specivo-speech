@@ -12,6 +12,7 @@ defaults are the ones the processes used before they shared this module.
   environment, or a test changing a variable, sees the current value).
 - ``EngineSettings``: what the engines read when they load a model.
 - ``DatabaseSettings``: the connection alone, for the migration and key commands.
+- ``DataDirSettings``: the upload and transcript directories (API and daemon).
 
 Rules shared by every class:
 
@@ -20,15 +21,21 @@ Rules shared by every class:
 - An empty variable counts as unset: the default applies.
 - Outside ``ENVIRONMENT=development`` a process refuses to start without a real
   database password (``DatabaseSettings.require_database_password``).
+- Secrets (``POSTGRES_PASSWORD``, ``HF_TOKEN``) are ``SecretStr``: ``repr()`` and
+  ``str()`` of a settings object never show them, and no field shows a connection
+  string. Code that needs the value calls ``get_secret_value()``.
 """
 
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
-from pydantic import BeforeValidator, Field, computed_field, field_validator
+from pydantic import BeforeValidator, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+if TYPE_CHECKING:
+    from sqlalchemy import URL
 
 # The development database password of the compose files and the tests. Refused, like
 # an empty password, outside ENVIRONMENT=development.
@@ -73,17 +80,27 @@ class DatabaseSettings(BaseSettings):
     # "development" allows the development database password; anything else refuses it.
     environment: str = Field(default="production", alias="ENVIRONMENT")
     postgres_user: str = Field(default="transcribe", alias="POSTGRES_USER")
-    postgres_password: str = Field(default="", alias="POSTGRES_PASSWORD")
+    postgres_password: SecretStr = Field(default=SecretStr(""), alias="POSTGRES_PASSWORD")
     postgres_db: str = Field(default="transcribe", alias="POSTGRES_DB")
     postgres_host: str = Field(default="localhost", alias="POSTGRES_HOST")
     postgres_port: int = Field(default=5432, alias="POSTGRES_PORT")
 
-    @computed_field  # type: ignore[prop-decorator]
     @property
-    def database_url(self) -> str:
-        return (
-            f"postgresql+asyncpg://{self.postgres_user}:{self.postgres_password}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
+    def database_url(self) -> URL:
+        """SQLAlchemy URL of the API (asyncpg driver).
+
+        Built from its parts, so any character in the user name or password is safe.
+        ``str()`` and ``repr()`` of the URL mask the password.
+        """
+        from sqlalchemy import URL  # every extra that connects installs SQLAlchemy
+
+        return URL.create(
+            "postgresql+asyncpg",
+            username=self.postgres_user,
+            password=self.postgres_password.get_secret_value(),
+            host=self.postgres_host,
+            port=self.postgres_port,
+            database=self.postgres_db,
         )
 
     def require_database_password(self) -> None:
@@ -93,24 +110,38 @@ class DatabaseSettings(BaseSettings):
         """
         if self.environment == "development":
             return
-        if self.postgres_password in ("", DEV_DATABASE_PASSWORD):
+        if self.postgres_password.get_secret_value() in ("", DEV_DATABASE_PASSWORD):
             raise ConfigurationError(
                 "POSTGRES_PASSWORD is unset, empty or the development default "
                 f"'{DEV_DATABASE_PASSWORD}'. Set a real password, or ENVIRONMENT=development "
                 "for a local development setup."
             )
 
-    @property
-    def psycopg_dsn(self) -> str:
-        """libpq connection string (migration runner, daemon, key commands)."""
-        return (
-            f"host={self.postgres_host} port={self.postgres_port} "
-            f"user={self.postgres_user} password={self.postgres_password} "
-            f"dbname={self.postgres_db}"
-        )
+    def psycopg_params(self) -> dict[str, Any]:
+        """Keyword arguments of ``psycopg2.connect`` (migration runner, daemon, keys).
+
+        Separate arguments, not a connection string, so no value needs quoting. The
+        dictionary holds the password: pass it on, never log it.
+        """
+        return {
+            "host": self.postgres_host,
+            "port": self.postgres_port,
+            "user": self.postgres_user,
+            "password": self.postgres_password.get_secret_value(),
+            "dbname": self.postgres_db,
+        }
 
 
-class Settings(DatabaseSettings):
+class DataDirSettings(BaseSettings):
+    """Where uploads and transcripts live: the API writes uploads, the daemon both."""
+
+    model_config = _COMMON
+
+    uploads_dir: str = Field(default="/data/uploads", alias="UPLOADS_DIR")
+    transcripts_dir: str = Field(default="/data/transcripts", alias="TRANSCRIPTS_DIR")
+
+
+class Settings(DataDirSettings, DatabaseSettings):
     """The API process."""
 
     model_config = _COMMON
@@ -120,10 +151,15 @@ class Settings(DatabaseSettings):
     # deployment runs `specivo-speech migrate` as a separate step.
     migrate_on_start: bool = Field(default=True, alias="MIGRATE_ON_START")
 
-    # Read from UPLOAD_DIR and TRANSCRIPT_DIR (field names). The daemon reads UPLOADS_DIR
-    # and TRANSCRIPTS_DIR (see DaemonSettings).
-    upload_dir: str = "/data/uploads"
-    transcript_dir: str = "/data/transcripts"
+    # Behind a reverse proxy (``specivo-speech api`` passes these to uvicorn; flags of
+    # the same names override them). The path prefix the proxy serves the API under,
+    # e.g. /speech; empty: served at the root.
+    api_root_path: str = Field(default="", alias="API_ROOT_PATH")
+    # Trust X-Forwarded-For / X-Forwarded-Proto from the addresses below.
+    api_proxy_headers: bool = Field(default=True, alias="API_PROXY_HEADERS")
+    # Comma-separated addresses or networks whose forwarded headers are trusted; "*"
+    # trusts every client (only when nothing but the proxy can reach the API).
+    api_forwarded_allow_ips: str = Field(default="127.0.0.1", alias="API_FORWARDED_ALLOW_IPS")
 
 
 @lru_cache
@@ -182,11 +218,15 @@ class EngineSettings(BaseSettings):
 
     model_config = _COMMON
 
-    hf_token: str | None = Field(default=None, alias="HF_TOKEN")
+    hf_token: SecretStr | None = Field(default=None, alias="HF_TOKEN")
     whisper_threads: int = Field(default=8, alias="WHISPER_THREADS")
     # Unset: the engine's own default.
     torch_num_threads: int | None = Field(default=None, alias="TORCH_NUM_THREADS")
     gigaam_batch_size: int | None = Field(default=None, alias="GIGAAM_BATCH_SIZE")
+
+    def hf_token_value(self) -> str | None:
+        """The Hugging Face token itself, for the library call that needs it."""
+        return self.hf_token.get_secret_value() if self.hf_token is not None else None
 
 
 def load_engine_settings() -> EngineSettings:
@@ -194,7 +234,7 @@ def load_engine_settings() -> EngineSettings:
     return EngineSettings()
 
 
-class DaemonSettings(EngineSettings, DatabaseSettings):
+class DaemonSettings(EngineSettings, DataDirSettings, DatabaseSettings):
     """The batch daemon."""
 
     model_config = _COMMON
@@ -202,8 +242,6 @@ class DaemonSettings(EngineSettings, DatabaseSettings):
     device: str = Field(default="cuda", alias="DEVICE")
     compute_type: str = Field(default="float16", alias="COMPUTE_TYPE")
     diarize_device: str | None = Field(default=None, alias="DIARIZE_DEVICE")
-    uploads_dir: str = Field(default="/data/uploads", alias="UPLOADS_DIR")
-    transcripts_dir: str = Field(default="/data/transcripts", alias="TRANSCRIPTS_DIR")
     # Unset: the registry's default model.
     default_model: str | None = Field(default=None, alias="DEFAULT_MODEL")
     # Load the default model at start (true) or with the first file (false).

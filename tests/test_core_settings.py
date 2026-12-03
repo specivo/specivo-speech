@@ -11,6 +11,7 @@ from specivo_speech.core.settings import (
     ConfigurationError,
     DaemonSettings,
     DatabaseSettings,
+    DataDirSettings,
     EngineSettings,
     RealtimeSettings,
     Settings,
@@ -18,7 +19,7 @@ from specivo_speech.core.settings import (
     get_settings,
 )
 
-_ALL_CLASSES = (DatabaseSettings, Settings, RealtimeSettings, EngineSettings, DaemonSettings)
+_ALL_CLASSES = (DatabaseSettings, DataDirSettings, Settings, RealtimeSettings, EngineSettings, DaemonSettings)
 
 _DAEMON_VARS = (
     "DEVICE",
@@ -39,6 +40,9 @@ _DAEMON_VARS = (
     "GIGAAM_BATCH_SIZE",
 )
 
+_DIR_VARS = ("UPLOADS_DIR", "TRANSCRIPTS_DIR", "UPLOAD_DIR", "TRANSCRIPT_DIR")
+_PROXY_VARS = ("API_ROOT_PATH", "API_PROXY_HEADERS", "API_FORWARDED_ALLOW_IPS")
+
 
 @pytest.fixture
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
@@ -48,6 +52,8 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
     for name in ("REALTIME_HOST", "REALTIME_PORT", "REALTIME_MODEL"):
         monkeypatch.delenv(name, raising=False)
     for name in ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB", "POSTGRES_HOST", "POSTGRES_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    for name in (*_DIR_VARS, *_PROXY_VARS):
         monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()
     get_realtime_settings.cache_clear()
@@ -70,7 +76,7 @@ def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     assert (s.max_file_retries, s.retry_backoff_secs, s.retry_backoff_max_secs) == (2, 60, 3600)
     assert (s.hf_token, s.whisper_threads, s.torch_num_threads, s.gigaam_batch_size) == (None, 8, None, None)
     assert s.environment == "production"
-    assert s.postgres_password == ""
+    assert s.postgres_password.get_secret_value() == ""
 
 
 @pytest.mark.parametrize("variable", ["API_KEY", "WEB_UI_ENABLED", "MACHINE_CONTROL_ENABLED", "SAMPLES_DIR"])
@@ -220,7 +226,11 @@ def test_env_file_is_read_when_given(clean_env: pytest.MonkeyPatch, tmp_path: Pa
     env_file = tmp_path / ".env"
     env_file.write_text("POSTGRES_PASSWORD=from-file\nDEVICE=cpu\nSTALE_CLAIM_SECS=\nREALTIME_PORT=8200\n")
     daemon = DaemonSettings(_env_file=env_file)
-    assert (daemon.postgres_password, daemon.device, daemon.stale_claim_secs) == ("from-file", "cpu", 300)
+    assert (daemon.postgres_password.get_secret_value(), daemon.device, daemon.stale_claim_secs) == (
+        "from-file",
+        "cpu",
+        300,
+    )
     assert RealtimeSettings(_env_file=env_file).port == 8200
 
 
@@ -236,3 +246,101 @@ def test_tests_never_read_a_dotenv_in_the_working_directory(clean_env, tmp_path,
     monkeypatch.chdir(tmp_path)
     assert DaemonSettings().device == "cuda"
     assert Settings().max_upload_bytes == 2 * 1024**3
+
+
+# --- secrets ---------------------------------------------------------------------------
+
+# A password with every character that breaks a hand-built URL or libpq string.
+_AWKWARD_PASSWORD = "p ss@w/rd:50%x"
+_TOKEN = "hf_synthetic-token-for-tests"
+
+
+@pytest.mark.parametrize("cls", _ALL_CLASSES)
+def test_repr_and_str_never_show_a_secret(clean_env: pytest.MonkeyPatch, cls) -> None:
+    clean_env.setenv("POSTGRES_PASSWORD", _AWKWARD_PASSWORD)
+    clean_env.setenv("HF_TOKEN", _TOKEN)
+    settings = cls()
+    for shown in (repr(settings), str(settings)):
+        assert _AWKWARD_PASSWORD not in shown
+        assert _TOKEN not in shown
+        assert "postgresql" not in shown  # no connection string among the fields
+
+
+def test_secret_values_stay_readable(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("POSTGRES_PASSWORD", _AWKWARD_PASSWORD)
+    clean_env.setenv("HF_TOKEN", _TOKEN)
+    settings = DaemonSettings()
+    assert settings.postgres_password.get_secret_value() == _AWKWARD_PASSWORD
+    assert settings.hf_token_value() == _TOKEN
+
+
+def test_hf_token_unset_is_none(clean_env: pytest.MonkeyPatch) -> None:
+    assert EngineSettings().hf_token_value() is None
+
+
+# --- connection parameters ---------------------------------------------------------------
+
+
+def test_database_url_keeps_every_part_intact(clean_env: pytest.MonkeyPatch) -> None:
+    from sqlalchemy import make_url
+
+    clean_env.setenv("POSTGRES_PASSWORD", _AWKWARD_PASSWORD)
+    clean_env.setenv("POSTGRES_USER", "speech user")
+    clean_env.setenv("POSTGRES_HOST", "db.example.test")
+    clean_env.setenv("POSTGRES_PORT", "6543")
+    clean_env.setenv("POSTGRES_DB", "speech/db")
+    url = Settings().database_url
+    parsed = make_url(url.render_as_string(hide_password=False))
+    for candidate in (url, parsed):
+        assert candidate.drivername == "postgresql+asyncpg"
+        assert (candidate.username, candidate.password) == ("speech user", _AWKWARD_PASSWORD)
+        assert (candidate.host, candidate.port, candidate.database) == ("db.example.test", 6543, "speech/db")
+    assert _AWKWARD_PASSWORD not in str(url) and _AWKWARD_PASSWORD not in repr(url)
+
+
+def test_psycopg_params_are_separate_keyword_arguments(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("POSTGRES_PASSWORD", _AWKWARD_PASSWORD)
+    assert DatabaseSettings().psycopg_params() == {
+        "host": "localhost",
+        "port": 5432,
+        "user": "transcribe",
+        "password": _AWKWARD_PASSWORD,
+        "dbname": "transcribe",
+    }
+
+
+# --- data directories ---------------------------------------------------------------------
+
+
+def test_api_and_daemon_read_the_same_directory_variables(clean_env: pytest.MonkeyPatch) -> None:
+    assert (Settings().uploads_dir, Settings().transcripts_dir) == ("/data/uploads", "/data/transcripts")
+    clean_env.setenv("UPLOADS_DIR", "/srv/speech/uploads")
+    clean_env.setenv("TRANSCRIPTS_DIR", "/srv/speech/transcripts")
+    for settings in (Settings(), DaemonSettings()):
+        assert (settings.uploads_dir, settings.transcripts_dir) == ("/srv/speech/uploads", "/srv/speech/transcripts")
+
+
+def test_the_old_api_directory_names_are_not_read(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("UPLOAD_DIR", "/srv/old/uploads")
+    clean_env.setenv("TRANSCRIPT_DIR", "/srv/old/transcripts")
+    assert (Settings().uploads_dir, Settings().transcripts_dir) == ("/data/uploads", "/data/transcripts")
+
+
+# --- reverse proxy -------------------------------------------------------------------------
+
+
+def test_proxy_settings_default_to_uvicorn_defaults(clean_env: pytest.MonkeyPatch) -> None:
+    s = Settings()
+    assert (s.api_root_path, s.api_proxy_headers, s.api_forwarded_allow_ips) == ("", True, "127.0.0.1")
+
+
+def test_proxy_settings_from_the_environment(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("API_ROOT_PATH", "/speech")
+    clean_env.setenv("API_PROXY_HEADERS", "false")
+    clean_env.setenv("API_FORWARDED_ALLOW_IPS", "192.0.2.1,198.51.100.0/24")
+    s = Settings()
+    assert (s.api_root_path, s.api_proxy_headers, s.api_forwarded_allow_ips) == (
+        "/speech",
+        False,
+        "192.0.2.1,198.51.100.0/24",
+    )

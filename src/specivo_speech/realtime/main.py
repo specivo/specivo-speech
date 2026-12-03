@@ -124,7 +124,7 @@ def create_app(
             if api_settings.migrate_on_start:
                 from specivo_speech.store.migrate import run_migrations
 
-                await asyncio.to_thread(run_migrations, api_settings.psycopg_dsn)
+                await asyncio.to_thread(run_migrations, api_settings.psycopg_params())
             cfg = app.state.settings
             app.state.service = RecognizeService(
                 recognizer_for(cfg.model, cfg.device), cfg.max_waiting, cfg.wait_secs, cfg.max_seconds, cfg.window_secs

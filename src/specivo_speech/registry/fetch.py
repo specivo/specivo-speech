@@ -114,7 +114,9 @@ def fetch(model_ids: list[str], cache_dir: Path | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Download model weights into the engine cache.")
+    parser = argparse.ArgumentParser(
+        prog="specivo-speech fetch-models", description="Download model weights into the engine cache."
+    )
     parser.add_argument("models", nargs="*", help="model ids (default: REALTIME_MODEL and DEFAULT_MODEL)")
     parser.add_argument(
         "--cache-dir", type=Path, default=None, help="GigaAM cache directory (default: the package's, ~/.cache/gigaam)"
