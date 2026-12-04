@@ -6,6 +6,7 @@ behind a reverse proxy, ROOT_PATH, PROXY_HEADERS and FORWARDED_ALLOW_IPS as for 
 """
 
 import logging
+import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -19,6 +20,7 @@ def main(proxy_overrides: Mapping[str, Any] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     get_settings().require_database_password()  # it reads API keys from the database
     settings = RealtimeSettings()
+    _harden(settings)
     uvicorn.run(
         "specivo_speech.realtime.main:app",
         host=settings.host,
@@ -27,6 +29,19 @@ def main(proxy_overrides: Mapping[str, Any] | None = None) -> None:
         access_log=False,
         **settings.uvicorn_proxy_options(**(proxy_overrides or {})),
     )
+
+
+def _harden(settings: RealtimeSettings) -> None:
+    """Non-dumpable process; the decode tools' sandbox checked against the kernel (in
+    this process: uvicorn runs the app here, one worker, no reload)."""
+    from specivo_speech.media import sandbox
+
+    sandbox.harden_process()
+    try:
+        sandbox.check(settings.media_sandbox)
+    except sandbox.SandboxUnavailable as exc:
+        logging.getLogger("realtime").error("%s", exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -17,13 +17,22 @@ process (``tests/test_media_runner.py``). Rules:
 - **Limits:** wall clock (the process group is killed), CPU time (``RLIMIT_CPU``),
   address space (``RLIMIT_AS``, Linux; macOS ignores it), output file size
   (``RLIMIT_FSIZE``, and a cap on standard output), no core dumps; standard error is
-  kept up to ``stderr_bytes`` and the rest discarded. The limits are set by a small
-  launcher (``python -I -S -c``) that then ``exec``s the tool, because setting them in
-  the child of a threaded process (``preexec_fn``) can deadlock. On Linux the launcher
-  also asks for SIGKILL when the spawning thread dies (``PR_SET_PDEATHSIG``).
+  kept up to ``stderr_bytes`` and the rest discarded.
+- **Sandbox:** ``media/launcher.py`` (a fresh ``python -I -S``, because setting limits
+  in the child of a threaded process, ``preexec_fn``, can deadlock) sets the limits,
+  ``PR_SET_PDEATHSIG``, and Landlock (``MEDIA_SANDBOX``, ``media/sandbox.py``): the tool
+  reads and writes its job directory and nothing else, and opens no TCP connection.
+  Then it ``exec``s the tool.
+- **Outcome:** the runner reaps the tool itself (``wait4``, with its CPU time) and says
+  why it failed (``ToolFailed.reason``): ``exit`` (it refused the input), ``crash``
+  (SIGSEGV, SIGABRT, ...: a decoder broke on the file), ``memory``, ``cpu``,
+  ``timeout``, ``output``, or ``signal`` (killed from outside: the kernel's
+  out-of-memory killer, an operator). A launcher that could not set up the sandbox
+  raises ``SandboxFailed``.
 - **Stop:** ``stop()`` is polled while the tool runs: a lost lease, a cancel or a
   shutdown kills the process group (``ToolStopped``). ``kill_all()`` kills every tool
-  still running (the daemon calls it before it exits).
+  still running (the daemon calls it before it exits). A group is killed only while
+  its leader is not reaped yet (never a reused process id).
 - **Environment:** only ``PATH`` (the tool's directory), ``TMPDIR`` (the working
   directory) and ``LC_ALL=C``; the working directory is the run's directory.
 """
@@ -31,8 +40,10 @@ process (``tests/test_media_runner.py``). Rules:
 from __future__ import annotations
 
 import enum
+import json
 import logging
 import os
+import resource
 import shutil
 import signal
 import subprocess
@@ -44,6 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from specivo_speech.media import launcher
 from specivo_speech.media.formats import InputGuard
 
 log = logging.getLogger("media.runner")
@@ -91,12 +103,22 @@ class ToolResult:
     # debug level only, never show it to a client.
     stderr: str
     seconds: float
+    cpu_secs: float = 0.0
+
+
+# Signals that mean the tool broke on its input (a decoder bug): not worth a retry.
+CRASH_SIGNALS = frozenset({signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE, signal.SIGSYS})
+# Reasons that mean a limit of the deployment stopped the tool (``media_limit_exceeded``).
+LIMIT_REASONS = frozenset({"timeout", "cpu", "output", "memory"})
+_OUT_OF_MEMORY = ("cannot allocate memory", "out of memory", "enomem")
 
 
 class ToolFailed(Exception):
     """The tool did not finish cleanly. ``reason``: ``exit`` (it refused the input),
-    ``timeout``, ``cpu``, ``output`` (a size limit), or ``signal`` (killed otherwise,
-    e.g. by the kernel's out-of-memory killer: worth another attempt)."""
+    ``crash`` (it died of SIGSEGV, SIGABRT, ... on the input), ``memory`` (its address
+    space limit), ``cpu``, ``timeout``, ``output`` (a size limit), or ``signal``
+    (killed from outside, e.g. by the kernel's out-of-memory killer: worth another
+    attempt)."""
 
     def __init__(self, reason: str, result: ToolResult) -> None:
         super().__init__(f"{reason} (exit {result.returncode})")
@@ -108,42 +130,39 @@ class ToolStopped(Exception):
     """The run was stopped from outside (lease lost, cancel, shutdown)."""
 
 
+class SandboxFailed(RuntimeError):
+    """The launcher could not set up the limits or the sandbox: the tool did not run.
+    Not the input's fault."""
+
+
 class UnsafeInvocation(ValueError):
     """A template or a path that breaks the runner's rules (a bug, never input)."""
 
 
-# Sets the limits in a fresh, single-threaded interpreter and replaces itself with the
-# tool: argv = [address space, cpu seconds, file size, program, *args]; -1 leaves one alone.
-_LAUNCHER = """\
-import os, resource as r, sys
-a = sys.argv
-if sys.platform.startswith("linux"):
-    try:
-        import ctypes
-        ctypes.CDLL(None).prctl(1, 9)
-    except Exception:
-        pass
-cpu = int(a[2])
-for res, soft, hard in ((r.RLIMIT_AS, int(a[1]), int(a[1])), (r.RLIMIT_CPU, cpu, cpu + 1 if cpu >= 0 else -1),
-                        (r.RLIMIT_FSIZE, int(a[3]), int(a[3])), (r.RLIMIT_CORE, 0, 0)):
-    if soft >= 0:
-        try:
-            r.setrlimit(res, (soft, hard))
-        except (ValueError, OSError):
-            pass
-os.execv(a[4], a[4:])
-"""
+_LAUNCHER = Path(__file__).with_name("launcher.py")
+# The directories a tool may execute and read from (the launcher adds its own binary's).
+_EXEC_DIRS = ("/usr", "/lib", "/lib64", "/lib32", "/bin")
+
+_sandbox_mode = "best_effort"
+
+
+def configure(sandbox_mode: str) -> None:
+    """The sandbox mode of every later run (``media.sandbox.check`` sets it at start)."""
+    global _sandbox_mode
+    _sandbox_mode = sandbox_mode
+
 
 _running: set[subprocess.Popen] = set()
 _running_lock = threading.Lock()
 
 
 def kill_all() -> int:
-    """Kill every tool still running (process groups); returns how many."""
+    """Kill every tool still running (process groups); returns how many. Under the lock
+    that reaping takes, so no group is killed after its leader was reaped."""
     with _running_lock:
         procs = list(_running)
-    for proc in procs:
-        _kill(proc)
+        for proc in procs:
+            _kill(proc)
     return len(procs)
 
 
@@ -190,14 +209,15 @@ def _fill(args: Sequence[Arg], paths: _Paths, guard: InputGuard) -> list[str]:
 
 
 def _slot(slot: _Slot, paths: _Paths) -> str:
+    # ``file:`` names the protocol: a path is never read as another protocol or option.
     if slot is INPUT:
         if paths.input_path is None:
             raise UnsafeInvocation("INPUT without an input path")
-        return str(_inside(paths.workdir, paths.input_path, must_exist=True))
+        return f"file:{_inside(paths.workdir, paths.input_path, must_exist=True)}"
     if slot is OUTPUT:
         if paths.output_path is None:
             raise UnsafeInvocation("OUTPUT without an output path")
-        return str(_inside(paths.workdir, paths.output_path, must_exist=False))
+        return f"file:{_inside(paths.workdir, paths.output_path, must_exist=False)}"
     return slot.value
 
 
@@ -269,11 +289,22 @@ class _Run:
         self.stdout = bytearray()
         self.stderr = bytearray()
         self.output_exceeded = threading.Event()
+        self.cpu_secs = 0.0
 
     def _launcher(self) -> list[str]:
-        memory = self.limits.memory_bytes if self.limits.memory_bytes > 0 else -1
-        size = max(self.limits.output_bytes, 1)
-        return [sys.executable, "-I", "-S", "-c", _LAUNCHER, str(memory), str(self.limits.cpu_secs), str(size)]
+        tool_dir = os.path.dirname(self.argv[0])
+        config = {
+            "ppid": os.getpid(),
+            "sandbox": _sandbox_mode,
+            "limits": {
+                "memory": self.limits.memory_bytes if self.limits.memory_bytes > 0 else -1,
+                "cpu": self.limits.cpu_secs,
+                "fsize": max(self.limits.output_bytes, 1),
+            },
+            "exec_dirs": sorted({*_EXEC_DIRS, tool_dir}),
+            "work_dirs": [str(self.workdir)],
+        }
+        return [sys.executable, "-I", "-S", str(_LAUNCHER), json.dumps(config)]
 
     def run(self) -> ToolResult:
         env = {"PATH": os.path.dirname(self.argv[0]), "TMPDIR": str(self.workdir), "LC_ALL": "C"}
@@ -291,40 +322,61 @@ class _Run:
         with _running_lock:
             _running.add(proc)
         threads = self._pumps(proc)
+        reason: str | None = "error"
         try:
             reason = self._watch(proc, started)
-            if reason is None and self.output_exceeded.is_set():
-                reason = "output"  # it exited on the closed pipe before the watch saw the flag
         finally:
-            _kill(proc)  # the group: nothing of it outlives the run
-            proc.wait()
+            if reason is not None:
+                with _running_lock:
+                    _kill(proc)  # the group, while its leader is not reaped: no reused pid
+                    _running.discard(proc)
+                self._reap(proc, block=True)
             for thread in threads:
                 thread.join(5)
-            with _running_lock:
-                _running.discard(proc)
+        if reason is None and self.output_exceeded.is_set():
+            reason = "output"  # it exited on the closed pipe before the watch saw the flag
         result = ToolResult(
             returncode=proc.returncode,
             stdout=bytes(self.stdout),
             stderr=self.stderr.decode("utf-8", "replace"),
             seconds=round(time.monotonic() - started, 3),
+            cpu_secs=round(self.cpu_secs, 3),
         )
         return self._judge(reason, result)
 
+    def _reap(self, proc: subprocess.Popen, *, block: bool) -> bool:
+        """Collect the exit status and the CPU time; False while it still runs. A
+        non-blocking reap leaves the running set in the same step (see ``kill_all``)."""
+        if proc.returncode is not None:
+            return True
+        if block:
+            return self._collect(proc, os.wait4(proc.pid, 0))
+        with _running_lock:
+            done = self._collect(proc, os.wait4(proc.pid, os.WNOHANG))
+            if done:
+                _running.discard(proc)
+        return done
+
+    def _collect(self, proc: subprocess.Popen, waited: tuple[int, int, resource.struct_rusage]) -> bool:
+        pid, status, usage = waited
+        if pid == 0:
+            return False
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        self.cpu_secs = usage.ru_utime + usage.ru_stime
+        return True
+
     def _watch(self, proc: subprocess.Popen, started: float) -> str | None:
-        """Wait for the exit; the reason it was killed, or None."""
+        """Wait for the exit; the reason it is to be killed, or None once it exited."""
         deadline = started + self.limits.wall_secs
-        while True:
-            try:
-                proc.wait(_TICK_SECS)
-                return None
-            except subprocess.TimeoutExpired:
-                pass
+        while not self._reap(proc, block=False):
             if self.stop():
                 return "stopped"
             if self.output_exceeded.is_set():
                 return "output"
             if time.monotonic() > deadline:
                 return "timeout"
+            time.sleep(_TICK_SECS)
+        return None
 
     def _judge(self, killed: str | None, result: ToolResult) -> ToolResult:
         if killed == "stopped":
@@ -334,14 +386,26 @@ class _Run:
         code = result.returncode
         if code == 0:
             return result
+        if code == launcher.SETUP_FAILED and result.stderr.startswith(launcher.MARKER):
+            raise SandboxFailed(result.stderr.strip()[:300])
+        raise ToolFailed(self._reason(code, result), result)
+
+    def _reason(self, code: int, result: ToolResult) -> str:
+        """Why a tool that exited on its own failed."""
+        if any(text in result.stderr.lower() for text in _OUT_OF_MEMORY):
+            return "memory"
+        over_cpu = result.cpu_secs >= self.limits.cpu_secs - 0.05
         if code > 0:
-            raise ToolFailed("exit", result)
+            # ffmpeg catches SIGXCPU and exits 255.
+            return "cpu" if code == 255 and over_cpu else "exit"
         sig = -code
-        if sig == signal.SIGXCPU:
-            raise ToolFailed("cpu", result)
+        if sig == signal.SIGXCPU or (sig == signal.SIGKILL and over_cpu):
+            return "cpu"  # the soft limit, or the hard limit one second later
         if sig == signal.SIGXFSZ:
-            raise ToolFailed("output", result)
-        raise ToolFailed("signal", result)
+            return "output"
+        if sig in CRASH_SIGNALS:
+            return "crash"
+        return "signal"
 
     def _pumps(self, proc: subprocess.Popen) -> list[threading.Thread]:
         assert proc.stdout is not None and proc.stderr is not None

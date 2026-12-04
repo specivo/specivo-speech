@@ -5,10 +5,16 @@ Only ``recognition`` exists yet: the audio every recogniser gets (FLAC, 16 kHz, 
 trained on unprocessed speech).
 
 Every conversion maps one audio stream (``-map 0:a:<n>``), drops video, subtitles,
-data, metadata and chapters (video is never decoded), stops after the deployment's
-longest duration (``-t``), and is probed again afterwards: one audio stream, the
-preset's codec, rate and channels, and a duration within tolerance of the input's. A
-conversion never hands back a file it did not check.
+data, metadata and chapters (only audio decoders are allowed, so no video frame is
+decoded), stops one second after the deployment's longest duration (``-t``), and is
+probed again afterwards: one audio stream, the preset's codec, rate and channels, not
+longer than that duration (else ``duration_too_long``: the input was longer than it
+said), and at least half of a duration the input's header states. A duration that
+was unknown or only estimated is not held against the output. A conversion never
+hands back a file it did not check.
+
+Its time is budgeted from the input's duration (``MediaPolicy.budget_secs``); its
+output is capped at the preset's size for the longest duration accepted.
 """
 
 from __future__ import annotations
@@ -22,7 +28,17 @@ from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media.formats import FILE_DECODE
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import MediaInfo, probe
-from specivo_speech.media.runner import INPUT, OUTPUT, Arg, Tool, ToolCall, ToolFailed, ToolIO, run_media_tool
+from specivo_speech.media.runner import (
+    INPUT,
+    LIMIT_REASONS,
+    OUTPUT,
+    Arg,
+    Tool,
+    ToolCall,
+    ToolFailed,
+    ToolIO,
+    run_media_tool,
+)
 
 log = logging.getLogger("media.presets")
 
@@ -56,9 +72,8 @@ RECOGNITION = AudioPreset(
 )
 
 
-def _tolerance_ms(expected_ms: int) -> int:
-    """How far the output's duration may differ from the input's: 1 s or 2 %."""
-    return max(1000, expected_ms // 50)
+# Over the longest duration by this much, the input was longer than it said.
+_OVER_MAX_MS = 500
 
 
 def _template(preset: AudioPreset, stream: int, max_secs: float, threads: int) -> list[Arg]:
@@ -77,7 +92,7 @@ def _template(preset: AudioPreset, stream: int, max_secs: float, threads: int) -
         "-map_chapters",
         "-1",
         "-t",
-        f"{max_secs:.3f}",
+        f"{max_secs + 1:.3f}",
         "-ac",
         str(preset.channels),
         "-ar",
@@ -114,8 +129,8 @@ def convert(
     workdir = source.path.parent
     output = workdir / f"{preset.name}.{preset.container}"
     max_secs = policy.max_duration_secs
-    secs = min(max_secs, (source.info.duration_ms or max_secs * 1000) / 1000)
-    limits = policy.convert_limits(secs, preset.max_output_bytes(secs))
+    secs = policy.budget_secs(source.info, source.path.stat().st_size)
+    limits = policy.convert_limits(secs, preset.max_output_bytes(max_secs + 1))
     try:
         run_media_tool(
             ToolCall(Tool.FFMPEG, _template(preset, stream, max_secs, policy.threads), FILE_DECODE, limits),
@@ -129,9 +144,10 @@ def convert(
         if exc.reason == "signal":
             raise
         log.debug("ffmpeg refused a file: %s", exc.result.stderr[-2000:])
-        if exc.reason in ("timeout", "cpu", "output"):
+        if exc.reason in LIMIT_REASONS:
             raise MediaRefused("media_limit_exceeded", f"conversion {exc.reason}") from exc
-        raise MediaRefused("unsupported_input", "conversion refused the file") from exc
+        crashed = exc.reason == "crash"
+        raise MediaRefused("unsupported_input", f"conversion {exc.reason}", crashed=crashed) from exc
     except BaseException:
         output.unlink(missing_ok=True)
         raise
@@ -139,8 +155,9 @@ def convert(
 
 
 def verify(preset: AudioPreset, out: MediaInfo, source: MediaInfo, max_secs: float) -> None:
-    """The output is what the preset promises, and as long as the input (``MediaRefused``
-    ``media_check_failed`` otherwise)."""
+    """The output is what the preset promises, not longer than ``max_secs`` (else
+    ``duration_too_long``), and at least half as long as a duration the input's
+    header states (``media_check_failed`` otherwise)."""
     streams = out.audio
     if out.stream_count != 1 or len(streams) != 1:
         raise MediaRefused("media_check_failed", "stream count")
@@ -149,8 +166,10 @@ def verify(preset: AudioPreset, out: MediaInfo, source: MediaInfo, max_secs: flo
         raise MediaRefused("media_check_failed", "format")
     if out.duration_ms is None or out.duration_ms <= 0:
         raise MediaRefused("media_check_failed", "no duration")
-    if source.duration_ms is None:
+    if out.duration_ms > max_secs * 1000 + _OVER_MAX_MS:
+        raise MediaRefused("duration_too_long", f"output {out.duration_ms} ms")
+    if source.duration_ms is None or source.duration_estimated:
         return
-    expected = min(source.duration_ms, round(max_secs * 1000))
-    if abs(out.duration_ms - expected) > _tolerance_ms(expected):
-        raise MediaRefused("media_check_failed", f"duration {out.duration_ms} of {expected} ms")
+    claimed = min(source.duration_ms, round(max_secs * 1000))
+    if out.duration_ms * 2 < claimed:
+        raise MediaRefused("media_check_failed", f"duration {out.duration_ms} of {claimed} ms")

@@ -156,17 +156,65 @@ def test_refusals_are_permanent_errors() -> None:
 
 
 @pytest.mark.parametrize(
-    ("change", "fails"),
-    [({}, False), ({"codec": "mp3"}, True), ({"sample_rate": 8000}, True), ({"duration_ms": 900}, True)],
+    ("change", "source_ms", "estimated", "code"),
+    [
+        ({}, 5000, False, None),
+        ({"codec": "mp3"}, 5000, False, "media_check_failed"),
+        ({"sample_rate": 8000}, 5000, False, "media_check_failed"),
+        ({"duration_ms": 2400}, 5000, False, "media_check_failed"),  # less than half the claim
+        ({"duration_ms": 2600}, 5000, False, None),  # lenient: more than half
+        ({"duration_ms": 2400}, 5000, True, None),  # an estimate is not held against it
+        ({"duration_ms": 2400}, None, False, None),  # nothing to compare
+        ({"duration_ms": 3_601_000}, None, False, "duration_too_long"),  # over the longest accepted
+    ],
 )
-def test_the_output_check(change: dict, fails: bool) -> None:
+def test_the_output_check(change: dict, source_ms: int | None, estimated: bool, code: str | None) -> None:
     stream = {"index": 0, "codec": "flac", "sample_rate": 16000, "channels": 1, "duration_ms": 5000}
     stream.update(change)
     duration = stream["duration_ms"]
     out = media_probe.MediaInfo("flac", duration, 1, (media_probe.AudioStream(**stream),), False)
-    source = media_probe.MediaInfo("wav", 5000, 1, (), False)
-    if fails:
-        with pytest.raises(MediaRefused, match="media_check_failed"):
+    source = media_probe.MediaInfo("mp3", source_ms, 1, (), False, duration_estimated=estimated)
+    if code:
+        with pytest.raises(MediaRefused) as info:
             verify(RECOGNITION, out, source, 3600)
+        assert info.value.code == code
     else:
         verify(RECOGNITION, out, source, 3600)
+
+
+@pytest.mark.skipif(not media_samples.has_encoder("libmp3lame"), reason="ffmpeg without an MP3 encoder")
+def test_an_mp3_whose_duration_is_only_estimated(tmp_path: Path, work: Path) -> None:
+    """ffprobe guesses about 25 s for 32 s of audio; the conversion is not failed for
+    it, and the stored duration is the real one."""
+    source = _as_input(media_samples.vbr_mp3(tmp_path / "talk.mp3"), work)
+    info = media_probe.probe(source, work, POLICY)
+    assert info.duration_estimated and info.duration_ms is not None and info.duration_ms < 28_000
+    prepared = prepare_recognition(source, work, POLICY)
+    assert abs((prepared.output.duration_ms or 0) - 32_000) < 500
+    assert prepared.source.duration_ms == prepared.output.duration_ms and not prepared.source.duration_estimated
+
+
+def test_raw_aac_has_an_estimated_duration(tmp_path: Path, work: Path) -> None:
+    source = _as_input(media_samples.adts_aac(tmp_path / "phrase.aac"), work)
+    prepared = prepare_recognition(source, work, POLICY)
+    assert prepared.source.container == "aac"
+    assert abs((prepared.output.duration_ms or 0) - 3000) < 200
+
+
+def test_a_video_is_probed_from_its_headers_and_timed_by_its_output(tmp_path: Path, work: Path) -> None:
+    """No video decoder runs: the first probe reads headers only, and there is no full probe."""
+    source = _as_input(media_samples.video(tmp_path / "clip.mp4"), work)
+    info = media_probe.probe(source, work, POLICY)
+    assert info.has_video and info.stream_count == 2
+    prepared = prepare_recognition(source, work, POLICY)
+    assert prepared.source.duration_ms == prepared.output.duration_ms
+
+
+def test_an_unknown_duration_is_budgeted_from_the_size() -> None:
+    unknown = media_probe.MediaInfo("mov,mp4", None, 2, (), True)
+    assert MediaPolicy(min_bitrate_kbps=16).budget_secs(unknown, 2_000_000) == 1000.0
+    assert MediaPolicy(max_duration_secs=600).budget_secs(unknown, 2_000_000) == 600
+    known = media_probe.MediaInfo("wav", 4000, 1, (), False)
+    assert MediaPolicy().budget_secs(known, 2_000_000) == 4.0
+    estimated = media_probe.MediaInfo("mp3", 4000, 1, (), False, duration_estimated=True)
+    assert MediaPolicy().budget_secs(estimated, 2_000_000) == 1000.0

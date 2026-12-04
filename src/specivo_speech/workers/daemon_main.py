@@ -30,6 +30,7 @@ from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
+from specivo_speech.core import pools
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import DaemonSettings, load_daemon_settings
 from specivo_speech.queue.claims import report_state
@@ -113,11 +114,23 @@ def main() -> None:
         _run()
 
 
-MEDIA_ONLY = ("media",)
-
-
 def _media_only(config: QueueConfig) -> bool:
-    return tuple(config.pools) == MEDIA_ONLY
+    return tuple(config.pools) == (pools.MEDIA,)
+
+
+def _harden(settings: DaemonSettings, config: QueueConfig) -> None:
+    """Non-dumpable process; the media tools' sandbox checked against the kernel. A
+    daemon of the media pool without the sandbox it requires ends with exit code 1."""
+    from specivo_speech.media import sandbox
+
+    sandbox.harden_process()
+    if pools.MEDIA not in config.pools:
+        return
+    try:
+        sandbox.check(settings.media_sandbox)
+    except sandbox.SandboxUnavailable as exc:
+        log.error("%s", exc)
+        sys.exit(1)
 
 
 def _register(config: QueueConfig) -> uuid.UUID:
@@ -130,7 +143,7 @@ def _register(config: QueueConfig) -> uuid.UUID:
             conn,
             workers.NewWorker(
                 id=worker_id,
-                kind="media" if _media_only(config) else "inference",
+                kind=pools.MEDIA if _media_only(config) else pools.INFERENCE,
                 host=socket.gethostname(),
                 version=_version(),
                 pool=",".join(config.pools),
@@ -177,9 +190,10 @@ def _run() -> None:
     settings = load_daemon_settings()
     settings.require_database_password()
     worker_id: uuid.UUID | None = None
+    config = QueueConfig.from_settings(settings)
+    _harden(settings, config)
     try:
         wait_for_schema(settings)
-        config = QueueConfig.from_settings(settings)
         worker_id = _register(config)
         _check_stop()
         manager = None if _media_only(config) else _load_model(settings, worker_id)
@@ -225,7 +239,7 @@ def _blob_sweep(settings: DaemonSettings, blobs: Any) -> Any:
 
 def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID) -> str:
     """This daemon's scratch directory; the directories of workers that no longer run
-    (stopped, unknown, or not seen for two leases) are removed first."""
+    (stopped, unknown, or not seen for two leases; untouched for a lease) are removed first."""
     from specivo_speech.blob import scratch
     from specivo_speech.store.engine import begin
     from specivo_speech.store.repos import workers
@@ -234,7 +248,7 @@ def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.
     try:
         with begin() as conn:
             live = {w.id for w in workers.list_live(conn, 2 * config.lease_secs)}
-        scratch.remove_stale(base, live | {worker_id})
+        scratch.remove_stale(base, live | {worker_id}, min_age_secs=config.lease_secs)
     except Exception as exc:
         log.warning("Could not clean the scratch directory: %s", str(exc).strip()[:200])
     return str(scratch.worker_dir(base, worker_id))

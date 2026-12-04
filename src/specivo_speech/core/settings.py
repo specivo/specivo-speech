@@ -15,6 +15,7 @@ defaults are the ones the processes used before they shared this module.
 - ``JobSettings``: model defaults and retries of jobs (API and daemon).
 - ``QueueSettings``: leases, sweeps, retries, pools, shutdown and wake-ups (daemon).
 - ``MediaSettings``: what the media worker accepts, and the limits of ffmpeg and ffprobe.
+- ``SandboxSettings``: ``MEDIA_SANDBOX`` (daemon and realtime worker).
 - ``BlobSettings``: the blob store (local directory or S3) and its sweep (API and daemon).
 - ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
 
@@ -33,6 +34,7 @@ Rules shared by every class:
 from __future__ import annotations
 
 import re
+import sys
 from functools import lru_cache
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -298,7 +300,24 @@ def get_settings() -> Settings:
     return Settings()
 
 
-class RealtimeSettings(ProxySettings):
+SandboxMode = Literal["required", "best_effort", "off"]
+
+
+def _default_media_sandbox() -> SandboxMode:
+    return "required" if sys.platform.startswith("linux") else "off"
+
+
+class SandboxSettings(BaseSettings):
+    """The sandbox of the media tools (daemon and realtime worker): ``required`` (the
+    default on Linux: a process that runs them refuses to start without Landlock),
+    ``best_effort`` (a warning instead), ``off`` (the default elsewhere)."""
+
+    model_config = _COMMON
+
+    media_sandbox: SandboxMode = Field(default=_default_media_sandbox(), alias="MEDIA_SANDBOX")
+
+
+class RealtimeSettings(ProxySettings, SandboxSettings):
     """The realtime recognize worker (database and keys: ``Settings``)."""
 
     model_config = _COMMON
@@ -419,7 +438,7 @@ class QueueSettings(BaseSettings):
         return tuple(self.worker_pools.split(","))
 
 
-class MediaSettings(BaseSettings):
+class MediaSettings(SandboxSettings):
     """What the media worker accepts and how ffmpeg and ffprobe are limited (``media``).
 
     Every tool run gets a wall-clock limit of ``MEDIA_TOOL_TIMEOUT_SECS`` plus
@@ -440,6 +459,9 @@ class MediaSettings(BaseSettings):
     media_tool_timeout_factor: float = Field(default=0.5, ge=0, alias="MEDIA_TOOL_TIMEOUT_FACTOR")
     media_tool_memory_mb: int = Field(default=1024, ge=0, alias="MEDIA_TOOL_MEMORY_MB")
     media_threads: int = Field(default=2, ge=1, le=64, alias="MEDIA_THREADS")
+    # The lowest bit rate a real recording has (kbit/s): bounds the time given to a
+    # file whose duration is unknown or only estimated (its size at this rate).
+    media_min_bitrate_kbps: int = Field(default=16, ge=1, le=1024, alias="MEDIA_MIN_BITRATE_KBPS")
 
 
 class DaemonSettings(QueueSettings, MediaSettings, EngineSettings, BlobSettings, JobSettings, DatabaseSettings):

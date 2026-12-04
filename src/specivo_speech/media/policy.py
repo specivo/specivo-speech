@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from specivo_speech.core.settings import MediaSettings
 from specivo_speech.media.runner import ToolLimits
+
+if TYPE_CHECKING:
+    from specivo_speech.media.probe import MediaInfo
 
 # A probe's JSON answer is small; anything bigger is refused.
 _PROBE_OUTPUT_BYTES = 1024 * 1024
@@ -21,6 +25,9 @@ class MediaPolicy:
     timeout_factor: float = 0.5
     memory_bytes: int = 1024 * 1024 * 1024
     threads: int = 2
+    # The lowest bit rate a real recording has: bounds the duration of a file whose
+    # duration is unknown or only estimated (bytes / this rate).
+    min_bitrate_kbps: int = 16
 
     @classmethod
     def from_settings(cls, s: MediaSettings) -> MediaPolicy:
@@ -33,6 +40,7 @@ class MediaPolicy:
             timeout_factor=s.media_tool_timeout_factor,
             memory_bytes=s.media_tool_memory_mb * 1024 * 1024,
             threads=s.media_threads,
+            min_bitrate_kbps=s.media_min_bitrate_kbps,
         )
 
     def probe_limits(self) -> ToolLimits:
@@ -43,6 +51,16 @@ class MediaPolicy:
             memory_bytes=self.memory_bytes,
             output_bytes=_PROBE_OUTPUT_BYTES,
         )
+
+    def budget_secs(self, info: MediaInfo, input_bytes: int) -> float:
+        """How many seconds of media a conversion is given time for: the probed
+        duration, or, when that is unknown or estimated, the most the file's size can
+        hold at ``min_bitrate_kbps`` (or the estimate, when larger); never more than
+        ``max_duration_secs``. The base time of ``convert_limits`` is the floor."""
+        probed = (info.duration_ms or 0) / 1000
+        if info.duration_ms is None or info.duration_estimated:
+            probed = max(probed, input_bytes / (self.min_bitrate_kbps * 125))
+        return min(self.max_duration_secs, probed)
 
     def convert_limits(self, media_secs: float, output_bytes: int) -> ToolLimits:
         """A conversion of ``media_secs`` of media: a base time plus a share of the

@@ -11,8 +11,8 @@ from __future__ import annotations
 import json
 import math
 import tempfile
+import threading
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -112,10 +112,18 @@ def decode(data: bytes, timeout: float = 5.0, max_seconds: float = 31.0) -> Deco
     return DecodedAudio(pcm=pcm, sample_rate=sample_rate, channels=channels)
 
 
-@lru_cache(maxsize=1)
+_workdir_path: Path | None = None
+_workdir_lock = threading.Lock()
+
+
 def _workdir() -> Path:
-    """An empty private directory as the tools' working directory (nothing is written)."""
-    return Path(tempfile.mkdtemp(prefix="speech-realtime-"))
+    """An empty private directory as the tools' working directory (nothing is written),
+    made again when something (a temporary-file cleaner) removed it."""
+    global _workdir_path
+    with _workdir_lock:
+        if _workdir_path is None or not _workdir_path.is_dir():
+            _workdir_path = Path(tempfile.mkdtemp(prefix="speech-realtime-"))
+        return _workdir_path
 
 
 def _limits(timeout: float, max_output: int) -> ToolLimits:

@@ -73,7 +73,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # ---------------------------------------------------------------------------
 # Runtime base: ffmpeg, curl for health checks, a non-root user, data directories.
-# Named volumes mounted on /data/* and /home/app/.cache inherit the ownership.
+# Named volumes mounted on /data/* and /home/app/.cache inherit the ownership;
+# /data/scratch (mode 0700) is the media worker's scratch volume.
 # ---------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS runtime
 # upgrade: Debian security fixes published since the base image was built.
@@ -82,9 +83,10 @@ RUN apt-get update && apt-get upgrade -y \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10005 app \
     && useradd -u 10005 -g 10005 -d /home/app -m app \
-    && mkdir -p /data/blobs \
+    && mkdir -p /data/blobs /data/scratch \
         /home/app/.cache/gigaam /home/app/.cache/huggingface \
-    && chown -R 10005:10005 /data /home/app
+    && chown -R 10005:10005 /data /home/app \
+    && chmod 0700 /data/scratch
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     HOME=/home/app \

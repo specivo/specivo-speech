@@ -1,9 +1,11 @@
 """Prepare: from an uploaded file to the audio the recognisers get.
 
 The input is a file in the job's scratch directory. Steps: refuse playlists by their
-first bytes, probe with the whitelists, check (audio present, streams, duration),
-convert the first audio stream with the ``recognition`` preset, probe and check the
-output. Each refusal is a ``MediaRefused`` with a fixed code, and nothing is left in
+first bytes, probe (``media.probe``: headers first, a full probe for audio-only
+files), check (audio present, streams, duration), convert the first audio stream with
+the ``recognition`` preset, probe and check the output. The input's stored duration is
+the output's when the input's own was unknown, estimated or a video file's header
+claim. Each refusal is a ``MediaRefused`` with a fixed code, and nothing is left in
 the scratch directory but the input.
 """
 
@@ -39,4 +41,7 @@ def prepare_recognition(
     info = media_probe.probe(source, workdir, policy, stop)
     media_probe.check(info, policy)
     converted = presets.convert(RECOGNITION, presets.Probed(source, info), policy, stream=0, stop=stop)
+    if info.duration_ms is None or info.duration_estimated or info.has_video:
+        # What the headers said, or a guess: the converted audio's probe is the truth.
+        info = info.with_duration(converted.info.duration_ms)
     return Prepared(source=info, output=converted.info, path=converted.path)

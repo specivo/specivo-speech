@@ -8,8 +8,8 @@
 #
 # PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
 #
-# Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API and the
-# daemon (BLOB_STORE=local). For S3-compatible object storage instead (required once
+# Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
+# daemon and the media worker (BLOB_STORE=local). For S3-compatible object storage instead (required once
 # daemons run on several hosts), add to the environment of the API and the daemon and
 # drop the `blobs` mounts:
 #   BLOB_STORE: s3
@@ -39,6 +39,7 @@ services:
       - postgres_data:/var/lib/postgresql
     ports:
       - "127.0.0.1:${DEV_POSTGRES_PORT:-5454}:5432"
+    networks: [default, media_db]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transcribe}"]
       interval: 5s
@@ -71,6 +72,11 @@ services:
       REALTIME_PORT: "8000"
     volumes:
       - gigaam:/home/app/.cache/gigaam
+    # ffmpeg decodes uploaded phrases here too (under Landlock); a small private /tmp.
+    tmpfs:
+      - /tmp:size=64m,mode=0700,uid=10005,gid=10005
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
       - "127.0.0.1:${DEV_REALTIME_PORT:-8038}:8000"
     depends_on:
@@ -95,7 +101,7 @@ services:
       HF_TOKEN: ${HF_TOKEN:-}
       DEFAULT_MODEL: ${DEFAULT_MODEL:-}
       TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-}
-      WORKER_POOLS: inference   # ffmpeg runs in the media service only
+      WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
     volumes:
       - blobs:/data/blobs
       - huggingface:/home/app/.cache/huggingface
@@ -107,7 +113,9 @@ services:
     profiles: [daemon]
     # The media pool: probes uploads and prepares the audio the daemon transcribes
     # (ffmpeg on untrusted files). No model: the small `api` image is enough. Read-only
-    # root, scratch on tmpfs (size it above the largest upload), no capabilities.
+    # root, no capabilities, and the tools run under Landlock (MEDIA_SANDBOX=required,
+    # the default: the worker does not start without it), so they see only their job's
+    # scratch directory and open no TCP connection.
     build:
       context: ../..
       target: api
@@ -116,17 +124,29 @@ services:
     environment:
       <<: *db-env
       WORKER_POOLS: media
-      SCRATCH_DIR: /scratch
+      SCRATCH_DIR: /data/scratch
+      MEDIA_THREADS: "1"
     read_only: true
+    # Scratch: a disk-backed volume, not tmpfs (tmpfs counts against the memory
+    # limit, so a large upload could get the worker killed). The daemon checks the free
+    # room before it copies a file in. No nosuid/nodev/noexec mount flags are needed
+    # for it: the tools may execute only the system's directories (Landlock), the
+    # container has no capabilities (no device nodes) and no-new-privileges (no setuid).
     tmpfs:
-      - /scratch:size=4g,mode=0700,uid=10005,gid=10005
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 64
+    cpus: 1
     mem_limit: 1536m
+    memswap_limit: 1536m
     volumes:
+      - media-scratch:/data/scratch
+      # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
+      # (read-write). With S3, drop this mount and add a network that reaches the endpoint.
       - blobs:/data/blobs
+    # An internal network with PostgreSQL only: nothing else, no way out.
+    networks: [media_db]
     depends_on:
       postgres: {condition: service_healthy}
 
@@ -135,3 +155,9 @@ volumes:
   blobs:
   huggingface:
   gigaam:
+  media-scratch:
+
+networks:
+  default:
+  media_db:
+    internal: true

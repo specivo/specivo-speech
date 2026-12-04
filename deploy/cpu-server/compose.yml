@@ -14,9 +14,9 @@
 # - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
 #   CPU weight, so the host's other services keep priority.
 # - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
-# - Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API and the
-#   daemon (BLOB_STORE=local). For S3-compatible object storage instead, set in .env
-#   (see .env.example) and drop the `blobs` mounts:
+# - Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
+#   daemon and the media worker (BLOB_STORE=local). For S3-compatible object storage
+#   instead, set in .env (see .env.example) and drop the `blobs` mounts:
 #     BLOB_STORE=s3
 #     S3_BUCKET=speech-blobs
 #     S3_ENDPOINT_URL=https://s3.example.test   (empty for AWS)
@@ -65,6 +65,10 @@ services:
     cpu_shares: 1024
     volumes:
       - gigaam:/home/app/.cache/gigaam
+    # Audio is decoded here too (ffmpeg on short phrases, under the same Landlock
+    # sandbox and limits); its scratch is a small private /tmp.
+    tmpfs:
+      - /tmp:size=64m,mode=0700,uid=10005,gid=10005
     networks: [db_net, speech_net]
     depends_on:
       speech-api: {condition: service_healthy}   # schema migrated before keys are read
@@ -85,7 +89,7 @@ services:
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
     environment:
-      WORKER_POOLS: inference   # ffmpeg runs in speech-media only
+      WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in speech-media
       DEVICE: cpu
       COMPUTE_TYPE: int8
       DEFAULT_MODEL: gigaam-v4-ctc
@@ -104,12 +108,14 @@ services:
     <<: *common
     # The media pool: probes uploads and prepares the audio the daemon transcribes. No
     # model is loaded. Untrusted files are decoded here, so this container gets the
-    # least: a read-only root, scratch on tmpfs, no capabilities, no other network.
+    # least: a read-only root, no capabilities, and the tools run under Landlock
+    # (MEDIA_SANDBOX=required, the default: the worker does not start without it), so
+    # they see only their job's scratch directory and open no TCP connection.
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
     environment:
       WORKER_POOLS: media
-      SCRATCH_DIR: /scratch
+      SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
     cpus: 1
     mem_limit: 1536m
@@ -117,11 +123,21 @@ services:
     cpu_shares: 256
     pids_limit: 64
     read_only: true
+    # Scratch: a disk-backed volume, not tmpfs (tmpfs counts against the memory
+    # limit, so a large upload could get the worker killed). The daemon checks the free
+    # room before it copies a file in. No nosuid/nodev/noexec mount flags are needed
+    # for it: the tools may execute only the system's directories (Landlock), the
+    # container has no capabilities (no device nodes) and no-new-privileges (no setuid).
     tmpfs:
-      - /scratch:size=4g,mode=0700,uid=10005,gid=10005
-      - /tmp:size=64m,mode=1777
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
     volumes:
+      - media-scratch:/data/scratch
+      # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
+      # (read-write). With S3, drop this mount.
       - blobs:/data/blobs
+    # The database only. db_net is the database's network: on a host where it carries
+    # other services too, give this worker a network of its own that holds only the
+    # database (or its pooler), and with BLOB_STORE=s3 one that reaches the endpoint.
     networks: [db_net]
     depends_on:
       speech-api: {condition: service_healthy}
@@ -129,6 +145,7 @@ services:
 volumes:
   blobs:
   gigaam:
+  media-scratch:
 
 networks:
   db_net:

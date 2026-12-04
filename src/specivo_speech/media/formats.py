@@ -10,8 +10,14 @@ request value ever changes them.
   image sequences, subtitle formats with includes) are not on the list; the probe also
   refuses text playlists by their first bytes (``looks_like_playlist``), whatever
   ffmpeg would detect.
-- **Decoders:** audio decoders only, for the conversion. A video stream is never
-  decoded: every command maps one audio stream and drops video, subtitles and data.
+- **Decoders:** audio decoders only (``-codec_whitelist``) for every run that decodes:
+  the conversion, the full probe of an audio-only file, and both realtime runs. A
+  video stream's frames are never decoded. The one run without the list is the first
+  probe of a file (``FILE_STREAMS``: ``-nofind_stream_info``, so no frame is decoded):
+  ffprobe opens a decoder for every stream it shows and stops at the first one off
+  the list, so it could not even tell that a file holds video. Opening a decoder
+  parses the stream's codec header (``extradata``), which is attack surface too; that
+  run is under the same sandbox and limits as the rest.
 """
 
 from __future__ import annotations
@@ -98,9 +104,7 @@ class InputGuard:
 
     protocols: tuple[str, ...]
     demuxers: tuple[str, ...]
-    # None: no decoder list. ffprobe stops at the first stream whose decoder is not on
-    # the list (a video stream), so the probe goes without it; it decodes only a few
-    # frames within its probe size, and the conversion has the list.
+    # None: no decoder list (only ``FILE_STREAMS``, which decodes no frame).
     decoders: tuple[str, ...] | None
 
     def options(self) -> list[str]:
@@ -110,9 +114,13 @@ class InputGuard:
         return opts
 
 
-FILE_PROBE = InputGuard(protocols=("file",), demuxers=FILE_DEMUXERS, decoders=None)
-FILE_DECODE = InputGuard(protocols=("file",), demuxers=FILE_DEMUXERS, decoders=AUDIO_DECODERS)
-PIPE_PROBE = InputGuard(protocols=("pipe",), demuxers=PIPE_DEMUXERS, decoders=None)
+# The first probe of a file: stream types and count from the headers, no frame decoded.
+FILE_STREAMS = InputGuard(protocols=("file",), demuxers=FILE_DEMUXERS, decoders=None)
+# The full probe of an audio-only file, and the conversion.
+FILE_PROBE = InputGuard(protocols=("file",), demuxers=FILE_DEMUXERS, decoders=AUDIO_DECODERS)
+FILE_DECODE = FILE_PROBE
+# Realtime: a video stream makes the probe fail, which refuses the input.
+PIPE_PROBE = InputGuard(protocols=("pipe",), demuxers=PIPE_DEMUXERS, decoders=AUDIO_DECODERS)
 PIPE_DECODE = InputGuard(protocols=("pipe",), demuxers=PIPE_DEMUXERS, decoders=AUDIO_DECODERS)
 
 # Text playlists and manifests, by their first bytes (after a byte order mark and
