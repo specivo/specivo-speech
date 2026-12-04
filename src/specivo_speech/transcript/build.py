@@ -118,22 +118,33 @@ class _Context:
     run: Run
     chunks: Mapping[int, Chunk]
     chunk_languages: Mapping[int, str | None]
-    no_words: v1.WordTimings  # what a segment without words says
+    no_aligner: _NoAligner  # which segments without words are "unavailable" (else "failed")
 
     @classmethod
     def of(cls, run: Run, output: Output, records: Mapping[str, StageRecord]) -> _Context:
         chunks = {c.index: c for c in output.chunks}
         languages: dict[int, str | None] = {c.index: c.language for c in output.chunks}
         languages.update({c.chunk_index: c.language or languages.get(c.chunk_index) for c in output.recognized})
-        return cls(run, chunks, languages, _no_words(records.get("alignment"), output.warnings))
+        return cls(run, chunks, languages, _NoAligner.of(records.get("alignment"), output.warnings))
 
 
-def _no_words(alignment: StageRecord | None, warnings: Sequence[Mapping[str, Any]]) -> v1.WordTimings:
-    """``word_timings`` of a segment the stages left without words."""
-    no_model = any(w.get("code") in _NO_ALIGNER for w in warnings)
-    if alignment is None or no_model or (alignment.status == "skipped" and alignment.reason == rec.UNAVAILABLE):
-        return "unavailable"
-    return "failed"
+@dataclass(frozen=True)
+class _NoAligner:
+    """Where no aligner exists: everywhere (no alignment stage, or it had no model), or
+    for the languages a warning names (a warning without a language: every language)."""
+
+    everywhere: bool
+    languages: frozenset[str]
+
+    @classmethod
+    def of(cls, alignment: StageRecord | None, warnings: Sequence[Mapping[str, Any]]) -> _NoAligner:
+        named = [w.get("language") for w in warnings if w.get("code") in _NO_ALIGNER]
+        missing = alignment is None or (alignment.status == "skipped" and alignment.reason == rec.UNAVAILABLE)
+        return cls(missing or any(not lang for lang in named), frozenset(str(lang) for lang in named if lang))
+
+    def word_timings(self, language: str | None) -> v1.WordTimings:
+        """A segment without words: ``unavailable`` without an aligner, else ``failed``."""
+        return "unavailable" if self.everywhere or language in self.languages else "failed"
 
 
 def clean(text: str) -> str:
@@ -197,7 +208,7 @@ def _word_timings(words: list[v1.Word] | None, seg: RecSegment, context: _Contex
         return "not_requested"
     if words:
         return seg.word_source or "aligned"
-    return context.no_words
+    return context.no_aligner.word_timings(seg.language or context.chunk_languages.get(seg.chunk_index))
 
 
 def _flags(seg: RecSegment, context: _Context) -> list[str]:
@@ -294,8 +305,10 @@ def _status(record: StageRecord, warnings: Sequence[Mapping[str, Any]]) -> tuple
     if record.status == "skipped":
         return "skipped", _REASONS.get(record.reason or "", record.reason)
     if record.status == "failed":
-        code = next((w.get("code") for w in warnings if w.get("stage") == record.stage), None)
-        return "failed", str(code) if code else "failed"
+        codes = [str(w.get("code")) for w in warnings if w.get("stage") == record.stage and w.get("code")]
+        # The stage's own failure code (``alignment_failed``) before any other warning of it.
+        code = next((c for c in codes if c.endswith("_failed")), codes[0] if codes else "failed")
+        return "failed", code
     return "failed", "not_finished"
 
 

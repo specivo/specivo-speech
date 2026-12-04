@@ -5,7 +5,10 @@ The whole JSON document is streamed from the store, decompressed on the way, wit
 length announced. Everything else is rendered: the stored document is parsed and
 filtered or exported in the blob I/O threads. Renders are bounded (the security note
 on transcript views): a tenant has at most ``TRANSCRIPT_RENDERS_PER_TENANT`` in
-progress per API process (one more: 503 ``busy``, ``Retry-After: 1``), and a rendering
+progress per API process and all tenants together a quarter of ``BLOB_IO_THREADS`` (one
+more: 503 ``busy``, ``Retry-After: 1``; a request that goes away keeps its slot until its
+render is done); a transcript larger than ``TRANSCRIPT_RENDER_MAX_MB`` is not rendered
+(413 ``too_large``); and a rendering
 is kept in a bounded in-memory cache (``TRANSCRIPT_RENDER_CACHE_MB``), so repeating a
 request costs no render. A cached rendering is used only after the transcript's row was
 found for the tenant.
@@ -13,6 +16,7 @@ found for the tenant.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from typing import Any, BinaryIO
@@ -123,15 +127,52 @@ async def _read(reading: Reading, row: TranscriptRow, query: TranscriptQuery) ->
         if _whole_json(query):
             stream = await blob_io(_json_stream, blobs, row.blob_key)
             return Document(stream=stream, size=row.json_bytes)
-        key = (row.id, row.sha256, tuple(sorted(query.model_dump().items())))
+        key = (row.id, row.sha256, _options_key(query))
         content = CACHE.get(key)
         if content is None:
-            async with RENDERS.slot(reading.tenant, settings.transcript_renders_per_tenant):
-                content = await blob_io(render, blobs, row.blob_key, query)
+            _check_size(row, settings)
+            content = await _render_bounded(reading, blobs, row, query)
             CACHE.put(key, content, settings.transcript_render_cache_mb * 1024 * 1024)
         return Document(media_type=media_type, content=content)
     except BlobNotFound:
         raise not_found("transcript") from None
+
+
+# The options each format's output depends on (the rest would only split the cache).
+_OPTIONS: dict[TranscriptFormat, tuple[str, ...]] = {
+    TranscriptFormat.JSON: ("words", "from_ms", "to_ms"),
+    TranscriptFormat.VTT: ("from_ms", "to_ms", "speakers", "max_cue_ms", "max_line_chars"),
+    TranscriptFormat.SRT: ("from_ms", "to_ms", "speakers", "max_cue_ms", "max_line_chars"),
+    TranscriptFormat.TXT: ("from_ms", "to_ms", "speakers", "timestamps"),
+}
+
+
+def _options_key(query: TranscriptQuery) -> tuple[Any, ...]:
+    return (str(query.format), *(getattr(query, name) for name in _OPTIONS[query.format]))
+
+
+def _check_size(row: TranscriptRow, settings: Settings) -> None:
+    limit = settings.transcript_render_max_mb * 1024 * 1024
+    if row.json_bytes > limit:
+        raise ApiError(
+            413,
+            ErrorCode.TOO_LARGE,
+            "The transcript is too large to render a view or export; read the whole JSON document.",
+            details={"max_bytes": limit},
+        )
+
+
+async def _render_bounded(reading: Reading, blobs: TenantBlobs, row: TranscriptRow, query: TranscriptQuery) -> bytes:
+    """The render within the tenant's and the process's render slots. A request that goes
+    away keeps its slot until the render's thread is done (a thread cannot be stopped)."""
+    settings = reading.settings
+    async with RENDERS.slot(reading.tenant, settings.transcript_renders_per_tenant, settings.render_slots()):
+        running = asyncio.ensure_future(blob_io(render, blobs, row.blob_key, query))
+        try:
+            return await asyncio.shield(running)
+        except asyncio.CancelledError:
+            await asyncio.wait({running})
+            raise
 
 
 def _whole_json(query: TranscriptQuery) -> bool:
@@ -156,6 +197,8 @@ def render(blobs: TenantBlobs, key: str, query: TranscriptQuery) -> bytes:
         max_cue_ms=query.max_cue_ms,
         max_line_chars=query.max_line_chars,
     )
+    if query.format == TranscriptFormat.TXT:  # paragraphs need no words: do not parse them
+        document["segments"] = [{**s, "words": None} for s in document["segments"]]
     view = View(
         segments=[v1.Segment.model_validate(s) for s in document["segments"]],
         speakers=[v1.Speaker.model_validate(s) for s in document.get("speakers") or []],

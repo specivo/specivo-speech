@@ -139,6 +139,21 @@ class TestWordTimings:
         assert (alignment.status, alignment.reason) == ("failed", "alignment_unavailable")
         assert [(w.code, w.segments) for w in doc.warnings] == [("alignment_unavailable", 1)]
 
+    def test_no_aligner_for_one_language_leaves_the_others_failed(self) -> None:
+        warning = {"code": "word_timings_unavailable", "stage": "alignment", "language": "th", "message": "No th."}
+        doc = _doc(_seg(0, 900, "สวัสดี", language="th"), _seg(1000, 2000, "Hello.", language="en"), warnings=[warning])
+        assert [s.word_timings for s in doc.segments] == ["unavailable", "failed"]
+
+    def test_a_failed_stage_names_its_own_failure(self) -> None:
+        records = (*RECORDS[:3], StageRecord("alignment", "failed", reason="failed"), *RECORDS[4:])
+        warnings = [
+            {"code": "word_timings_unavailable", "stage": "alignment", "language": "th", "message": "No th."},
+            {"code": "alignment_failed", "stage": "alignment", "message": "The alignment stage failed."},
+        ]
+        doc = _doc(_seg(0, 900, "Hi."), records=records, warnings=warnings)
+        (alignment,) = [s for s in doc.stages if s.stage == "alignment"]
+        assert (alignment.status, alignment.reason) == ("failed", "alignment_failed")
+
     def test_no_aligner_at_all_is_unavailable(self) -> None:
         records = (*RECORDS[:3], StageRecord("alignment", "skipped", reason="unavailable"), *RECORDS[4:])
         doc = _doc(_seg(0, 900, "Hello."), records=records)
@@ -230,6 +245,7 @@ def test_stats_and_an_empty_transcript() -> None:
         (lambda d: d["segments"][0].update(words=[]), "empty list"),
         (lambda d: d["segments"][0]["words"][0].update(start_ms=0), "inside the segment"),
         (lambda d: d["stats"].update(segment_count=9), "segment_count"),
+        (lambda d: d["speakers"].append(dict(d["speakers"][0])), "speaker ids are not unique"),
     ],
 )
 def test_the_model_refuses_what_the_schema_cannot_state(change, message: str) -> None:

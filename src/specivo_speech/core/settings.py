@@ -280,6 +280,15 @@ class Settings(ProxySettings, BlobSettings, JobSettings, DatabaseSettings):
     # Rendered views and exports kept in memory (per API process, least recently used
     # first out); a repeated request is answered from it. 0 turns the cache off.
     transcript_render_cache_mb: int = Field(default=64, ge=0, le=4096, alias="TRANSCRIPT_RENDER_CACHE_MB")
+    # The largest transcript (its JSON size) a view or export is rendered from; a larger
+    # one answers 413 `too_large` (the whole JSON document is still served, streamed).
+    transcript_render_max_mb: int = Field(default=64, ge=1, le=512, alias="TRANSCRIPT_RENDER_MAX_MB")
+
+    def render_slots(self) -> int:
+        """Transcript renders in progress at once per API process, all tenants together:
+        a quarter of the blob I/O threads, at least 1 (the rest stay for uploads and reads)."""
+        return max(1, self.blob_io_threads // 4)
+
     # Apply pending schema migrations at start (store.migrate). Turn off when a
     # deployment runs `specivo-speech migrate` as a separate step: the process then
     # refuses to start while the database is not at the current schema.

@@ -293,7 +293,7 @@
             }
           },
           "413": {
-            "description": "Body or file above the deployment's limit (`too_large`).",
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1356,7 +1356,7 @@
             }
           },
           "413": {
-            "description": "Body or file above the deployment's limit (`too_large`).",
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2782,10 +2782,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. `stats`, `speakers` and `languages` still describe the whole transcript.",
+              "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. A ranged JSON view is not a standalone document: segment `id`s stay those of the whole transcript, and `stats`, `speakers` and `languages` still describe the whole transcript.",
               "title": "From Ms"
             },
-            "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. `stats`, `speakers` and `languages` still describe the whole transcript."
+            "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. A ranged JSON view is not a standalone document: segment `id`s stay those of the whole transcript, and `stats`, `speakers` and `languages` still describe the whole transcript."
           },
           {
             "name": "to_ms",
@@ -2963,6 +2963,21 @@
               }
             }
           },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`). Codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
           "422": {
             "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`.",
             "content": {
@@ -3012,7 +3027,7 @@
             }
           },
           "503": {
-            "description": "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`.",
+            "description": "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`. Codes: `busy`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3096,10 +3111,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. `stats`, `speakers` and `languages` still describe the whole transcript.",
+              "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. A ranged JSON view is not a standalone document: segment `id`s stay those of the whole transcript, and `stats`, `speakers` and `languages` still describe the whole transcript.",
               "title": "From Ms"
             },
-            "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. `stats`, `speakers` and `languages` still describe the whole transcript."
+            "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. A ranged JSON view is not a standalone document: segment `id`s stay those of the whole transcript, and `stats`, `speakers` and `languages` still describe the whole transcript."
           },
           {
             "name": "to_ms",
@@ -3259,6 +3274,21 @@
               }
             }
           },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`). Codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
           "422": {
             "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`.",
             "content": {
@@ -3308,7 +3338,7 @@
             }
           },
           "503": {
-            "description": "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`.",
+            "description": "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`. Codes: `busy`.",
             "content": {
               "application/json": {
                 "schema": {

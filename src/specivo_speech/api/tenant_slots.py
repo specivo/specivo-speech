@@ -16,11 +16,16 @@ class TenantSlots:
         self.active: dict[uuid.UUID, int] = {}
         self._refused = refused
 
+    @property
+    def total(self) -> int:
+        return sum(self.active.values())
+
     @contextlib.asynccontextmanager
-    async def slot(self, tenant: TenantContext, limit: int) -> AsyncGenerator[None]:
-        """One of the tenant's ``limit`` slots, else the owner's error."""
+    async def slot(self, tenant: TenantContext, limit: int, total: int | None = None) -> AsyncGenerator[None]:
+        """One of the tenant's ``limit`` slots (and of the process's ``total``, when given),
+        else the owner's error."""
         count = self.active.get(tenant.tenant_id, 0)
-        if count >= limit:
+        if count >= limit or (total is not None and self.total >= total):
             raise self._refused()
         self.active[tenant.tenant_id] = count + 1
         try:

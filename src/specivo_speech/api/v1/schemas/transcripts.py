@@ -34,7 +34,8 @@ class TranscriptQuery(RequestModel):
     from_ms: int | None = Field(
         default=None,
         ge=0,
-        description="Only segments that intersect [from_ms, to_ms), in JSON and in the exports. `stats`, "
+        description="Only segments that intersect [from_ms, to_ms), in JSON and in the exports. A ranged JSON "
+        "view is not a standalone document: segment `id`s stay those of the whole transcript, and `stats`, "
         "`speakers` and `languages` still describe the whole transcript.",
     )
     to_ms: int | None = Field(default=None, ge=1)

@@ -3,6 +3,7 @@ cue splitting, WebVTT, SubRip and plain text."""
 
 from __future__ import annotations
 
+import random
 from typing import Any
 
 import pytest
@@ -114,6 +115,56 @@ class TestCues:
 
     def test_grapheme_boundary_moves_forward_above_the_floor(self) -> None:
         assert grapheme_boundary("ab\u0301c", 2, 1) == 3
+
+
+class TestCueProperties:
+    """Found in review: cues of no length, cues stretched over a pause, cut emoji."""
+
+    def test_a_word_at_the_segment_end_makes_no_empty_cue(self) -> None:
+        words = [
+            v1.Word(w="one", start_ms=0, end_ms=3000, conf=None),
+            v1.Word(w="two", start_ms=3000, end_ms=6000, conf=None),
+            v1.Word(w="three", start_ms=6000, end_ms=9000, conf=None),
+            v1.Word(w="four", start_ms=10_000, end_ms=10_000, conf=None),
+        ]
+        seg = _segment(0, 0, 10_000, "one two three four", words=words, word_timings="aligned")
+        cues = segment_cues(seg, Limits(max_cue_ms=9500, max_line_chars=84))
+        assert all(c.end_ms > c.start_ms for c in cues)
+        assert " ".join(c.text for c in cues) == "one two three four"
+
+    def test_a_cue_before_a_pause_ends_soon_after_its_last_word(self) -> None:
+        words = [
+            v1.Word(w="a", start_ms=0, end_ms=500, conf=None),
+            v1.Word(w="b", start_ms=600, end_ms=1000, conf=None),
+            v1.Word(w="c", start_ms=19_000, end_ms=19_500, conf=None),
+        ]
+        cues = segment_cues(_segment(0, 0, 19_500, "a b c", words=words, word_timings="aligned"), LIMITS)
+        assert [(c.start_ms, c.end_ms, c.text) for c in cues] == [(0, 1500, "a b"), (19_000, 19_500, "c")]
+
+    def test_skin_tone_modifiers_stay_with_their_emoji(self) -> None:
+        text = "\U0001f44d\U0001f3fd" * 60
+        cues = segment_cues(_segment(0, 0, 30_000, text), Limits(max_cue_ms=7000, max_line_chars=21))
+        assert "".join(c.text for c in cues) == text
+        assert all(not c.text.startswith("\U0001f3fd") for c in cues)
+
+    def test_random_segments(self) -> None:
+        rng = random.Random(7)
+        alphabet = ["a", "b", "word", "longerword", " ", " ", "\u0e2a\u0e27\u0e31", "\u4f1a", "x\u0301"]
+        alphabet.append("\U0001f469\u200d\U0001f4bb")
+        for _ in range(3000):
+            text = " ".join("".join(rng.choices(alphabet, k=rng.randint(1, 60))).split())
+            if not text:
+                continue
+            start = rng.randint(0, 100_000)
+            seg = _segment(0, start, start + rng.choice([1, 5, 82, 900, 7000, 30_000, 120_000]), text)
+            limits = Limits(max_cue_ms=rng.choice([1000, 7000, 60_000]), max_line_chars=rng.choice([20, 42, 84]))
+            cues = segment_cues(seg, limits)
+            assert all(c.end_ms > c.start_ms and c.text for c in cues), (text, seg.end_ms - seg.start_ms)
+            assert all(a.end_ms <= b.start_ms for a, b in zip(cues, cues[1:], strict=False))
+            assert cues[0].start_ms == seg.start_ms and cues[-1].end_ms == seg.end_ms
+            assert " ".join(" ".join(c.text for c in cues).split()) == " ".join(text.split()) or "".join(
+                c.text for c in cues
+            ).replace(" ", "") == text.replace(" ", "")
 
 
 class TestVtt:

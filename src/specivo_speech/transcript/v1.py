@@ -9,8 +9,9 @@ Every model therefore allows extra fields.
 
 The JSON Schema published for the format (``schemas/speech-transcript-1.json``) is
 generated from these models (``transcript.schema``). The rules a JSON Schema cannot
-state (segment order, ids, word ranges, speaker references, the counts in ``stats``)
-are checked by ``Transcript``'s validator, so every document the service writes passes
+state (segment ids are positions, segments sorted by start, ``end_ms > start_ms``, words
+sorted inside their segment, unique speaker ids that segments refer to,
+``stats.segment_count``) are checked by ``Transcript``'s validator, so every document the service writes passes
 them, and the tests validate each document against both.
 """
 
@@ -209,6 +210,8 @@ class Transcript(BaseModel):
     def _consistent(self) -> Self:
         """The rules a JSON Schema cannot state."""
         speaker_ids = {s.id for s in self.speakers}
+        if len(speaker_ids) != len(self.speakers):
+            raise ValueError("speaker ids are not unique")
         previous_start = 0
         for position, segment in enumerate(self.segments):
             _check_segment(segment, position, previous_start, speaker_ids)

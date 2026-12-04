@@ -564,6 +564,36 @@ class TestTranscript:
             assert (await client.get(f"/v1/transcripts/{transcript_id}?format=txt", headers=auth_headers())).is_success
         assert renders == ["x", "x"]
 
+    async def test_renders_are_bounded_per_process(self, client: AsyncClient, test_settings, monkeypatch) -> None:
+        from specivo_speech.api.v1.services import transcripts as service
+
+        monkeypatch.setattr(test_settings, "blob_io_threads", 4)  # one render at a time in the process
+        await create_job(client)
+        transcript_id = _succeed(test_settings)
+        monkeypatch.setitem(service.RENDERS.active, uuid.uuid4(), 1)  # another tenant's render
+        resp = await client.get(f"/v1/transcripts/{transcript_id}?format=vtt", headers=auth_headers())
+        assert error(resp, 503)["code"] == "busy"
+
+    async def test_a_transcript_too_large_to_render_is_413(
+        self, client: AsyncClient, test_settings, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(test_settings, "transcript_render_max_mb", 1)
+        await create_job(client)
+        transcript_id = _succeed(test_settings)
+        with begin() as conn:
+            conn.execute(update(transcripts).values(json_bytes=2 * 1024 * 1024))
+        url = f"/v1/transcripts/{transcript_id}"
+        found = error(await client.get(f"{url}?format=srt", headers=auth_headers()), 413)
+        assert (found["code"], found["details"]["max_bytes"]) == ("too_large", 1024 * 1024)
+        assert error(await client.get(f"{url}?words=false", headers=auth_headers()), 413)["code"] == "too_large"
+
+    async def test_a_warm_cache_is_not_read_across_tenants(self, client: AsyncClient, test_settings) -> None:
+        await create_job(client)
+        transcript_id = _succeed(test_settings)
+        url = f"/v1/transcripts/{transcript_id}?format=vtt"
+        assert (await client.get(url, headers=auth_headers())).status_code == 200
+        assert error(await client.get(url, headers=other_headers()), 404)["code"] == "not_found"
+
     async def test_a_missing_blob_is_404(self, client: AsyncClient, test_settings) -> None:
         await create_job(client)
         transcript_id = _succeed(test_settings)

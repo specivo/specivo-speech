@@ -34,6 +34,8 @@ TRANSCRIPT_200 = {
 }
 
 TRANSCRIPT_422 = ("invalid_params",)
+# A view or export: the transcript is too large to render; too many renders in progress.
+TRANSCRIPT_RENDER_ERRORS = {413: ("too_large",), 503: ("busy",)}
 
 
 def send(document: transcripts.Document) -> Response:
@@ -50,7 +52,12 @@ def send(document: transcripts.Document) -> Response:
     "/{transcript_id}",
     response_model=Transcript,
     summary="Get a transcript",
-    **route(scope=READ, errors={404: (), 422: TRANSCRIPT_422}, extra_responses={200: TRANSCRIPT_200}, query=True),
+    **route(
+        scope=READ,
+        errors={404: (), 422: TRANSCRIPT_422, **TRANSCRIPT_RENDER_ERRORS},
+        extra_responses={200: TRANSCRIPT_200},
+        query=True,
+    ),
 )
 async def get_transcript(
     principal: Reader, store: Blobs, settings: ApiSettings, transcript_id: uuid.UUID, options: TranscriptOptions

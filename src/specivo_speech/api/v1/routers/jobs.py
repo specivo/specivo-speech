@@ -10,7 +10,13 @@ from fastapi.responses import JSONResponse, Response
 
 from specivo_speech.api.blobs import Blobs
 from specivo_speech.api.v1.routers._contract import BATCH, READ, route
-from specivo_speech.api.v1.routers.transcripts import TRANSCRIPT_200, TRANSCRIPT_422, TranscriptOptions, send
+from specivo_speech.api.v1.routers.transcripts import (
+    TRANSCRIPT_200,
+    TRANSCRIPT_422,
+    TRANSCRIPT_RENDER_ERRORS,
+    TranscriptOptions,
+    send,
+)
 from specivo_speech.api.v1.schemas.jobs import JobEventList, JobEventQuery, JobList, JobListQuery, JobResource
 from specivo_speech.api.v1.security import Reader, Writer
 from specivo_speech.api.v1.services import jobs, transcripts
@@ -111,7 +117,12 @@ async def list_job_events(
     summary="The transcript of a job",
     **route(
         scope=READ,
-        errors={404: (), 409: ("transcript_not_ready", "transcript_unavailable"), 422: TRANSCRIPT_422},
+        errors={
+            404: (),
+            409: ("transcript_not_ready", "transcript_unavailable"),
+            422: TRANSCRIPT_422,
+            **TRANSCRIPT_RENDER_ERRORS,
+        },
         query=True,
         extra_responses={200: TRANSCRIPT_200},
     ),

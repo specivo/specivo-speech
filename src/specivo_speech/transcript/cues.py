@@ -6,13 +6,17 @@ of text is split:
 - **With word timings** (every word found in the text, in order, none longer than
   ``max_line_chars``): between words, as many words per cue as fit both limits. A cue
   starts at its first word (the first cue at the segment's start) and ends where the
-  next cue starts (the last at the segment's end).
+  next cue starts, or ``TAIL_MS`` after its last word when a pause follows (the last
+  cue at the segment's end).
 - **Otherwise** in proportion to the text: pieces of at most ``max_line_chars`` and
   short enough that their share of the segment's time fits ``max_cue_ms``, cut at the
   last space that fits. Text without spaces (Chinese, Japanese, a long word) is cut
   between grapheme clusters, never inside one. A piece is never shorter than
   ``MIN_PIECE_CHARS`` for the time limit alone, so a short text over a long silence
   stays one cue. Times are shared in proportion to the characters.
+
+Every cue has ``end_ms > start_ms`` and text: when the time is too short for the pieces
+(less than a millisecond each), the segment stays one cue.
 
 The text of a segment's cues joined (with a space where it was cut at one) is the
 segment's text.
@@ -27,6 +31,8 @@ from dataclasses import dataclass
 from specivo_speech.transcript import v1
 
 MIN_PIECE_CHARS = 8
+# With word timings, a cue followed by a pause ends this long after its last word.
+TAIL_MS = 500
 
 _ZWJ = "‍"
 
@@ -72,12 +78,18 @@ def _by_words(segment: v1.Segment, limits: Limits) -> list[tuple[int, int, str]]
         return None
     firsts = list(_groups(segment, positions, limits))
     starts = [segment.start_ms, *(words[i].start_ms for i in firsts[1:])]
-    if any(b <= a for a, b in zip(starts, starts[1:], strict=False)):
+    if not _increasing([*starts, segment.end_ms]):
         return None  # words of no length at the cuts: share the time by length instead
-    cuts = [positions[i] for i in firsts[1:]]
-    texts = _slices(segment.text, cuts)
-    ends = [*starts[1:], segment.end_ms]
-    return list(zip(starts, ends, texts, strict=True))
+    lasts = [i - 1 for i in firsts[1:]]
+    # A cue ends where the next begins, or soon after its last word when a pause follows.
+    pairs = zip(starts[:-1], starts[1:], lasts, strict=True)
+    ends = [max(min(nxt, words[last].end_ms + TAIL_MS), start + 1) for start, nxt, last in pairs]
+    texts = _slices(segment.text, [positions[i] for i in firsts[1:]])
+    return list(zip(starts, [*ends, segment.end_ms], texts, strict=True))
+
+
+def _increasing(times: Sequence[int]) -> bool:
+    return all(b > a for a, b in zip(times, times[1:], strict=False))
 
 
 def _word_positions(text: str, words: Sequence[str]) -> list[int] | None:
@@ -100,7 +112,9 @@ def _groups(segment: v1.Segment, positions: Sequence[int], limits: Limits) -> It
     for i in range(1, len(words)):
         start_ms = segment.start_ms if first == 0 else words[first].start_ms
         chars = positions[i] + len(words[i].w) - positions[first]
-        if words[i].end_ms - start_ms > limits.max_cue_ms or chars > limits.max_line_chars:
+        following = words[i + 1].start_ms if i + 1 < len(words) else segment.end_ms
+        end_ms = min(words[i].end_ms + TAIL_MS, following)  # where the cue would end
+        if end_ms - start_ms > limits.max_cue_ms or chars > limits.max_line_chars:
             first = i
             yield first
 
@@ -119,9 +133,9 @@ def _by_length(segment: v1.Segment, limits: Limits) -> list[tuple[int, int, str]
     by_time = (limits.max_cue_ms - 1) * len(text) // max(duration, 1)
     limit = min(limits.max_line_chars, max(MIN_PIECE_CHARS, by_time))
     edges = _cut_points(text, limit, limits.max_line_chars)
-    if len(edges) - 1 > duration:  # less than a millisecond each: keep it whole
-        return [(segment.start_ms, segment.end_ms, text)]
     starts = [segment.start_ms + duration * e // len(text) for e in edges[:-1]]
+    if not _increasing([*starts, segment.end_ms]):  # too little time for the pieces: keep it whole
+        return [(segment.start_ms, segment.end_ms, text)]
     ends = [*starts[1:], segment.end_ms]
     return list(zip(starts, ends, _slices(text, edges[1:-1]), strict=True))
 
@@ -156,8 +170,9 @@ def _cut(text: str, begin: int, limit: int, max_chars: int) -> int:
 
 def grapheme_boundary(text: str, at: int, floor: int) -> int:
     """``at``, moved back (not below ``floor + 1``, then forward) until no grapheme
-    cluster is cut: not before a combining mark, a variation selector or a joiner, not
-    after a joiner, not between a pair of regional indicators or surrogates."""
+    cluster is cut: not before a combining mark, a variation selector, an emoji modifier,
+    a tag character or a joiner, not after a joiner, not inside a pair of regional
+    indicators. (Text is NFC, so Hangul comes composed.)"""
     cut = at
     while cut > floor + 1 and not _boundary(text, cut):
         cut -= 1
@@ -170,11 +185,21 @@ def _boundary(text: str, i: int) -> bool:
     if i <= 0 or i >= len(text):
         return True
     before, after = text[i - 1], text[i]
-    if after == _ZWJ or before == _ZWJ or unicodedata.category(after) in ("Mn", "Mc", "Me"):
+    if after == _ZWJ or before == _ZWJ or _extends(after):
         return False
     if _regional(before) and _regional(after):
         return _regional_run(text, i) % 2 == 0
-    return not ("\ud800" <= before <= "\udbff")
+    return True
+
+
+def _extends(ch: str) -> bool:
+    """A character that belongs to the cluster before it: a combining mark, an emoji
+    skin-tone modifier, a tag character (subdivision flags)."""
+    return (
+        unicodedata.category(ch) in ("Mn", "Mc", "Me")
+        or "\U0001f3fb" <= ch <= "\U0001f3ff"
+        or "\U000e0020" <= ch <= "\U000e007f"
+    )
 
 
 def _regional(ch: str) -> bool:
