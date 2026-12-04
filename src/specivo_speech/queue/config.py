@@ -27,6 +27,10 @@ class QueueConfig:
     backoff_jitter: float = 0.2
     # SIGTERM: how long the current job may run on before it is handed back.
     shutdown_grace_secs: float = 30
+    # ... plus this for a job that is already storing its result.
+    finish_grace_secs: float = 10
+    # The housekeeping loop deletes worker rows stopped or silent this long.
+    worker_rows_keep_secs: float = 7 * 86400
     # Wake-ups: LISTEN for new jobs (off behind a transaction pooler); poll interval.
     listen: bool = True
     poll_secs: float = 5
@@ -43,6 +47,8 @@ class QueueConfig:
             backoff_max_secs=s.retry_backoff_max_secs,
             backoff_jitter=s.retry_backoff_jitter,
             shutdown_grace_secs=s.worker_shutdown_grace_secs,
+            finish_grace_secs=s.worker_finish_grace_secs,
+            worker_rows_keep_secs=s.worker_rows_keep_days * 86400,
             listen=s.queue_listen,
             poll_secs=s.queue_poll_secs,
         )

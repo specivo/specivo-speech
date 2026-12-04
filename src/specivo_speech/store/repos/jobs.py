@@ -22,7 +22,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Connection, exists, func, insert, select, update
+from sqlalchemy import Connection, Select, func, insert, literal_column, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
@@ -89,6 +89,13 @@ def _mine(tenant: TenantContext, job_id: uuid.UUID, worker_id: uuid.UUID) -> tup
 
 
 _RELEASED = {"claimed_by": None, "lease_expires_at": None}
+
+# Status values the partial indexes are defined on (ix_jobs_claim: queued,
+# ix_jobs_running: running), rendered as literals in the statements that should use
+# them: a bound parameter would not match the index predicate in a generic plan.
+_QUEUED = literal_column("'queued'")
+_RUNNING = literal_column("'running'")
+_ACTIVE = literal_column("'active'")
 
 
 @tenant_scoped
@@ -262,7 +269,8 @@ def recover_lease(
 ) -> LeaseOutcome | None:
     """A running job whose lease ran out (its worker died): back to ``queued`` with one
     more lease loss, or ``failed`` with ``error`` once it reaches ``max_lease_losses``.
-    ``attempts`` stays. None when the lease is not expired (any more)."""
+    ``attempts`` stays. None when the lease is not expired (any more), or when another
+    transaction holds the row (``SKIP LOCKED``: its owner or another sweep)."""
     expired = (
         jobs.c.tenant_id == tenant.tenant_id,
         jobs.c.id == job_id,
@@ -270,7 +278,7 @@ def recover_lease(
         jobs.c.lease_expires_at < utcnow(),
     )
     current = conn.execute(
-        select(jobs.c.lease_losses, jobs.c.attempts, jobs.c.pool).where(*expired).with_for_update()
+        select(jobs.c.lease_losses, jobs.c.attempts, jobs.c.pool).where(*expired).with_for_update(skip_locked=True)
     ).first()
     if current is None:
         return None
@@ -290,26 +298,30 @@ def recover_lease(
     return outcome
 
 
-@cross_tenant
-def claim_next(conn: Connection, *, pools: Sequence[str], worker_id: uuid.UUID, lease_secs: float) -> JobRow | None:
-    """Take the best queued job of ``pools`` whose time has come, in one statement.
+def _claimable(pool: str) -> Select:
+    """The claimable jobs of one pool, best first: the order of ``ix_jobs_claim``.
 
-    Order: priority (high first), then age (UUID v7 id). ``SKIP LOCKED``: concurrent
-    workers never wait for or take the same row. Only jobs of ``active`` tenants: a
-    suspended tenant's jobs stay queued and run once the tenant is active again.
+    Priority (high first), then the time the job became claimable (``run_after``: its
+    submission, or the end of a retry's backoff), then age (UUID v7 id). With one pool
+    as an equality, PostgreSQL reads the index in this order and stops at the first row
+    that passes (``Limit -> LockRows -> Index Scan``), however many jobs wait. The
+    tenant check is a correlated subquery (a per-row filter), not a join, so the index
+    order survives: a suspended tenant's jobs stay queued and run once it is active.
     """
-    tenant_active = exists().where(tenants.c.id == jobs.c.tenant_id, tenants.c.status == "active")
-    candidate = (
-        select(jobs.c.id)
-        .where(jobs.c.status == "queued", jobs.c.pool.in_(pools), jobs.c.run_after <= utcnow(), tenant_active)
-        .order_by(jobs.c.priority.desc(), jobs.c.id)
+    tenant_status = select(tenants.c.status).where(tenants.c.id == jobs.c.tenant_id).scalar_subquery()
+    return (
+        select(jobs.c.id, jobs.c.priority, jobs.c.run_after)
+        .where(jobs.c.status == _QUEUED, jobs.c.pool == pool, jobs.c.run_after <= utcnow(), tenant_status == _ACTIVE)
+        .order_by(jobs.c.priority.desc(), jobs.c.run_after, jobs.c.id)
         .limit(1)
-        .with_for_update(skip_locked=True)
-        .scalar_subquery()
     )
+
+
+def _claim_in_pool(conn: Connection, pool: str, worker_id: uuid.UUID, lease_secs: float) -> JobRow | None:
+    candidate = _claimable(pool).with_only_columns(jobs.c.id).with_for_update(skip_locked=True, of=jobs)
     stmt = (
         update(jobs)
-        .where(jobs.c.id == candidate)
+        .where(jobs.c.id == candidate.scalar_subquery(), jobs.c.status == _QUEUED)
         .values(
             status="running",
             claimed_by=worker_id,
@@ -323,6 +335,30 @@ def claim_next(conn: Connection, *, pools: Sequence[str], worker_id: uuid.UUID, 
 
 
 @cross_tenant
+def claim_next(conn: Connection, *, pools: Sequence[str], worker_id: uuid.UUID, lease_secs: float) -> JobRow | None:
+    """Take the best claimable job of ``pools`` (see ``_claimable``) in one statement.
+
+    ``SKIP LOCKED``: concurrent workers never wait for or take the same row. With
+    several pools, each pool's best job is looked at first (one index-ordered read per
+    pool, no lock); the pools are then tried best head first, each with its own claim
+    statement, so priority still decides across pools.
+    """
+    order = list(pools)
+    if len(order) > 1:
+        heads = []
+        for pool in order:
+            head = conn.execute(_claimable(pool)).first()
+            if head is not None:
+                heads.append((-head.priority, head.run_after, head.id, pool))
+        order = [pool for *_, pool in sorted(heads)]
+    for pool in order:
+        job = _claim_in_pool(conn, pool, worker_id, lease_secs)
+        if job is not None:
+            return job
+    return None
+
+
+@cross_tenant
 def expired_leases(conn: Connection, limit: int = 100) -> list[ExpiredLease]:
     """Running jobs of every tenant whose lease ran out (read through ``ix_jobs_running``).
 
@@ -332,7 +368,7 @@ def expired_leases(conn: Connection, limit: int = 100) -> list[ExpiredLease]:
     """
     stmt = (
         select(jobs.c.id, jobs.c.tenant_id)
-        .where(jobs.c.status == "running", jobs.c.lease_expires_at < utcnow())
+        .where(jobs.c.status == _RUNNING, jobs.c.lease_expires_at < utcnow())
         .order_by(jobs.c.lease_expires_at)
         .limit(limit)
     )

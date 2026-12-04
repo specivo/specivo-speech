@@ -24,7 +24,7 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
 from sqlalchemy import Connection, Engine, create_engine
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from specivo_speech.core.settings import DatabaseSettings, load_database_settings
@@ -37,7 +37,21 @@ APPLICATION_NAME = "specivo-speech"
 # pooler (PgBouncer in transaction mode) hands the next transaction another server
 # connection, where that prepared statement does not exist. None turns preparing off,
 # so the service works behind such a pooler as well as on a direct connection.
-CONNECT_ARGS: dict[str, Any] = {"application_name": APPLICATION_NAME, "prepare_threshold": None}
+#
+# Socket limits, so a lost server or network never blocks a worker for long (libpq
+# options; no statement_timeout: a long statement is a bug to see, not to cut off):
+# give up connecting after 10 s; TCP keepalives after 30 s idle, every 10 s, 3 misses;
+# unacknowledged data fails the connection after 30 s.
+CONNECT_ARGS: dict[str, Any] = {
+    "application_name": APPLICATION_NAME,
+    "prepare_threshold": None,
+    "connect_timeout": 10,
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 30000,
+}
 
 _sync: Engine | None = None
 _async: AsyncEngine | None = None
@@ -136,6 +150,11 @@ async def abegin(tenant: TenantContext | None = None) -> AsyncGenerator[AsyncCon
     with transaction_tenant(tenant):
         async with async_engine().begin() as conn:
             yield conn
+
+
+def db_unreachable(exc: BaseException) -> bool:
+    """A lost or refused connection (worth waiting for), not a failed statement."""
+    return isinstance(exc, OperationalError) or commit_outcome_unknown(exc)
 
 
 def commit_outcome_unknown(exc: BaseException) -> bool:

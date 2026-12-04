@@ -14,6 +14,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import IO
 
 import pytest
 
@@ -33,6 +34,7 @@ class Daemons:
     def __init__(self, data: Path) -> None:
         self.data = data
         self.procs: list[subprocess.Popen] = []
+        self._logs: list[IO[str]] = []
 
     def env(self, **overrides: str) -> dict[str, str]:
         env = {
@@ -48,8 +50,8 @@ class Daemons:
             "DEVICE": "cpu",
             "UPLOADS_DIR": str(self.data / "uploads"),
             "TRANSCRIPTS_DIR": str(self.data / "transcripts"),
-            "JOB_LEASE_SECS": "2",
-            "JOB_HEARTBEAT_SECS": "0.5",
+            "JOB_LEASE_SECS": "4",
+            "JOB_HEARTBEAT_SECS": "1",
             "JOB_SWEEP_SECS": "0.5",
             "QUEUE_POLL_SECS": "1",
             "WORKER_SHUTDOWN_GRACE_SECS": "1",
@@ -60,6 +62,7 @@ class Daemons:
 
     def start(self, **overrides: str) -> subprocess.Popen:
         log = (self.data / f"daemon-{len(self.procs)}.log").open("w")
+        self._logs.append(log)
         proc = subprocess.Popen(
             [sys.executable, "-m", "tests.fake_daemon"],
             cwd=ROOT,
@@ -74,10 +77,13 @@ class Daemons:
         return "\n".join(p.read_text() for p in sorted(self.data.glob("daemon-*.log")))
 
     def stop_all(self) -> None:
-        for proc in self.procs:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(10)
+        running = [proc for proc in self.procs if proc.poll() is None]
+        for proc in running:
+            proc.kill()
+        for proc in running:
+            proc.wait(10)
+        for log in self._logs:
+            log.close()
 
 
 @pytest.fixture
@@ -195,3 +201,17 @@ def test_an_idle_daemon_wakes_on_notify_and_stops_at_once(north: Tenant, daemons
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(15) == 0
     assert time.monotonic() - stopped_at < 5
+
+
+def test_a_second_sigterm_hands_back_without_waiting(north: Tenant, daemons: Daemons) -> None:
+    job_id = _submit(north, daemons.data)
+    proc = daemons.start(FAKE_TRANSCRIBE_SECS="60", WORKER_SHUTDOWN_GRACE_SECS="30")
+    _wait_for(_transcribing(north, job_id), 30, daemons, "the daemon to transcribe")
+    stopped_at = time.monotonic()
+    proc.send_signal(signal.SIGTERM)
+    time.sleep(0.5)
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(15) == 0
+    assert time.monotonic() - stopped_at < 8
+    job = _job(north, job_id)
+    assert (job.status, job.handbacks, job.attempts) == ("queued", 1, 0)

@@ -6,8 +6,10 @@ stays open while a model loads or transcribes). The job runs in a thread of its 
 
 - a lost lease stops the job at its next safe point and drops its result;
 - a shutdown (SIGTERM, SIGINT) stops claiming, lets the job stop at a safe point or
-  finish within ``WORKER_SHUTDOWN_GRACE_SECS``, and otherwise hands it back (no attempt
-  spent) and leaves it (``abandoned``; the process then exits).
+  finish within ``WORKER_SHUTDOWN_GRACE_SECS`` (plus ``WORKER_FINISH_GRACE_SECS`` when
+  it is already storing its result), and otherwise hands it back (no attempt spent)
+  and leaves it (``abandoned``; the process then exits). ``hurry`` (a second signal)
+  hands it back at once.
 
 Without a job the loop waits for a notification or the next poll. When the database is
 unreachable it waits and retries with a growing delay; a failure that could not be
@@ -25,26 +27,26 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy.exc import DBAPIError, OperationalError
-
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue import claims, failures
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.wakeup import PollingWaiter, Waiter
-from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import workers
+from specivo_speech.store.engine import db_unreachable
 from specivo_speech.store.rows import JobRow
-from specivo_speech.workers.supervisor import LEASE_LOST, Ending, JobThread, StopRequested, StopSignal, supervise
+from specivo_speech.workers.supervisor import (
+    LEASE_LOST,
+    Ending,
+    Grace,
+    JobThread,
+    StopRequested,
+    StopSignal,
+    supervise,
+)
 from specivo_speech.workers.transcribe_job import Dirs, LostClaim, process
 
 log = logging.getLogger("daemon.worker")
 
 _MAX_RECONNECT_DELAY = 30.0
-
-
-def _db_unreachable(exc: BaseException) -> bool:
-    """A lost or refused connection (worth waiting for), not a failed statement."""
-    return isinstance(exc, OperationalError) or (isinstance(exc, DBAPIError) and exc.connection_invalidated)
 
 
 @dataclass
@@ -60,8 +62,11 @@ class Worker:
     unrecorded: tuple[JobRow, BaseException] | None = None
     last_work: float = field(default_factory=time.monotonic)
     last_beat: float = 0.0
-    # True once a job was left running at shutdown (the process must exit).
+    # Set by a second stop signal: hand the job back now.
+    hurry: threading.Event = field(default_factory=threading.Event)
+    # Set once a job was left running at shutdown (the process must exit).
     abandoned: bool = False
+    abandoned_thread: JobThread | None = None
 
     # -- the loop ------------------------------------------------------------
 
@@ -73,7 +78,7 @@ class Worker:
                 self.round(shutdown)
                 delay = self.reconnect_delay
             except Exception as exc:
-                if _db_unreachable(exc):
+                if db_unreachable(exc):
                     log.warning("Database unreachable (%s); retrying in %.0fs", str(exc).strip()[:200], delay)
                     shutdown.wait(timeout=delay)
                     delay = min(delay * 2, _MAX_RECONNECT_DELAY)
@@ -86,8 +91,8 @@ class Worker:
         """One pass: an overdue failure record, then at most one job. True when a job ran."""
         if self.unrecorded is not None:
             job, error = self.unrecorded
-            self.record_failure(job, error)
             self.unrecorded = None
+            self._record_or_keep(job, error)
         if shutdown.is_set():
             return False
         job = claims.claim(self.worker_id, self.config)
@@ -105,24 +110,26 @@ class Worker:
         self._maybe_unload()
         now = time.monotonic()
         if now - self.last_beat >= self.config.heartbeat_secs:
-            with begin() as conn:
-                workers.update_state(conn, self.worker_id, state="idle", current_job_id=None, models=self._models())
+            claims.report_state(self.worker_id, "idle", self._models())
             self.last_beat = now
 
     def work_on(self, job: JobRow, shutdown: threading.Event | None = None) -> None:
         log.info("Processing job %s (tenant %s, pool %s)", job.id, job.tenant_id, job.pool)
         shutdown = shutdown or threading.Event()
         thread = JobThread(lambda stop: process(job, self.manager, self.worker_id, self.dirs, stop), f"job-{job.id}")
+        grace = Grace(self.config.shutdown_grace_secs, self.config.finish_grace_secs)
         with claims.Heartbeat(TenantContext(job.tenant_id), job.id, self.worker_id, self.config) as beat:
             thread.start()
-            ending = supervise(thread, beat.lost, shutdown, self.config.shutdown_grace_secs)
+            ending = supervise(thread, beat.is_lost, shutdown, grace, self.hurry)
         if ending is Ending.ABANDONED:
-            self.abandoned = True
-            log.warning("Job %s still running after the shutdown grace period; handing it back", job.id)
+            self.abandoned, self.abandoned_thread = True, thread
+            log.warning("Job %s still running at the end of the shutdown grace period; handing it back", job.id)
             self._hand_back(job)
             return
-        self._conclude(job, thread.error, thread.stop)
-        self._back_to_idle()
+        try:
+            self._conclude(job, thread.error, thread.stop)
+        finally:
+            self._back_to_idle()
 
     def _conclude(self, job: JobRow, error: BaseException | None, stop: StopSignal) -> None:
         if error is None:
@@ -139,6 +146,20 @@ class Worker:
     def record_failure(self, job: JobRow, error: BaseException) -> None:
         failures.record_failure(job, error, self.worker_id, self.config)
 
+    def finish_pending(self) -> None:
+        """At exit: one more try to record a failure still pending; else hand the job back
+        (if that fails too, its lease runs out and the sweep returns it)."""
+        if self.unrecorded is None:
+            return
+        job, error = self.unrecorded
+        self.unrecorded = None
+        try:
+            self.record_failure(job, error)
+            return
+        except Exception as exc:
+            log.warning("Could not record the failure of job %s at exit: %s", job.id, str(exc).strip()[:200])
+        self._hand_back(job)
+
     # -- helpers -------------------------------------------------------------
 
     def _hand_back(self, job: JobRow) -> None:
@@ -149,18 +170,21 @@ class Worker:
             log.warning("Could not hand job %s back: %s", job.id, str(exc).strip()[:200])
 
     def _record_or_keep(self, job: JobRow, error: BaseException) -> None:
+        """Record the failure; keep it for later when the database is unreachable; hand
+        the job back when recording fails otherwise (it never stays claimed)."""
         try:
             self.record_failure(job, error)
         except Exception as inner:
-            if not _db_unreachable(inner):
-                raise
-            log.warning("Database unreachable while recording the failure of job %s; recording it later", job.id)
-            self.unrecorded = (job, error)
+            if db_unreachable(inner):
+                log.warning("Database unreachable while recording the failure of job %s; recording it later", job.id)
+                self.unrecorded = (job, error)
+                return
+            log.exception("Could not record the failure of job %s; handing it back", job.id)
+            self._hand_back(job)
 
     def _back_to_idle(self) -> None:
         try:
-            with begin() as conn:
-                workers.update_state(conn, self.worker_id, state="idle", current_job_id=None, models=self._models())
+            claims.report_state(self.worker_id, "idle", self._models())
             self.last_beat = time.monotonic()
         except Exception as exc:
             log.warning("Could not reset the worker state: %s", exc)

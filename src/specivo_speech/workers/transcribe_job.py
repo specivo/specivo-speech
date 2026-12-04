@@ -8,7 +8,8 @@ transaction.
 
 The job stops at safe points (``stop.check()``, before the model load and before the
 transcription) when the worker asks it to: its lease was lost, or the worker is shutting
-down. A transcription that has started runs to its end.
+down. A model load or a transcription that has started runs to its end. After the
+transcription the job is finishing: only a lost lease stops it then.
 """
 
 from __future__ import annotations
@@ -188,6 +189,10 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, dirs: Dirs, stop: S
     started = time.monotonic()
     raw = manager.transcribe(plan.model_id, source, plan.language, plan.diarize_method)
     transcribe_secs = time.monotonic() - started
+    # Finishing: a shutdown lets it store the result (with a bounded extra grace); a
+    # lost lease stops it here, before anything is written.
+    stop.finishing.set()
+    stop.check_lease()
     document = build_transcript_json(
         raw=raw,
         file_id=str(job.id),

@@ -93,7 +93,8 @@ def test_create_all_and_the_migrations_build_the_same_catalog(two_schemas: tuple
     expected, actual = _catalog(from_tables, "cmp_tables"), _catalog(from_migrations, "cmp_migrations")
     for part in CATALOG:
         assert actual[part] == expected[part], part
-    assert ("jobs", ["fillfactor=85"]) in actual["storage"]
+    storage = ["fillfactor=85", "autovacuum_vacuum_scale_factor=0.02", "autovacuum_vacuum_threshold=1000"]
+    assert ("jobs", storage) in actual["storage"]
 
 
 def test_alembic_finds_no_difference(store_engines: Engine) -> None:

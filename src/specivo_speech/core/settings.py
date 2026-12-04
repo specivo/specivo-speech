@@ -278,7 +278,8 @@ class QueueSettings(BaseSettings):
     ``JOB_HEARTBEAT_SECS``. A job whose lease ran out (its worker died) goes back to the
     queue on the next sweep (every ``JOB_SWEEP_SECS``) and counts a lease loss; after
     ``MAX_LEASE_LOSSES`` it fails. A transient failure waits a backoff with jitter. On
-    SIGTERM a worker hands its job back within ``WORKER_SHUTDOWN_GRACE_SECS``.
+    SIGTERM a worker hands its job back within ``WORKER_SHUTDOWN_GRACE_SECS`` (plus
+    ``WORKER_FINISH_GRACE_SECS`` for a job already storing its result).
     """
 
     model_config = _COMMON
@@ -292,6 +293,10 @@ class QueueSettings(BaseSettings):
     retry_backoff_max_secs: float = Field(default=1800.0, ge=0, alias="RETRY_BACKOFF_MAX_SECS")
     retry_backoff_jitter: float = Field(default=0.2, ge=0, le=1, alias="RETRY_BACKOFF_JITTER")
     worker_shutdown_grace_secs: float = Field(default=30.0, ge=0, alias="WORKER_SHUTDOWN_GRACE_SECS")
+    # Extra time at shutdown for a job that is already storing its result.
+    worker_finish_grace_secs: float = Field(default=10.0, ge=0, alias="WORKER_FINISH_GRACE_SECS")
+    # Rows of stopped (or silent) workers are deleted after this many days.
+    worker_rows_keep_days: float = Field(default=7.0, gt=0, alias="WORKER_ROWS_KEEP_DAYS")
     # LISTEN for new jobs on a dedicated connection; off behind a transaction pooler.
     queue_listen: EnvFlag = Field(default=True, alias="QUEUE_LISTEN")
     queue_poll_secs: float = Field(default=5.0, gt=0, alias="QUEUE_POLL_SECS")

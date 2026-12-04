@@ -74,8 +74,9 @@ services:
     # killed daemon is taken again once its lease (JOB_LEASE_SECS) runs out.
     command: ["specivo-speech", "daemon"]
     # SIGTERM: the daemon hands its job back within WORKER_SHUTDOWN_GRACE_SECS (30 s by
-    # default); the stop grace period leaves room for that and the shutdown after it.
-    stop_grace_period: 45s
+    # default), plus WORKER_FINISH_GRACE_SECS (10 s) for a job storing its result; the
+    # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
+    stop_grace_period: 50s
     environment:
       DEVICE: cpu
       COMPUTE_TYPE: int8

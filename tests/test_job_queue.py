@@ -70,6 +70,22 @@ def _outbox_types() -> list[str]:
 
 
 class TestClaim:
+    def test_a_retry_whose_backoff_ended_goes_before_newer_jobs(self, north: Tenant) -> None:
+        retried, newer = _job(north), _job(north)
+        with guard.unguarded(), begin() as conn:
+            conn.execute(
+                update(jobs_table)
+                .where(jobs_table.c.id == retried)
+                .values(run_after=datetime.now(UTC) - timedelta(seconds=1))
+            )
+            conn.execute(
+                update(jobs_table)
+                .where(jobs_table.c.id == newer)
+                .values(run_after=datetime.now(UTC) - timedelta(seconds=30))
+            )
+        # same priority: the job claimable for longer comes first, whatever its id
+        assert [helpers.claim().id for _ in range(2)] == [newer, retried]
+
     def test_priority_then_age(self, north: Tenant, south: Tenant) -> None:
         old_low, high, new_low = _job(north, 3), _job(south, 8), _job(north, 3)
         assert [helpers.claim().id for _ in range(3)] == [high, old_low, new_low]
@@ -316,7 +332,8 @@ class TestWakeUps:
 
     def _listener(self, *pools: str) -> PgListener:
         listener = PgListener(store_engine.sync_engine(), pools)
-        assert listener.wait(0.01) is False  # connects and listens
+        assert listener.wait(0.01) is True  # connects and listens; "look for work now"
+        assert listener.wait(0.01) is False
         return listener
 
     def test_a_new_job_wakes_its_pool_only(self, north: Tenant) -> None:
@@ -438,6 +455,10 @@ class TestConstraints:
             {"finished_at": datetime.now(UTC)},
             {"priority": 10},
             {"status": "paused"},
+            {"pool": "Media"},
+            {"pool": "media-1"},
+            {"pool": ""},
+            {"handbacks": -1},
         ],
         ids=lambda v: ",".join(v),
     )
@@ -465,3 +486,59 @@ class TestTenants:
                 tenants.set_status(conn, north.id, "deleted")
             assert tenants.set_status(conn, north.id, "suspended")
             assert tenants.get(conn, north.id).status == "suspended"  # ty: ignore[missing-union-attribute]
+
+
+class TestSweep:
+    def test_a_job_locked_by_another_transaction_is_skipped(self, north: Tenant, db: Engine) -> None:
+        _job(north)
+        job = helpers.claim()
+        _expire_leases()
+        with db.connect() as other, guard.unguarded():
+            tx = other.begin()
+            other.execute(select(jobs_table.c.id).where(jobs_table.c.id == job.id).with_for_update())
+            with begin() as conn:
+                assert jobs.recover_lease(conn, north.context, job.id, max_lease_losses=3, error={}) is None
+            tx.rollback()
+        assert _recover() == [jobs.LeaseOutcome("queued", 1, 0)]
+
+    def test_one_failing_job_does_not_stop_the_sweep(
+        self, north: Tenant, south: Tenant, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _job(north)
+        _job(south)
+        helpers.claim()
+        helpers.claim()
+        _expire_leases()
+        real = recovery._recover_one
+        calls: list[uuid.UUID] = []
+
+        def first_fails(found, max_lease_losses):
+            calls.append(found.id)
+            if len(calls) == 1:
+                raise RuntimeError("deadlock detected")
+            return real(found, max_lease_losses)
+
+        monkeypatch.setattr(recovery, "_recover_one", first_fails)
+        assert len(recovery.recover_expired_leases(3)) == 1
+        monkeypatch.setattr(recovery, "_recover_one", real)
+        assert len(recovery.recover_expired_leases(3)) == 1  # the next sweep gets the other
+
+    def test_old_worker_rows_are_pruned(self, db: Engine) -> None:
+        from specivo_speech.store.repos import workers
+        from specivo_speech.store.tables import workers as workers_table
+
+        old, fresh = new_id(), new_id()
+        with begin() as conn:
+            for worker_id in (old, fresh):
+                workers.register(
+                    conn, workers.NewWorker(id=worker_id, kind="inference", host="node-1", version="0.1.0")
+                )
+        with guard.unguarded(), begin() as conn:
+            conn.execute(
+                update(workers_table)
+                .where(workers_table.c.id == old)
+                .values(state="stopped", heartbeat_at=datetime.now(UTC) - timedelta(days=8))
+            )
+        assert recovery.prune_worker_rows(7 * 86400) == 1
+        with guard.unguarded(), begin() as conn:
+            assert conn.execute(select(workers_table.c.id)).scalars().all() == [fresh]

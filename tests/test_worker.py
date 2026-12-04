@@ -376,11 +376,13 @@ def test_the_heartbeat_stops_after_the_lease_is_lost(north: Tenant, dirs: Dirs) 
         assert beat.beats >= 2 and beat.running
         _give_to_another_worker(job.id)  # as if its lease ran out and another worker took it
         assert beat.lost.wait(2)
+        seen = _table(workers_table)[0]["heartbeat_at"]
         time.sleep(0.1)
-        assert not beat.running
-        beats = beat.beats
+        beats = beat.beats  # the lease is no longer extended
         time.sleep(0.1)
         assert beat.beats == beats
+        # the worker itself stays alive while a dropped job runs on
+        assert _table(workers_table)[0]["heartbeat_at"] > seen
 
 
 def test_without_the_database_for_a_whole_lease_the_lease_is_presumed_lost(
@@ -526,7 +528,7 @@ def test_shutdown_hands_back_a_job_that_does_not_finish_in_time(north: Tenant, d
     assert (job.status, job.claimed_by, job.attempts, job.handbacks, job.error) == ("queued", None, 0, 1, None)
     assert _kinds(north, job_id)[-1] == "handed_back"
     hold.set()  # the abandoned thread ends; its result is dropped (the job is not ours)
-    time.sleep(0.3)
+    assert worker.abandoned_thread is not None and worker.abandoned_thread.join(5)
     assert _job(north, job_id).status == "queued" and _table(transcripts) == []
 
 
@@ -579,3 +581,149 @@ def test_two_workers_never_run_the_same_job(north: Tenant, south: Tenant, dirs: 
     events = {i: _kinds(north, i) or _kinds(south, i) for i in ids}
     assert all(kinds.count("claimed") == 1 and kinds[-1] == "succeeded" for kinds in events.values())
     assert len(_table(transcripts)) == 8
+
+
+def test_a_lease_without_a_successful_beat_counts_as_lost(north: Tenant, dirs: Dirs) -> None:
+    """Also while a beat hangs: the supervisor's check does not wait for the beat."""
+    _submit(north, dirs)
+    worker = _worker(dirs)
+    job = claims.claim(worker.worker_id, worker.config)
+    assert job is not None
+    beat = claims.Heartbeat(north.context, job.id, worker.worker_id, QueueConfig(lease_secs=0.2, heartbeat_secs=0.1))
+    assert not beat.is_lost()
+    time.sleep(0.25)  # no beat ran (as if one were stuck on a dead socket)
+    assert beat.is_lost() and not beat.lost.is_set()
+
+
+def test_the_supervisor_stops_the_job_when_the_lease_check_says_lost() -> None:
+    from specivo_speech.workers.supervisor import LEASE_LOST, Ending, Grace, JobThread, supervise
+
+    def job(stop) -> None:
+        while not stop.is_set():
+            time.sleep(0.01)
+        stop.check()
+
+    thread = JobThread(job, "job-test")
+    thread.start()
+    lost_after = time.monotonic() + 0.3
+    ending = supervise(thread, lambda: time.monotonic() > lost_after, threading.Event(), Grace(5))
+    assert ending is Ending.FINISHED and thread.stop.reason == LEASE_LOST
+
+
+def _held_finish(monkeypatch: pytest.MonkeyPatch, hold: threading.Event, started: threading.Event) -> None:
+    real = transcribe_job._write_transcript
+
+    def slow_write(*args, **kwargs):
+        started.set()
+        hold.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(transcribe_job, "_write_transcript", slow_write)
+
+
+def test_a_finishing_job_gets_the_finish_grace(north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch) -> None:
+    job_id = _submit(north, dirs)
+    hold, finishing = threading.Event(), threading.Event()
+    _held_finish(monkeypatch, hold, finishing)
+    config = QueueConfig(heartbeat_secs=0.05, poll_secs=0.01, shutdown_grace_secs=0.2, finish_grace_secs=5)
+    worker = _worker(dirs, config=config)
+    shutdown = threading.Event()
+    round_ = _run_round(worker, shutdown)
+    assert finishing.wait(5)
+    shutdown.set()
+    time.sleep(0.6)  # past the shutdown grace, inside the finish grace
+    hold.set()
+    round_.join(5)
+    assert (_job(north, job_id).status, worker.abandoned) == ("succeeded", False)
+
+
+def test_the_finish_grace_is_bounded(north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch) -> None:
+    job_id = _submit(north, dirs)
+    hold, finishing = threading.Event(), threading.Event()
+    _held_finish(monkeypatch, hold, finishing)
+    config = QueueConfig(heartbeat_secs=0.05, poll_secs=0.01, shutdown_grace_secs=0.1, finish_grace_secs=0.3)
+    worker = _worker(dirs, config=config)
+    shutdown = threading.Event()
+    round_ = _run_round(worker, shutdown)
+    assert finishing.wait(5)
+    shutdown.set()
+    round_.join(5)
+    assert worker.abandoned
+    assert (_job(north, job_id).status, _job(north, job_id).handbacks) == ("queued", 1)
+    hold.set()
+    assert worker.abandoned_thread is not None and worker.abandoned_thread.join(5)
+    assert _table(transcripts) == []
+
+
+def test_a_second_signal_hands_back_at_once(north: Tenant, dirs: Dirs) -> None:
+    job_id = _submit(north, dirs)
+    hold = threading.Event()
+    manager = FakeManager(hold_transcribe=hold)
+    worker = _worker(dirs, manager)  # 5 s grace
+    shutdown = threading.Event()
+    round_ = _run_round(worker, shutdown)
+    assert manager.transcribing.wait(5)
+    shutdown.set()
+    worker.hurry.set()
+    began = time.monotonic()
+    round_.join(5)
+    assert time.monotonic() - began < 2 and worker.abandoned
+    assert _job(north, job_id).handbacks == 1
+    hold.set()
+
+
+def test_a_lost_lease_after_the_transcription_writes_nothing(
+    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = _submit(north, dirs)
+    hold = threading.Event()
+    manager = FakeManager(hold_transcribe=hold)
+    worker = _worker(dirs, manager)
+    written: list[object] = []
+    monkeypatch.setattr(transcribe_job, "_write_transcript", lambda *a, **k: written.append(a))
+    round_ = _run_round(worker, threading.Event())
+    assert manager.transcribing.wait(5)
+    _give_to_another_worker(job_id)
+    time.sleep(0.4)  # the heartbeat and the supervisor notice
+    hold.set()
+    round_.join(5)
+    assert written == []
+
+
+def test_a_failure_that_cannot_be_recorded_hands_the_job_back(
+    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = _submit(north, dirs)
+    worker = _worker(dirs, FakeManager(fail=RuntimeError("boom")))
+
+    def broken(self, job, error):
+        raise RuntimeError("check constraint violated")
+
+    monkeypatch.setattr(Worker, "record_failure", broken)
+    worker.round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, job.handbacks, worker.unrecorded) == ("queued", 1, None)
+    assert _table(workers_table)[0]["state"] == "idle"
+
+
+def test_a_pending_failure_is_written_or_handed_back_at_exit(
+    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = [_submit(north, dirs) for _ in range(2)]
+    worker = _worker(dirs)
+    first = claims.claim(worker.worker_id, worker.config)
+    assert first is not None
+    worker.unrecorded = (first, RuntimeError("boom"))
+    worker.finish_pending()
+    assert _job(north, first.id).status == "queued" and _job(north, first.id).attempts == 1
+    second = claims.claim(worker.worker_id, QueueConfig())
+    assert second is not None and second.id in ids
+
+    def down(self, job, error):
+        raise OperationalError("UPDATE", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(Worker, "record_failure", down)
+    worker.unrecorded = (second, RuntimeError("boom"))
+    worker.finish_pending()
+    job = _job(north, second.id)
+    assert (job.status, job.attempts, job.handbacks, worker.unrecorded) == ("queued", 0, 1, None)

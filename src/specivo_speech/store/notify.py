@@ -46,8 +46,10 @@ class PgListener:
     """``LISTEN`` on the channels of some pools over a connection outside the pool.
 
     ``wait(timeout)`` returns True as soon as a notification arrives (and drains the
-    ones queued behind it), False after ``timeout``. A broken connection is closed and
-    reopened on the next call; the error goes to the caller, who then waits by polling.
+    ones queued behind it), False after ``timeout``. It also returns True right after a
+    (re)connect: notifications sent while there was no listener are lost, so the caller
+    should look for work at once. A broken connection is closed and reopened on the
+    next call; the error goes to the caller, who then waits by polling.
     """
 
     def __init__(self, engine: Engine, pools: Sequence[str]) -> None:
@@ -56,33 +58,48 @@ class PgListener:
         self._conn: Any = None
 
     def _connect(self) -> Any:
-        from psycopg import sql
+        from psycopg import pq, sql
 
         pooled = self._engine.raw_connection()
         conn = pooled.driver_connection
-        pooled.detach()  # ours from now on; never returned to the pool
         if conn is None:
+            pooled.close()
             raise RuntimeError("no driver connection")
-        conn.autocommit = True
-        for name in self._channels:
-            conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(name)))
+        pooled.detach()  # ours from now on; never returned to the pool
+        try:
+            if conn.info.transaction_status != pq.TransactionStatus.IDLE:
+                conn.rollback()
+            conn.autocommit = True
+            for name in self._channels:
+                conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(name)))
+        except BaseException:
+            conn.close()
+            raise
         log.info("Listening for new jobs on %s", ", ".join(self._channels))
         return conn
 
     def wait(self, timeout: float) -> bool:
         if self._conn is None:
             self._conn = self._connect()
+            return True
         try:
-            woken = any(True for _ in self._conn.notifies(timeout=timeout, stop_after=1))
+            woken = self._received(timeout, stop_after=1) > 0
             if woken:
-                # Drain what queued up behind it (one claim answers them all). A second
-                # generator only after the first is closed: each holds the connection lock.
-                for _ in self._conn.notifies(timeout=_DRAIN_SECS):
-                    pass
+                # Drain what queued up behind it: one claim answers them all.
+                self._received(_DRAIN_SECS)
             return woken
         except Exception:
             self.close()
             raise
+
+    def _received(self, timeout: float, stop_after: int | None = None) -> int:
+        """Notifications received within ``timeout``. Each generator holds the
+        connection's lock until it is closed, so it is closed here explicitly."""
+        gen = self._conn.notifies(timeout=timeout, stop_after=stop_after)
+        try:
+            return sum(1 for _ in gen)
+        finally:
+            gen.close()
 
     def close(self) -> None:
         conn, self._conn = self._conn, None

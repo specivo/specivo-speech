@@ -221,8 +221,14 @@ def _upgrade_jobs() -> None:
     )
     # Free space on each page for HOT updates of lease, stage and progress (no index
     # on those columns, see store/tables.py).
+    # Autovacuum after 2 % (at least 1000 rows) changed: the queue's rows churn. Pool
+    # names are plain identifiers (the notification channel speech_jobs_<pool>).
     if op.get_bind().dialect.name == "postgresql":
-        op.execute("ALTER TABLE jobs SET (fillfactor = 85)")
+        op.execute(
+            "ALTER TABLE jobs SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.02, "
+            "autovacuum_vacuum_threshold = 1000)"
+        )
+        op.execute("ALTER TABLE jobs ADD CONSTRAINT ck_jobs_pool_name CHECK (pool ~ '^[a-z][a-z0-9_]{0,39}$')")
     op.create_index(
         op.f("ix_jobs_claim"),
         "jobs",

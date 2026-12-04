@@ -4,9 +4,9 @@ A worker takes a job with ``claim``: the job turns ``running`` with the worker's
 ``claimed_by`` and a lease of ``JOB_LEASE_SECS``. While it works, a ``Heartbeat`` thread
 extends the lease every ``JOB_HEARTBEAT_SECS``; each beat is conditional on
 ``claimed_by``, so a worker whose lease ran out (and whose job the sweep handed on)
-learns it at the next beat: the heartbeat stops and ``lost`` is set, and the worker
-stops the job and drops its result. A worker that cannot reach the database for a
-whole lease presumes the lease lost as well.
+learns it at the next beat: the heartbeat stops extending it and ``lost`` is set, and the worker
+stops the job and drops its result. A worker without a successful beat for a whole
+lease (the database unreachable, or a beat hanging) presumes the lease lost as well.
 
 A worker that is told to stop hands its job back (``hand_back``): ``queued`` again at
 once, no attempt spent.
@@ -26,6 +26,15 @@ from specivo_speech.store.repos import job_events, jobs, workers
 from specivo_speech.store.rows import JobRow
 
 log = logging.getLogger("daemon.claims")
+
+
+def report_state(worker_id: uuid.UUID, state: str, models: list[str] | None = None) -> None:
+    """The worker's own row: ``state``, no current job, and its models when given."""
+    with begin() as conn:
+        if models is None:
+            workers.update_state(conn, worker_id, state=state, current_job_id=None)
+        else:
+            workers.update_state(conn, worker_id, state=state, current_job_id=None, models=models)
 
 
 def claim(worker_id: uuid.UUID, config: QueueConfig) -> JobRow | None:
@@ -56,7 +65,8 @@ class Heartbeat:
 
     Each beat is its own short transaction on the shared engine. A failed beat is logged
     and retried on the next one; after a whole lease without a successful beat the lease
-    is presumed lost. Once the job is lost the thread stops beating and ``lost`` is set.
+    is presumed lost. Once the job is lost ``lost`` is set and the thread stops
+    extending the lease; it only keeps the worker's row alive until it is stopped.
     """
 
     def __init__(self, tenant: TenantContext, job_id: uuid.UUID, worker_id: uuid.UUID, config: QueueConfig) -> None:
@@ -69,6 +79,10 @@ class Heartbeat:
         self._last_ok = time.monotonic()
         self.beats = 0
         self.lost = threading.Event()
+
+    def is_lost(self) -> bool:
+        """Lost, or no successful beat for a whole lease (also while a beat hangs)."""
+        return self.lost.is_set() or time.monotonic() - self._last_ok > self._config.lease_secs
 
     def __enter__(self) -> Heartbeat:
         self._thread.start()
@@ -88,8 +102,19 @@ class Heartbeat:
 
     def _run(self) -> None:
         while not self._stop.wait(self._config.heartbeat_secs):
-            if not self.beat():
-                return
+            if self.lost.is_set():
+                self._worker_alive()
+            else:
+                self.beat()
+
+    def _worker_alive(self) -> None:
+        """After the lease is lost the job may still run on (a transcription is not
+        interrupted): keep the worker's own row alive meanwhile, not the job's lease."""
+        try:
+            with begin() as conn:
+                workers.heartbeat(conn, self._worker_id)
+        except Exception as exc:
+            log.warning("Worker heartbeat failed: %s", str(exc).strip()[:200])
 
     def beat(self) -> bool:
         """One beat; False once the job is lost (the caller stops beating)."""

@@ -4,9 +4,12 @@ Each start registers a new row in ``workers`` (a fresh id). Besides the worker l
 daemon runs the housekeeping loop that returns jobs with an expired lease to the queue
 (there is no separate housekeeper process yet).
 
-SIGTERM and SIGINT stop claiming and hand the current job back (see ``workers.daemon``).
-If the job had to be left running after the grace period, the process ends with
-``os._exit`` once the worker is marked stopped, so the abandoned thread cannot hold it.
+SIGTERM and SIGINT stop claiming and hand the current job back (see ``workers.daemon``);
+a second one hands it back without waiting for the grace period. A signal during the
+start (waiting for the database, loading the model) stops the daemon after the step
+in progress, with exit code 0. If the job had to be left running, the process ends
+with ``os._exit(0)`` once the worker is marked stopped, so the abandoned thread cannot
+hold it. A default model that fails to load ends the process with exit code 1.
 """
 
 from __future__ import annotations
@@ -23,18 +26,37 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from typing import Any
 
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import DaemonSettings, load_daemon_settings
+from specivo_speech.queue.claims import report_state
+from specivo_speech.queue.config import QueueConfig
 
 log = logging.getLogger("daemon")
 
 shutdown_flag = threading.Event()
+# A second SIGTERM/SIGINT: do not wait for the grace period, hand the job back now.
+hurry_flag = threading.Event()
+
+
+class StartAborted(Exception):
+    """A stop signal arrived while the daemon was still starting."""
 
 
 def _handle_signal(signum: int, _frame: object) -> None:
-    log.info("Received %s; requesting graceful shutdown", signal.Signals(signum).name)
+    name = signal.Signals(signum).name
+    if shutdown_flag.is_set():
+        log.info("Received %s again; handing the current job back now", name)
+        hurry_flag.set()
+        return
+    log.info("Received %s; requesting graceful shutdown", name)
     shutdown_flag.set()
+
+
+def _check_stop() -> None:
+    if shutdown_flag.is_set():
+        raise StartAborted
 
 
 @contextmanager
@@ -60,7 +82,8 @@ def _version() -> str:
 
 
 def wait_for_schema(settings: DaemonSettings, max_wait_secs: float = 60) -> None:
-    """Wait until PostgreSQL answers, then migrate or check the schema."""
+    """Wait until PostgreSQL answers, then migrate or check the schema. A stop signal
+    ends the wait (``StartAborted``)."""
     from sqlalchemy.exc import OperationalError
 
     from specivo_speech.store.migrate import prepare_schema
@@ -68,6 +91,7 @@ def wait_for_schema(settings: DaemonSettings, max_wait_secs: float = 60) -> None
     deadline = time.monotonic() + max_wait_secs
     delay = 1.0
     while True:
+        _check_stop()
         try:
             prepare_schema(settings.migrate_on_start)
             return
@@ -76,19 +100,8 @@ def wait_for_schema(settings: DaemonSettings, max_wait_secs: float = 60) -> None
             if remaining <= 0:
                 raise RuntimeError(f"PostgreSQL not ready after {max_wait_secs:.0f}s: {exc}") from exc
             log.info("Waiting for PostgreSQL (%.0fs left)", remaining)
-            time.sleep(min(delay, remaining))
+            shutdown_flag.wait(min(delay, remaining))
             delay = min(delay * 2, 10.0)
-
-
-def _set_state(worker_id: uuid.UUID, state: str, models: list[str] | None = None) -> None:
-    from specivo_speech.store.engine import begin
-    from specivo_speech.store.repos import workers
-
-    with begin() as conn:
-        if models is None:
-            workers.update_state(conn, worker_id, state=state, current_job_id=None)
-        else:
-            workers.update_state(conn, worker_id, state=state, current_job_id=None, models=models)
 
 
 def main() -> None:
@@ -98,22 +111,9 @@ def main() -> None:
         _run()
 
 
-def _run() -> None:
-    from specivo_speech.engines.model_manager import ModelManager
-    from specivo_speech.queue.config import QueueConfig
-    from specivo_speech.queue.recovery import Housekeeper
-    from specivo_speech.queue.wakeup import make_waiter
-    from specivo_speech.registry import model_registry as reg
-    from specivo_speech.store.engine import begin, dispose_sync, sync_engine
+def _register(config: QueueConfig) -> uuid.UUID:
+    from specivo_speech.store.engine import begin
     from specivo_speech.store.repos import workers
-    from specivo_speech.workers.daemon import Worker
-    from specivo_speech.workers.transcribe_job import Dirs
-
-    log.info("Daemon starting")
-    settings = load_daemon_settings()
-    settings.require_database_password()
-    wait_for_schema(settings)
-    config = QueueConfig.from_settings(settings)
 
     worker_id = new_id()
     with begin() as conn:
@@ -127,6 +127,16 @@ def _run() -> None:
                 pool=",".join(config.pools),
             ),
         )
+    return worker_id
+
+
+def _load_model(settings: DaemonSettings, worker_id: uuid.UUID) -> Any:
+    """The model manager, with the default model loaded when ``PRELOAD_MODEL`` says so.
+    A model that fails to load ends the process with exit code 1."""
+    from specivo_speech.engines.model_manager import ModelManager
+    from specivo_speech.registry import model_registry as reg
+    from specivo_speech.store.engine import dispose_sync
+
     manager = ModelManager(
         device=settings.device,
         compute_type=settings.compute_type,
@@ -134,23 +144,62 @@ def _run() -> None:
         diarize_device=settings.diarize_device,
     )
     default_model = settings.default_model or reg.DEFAULT_MODEL_ID
-    if settings.preload_model:
-        _set_state(worker_id, "loading")
-        log.info("Loading %s (device=%s, compute_type=%s)", default_model, settings.device, settings.compute_type)
-        try:
-            manager.ensure(default_model)
-        except Exception as exc:
-            log.exception("Fatal error loading the default model: %s", exc)
-            _set_state(worker_id, "error", [])
-            dispose_sync()
-            sys.exit(1)
-    else:
+    if not settings.preload_model:
         # The first job loads its model: a bad model id or missing weights show up as
         # a failed (retried) job, not a dead daemon.
         log.info("PRELOAD_MODEL=false: the model loads with the first job")
-    loaded = manager.current_id()
-    _set_state(worker_id, "idle", [loaded] if loaded else [])
+        return manager
+    report_state(worker_id, "loading")
+    log.info("Loading %s (device=%s, compute_type=%s)", default_model, settings.device, settings.compute_type)
+    try:
+        manager.ensure(default_model)
+    except Exception as exc:
+        log.exception("Fatal error loading the default model: %s", exc)
+        report_state(worker_id, "error", [])
+        dispose_sync()
+        sys.exit(1)
+    return manager
 
+
+def _run() -> None:
+    from specivo_speech.store.engine import dispose_sync
+
+    log.info("Daemon starting")
+    settings = load_daemon_settings()
+    settings.require_database_password()
+    worker_id: uuid.UUID | None = None
+    try:
+        wait_for_schema(settings)
+        config = QueueConfig.from_settings(settings)
+        worker_id = _register(config)
+        _check_stop()
+        manager = _load_model(settings, worker_id)
+        _check_stop()
+    except StartAborted:
+        log.info("Stopped while starting")
+        if worker_id is not None:
+            _mark_stopped(worker_id)
+        dispose_sync()
+        return
+    _serve(settings, config, worker_id, manager)
+
+
+def _mark_stopped(worker_id: uuid.UUID) -> None:
+    try:
+        report_state(worker_id, "stopped", [])
+    except Exception as exc:
+        log.warning("Could not mark the worker stopped: %s", exc)
+
+
+def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, manager: Any) -> None:
+    from specivo_speech.queue.recovery import Housekeeper
+    from specivo_speech.queue.wakeup import make_waiter
+    from specivo_speech.store.engine import dispose_sync, sync_engine
+    from specivo_speech.workers.daemon import Worker
+    from specivo_speech.workers.transcribe_job import Dirs
+
+    loaded = manager.current_id()
+    report_state(worker_id, "idle", [loaded] if loaded else [])
     worker = Worker(
         worker_id=worker_id,
         manager=manager,
@@ -158,6 +207,7 @@ def _run() -> None:
         config=config,
         waiter=make_waiter(config, sync_engine()),
         idle_unload_secs=settings.model_idle_unload_secs,
+        hurry=hurry_flag,
     )
     housekeeper = Housekeeper(config).start()
     try:
@@ -165,10 +215,8 @@ def _run() -> None:
     finally:
         housekeeper.stop()
         worker.waiter.close()
-        try:
-            _set_state(worker_id, "stopped", [])
-        except Exception as exc:
-            log.warning("Could not mark the worker stopped: %s", exc)
+        worker.finish_pending()
+        _mark_stopped(worker_id)
         dispose_sync()
     log.info("Daemon stopped")
     if worker.abandoned:

@@ -73,6 +73,7 @@ Rules:
   `transcript` imports nothing from `store` or `api`; `engines` import only `core` and
   `registry`; `api` never imports an engine; `store` imports only `core`; `api`,
   `realtime`, `workers` and `cli` never import `store.tables` (repositories only);
+  `queue` imports no worker, engine or api module;
   `core` imports nothing else of the package.
 
 ## Build and test
