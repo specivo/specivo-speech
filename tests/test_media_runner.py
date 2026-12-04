@@ -404,3 +404,13 @@ def test_the_launcher_passes_the_runner_pid_and_the_sandbox_mode(work: Path, mon
     assert seen["argv"][:4] == [sys.executable, "-I", "-S", str(runner._LAUNCHER)]
     assert config["ppid"] == os.getpid() and config["work_dirs"] == [str(work.resolve())]
     assert "/usr" in config["exec_dirs"] and str(work) not in config["exec_dirs"]
+
+
+def test_the_watch_looks_often_at_first_then_every_tick() -> None:
+    """A short run (a realtime decode takes a few ms) is noticed within milliseconds, not
+    after a whole tick; a long one is polled at the tick."""
+    from itertools import islice
+
+    waits = list(islice(runner._waits(), 60))
+    assert max(waits[:50]) <= 0.002 and sum(waits[:50]) <= 0.1
+    assert waits == sorted(waits) and waits[-1] == runner._TICK_SECS

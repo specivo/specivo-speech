@@ -50,7 +50,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -61,6 +61,20 @@ from specivo_speech.media.formats import InputGuard
 log = logging.getLogger("media.runner")
 
 _TICK_SECS = 0.05
+_QUICK_WAIT_SECS = 0.002
+_QUICK_LOOKS = 50
+
+
+def _waits() -> Iterator[float]:
+    """The pauses between looks at a running tool: every 2 ms for the first 0.1 s, then
+    every ``_TICK_SECS``. A short run (a realtime decode takes tens of milliseconds) is
+    reaped within 2 ms of its exit; a long one costs a look every tick."""
+    for _ in range(_QUICK_LOOKS):
+        yield _QUICK_WAIT_SECS
+    while True:
+        yield _TICK_SECS
+
+
 _STREAM_CHUNK = 64 * 1024
 
 
@@ -368,6 +382,7 @@ class _Run:
     def _watch(self, proc: subprocess.Popen, started: float) -> str | None:
         """Wait for the exit; the reason it is to be killed, or None once it exited."""
         deadline = started + self.limits.wall_secs
+        waits = _waits()
         while not self._reap(proc, block=False):
             if self.stop():
                 return "stopped"
@@ -375,7 +390,7 @@ class _Run:
                 return "output"
             if time.monotonic() > deadline:
                 return "timeout"
-            time.sleep(_TICK_SECS)
+            time.sleep(next(waits))
         return None
 
     def _judge(self, killed: str | None, result: ToolResult) -> ToolResult:
