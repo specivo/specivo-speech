@@ -26,8 +26,8 @@ class DependencyHealth(ResponseModel):
 
     status: str = open_string(
         HEALTH_STATES,
-        "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the reason is in "
-        "the server log, never here).",
+        "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the error's type "
+        "is in the server log, never here).",
     )
     latency_ms: int | None = Field(
         description="Time for this API process to get the probe's answer, in milliseconds, including the wait "

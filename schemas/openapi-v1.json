@@ -3842,7 +3842,7 @@
           "status": {
             "type": "string",
             "title": "Status",
-            "description": "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the reason is in the server log, never here). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the error's type is in the server log, never here). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "ok",
               "unavailable"
@@ -3942,7 +3942,7 @@
           "status": {
             "type": "string",
             "title": "Status",
-            "description": "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the reason is in the server log, never here). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the error's type is in the server log, never here). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "ok",
               "unavailable"

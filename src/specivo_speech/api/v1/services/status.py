@@ -104,18 +104,21 @@ class _DatabaseRead:
 
 async def _read_database() -> _DatabaseRead:
     """A round trip, then the open jobs by pool and the live workers; 503 ``not_ready``
-    when the database fails or takes longer than the probe timeout (no detail why)."""
+    (no detail why) when the database fails, does not answer the probe within
+    ``_PROBE_TIMEOUT_SECS``, or the reads take over ``_STATUS_QUERY_TIMEOUT_SECS``."""
+    phase = "probe"
     try:
         started = time.monotonic()
         await asyncio.wait_for(ping(), _PROBE_TIMEOUT_SECS)
         health = DatabaseHealth(status="ok", latency_ms=_ms_since(started))
+        phase = "pool load"
         # Counting a deep backlog reads every queued job's index entry: more time than the probe.
         async with asyncio.timeout(_STATUS_QUERY_TIMEOUT_SECS):
             async with abegin() as conn:
                 load = await conn.run_sync(jobs.load_by_pool)
                 live = await conn.run_sync(workers.list_live, LIVE_WORKER_SECS)
     except (SQLAlchemyError, OSError, TimeoutError) as exc:
-        log.warning("Status: the database did not answer: %s", type(exc).__name__)
+        log.warning("Status: the database failed during the %s: %s", phase, type(exc).__name__)
         raise retry_later(503, ErrorCode.NOT_READY, "The service is not ready.") from None
     return _DatabaseRead(health=health, load=load, live=live)
 

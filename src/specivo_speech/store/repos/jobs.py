@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from sqlalchemy import Connection, Select, case, func, insert, literal_column, select, union_all, update
@@ -641,12 +641,14 @@ def load_by_pool(conn: Connection) -> dict[str, PoolLoad]:
         queued.where(jobs.c.status == _QUEUED).group_by(jobs.c.pool),
         running.where(jobs.c.status == _RUNNING).group_by(jobs.c.pool),
     )
-    counts: dict[str, dict[str, int]] = {}
+    load: dict[str, PoolLoad] = {}
     for status, pool, count, lost in conn.execute(stmt):
-        counts.setdefault(pool, {})[status] = count
-        if status == "running":
-            counts[pool]["expired_leases"] = lost
-    return {pool: PoolLoad(**c) for pool, c in counts.items()}
+        now = load.get(pool, PoolLoad())
+        if status == "queued":
+            load[pool] = replace(now, queued=count)
+        else:
+            load[pool] = replace(now, running=count, expired_leases=lost)
+    return load
 
 
 @tenant_scoped

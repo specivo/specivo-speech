@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -248,6 +249,28 @@ class TestAdminStatus:
         data = (await client.get(STATUS_URL, headers=operator_headers())).json()
         assert data["workers"] == [] and all(p["workers"] == 0 for p in data["pools"])
 
+    async def test_a_stopped_worker_is_left_out(self, client: AsyncClient) -> None:
+        worker_id = helpers.register_inference_worker(pool="media", state="stopped")
+        data = (await client.get(STATUS_URL, headers=operator_headers())).json()
+        assert str(worker_id) not in [w["id"] for w in data["workers"]]
+        assert data["pools"][0] == {"name": "media", "queued": 0, "running": 0, "expired_leases": 0, "workers": 0}
+
+    async def test_backoff_and_suspended_tenants_count_as_queued(self, client: AsyncClient, south) -> None:
+        from specivo_speech.store.repos import tenants as tenant_repo
+        from specivo_speech.store.tables import jobs as jobs_table
+
+        waiting = (await create_job(client))["id"]
+        await create_job(client, headers=other_headers())
+        with guard.unguarded(), begin() as conn:
+            conn.execute(
+                update(jobs_table)
+                .where(jobs_table.c.id == uuid.UUID(waiting))
+                .values(run_after=datetime.now(UTC) + timedelta(hours=1))
+            )
+            tenant_repo.set_status(conn, south.id, "suspended")
+        pools = (await client.get(STATUS_URL, headers=operator_headers())).json()["pools"]
+        assert sum(p["queued"] for p in pools) == 2
+
     async def test_a_blob_store_that_fails_is_reported(self, client: AsyncClient, monkeypatch) -> None:
         from specivo_speech.api.v1.services import status
 
@@ -259,6 +282,45 @@ class TestAdminStatus:
         assert resp.status_code == 200
         assert resp.json()["blob_store"] == {"kind": "local", "status": "unavailable", "latency_ms": None}
         assert "blobs.internal" not in resp.text
+
+    async def test_a_blob_store_that_times_out_is_reported(self, client: AsyncClient, monkeypatch) -> None:
+        import asyncio
+
+        from specivo_speech.api.v1.services import status
+
+        async def slow(*_args: object) -> None:
+            await asyncio.sleep(1)
+
+        monkeypatch.setattr(status, "_PROBE_TIMEOUT_SECS", 0.01)
+        monkeypatch.setattr(status, "blob_io", slow)
+        resp = await client.get(STATUS_URL, headers=operator_headers())
+        assert (resp.status_code, resp.json()["blob_store"]["status"]) == (200, "unavailable")
+
+    async def test_a_database_that_times_out_is_503(self, client: AsyncClient, monkeypatch) -> None:
+        import asyncio
+
+        from specivo_speech.api.v1.services import status
+
+        async def slow() -> None:
+            await asyncio.sleep(1)
+
+        monkeypatch.setattr(status, "_PROBE_TIMEOUT_SECS", 0.01)
+        monkeypatch.setattr(status, "ping", slow)
+        resp = await client.get(STATUS_URL, headers=operator_headers())
+        assert (resp.status_code, resp.json()["error"]["code"]) == (503, "not_ready")
+
+    async def test_a_failing_status_read_is_503_without_details(self, client: AsyncClient, monkeypatch) -> None:
+        from sqlalchemy.exc import OperationalError
+
+        from specivo_speech.api.v1.services import status
+
+        def broken(*_args: object) -> None:
+            raise OperationalError("SELECT", None, Exception("connection to db.internal lost"))
+
+        monkeypatch.setattr(status.jobs, "load_by_pool", broken)
+        resp = await client.get(STATUS_URL, headers=operator_headers())
+        assert (resp.status_code, resp.json()["error"]["code"]) == (503, "not_ready")
+        assert "db.internal" not in resp.text
 
     async def test_a_database_that_fails_is_503_without_details(self, client: AsyncClient, monkeypatch) -> None:
         from specivo_speech.api.v1.services import status
