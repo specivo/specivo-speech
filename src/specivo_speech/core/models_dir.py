@@ -13,7 +13,13 @@ library is imported. It
   a library would otherwise write elsewhere;
 - checks that the process may use the directory: readable with ``MODELS_READ_ONLY=true``
   (the default for workers), writable otherwise and always for ``models install``.
-  Otherwise it raises ``ModelsDirError`` with the fix (a container runs as uid 10005).
+  Otherwise it raises ``ModelsDirError`` with the fix (a container runs as uid 10005);
+- checks that nobody but the operator can change what is in it (``core.operator_only``:
+  everything owned by the service's account or root, no group or other write, no
+  symbolic link out of it), since the weights it holds are loaded and some loaders run
+  code. A read-only mount changes neither owners nor modes, so the rule is the same for
+  workers and for ``models install``, which also clears the group and other write bits
+  from its umask so that what it writes passes.
 
 Workers never download a model: models are installed ahead of time into
 ``MODELS_DIR/<id>/`` (``registry.install``), and one that is not there fails to load with
@@ -31,6 +37,7 @@ import tempfile
 from collections.abc import Generator
 from pathlib import Path
 
+from specivo_speech.core import operator_only
 from specivo_speech.core.settings import ConfigurationError, EngineSettings, load_engine_settings
 
 log = logging.getLogger("models_dir")
@@ -126,7 +133,10 @@ def prepare(settings: EngineSettings | None = None, *, writable: bool | None = N
     settings = settings or load_engine_settings()
     read_only = settings.models_read_only if writable is None else not writable
     models_dir = settings.models_dir
+    if not read_only:
+        _no_group_or_other_write()  # before check_access, which may create the directory
     check_access(models_dir, read_only)
+    operator_only.check(models_dir, "MODELS_DIR", ModelsDirError)
     apply_environment(models_dir, read_only)
     log.info("Models directory: %s (%s)", models_dir, "read-only" if read_only else "read-write")
     return models_dir
@@ -149,6 +159,13 @@ def _fix(models_dir: Path) -> str:
         'MODELS_HOST_DIR in compose>; or run the service as the directory\'s owner (user: "<uid>:<gid>" in compose). '
         'Natively: chown -R "$USER" on it, or set MODELS_DIR to a directory of your own.'
     )
+
+
+def _ownership_fix(root: Path) -> str:
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:  # not POSIX
+        return f"Fix: chmod -R go-w on {root}."
+    return operator_only.fix(root, getuid())
 
 
 def check_access(models_dir: Path, read_only: bool) -> None:
@@ -202,6 +219,12 @@ def _check_writable(models_dir: Path) -> None:
         )
 
 
+def _no_group_or_other_write() -> None:
+    """What this process writes gets no group or other write bit (a umask of 002 would
+    give it one, and the next start would refuse the directory)."""
+    os.umask(os.umask(0o022) | 0o022)
+
+
 def _cache_subdirs(models_dir: Path) -> list[Path]:
     return [models_dir / name for name in CACHE_SUBDIRS if (models_dir / name).is_dir()]
 
@@ -251,7 +274,7 @@ def ensure_punkt(settings: EngineSettings | None = None, *, download: bool = Fal
         raise ModelsDirError(
             f"NLTK refuses {root / 'tokenizers' / PUNKT}: it reads data only from directories and files "
             f"owned by the user it runs as ({_who()}) or root, with no group or world write bit. "
-            f"Fix: chmod -R go-w on {root}, and see the ownership fix: {_fix(settings.models_dir)}"
+            f"{_ownership_fix(root)}"
         )
     if not download:
         raise not_installed(

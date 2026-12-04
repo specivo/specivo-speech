@@ -170,6 +170,9 @@ Rules:
   `core.models_dir.prepare()` checks the directory and sets the libraries' cache
   variables (`HF_HOME`, `HF_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, `NLTK_DATA`, ...);
   the inference daemon, the realtime worker and `models` call it before any ML import.
+  `prepare()` and the catalogue's overlay loader refuse a directory that anyone but the
+  operator can change (`core/operator_only.py`: owner the service's account or root, no
+  group or other write, no symbolic link out of it, the parents too).
   NLTK's `punkt_tab` is installed with an aligner (`models_dir.ensure_punkt(download=True)`)
   and only looked up by workers. `make dev-up` creates `deploy/local/models` (on Linux
   owned by uid 10005). `tests/test_models_dir_escape.py` checks that loading writes

@@ -3,7 +3,8 @@
 The built-in catalogue is the YAML files in ``registry/models/`` (one per model family),
 shipped with the package. A deployment overlay (``MODELS_OVERLAY_DIR``, a directory of
 ``*.yaml`` files) adds models (a fine-tune) or changes fields of built-in ones (measured
-memory, another tier). Each file holds ``models:``, a list of entries; other top-level
+memory, another tier). It is read only when nobody but the operator can change it
+(``core.operator_only``). Each file holds ``models:``, a list of entries; other top-level
 keys must start with ``x-`` (anchors for shared values, such as a language list).
 
 An entry names what a model is (``kind``: which stage it serves), which adapter runs it,
@@ -28,6 +29,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from specivo_speech.core import operator_only
 from specivo_speech.core.models_dir import CACHE_SUBDIRS
 from specivo_speech.core.settings import ConfigurationError
 
@@ -392,6 +394,8 @@ def _builtin_files() -> list[tuple[str, str]]:
 def _overlay_files(overlay_dir: Path) -> list[tuple[str, str]]:
     if not overlay_dir.is_dir():
         raise CatalogueError(f"MODELS_OVERLAY_DIR {overlay_dir} is not a directory")
+    # Its entries choose the weights that are loaded: only the operator may change it.
+    operator_only.check(overlay_dir, "MODELS_OVERLAY_DIR", CatalogueError)
     paths = sorted(p for p in overlay_dir.iterdir() if p.suffix in (".yaml", ".yml") and p.is_file())
     return [(str(p), p.read_text(encoding="utf-8")) for p in paths]
 
