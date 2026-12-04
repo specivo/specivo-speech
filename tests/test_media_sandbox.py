@@ -31,6 +31,10 @@ pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Li
 
 LAUNCHER = Path(launcher.__file__)
 PYTHON = os.path.realpath(sys.executable)
+# The stand-in tool is this interpreter: it needs its whole installation (the standard
+# library next to its bin/), which lies outside /usr when Python is not the system one
+# (uv, pyenv, a CI runner's tool cache). The real tools, ffmpeg and ffprobe, live in /usr.
+PYTHON_PREFIX = os.path.realpath(sys.base_prefix)
 ABI = launcher.landlock_abi()
 
 
@@ -54,7 +58,7 @@ def _launch(
         "ppid": os.getpid() if ppid is None else ppid,
         "sandbox": sandbox,
         "limits": {"memory": -1, "cpu": 20, "fsize": 10 * 1024 * 1024},
-        "exec_dirs": sorted({"/usr", "/lib", "/lib64", "/bin", os.path.dirname(PYTHON)}),
+        "exec_dirs": sorted({"/usr", "/lib", "/lib64", "/bin", os.path.dirname(PYTHON), PYTHON_PREFIX}),
         "grants": grants if grants is not None else [[str(work / "input"), "read"], [str(work / "output"), "write"]],
         "token": "t0",
     }
@@ -292,7 +296,11 @@ def test_a_process_a_tool_leaves_behind_is_killed_and_the_checked_copy_is_stored
     tools = tmp_path / "tools"
     tools.mkdir()
     fake = tools / "ffmpeg"
-    fake.write_text(_FAKE_FFMPEG.format(python=PYTHON, how=how, ffmpeg=real))
+    # The escapee runs inside the runner's real sandbox, which executes only from the system
+    # directories: a Python outside them (uv, pyenv) would never start, leave nothing behind,
+    # and the sweep below would have nothing to kill. The system one, where there is one.
+    escapee_python = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else PYTHON
+    fake.write_text(_FAKE_FFMPEG.format(python=escapee_python, how=how, ffmpeg=real))
     fake.chmod(0o755)
     os.symlink(shutil.which("ffprobe") or "", tools / "ffprobe")
     if shutil.which("ffmpeg", path=str(tools)) != str(fake):
