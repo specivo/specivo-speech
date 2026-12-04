@@ -314,6 +314,17 @@ def test_idle_unload_takes_only_models_unused_that_long(rig: Rig) -> None:
     assert _loads(p)["rec-a"] == 2, "the same adapter loads again"
 
 
+def test_a_quick_reload_keeps_the_cost_of_the_slowest_load(rig: Rig) -> None:
+    """A reload served from the page cache is quick; eviction still weighs the cold load."""
+    rig.slow["faster-whisper"] = 5.0
+    p = rig.pool(host_mb=1500)
+    p.load("recognizer", "rec-a")
+    p.load("recognizer", "rec-b")  # evicts rec-a
+    p.adapter("recognizer", "rec-a").load_secs = 0.1
+    p.load("recognizer", "rec-a")
+    assert p._slots["rec-a"].cost() == 5.0
+
+
 def test_a_failed_load_leaves_nothing_behind(rig: Rig) -> None:
     p = rig.pool(host_mb=4000)
     p.load("recognizer", "rec-a")
@@ -340,6 +351,7 @@ def test_a_models_use_counts_until_its_job_ends(rig: Rig) -> None:
     p.load("recognizer", "rec-a")
     rig.tick(100)  # a long recognition
     p.job_done()
+    assert rig.trims == [1], "the decode's freed memory goes back after each job"
     assert p.unload_idle(60) == [], "the job's models were in use until it ended"
     rig.tick(61)
     assert sorted(p.unload_idle(60)) == ["rec-a", "vad"]

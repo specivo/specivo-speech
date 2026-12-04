@@ -17,12 +17,14 @@ log = logging.getLogger("daemon.engines")
 
 def free_device_memory() -> None:
     """Best-effort GPU/MPS cache release after a model was dropped."""
+    import gc
+    import sys
+
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return  # no model of this process uses torch: nothing to release
     try:
-        import gc
-
-        import torch
-
-        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         mps = getattr(torch.backends, "mps", None)

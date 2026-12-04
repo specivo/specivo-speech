@@ -43,6 +43,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import traceback
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -171,14 +172,14 @@ class _Slot:
     pinned: bool = False
     credit: float = 0.0
     last_used: float = 0.0
-    load_secs: float | None = None
+    load_secs: float | None = None  # the slowest load seen
 
     @property
     def kind(self) -> str:
         return self.entry.kind
 
     def cost(self) -> float:
-        """Seconds a reload costs: the last load's, else an estimate from the size."""
+        """Seconds a reload costs: the slowest load seen, else an estimate from the size."""
         if self.load_secs is not None:
             return max(self.load_secs, 0.01)
         return self.need_mb / ESTIMATED_LOAD_MB_PER_SEC
@@ -232,11 +233,11 @@ class ModelPool:
         found = set(installed.loadable_ids(self.catalogue, self.models_dir, [self.device]))
         if diarize != self.device:
             found = {i for i in found if self.catalogue.entries[i].kind != "diarizer"}
-        found |= {
-            i
-            for i in installed.loadable_ids(self.catalogue, self.models_dir, [diarize])
-            if self.catalogue.entries[i].kind == "diarizer"
-        }
+            found |= {
+                i
+                for i in installed.loadable_ids(self.catalogue, self.models_dir, [diarize])
+                if self.catalogue.entries[i].kind == "diarizer"
+            }
         return [e.id for e in self.catalogue if e.id in found and self._fits_ever(e)]
 
     def load_warm(self) -> None:
@@ -309,6 +310,9 @@ class ModelPool:
                 if slot.loaded and slot.entry.id in self._job:
                     slot.last_used = now
             self._job = frozenset()
+        # A job's decode frees much more than it keeps; give it back even when no model
+        # is unloaded (glibc keeps it in its arenas otherwise).
+        memory.trim_process_memory()
 
     def adapter(self, kind: Kind, model_id: str | None = None) -> Any:
         """The adapter of ``model_id`` (made, not loaded)."""
@@ -464,15 +468,21 @@ class ModelPool:
         started = self.clock()
         try:
             slot.adapter.load(slot.entry, slot.device, self.compute_type)
-        except BaseException:
-            # A load that failed half way may hold memory the budget does not count.
+        except BaseException as exc:
+            # A load that failed half way may hold memory the budget does not count. The
+            # traceback's frames still reference the partial model: clear their locals
+            # first, so the collection and the trim can free it.
+            traceback.clear_frames(exc.__traceback__)
             self._unload(slot)
             memory.trim_process_memory()
             raise
-        slot.load_secs = self.clock() - started
+        took = self.clock() - started
+        # The cost a reload may have: the slowest load seen (a reload served from the
+        # page cache is far quicker than one from disk).
+        slot.load_secs = max(took, slot.load_secs or 0.0)
         slot.loaded = True
         self.stats.loads[slot.entry.id] += 1
-        log.info("Model %s loaded in %.1fs; %s", slot.entry.id, slot.load_secs, self)
+        log.info("Model %s loaded in %.1fs; %s", slot.entry.id, took, self)
 
     def _use(self, slot: _Slot) -> None:
         slot.credit = self._inflation + slot.cost()

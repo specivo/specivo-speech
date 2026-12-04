@@ -443,3 +443,21 @@ def test_diarizer_stops_inside_the_pipeline_and_maps_out_of_memory(tmp_path: Pat
     adapter.load(PYANNOTE, "cpu", "int8")
     with pytest.raises(ResourceExhausted):
         adapter.diarize(_audio(tmp_path), DiarizeOptions(), ctx=KitContext(scratch_dir=tmp_path))
+
+
+def test_silero_unload_drops_the_cached_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """faster-whisper caches the ONNX session per process; an unload must clear it."""
+    cleared: list[int] = []
+
+    class _Cached:
+        def cache_clear(self) -> None:
+            cleared.append(1)
+
+    class _VadModule:
+        get_vad_model = _Cached()
+
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", _VadModule())
+    adapter = silero.SileroVad(backend=lambda: lambda pcm, options: [])
+    adapter.load()
+    adapter.unload()
+    assert cleared == [1]

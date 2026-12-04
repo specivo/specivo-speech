@@ -9,6 +9,7 @@ runs across a block edge is joined again.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -63,6 +64,12 @@ class SileroVad:
 
     def unload(self) -> None:
         self._find = None
+        # faster-whisper caches the ONNX session per process (lru_cache); drop it too, or
+        # the unload frees nothing.
+        vad = sys.modules.get("faster_whisper.vad")
+        clear = getattr(getattr(vad, "get_vad_model", None), "cache_clear", None)
+        if clear is not None:
+            clear()
 
     def detect(self, audio: AudioRef, options: VadOptions, *, ctx: StageContext) -> list[Region]:
         if self._find is None:
