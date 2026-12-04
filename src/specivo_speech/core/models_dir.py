@@ -246,6 +246,13 @@ def ensure_punkt(settings: EngineSettings | None = None, *, download: bool = Fal
         return "present"
     except LookupError:
         pass
+    if (root / "tokenizers" / PUNKT).is_dir():
+        # There but refused: NLTK reads no data that another account owns or can write to.
+        raise ModelsDirError(
+            f"NLTK refuses {root / 'tokenizers' / PUNKT}: it reads data only from directories and files "
+            f"owned by the user it runs as ({_who()}) or root, with no group or world write bit. "
+            f"Fix: chmod -R go-w on {root}, and see the ownership fix: {_fix(settings.models_dir)}"
+        )
     if not download:
         raise not_installed(
             f"NLTK's {PUNKT} sentence splitter (used by the aligner)",

@@ -66,7 +66,7 @@ For each finding:
    The entries in force, each with its reason, are in `.trivyignore`.
 4. **Python outside the virtualenv** (Trivy's `Python` target, not under
    `/opt/venv`): the runtime images remove the base image's pip, whose vendored
-   copies of msgpack, urllib3 and setuptools trail their fixes. Nothing else in
+   copies of msgpack, urllib3 and pkg_resources (setuptools) trail their fixes. Nothing else in
    the image installs Python packages outside `/opt/venv`; a finding there means
    something new does.
 

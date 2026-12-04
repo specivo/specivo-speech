@@ -84,8 +84,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM ${PYTHON_IMAGE} AS runtime
 # upgrade: Debian security fixes published since the base image was built.
 # pip: the base image's own pip is not used at run time (the venv comes from the build
-# stage, without pip) and carries vendored copies of msgpack, urllib3 and setuptools that
-# trail their fixes; it is removed so the image ships no Python outside /opt/venv.
+# stage, without pip) and vendors msgpack, urllib3 and pkg_resources (setuptools) versions
+# that trail their fixes; it is removed so the image ships no Python packages outside
+# /opt/venv. A new base image without pip makes this step fail: drop it then.
 RUN python -m pip uninstall -y --no-input pip \
     && apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ffmpeg curl \
@@ -106,10 +107,12 @@ EXPOSE 8000
 FROM runtime AS api
 COPY --from=build-api /opt/venv /opt/venv
 USER 10005:10005
-# Liveness of the API process. A one-shot command (migrate, keys) exits before the first
-# probe. An API started with another --port needs its own probe (compose healthcheck).
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD ["curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+# No image-level probe in any target: the process is chosen by the command, and each
+# image runs more than one kind (this one also runs the media daemon, which has no HTTP
+# port), so a fixed probe would mark some of them unhealthy. Each compose service sets
+# the probe of its own process: GET /healthz for the API, /api/v1/recognize/health for
+# the realtime worker, none for the daemons.
+HEALTHCHECK NONE
 CMD ["specivo-speech", "api"]
 
 FROM runtime AS cuda
@@ -117,9 +120,7 @@ COPY --from=build-cuda /opt/venv /opt/venv
 ENV DEVICE=cuda \
     COMPUTE_TYPE=float16
 USER 10005:10005
-# No image-level probe: this image runs the daemon (no HTTP port) or another process
-# chosen by the command, and a fixed probe would mark the others unhealthy. Each compose
-# service sets the probe of its own process.
+# No image-level probe (see the api target).
 HEALTHCHECK NONE
 CMD ["specivo-speech", "daemon"]
 
@@ -129,8 +130,6 @@ COPY --from=build-cpu /opt/venv /opt/venv
 ENV DEVICE=cpu \
     COMPUTE_TYPE=int8
 USER 10005:10005
-# No image-level probe: the same image runs the API, the realtime worker (another health
-# path) and the daemon (no HTTP port), so a fixed probe would mark some of them unhealthy.
-# Each compose service sets the probe of its own process.
+# No image-level probe (see the api target).
 HEALTHCHECK NONE
 CMD ["specivo-speech", "api"]

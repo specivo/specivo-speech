@@ -113,7 +113,7 @@ dev = [
     "openapi-spec-validator==0.9.0",
     "schemathesis==4.10.2",
     "jsonschema==4.26.0",        # the transcript documents of the tests against schemas/speech-transcript-1.json
-    "httpx==0.28.1",             # FastAPI's TestClient; the service itself makes no HTTP calls with it
+    "httpx==0.28.1",             # the tests' ASGI client and presigned-URL fetches; the service makes no HTTP calls
 ]
 
 # --------------------------------------------------------------------------

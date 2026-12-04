@@ -1,24 +1,33 @@
 # Accepted findings of the Trivy scans (`make trivy-fs`, `make trivy-image`, the release
 # gate). Each entry has a reason and an exp: date; after that date the finding comes back
 # and must be looked at again. See docs/development/security-scanning.md.
+#
+# Trust model behind the entries below: model files come only from the built-in catalogue
+# or the operator's MODELS_OVERLAY_DIR (trusted configuration, like the image itself).
+# `specivo-speech models install` checks every downloaded file against the entry's size
+# and sha256; after that, integrity rests on the models directory being mounted read-only
+# into the workers (`models verify` re-hashes it). Clients and tenants upload audio only
+# and name models by catalogue id; they never supply a model file or a path.
 
-# torch 2.8: arbitrary code execution through a crafted checkpoint loaded with
-# torch.load(weights_only=True); fixed in torch 2.10. Blocked: whisperx (3.8.5, and the
-# latest 3.8.6) requires torch~=2.8.0, and the whole lock shares one torch. Not reachable
-# from a client: the service loads checkpoints only from MODELS_DIR, whose files
-# `specivo-speech models install` checks against the catalogue's sha256 pins, and the
-# workers mount it read-only and offline. Clients send audio, never model files.
-# In the cpu and cuda images. Revisit when whisperx allows torch>=2.10.
+# torch 2.8: a crafted checkpoint can corrupt memory through the weights_only=True
+# unpickler; fixed in torch 2.10. Blocked in the cuda image and in cpu images built with
+# CPU_ENGINE_EXTRA=daemon-cpu: whisperx (3.8.5, and the latest 3.8.6) requires
+# torch~=2.8.0. The default cpu image (gigaam) is kept on the same torch as daemon-cpu,
+# the version the test suite runs. Not reachable by clients: every checkpoint loaded is
+# a trusted model file (see above); GigaAM loads its checkpoints with weights_only=False,
+# so for those files the pin and the read-only mount are the control either way.
+# Revisit when whisperx allows torch>=2.10.
 CVE-2026-24747 exp:2027-03-04
 
 # transformers 4.57: code execution or file writes through a crafted model repository
-# (remote code via config.json, LightGlue's trust_remote_code, tokenizer save_pretrained
-# path traversal); fixed in 5.3 to 5.10. Blocked: transformers 5.x needs
-# huggingface-hub>=1.5 and whisperx requires huggingface-hub<1.0. Not reachable from a
-# client: the only models loaded are the catalogue's wav2vec2 aligners, from pinned hub
-# commits with sha256-checked files, offline at job time; LightGlue and causal LM
-# loading are never used. Only in images with WhisperX (cuda, or cpu built with
-# CPU_ENGINE_EXTRA=daemon-cpu); not in the api or default cpu image.
+# (remote code via config.json, LightGlue's trust_remote_code, path traversal in a
+# tokenizer's save_pretrained); fixed in 5.3 to 5.10. Blocked: transformers 5.x needs
+# huggingface-hub>=1.5 and whisperx requires huggingface-hub<1.0. Not reachable by
+# clients: transformers reads only trusted model files (see above), in two places: the
+# workers' wav2vec2 aligners (local files only, no remote code) and `models install`'s
+# CTranslate2 conversion of pinned Whisper checkpoints (trust_remote_code off). LightGlue
+# and causal LM loading are never used. Only in images with WhisperX (cuda, or cpu built
+# with CPU_ENGINE_EXTRA=daemon-cpu); not in the api or the default cpu image.
 # Revisit when whisperx allows huggingface-hub>=1.0.
 CVE-2026-4372 exp:2027-03-04
 CVE-2026-5241 exp:2027-03-04

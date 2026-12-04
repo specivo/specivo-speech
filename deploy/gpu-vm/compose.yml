@@ -69,6 +69,12 @@ services:
       - "${HTTP_PORT:-8000}:8000"
     depends_on:
       postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
   daemon:
     build:
