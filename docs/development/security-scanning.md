@@ -1,19 +1,74 @@
 # Security scanning with Trivy
 
-[Trivy](https://trivy.dev/) scans the repository in a GitHub Actions workflow:
+[Trivy](https://trivy.dev/) scans the repository in GitHub Actions. The Trivy version is
+pinned as `TRIVY_VERSION` in each workflow (`trivy.yml`, `release.yml`); use the same
+version locally when you need the output to match CI.
 
 | Workflow | When | What | Blocks? |
 |---|---|---|---|
 | `trivy.yml`, job `repository` | push to `main`, pull requests, weekly, manual | `uv.lock` (vulnerabilities), the `Dockerfile` (misconfigurations), the committed tree (secrets) | No. Results go to the Security tab (code scanning, category `trivy-fs`) |
+| `release.yml`, job `trivy-repo` | release tag | the same scan, HIGH and CRITICAL with a fixed version | **Yes**: the release stops |
+| `release.yml`, job `build-images` | release tag | the built `api` and `cpu` images (release gate), then their SBOM | **Yes**: nothing is signed or released |
 
-Shared settings (skipped directories and files) are in `trivy.yaml` at the repo
-root, which Trivy reads automatically when run from there. The Trivy version is
-pinned as `TRIVY_VERSION` in the workflow; use the same version locally when you
-need the output to match CI.
+Shared settings (skipped directories and files) are in `trivy.yaml` at the repo root,
+which Trivy reads automatically when run from there.
 
-The release gate (a blocking image scan before anything is pushed), the signed
-SBOM and the image signatures come with the release workflow, which is not built
-yet. Until then, the local commands below are the gate.
+## Release
+
+A release is a tag `vX.Y.Z` or `vX.Y.Z-suffix` (for example `v0.1.0`, `v0.2.0-rc.1`)
+whose `X.Y.Z` is the `version` in `pyproject.toml`. `release.yml` runs on the tag and
+does this, in order:
+
+1. **Tag check** (`scripts/check_release_tag.sh`): any other tag, or a tag whose version
+   differs from `pyproject.toml`, stops the run before anything is built.
+2. **Full CI**: `ci.yml`, including the OpenAPI compatibility check (see below).
+3. **Repository gate**: Trivy on the tree, the lockfile and the Dockerfile.
+4. **Image gate** (`api` and `cpu`; `cuda` is not gated): the image is built for
+   linux/amd64 and loaded into the runner. Nothing is pushed. The gate is
+   `trivy image --config trivy.yaml --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 IMAGE`,
+   the command of `make trivy-image`. Then the image's CycloneDX SBOM is written.
+5. **Source SBOM**: CycloneDX from the source tree and `uv.lock` (`trivy fs --scanners license`,
+   inventory only).
+6. **Signing**: every SBOM is signed as a blob with cosign, keyless (GitHub OIDC). The
+   job checks that each bundle is well formed and that the signature verifies; users
+   check the identity themselves (see "Verifying a release"). The bundle is written next to
+   the file (`FILE.sigstore.json`).
+7. **Provenance**: `actions/attest-build-provenance` attests the SBOM files.
+8. **GitHub release**: created for the tag with the SBOMs, the signature bundles and a
+   "Verify this release" section. A `-suffix` tag becomes a pre-release.
+
+Each SBOM is named `specivo-speech-X.Y.Z-source.cdx.json` (the source) and
+`specivo-speech-X.Y.Z-TARGET.cdx.json` (the image of `TARGET`).
+
+No container image is published with a release unless the publishing switch is on. See
+"Publishing images (switched off)".
+
+### Verifying a release
+
+The release notes name the commit the release was built from (`COMMIT` below). Replace
+`FILE` with an SBOM from the release, `X.Y.Z` with its version, `COMMIT` with that commit
+and `OWNER/REPO` with the repository:
+
+```bash
+# The SBOM was signed by this repository's release workflow, run at the tag, from that commit.
+cosign verify-blob --bundle FILE.sigstore.json \
+  --certificate-identity "https://github.com/OWNER/REPO/.github/workflows/release.yml@refs/tags/vX.Y.Z" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-sha COMMIT \
+  FILE
+
+# The SBOM has build provenance from the release workflow at the tag.
+gh attestation verify FILE --repo OWNER/REPO \
+  --signer-workflow OWNER/REPO/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
+
+# Read the SBOM: its components and their licences, offline.
+trivy sbom FILE
+```
+
+`cosign verify-blob` exits 0 only when the signature, the certificate, the identity and
+the commit match. `gh attestation verify` needs the GitHub CLI logged in or a token with
+read access to the repository. Without `--certificate-github-workflow-sha` a re-created
+tag on another commit would pass; keep the commit check.
 
 ## Running it locally
 
@@ -26,23 +81,20 @@ make trivy-image TARGET=api   # the same for the api (or cuda) image
 ```
 
 `make trivy-image` builds the chosen target for linux/amd64 as
-`specivo-speech-release-scan:local` and runs
+`specivo-speech-release-scan:local` and runs the gate command above on that image
+(Trivy reads `trivy.yaml` from the repo root by itself). It fails on HIGH or CRITICAL vulnerabilities **that have a fixed
+version** (`--ignore-unfixed`): a Debian package with no fix upstream has nothing to
+upgrade to. The `cpu` and `cuda` images are large (torch); the build takes a while the
+first time.
 
-```bash
-trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
-  --exit-code 1 specivo-speech-release-scan:local
-```
+Only `pyproject.toml`, `uv.lock`, `README.md`, `LICENSE` and `src/` enter the build
+context (`.dockerignore`), so a local `.env` never reaches an image.
 
-It fails on HIGH or CRITICAL vulnerabilities **that have a fixed version**
-(`--ignore-unfixed`): a Debian package with no fix upstream has nothing to
-upgrade to. The `cpu` and `cuda` images are large (torch); the build takes a
-while the first time.
+## When the release gate fails
 
-Only `pyproject.toml`, `uv.lock`, `README.md`, `LICENSE` and `src/` enter the
-build context (`.dockerignore`), so a local `.env` never reaches an image.
-
-## When the gate fails
-
+The gate stops the release before anything is signed or released. Fix the finding on the
+branch and tag a **new** version (or a new pre-release suffix). Do not delete and re-create
+a tag: a tag must always name the commit it was released from.
 For each finding:
 
 1. **A Python package** (Type `python-pkg`): upgrade it in `uv.lock`
@@ -53,22 +105,35 @@ For each finding:
    (`docker buildx build --no-cache ...`). Bump the base image if the fix is in a
    newer Debian release.
 3. **No fix can ship now** (the fixed version breaks the service, or the
-   vulnerable code is unreachable): accept it in `.trivyignore` at the repo root,
-   with a reason and an expiry date, and get that change reviewed like any other:
-
-   ```text
-   # somepkg: affects the XML exporter only, which this service doesn't use.
-   # The fixed release needs a newer Python; revisit with the base image bump.
-   CVE-2026-00000 exp:2027-01-31
-   ```
-
-   After the `exp:` date the entry stops applying and the finding comes back.
-   The entries in force, each with its reason, are in `.trivyignore`.
+   vulnerable code is unreachable): accept it in `.trivyignore` (see below).
 4. **Python outside the virtualenv** (Trivy's `Python` target, not under
    `/opt/venv`): the runtime images remove the base image's pip, whose vendored
-   copies of msgpack, urllib3 and pkg_resources (setuptools) trail their fixes. Nothing else in
-   the image installs Python packages outside `/opt/venv`; a finding there means
+   copies of msgpack, urllib3 and pkg_resources (setuptools) trail their fixes. Nothing
+   else in the image installs Python packages outside `/opt/venv`; a finding there means
    something new does.
+5. **The repository gate** (`trivy-repo`): a fixable finding in `uv.lock`, the
+   Dockerfile or a committed file. A secret that was committed is a leak: rotate it first,
+   then remove it from the tree. Do not accept a secret in `.trivyignore`.
+
+### `.trivyignore` conventions
+
+`.trivyignore` at the repo root is read by every Trivy scan (CI, `make`, the release
+gate). Each accepted finding:
+
+- has a comment above it with the **reason** (why it does not apply here, or why no fix
+  can ship) and what would remove the entry (a version, a base image bump);
+- has an **`exp:` date** after which the entry stops applying and the finding comes back
+  (at most about a year out, so each entry is looked at again);
+- is reviewed like any other change.
+
+```text
+# somepkg: affects the XML exporter only, which this service doesn't use.
+# The fixed release needs a newer Python; revisit with the base image bump.
+CVE-2026-00000 exp:2027-01-31
+```
+
+Never widen the gate (`--severity`, `--exit-code`, `--ignore-unfixed`) to get a release
+out. The entries in force, each with its reason, are in `.trivyignore`.
 
 ## SBOM of a local image
 
@@ -83,8 +148,86 @@ license`, so inventory only, no vulnerability data). `VERSION` is read from
 `pyproject.toml`. The file is not signed. Generated `*.cdx.json` and `*.sarif`
 files are gitignored.
 
+## API compatibility (oasdiff)
+
+`schemas/openapi-v1.json` is the contract of `/v1`. Inside `/v1` fields, endpoints and
+values are only added. The `ci.yml` job `openapi-compat` (also run by the release)
+compares the document with the one at the last release tag:
+
+- `oasdiff breaking --fail-on ERR` fails on the changes oasdiff rates as breaking;
+- a second step fails on any removal in `oasdiff diff -f json` (a removed path, operation,
+  parameter, property or enum value). `breaking` rates removing an optional response
+  property as informational only, so this step is needed.
+
+The tag found by `git describe --match 'v[0-9]*'` from the parent commit is the base. With
+no earlier tag (the first release), or a tag without the document, the check skips.
+oasdiff is pinned as `OASDIFF_VERSION`, and its archive is checked against a SHA-256 written
+in the workflow (copied from the release's `checksums.txt`, so a replaced release fails).
+The removal scan covers the `paths` part of the diff (operations, parameters, responses,
+properties, enum values); removals from a `required` list are compatible and not counted.
+A refactor that renames a schema without changing the wire contract is not counted either.
+To run the checks locally, against the document at a release tag:
+
+```bash
+base="$(mktemp)"
+git show vX.Y.Z:schemas/openapi-v1.json > "$base"
+oasdiff breaking "$base" schemas/openapi-v1.json --fail-on ERR
+oasdiff diff "$base" schemas/openapi-v1.json -f json > "$base.diff.json"
+jq -c 'def rem: if type == "object" then (to_entries[] | if .key == "required" then empty elif .key == "deleted" then (if (.value | type) == "object" then .value[][] else .value[] end) else (.value | rem) end) else empty end; [.paths | rem]' "$base.diff.json"
+```
+
+The last command must print `[]`.
+
+## Publishing images (switched off)
+
+No container image is published for now: no push to any registry, no image signature,
+no rescan of a published image. The release still builds the images, gates them, and
+writes their SBOMs.
+
+The publishing path is the job `publish-images` in `release.yml`. It runs only when the
+repository variable **`SPECIVO_SPEECH_PUBLISH_IMAGES`** is `true` (Settings, Secrets and
+variables, Actions, Variables). The default is unset, so the job is skipped. When it runs,
+for each of `api` and `cpu`, in the `release` environment (with its required reviewers):
+
+1. builds each platform (linux/amd64, then linux/arm64) loaded into the runner and gates
+   it with the same Trivy command as the release gate;
+2. pushes the image for both platforms to `ghcr.io/OWNER/REPO` by digest, with the
+   workflow's own token (`packages: write`);
+3. gates the pushed digest. The index is rebuilt for the push, so its bytes can differ from
+   the loaded images (apt upgrades run at build time); this gate covers that. The Trivy
+   gate on an index scans the amd64 manifest unless told otherwise, so the arm64 check is
+   the one before the push;
+4. signs the digest with cosign, keyless;
+5. tags the signed digest `X.Y.Z-TARGET`; the `cpu` image also gets `X.Y.Z`
+   only for a final release (a `-suffix` tag never moves it).
+
+The release job waits for it when it runs, and the release notes then name the image tags.
+To turn it on later: create the `release` environment with required reviewers, set the
+variable, push a release tag. **Follow-ups before the first published image:** the SBOM of
+the pushed digest (`trivy image` on `ghcr.io/...@digest`, attached to the release), an
+image-signature verification line in "Verifying a release", the weekly rescan of the
+published image as a scheduled job in `trivy.yml`, and a Docker Hub copy if wanted. The job
+has not run on a real tag yet.
+
+## Settings the repository owner sets up before the first tag
+
+- **Actions permissions**: the workflows need `id-token: write` and `attestations: write`
+  for their jobs; the workflow grants them itself, so no setting is needed beyond the default.
+- **Tag ruleset**: protect tags `v*` (Settings, Rules, Rulesets): only the owner can create
+  them, and deletion and updates (force moves) are blocked, not only creation. A release is
+  only as trustworthy as the tag it names.
+- **Branch of the tagged commit**: the workflow does not check which branch a tag is on.
+  Tag only commits from the reviewed release branch.
+- **Pre-release tags**: `pyproject.toml` must already hold the tag's `X.Y.Z` (the check
+  compares it exactly), so an `-rc` tag is cut from a commit whose package version is the
+  final one.
+- **Environment**: the release as built needs none. Create a `release` environment with
+  required reviewers before the image publishing is switched on.
+- **Repository variable**: `SPECIVO_SPEECH_PUBLISH_IMAGES` stays unset until images are
+  published.
+
 ## Reading the weekly report
 
 Findings from `trivy.yml` appear under Security → Code scanning. They don't
 fail any check. A HIGH or CRITICAL finding with a fixed version there means the
-local gate fails on it too; fix it before building images for a release.
+release gate fails on it too; fix it before tagging a release.
