@@ -32,6 +32,9 @@
 #     ROUTING_RULES: '[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]'
 #   A catalogue overlay (MODELS_OVERLAY_DIR, a directory of *.yaml) changes or adds
 #   entries; mount it into the api, the workers and the models service alike.
+#   Only the operator may be able to change it or the models directory: owned by
+#   10005 or root, no group or other write (sudo chmod -R go-w DIR), else the
+#   services refuse to start and name the paths.
 x-db-env: &db-env
   POSTGRES_USER: ${POSTGRES_USER:-transcribe}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}

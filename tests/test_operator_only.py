@@ -179,7 +179,7 @@ def test_many_problems_are_counted_not_all_listed(tree: Path) -> None:
 @needs_permissions
 def test_a_directory_it_cannot_list_is_not_walked(tree: Path) -> None:
     (tree / "sub" / "b.bin").chmod(0o666)
-    (tree / "sub").chmod(0o700 & ~stat.S_IRWXU)
+    (tree / "sub").chmod(0o000)
     try:
         assert operator_only.problems(tree, _uid()) == []
     finally:
@@ -195,3 +195,96 @@ def test_a_file_removed_during_the_walk_is_skipped(tree: Path) -> None:
         return os.lstat(path)
 
     assert operator_only.problems(tree, _uid(), lstat) == []
+
+
+def test_a_link_chain_out_and_back_in_is_refused(tree: Path, tmp_path: Path) -> None:
+    """The hop outside could be repointed after the check."""
+    hops = tmp_path / "hops"
+    hops.mkdir()
+    (hops / "hop").symlink_to(tree.resolve() / "a.yaml")
+    (tree / "c.yaml").symlink_to(hops / "hop")
+    found = operator_only.problems(tree, _uid())
+    assert found == [f"{tree.resolve() / 'c.yaml'} is a symbolic link to {hops / 'hop'}, outside {tree.resolve()}"]
+
+
+def test_check_returns_the_resolved_directory(tree: Path, tmp_path: Path) -> None:
+    link = tmp_path / "configured"
+    link.symlink_to(tree, target_is_directory=True)
+    assert operator_only.check(link, "MODELS_DIR") == tree.resolve()
+
+
+def test_a_configured_link_in_a_writable_directory_is_refused(tree: Path, tmp_path: Path) -> None:
+    """Whoever can write there can swap the link for another directory."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "configured").symlink_to(tree, target_is_directory=True)
+    shared.chmod(0o777)
+    try:
+        with pytest.raises(operator_only.NotOperatorOnly, match=r"shared \(a parent directory\) can be written"):
+            operator_only.check(shared / "configured", "MODELS_DIR")
+    finally:
+        shared.chmod(0o755)
+
+
+def test_a_configured_link_of_another_account_is_refused(tree: Path, tmp_path: Path) -> None:
+    link = tmp_path / "configured"
+    link.symlink_to(tree, target_is_directory=True)
+    with pytest.raises(operator_only.NotOperatorOnly, match="configured belongs to uid 4242"):
+        operator_only.check(link, "MODELS_DIR", lstat=_owned_by({link: 4242}))
+
+
+def test_a_sticky_directory_inside_is_still_refused(tree: Path) -> None:
+    """The sticky exception is for the parents only: inside, nobody else may add files."""
+    (tree / "sub").chmod(0o1777)
+    with pytest.raises(operator_only.NotOperatorOnly, match="sub can be written by its group and others"):
+        operator_only.check(tree, "MODELS_DIR")
+
+
+def test_a_sticky_parent_of_another_account_is_refused(tmp_path: Path) -> None:
+    parent = tmp_path / "shared"
+    root = parent / "overlay"
+    root.mkdir(parents=True)
+    parent.chmod(0o1777)
+    try:
+        with pytest.raises(operator_only.NotOperatorOnly, match="shared belongs to uid 4242"):
+            operator_only.check(root, "MODELS_DIR", lstat=_owned_by({parent: 4242}))
+    finally:
+        parent.chmod(0o755)
+
+
+@needs_permissions
+def test_entries_it_cannot_look_at_are_skipped(tree: Path) -> None:
+    """A directory it may list but not enter: what is in it cannot be loaded either."""
+    (tree / "sub").chmod(0o644)
+    try:
+        assert operator_only.problems(tree, _uid()) == []
+    finally:
+        (tree / "sub").chmod(0o755)
+
+
+@needs_permissions
+def test_a_directory_it_can_enter_but_not_list_is_refused(tree: Path) -> None:
+    """Its files can still be opened by name, so they would be loaded unchecked."""
+    (tree / "sub" / "b.bin").chmod(0o666)
+    (tree / "sub").chmod(0o311)
+    try:
+        found = operator_only.problems(tree, _uid())
+    finally:
+        (tree / "sub").chmod(0o755)
+    assert found == [f"{tree.resolve() / 'sub'} can be entered but not listed, so what is in it cannot be checked"]
+
+
+def test_every_hop_of_a_configured_link_chain_is_checked(tree: Path, tmp_path: Path) -> None:
+    """configured -> shared/hop -> tree: the middle link lives in a directory on neither the
+    configured nor the resolved path, and whoever can write there could repoint it."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "hop").symlink_to(tree, target_is_directory=True)
+    (tmp_path / "configured").symlink_to(shared / "hop", target_is_directory=True)
+    operator_only.check(tmp_path / "configured", "MODELS_DIR")
+    shared.chmod(0o777)
+    try:
+        with pytest.raises(operator_only.NotOperatorOnly, match=r"shared \(a parent directory\) can be written"):
+            operator_only.check(tmp_path / "configured", "MODELS_DIR")
+    finally:
+        shared.chmod(0o755)

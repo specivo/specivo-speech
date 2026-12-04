@@ -7,7 +7,9 @@
 # The service enforces "only the operator": it refuses to start when MODELS_OVERLAY_DIR or
 # MODELS_DIR, anything in it, or a directory on its path belongs to an account other than
 # the service's own or root, can be written by group or others, or holds a symbolic link
-# out of it (src/specivo_speech/core/operator_only.py).
+# out of it (src/specivo_speech/core/operator_only.py). The check sees owners and mode
+# bits as the process sees them; ACLs beyond those and host-side parents of a mount are
+# the operator's to keep (docs/development/security-scanning.md).
 # `specivo-speech models install` checks every downloaded file against the entry's size
 # and sha256; after that, integrity rests on the models directory being mounted read-only
 # into the workers (`models verify` re-hashes it). Clients and tenants upload audio only

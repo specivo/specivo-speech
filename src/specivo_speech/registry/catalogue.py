@@ -395,7 +395,7 @@ def _overlay_files(overlay_dir: Path) -> list[tuple[str, str]]:
     if not overlay_dir.is_dir():
         raise CatalogueError(f"MODELS_OVERLAY_DIR {overlay_dir} is not a directory")
     # Its entries choose the weights that are loaded: only the operator may change it.
-    operator_only.check(overlay_dir, "MODELS_OVERLAY_DIR", CatalogueError)
+    overlay_dir = operator_only.check(overlay_dir, "MODELS_OVERLAY_DIR", CatalogueError)
     paths = sorted(p for p in overlay_dir.iterdir() if p.suffix in (".yaml", ".yml") and p.is_file())
     return [(str(p), p.read_text(encoding="utf-8")) for p in paths]
 

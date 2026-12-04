@@ -32,6 +32,15 @@ def _settings(tmp_path: Path, read_only: bool = False, name: str = "models") -> 
     return EngineSettings(MODELS_DIR=str(tmp_path / name), MODELS_READ_ONLY=read_only)
 
 
+@pytest.fixture(autouse=True)
+def _umask():
+    """prepare() for writing tightens the process umask: give it back after each test."""
+    previous = os.umask(0o022)
+    os.umask(previous)
+    yield
+    os.umask(previous)
+
+
 @pytest.fixture
 def locked(tmp_path):
     """Directories made read-only (or unreadable) by a test, given back afterwards."""

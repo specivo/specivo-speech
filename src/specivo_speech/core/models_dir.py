@@ -136,7 +136,8 @@ def prepare(settings: EngineSettings | None = None, *, writable: bool | None = N
     if not read_only:
         _no_group_or_other_write()  # before check_access, which may create the directory
     check_access(models_dir, read_only)
-    operator_only.check(models_dir, "MODELS_DIR", ModelsDirError)
+    # The resolved path for the cache variables (the check covers every link on the way).
+    models_dir = operator_only.check(models_dir, "MODELS_DIR", ModelsDirError)
     apply_environment(models_dir, read_only)
     log.info("Models directory: %s (%s)", models_dir, "read-only" if read_only else "read-write")
     return models_dir
@@ -152,7 +153,7 @@ def _who() -> str:
     return f"uid {getuid()} (gid {getgid()})"
 
 
-def _fix(models_dir: Path) -> str:
+def _access_fix(models_dir: Path) -> str:
     return (
         f"Fix: give the directory to the user the process runs as. In a container (uid {CONTAINER_UID}), "
         f"on the host: sudo chown -R {CONTAINER_UID}:{CONTAINER_UID} <the host directory mounted at {models_dir}, "
@@ -191,7 +192,7 @@ def _check_readable(models_dir: Path) -> None:
     if unreadable:
         raise ModelsDirError(
             f"MODELS_DIR {models_dir}: {', '.join(map(str, unreadable))} cannot be read by {_who()} "
-            f"(MODELS_READ_ONLY=true). {_fix(models_dir)}"
+            f"(MODELS_READ_ONLY=true). {_access_fix(models_dir)}"
         )
 
 
@@ -208,14 +209,15 @@ def _check_writable(models_dir: Path) -> None:
         os.unlink(probe)
     except OSError as exc:
         raise ModelsDirError(
-            f"MODELS_DIR {models_dir} is not writable by {_who()} ({exc.strerror or exc}). {_fix(models_dir)} "
+            f"MODELS_DIR {models_dir} is not writable by {_who()} ({exc.strerror or exc}). {_access_fix(models_dir)} "
             "Workers need only read access: mount it read-only (:ro) with MODELS_READ_ONLY=true (the default), and "
             "install models with `specivo-speech models install` from a service with write access."
         ) from exc
     locked = [d for d in _cache_subdirs(models_dir) if not os.access(d, os.W_OK | os.X_OK)]
     if locked:
         raise ModelsDirError(
-            f"MODELS_DIR {models_dir}: {', '.join(map(str, locked))} is not writable by {_who()}. {_fix(models_dir)}"
+            f"MODELS_DIR {models_dir}: {', '.join(map(str, locked))} is not writable by {_who()}. "
+            f"{_access_fix(models_dir)}"
         )
 
 

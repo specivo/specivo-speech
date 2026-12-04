@@ -18,19 +18,27 @@ Root: a file owned by root (uid 0) passes. Root can change any file on the machi
 anyway, so trusting it trusts no one new. ``root:root`` with no group or other write is
 the natural owner of a directory the service only reads.
 
-Symbolic links: the configured path is resolved first (it may be a link to the real
-directory), and the directories on the resolved path are checked. Inside the directory a
-link is accepted only when its target is inside the directory too. The Hugging Face cache
-links its snapshots to its blobs this way, and a target inside is checked where it is. A
-link that leads out of the directory is refused, because what it points at would escape
-the check. Links are not followed during the walk.
+Symbolic links: the configured path may lead through links (to the real directory, or a
+parent that is a link). Every directory on the way is checked: on the configured path, on
+each link's own target (hop by hop), and on the resolved path, and so is the owner of each
+link. Whoever could replace one of them could swap the directory after the check, since
+the loaders keep using the configured path. ``check`` returns the resolved path for
+callers that can use it. Inside the directory a link is accepted only when its target is
+inside the directory too, both its own target (the first hop) and where the whole chain
+ends. The Hugging Face cache links its snapshots to its blobs this way, and a target
+inside is checked where it is. A link that leads out of the directory is refused, even
+one whose chain comes back in, because what it points at would escape the check. Links
+are not followed during the walk.
 
 What is checked is the owner and the mode bits. On Linux, a POSIX ACL that grants write to
 anyone shows as the group write bit (the ACL mask), so it is refused too. Other ACLs, such
-as those of macOS, are not checked. A directory that this process cannot list is not
-walked: what is inside cannot be loaded by it either, and only its owner (this account or
-root, else it is refused) can open it up. The check runs once, at start. A changed
-directory needs a restart, like the overlay itself.
+as those of macOS, NFSv4 ACLs, or the owners and modes a network mount (CIFS, NFS with
+squashing) presents in place of the server's, are not checked. A directory inside that
+this process can enter but not list is refused (its files can still be opened by name,
+but not checked). One it cannot enter is not walked: nothing in it can be opened by this
+process, and only its owner (this account or root, else it is refused) can open it up.
+The check runs once, at start. A changed directory needs a restart, like the overlay
+itself.
 """
 
 from __future__ import annotations
@@ -60,28 +68,32 @@ def check(
     *,
     uid: int | None = None,
     lstat: Lstat = os.lstat,
-) -> None:
+) -> Path:
     """Raise ``error`` naming the paths and the fix when ``root`` (an existing directory)
-    is not operator-only (see the module). ``what`` names it (``MODELS_OVERLAY_DIR``).
-    ``uid`` is the service's account (default: this process's); ``lstat`` is for tests.
-    Not POSIX (no uids): nothing to check."""
+    is not operator-only (see the module); return the resolved directory, the one the
+    caller must use from then on. ``what`` names it (``MODELS_OVERLAY_DIR``). ``uid`` is
+    the service's account (default: this process's); ``lstat`` is for tests. Not POSIX
+    (no uids): nothing to check."""
+    real = root.resolve()
     if uid is None:
         getuid = getattr(os, "getuid", None)
         if getuid is None:
-            return
+            return real
         uid = getuid()
     found = problems(root, uid, lstat)
     if found:
-        raise error(message(root, what, uid, found))
+        raise error(_message(root, what, uid, found))
+    return real
 
 
 def problems(root: Path, uid: int, lstat: Lstat = os.lstat) -> list[str]:
     """What makes ``root`` not operator-only for the account ``uid``, one line each."""
     real = root.resolve()
-    found = [p for parent in reversed(real.parents) if (p := _parent_problem(parent, uid, lstat))]
-    for path in _tree(real):
+    found = [p for parent in _on_the_way(root, real) if (p := _parent_problem(parent, uid, lstat))]
+    unlisted: list[str] = []
+    for path in _tree(real, unlisted):
         found.extend(_entry_problems(path, real, uid, lstat))
-    return found
+    return found + unlisted
 
 
 def fix(root: Path, uid: int) -> str:
@@ -95,7 +107,7 @@ def fix(root: Path, uid: int) -> str:
     )
 
 
-def message(root: Path, what: str, uid: int, found: list[str]) -> str:
+def _message(root: Path, what: str, uid: int, found: list[str]) -> str:
     listed = "; ".join(found[:_LISTED])
     more = f"; and {len(found) - _LISTED} more" if len(found) > _LISTED else ""
     return (
@@ -104,19 +116,48 @@ def message(root: Path, what: str, uid: int, found: list[str]) -> str:
     )
 
 
-def _tree(root: Path) -> Iterator[Path]:
-    """``root`` and everything in it; links are listed, not followed."""
+def _tree(root: Path, unlisted: list[str]) -> Iterator[Path]:
+    """``root`` and everything in it; links are listed, not followed. A directory it can
+    enter but not list goes to ``unlisted``."""
+
+    def cannot_list(exc: OSError) -> None:
+        if exc.filename is not None and os.access(exc.filename, os.X_OK):
+            unlisted.append(f"{exc.filename} can be entered but not listed, so what is in it cannot be checked")
+
     yield root
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=cannot_list):
         base = Path(dirpath)
         for name in (*dirnames, *filenames):
             yield base / name
 
 
+# Links followed on the way to a directory before giving up (the kernel's own limit).
+_MAX_HOPS = 40
+
+
+def _on_the_way(root: Path, real: Path) -> list[Path]:
+    """Every path on the way to ``real``: the components of the configured path, of each
+    link's own target in turn, and of the resolved path, without ``real`` itself (the walk
+    checks it). A link is listed as itself; the walk of its target follows."""
+    way: dict[Path, None] = {}
+    pending = [Path(os.path.abspath(root)), real]
+    hops = 0
+    while pending and hops <= _MAX_HOPS:
+        path = pending.pop(0)
+        for part in (*reversed(path.parents), path):
+            if part in way or part == real:
+                continue
+            way[part] = None
+            if os.path.islink(part):
+                hops += 1
+                pending.append(Path(os.path.normpath(Path(os.path.realpath(part.parent)) / os.readlink(part))))
+    return list(way)
+
+
 def _parent_problem(path: Path, uid: int, lstat: Lstat) -> str | None:
     st = lstat(path)
     owner = _owner_problem(path, st, uid)
-    if owner or st.st_mode & stat.S_ISVTX:
+    if owner or st.st_mode & stat.S_ISVTX or stat.S_ISLNK(st.st_mode):
         return owner
     return _write_problem(path, st, "a parent directory")
 
@@ -126,14 +167,28 @@ def _entry_problems(path: Path, root: Path, uid: int, lstat: Lstat) -> list[str]
         st = lstat(path)
     except FileNotFoundError:  # removed while the walk ran (an install's temporary file)
         return []
+    except PermissionError:  # in a directory it may list but not enter: cannot load it either
+        return []
     found = [p for p in (_owner_problem(path, st, uid),) if p]
     if stat.S_ISLNK(st.st_mode):  # a link's own mode bits mean nothing
-        target = path.resolve()
-        if not target.is_relative_to(root):
-            found.append(f"{path} is a symbolic link to {target}, outside {root}")
+        found.extend(_link_problems(path, root))
     elif problem := _write_problem(path, st, ""):
         found.append(problem)
     return found
+
+
+def _link_problems(path: Path, root: Path) -> list[str]:
+    """Both the link's own target and the end of its chain must be inside ``root``: a
+    chain through a directory outside could be repointed after the check. ``path``'s
+    parent is a real directory inside ``root`` (the walk follows no links), so the
+    first hop resolves lexically."""
+    try:
+        hop = Path(os.path.normpath(path.parent / os.readlink(path)))
+    except FileNotFoundError:  # removed since the walk listed it
+        return []
+    end = path.resolve()
+    outside = [target for target in dict.fromkeys((hop, end)) if not target.is_relative_to(root)]
+    return [f"{path} is a symbolic link to {target}, outside {root}" for target in outside[:1]]
 
 
 def _owner_problem(path: Path, st: os.stat_result, uid: int) -> str | None:

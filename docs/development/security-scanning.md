@@ -154,6 +154,20 @@ The error names the paths and the fix: `chown -R` to the service's account (uid 
 the images) or `root:root`, then `chmod -R go-w`. If an entry's reason in `.trivyignore`
 depends on this check, keep the two in step.
 
+What the check cannot see, and the operator must keep in order:
+
+- **Every process of the service's account counts as the operator.** Prefer `root:root`
+  for the overlay and for a models directory the workers only read; keep uid 10005 as
+  the owner only where `models install` writes, and mount the directory read-only
+  (`:ro`) into the API and the workers.
+- **Host paths.** In a container the check sees the mount, not the host directories
+  above it, nor which host account uid 10005 is. Keep the host directory's parents
+  writable only by root and the operator.
+- **Writers that mode bits do not show:** macOS and NFSv4 ACLs, and network mounts
+  (CIFS, NFS) whose `uid=` / `file_mode=` options show owners and modes other than the
+  server's. (A Linux POSIX ACL that grants write shows as the group write bit and is
+  refused.)
+
 ## SBOM of a local image
 
 ```bash
