@@ -124,7 +124,7 @@ class TranscriptionSettings(ResponseModel):
     """A transcription as it runs: every default filled in at submit."""
 
     language: str = Field(description="`auto` or the language code that runs.")
-    languages: list[str] | None = Field(
+    language_candidates: list[str] | None = Field(
         default=None,
         description="The candidates detection may answer with, when the request gave them. Added in 0.2.0.",
     )

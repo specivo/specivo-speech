@@ -74,7 +74,7 @@ class LanguageCoverage(ResponseModel):
     recognizers: list[str] = Field(description="Recognisers that list the language.")
     aligners: list[str] = Field(description="Aligners for it (word timings for recognisers without their own).")
     language_id: bool = Field(
-        description="An installed recogniser detects the language (`language: auto`, `languages`, "
+        description="An installed recogniser detects the language (`language: auto`, `language_candidates`, "
         "`code_switching: segments`)."
     )
     punctuators: list[str]
@@ -90,7 +90,7 @@ class Features(ResponseModel):
     diarization: bool = Field(description="A speaker separation model is installed.")
     language_detection: bool = Field(
         default=False,
-        description="A recogniser that detects the language is installed (`language: auto`, `languages`, "
+        description="A recogniser that detects the language is installed (`language: auto`, `language_candidates`, "
         "`code_switching: segments`). Added in 0.2.0.",
     )
     word_timings: bool = Field(description="Some recogniser or aligner gives word timings.")

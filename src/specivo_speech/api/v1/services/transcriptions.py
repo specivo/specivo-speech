@@ -97,7 +97,7 @@ def _check_priority(options: TranscriptionOptions, own: TenantRow | None) -> Non
 
 def _detects(options: TranscriptionOptions) -> bool:
     """The request asks for detection: candidates, or a language per chunk."""
-    return bool(options.languages) or options.code_switching == CodeSwitching.SEGMENTS
+    return bool(options.language_candidates) or options.code_switching == CodeSwitching.SEGMENTS
 
 
 def _language(options: TranscriptionOptions, own: TenantRow | None) -> str:
@@ -106,7 +106,7 @@ def _language(options: TranscriptionOptions, own: TenantRow | None) -> str:
     detection options is refused."""
     if _detects(options):
         if options.language not in (None, planner.AUTO):
-            field = "languages" if options.languages else "code_switching"
+            field = "language_candidates" if options.language_candidates else "code_switching"
             message = f"`{field}` needs detection: leave `language` out or set it to `auto`."
             raise invalid_params(
                 [FieldError(location="body", field=field, code=FieldCode.INVALID_VALUE, message=message)]
@@ -129,7 +129,7 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
         pins=_pins(options),
         word_timings=str(options.word_timings),
         diarization=str(mode),
-        candidates=tuple(options.languages or ()),
+        candidates=tuple(options.language_candidates or ()),
         code_switching=str(options.code_switching),
     )
     try:
@@ -149,7 +149,7 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
         "retention": {"source": str(retention)},
     }
     if decided.candidates:
-        settings_of_job["languages"] = list(decided.candidates)
+        settings_of_job["language_candidates"] = list(decided.candidates)
     if decided.code_switching != "off":
         settings_of_job["code_switching"] = decided.code_switching
     return Plan(request={"transcription": settings_of_job}, plan=decided.to_json(), model_id=decided.recognizer)

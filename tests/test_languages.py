@@ -520,9 +520,9 @@ class TestSubmit:
     async def test_candidates_and_code_switching_are_kept_in_the_request_and_plan(self, client: Any) -> None:
         from tests.v1 import create_job
 
-        job = await create_job(client, languages=["en", "th"], code_switching="segments")
+        job = await create_job(client, language_candidates=["en", "th"], code_switching="segments")
         settings = job["request"]["transcription"]
-        assert (settings["language"], settings["languages"], settings["code_switching"]) == (
+        assert (settings["language"], settings["language_candidates"], settings["code_switching"]) == (
             "auto",
             ["en", "th"],
             "segments",
@@ -534,16 +534,16 @@ class TestSubmit:
     async def test_one_candidate_runs_that_language(self, client: Any) -> None:
         from tests.v1 import create_job
 
-        job = await create_job(client, languages=["th"])
+        job = await create_job(client, language_candidates=["th"])
         assert job["request"]["transcription"]["language"] == "th"
         assert job["plan"]["stages"]["language_id"] == {"status": "not_needed"}
 
     @pytest.mark.parametrize(
         ("options", "code"),
         [
-            ({"language": "en", "languages": ["en", "th"]}, "invalid_params"),
+            ({"language": "en", "language_candidates": ["en", "th"]}, "invalid_params"),
             ({"language": "th", "code_switching": "segments"}, "invalid_params"),
-            ({"languages": ["en", "zu"]}, "unsupported_language"),
+            ({"language_candidates": ["en", "zu"]}, "unsupported_language"),
         ],
     )
     async def test_what_cannot_run_is_422(self, client: Any, options: dict, code: str) -> None:
@@ -556,10 +556,11 @@ class TestSubmit:
         from tests.v1 import field_codes, transcribe, upload
 
         file = await upload(client)
-        resp = await transcribe(client, file["id"], languages=["en", "th", "de", "fr", "it", "es"], code_switching="x")
+        too_many = ["en", "th", "de", "fr", "it", "es"]
+        resp = await transcribe(client, file["id"], language_candidates=too_many, code_switching="x")
         assert sorted(field_codes(resp)) == [
             ("body", "code_switching", "invalid_value"),
-            ("body", "languages", "too_long"),
+            ("body", "language_candidates", "too_long"),
         ]
 
     async def test_no_detector_is_422(self, client: Any) -> None:
@@ -606,7 +607,7 @@ def test_a_two_language_job_runs_through_the_worker(
     request = test_worker._request(
         retention="keep",
         language="auto",
-        languages=["en", "th"],
+        language_candidates=["en", "th"],
         code_switching="segments",
         tier="accurate",
         models={},

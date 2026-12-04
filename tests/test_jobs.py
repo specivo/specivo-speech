@@ -65,7 +65,7 @@ class TestCreateFromAFile:
             "transcription": {
                 "language": "auto",
                 "tier": "balanced",
-                "languages": None,
+                "language_candidates": None,
                 "code_switching": None,
                 "models": {
                     "recognition": "whisper-large-v3",

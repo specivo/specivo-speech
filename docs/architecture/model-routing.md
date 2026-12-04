@@ -77,7 +77,7 @@ that names the models only some workers have. A worker counts as live when it wa
    `models.diarization`) that is unknown or not available is `model_unavailable`; one that does
    not cover the language is `unsupported_language`. A pinned model is never substituted.
 2. **Language.** Keep the recognisers that list the language. When the language is detected
-   (`language=auto`, `languages`, `code_switching=segments`; added in 0.2.0), the detector is a
+   (`language=auto`, `language_candidates`, `code_switching=segments`; added in 0.2.0), the detector is a
    recogniser that detects the language and covers every candidate, chosen by the rules below;
    then each language it may answer with (the candidates, or all of its languages) is routed on
    its own by the same rules, and the languages whose recogniser is another model are listed in
@@ -85,7 +85,7 @@ that names the models only some workers have. A worker counts as live when it wa
    None that covers the language: `unsupported_language`. None that detects: `auto` on a
    deployment with one installed language runs that language; otherwise a plain `auto` is
    `unsupported_language` with `details.reason: detection_unavailable` (as in 0.1.0), and a
-   request with `languages` or `code_switching` is `language_detection_unavailable`.
+   request with `language_candidates` or `code_switching` is `language_detection_unavailable`.
 3. **Deployment rules.** `ROUTING_RULES`, an ordered list on the API, first match wins, for
    example `[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]`. This is how a
    deployment prefers its fine-tune. A rule whose model is not available is passed over. A rule
@@ -111,7 +111,7 @@ Every choice keeps its reason (`pin`, `deployment[0]`, `tier`, ...) in the plan,
 | Status | Code | When |
 |---|---|---|
 | 422 | `unsupported_language` | No available recogniser covers the language or a candidate, or a pinned one does not |
-| 422 | `language_detection_unavailable` | `languages` or `code_switching: segments` and no available recogniser detects the language (among the candidates). Added in 0.2.0 |
+| 422 | `language_detection_unavailable` | `language_candidates` or `code_switching: segments` and no available recogniser detects the language (among the candidates). Added in 0.2.0 |
 | 422 | `model_unavailable` | A pinned model is unknown or not available on every live worker |
 | 422 | `alignment_unavailable` | `word_timings=required` and no aligner covers the language |
 | 422 | `diarization_unavailable` | `diarization=required` and no diarizer is available |

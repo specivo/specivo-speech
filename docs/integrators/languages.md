@@ -9,14 +9,14 @@ a language.
 | Field | Values | Meaning |
 |---|---|---|
 | `language` | `auto` or a code (`en`, `th`, `pt-BR`) | One language for the whole file, or detect it. Default: the tenant's default language, else `auto` |
-| `languages` | 1 to 5 codes | Added in 0.2.0. Candidates: detection may only answer with one of them. Implies detection, so `language` must be left out or `auto`. One candidate runs that language without detection |
+| `language_candidates` | 1 to 5 codes | Added in 0.2.0. Candidates: detection may only answer with one of them. Implies detection, so `language` must be left out or `auto`. One candidate runs that language without detection |
 | `code_switching` | `off` (default), `segments` | Added in 0.2.0. `off`: one language for the whole file. `segments`: the language of every chunk is detected and each chunk goes to the recogniser of its language. Implies detection |
 
 Codes are compared by their primary subtag: `en-GB` is served by a model that lists `en`.
 
 ```sh
 curl -s -H "Authorization: Bearer $SPEECH_KEY" -H "Content-Type: application/json" \
-  -d '{"file_id": "FILE_ID", "languages": ["en", "th"], "code_switching": "segments"}' \
+  -d '{"file_id": "FILE_ID", "language_candidates": ["en", "th"], "code_switching": "segments"}' \
   "$SPEECH_URL/v1/transcriptions"
 ```
 
@@ -24,9 +24,9 @@ Refused at submit with `422`:
 
 | Code | When |
 |---|---|
-| `invalid_params` | `languages` or `code_switching: segments` together with a `language` other than `auto`; more than 5 candidates |
+| `invalid_params` | `language_candidates` or `code_switching: segments` together with a `language` other than `auto`; more than 5 candidates |
 | `unsupported_language` | A language or candidate that no installed recogniser covers (`details.supported` lists the codes that are), or a pinned recogniser that does not cover every candidate |
-| `language_detection_unavailable` | `languages` or `code_switching: segments`, and no installed recogniser detects the language (among the candidates). A plain `language: auto` gets `unsupported_language` with `details.reason: detection_unavailable` instead, and on a deployment with a single installed language runs that language |
+| `language_detection_unavailable` | `language_candidates` or `code_switching: segments`, and no installed recogniser detects the language (among the candidates). A plain `language: auto` gets `unsupported_language` with `details.reason: detection_unavailable` instead, and on a deployment with a single installed language runs that language |
 | `alignment_unavailable` | `word_timings: required` and a language the job may run in (each candidate, or every language detection may find) has no aligner |
 
 ## Detection
@@ -72,7 +72,7 @@ The thresholds are the operator's settings (`LANGUAGE_*`, [Settings](../operator
 | Limit | Effect |
 |---|---|
 | Short interjections in another language | Absorbed by smoothing; recognised with the surrounding language's model |
-| Closely related languages | Detection confuses them; give `languages` or a fixed `language` |
+| Closely related languages | Detection confuses them; give `language_candidates` or a fixed `language` |
 | Cost | One detection pass, and one recogniser load per language; more, shorter chunks. A two-language file costs noticeably more than a one-language file on a small machine |
 | Realtime recognition (`/api/v1/recognize`) | No detection stage and no code-switching: one language per call |
 
