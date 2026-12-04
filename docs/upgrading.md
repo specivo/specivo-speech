@@ -1,0 +1,71 @@
+# Upgrading
+
+This page lists what each release asks of an operator, newest first. Read the section of every
+release between yours and the new one, and the release's entry in
+[`CHANGELOG.md`](https://github.com/specivo/specivo-speech/blob/main/CHANGELOG.md).
+
+## How an upgrade goes
+
+1. **Build the new images** from the new release tag, and scan them
+   ([Production checklist](operators/production.md#build-from-a-tag-and-scan-what-you-build)).
+2. **Install models first**, when the release needs new ones, on every inference worker's models
+   directory: `docker compose run --rm models install ...`. Workers never download.
+3. **Stop the daemons.** On SIGTERM each one hands its job back to the queue without spending an
+   attempt; finished stages are kept as checkpoints.
+4. **Migrate** the database: `specivo-speech migrate` with the schema owner's role, or let the API
+   do it at start (`MIGRATE_ON_START=true`, the default). Several processes may start at once:
+   an advisory lock serialises the migration.
+5. **Start the API, then the workers.**
+6. **Check** `GET /readyz`, then `GET /v1/admin/status` with the operator's key: every worker
+   should report the new `version`.
+
+`specivo-speech migrate --status` shows the database's revision and the newest one. With
+`MIGRATE_ON_START=false`, a process refuses to start against an older schema, with a message
+that names both revisions and the command to run.
+
+### The rules from 0.1.0 on
+
+- **Migrations only move forward.** Every schema change is a new Alembic revision. A revision
+  that a release has shipped is never edited, so a database of any release upgrades with
+  `specivo-speech migrate`.
+- **`/v1` only grows.** Inside `/v1`, fields, endpoints and values are only added. CI compares
+  the OpenAPI document with the one of the last release tag and fails on any removal. The
+  transcript format works the same way: adding a field is a minor change, and removing or
+  renaming one would be a new format version.
+- **Deployment can still change.** Settings, the compose examples and the images may still
+  change between releases. Each change an operator must act on is listed here.
+
+## Upgrading to 0.1.0
+
+0.1.0 is the first release. There is nothing to upgrade from: install it fresh.
+
+1. **Start with an empty database.** The schema is one Alembic revision, `0001_baseline`, which
+   the first `specivo-speech migrate` (or the API's start) creates. No data of an earlier
+   private service, or of a build made before the release, is converted. A database created by
+   a pre-release build fails or drifts: drop it and start over.
+2. **Start with an empty blob store** and an empty models directory.
+3. **Create the models directory**, owned by uid 10005 (or root) and not writable by group or
+   others, then install models with `specivo-speech models install`
+   ([Models](operators/models.md)). Add `--accept-licence MODEL_ID` for models whose weights are
+   non-commercial or have no clear licence.
+4. **Make the catalogue overlay directory**, if you use one, operator-only in the same way:
+
+    ```sh
+    sudo chown -R 10005:10005 DIR   # or root:root
+    sudo chmod -R go-w DIR
+    ```
+
+5. **Create tenants and keys** with `specivo-speech tenants` and `specivo-speech keys`, and an
+   operator key with `keys create --operator` for anything that reads `/v1/admin/status`. There
+   is no shared key in `.env`.
+6. **Check the kernel** of the hosts that run the media worker or the realtime worker: Linux 6.7
+   or later with Landlock, or set `MEDIA_SANDBOX=best_effort` knowingly
+   ([Installation](operators/installation.md#kernel)).
+
+Settings that earlier private builds read are ignored now; the list is on
+[Settings](operators/settings.md#removed-settings).
+
+## What's next
+
+- [Installation](operators/installation.md)
+- [Deployment profiles](operators/deployment-profiles.md)

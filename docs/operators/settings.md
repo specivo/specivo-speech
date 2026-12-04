@@ -1,0 +1,192 @@
+# Settings
+
+Every setting is an environment variable. Each process also reads a `.env` file in its working
+directory when one is there. An empty variable counts as unset, so the default applies. A value
+the process cannot accept (a bad pool name, a heartbeat longer than half the lease, a grace period
+below its minimum) stops the process at start with a message naming the variable.
+
+`.env.example` in the repository lists the settings with comments. This page lists them by
+group, with their defaults and the processes that read them:
+
+| Column | Process |
+|---|---|
+| API | `specivo-speech api` |
+| Daemon | `specivo-speech daemon` (inference and media workers) |
+| Realtime | `specivo-speech realtime` |
+| Commands | `migrate`, `tenants`, `keys`, `models` |
+
+## Database
+
+Read by every process.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `POSTGRES_HOST` | `localhost` | Database host |
+| `POSTGRES_PORT` | `5432` | Database port |
+| `POSTGRES_DB` | `transcribe` | Database name |
+| `POSTGRES_USER` | `transcribe` | Database role |
+| `POSTGRES_PASSWORD` | empty | Required. Any character works. Unset, empty or `devpassword` stops the process unless `ENVIRONMENT=development` |
+| `ENVIRONMENT` | `production` | `development` accepts the development password. Use it only for the local stack and tests |
+| `MIGRATE_ON_START` | `true` | Migrate the schema at start, under an advisory lock. With `false` a process refuses to start unless the schema is current. See [Database and migrations](index.md#database-and-migrations) |
+
+## API
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MAX_UPLOAD_BYTES` | `2147483648` (2 GiB) | Largest upload. A body above this plus 1 MiB gets 413 before it is read |
+| `MAX_CONCURRENT_UPLOADS` | `8` | Uploads one API process receives at once (1 to 1000). One more gets 503 with `Retry-After: 5` at once |
+| `MAX_CONCURRENT_UPLOADS_PER_TENANT` | `0` | Uploads per tenant per process. `0` means half of `MAX_CONCURRENT_UPLOADS`, at least 1. One more gets 503 `busy` |
+| `UPLOAD_MIN_BYTES_PER_SEC` | `16384` | After the grace period, a body slower than this on average gets 408 `request_timeout`. `0` turns the check off |
+| `UPLOAD_RATE_GRACE_SECS` | `30` | Seconds before the rate check starts |
+| `BLOB_IO_THREADS` | `16` | Threads for blob store calls (1 to 256). Keep it above `MAX_CONCURRENT_UPLOADS` |
+| `TRANSCRIPT_RENDERS_PER_TENANT` | `2` | Transcript views and exports one tenant may have rendering at once, per process. The process-wide limit is a quarter of `BLOB_IO_THREADS` |
+| `TRANSCRIPT_RENDER_CACHE_MB` | `64` | Memory cache of rendered views and exports. `0` turns it off |
+| `TRANSCRIPT_RENDER_MAX_MB` | `64` | Largest transcript (uncompressed JSON) a view or export is rendered from. Above it: 413 `too_large`. The whole JSON document is always served |
+| `IDEMPOTENCY_TTL_SECS` | `86400` | How long an `Idempotency-Key` is remembered |
+| `IDEMPOTENCY_LOCK_SECS` | `90` | How long a request in progress holds its key without a renewal |
+| `IDEMPOTENCY_LOCK_RENEW_SECS` | `30` | How often the hold is renewed while an upload streams (at most half the lock) |
+| `LIST_SCAN_BUDGET` | `1000` | Rows one list request reads at most. With a filter, a page can be short or empty and still have a `next_cursor` |
+| `API_DOCS_ENABLED` | `true` | Serve `GET /v1/openapi.json` (no key needed). `false` answers 404 there |
+| `MAX_FILE_RETRIES` | `2` | A job gets 1 + this many attempts |
+| `ROUTING_RULES` | empty | The deployment's routing rules. See [Models](models.md#choosing-models-routing-rules) |
+| `MODELS_OVERLAY_DIR` | empty | The catalogue overlay, read by the API, the workers and `models`. See [Models](models.md#adding-or-changing-models-the-overlay) |
+
+The API's `--access-log` flag turns on a request log without query strings. The default is off.
+
+## Behind a reverse proxy
+
+Read by the API and the realtime worker. The flags `--root-path`, `--proxy-headers` /
+`--no-proxy-headers` and `--forwarded-allow-ips` of both commands override them.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ROOT_PATH` | empty | Path prefix the proxy serves the server under, for example `/speech` |
+| `PROXY_HEADERS` | `true` | Trust `X-Forwarded-For` and `X-Forwarded-Proto` from `FORWARDED_ALLOW_IPS` |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Comma-separated proxy addresses or networks. `*` trusts every peer: only safe when nothing but the proxy reaches the server and the proxy overwrites `X-Forwarded-For` |
+
+## Blob store
+
+Read by the API and the daemons. See [Blob storage](blob-storage.md).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `BLOB_STORE` | `local` | `local` (a directory) or `s3` |
+| `BLOB_LOCAL_DIR` | `/data/blobs` | Root of the local store. Every process must see the same directory |
+| `SCRATCH_DIR` | empty | Where daemons copy blobs to work on them. Empty means `specivo-speech-scratch` in the system's temporary directory |
+| `S3_BUCKET` | empty | Required with `s3`. The bucket must exist |
+| `S3_ENDPOINT_URL` | empty | URL of an S3-compatible server. Empty means AWS |
+| `S3_REGION` | `us-east-1` | Region |
+| `S3_ADDRESSING_STYLE` | `path` | `path` (`https://host/bucket/key`, most self-hosted servers) or `virtual` (`https://bucket.host/key`) |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | empty | Set both or neither. Empty uses boto3's own chain (`AWS_*` variables, shared files, an instance role) |
+| `S3_KEY_PREFIX` | empty | Puts every key under a prefix such as `speech/`. Must end with `/` |
+| `S3_PART_SIZE_MB` | `16` | Multipart part size (5 to 512) |
+| `S3_CA_BUNDLE` | empty | CA file for an endpoint signed by a private certificate authority |
+| `BLOB_SWEEP_SECS` | `3600` | How often the orphan sweep runs. `0` turns it off |
+| `BLOB_ORPHAN_GRACE_SECS` | `86400` | Age before a blob without a row is deleted. At least 3600 |
+| `BLOB_SWEEP_BATCH` | `1000` | Blobs, file rows, transcript rows and unfinished writes checked per run (1 to 100000) |
+| `BLOB_SWEEP_MAX_SECS` | `300` | Longest sweep run |
+
+## Job queue
+
+Read by the daemons. [The queue](../architecture/queue.md) explains leases, hand-backs and
+recovery.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `WORKER_POOLS` | `inference,media` | Pools this daemon claims from. `inference` loads models; `media` runs ffmpeg. Names: `a-z`, `0-9`, `_`, starting with a letter, at most 40 characters |
+| `JOB_LEASE_SECS` | `90` | How long a claim holds without a heartbeat |
+| `JOB_HEARTBEAT_SECS` | `30` | How often the lease is extended. At most half the lease |
+| `JOB_SWEEP_SECS` | `15` | How often each daemon returns jobs with expired leases to the queue |
+| `MAX_LEASE_LOSSES` | `3` | Lease losses before a job fails with `worker_crashed` |
+| `WORKER_SHUTDOWN_GRACE_SECS` | `30` | On SIGTERM, how long a running job may go on before it is handed back |
+| `WORKER_FINISH_GRACE_SECS` | `10` | Extra time for a job that is already storing its result |
+| `WORKER_ROWS_KEEP_DAYS` | `7` | Rows of workers not seen this long are deleted |
+| `QUEUE_LISTEN` | `true` | Wake on PostgreSQL notifications. Set `false` behind a transaction pooler |
+| `QUEUE_POLL_SECS` | `5` | Polling interval, used in any case as a fallback |
+| `RETRY_BACKOFF_SECS` | `60` | Wait before retrying a failed attempt, doubled per earlier failure |
+| `RETRY_BACKOFF_MAX_SECS` | `1800` | Longest wait |
+| `RETRY_BACKOFF_JITTER` | `0.2` | A random share (0 to 1) taken off each wait |
+
+Keep the container's stop grace period above `WORKER_SHUTDOWN_GRACE_SECS` plus
+`WORKER_FINISH_GRACE_SECS` plus about 10 s. The compose examples use 50 s.
+
+## Media
+
+Read by daemons with the `media` pool. `MEDIA_SANDBOX` is also read by the realtime worker. See
+[The media sandbox](../security/media-sandbox.md).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MEDIA_SANDBOX` | `required` on Linux, `off` elsewhere | `required`: the tools run under Landlock, and the process does not start without Landlock ABI 4 (Linux 6.7). `best_effort`: Landlock when available, otherwise a warning. `off`: limits only (development) |
+| `MEDIA_MAX_INPUT_BYTES` | `2147483648` | Largest file processed (`file_too_large` above it) |
+| `MEDIA_MAX_DURATION_SECS` | `21600` (6 h) | Longest recording (`duration_too_long`) |
+| `MEDIA_MAX_STREAMS` | `16` | Most streams in a file (`too_many_streams`) |
+| `MEDIA_PROBE_TIMEOUT_SECS` | `30` | Wall-clock limit of a probe |
+| `MEDIA_TOOL_TIMEOUT_SECS` | `60` | Base wall-clock limit of a conversion, and its floor |
+| `MEDIA_TOOL_TIMEOUT_FACTOR` | `0.5` | Extra seconds per second of media |
+| `MEDIA_TOOL_MEMORY_MB` | `1024` | Address space of one tool run (Linux). `0` leaves only the container's limit |
+| `MEDIA_THREADS` | `2` | ffmpeg threads per conversion |
+| `MEDIA_MIN_BITRATE_KBPS` | `16` | Lowest bit rate of a real recording. A conversion never gets more time than the file's size could hold at this rate |
+
+## Models and engines
+
+Read by the inference daemons and the realtime worker. `MODELS_DIR` and the hub settings are also
+read by `models`. See [Models](models.md).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MODELS_DIR` | `/models` in the images; natively `$XDG_DATA_HOME/specivo-speech/models`, else `~/.local/share/specivo-speech/models` | The models directory. In containers choose the host directory with `MODELS_HOST_DIR` instead |
+| `MODELS_HOST_DIR` | `./models` | Compose only: the host directory mounted at `/models`, relative to the compose file |
+| `MODELS_READ_ONLY` | `true` | Workers only read the directory and never download. `models install` ignores it |
+| `HF_TOKEN` | empty | Model hub token. Only for `models install` of a gated model; give it to that one command, never to the services |
+| `HF_ENDPOINT` | `https://huggingface.co` | Hub `models install` downloads from (a mirror with the same layout). Must be `https`, except for localhost |
+| `DEVICE` | `cuda` (daemon), `cpu` (realtime) | `cpu`, `cuda` or `mps`. The `cpu` and `cuda` images set it to their own device |
+| `COMPUTE_TYPE` | `float16` (`int8` in the `cpu` image) | Quantization of CTranslate2 models |
+| `DIARIZE_DEVICE` | empty | Run diarization on another device. Empty means `DEVICE` |
+| `MODEL_IDLE_UNLOAD_SECS` | `0` | Unload models after this long without work. `0` keeps them loaded |
+| `WHISPER_THREADS` | `8` | CPU threads of faster-whisper |
+| `WHISPER_BATCH_SIZE` | `16` | Chunks Whisper decodes at once. This is the memory peak: lower it when memory runs out |
+| `TORCH_NUM_THREADS` | empty | Torch threads. Empty or `0` leaves the library's default |
+| `GIGAAM_BATCH_SIZE` | empty | GigaAM batch size. Empty leaves the engine's default |
+| `VAD_THRESHOLD` | `0.5` | Speech probability a frame needs |
+| `VAD_MIN_SPEECH_MS` | `250` | Shortest speech kept |
+| `VAD_MIN_SILENCE_MS` | `500` | Shortest pause that ends speech |
+| `VAD_SPEECH_PAD_MS` | `400` | Padding added to both sides of each stretch of speech |
+
+!!! warning "`DEVICE` in `.env.example`"
+    `.env.example` sets `DEVICE=cuda`. On a CPU host whose services share one `.env` (the
+    `cpu-server` example), set `DEVICE=cpu` there, or the realtime worker tries to load its model
+    on a GPU.
+
+The inference workers and the realtime worker point every library cache into `MODELS_DIR` and
+turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
+`HF_HUB_DISABLE_TELEMETRY=1` unless you set them yourself.
+
+## Realtime worker
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `REALTIME_HOST` | `0.0.0.0` | Address to listen on |
+| `REALTIME_PORT` | `8000` | Port to listen on |
+| `REALTIME_MODEL` | `gigaam-v4-ctc` | The model kept loaded. Install it first |
+| `RECOGNIZE_MAX_SECONDS` | `45` | Longest audio accepted (at most 60) |
+| `RECOGNIZE_WINDOW_SECONDS` | `22` | Audio longer than this (8 to 25) is cut at pauses and recognised window by window |
+| `RECOGNIZE_MAX_BYTES` | `2097152` | Largest request body |
+| `RECOGNIZE_MAX_WAITING` | `2` | Requests that may wait for the model |
+| `RECOGNIZE_WAIT_SECONDS` | `2` | How long a request waits for the model |
+| `RECOGNIZE_DEADLINE_SECONDS` | `8` | Deadline for audio up to one window (504 `deadline_exceeded` after it) |
+| `RECOGNIZE_LONG_DEADLINE_SECONDS` | `20` | Deadline for longer audio |
+| `RECOGNIZE_SILENCE_DBFS` | `-55` | Level below which audio counts as silence |
+| `RECOGNIZE_KEEPWARM_SECS` | `60` | Seconds without a request before a short throw-away recognition keeps the model resident |
+
+## Removed settings
+
+These were read by builds before 0.1.0 and are ignored now: `API_KEY`, `WEB_UI_ENABLED`,
+`MACHINE_CONTROL_ENABLED`, `SAMPLES_DIR`, `UPLOADS_DIR`, `TRANSCRIPTS_DIR`, `UPLOAD_DIR`,
+`TRANSCRIPT_DIR`, `STALE_CLAIM_SECS`, `CLAIM_HEARTBEAT_SECS`, `DEFAULT_MODEL`, `ENABLED_MODELS`,
+`PRELOAD_MODEL`, `API_ROOT_PATH`, `API_PROXY_HEADERS` and `API_FORWARDED_ALLOW_IPS`.
+
+## What's next
+
+- [Blob storage](blob-storage.md)
+- [Production checklist](production.md)

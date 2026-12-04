@@ -4,14 +4,15 @@ A self-hosted speech-to-text HTTP service: batch transcription of audio and vide
 and realtime recognition of short phrases, on a CPU or a GPU, with the models running on
 your own hardware.
 
-**Status: under construction.** The code is being restructured from an earlier private
-service. Interfaces, configuration and the database schema will change without notice
-before the first release. Do not run it in production yet.
+**Status: 0.1.0, the first release.** The `/v1` API and the transcript format only gain
+fields, endpoints and values from here on. Deployment and configuration may still change
+between releases. No container images are published: build them from a release tag.
 
 ## Documentation
 
-https://specivo.io/docs/specivo-speech/: getting started, the integrator and operator guides,
-the architecture, the security model and the API reference. The source is in [docs/](docs/).
+https://specivo.io/docs/specivo-speech/: getting started, installation and upgrading, the
+integrator and operator guides, the architecture, the security model and the API reference.
+The source is in [docs/](docs/).
 
 ## Models
 
@@ -24,11 +25,13 @@ in [MODELS.md](MODELS.md).
 Python 3.13 and [uv](https://docs.astral.sh/uv/).
 
 ```sh
-make install       # server, CPU engines and dev tools into .venv
-make test-db-up    # PostgreSQL for the tests on localhost:5455
+make install       # server, S3 client, CPU engines and dev tools into .venv
+make test-db-up    # PostgreSQL for the tests on localhost:5455, S3 test server on :9455
 make test          # the test suite (ML libraries are mocked)
-make lint          # ruff, ty, import-linter
+make lint          # ruff, ty, import-linter, OpenAPI and transcript schema up to date
 ```
+
+Contributor rules are in [AGENTS.md](AGENTS.md).
 
 ## Licence
 

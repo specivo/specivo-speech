@@ -25,15 +25,18 @@ it works inside as much as how to call it.
 |---|---|
 | Try it on your machine | [Getting started](getting-started.md) |
 | Call it from your application | [Using the API](integrators/index.md), then the [API reference](api-reference.md) |
-| Run it for others | [Running the service](operators/index.md) and [Deployment profiles](operators/deployment-profiles.md) |
+| Run it for others | [Installation](operators/installation.md), [Deployment profiles](operators/deployment-profiles.md) and the [Production checklist](operators/production.md) |
+| Upgrade a deployment | [Upgrading](upgrading.md) |
 | Understand how it works | [Architecture overview](architecture/index.md) |
 | Assess it | [Security model](security/index.md) |
 
 ## Status
 
-This is an early release. The `/v1` API only grows from here: inside `/v1`, fields, endpoints
-and values are only added. Deployment, configuration and the compose examples will still
-change, and no container images are published yet: you build them from the repository.
+0.1.0 is the first release. From here on the `/v1` API and the transcript format only grow:
+fields, endpoints and values are added, never removed or renamed, and the database schema
+changes only through new migrations ([Upgrading](upgrading.md)). Deployment, configuration and
+the compose examples may still change between releases. No container images are published: you
+build them from a release tag.
 
 Specivo Speech is licensed under the Apache License 2.0. Model weights are not part of the
 project; each model has its own licence, listed in
