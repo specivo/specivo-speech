@@ -139,8 +139,46 @@ the processes at start.
 
 `DEVICE` (`cpu`, `cuda`, `mps`) and `COMPUTE_TYPE` choose where and how the inference daemon runs
 its models; `DIARIZE_DEVICE` can put diarization on another device. A worker registers only the
-models whose catalogue entry lists its device. `MODEL_IDLE_UNLOAD_SECS` unloads models after a
-worker has been idle that long (0, the default, keeps them loaded).
+models whose catalogue entry lists its device.
+
+## Memory budget and warm models
+
+From 0.2.0 an inference daemon keeps several models loaded at once, within a memory budget, so a
+deployment that alternates between models does not load and unload one on every job.
+
+- **What counts.** Each loaded model counts its catalogue `memory_mb` for the device it runs on
+  (shown in `GET /v1/capabilities`; correct an estimate in the overlay). Models on the CPU or
+  Apple MPS count against `WORKER_MEMORY_BUDGET_MB`, models on a CUDA card against
+  `WORKER_GPU_MEMORY_BUDGET_MB`. With `0`, the default, the budget is 75 % of the container's
+  memory limit (or of the machine's memory) and 90 % of the card. The daemon logs the budget and
+  where it came from at start. The budget counts the catalogue figures, not the process's
+  measured memory: leave room for the decode peak (`WHISPER_BATCH_SIZE`) and the process itself.
+- **Set the budgets yourself when processes share memory.** Each daemon derives its default on
+  its own, so two daemons, or a daemon and the realtime worker, on one host or card can together
+  exceed it. The container limit is read from the cgroup root (`/sys/fs/cgroup`); a native
+  service limited by its service manager (a systemd `MemoryMax=`) is not seen, and the default
+  then comes from the machine's memory. One GPU budget covers every CUDA card the daemon uses
+  (`DEVICE` and `DIARIZE_DEVICE`), sized from the first card it reads.
+- **When a model does not fit**, others are unloaded first: models the running job does not use
+  before the ones it does, then the one least recently used, weighted by how long it took to load
+  (a slow model stays longer).
+- **Models that can never fit** (larger than the budget left beside the warm models) are not
+  registered as loadable, so the planner does not route to them on that worker. A load that
+  could not fit even with every other model unloaded unloads nothing.
+- **Aligners.** At most `ALIGNERS_KEPT` (2) aligners stay loaded, one per language. When a job's
+  language is known, its aligner loads before the alignment stage is timed; if that load fails,
+  the stage loads it again, so with `word_timings: preferred` the job still succeeds without word
+  timings and with a warning.
+- **Warm models.** `WARM_MODELS` are loaded at start, before the worker registers, and never
+  unloaded. One that is unknown, cannot load on the worker (not installed, licence not accepted,
+  not listed for its device) or is too large stops the daemon with exit code 2.
+- **Idle unload.** When the worker finds no job, `MODEL_IDLE_UNLOAD_SECS` unloads each model
+  (warm ones excepted) not used for that long; `0`, the default, keeps them loaded.
+- After models are unloaded, and after every job, the worker collects garbage, frees the device
+  caches and, on Linux with glibc, returns freed memory to the system (`malloc_trim`).
+
+A worker also prefers jobs whose models it has loaded: see
+[the queue](../architecture/queue.md#claim) (`CLAIM_AFFINITY_MAX_SKIP_SECS`).
 
 ## What's next
 

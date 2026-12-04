@@ -142,9 +142,12 @@ Adapters implement the protocols in `stages/protocols.py` and exchange only the 
 `stages/types.py`, with every time an integer number of milliseconds on the prepared audio. An
 adapter imports its library only when it loads, checks for a stop between batches, raises a
 transient, resource or permanent error, and never touches the database, downloads anything or
-logs text. The model host (`engines/host.py`) loads each model once and keeps one recogniser in
-memory at a time; recogniser, aligner and diarizer stay loaded together until the worker has
-been idle for `MODEL_IDLE_UNLOAD_SECS` (0, the default, keeps them loaded).
+logs text. The model pool (`engines/pool.py`) makes one adapter per catalogue entry, loads it
+when a job needs it and keeps it loaded after the job, within the worker's memory budget: a model
+that does not fit unloads others first (those the running job does not use, then the least
+recently used weighted by load time), at most `ALIGNERS_KEPT` aligners stay loaded, and
+`WARM_MODELS` are loaded at start and pinned. See
+[Memory budget and warm models](../operators/models.md#memory-budget-and-warm-models).
 
 The inference worker reads the prepared FLAC with soundfile after checking its header (FLAC,
 16-bit, 16 kHz, mono); it never starts ffmpeg.
@@ -153,7 +156,7 @@ The inference worker reads the prepared FLAC with soundfile after checking its h
 
 Not part of the current release: a separate language identification stage and per-chunk
 routing for files that mix languages, a separate punctuation model, partial transcripts of a
-running job, memory budgets and warm models per worker, and remote engines.
+running job, and remote engines.
 
 ## What's next
 

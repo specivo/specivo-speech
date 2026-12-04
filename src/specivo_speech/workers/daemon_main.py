@@ -3,7 +3,8 @@
 Each start registers a new row in ``workers`` (a fresh id) with its devices and the
 catalogue models it can load (installed in ``MODELS_DIR``, adapter importable, device
 listed); the heartbeat keeps that list current. Models load with the first job that
-needs them; nothing is downloaded. A daemon whose pools are only ``media``
+needs them (``WARM_MODELS`` at start) and stay loaded within the memory budget
+(``engines.pool``); nothing is downloaded. A daemon whose pools are only ``media``
 (``WORKER_POOLS=media``) is a media worker: it never loads a model, and its row says
 ``kind = media``. Besides the worker loop the
 daemon runs the housekeeping loop that returns jobs with an expired lease to the queue
@@ -162,19 +163,43 @@ def _register(config: QueueConfig, settings: DaemonSettings, manager: Any) -> uu
     return worker_id
 
 
-def _model_host(settings: DaemonSettings) -> Any:
-    """The model host over the catalogue (with the deployment's overlay). Models load
-    with the first job that needs them; nothing is downloaded."""
-    from specivo_speech.engines.host import ModelHost
+def _model_pool(settings: DaemonSettings) -> Any:
+    """The model pool over the catalogue (with the deployment's overlay), within the
+    memory budget. Models load with the first job that needs them (``WARM_MODELS`` at
+    start, see ``_load_warm``); nothing is downloaded."""
+    from specivo_speech.engines.pool import Budget, ModelPool
     from specivo_speech.registry import catalogue
 
-    return ModelHost(
+    budget = Budget.from_settings(settings.worker_memory_budget_mb, settings.worker_gpu_memory_budget_mb)
+    log.info(
+        "Model memory budget: %s (%s); aligners kept: %d",
+        f"{budget.host_mb} MB" if budget.host_mb is not None else "no limit",
+        budget.source,
+        settings.aligners_kept,
+    )
+    return ModelPool(
         device=settings.device,
         compute_type=settings.compute_type,
         catalogue=catalogue.load(settings.models_overlay_dir),
         models_dir=settings.models_dir,
         diarize_device=settings.diarize_device,
+        budget=budget,
+        warm=settings.warm_model_ids(),
+        aligners_kept=settings.aligners_kept,
     )
+
+
+def _load_warm(manager: Any, warm: tuple[str, ...]) -> None:
+    """``WARM_MODELS``: loaded before the worker registers, so its list of loadable
+    models accounts for them. One that is unknown, not installed or too large for the
+    budget ends the start with exit code 2."""
+    if manager is None or not warm:
+        return
+    try:
+        manager.load_warm()
+    except Exception as exc:
+        log.error("WARM_MODELS could not be loaded: %s", exc)
+        sys.exit(2)
 
 
 def _run() -> None:
@@ -190,7 +215,8 @@ def _run() -> None:
         from specivo_speech.core import models_dir
 
         models_dir.prepare(settings)  # ModelsDirError: the command prints the fix and exits 2
-    manager = None if _media_only(config) else _model_host(settings)
+    manager = None if _media_only(config) else _model_pool(settings)
+    _load_warm(manager, settings.warm_model_ids())
     try:
         wait_for_schema(settings)
         worker_id = _register(config, settings, manager)
@@ -261,7 +287,7 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
     from specivo_speech.workers.daemon import Worker
 
     blobs = open_store(settings, scratch_dir=_scratch_dir(settings, config, worker_id))
-    report_state(worker_id, "idle", [])
+    report_state(worker_id, "idle", manager.loaded_ids() if manager is not None else [])
     worker = Worker(
         worker_id=worker_id,
         manager=manager,

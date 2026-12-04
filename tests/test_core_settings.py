@@ -40,6 +40,12 @@ _DAEMON_VARS = (
     "COMPUTE_TYPE",
     "DIARIZE_DEVICE",
     "MODEL_IDLE_UNLOAD_SECS",
+    "WORKER_MEMORY_BUDGET_MB",
+    "WORKER_GPU_MEMORY_BUDGET_MB",
+    "WARM_MODELS",
+    "ALIGNERS_KEPT",
+    "CLAIM_AFFINITY_MAX_SKIP_SECS",
+    "CLAIM_AFFINITY_WINDOW",
     "MODELS_READ_ONLY",
     "MODELS_OVERLAY_DIR",
     "ROUTING_RULES",
@@ -114,6 +120,13 @@ def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     assert s.models_read_only is True, "workers only read MODELS_DIR"
     assert s.models_overlay_dir is None
     assert s.model_idle_unload_secs == 0.0
+    assert (s.worker_memory_budget_mb, s.worker_gpu_memory_budget_mb, s.warm_model_ids(), s.aligners_kept) == (
+        0,
+        0,
+        (),
+        2,
+    )
+    assert (s.claim_affinity_max_skip_secs, s.claim_affinity_window) == (120, 32)
     assert s.migrate_on_start is True
     assert (s.pools(), s.job_lease_secs, s.job_heartbeat_secs, s.job_sweep_secs) == (("inference", "media"), 90, 30, 15)
     assert (s.max_lease_losses, s.max_file_retries) == (3, 2)

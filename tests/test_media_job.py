@@ -31,7 +31,7 @@ from tests.v1 import transcribe, upload
 
 
 class RecognitionOnlyManager(FakeHost):
-    """A model host whose recogniser records the audio it was given: only the
+    """A model pool whose recogniser records the audio it was given: only the
     recognition audio may reach it."""
 
     def __init__(self, fail: BaseException | None = None) -> None:

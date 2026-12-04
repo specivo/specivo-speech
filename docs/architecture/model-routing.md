@@ -61,7 +61,8 @@ mount.
 
 Each inference worker registers in the `workers` table the models it can load: installed,
 licence accepted when the licence asks for it, adapter importable, and listed for the device the
-model's kind loads on. It refreshes this on its heartbeat.
+model's kind loads on, and small enough for its memory budget beside its warm models. It
+refreshes this on its heartbeat.
 
 **Available means every live inference worker has it.** Any inference worker may claim any
 inference job, so a model that only some workers have is not routed to; the API logs a warning

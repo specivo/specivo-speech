@@ -33,6 +33,7 @@ from sqlalchemy import Connection, Select, case, func, insert, literal_column, s
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core import pools
+from specivo_speech.core.pools import MEDIA as MEDIA_POOL
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.notify import wake
 from specivo_speech.store.repos._rows import RowLock, all_rows, changed, identity, locked, one, one_or_none
@@ -480,13 +481,16 @@ def hand_over(
 ) -> HandBack | None:
     """The worker finished its stage; the next one belongs to ``pool``: the job is
     ``queued`` there at once (``cancelled`` instead when a cancel was requested).
-    Counts a hand-over, no attempt and no hand-back. None when the job is no longer ours."""
+    Counts a hand-over, no attempt and no hand-back. None when the job is no longer ours.
+    ``run_after`` becomes now: the job is claimable in the new pool from this moment, so
+    it queues there in hand-over order and affinity's bound counts from here."""
     stmt = (
         update(jobs)
         .where(*_mine(tenant, job_id, worker_id))
         .values(
             pool=pool,
             stage=None,
+            run_after=utcnow(),
             handovers=jobs.c.handovers + 1,
             updated_at=utcnow(),
             **_RELEASED,
@@ -561,8 +565,14 @@ def _claimable(pool: str) -> Select:
     )
 
 
-def _claim_in_pool(conn: Connection, pool: str, worker_id: uuid.UUID, lease_secs: float) -> JobRow | None:
-    candidate = _claimable(pool).with_only_columns(jobs.c.id).with_for_update(skip_locked=True, of=jobs)
+def _claim_in_pool(
+    conn: Connection, pool: str, worker_id: uuid.UUID, lease_secs: float, job_id: uuid.UUID | None = None
+) -> JobRow | None:
+    """Claim the pool's best claimable job, or ``job_id`` when it is still claimable."""
+    candidate = _claimable(pool).with_only_columns(jobs.c.id)
+    if job_id is not None:
+        candidate = candidate.where(jobs.c.id == job_id)
+    candidate = candidate.with_for_update(skip_locked=True, of=jobs)
     stmt = (
         update(jobs)
         .where(jobs.c.id == candidate.scalar_subquery(), jobs.c.status == _QUEUED)
@@ -578,15 +588,85 @@ def _claim_in_pool(conn: Connection, pool: str, worker_id: uuid.UUID, lease_secs
     return one_or_none(conn, stmt, JobRow)
 
 
+@dataclass(frozen=True)
+class Affinity:
+    """What makes a job cheaper for this worker: the models it holds loaded.
+
+    Within the priority of the pool's best job, the claim takes the job whose plan uses
+    the most of ``held`` (its recogniser counts double, each aligner once), the earliest
+    of equals, among the ``window`` best claimable jobs. It never reorders priorities,
+    and it never passes over a job claimable for ``max_skip_secs`` or longer: when the
+    pool's best job has waited that long, it is taken as without affinity, so no job
+    waits more than ``max_skip_secs`` beyond its turn for affinity's sake."""
+
+    held: frozenset[str]
+    max_skip_secs: float
+    window: int = 32
+
+    def score(self, recognizer: str | None, aligners: Any) -> int:
+        found = 2 if recognizer in self.held else 0
+        if isinstance(aligners, dict):
+            found += sum(1 for model_id in set(aligners.values()) if model_id in self.held)
+        return found
+
+
+def _affine_choice(conn: Connection, pool: str, affinity: Affinity) -> uuid.UUID | None:
+    """The job affinity prefers over the pool's best one, or None (take the best)."""
+    recognizer = jobs.c.primary_model_id  # the plan's recogniser
+    aligners = jobs.c.plan[("stages", "alignment", "models")]
+    overdue = jobs.c.run_after <= utc_after(-affinity.max_skip_secs)
+    stmt = (
+        _claimable(pool)
+        .with_only_columns(
+            jobs.c.id, jobs.c.priority, recognizer.label("recognizer"), aligners.label("aligners"), overdue.label("due")
+        )
+        .limit(affinity.window)
+    )
+    rows = conn.execute(stmt).all()
+    if not rows or rows[0].due:
+        return None
+    head = rows[0]
+    best, best_score = None, affinity.score(head.recognizer, head.aligners)
+    for row in rows[1:]:
+        if row.priority != head.priority:
+            break
+        score = affinity.score(row.recognizer, row.aligners)
+        if score > best_score:
+            best, best_score = row.id, score
+    return best
+
+
 @cross_tenant
-def claim_next(conn: Connection, *, pools: Sequence[str], worker_id: uuid.UUID, lease_secs: float) -> JobRow | None:
+def claim_next(
+    conn: Connection,
+    *,
+    pools: Sequence[str],
+    worker_id: uuid.UUID,
+    lease_secs: float,
+    affinity: Affinity | None = None,
+) -> JobRow | None:
     """Take the best claimable job of ``pools`` (see ``_claimable``) in one statement.
 
     ``SKIP LOCKED``: concurrent workers never wait for or take the same row. With
     several pools, each pool's best job is looked at first (one index-ordered read per
     pool, no lock); the pools are then tried best head first, each with its own claim
-    statement, so priority still decides across pools.
+    statement, so priority still decides across pools. With ``affinity`` (an inference
+    worker holding models), a pool other than ``media`` is read once more for a job of
+    the same priority that uses those models (``Affinity``); when another worker took it
+    meanwhile, the pool's best job is claimed instead.
     """
+    order = _pools_best_head_first(conn, pools)
+    if affinity is not None and (not affinity.held or affinity.max_skip_secs <= 0):
+        affinity = None
+    for pool in order:
+        job = _claim_affine(conn, pool, worker_id, lease_secs, affinity) if pool != MEDIA_POOL else None
+        job = job or _claim_in_pool(conn, pool, worker_id, lease_secs)
+        if job is not None:
+            return job
+    return None
+
+
+def _pools_best_head_first(conn: Connection, pools: Sequence[str]) -> list[str]:
     order = list(pools)
     if len(order) > 1:
         heads = []
@@ -595,11 +675,15 @@ def claim_next(conn: Connection, *, pools: Sequence[str], worker_id: uuid.UUID, 
             if head is not None:
                 heads.append((-head.priority, head.run_after, head.id, pool))
         order = [pool for *_, pool in sorted(heads)]
-    for pool in order:
-        job = _claim_in_pool(conn, pool, worker_id, lease_secs)
-        if job is not None:
-            return job
-    return None
+    return order
+
+
+def _claim_affine(
+    conn: Connection, pool: str, worker_id: uuid.UUID, lease_secs: float, affinity: Affinity | None
+) -> JobRow | None:
+    """The job affinity prefers, claimed; None when there is none or it was taken."""
+    chosen = _affine_choice(conn, pool, affinity) if affinity is not None else None
+    return _claim_in_pool(conn, pool, worker_id, lease_secs, chosen) if chosen is not None else None
 
 
 @cross_tenant

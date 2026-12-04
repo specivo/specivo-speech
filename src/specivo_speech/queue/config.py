@@ -35,6 +35,9 @@ class QueueConfig:
     # Wake-ups: LISTEN for new jobs (off behind a transaction pooler); poll interval.
     listen: bool = True
     poll_secs: float = 5
+    # Affinity in the claim (see store.repos.jobs.Affinity); 0 turns it off.
+    affinity_max_skip_secs: float = 120
+    affinity_window: int = 32
 
     @classmethod
     def from_settings(cls, s: QueueSettings) -> QueueConfig:
@@ -52,6 +55,8 @@ class QueueConfig:
             worker_rows_keep_secs=s.worker_rows_keep_days * 86400,
             listen=s.queue_listen,
             poll_secs=s.queue_poll_secs,
+            affinity_max_skip_secs=s.claim_affinity_max_skip_secs,
+            affinity_window=s.claim_affinity_window,
         )
 
     def backoff_for(self, earlier_failures: int, rand: Callable[[], float] = random.random) -> float:

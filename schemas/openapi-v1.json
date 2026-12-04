@@ -6420,7 +6420,7 @@
           "kind": {
             "type": "string",
             "title": "Kind",
-            "description": "`inference`: it has a model host (and by default claims `media` jobs too); `media`: ffmpeg only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`inference`: it has a model pool (and by default claims `media` jobs too); `media`: ffmpeg only. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "inference",
               "media"

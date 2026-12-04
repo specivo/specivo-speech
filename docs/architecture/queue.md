@@ -45,6 +45,17 @@ queued jobs (`pool, priority DESC, run_after, id`) lets PostgreSQL read the head
 order and stop at the first row it can lock, so a claim stays fast however many jobs wait. A
 worker with several pools looks at each pool's head and claims from the best one first.
 
+**Affinity** (from 0.2.0). An inference worker that has models loaded first reads up to
+`CLAIM_AFFINITY_WINDOW` (32) of the pool's best claimable jobs. Among those with the head's
+priority, it claims the one whose plan uses the most of its loaded models (the recogniser counts
+2, each aligner 1), the oldest of equals; when none scores above the head, it takes the head.
+Priorities are never reordered, and once the head has been claimable for
+`CLAIM_AFFINITY_MAX_SKIP_SECS` (120 s) it is taken as without affinity, so no job waits longer
+than that beyond its turn. A job handed over from another pool counts as claimable from the
+hand-over: the hand-over sets its `run_after` to that moment, so it also queues in the new pool
+in hand-over order. If another worker takes the chosen job first, the claim takes the pool's
+best job instead. The `media` pool has no affinity; `0` turns it off.
+
 A suspended tenant's jobs stay `queued` and are not claimed until the tenant is activated.
 
 ## Lease and heartbeat
@@ -142,8 +153,7 @@ timings, never content.
 ## What is not built yet
 
 These are not part of the current release: per-tenant limits on running jobs inside the claim
-(fairness between tenants beyond priorities), a preference for workers that already hold a
-job's model, and separate GPU and CPU pools chosen by the planner. Today there are two pools,
+(fairness between tenants beyond priorities) and separate GPU and CPU pools chosen by the planner. Today there are two pools,
 `media` and `inference`.
 
 ## What's next

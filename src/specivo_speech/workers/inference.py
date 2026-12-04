@@ -33,7 +33,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -43,7 +43,7 @@ from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, TenantBlobs
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import align, recognition_audio
-from specivo_speech.engines.host import Kind
+from specivo_speech.engines.pool import Kind
 from specivo_speech.pipeline import planner
 from specivo_speech.pipeline.chunking import ChunkPlanner, ChunkPolicy
 from specivo_speech.pipeline.drivers import Route
@@ -144,8 +144,10 @@ class StoreJournal:
             return None
 
 
-class ModelHost(Protocol):
-    """The worker's adapters as a plan uses them (``engines.host.ModelHost``)."""
+class ModelPool(Protocol):
+    """The worker's adapters as a plan uses them (``engines.pool.ModelPool``)."""
+
+    def expect(self, model_ids: Iterable[str]) -> None: ...
 
     def adapter(self, kind: Kind, model_id: str | None = None) -> Any: ...
 
@@ -162,54 +164,58 @@ _NOT_RUN: dict[str, NotRun] = {
 }
 
 
-def stages(job_plan: Plan, host: ModelHost, audio: AudioRef, vad: VadOptions) -> list[PlannedStage]:
+def stages(job_plan: Plan, pool: ModelPool, audio: AudioRef, vad: VadOptions) -> list[PlannedStage]:
     """The job's stages: voice activity and the chunk planner, recognition, then
-    alignment, diarization and punctuation as the plan says."""
+    alignment, diarization and punctuation as the plan says. The pool learns the job's
+    models first, so it unloads others before them while the job runs."""
+    pool.expect(job_plan.models())
     model_id = job_plan.recognizer
-    recognizer = host.adapter("recognizer", model_id)
+    recognizer = pool.adapter("recognizer", model_id)
     caps = recognizer.capabilities()
     language = None if job_plan.language == planner.AUTO else job_plan.language
     chunk_policy = ChunkPolicy(max_chunk_ms=caps.max_chunk_ms or DEFAULT_MAX_CHUNK_MS, language=language)
     chunker = ChunkPlanner(chunk_policy, partial(recognition_audio.read_pcm, audio.path))
     vad_id = job_plan.vad.model or ""
     return [
-        PlannedStage(StageName.VAD, routes=(_route(host, "vad", vad_id),), options=vad, then=chunker),
+        PlannedStage(StageName.VAD, routes=(_route(pool, "vad", vad_id),), options=vad, then=chunker),
         PlannedStage(StageName.LANGUAGE_ID, not_run=NotRun(NOT_NEEDED) if language else NotRun(IN_RECOGNITION, "ok")),
         PlannedStage(
             StageName.RECOGNITION,
-            routes=(_route(host, "recognizer", model_id),),
+            routes=(_route(pool, "recognizer", model_id),),
             options=RecognizeOptions(word_timings=job_plan.alignment.mode != "off"),
         ),
-        _alignment(job_plan.alignment, host),
-        _diarization(job_plan.diarization, host),
+        _alignment(job_plan.alignment, pool),
+        _diarization(job_plan.diarization, pool),
         _not_run(StageName.PUNCTUATION, job_plan.punctuation),
     ]
 
 
-def _route(host: ModelHost, kind: Kind, model_id: str) -> Route:
-    return Route(host.adapter(kind, model_id), model_id=model_id, load=partial(host.load, kind, model_id))
+def _route(pool: ModelPool, kind: Kind, model_id: str) -> Route:
+    return Route(pool.adapter(kind, model_id), model_id=model_id, load=partial(pool.load, kind, model_id))
 
 
 def _not_run(stage: StageName, choice: planner.Choice) -> PlannedStage:
     return PlannedStage(stage, not_run=_NOT_RUN.get(choice.status, NotRun(UNAVAILABLE)))
 
 
-def _alignment(choice: planner.Choice, host: ModelHost) -> PlannedStage:
+def _alignment(choice: planner.Choice, pool: ModelPool) -> PlannedStage:
     if choice.status != planner.PLANNED or not choice.models:
         return _not_run(StageName.ALIGNMENT, choice)
     models = dict(choice.models)
     # One model: the record names it; several (the language is detected): the adapter.
     record_id = next(iter(models.values())) if len(models) == 1 else align.MODEL_ID
-    route = Route(host.aligner(models), model_id=record_id, load=partial(host.load, "aligner"))
+    # The aligner of a known language loads before the stage is timed (``preload``).
+    aligner = pool.aligner(models)
+    route = Route(aligner, model_id=record_id, load=aligner.preload)
     return PlannedStage(StageName.ALIGNMENT, routes=(route,), requirement=_requirement(choice.mode))
 
 
-def _diarization(choice: planner.Choice, host: ModelHost) -> PlannedStage:
+def _diarization(choice: planner.Choice, pool: ModelPool) -> PlannedStage:
     if choice.status != planner.PLANNED or not choice.model:
         return _not_run(StageName.DIARIZATION, choice)
     return PlannedStage(
         StageName.DIARIZATION,
-        routes=(_route(host, "diarizer", choice.model),),
+        routes=(_route(pool, "diarizer", choice.model),),
         options=DiarizeOptions(),
         requirement=_requirement(choice.mode),
     )

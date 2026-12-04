@@ -75,7 +75,7 @@ class WorkerStatus(ResponseModel):
 
     id: uuid.UUID
     kind: str = open_string(
-        WORKER_KINDS, "`inference`: it has a model host (and by default claims `media` jobs too); `media`: ffmpeg only."
+        WORKER_KINDS, "`inference`: it has a model pool (and by default claims `media` jobs too); `media`: ffmpeg only."
     )
     pools: list[str] = Field(description="The pools it claims jobs from.")
     state: str = open_string(WORKER_STATES, "What it reported last.")
