@@ -1,5 +1,10 @@
 # The built-in model catalogue (see registry/catalogue.py). Pins: a hub commit or a URL,
 # every file with its size and sha256, checked by `specivo-speech models install`.
+# Licences: `licence.weights` is the SPDX id of the weights' licence (null: not stated).
+# `licence.use` (commercial, non_commercial, unknown) is derived from it: MIT, Apache-2.0,
+# BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
+# other id is unknown. Shipped entries never set `use`; an overlay may. `models install`
+# installs non_commercial and unknown models only with `--accept-licence <id>`.
 
 # Forced aligners (WhisperX's wav2vec2 alignment): word timings for recognisers without
 # their own. One per language; the planner picks the one that covers the job's language.
@@ -20,7 +25,6 @@ models:
       code: BSD-2-Clause
       weights: MIT
       attribution: "wav2vec 2.0 base, LibriSpeech 960h, by Meta AI (fairseq, MIT), torchaudio bundle."
-      commercial_use: "yes"
       terms_url: https://pytorch.org/audio/stable/pipelines.html
     options:
       torchaudio_bundle: WAV2VEC2_ASR_BASE_960H
@@ -46,7 +50,6 @@ models:
       code: BSD-2-Clause
       weights: CC-BY-NC-4.0
       attribution: "VoxPopuli wav2vec 2.0 ASR by Meta AI (CC-BY-NC-4.0), torchaudio bundle."
-      commercial_use: "no"
       terms_url: https://pytorch.org/audio/stable/pipelines.html
     options:
       torchaudio_bundle: VOXPOPULI_ASR_BASE_10K_FR
@@ -72,7 +75,6 @@ models:
       code: BSD-2-Clause
       weights: CC-BY-NC-4.0
       attribution: "VoxPopuli wav2vec 2.0 ASR by Meta AI (CC-BY-NC-4.0), torchaudio bundle."
-      commercial_use: "no"
       terms_url: https://pytorch.org/audio/stable/pipelines.html
     options:
       torchaudio_bundle: VOXPOPULI_ASR_BASE_10K_DE
@@ -98,7 +100,6 @@ models:
       code: BSD-2-Clause
       weights: CC-BY-NC-4.0
       attribution: "VoxPopuli wav2vec 2.0 ASR by Meta AI (CC-BY-NC-4.0), torchaudio bundle."
-      commercial_use: "no"
       terms_url: https://pytorch.org/audio/stable/pipelines.html
     options:
       torchaudio_bundle: VOXPOPULI_ASR_BASE_10K_ES
@@ -124,7 +125,6 @@ models:
       code: BSD-2-Clause
       weights: CC-BY-NC-4.0
       attribution: "VoxPopuli wav2vec 2.0 ASR by Meta AI (CC-BY-NC-4.0), torchaudio bundle."
-      commercial_use: "no"
       terms_url: https://pytorch.org/audio/stable/pipelines.html
     options:
       torchaudio_bundle: VOXPOPULI_ASR_BASE_10K_IT
@@ -149,7 +149,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-arabic on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-arabic
     artifacts:
       - source: huggingface
@@ -185,7 +184,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "softcatala/wav2vec2-large-xlsr-catala on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/softcatala/wav2vec2-large-xlsr-catala
     artifacts:
       - source: huggingface
@@ -224,7 +222,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "comodoro/wav2vec2-xls-r-300m-cs-250 on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/comodoro/wav2vec2-xls-r-300m-cs-250
     artifacts:
       - source: huggingface
@@ -267,9 +264,11 @@ models:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
       - {device: cpu, compute_types: [float32], memory_mb: 2500}
     licence:
-      weights: null
-      attribution: "saattrupdan/wav2vec2-xls-r-300m-ftspeech on the Hugging Face Hub (licence not stated)."
-      commercial_use: "unknown"
+      # The model card names no SPDX licence (`license: other`): use must follow the Danish
+      # Parliament's terms for its broadcasts (ft.dk, "Deling og rettigheder"). A LicenseRef
+      # id: stated, but not classified (unknown use).
+      weights: LicenseRef-ft-dk-terms
+      attribution: "saattrupdan/wav2vec2-xls-r-300m-ftspeech on the Hugging Face Hub (licence: the Danish Parliament's terms, no SPDX id)."
       terms_url: https://huggingface.co/saattrupdan/wav2vec2-xls-r-300m-ftspeech
     artifacts:
       - source: huggingface
@@ -311,7 +310,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-greek on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-greek
     artifacts:
       - source: huggingface
@@ -347,7 +345,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "stefan-it/wav2vec2-large-xlsr-53-basque on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/stefan-it/wav2vec2-large-xlsr-53-basque
     artifacts:
       - source: huggingface
@@ -386,7 +383,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-persian on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-persian
     artifacts:
       - source: huggingface
@@ -422,7 +418,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-finnish on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-finnish
     artifacts:
       - source: huggingface
@@ -461,7 +456,6 @@ models:
     licence:
       weights: null
       attribution: "ifrz/wav2vec2-large-xlsr-galician on the Hugging Face Hub (licence not stated)."
-      commercial_use: "unknown"
       terms_url: https://huggingface.co/ifrz/wav2vec2-large-xlsr-galician
     artifacts:
       - source: huggingface
@@ -500,7 +494,6 @@ models:
     licence:
       weights: null
       attribution: "imvladikon/wav2vec2-xls-r-300m-hebrew on the Hugging Face Hub (licence not stated)."
-      commercial_use: "unknown"
       terms_url: https://huggingface.co/imvladikon/wav2vec2-xls-r-300m-hebrew
     artifacts:
       - source: huggingface
@@ -545,7 +538,6 @@ models:
     licence:
       weights: null
       attribution: "theainerd/Wav2Vec2-large-xlsr-hindi on the Hugging Face Hub (licence not stated)."
-      commercial_use: "unknown"
       terms_url: https://huggingface.co/theainerd/Wav2Vec2-large-xlsr-hindi
     artifacts:
       - source: huggingface
@@ -584,7 +576,6 @@ models:
     licence:
       weights: null
       attribution: "classla/wav2vec2-xls-r-parlaspeech-hr on the Hugging Face Hub (licence not stated)."
-      commercial_use: "unknown"
       terms_url: https://huggingface.co/classla/wav2vec2-xls-r-parlaspeech-hr
     artifacts:
       - source: huggingface
@@ -620,7 +611,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-hungarian on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-hungarian
     artifacts:
       - source: huggingface
@@ -656,7 +646,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-japanese on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-japanese
     artifacts:
       - source: huggingface
@@ -692,7 +681,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "xsway/wav2vec2-large-xlsr-georgian on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/xsway/wav2vec2-large-xlsr-georgian
     artifacts:
       - source: huggingface
@@ -731,7 +719,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "kresnik/wav2vec2-large-xlsr-korean on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/kresnik/wav2vec2-large-xlsr-korean
     artifacts:
       - source: huggingface
@@ -767,7 +754,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jimregan/wav2vec2-large-xlsr-latvian-cv on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jimregan/wav2vec2-large-xlsr-latvian-cv
     artifacts:
       - source: huggingface
@@ -806,7 +792,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "gvs/wav2vec2-large-xlsr-malayalam on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/gvs/wav2vec2-large-xlsr-malayalam
     artifacts:
       - source: huggingface
@@ -845,7 +830,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-dutch on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-dutch
     artifacts:
       - source: huggingface
@@ -884,7 +868,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "NbAiLab/nb-wav2vec2-1b-nynorsk on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/NbAiLab/nb-wav2vec2-1b-nynorsk
     artifacts:
       - source: huggingface
@@ -929,7 +912,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "NbAiLab/nb-wav2vec2-1b-bokmaal-v2 on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/NbAiLab/nb-wav2vec2-1b-bokmaal-v2
     artifacts:
       - source: huggingface
@@ -974,7 +956,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-polish on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-polish
     artifacts:
       - source: huggingface
@@ -1013,7 +994,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-portuguese on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-portuguese
     artifacts:
       - source: huggingface
@@ -1052,7 +1032,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "gigant/romanian-wav2vec2 on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/gigant/romanian-wav2vec2
     artifacts:
       - source: huggingface
@@ -1097,7 +1076,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-russian on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-russian
     artifacts:
       - source: huggingface
@@ -1136,7 +1114,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "comodoro/wav2vec2-xls-r-300m-sk-cv8 on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/comodoro/wav2vec2-xls-r-300m-sk-cv8
     artifacts:
       - source: huggingface
@@ -1178,7 +1155,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "anton-l/wav2vec2-large-xlsr-53-slovenian on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/anton-l/wav2vec2-large-xlsr-53-slovenian
     artifacts:
       - source: huggingface
@@ -1217,7 +1193,6 @@ models:
     licence:
       weights: CC0-1.0
       attribution: "KBLab/wav2vec2-large-voxrex-swedish on the Hugging Face Hub (CC0-1.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/KBLab/wav2vec2-large-voxrex-swedish
     artifacts:
       - source: huggingface
@@ -1256,7 +1231,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "anuragshas/wav2vec2-large-xlsr-53-telugu on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/anuragshas/wav2vec2-large-xlsr-53-telugu
     artifacts:
       - source: huggingface
@@ -1295,7 +1269,6 @@ models:
     licence:
       weights: CC-BY-SA-4.0
       attribution: "airesearch/wav2vec2-large-xlsr-53-th on the Hugging Face Hub (CC-BY-SA-4.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/airesearch/wav2vec2-large-xlsr-53-th
     artifacts:
       - source: huggingface
@@ -1334,7 +1307,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "Khalsuu/filipino-wav2vec2-l-xls-r-300m-official on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/Khalsuu/filipino-wav2vec2-l-xls-r-300m-official
     artifacts:
       - source: huggingface
@@ -1376,7 +1348,6 @@ models:
     licence:
       weights: CC-BY-4.0
       attribution: "mpoyraz/wav2vec2-xls-r-300m-cv7-turkish on the Hugging Face Hub (CC-BY-4.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/mpoyraz/wav2vec2-xls-r-300m-cv7-turkish
     artifacts:
       - source: huggingface
@@ -1418,7 +1389,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "Yehor/wav2vec2-xls-r-300m-uk-with-small-lm on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/Yehor/wav2vec2-xls-r-300m-uk-with-small-lm
     artifacts:
       - source: huggingface
@@ -1463,7 +1433,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "kingabzpro/wav2vec2-large-xls-r-300m-Urdu on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/kingabzpro/wav2vec2-large-xls-r-300m-Urdu
     artifacts:
       - source: huggingface
@@ -1511,7 +1480,6 @@ models:
     licence:
       weights: CC-BY-NC-4.0
       attribution: "nguyenvulebinh/wav2vec2-base-vi-vlsp2020 on the Hugging Face Hub (CC-BY-NC-4.0)."
-      commercial_use: "no"
       terms_url: https://huggingface.co/nguyenvulebinh/wav2vec2-base-vi-vlsp2020
     artifacts:
       - source: huggingface
@@ -1556,7 +1524,6 @@ models:
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn on the Hugging Face Hub (Apache-2.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn
     artifacts:
       - source: huggingface

@@ -17,7 +17,12 @@ class ModelLicence(ResponseModel):
     code: str | None = Field(description="SPDX id of the model's code licence, when known.")
     weights: str | None = Field(description="SPDX id of the weights' licence, when known.")
     attribution: str | None = Field(description="The text a deployment shows when it uses the model.")
-    commercial_use: str = open_string(("yes", "no", "unknown"), "Whether the weights' licence allows it.")
+    use: str = open_string(
+        ("commercial", "non_commercial", "unknown"),
+        "The class of the weights' licence: `commercial` (allows commercial use), `non_commercial` (it does not) "
+        "or `unknown` (no licence stated, or one not classified). `models install` installs `non_commercial` and "
+        "`unknown` models only with an explicit licence acceptance.",
+    )
     terms_url: str | None
 
 

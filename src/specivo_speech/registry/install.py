@@ -12,6 +12,12 @@ directory).
 Downloads go to ``MODELS_DIR/.staging/<id>/`` first; a file already there with the right
 checksum (an interrupted install) is not downloaded again.
 
+Models whose weights' licence is ``non_commercial`` or ``unknown`` (the catalogue's
+``licence.use``) are installed only with ``--accept-licence <id>``, one per model: the
+operator confirms that the licence allows their use. The manifest records the acceptance
+(model id, licence id and class); a model installed without it is not loaded. For a model
+already installed, ``--accept-licence`` records it without downloading again.
+
 Gated models (the catalogue marks them) need the operator to accept the terms on the hub,
 ``--accept-terms <id>`` on the command line, and a hub token in ``HF_TOKEN`` for that one
 command. The token is sent only to the hub, never to the address it redirects to, and is
@@ -40,6 +46,7 @@ from specivo_speech.registry.installed import (
     MANIFEST,
     MANIFEST_VERSION,
     State,
+    acceptance,
     bundled,
     listed_file,
     manifest_path,
@@ -93,6 +100,8 @@ class InstallOptions:
     device: str = "cpu"
     token: str | None = field(default=None, repr=False)
     accept_terms: frozenset[str] = frozenset()
+    # Models whose non-commercial or unknown licence the operator accepted.
+    accept_licence: frozenset[str] = frozenset()
     force: bool = False
     hub_url: str = HUB_URL
     opener: Opener | None = None  # None: ``urlopen``
@@ -168,6 +177,16 @@ def _check_terms(entry: ModelEntry, options: InstallOptions) -> None:
         raise InstallError(f"{entry.id} is gated: set HF_TOKEN (a token of the account that accepted the terms).")
 
 
+def _check_licence(entry: ModelEntry, options: InstallOptions) -> None:
+    if not entry.licence.needs_opt_in or entry.id in options.accept_licence:
+        return
+    read = f"Read the licence at {entry.licence.terms_url}; if" if entry.licence.terms_url else "If"
+    raise InstallError(
+        f"{entry.id}: {entry.licence.refusal()} ({entry.licence.describe()}). {read} it allows your use, "
+        f"install it with --accept-licence {entry.id}."
+    )
+
+
 def _fetch(entry: ModelEntry, files_dir: Path, options: InstallOptions) -> None:
     for artifact in entry.artifacts:
         secret = _secret(artifact, options)
@@ -240,8 +259,31 @@ def _manifest(entry: ModelEntry, files: list[dict], conversion: dict | None) -> 
         "files": files,
         "conversion": conversion,
         "licence": entry.licence.model_dump(mode="json"),
+        "licence_accepted": acceptance(entry) if entry.licence.needs_opt_in else None,
         "installed_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
+
+
+def _record_acceptance(entry: ModelEntry, models_dir: Path) -> None:
+    """Record the licence acceptance in the manifest of a model installed without it:
+    checked again under the install lock, written beside it, then one rename."""
+    with _exclusive(models_dir, entry.id):
+        found = status(entry, models_dir)
+        manifest = read_manifest(models_dir, entry.id)
+        if found.state is not State.UNACCEPTED or manifest is None:
+            raise InstallError(f"{entry.id}: its install changed meanwhile ({found.state}); install it again")
+        manifest["licence"] = entry.licence.model_dump(mode="json")
+        manifest["licence_accepted"] = acceptance(entry)
+        target = manifest_path(models_dir, entry.id)
+        part = target.with_name(target.name + ".part")
+        try:
+            with open(part, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(manifest, indent=1))
+                fh.flush()
+                os.fsync(fh.fileno())
+            part.replace(target)
+        finally:
+            part.unlink(missing_ok=True)
 
 
 def _move_into_place(content: Path, models_dir: Path, model_id: str, staging: Path) -> None:
@@ -298,15 +340,22 @@ def _install_bundled(entry: ModelEntry, options: InstallOptions) -> str:
 
 
 def install(entry: ModelEntry, models_dir: Path, options: InstallOptions) -> str:
-    """Install ``entry`` into ``models_dir``; returns ``present``, ``installed`` or
-    ``bundled``. Raises ``InstallError``."""
+    """Install ``entry`` into ``models_dir``; returns ``present``, ``installed``,
+    ``accepted`` (installed before, the licence acceptance recorded now) or ``bundled``.
+    Raises ``InstallError``."""
     if entry.location != "local":
         raise InstallError(f"{entry.id} runs remotely: there is nothing to install")
-    if bundled(entry):
+    if bundled(entry):  # never an opt-in licence (the catalogue refuses that)
         return _install_bundled(entry, options)
-    if not options.force and status(entry, models_dir).ok:
+    found = status(entry, models_dir).state
+    if not options.force and found is State.INSTALLED:  # an opt-in was recorded then
         _support(entry, options)
         return "present"
+    _check_licence(entry, options)
+    if not options.force and found is State.UNACCEPTED:
+        _record_acceptance(entry, models_dir)
+        _support(entry, options)
+        return "accepted"
     _check_terms(entry, options)
     with _exclusive(models_dir, entry.id):
         _install_files(entry, models_dir, options)
@@ -375,4 +424,7 @@ def verify(entry: ModelEntry, models_dir: Path) -> list[str]:
     if found.state is State.STALE:
         return [found.detail]
     manifest = read_manifest(models_dir, entry.id) or {}
-    return list(_verify_files(entry, models_dir, manifest))
+    problems = list(_verify_files(entry, models_dir, manifest))
+    if found.state is State.UNACCEPTED:  # the files may be fine; it is still not loaded
+        problems.append(found.detail)
+    return problems

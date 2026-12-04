@@ -121,3 +121,116 @@ def test_lookup_and_coverage() -> None:
     with pytest.raises(UnknownModel):
         cat.require("missing")
     assert [e.id for e in cat.subset(["tiny-en", "other"])] == ["tiny-en"]
+
+
+# -- licence classes ----------------------------------------------------------------
+
+NON_COMMERCIAL_SHIPPED = {
+    "voxpopuli-base-10k-fr",
+    "voxpopuli-base-10k-de",
+    "voxpopuli-base-10k-es",
+    "voxpopuli-base-10k-it",
+    "wav2vec2-base-vi-vlsp2020",
+}
+UNKNOWN_SHIPPED = {
+    "wav2vec2-xls-r-300m-ftspeech-da",
+    "wav2vec2-large-xlsr-galician",
+    "wav2vec2-xls-r-300m-hebrew",
+    "wav2vec2-large-xlsr-hindi",
+    "wav2vec2-xls-r-parlaspeech-hr",
+}
+
+
+@pytest.mark.parametrize(
+    ("weights", "use"),
+    [
+        ("MIT", "commercial"),
+        ("Apache-2.0", "commercial"),
+        ("CC-BY-4.0", "commercial"),
+        ("CC-BY-SA-4.0", "commercial"),
+        ("CC0-1.0", "commercial"),
+        ("BSD-3-Clause", "commercial"),
+        ("CC-BY-NC-4.0", "non_commercial"),
+        ("CC-BY-NC-SA-4.0", "non_commercial"),
+        ("CC-BY-NC-ND-4.0", "non_commercial"),
+        ("cc-by-nc-4.0", "non_commercial"),
+        (None, "unknown"),
+        ("other", "unknown"),
+        ("LicenseRef-vendor", "unknown"),
+        ("CC-BY-NCX", "unknown"),
+        ("mit", "commercial"),
+        (" Apache-2.0 ", "commercial"),
+        ("", "unknown"),
+        ("LicenseRef-ft-dk-terms", "unknown"),
+    ],
+)
+def test_the_use_class_is_derived_from_the_licence_id(weights: str | None, use: str) -> None:
+    assert catalogue.licence_use(weights) == use
+    licence = catalogue.Licence.model_validate({"weights": weights})
+    assert licence.use == use and licence.needs_opt_in == (use != "commercial")
+
+
+def test_every_shipped_entry_has_its_class() -> None:
+    cat = catalogue.load()
+    by_use = {e.id: e.licence.use for e in cat}
+    assert {i for i, u in by_use.items() if u == "non_commercial"} == NON_COMMERCIAL_SHIPPED
+    assert {i for i, u in by_use.items() if u == "unknown"} == UNKNOWN_SHIPPED
+    for entry in cat:
+        if entry.licence.use == "commercial":
+            assert entry.licence.weights in catalogue.COMMERCIAL_LICENCES, entry.id
+        assert entry.licence.use == catalogue.licence_use(entry.licence.weights), (
+            f"{entry.id}: a shipped entry states no class of its own; it follows the licence id"
+        )
+
+
+def test_the_shipped_files_set_no_class_by_hand() -> None:
+    import yaml
+
+    root = Path(catalogue.__file__).parent / "models"
+    for path in root.glob("*.yaml"):
+        for item in yaml.safe_load(path.read_text())["models"]:
+            assert not {"use", "commercial_use"} & set(item.get("licence") or {}), f"{path.name}: {item['id']}"
+
+
+def test_models_md_states_the_class_of_every_entry() -> None:
+    text = (Path(__file__).parents[1] / "MODELS.md").read_text()
+    assert "--accept-licence" in text
+    words = {
+        "commercial": "| commercial |",
+        "non_commercial": "| non-commercial (opt-in) |",
+        "unknown": "| unknown (opt-in) |",
+    }
+    for entry in catalogue.load():
+        row = next((line for line in text.splitlines() if line.startswith(f"| `{entry.id}` |")), None)
+        assert row is not None, f"{entry.id} has no row in MODELS.md"
+        assert words[entry.licence.use] in row, f"{entry.id}: MODELS.md shows another class"
+
+
+def test_an_entry_or_overlay_sets_the_class_where_the_id_does_not_tell() -> None:
+    licensed = TINY.replace("    devices:", "    licence: {weights: CC-BY-NC-4.0, use: commercial}\n    devices:", 1)
+    assert _one(licensed).require("tiny-en").licence.use == "commercial", "a licence bought separately"
+    cat = _one(TINY, "models:\n  - id: tiny-en\n    licence: {use: non_commercial}\n")
+    assert (cat.require("tiny-en").licence.weights, cat.require("tiny-en").licence.use) == (None, "non_commercial")
+    with pytest.raises(CatalogueError, match="licence.use"):
+        _one(TINY, "models:\n  - id: tiny-en\n    licence: {use: maybe}\n")
+
+
+def test_an_overlay_that_changes_the_licence_id_changes_the_class() -> None:
+    mit = TINY.replace("    devices:", "    licence: {weights: MIT, attribution: Tiny (MIT)}\n    devices:", 1)
+    assert _one(mit).require("tiny-en").licence.use == "commercial"
+    relicensed = _one(mit, "models:\n  - id: tiny-en\n    licence: {weights: CC-BY-NC-4.0}\n").require("tiny-en")
+    assert (relicensed.licence.use, relicensed.licence.attribution) == ("non_commercial", "Tiny (MIT)")
+    unstated = _one(mit, "models:\n  - id: tiny-en\n    licence: {weights: null}\n").require("tiny-en")
+    assert unstated.licence.use == "unknown"
+    kept = _one(mit, "models:\n  - id: tiny-en\n    licence: {terms_url: https://example.test}\n").require("tiny-en")
+    assert kept.licence.use == "commercial", "an overlay that leaves the id alone keeps the class"
+    overridden = _one(mit, "models:\n  - id: tiny-en\n    licence: {weights: other, use: commercial}\n")
+    assert overridden.require("tiny-en").licence.use == "commercial"
+
+
+def test_a_model_shipped_in_a_package_cannot_need_an_opt_in() -> None:
+    """No install could record the acceptance: the catalogue refuses it (here: an overlay)."""
+    silero = Path(catalogue.__file__).parent / "models" / "silero.yaml"
+    overlay = "models:\n  - id: silero-vad-v6\n    licence: {weights: CC-BY-NC-4.0}\n"
+    with pytest.raises(CatalogueError, match="shipped inside a package cannot"):
+        catalogue.build([("silero.yaml", silero.read_text())], [("overlay.yaml", overlay)])
