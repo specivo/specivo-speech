@@ -182,6 +182,21 @@ class TestUpload:
         assert _blob_files(test_settings) == []
         assert _file_dirs(test_settings) == []
 
+    async def test_an_oversized_body_is_refused_before_it_is_parsed(
+        self, client: AsyncClient, test_settings, monkeypatch
+    ) -> None:
+        from specivo_speech.api.upload_limits import MULTIPART_OVERHEAD
+
+        monkeypatch.setattr(test_settings, "max_upload_bytes", 4)
+        resp = await client.post(
+            "/api/v1/files/upload",
+            files={"file": ("t.mp3", b"a" * (MULTIPART_OVERHEAD + 64), "audio/mpeg")},
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 413
+        assert "Request body exceeds" in resp.json()["detail"]
+        assert _rows(files) == [] and _blob_files(test_settings) == []
+
     async def test_upload_records_a_created_event(self, client: AsyncClient) -> None:
         result = await upload_file(client)
         events = (await client.get(f"/api/v1/files/{result['file_id']}/logs", headers=auth_headers())).json()
@@ -225,6 +240,7 @@ class TestTranscript:
         resp = await client.get(f"/api/v1/files/{job_id}/transcript", headers=auth_headers())
         assert resp.status_code == 200
         assert "application/json" in resp.headers["content-type"]
+        assert int(resp.headers["content-length"]) == len(resp.content)
         assert resp.json()["segments"][0]["words"][1]["w"] == "evening."
 
     async def test_words_false_omits_words(self, client: AsyncClient, test_settings) -> None:
@@ -359,6 +375,32 @@ class TestBlobStore:
             assert resp.status_code == 200
         assert (await client.delete(f"/api/v1/files/{job_id}", headers=auth_headers())).status_code == 204
         assert calls.count("put") == 2 and calls.count("open") >= 3 and calls.count("delete") == 2
+
+    async def test_the_streamed_transcript_is_closed_after_the_response(
+        self, client: AsyncClient, test_settings
+    ) -> None:
+        import io
+
+        from specivo_speech.api.blobs import get_blob_store
+        from specivo_speech.api.main import app
+        from specivo_speech.blob.local import LocalBlobStore
+
+        opened: list[io.BytesIO] = []
+
+        class TrackingStore(LocalBlobStore):
+            def _open(self, key):
+                with super()._open(key) as real:
+                    stream = io.BytesIO(real.read())
+                opened.append(stream)
+                return stream
+
+        store = TrackingStore(test_settings.blob_local_dir)
+        app.dependency_overrides[get_blob_store] = lambda: store
+        job_id = (await upload_file(client))["file_id"]
+        helpers.succeed(helpers.claim(), store, V2)
+        resp = await client.get(f"/api/v1/files/{job_id}/transcript", headers=auth_headers())
+        assert resp.status_code == 200
+        assert len(opened) == 1 and opened[0].closed
 
 
 @pytest.mark.s3

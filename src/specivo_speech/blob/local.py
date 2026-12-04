@@ -5,6 +5,11 @@ A key is a relative path under the root. Writes go to a temporary file in
 renamed into place; a reader never sees a partial blob. ``.tmp`` cannot collide with a
 key (a key segment never starts with "."), and the listing of ``t/`` never sees it.
 Deleting a blob also removes the directories it leaves empty (``files/<id>/``, ...).
+Each write is flushed to disk (file and directory) before ``put`` returns.
+
+Blob files are created with mode 0600 (``tempfile.mkstemp``): every process that shares
+the directory (the API and the daemons) must run as the same user. The images use uid
+10005 for all processes.
 
 This module is the only code of the service that touches blob files on disk.
 """
@@ -14,7 +19,7 @@ from __future__ import annotations
 import os
 import stat
 import tempfile
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +31,14 @@ from specivo_speech.blob.base import CHUNK, BlobInfo, BlobNotFound, BlobStore, M
 _TMP = ".tmp"
 # A concurrent delete may remove the target's directory between mkdir and rename.
 _RENAME_TRIES = 3
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _info(key: str, st: os.stat_result) -> BlobInfo:
@@ -71,6 +84,7 @@ class LocalBlobStore(BlobStore):
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
                 os.replace(partial, target)
+                _fsync_dir(target.parent)  # the rename itself survives a power loss
                 return
             except FileNotFoundError:
                 if attempt == _RENAME_TRIES - 1 or not partial.exists():
@@ -92,7 +106,7 @@ class LocalBlobStore(BlobStore):
         return _info(key, st) if stat.S_ISREG(st.st_mode) else None
 
     @contextmanager
-    def materialise(self, key: str) -> Generator[Path]:
+    def materialise(self, key: str, check: Callable[[], object] | None = None) -> Generator[Path]:
         """The blob's own file: no copy is needed on a local disk."""
         keys.validate(key)
         path = self._path(key)
@@ -155,7 +169,7 @@ class LocalBlobStore(BlobStore):
 
     # -- incomplete writes ------------------------------------------------------
 
-    def _sweep_incomplete(self, older_than: datetime) -> int:
+    def _sweep_incomplete(self, older_than: datetime, limit: int) -> int:
         cutoff = older_than.timestamp()
         removed = 0
         try:
@@ -163,6 +177,8 @@ class LocalBlobStore(BlobStore):
         except FileNotFoundError:
             return 0
         for entry in entries:
+            if removed >= limit:
+                break
             try:
                 if entry.is_file(follow_symlinks=False) and entry.stat().st_mtime < cutoff:
                     os.unlink(entry.path)

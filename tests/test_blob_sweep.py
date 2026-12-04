@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from specivo_speech.blob import keys
-from specivo_speech.blob.base import BlobStore
-from specivo_speech.blob.sweep import BlobSweeper
+from specivo_speech.blob.base import BlobNotFound, BlobStore
+from specivo_speech.blob.sweep import BlobSweeper, SweepLoop
 from specivo_speech.core.ids import new_id
-from specivo_speech.queue.recovery import Periodic
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, jobs
 from tests import helpers
@@ -133,21 +133,34 @@ def test_row_checks_are_bounded_and_continue(north: Tenant, blob_store: BlobStor
     assert [m[1] for m in first.missing + second.missing] == missing
 
 
-def test_one_failing_delete_does_not_stop_the_others(
-    north: Tenant, blob_store: BlobStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    stuck, *others = sorted(_orphan(north, blob_store) for _ in range(3))
+def test_a_store_error_ends_the_run(north: Tenant, blob_store: BlobStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    first, stuck, last = sorted(_orphan(north, blob_store) for _ in range(3))
     real = type(blob_store)._delete
 
     def delete(self, key: str) -> None:
         if key == stuck:
-            raise OSError("permission denied")
+            raise OSError("store unreachable")
         real(self, key)
 
     monkeypatch.setattr(type(blob_store), "_delete", delete)
     report = _sweeper(blob_store).run_once()
-    assert (report.orphans_deleted, report.errors) == (2, 1)
-    assert _keys(blob_store) == {stuck}
+    assert (report.orphans_deleted, report.errors, report.ended) == (1, 1, "store error")
+    assert _keys(blob_store) == {stuck, last}
+    assert report.rows_checked == 0  # nothing after the error
+
+
+def test_a_blob_already_gone_is_not_an_error(
+    north: Tenant, blob_store: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for _ in range(2):
+        _orphan(north, blob_store)
+
+    def delete(self, key: str) -> None:
+        raise BlobNotFound(key)
+
+    monkeypatch.setattr(type(blob_store), "_delete", delete)
+    report = _sweeper(blob_store).run_once()
+    assert (report.errors, report.ended) == (0, None)
 
 
 def test_every_tenant_is_swept_in_its_own_scope(north: Tenant, south: Tenant, blob_store: BlobStore) -> None:
@@ -186,29 +199,139 @@ def test_a_database_error_skips_the_run_without_deleting(
     assert blob_store.exists(orphan)
 
 
-# --- the housekeeping loop's periodic tasks ------------------------------------------------
+def test_incomplete_writes_are_bounded_by_the_batch(blob_store: BlobStore, db) -> None:
+    from tests.test_blob_contract import _start_incomplete_write
+
+    for _ in range(3):
+        _start_incomplete_write(blob_store)
+    sweeper = _sweeper(blob_store, batch=2)
+    assert [sweeper.run_once().incomplete_removed for _ in range(3)] == [2, 1, 0]
 
 
-def test_a_periodic_task_runs_on_its_interval_and_survives_errors() -> None:
-    runs: list[float] = []
+def test_a_key_outside_the_layout_warns_once(
+    north: Tenant, blob_store: BlobStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from specivo_speech.blob import sweep
 
-    def task() -> None:
-        runs.append(1)
-        raise RuntimeError("store unreachable")
+    monkeypatch.setattr(sweep, "_warned_unknown", False)
+    for name in ("misc/a", "misc/b"):
+        blob_store.put_bytes(f"{keys.tenant_prefix(north.context)}{name}", b"x")
+    with caplog.at_level("DEBUG", logger="daemon.blob_sweep"):
+        assert _sweeper(blob_store).run_once().unknown == 2
+        _sweeper(blob_store).run_once()
+    levels = [r.levelname for r in caplog.records if "outside the layout" in r.getMessage()]
+    assert levels == ["WARNING", "DEBUG", "DEBUG", "DEBUG"]
 
-    periodic = Periodic("blob sweep", every_secs=10, run=task, first_after_secs=5)
-    periodic.start(now=100)
-    for now in (101, 105, 106, 114, 115):
-        periodic.run_if_due(now)
-    assert len(runs) == 2  # at 105 and 115
+
+# --- limits of a run ---------------------------------------------------------------------------
 
 
-def test_the_daemon_schedules_the_sweep_unless_it_is_off(tmp_path) -> None:
+class _Ticks:
+    """A clock past the grace period that moves one second per reading."""
+
+    def __init__(self) -> None:
+        self.now = _later()
+
+    def __call__(self) -> datetime:
+        self.now += timedelta(seconds=1)
+        return self.now
+
+
+def test_the_time_budget_ends_a_run(north: Tenant, blob_store: BlobStore) -> None:
+    for _ in range(5):
+        _orphan(north, blob_store)
+    sweeper = BlobSweeper(blob_store, grace_secs=GRACE, batch=100, max_secs=6, clock=_Ticks())
+    report = sweeper.run_once()
+    assert report.ended == "budget"
+    assert 0 < report.orphans_deleted < 5
+    assert sweeper.run_once().orphans_deleted > 0  # the next run goes on
+
+
+def test_a_stop_ends_a_run_between_items(north: Tenant, blob_store: BlobStore) -> None:
+    import threading
+
+    _orphan(north, blob_store)
+    stop = threading.Event()
+    stop.set()
+    report = _sweeper(blob_store).run_once(stop)
+    assert (report.ended, report.orphans_deleted) == ("stopped", 0)
+
+
+# --- the sweep thread ----------------------------------------------------------------------------
+
+
+class _SlowStore:
+    """Wraps a store; ``list`` blocks until released, as a stalled endpoint would."""
+
+    def __init__(self, store: BlobStore) -> None:
+        import threading
+
+        self._store = store
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def __getattr__(self, name: str):
+        return getattr(self._store, name)
+
+    def sweep_incomplete(self, older_than, limit):
+        return 0
+
+    def list(self, prefix, *, start_after=None):
+        self.entered.set()
+        self.release.wait(10)
+        return self._store.list(prefix, start_after=start_after)
+
+
+def test_lease_recovery_runs_while_a_sweep_is_stuck(north: Tenant, blob_store: BlobStore) -> None:
+    from specivo_speech.queue import recovery
+    from specivo_speech.queue.config import QueueConfig
+
+    slow = _SlowStore(blob_store)
+    loop = SweepLoop(_sweeper(slow), every_secs=3600).start()  # ty: ignore[invalid-argument-type]
+    keeper = recovery.Housekeeper(QueueConfig(sweep_secs=0.05)).start()
+    try:
+        assert slow.entered.wait(5)
+        before = keeper.sweeps
+        deadline = time.monotonic() + 5
+        while keeper.sweeps < before + 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert keeper.sweeps >= before + 3
+    finally:
+        keeper.stop()
+        slow.release.set()
+        assert loop.stop(5)
+    assert loop.runs == 1
+
+
+def test_a_second_daemon_skips_the_interval(north: Tenant, blob_store: BlobStore) -> None:
+    orphan = _orphan(north, blob_store)
+    first, second = SweepLoop(_sweeper(blob_store), 3600), SweepLoop(_sweeper(blob_store), 3600)
+    assert first.lock.try_hold()
+    try:
+        assert second.run_now() is None
+        assert (second.runs, second.skipped) == (0, 1)
+        assert blob_store.exists(orphan)
+    finally:
+        first.lock.release()
+    report = second.run_now()
+    assert report is not None and report.orphans_deleted == 1
+    assert not second.lock.held  # released after the run
+    assert first.lock.try_hold()  # and free for the others
+    first.lock.release()
+
+
+def test_stop_ends_the_thread_before_its_first_run(blob_store: BlobStore) -> None:
+    loop = SweepLoop(_sweeper(blob_store), every_secs=3600, first_after_secs=3600).start()
+    assert loop.stop(5)
+    assert loop.runs == 0
+
+
+def test_the_daemon_builds_the_sweep_unless_it_is_off(tmp_path) -> None:
     from specivo_speech.blob.local import LocalBlobStore
     from specivo_speech.core.settings import DaemonSettings
-    from specivo_speech.workers.daemon_main import _housekeeping_tasks
+    from specivo_speech.workers.daemon_main import _blob_sweep
 
     store = LocalBlobStore(tmp_path)
-    (task,) = _housekeeping_tasks(DaemonSettings(BLOB_SWEEP_SECS=600), store)
-    assert (task.name, task.every_secs, task.first_after_secs) == ("blob sweep", 600, 60)
-    assert _housekeeping_tasks(DaemonSettings(BLOB_SWEEP_SECS=0), store) == []
+    loop = _blob_sweep(DaemonSettings(BLOB_SWEEP_SECS=600, BLOB_SWEEP_MAX_SECS=30), store)
+    assert (loop.every_secs, loop.first_after_secs, loop.sweeper.max_secs) == (600, 60, 30)
+    assert _blob_sweep(DaemonSettings(BLOB_SWEEP_SECS=0), store) is None

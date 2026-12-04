@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import tempfile
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +19,7 @@ import httpx
 import pytest
 
 from specivo_speech.blob import keys
-from specivo_speech.blob.base import BlobNotFound, BlobStore, TooLarge
+from specivo_speech.blob.base import CHUNK, BlobNotFound, BlobStore, TooLarge
 from specivo_speech.blob.local import LocalBlobStore
 from specivo_speech.blob.s3 import S3BlobStore
 from specivo_speech.core.tenant import TenantContext
@@ -52,7 +54,7 @@ class CountingSource(io.RawIOBase):
 
 def _incomplete(store: BlobStore) -> int:
     """Writes left unfinished: .tmp files (local), open multipart uploads (S3)."""
-    return store.sweep_incomplete(datetime.now(UTC) + timedelta(days=1))
+    return store.sweep_incomplete(datetime.now(UTC) + timedelta(days=1), 1000)
 
 
 # --- put and read ---------------------------------------------------------------------------
@@ -268,9 +270,28 @@ def test_materialise_of_a_missing_blob(blob_store: BlobStore) -> None:
 
 def test_only_old_incomplete_writes_are_removed(blob_store: BlobStore) -> None:
     _start_incomplete_write(blob_store)
-    assert blob_store.sweep_incomplete(datetime.now(UTC) - timedelta(hours=1)) == 0
-    assert blob_store.sweep_incomplete(datetime.now(UTC) + timedelta(hours=1)) == 1
-    assert blob_store.sweep_incomplete(datetime.now(UTC) + timedelta(hours=1)) == 0
+    assert blob_store.sweep_incomplete(datetime.now(UTC) - timedelta(hours=1), 10) == 0
+    assert blob_store.sweep_incomplete(datetime.now(UTC) + timedelta(hours=1), 10) == 1
+    assert blob_store.sweep_incomplete(datetime.now(UTC) + timedelta(hours=1), 10) == 0
+
+
+def test_incomplete_writes_are_removed_up_to_the_limit(blob_store: BlobStore) -> None:
+    for _ in range(3):
+        _start_incomplete_write(blob_store)
+    later = datetime.now(UTC) + timedelta(hours=1)
+    assert [blob_store.sweep_incomplete(later, 2) for _ in range(3)] == [2, 1, 0]
+
+
+@pytest.mark.s3
+def test_s3_incomplete_uploads_outside_the_layout_are_left_alone(s3_client, tmp_path: Path) -> None:
+    from tests.conftest import make_s3_store
+
+    store = make_s3_store(s3_client, tmp_path)
+    other = s3_client.create_multipart_upload(Bucket=store.bucket, Key=f"{store.prefix}backup/archive.tar")
+    try:
+        assert store.sweep_incomplete(datetime.now(UTC) + timedelta(hours=1), 10) == 0
+    finally:
+        s3_client.abort_multipart_upload(Bucket=store.bucket, Key=other["Key"], UploadId=other["UploadId"])
 
 
 def _start_incomplete_write(store: BlobStore) -> None:
@@ -278,7 +299,9 @@ def _start_incomplete_write(store: BlobStore) -> None:
     if isinstance(store, LocalBlobStore):
         tmp = store.root / ".tmp"
         tmp.mkdir(parents=True, exist_ok=True)
-        (tmp / "put-crashed.part").write_bytes(b"half")
+        handle, _ = tempfile.mkstemp(dir=tmp, prefix="put-crashed-", suffix=".part")
+        os.write(handle, b"half")
+        os.close(handle)
     else:
         assert isinstance(store, S3BlobStore)
         store.client.create_multipart_upload(Bucket=store.bucket, Key=store.prefix + _key())
@@ -293,3 +316,44 @@ def test_presigned_reads(blob_store: BlobStore) -> None:
         return
     assert url is not None
     assert httpx.get(url).content == b"spoken words"
+
+
+def test_presigned_reads_last_at_most_15_minutes(blob_store: BlobStore) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    url = blob_store.presign_get(_key(), 86400)
+    if blob_store.kind == "local":
+        assert url is None
+        return
+    assert url is not None
+    assert parse_qs(urlparse(url).query)["X-Amz-Expires"] == ["900"]
+
+
+def test_materialise_stops_between_chunks(blob_store: BlobStore) -> None:
+    key = _key()
+    blob_store.put_bytes(key, b"a" * (3 * CHUNK))
+    calls: list[int] = []
+
+    def check() -> None:
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("stop requested")
+
+    if blob_store.kind == "local":
+        with blob_store.materialise(key, check):
+            pass  # the blob's own file: nothing to copy, nothing to stop
+        return
+    with pytest.raises(RuntimeError), blob_store.materialise(key, check):
+        raise AssertionError("the block must not run")
+    assert len(calls) == 2
+    assert blob_store.scratch_dir is not None
+    assert list(blob_store.scratch_dir.iterdir()) == []
+
+
+def test_metered_read_without_a_size_reads_to_the_end() -> None:
+    from specivo_speech.blob.base import Metered
+
+    metered = Metered(io.BytesIO(b"a" * (2 * CHUNK + 5)), max_bytes=None)
+    assert len(metered.read()) == 2 * CHUNK + 5
+    assert metered.read() == b""
+    assert metered.stored().size == 2 * CHUNK + 5

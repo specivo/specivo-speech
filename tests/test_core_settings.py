@@ -74,6 +74,9 @@ _DIR_VARS = (
     "BLOB_SWEEP_SECS",
     "BLOB_ORPHAN_GRACE_SECS",
     "BLOB_SWEEP_BATCH",
+    "BLOB_SWEEP_MAX_SECS",
+    "MAX_CONCURRENT_UPLOADS",
+    "BLOB_IO_THREADS",
     "UPLOADS_DIR",
     "TRANSCRIPTS_DIR",
 )
@@ -355,6 +358,26 @@ def test_api_and_daemon_read_the_same_blob_variables(clean_env: pytest.MonkeyPat
     clean_env.setenv("BLOB_LOCAL_DIR", "/srv/speech/blobs")
     for settings in (Settings(), DaemonSettings()):
         assert settings.blob_local_dir == settings.disk_path() == "/srv/speech/blobs"
+        assert settings.blob_sweep_max_secs == 300
+
+
+def test_api_blob_io_settings(clean_env: pytest.MonkeyPatch) -> None:
+    settings = Settings()
+    assert (settings.max_concurrent_uploads, settings.blob_io_threads) == (8, 16)
+    clean_env.setenv("MAX_CONCURRENT_UPLOADS", "0")
+    with pytest.raises(ValueError, match="MAX_CONCURRENT_UPLOADS"):
+        Settings()
+
+
+def test_the_scratch_base(clean_env: pytest.MonkeyPatch) -> None:
+    import tempfile
+
+    assert DaemonSettings().scratch_base().startswith(tempfile.gettempdir())
+    clean_env.setenv("SCRATCH_DIR", "/srv/speech/scratch")
+    clean_env.setenv("BLOB_STORE", "s3")
+    clean_env.setenv("S3_BUCKET", "speech-blobs")
+    settings = DaemonSettings()
+    assert settings.scratch_base() == settings.disk_path() == "/srv/speech/scratch"
 
 
 def test_the_old_directory_variables_are_not_read(clean_env: pytest.MonkeyPatch) -> None:
@@ -387,7 +410,8 @@ def test_s3_settings(clean_env: pytest.MonkeyPatch) -> None:
         ({"S3_KEY_PREFIX": "../speech/"}, "S3_KEY_PREFIX"),
         ({"S3_PART_SIZE_MB": "4"}, "S3_PART_SIZE_MB"),
         ({"BLOB_STORE": "nfs"}, "BLOB_STORE"),
-        ({"BLOB_ORPHAN_GRACE_SECS": "10"}, "BLOB_ORPHAN_GRACE_SECS"),
+        ({"BLOB_ORPHAN_GRACE_SECS": "3599"}, "BLOB_ORPHAN_GRACE_SECS"),
+        ({"BLOB_SWEEP_MAX_SECS": "0"}, "BLOB_SWEEP_MAX_SECS"),
     ],
 )
 def test_bad_blob_settings_are_refused(clean_env: pytest.MonkeyPatch, env: dict[str, str], message: str) -> None:

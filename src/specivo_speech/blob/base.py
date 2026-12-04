@@ -4,9 +4,9 @@ A blob is the bytes behind a key of ``blob.keys``. The database row that names a
 is the truth: a blob is stored before its row is committed, and a blob without a row
 is an orphan that the sweep (``blob.sweep``) removes after a grace period.
 
-The interface is synchronous. Workers call it directly; the API runs each call in a
-worker thread (``asyncio.to_thread``), so no file or network I/O happens on the event
-loop. One implementation serves both, and boto3, the S3 client, is synchronous anyway.
+The interface is synchronous. Workers call it directly; the API runs each call in its
+blob I/O threads (``api.blobs.blob_io``), so no file or network I/O happens on the
+event loop. One implementation serves both, and boto3, the S3 client, is synchronous anyway.
 
 Every public method checks its key (``keys.validate``) before an implementation sees
 it. Implementations provide the ``_``-prefixed methods.
@@ -27,10 +27,10 @@ from __future__ import annotations
 
 import hashlib
 import io
-import shutil
+import sys
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -41,6 +41,8 @@ from specivo_speech.blob import keys
 from specivo_speech.core.tenant import TenantContext
 
 CHUNK = 1024 * 1024
+# The longest a presigned URL is valid; longer requests are cut to it.
+MAX_PRESIGN_SECS = 900
 
 
 class BlobError(Exception):
@@ -87,7 +89,9 @@ class Metered(io.RawIOBase):
         return True
 
     def read(self, size: int = -1) -> bytes:
-        data = self._source.read(size if size is not None and size >= 0 else CHUNK)
+        if size is None or size < 0:
+            return self.read_full(sys.maxsize)  # to the end, chunk by chunk
+        data = self._source.read(size)
         if not data:
             return b""
         self.size += len(data)
@@ -165,28 +169,32 @@ class BlobStore(ABC):
             count += 1
         return count
 
-    def sweep_incomplete(self, older_than: datetime) -> int:
-        """Remove writes that never completed (a crash during ``put``) started before
-        ``older_than``; returns how many."""
-        return self._sweep_incomplete(older_than)
+    def sweep_incomplete(self, older_than: datetime, limit: int) -> int:
+        """Remove at most ``limit`` writes that never completed (a crash during ``put``)
+        and started before ``older_than``; returns how many."""
+        return self._sweep_incomplete(older_than, limit)
 
     def presign_get(self, key: str, ttl_secs: int) -> str | None:
-        """A URL that reads the blob without credentials for ``ttl_secs``, or None when
-        the store cannot make one (local)."""
+        """A URL that reads the blob without credentials for ``ttl_secs`` (at most
+        ``MAX_PRESIGN_SECS``), or None when the store cannot make one (local)."""
         keys.validate(key)
         return None
 
     @contextmanager
-    def materialise(self, key: str) -> Generator[Path]:
+    def materialise(self, key: str, check: Callable[[], object] | None = None) -> Generator[Path]:
         """The blob as a local file for tools that need a path (ffmpeg, the engines),
         for the duration of the ``with`` block. A copy in ``scratch_dir`` is removed on
-        every way out of the block. Do not write to the file."""
+        every way out of the block. ``check`` runs between chunks of the copy and may
+        raise to stop it (a shutdown, a lost lease). Do not write to the file."""
         keys.validate(key)
         handle = tempfile.NamedTemporaryFile(dir=self.scratch_dir, prefix="blob-", suffix=".tmp", delete=False)
         copy = Path(handle.name)
         try:
             with handle, self.open(key) as source:
-                shutil.copyfileobj(source, handle, CHUNK)
+                while chunk := source.read(CHUNK):
+                    handle.write(chunk)
+                    if check is not None:
+                        check()
             yield copy
         finally:
             copy.unlink(missing_ok=True)
@@ -213,7 +221,7 @@ class BlobStore(ABC):
     def _list(self, prefix: str, start_after: str | None) -> Iterator[BlobInfo]: ...
 
     @abstractmethod
-    def _sweep_incomplete(self, older_than: datetime) -> int: ...
+    def _sweep_incomplete(self, older_than: datetime, limit: int) -> int: ...
 
 
 class TenantBlobs:
@@ -252,8 +260,8 @@ class TenantBlobs:
     def presign_get(self, key: str, ttl_secs: int) -> str | None:
         return self.store.presign_get(self._own(key), ttl_secs)
 
-    def materialise(self, key: str) -> AbstractContextManager[Path]:
-        return self.store.materialise(self._own(key))
+    def materialise(self, key: str, check: Callable[[], object] | None = None) -> AbstractContextManager[Path]:
+        return self.store.materialise(self._own(key), check)
 
     def delete_all(self) -> int:
         """Every blob of the tenant (a tenant purge)."""

@@ -27,7 +27,8 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from specivo_speech.blob.base import BlobInfo, BlobNotFound, BlobStore, Metered, StoredBlob
+from specivo_speech.blob import keys
+from specivo_speech.blob.base import MAX_PRESIGN_SECS, BlobInfo, BlobNotFound, BlobStore, Metered, StoredBlob
 
 MIB = 1024 * 1024
 # S3's smallest part (all but the last) and its largest part count.
@@ -173,8 +174,9 @@ class S3BlobStore(BlobStore):
 
     def presign_get(self, key: str, ttl_secs: int) -> str | None:
         super().presign_get(key, ttl_secs)  # checks the key
+        expires = max(1, min(int(ttl_secs), MAX_PRESIGN_SECS))
         return self.client.generate_presigned_url(
-            "get_object", Params={"Bucket": self.bucket, "Key": self._k(key)}, ExpiresIn=ttl_secs
+            "get_object", Params={"Bucket": self.bucket, "Key": self._k(key)}, ExpiresIn=expires
         )
 
     # -- delete and list -----------------------------------------------------------
@@ -190,11 +192,15 @@ class S3BlobStore(BlobStore):
             for obj in page.get("Contents", []):
                 yield BlobInfo(key=obj["Key"][len(self.prefix) :], size=int(obj["Size"]), modified=obj["LastModified"])
 
-    def _sweep_incomplete(self, older_than: datetime) -> int:
+    def _sweep_incomplete(self, older_than: datetime, limit: int) -> int:
+        """Only uploads under the service's own keys (``<prefix>t/``): never anything
+        else in the bucket."""
         aborted = 0
-        args = {"Bucket": self.bucket, "Prefix": self.prefix}
+        args = {"Bucket": self.bucket, "Prefix": self._k(keys.ROOT)}
         for page in self.client.get_paginator("list_multipart_uploads").paginate(**args):
             for upload in page.get("Uploads", []):
+                if aborted >= limit:
+                    return aborted
                 if upload["Initiated"] < older_than:
                     self.client.abort_multipart_upload(
                         Bucket=self.bucket, Key=upload["Key"], UploadId=upload["UploadId"]

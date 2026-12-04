@@ -7,16 +7,17 @@ in the path is the transcription job's id. Replaced by the ``/v1`` API.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from typing import Annotated, BinaryIO
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from specivo_speech.api import legacy_files
 from specivo_speech.api.auth import Principal, require_read_batch
-from specivo_speech.api.blobs import Blobs
+from specivo_speech.api.blobs import Blobs, blob_io
 from specivo_speech.api.schemas import FileResponse, FileUploadResponse, JobEventResponse
 from specivo_speech.blob.base import CHUNK, TooLarge
 from specivo_speech.core.settings import Settings, get_settings
@@ -126,15 +127,21 @@ async def get_transcript(
         raise _not_found()
     headers = {"Content-Disposition": f'attachment; filename="{file_id}.{body.extension}"'}
     if body.stream is not None:
-        # A sync iterator: Starlette reads it in its thread pool, off the event loop.
-        return StreamingResponse(_chunks(body.stream), media_type=body.media_type, headers=headers)
+        if body.size is not None:
+            headers["Content-Length"] = str(body.size)
+        # Closed after the response, also when the client goes away early.
+        return StreamingResponse(
+            _chunks(body.stream),
+            media_type=body.media_type,
+            headers=headers,
+            background=BackgroundTask(body.stream.close),
+        )
     return Response(content=body.content, media_type=body.media_type, headers=headers)
 
 
-def _chunks(stream: BinaryIO) -> Iterator[bytes]:
-    with stream:
-        while chunk := stream.read(CHUNK):
-            yield chunk
+async def _chunks(stream: BinaryIO) -> AsyncIterator[bytes]:
+    while chunk := await blob_io(stream.read, CHUNK):
+        yield chunk
 
 
 @router.get("/{file_id}/logs", response_model=list[JobEventResponse])

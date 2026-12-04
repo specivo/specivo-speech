@@ -69,11 +69,12 @@ def _input(conn: Connection, tenant: TenantContext, job: JobRow) -> FileRow:
 
 
 @contextmanager
-def _source(blobs: TenantBlobs, file: FileRow) -> Generator[Path]:
+def _source(blobs: TenantBlobs, file: FileRow, stop: StopSignal) -> Generator[Path]:
     """The input as a local file for ffprobe and the engines (a copy from object
-    storage, removed when the block ends; the blob's own file on a local store)."""
+    storage in the daemon's scratch directory, removed when the block ends; the blob's
+    own file on a local store). A stop request ends the copy between chunks."""
     try:
-        with blobs.materialise(file.blob_key or "") as path:
+        with blobs.materialise(file.blob_key or "", stop.check) as path:
             yield path
     except BlobNotFound as exc:
         raise SourceMissing(f"source content is missing for file {file.id}") from exc
@@ -168,7 +169,7 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
     blobs = store.for_tenant(tenant)
     with begin(tenant) as conn:
         file = _input(conn, tenant, job)
-    with _source(blobs, file) as source:
+    with _source(blobs, file, stop) as source:
         outcome = _recognise(job, manager, worker_id, source, stop)
     # Finishing: a shutdown lets it store the result (with a bounded extra grace); a
     # lost lease stops it here, before anything is written.

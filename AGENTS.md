@@ -61,13 +61,19 @@ Rules:
 - **Blobs:** uploads and transcripts live in the blob store (`blob/`), never in paths
   the code builds. `blob/keys.py` is the only place keys are made (`t/<tenant_id>/...`,
   ids only, never a client file name). The interface is synchronous; the API calls it
-  only through `asyncio.to_thread` (also for parsing or rendering a stored transcript),
-  never on the event loop. The API and the workers use `store.for_tenant(tenant)`,
-  which refuses keys of another tenant; only the sweep lists across tenants. A blob is
-  stored before its row is committed; the row is the truth, and the sweep
-  (`blob/sweep.py`, in the daemon's housekeeping loop) deletes blobs without a row
-  after `BLOB_ORPHAN_GRACE_SECS`. A worker that needs a file for ffmpeg or an engine
-  uses `materialise(key)` (a scratch copy for S3, removed on every way out). Only
+  only through `api.blobs.blob_io` (a thread pool of its own, `BLOB_IO_THREADS`; also
+  for parsing or rendering a stored transcript), never on the event loop or in the
+  default pool. Upload requests pass `api/upload_limits.py` (size before the body is
+  read, `MAX_CONCURRENT_UPLOADS`). The API and the workers use
+  `store.for_tenant(tenant)`, which refuses keys of another tenant; only the sweep
+  lists across tenants. A blob is stored before its row is committed; the row is the
+  truth, and the sweep (`blob/sweep.py`, a daemon thread of its own, never in the lease
+  recovery loop; one daemon per interval by an advisory lock; bounded in items and
+  time) deletes blobs without a row after `BLOB_ORPHAN_GRACE_SECS`. A worker that needs
+  a file for ffmpeg or an engine uses `materialise(key, stop.check)`: a copy for S3 in
+  the daemon's own `<SCRATCH_DIR>/<worker id>/`, removed on every way out of the
+  block; a daemon killed meanwhile leaves it, and the next daemon start removes the
+  directories of workers that no longer run (`blob/scratch.py`). Only
   `blob/local.py` touches blob files on disk and only `blob/s3.py` imports boto3 (the
   optional extra `s3`, installed in every image). Both stores pass the same contract
   tests (`tests/test_blob_contract.py`).

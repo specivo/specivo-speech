@@ -7,7 +7,6 @@ found", the same as an unknown id. The ``/v1`` API replaces this module.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import uuid
@@ -18,6 +17,7 @@ from fastapi import UploadFile
 from sqlalchemy import Connection
 
 from specivo_speech.api.auth import Principal
+from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.schemas import FileResponse, FileUploadResponse, JobError, JobEventResponse
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
@@ -119,7 +119,7 @@ async def upload(
 ) -> FileUploadResponse:
     """Store the upload (content first, rows second), then queue its transcription.
 
-    The content streams into the blob store in a worker thread, with its size limit
+    The content streams into the blob store in a blob I/O thread, with its size limit
     (``blob.base.TooLarge``, 413) and checksum; the store leaves nothing behind on an
     error. Raises ``InvalidRequest`` when the resolved request cannot run.
     """
@@ -128,7 +128,7 @@ async def upload(
     file_id = new_id()
     key = blob_keys.file_content(tenant, file_id)
     # Starlette spooled the upload (memory, then a temporary file) and rewound it.
-    blob = await asyncio.to_thread(blobs.put, key, upload_file.file, max_bytes=settings.max_upload_bytes)
+    blob = await blob_io(blobs.put, key, upload_file.file, max_bytes=settings.max_upload_bytes)
     try:
         async with abegin(tenant) as conn:
             job = await conn.run_sync(
@@ -150,7 +150,7 @@ async def upload(
             # The rows may exist: keep the content they would point to.
             log.warning("Upload %s: the connection broke while committing; content kept", file_id)
         else:
-            await asyncio.to_thread(_remove_blob, blobs, key)
+            await blob_io(_remove_blob, blobs, key)
         raise
     return FileUploadResponse(
         file_id=job.id,
@@ -250,6 +250,7 @@ class TranscriptBody:
     extension: str
     content: bytes = b""
     stream: BinaryIO | None = None
+    size: int | None = None  # of the stream, when the store knows it
 
 
 _JSON = "application/json"
@@ -261,7 +262,7 @@ async def transcript(
     """The job's transcript as JSON (``words=False`` drops word timings) or Markdown.
 
     None when the job is unknown; ``NoTranscriptYet`` or ``TranscriptMissing`` otherwise.
-    Reading, parsing and rendering run in a worker thread.
+    Reading, parsing and rendering run in a blob I/O thread.
     """
     async with abegin(tenant) as conn:
         found, row = await conn.run_sync(_transcript, tenant, job_id)
@@ -272,10 +273,17 @@ async def transcript(
     blobs = store.for_tenant(tenant)
     try:
         if fmt == "json" and words:
-            return TranscriptBody(_JSON, "json", stream=await asyncio.to_thread(blobs.open, row.blob_key))
-        return await asyncio.to_thread(_render, blobs, row.blob_key, fmt, words)
+            return await blob_io(_open, blobs, row.blob_key)
+        return await blob_io(_render, blobs, row.blob_key, fmt, words)
     except BlobNotFound as exc:
         raise TranscriptMissing from exc
+
+
+def _open(blobs: TenantBlobs, key: str) -> TranscriptBody:
+    info = blobs.stat(key)
+    if info is None:
+        raise BlobNotFound(key)
+    return TranscriptBody(_JSON, "json", stream=blobs.open(key), size=info.size)
 
 
 def _render(blobs: TenantBlobs, key: str, fmt: str, words: bool) -> TranscriptBody:
@@ -317,7 +325,7 @@ async def delete(tenant: TenantContext, job_id: uuid.UUID, store: BlobStore) -> 
     blobs = store.for_tenant(tenant)
     for key in keys:
         if key:
-            await asyncio.to_thread(_remove_blob, blobs, key)
+            await blob_io(_remove_blob, blobs, key)
     return True
 
 

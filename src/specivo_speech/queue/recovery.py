@@ -1,8 +1,8 @@
 """Lease recovery: return jobs whose worker died to the queue, by a housekeeping loop.
 
-The same loop deletes the rows of workers not seen for ``WORKER_ROWS_KEEP_DAYS``, and
-runs the other periodic tasks the daemon gives it (``Periodic``: the blob sweep), each
-on its own interval.
+The same loop deletes the rows of workers not seen for ``WORKER_ROWS_KEEP_DAYS``.
+Nothing else runs in it: slower periodic work (the blob sweep) has a thread of its own,
+so it never delays the recovery of a job.
 
 There is no separate housekeeper process yet, so every daemon runs this loop in a
 thread of its own (``Housekeeper``), every ``JOB_SWEEP_SECS``. Several daemons sweeping
@@ -19,8 +19,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
@@ -83,38 +81,12 @@ def prune_worker_rows(older_than_secs: float) -> int:
 _PRUNE_EVERY_SECS = 3600.0
 
 
-@dataclass
-class Periodic:
-    """A task of the housekeeping loop: ``run`` every ``every_secs`` (checked once per
-    lease sweep), the first time ``first_after_secs`` after the start. An error is
-    logged and the task runs again at its next time."""
-
-    name: str
-    every_secs: float
-    run: Callable[[], object]
-    first_after_secs: float = 0.0
-    next_at: float = field(default=0.0, init=False)
-
-    def start(self, now: float) -> None:
-        self.next_at = now + self.first_after_secs
-
-    def run_if_due(self, now: float) -> None:
-        if now < self.next_at:
-            return
-        self.next_at = now + self.every_secs
-        try:
-            self.run()
-        except Exception as exc:
-            log.warning("Housekeeping task %s failed: %s", self.name, str(exc).strip()[:200])
-
-
 class Housekeeper:
-    """Run the lease sweep every ``sweep_secs``, prune old worker rows hourly, and run
-    the given periodic tasks, in a background thread until stopped."""
+    """Run the lease sweep every ``sweep_secs`` (and prune old worker rows hourly) in a
+    background thread until stopped."""
 
-    def __init__(self, config: QueueConfig, tasks: Sequence[Periodic] = ()) -> None:
+    def __init__(self, config: QueueConfig) -> None:
         self._config = config
-        self._tasks = list(tasks)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="housekeeper", daemon=True)
         self.sweeps = 0
@@ -130,8 +102,6 @@ class Housekeeper:
 
     def _run(self) -> None:
         next_prune = 0.0
-        for task in self._tasks:
-            task.start(time.monotonic())
         while not self._stop.is_set():
             try:
                 recover_expired_leases(self._config.max_lease_losses)
@@ -141,8 +111,4 @@ class Housekeeper:
                     next_prune = time.monotonic() + _PRUNE_EVERY_SECS
             except Exception as exc:
                 log.warning("Housekeeping failed: %s", str(exc).strip()[:200])
-            for task in self._tasks:
-                if self._stop.is_set():
-                    break
-                task.run_if_due(time.monotonic())
             self._stop.wait(self._config.sweep_secs)

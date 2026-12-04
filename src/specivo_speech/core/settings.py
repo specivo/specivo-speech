@@ -155,12 +155,15 @@ class BlobSettings(BaseSettings):
     # A CA bundle file for an endpoint whose certificate a private authority signed.
     s3_ca_bundle: str | None = Field(default=None, alias="S3_CA_BUNDLE")
 
-    # The orphan sweep (daemon): every BLOB_SWEEP_SECS (0: off), at most
-    # BLOB_SWEEP_BATCH blobs and rows per run; a blob without a row is deleted once it
-    # is older than BLOB_ORPHAN_GRACE_SECS (in-flight uploads are younger).
+    # The orphan sweep (one daemon at a time, in a thread of its own): every
+    # BLOB_SWEEP_SECS (0: off), at most BLOB_SWEEP_BATCH blobs and rows and
+    # BLOB_SWEEP_MAX_SECS per run. A blob without a row is deleted once it is older than
+    # BLOB_ORPHAN_GRACE_SECS: keep that above the longest upload plus clock skew between
+    # the hosts and the store (an S3 multipart object's time is when its upload began).
     blob_sweep_secs: float = Field(default=3600.0, ge=0, alias="BLOB_SWEEP_SECS")
-    blob_orphan_grace_secs: float = Field(default=86400.0, ge=60, alias="BLOB_ORPHAN_GRACE_SECS")
+    blob_orphan_grace_secs: float = Field(default=86400.0, ge=3600, alias="BLOB_ORPHAN_GRACE_SECS")
     blob_sweep_batch: int = Field(default=1000, ge=1, le=100_000, alias="BLOB_SWEEP_BATCH")
+    blob_sweep_max_secs: float = Field(default=300.0, gt=0, alias="BLOB_SWEEP_MAX_SECS")
 
     @field_validator("s3_key_prefix")
     @classmethod
@@ -177,13 +180,18 @@ class BlobSettings(BaseSettings):
             raise ValueError("set both S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY, or neither")
         return self
 
-    def disk_path(self) -> str:
-        """The directory whose disk usage the operator status shows."""
-        if self.blob_store == "local":
-            return self.blob_local_dir
+    def scratch_base(self) -> str:
+        """Where the daemons keep their scratch directories (``<base>/<worker id>/``)."""
+        if self.scratch_dir:
+            return self.scratch_dir
+        import os
         import tempfile
 
-        return self.scratch_dir or tempfile.gettempdir()
+        return os.path.join(tempfile.gettempdir(), "specivo-speech-scratch")
+
+    def disk_path(self) -> str:
+        """The directory whose disk usage the operator status shows."""
+        return self.blob_local_dir if self.blob_store == "local" else self.scratch_base()
 
 
 class ProxySettings(BaseSettings):
@@ -242,6 +250,11 @@ class Settings(ProxySettings, BlobSettings, JobSettings, DatabaseSettings):
     model_config = _COMMON
 
     max_upload_bytes: int = Field(default=2 * 1024 * 1024 * 1024, alias="MAX_UPLOAD_BYTES")  # 2 GB
+    # Uploads received at once: one more is answered 503 with Retry-After before its
+    # body is read. Threads for blob store calls (uploads, transcript reads, deletes),
+    # apart from the default thread pool that short calls use.
+    max_concurrent_uploads: int = Field(default=8, ge=1, le=1000, alias="MAX_CONCURRENT_UPLOADS")
+    blob_io_threads: int = Field(default=16, ge=1, le=256, alias="BLOB_IO_THREADS")
     # Apply pending schema migrations at start (store.migrate). Turn off when a
     # deployment runs `specivo-speech migrate` as a separate step: the process then
     # refuses to start while the database is not at the current schema.

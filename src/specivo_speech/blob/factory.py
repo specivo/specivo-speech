@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -93,5 +93,10 @@ def store_for(config: BlobConfig) -> BlobStore:
     return LocalBlobStore(config.local_dir, scratch_dir=scratch)
 
 
-def open_store(settings: BlobSettings) -> BlobStore:
-    return store_for(config_from(settings))
+def open_store(settings: BlobSettings, scratch_dir: str | None = None) -> BlobStore:
+    """The store of ``settings``; ``scratch_dir`` replaces ``SCRATCH_DIR`` (a daemon's
+    own directory under it)."""
+    config = config_from(settings)
+    if scratch_dir is not None:
+        config = replace(config, scratch_dir=scratch_dir)
+    return store_for(config)
