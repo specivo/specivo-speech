@@ -18,13 +18,13 @@ on [Security model](../security/index.md#what-the-operator-must-provide).
 
 One daemon with the default `WORKER_POOLS=inference,media` runs both pools; the examples split
 them so that ffmpeg never runs next to the models. Every process is the same command, run from
-one of three images (`docker build --target api|cpu|cuda`); which image carries what is in
-[Deployment profiles](deployment-profiles.md#images).
+one of three images (`docker build --target api|cpu|cuda`); which image carries what, and how
+to install natively, is on [Installation](installation.md).
 
 ## Configuration
 
 Every setting comes from the process environment. `.env.example` in the repository lists them
-all with their defaults and explanations. Whether a `.env` file reaches the containers depends
+with comments, and [Settings](settings.md) lists every one with its default. Whether a `.env` file reaches the containers depends
 on the compose example (see [Deployment profiles](deployment-profiles.md#every-profile)); set at
 least `POSTGRES_PASSWORD`. The processes refuse to start without a database password, and the
 development password is accepted only with `ENVIRONMENT=development`.
@@ -59,6 +59,10 @@ specivo-speech migrate            # to the latest revision, with the schema owne
 Then run the services with `MIGRATE_ON_START=false` and a database role that has only SELECT,
 INSERT, UPDATE and DELETE. A process started against an old schema then refuses to start.
 
+Set `idle_in_transaction_session_timeout` on the services' role (for example
+`ALTER ROLE speech_service SET idle_in_transaction_session_timeout = '60s';`), so a stuck client
+cannot hold row locks or block vacuum.
+
 A direct connection and a transaction pooler (PgBouncer in transaction mode) both work. Behind a
 transaction pooler set `QUEUE_LISTEN=false`, so the daemons poll for new jobs instead of waiting
 for a notification.
@@ -89,6 +93,11 @@ Put TLS in front of the API and the realtime worker. Then:
 `expired_leases` staying above zero means no daemon is running the lease sweep. Workers on an
 older release than the API show it in `workers[].version`.
 
+The images declare no Docker health check, because each image runs more than one kind of
+process. Set the probe per service: `curl -fsS http://127.0.0.1:8000/healthz` for the API (as
+every compose example does) and `/api/v1/recognize/health` for the realtime worker (as the
+`cpu-server` example does). The daemons have no HTTP port and no probe.
+
 ## Logs
 
 The processes log to standard output. Lines carry ids, tenant ids, key prefixes, model ids,
@@ -98,6 +107,11 @@ strings. When a client reports a problem, ask for the `request_id` of the answer
 
 ## What's next
 
+- [Installation](installation.md)
 - [Deployment profiles](deployment-profiles.md)
+- [Settings](settings.md)
 - [Models](models.md)
+- [Blob storage](blob-storage.md)
 - [Tenants and keys](tenants-and-keys.md)
+- [Production checklist](production.md)
+- [Upgrading](../upgrading.md)

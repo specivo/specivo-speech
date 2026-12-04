@@ -12,30 +12,17 @@ diagrams, is on the architecture page [Deployment profiles](../architecture/depl
 
 ## Images
 
-No images are published yet. Build them from a release tag:
-
-```sh
-git clone https://github.com/specivo/specivo-speech.git
-cd specivo-speech
-git checkout v0.1.0
-docker build --target api  -t specivo/specivo-speech:0.1.0-api  .
-docker build --target cpu --build-arg CPU_ENGINE_EXTRA=daemon-cpu \
-  -t specivo/specivo-speech:0.1.0-cpu .
-docker build --target cuda -t specivo/specivo-speech:0.1.0-cuda .   # GPU only
-```
-
-Without the build argument the `cpu` image carries only GigaAM: enough for the realtime worker
-and Russian recognition, but Whisper, the aligners, diarization and voice activity detection
-never load on it, and jobs that need them are refused at submit. Build it with
-`CPU_ENGINE_EXTRA=daemon-cpu` whenever it runs an inference daemon or the `models` service, as
-in `cpu-server`. The `local` example already does. The `cuda` image carries the batch engines
-for the GPU (Whisper, aligners, pyannote) but no GigaAM and no HTTP server, so it runs only
-inference daemons.
+No images are published. Build them from a release tag as shown on
+[Installation](installation.md#building-the-images). Build the `cpu` image with
+`--build-arg CPU_ENGINE_EXTRA=daemon-cpu` whenever it runs an inference daemon or the `models`
+service, as in `cpu-server`: without it the image carries only GigaAM, enough for the realtime
+worker but not for batch jobs, which all need voice activity detection. The `local` example
+already builds it that way.
 
 The `local` and `gpu-vm` examples build the images themselves (`docker compose build`). The
 `cpu-server` example uses one image for every service, `${SPECIVO_SPEECH_IMAGE}:${IMAGE_TAG}`
 (`specivo/specivo-speech` by default), so tag the `cpu` build accordingly and set `IMAGE_TAG` in
-`.env`.
+`.env`: for the image `specivo/specivo-speech:0.1.0-cpu`, `IMAGE_TAG=0.1.0-cpu`.
 
 ## Every profile
 
@@ -130,14 +117,13 @@ inference daemon and a media worker. `make dev-key` makes a development key. See
 
 ## Upgrading
 
-Until the first releases settle, read the `CHANGELOG.md` of the new release before you upgrade.
-The usual order: build the new images, stop the daemons (they hand their jobs back), migrate
-(`specivo-speech migrate`, or let the API do it at start), start the API, then the workers.
+The order of an upgrade and what each release asks for are on [Upgrading](../upgrading.md).
 Workers reporting an older version show in `GET /v1/admin/status`.
 
 ## What's next
 
 - [Models](models.md)
 - [Tenants and keys](tenants-and-keys.md)
+- [Production checklist](production.md)
 - [The media sandbox](../security/media-sandbox.md): the kernel and container settings the media
   worker needs.

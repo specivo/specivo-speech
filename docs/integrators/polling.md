@@ -56,7 +56,15 @@ while the job is queued or running, and `409 transcript_unavailable` when it fai
 cancelled. A client can poll that URL directly, honouring `Retry-After`.
 
 To find jobs again later, list them: `GET /v1/jobs` filters by status, `client_ref` and
-creation time (`created_after`, `created_before`, with a time zone offset).
+creation time (`created_after`, `created_before`, with a time zone offset such as `Z` or
+`+07:00`; without one the answer is `422 invalid_params`).
+
+- Both bounds are exclusive and compare with the job's `created_at`, exactly, finer digits
+  included: `created_before=2026-06-01T12:00:00.123Z` does not list a job created at
+  `2026-06-01T12:00:00.123000Z`, while `created_before=2026-06-01T12:00:00.124Z` does.
+- `created_at` of a job, a file or a transcript is the time inside its id (a UUID v7), in UTC
+  and whole milliseconds. A job's is when the create request made it; a file's is when its upload
+  began, not when it finished.
 
 ## History
 

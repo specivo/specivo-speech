@@ -31,6 +31,15 @@ All weights and every library cache live in one directory, `MODELS_DIR`:
     ```
 
   Why this check exists is on [Models and the overlay](../security/models.md).
+- NLTK refuses data that an account other than the service's or root owns, or that group or
+  others can write. If a worker reports that NLTK refuses `punkt_tab`, run `chmod -R go-w` on the
+  models directory and check its owner.
+
+Every library cache the workers use points into the directory: the inference daemon, the realtime
+worker and `models` set `HF_HOME`, `HF_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, `NLTK_DATA` and
+the like under `MODELS_DIR` before any model library loads, so nothing is written to `~/.cache`,
+`~/nltk_data` or a container's writable layer. They also turn the libraries' telemetry off
+(`PYANNOTE_METRICS_ENABLED=false`, `HF_HUB_DISABLE_TELEMETRY=1`) unless you set these yourself.
 
 ## Installing
 
@@ -55,6 +64,36 @@ In compose, prefix the commands with `docker compose run --rm models` instead of
   your use. `models list` shows each model's licence and class.
 - An install is checked file by file against the pinned sha256, moved into place in one step,
   and recorded in `MODELS_DIR/<id>/installed.json`. `--force` installs again.
+- `HF_ENDPOINT` points `models install` at a mirror of the model hub with the same URL layout. It
+  must be `https` (plain `http` only for localhost).
+- Installing an aligner also installs NLTK's `punkt_tab` sentence splitter into
+  `MODELS_DIR/nltk_data`.
+- `models verify` hashes every installed file again and exits non-zero on any problem.
+
+### What `models list` shows
+
+Each row has the model's id, kind, tier, size, the weights' licence (`not stated` when there is
+none), its class `use` (`commercial`, `non_commercial`, `unknown`), its state and its languages.
+`--json` gives the same rows, with the class as `licence_use`. A `*` after the state means the
+image lacks the model's library, so the model cannot load here (for example Whisper on a `cpu`
+image built without `CPU_ENGINE_EXTRA=daemon-cpu`).
+
+| State | Meaning | Fix |
+|---|---|---|
+| `installed` | Ready to load | |
+| `missing` | Not installed | `models install MODEL_ID` |
+| `stale` | Installed from other pinned files: the catalogue entry changed since | `models install MODEL_ID` |
+| `broken` | A file is missing or has another size | `models install MODEL_ID` |
+| `unaccepted` | The licence needs an opt-in that the install did not record | `models install --accept-licence MODEL_ID MODEL_ID`, or delete `MODELS_DIR/<id>/` |
+
+`--installed` lists every model with files in the directory, in any state but `missing`. A model
+that is not `installed` is not registered by the workers, so nothing is routed to it, and
+`models verify` fails for it.
+
+Recording a licence acceptance downloads nothing again: `models install --accept-licence ID ID` on
+an `unaccepted` model only writes it into the manifest and prints `ID: accepted`. A later
+`models install ID` of an accepted model answers `present`; `--force`, or a reinstall after the
+pinned files changed, needs the flag again.
 
 ### What a deployment needs
 

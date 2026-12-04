@@ -5,16 +5,16 @@ all running as the non-root user with uid 10005:
 
 | Target | Carries | Used for |
 |---|---|---|
-| `api` | The server and ffmpeg, no ML libraries | The API and the media worker |
+| `api` | The server, ffmpeg and the S3 client, no ML libraries | The API and the media worker |
 | `cpu` | The server, ffmpeg and GigaAM; with `--build-arg CPU_ENGINE_EXTRA=daemon-cpu` also Whisper, the aligners and pyannote | The realtime worker, CPU inference daemons, `models install` |
-| `cuda` | ffmpeg and the batch engines with CUDA torch (Whisper, aligners, pyannote); no GigaAM, no HTTP server | GPU inference daemons |
+| `cuda` | ffmpeg and the batch engines with CUDA torch (Whisper, aligners, pyannote); no GigaAM, no HTTP server | GPU inference daemons, `models install` |
 
 No image carries model weights. Models live in one host directory, mounted at `/models`
 (read only for the workers), and are installed with `specivo-speech models install`.
 
 The repository ships three compose examples in `deploy/`: `local` (development), `cpu-server`
 and `gpu-vm`. They are examples to adapt, not a supported installer, and the project publishes
-no container images yet: you build them from the repository. How to run each profile is in
+no container images: you build them from a release tag. How to run each profile is in
 [Deployment profiles](../operators/deployment-profiles.md) of the operator guide; this page
 shows how the processes are placed.
 
