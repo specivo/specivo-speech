@@ -1,22 +1,41 @@
 """Decode request audio in memory: ffprobe and ffmpeg read stdin and write stdout.
 
-Nothing here touches the file system, so the realtime worker never stores audio.
+Nothing here touches the file system, so the realtime worker never stores audio. The
+tools run through the media runner (``media.runner``) with the pipe guard: the ``pipe``
+protocol alone (no files, no URLs, so playlist formats such as HLS or concat cannot
+reach anything), plain audio demuxers, audio decoders, and the runner's limits.
 """
 
 from __future__ import annotations
 
 import json
 import math
-import subprocess
+import tempfile
+import threading
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
-SAMPLE_RATE = 16000
+from specivo_speech.media.formats import PIPE_DECODE, PIPE_PROBE
+from specivo_speech.media.runner import (
+    PIPE_IN,
+    PIPE_OUT,
+    Arg,
+    Tool,
+    ToolCall,
+    ToolFailed,
+    ToolIO,
+    ToolLimits,
+    ToolStopped,
+    run_media_tool,
+)
 
-# Untrusted input: read only from the pipe (no files, no URLs, so playlist formats such
-# as HLS or concat cannot reach anything) and only through plain audio demuxers.
-_INPUT_GUARD = ["-protocol_whitelist", "pipe", "-format_whitelist", "wav,mp3,ogg,flac"]
+SAMPLE_RATE = 16000
+# Address space of one decode (Linux); the container's limit applies on top.
+_MEMORY_BYTES = 1024 * 1024 * 1024
+# ffprobe's JSON answer about one stream.
+_PROBE_OUTPUT_BYTES = 64 * 1024
 
 
 class BadAudio(ValueError):
@@ -46,24 +65,9 @@ class DecodedAudio:
 
 def probe(data: bytes, timeout: float) -> tuple[int, int]:
     """Return (sample_rate, channels) of the first audio stream."""
-    proc = _run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            *_INPUT_GUARD,
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=sample_rate,channels",
-            "-of",
-            "json",
-            "-i",
-            "pipe:0",
-        ],
-        data,
-        timeout,
-    )
+    template: list[Arg] = ["-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels"]
+    template += ["-of", "json", "-i", PIPE_IN]
+    proc = _run(ToolCall(Tool.FFPROBE, template, PIPE_PROBE, _limits(timeout, _PROBE_OUTPUT_BYTES)), data)
     try:
         stream = json.loads(proc.stdout)["streams"][0]
         return int(stream["sample_rate"]), int(stream["channels"])
@@ -81,38 +85,57 @@ def decode(data: bytes, timeout: float = 5.0, max_seconds: float = 31.0) -> Deco
     if not data:
         raise BadAudio("empty body")
     sample_rate, channels = probe(data, timeout)
-    proc = _run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-v",
-            "error",
-            *_INPUT_GUARD,
-            "-i",
-            "pipe:0",
-            "-vn",
-            "-t",
-            f"{max_seconds:g}",
-            "-f",
-            "f32le",
-            "-ac",
-            "1",
-            "-ar",
-            str(SAMPLE_RATE),
-            "pipe:1",
-        ],
-        data,
-        timeout,
-    )
+    template: list[Arg] = [
+        "-threads",
+        "1",
+        "-i",
+        PIPE_IN,
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-t",
+        f"{max_seconds:g}",
+        "-f",
+        "f32le",
+        "-ac",
+        "1",
+        "-ar",
+        str(SAMPLE_RATE),
+        PIPE_OUT,
+    ]
+    # float32 samples of at most max_seconds, plus a margin.
+    max_output = int(SAMPLE_RATE * 4 * (max_seconds + 1))
+    proc = _run(ToolCall(Tool.FFMPEG, template, PIPE_DECODE, _limits(timeout, max_output)), data)
     pcm = np.frombuffer(proc.stdout, dtype=np.float32).copy()
     return DecodedAudio(pcm=pcm, sample_rate=sample_rate, channels=channels)
 
 
-def _run(cmd: list[str], data: bytes, timeout: float) -> subprocess.CompletedProcess:
+_workdir_path: Path | None = None
+_workdir_lock = threading.Lock()
+
+
+def _workdir() -> Path:
+    """An empty private directory as the tools' working directory (nothing is written),
+    made again when something (a temporary-file cleaner) removed it."""
+    global _workdir_path
+    with _workdir_lock:
+        if _workdir_path is None or not _workdir_path.is_dir():
+            _workdir_path = Path(tempfile.mkdtemp(prefix="speech-realtime-"))
+        return _workdir_path
+
+
+def _limits(timeout: float, max_output: int) -> ToolLimits:
+    return ToolLimits(wall_secs=timeout, cpu_secs=int(timeout) + 1, memory_bytes=_MEMORY_BYTES, output_bytes=max_output)
+
+
+def _run(call: ToolCall, data: bytes):
     try:
-        proc = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        raise BadAudio("audio could not be decoded in time") from exc
-    if proc.returncode != 0:
-        raise BadAudio("audio could not be decoded")
-    return proc
+        return run_media_tool(call, ToolIO(workdir=_workdir(), stdin=data))
+    except ToolFailed as exc:
+        if exc.reason == "timeout":
+            raise BadAudio("audio could not be decoded in time") from exc
+        raise BadAudio("audio could not be decoded") from exc
+    except ToolStopped as exc:  # pragma: no cover - nothing stops a realtime decode
+        raise BadAudio("audio could not be decoded") from exc

@@ -134,7 +134,7 @@ def _upgrade_files() -> None:
             name=op.f("fk_files_tenant_id_derived_from_id_files"),
         ),
         sa.CheckConstraint("status IN ('pending', 'ready', 'failed', 'deleted')", name=op.f("ck_files_status")),
-        sa.CheckConstraint("role IN ('source', 'converted', 'edited')", name=op.f("ck_files_role")),
+        sa.CheckConstraint("role IN ('source', 'recognition', 'converted', 'edited')", name=op.f("ck_files_role")),
         sa.CheckConstraint("status <> 'ready' OR blob_key IS NOT NULL", name=op.f("ck_files_ready_has_blob")),
         sa.CheckConstraint("(status = 'deleted') = (deleted_at IS NOT NULL)", name=op.f("ck_files_deleted_at")),
         sa.CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name=op.f("ck_files_client_ref_length")),
@@ -147,6 +147,14 @@ def _upgrade_files() -> None:
         ["tenant_id", "derived_from_id"],
         postgresql_where=sa.text("derived_from_id IS NOT NULL"),
         sqlite_where=sa.text("derived_from_id IS NOT NULL"),
+    )
+    op.create_index(
+        op.f("uq_files_recognition_copy"),
+        "files",
+        ["tenant_id", "derived_from_id"],
+        unique=True,
+        postgresql_where=sa.text("role = 'recognition' AND status <> 'deleted'"),
+        sqlite_where=sa.text("role = 'recognition' AND status <> 'deleted'"),
     )
     op.create_index(
         op.f("ix_files_tenant_id_client_ref_id"),
@@ -166,7 +174,7 @@ def _upgrade_jobs() -> None:
         sa.Column("type", sa.Text, nullable=False),
         sa.Column("status", sa.Text, nullable=False, server_default=sa.text("'queued'")),
         sa.Column("stage", sa.Text, nullable=True),
-        sa.Column("pool", sa.Text, nullable=False, server_default=sa.text("'inference'")),
+        sa.Column("pool", sa.Text, nullable=False, server_default=sa.text("'media'")),
         sa.Column("priority", sa.SmallInteger, nullable=False, server_default=sa.text("5")),
         sa.Column("request", JSON, nullable=False),
         sa.Column("plan", JSON, nullable=True),
@@ -181,6 +189,7 @@ def _upgrade_jobs() -> None:
         sa.Column("lease_expires_at", TIMESTAMP, nullable=True),
         sa.Column("handbacks", sa.Integer, nullable=False, server_default=sa.text("0")),
         sa.Column("lease_losses", sa.Integer, nullable=False, server_default=sa.text("0")),
+        sa.Column("handovers", sa.Integer, nullable=False, server_default=sa.text("0")),
         sa.Column("cancel_requested", sa.Boolean, nullable=False, server_default=sa.text("false")),
         sa.Column("result", JSON, nullable=True),
         sa.Column("error", JSON, nullable=True),
@@ -223,7 +232,7 @@ def _upgrade_jobs() -> None:
         ),
         sa.CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name=op.f("ck_jobs_client_ref_length")),
         sa.CheckConstraint("length(pool) BETWEEN 1 AND 40", name=op.f("ck_jobs_pool_length")),
-        sa.CheckConstraint("handbacks >= 0 AND lease_losses >= 0", name=op.f("ck_jobs_counters")),
+        sa.CheckConstraint("handbacks >= 0 AND lease_losses >= 0 AND handovers >= 0", name=op.f("ck_jobs_counters")),
         _pk("jobs"),
         _tenant_fk("jobs"),
     )

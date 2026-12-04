@@ -157,14 +157,43 @@ def test_empty_result_gives_no_segments():
     assert ge.words_to_sentences([], []) == []
 
 
-def test_ffmpeg_failure_is_reported_as_permanent(tmp_path):
+def test_unreadable_audio_is_reported_as_permanent(tmp_path):
     from specivo_speech.core.errors import PermanentFileError, UnsupportedInput
 
-    bad = tmp_path / "not-audio.mp3"
+    bad = tmp_path / "not-audio.flac"
     bad.write_text("nope")
-    with pytest.raises(UnsupportedInput, match="ffmpeg could not decode") as info:
+    with pytest.raises(UnsupportedInput, match="could not be read") as info:
         ge._to_wav(bad, tmp_path / "out.wav")
     assert isinstance(info.value, PermanentFileError)  # no automatic retry
+
+
+def test_recognition_audio_becomes_a_wav_without_ffmpeg(tmp_path, monkeypatch):
+    import subprocess
+
+    import numpy as np
+    import soundfile
+
+    def no_process(*a, **k):
+        raise AssertionError("no process may start")
+
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    src = tmp_path / "audio.flac"
+    soundfile.write(str(src), (np.sin(np.arange(16000) / 5) * 8000).astype("int16"), 16000, format="FLAC")
+    ge._to_wav(src, tmp_path / "out.wav")
+    info = soundfile.info(str(tmp_path / "out.wav"))
+    assert (info.samplerate, info.channels, info.frames, info.subtype) == (16000, 1, 16000, "PCM_16")
+
+
+def test_audio_that_is_not_recognition_audio_is_refused(tmp_path):
+    import numpy as np
+    import soundfile
+
+    from specivo_speech.core.errors import UnsupportedInput
+
+    src = tmp_path / "stereo.flac"
+    soundfile.write(str(src), np.zeros((800, 2), dtype="int16"), 8000, format="FLAC")
+    with pytest.raises(UnsupportedInput, match="16 kHz mono"):
+        ge._to_wav(src, tmp_path / "out.wav")
 
 
 # --- long form batched by length ----------------------------------------------
@@ -247,3 +276,35 @@ def test_long_audio_goes_through_the_length_sorted_path(engine, longform_interna
 
     assert loaded["model"].calls == []
     assert raw["result"]["segments"]
+
+
+def test_the_package_loads_audio_without_ffmpeg(monkeypatch, tmp_path):
+    """Every module of the real package that loads audio gets the soundfile loader: an
+    inference worker never starts ffmpeg."""
+    pytest.importorskip("torch")
+    gigaam = pytest.importorskip("gigaam")
+    import importlib
+
+    import numpy as np
+    import soundfile
+
+    from specivo_speech.core.errors import UnsupportedInput
+
+    for name in ge._LOADER_USERS:
+        module = importlib.import_module(name)
+        if hasattr(module, "load_audio"):
+            monkeypatch.setattr(module, "load_audio", module.load_audio)  # restored afterwards
+    ge._install_loader()
+    for name in ("gigaam.model", "gigaam.vad_utils", "gigaam.utils", "gigaam.preprocess"):
+        assert importlib.import_module(name).load_audio is ge.load_recognition_audio, name
+    assert gigaam.load_audio is ge.load_recognition_audio
+
+    good, bad = tmp_path / "good.flac", tmp_path / "bad.flac"
+    soundfile.write(good, np.zeros(1600, dtype=np.float32), 16000)
+    soundfile.write(bad, np.zeros(4410, dtype=np.float32), 44100)
+    assert tuple(ge.load_recognition_audio(str(good)).shape) == (1600,)
+    with pytest.raises(UnsupportedInput):
+        ge.load_recognition_audio(str(bad))
+    (tmp_path / "junk.flac").write_bytes(b"not audio")
+    with pytest.raises(UnsupportedInput):
+        ge.load_recognition_audio(str(tmp_path / "junk.flac"))

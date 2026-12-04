@@ -108,7 +108,13 @@ Rules:
   `realtime`, `workers` and `cli` never import `store.tables` (repositories only);
   `queue` imports no worker, engine or api module; `blob` imports only `core` and
   `store`; nothing but `blob` imports boto3 or botocore;
-  `core` imports nothing else of the package.
+  `core` imports nothing else of the package; `media` imports only `core`.
+- **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
+  (argument templates with slots, no shell, whitelists of protocols, containers and
+  codecs, paths only inside the job's scratch directory, limits on wall time, CPU,
+  memory, output and stderr, a scrubbed environment, the process group killed on
+  every way out). No other module starts a process (`tests/test_media_runner.py`
+  checks the source).
 
 ## Build and test
 

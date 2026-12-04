@@ -3616,6 +3616,68 @@
         "title": "AdminStatus",
         "description": "The deployment: live workers, job counts of every tenant, GPU and disk. This shape is\nnot final before the first release."
       },
+      "AudioStreamInfo": {
+        "properties": {
+          "index": {
+            "type": "integer",
+            "title": "Index",
+            "description": "Position among the file's audio streams, from 0."
+          },
+          "codec": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codec"
+          },
+          "sample_rate": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Rate"
+          },
+          "channels": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Channels"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          }
+        },
+        "type": "object",
+        "required": [
+          "index",
+          "codec",
+          "sample_rate",
+          "channels",
+          "duration_ms"
+        ],
+        "title": "AudioStreamInfo"
+      },
       "DiarizationMode": {
         "type": "string",
         "enum": [
@@ -3862,12 +3924,37 @@
           "role": {
             "type": "string",
             "title": "Role",
-            "description": "`source` (an upload); later `converted`, `edited`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`source` (an upload); `recognition`: the audio the recognisers get, made from a source by the media worker (FLAC, 16 kHz, mono; deleted with its source); later `converted`, `edited`. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "source",
+              "recognition",
               "converted",
               "edited"
             ]
+          },
+          "derived_from": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Derived From",
+            "description": "The file this one was made from."
+          },
+          "media": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MediaInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The probe of the content; null until a media job has read the file."
           },
           "bytes": {
             "anyOf": [
@@ -3986,6 +4073,7 @@
         "type": "string",
         "enum": [
           "source",
+          "recognition",
           "converted",
           "edited"
         ],
@@ -4037,6 +4125,15 @@
             "x-known-values": [
               "source_missing",
               "unsupported_input",
+              "format_not_allowed",
+              "no_audio_stream",
+              "too_many_streams",
+              "duration_too_long",
+              "file_too_large",
+              "media_limit_exceeded",
+              "media_check_failed",
+              "media_failed",
+              "handover_limit",
               "invalid_request",
               "transcription_failed",
               "worker_crashed"
@@ -4100,7 +4197,10 @@
               "lease_lost",
               "retried",
               "cancel_requested",
-              "cancelled"
+              "cancelled",
+              "preparing",
+              "prepared",
+              "handed_over"
             ]
           },
           "data": {
@@ -4234,6 +4334,7 @@
             "title": "Stage",
             "description": "The stage running now, or the last one that ran. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
+              "preparing",
               "transcribing"
             ]
           },
@@ -4521,6 +4622,52 @@
         },
         "type": "object",
         "title": "Liveness"
+      },
+      "MediaInfo": {
+        "properties": {
+          "container": {
+            "type": "string",
+            "title": "Container",
+            "description": "The container as ffprobe names it, e.g. `wav`, `mov,mp4,m4a,3gp,3g2,mj2`."
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
+          "stream_count": {
+            "type": "integer",
+            "title": "Stream Count",
+            "description": "Streams of every kind (audio, video, subtitles, data)."
+          },
+          "has_video": {
+            "type": "boolean",
+            "title": "Has Video"
+          },
+          "audio_streams": {
+            "items": {
+              "$ref": "#/components/schemas/AudioStreamInfo"
+            },
+            "type": "array",
+            "title": "Audio Streams"
+          }
+        },
+        "type": "object",
+        "required": [
+          "container",
+          "duration_ms",
+          "stream_count",
+          "has_video",
+          "audio_streams"
+        ],
+        "title": "MediaInfo",
+        "description": "What the media worker's probe found in the content."
       },
       "ModelList": {
         "properties": {

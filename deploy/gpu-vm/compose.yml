@@ -1,5 +1,5 @@
-# GPU VM profile: PostgreSQL, the API and the CUDA batch daemon on one rented GPU
-# machine. Needs the NVIDIA container toolkit. An example; deployment is reworked later.
+# GPU VM profile: PostgreSQL, the API, the CUDA batch daemon (inference pool) and the
+# media worker (media pool) on one rented GPU machine. Needs the NVIDIA container toolkit. An example; deployment is reworked later.
 # Clients authenticate with scoped keys made by the key command, e.g.
 #   docker compose exec api specivo-speech keys create --tenant main --create-tenant --name uploader --scopes batch
 # PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
@@ -30,6 +30,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-transcribe}
     volumes:
       - postgres_data:/var/lib/postgresql
+    networks: [default, media_db]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transcribe}"]
       interval: 5s
@@ -63,6 +64,7 @@ services:
       DEVICE: ${DEVICE:-cuda}
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
       HF_TOKEN: ${HF_TOKEN:-}
+      WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
     volumes:
       - blobs:/data/blobs
       - huggingface:/home/app/.cache/huggingface
@@ -76,7 +78,57 @@ services:
               count: 1
               capabilities: [gpu]
 
+  media:
+    # The media pool: probes uploads and prepares the audio the daemon transcribes
+    # (ffmpeg on untrusted files). No model: the small `api` image is enough. Read-only
+    # root, no capabilities, and the tools run under Landlock (MEDIA_SANDBOX=required,
+    # the default: the worker does not start without it), so they see only the files of
+    # their own call and open no TCP connection.
+    # Landlock does not block UDP (DNS included), Unix sockets with a path, or netlink:
+    # the network this container joins is all a hostile file could reach that way, and
+    # no socket (docker.sock, the PostgreSQL socket directory, any other) may ever be
+    # mounted into it.
+    build:
+      context: ../..
+      target: api
+    command: ["specivo-speech", "daemon"]
+    stop_grace_period: 50s
+    environment:
+      <<: *db-env
+      WORKER_POOLS: media
+      SCRATCH_DIR: /data/scratch
+      MEDIA_THREADS: "1"
+    read_only: true
+    # Scratch: a disk-backed volume, not tmpfs (tmpfs counts against the memory
+    # limit, so a large upload could get the worker killed). The daemon checks the free
+    # room before it copies a file in. No nosuid/nodev/noexec mount flags are needed
+    # for it: the tools may execute only the system's directories (Landlock), the
+    # container has no capabilities (no device nodes) and no-new-privileges (no setuid).
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    cpus: 1
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    volumes:
+      - media-scratch:/data/scratch
+      # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
+      # (read-write). With S3, drop this mount and add a network that reaches the endpoint.
+      - blobs:/data/blobs
+    # An internal network with PostgreSQL only: nothing else, no way out.
+    networks: [media_db]
+    depends_on:
+      postgres: {condition: service_healthy}
+
 volumes:
   postgres_data:
   blobs:
   huggingface:
+  media-scratch:
+
+networks:
+  default:
+  media_db:
+    internal: true

@@ -7,6 +7,7 @@ waits) on the test database, with short leases so recovery takes seconds.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from specivo_speech.core.ids import new_id
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, job_events, jobs
 from specivo_speech.store.rows import JobRow
+from tests import helpers
 from tests.conftest import TEST_PG_HOST, TEST_PG_PORT, Tenant
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,7 +98,8 @@ def daemons(tmp_path: Path) -> Iterator[Daemons]:
 def _submit(tenant: Tenant, data: Path) -> uuid.UUID:
     file_id = new_id()
     key = blob_keys.file_content(tenant.context, file_id)
-    LocalBlobStore(data / "blobs").put_bytes(key, b"spoken words")
+    store = LocalBlobStore(data / "blobs")
+    store.put_bytes(key, b"spoken words")
     request = {
         "transcription": {
             "language": "en",
@@ -108,7 +111,11 @@ def _submit(tenant: Tenant, data: Path) -> uuid.UUID:
     }
     with begin() as conn:
         files.create(conn, tenant.context, files.NewFile(id=file_id, blob_key=key, size=12, sha256="0" * 64))
-        return jobs.create(conn, tenant.context, jobs.NewJob(id=new_id(), request=request, input_file_id=file_id)).id
+    helpers.add_recognition_copy(store, tenant.context, file_id)
+    with begin() as conn:
+        return jobs.create(
+            conn, tenant.context, jobs.NewJob(id=new_id(), request=request, input_file_id=file_id, pool="inference")
+        ).id
 
 
 def _job(tenant: Tenant, job_id: uuid.UUID) -> JobRow:
@@ -221,3 +228,35 @@ def test_a_second_sigterm_hands_back_without_waiting(north: Tenant, daemons: Dae
     assert time.monotonic() - stopped_at < 8
     job = _job(north, job_id)
     assert (job.status, job.handbacks, job.attempts) == ("queued", 1, 0)
+
+
+async def test_a_video_goes_through_a_media_daemon_and_an_inference_daemon(
+    client, north: Tenant, daemons: Daemons
+) -> None:
+    """Upload a small video through the API; a media daemon (real ffmpeg) prepares it,
+    an inference daemon (fake model) transcribes it."""
+    from tests import media_samples
+    from tests.conftest import auth_headers
+    from tests.v1 import transcribe, upload
+
+    video = media_samples.video(daemons.data / "clip.mp4").read_bytes()
+    file = await upload(client, video, part_name="clip.mp4")
+    resp = await transcribe(client, file["id"], language="en", retention={"source": "keep"})
+    job_id = uuid.UUID(resp.json()["id"])
+    daemons.start(WORKER_POOLS="media")
+    daemons.start(WORKER_POOLS="inference")
+    _wait_for(lambda: _job(north, job_id).status == "succeeded", 60, daemons, "the job to succeed")
+    kinds = _kinds(north, job_id)
+    assert kinds.index("prepared") < kinds.index("handed_over") < kinds.index("transcribing")
+    assert kinds.count("claimed") == 2 and kinds[-1] == "succeeded"
+    job = await client.get(f"/v1/jobs/{job_id}", headers=auth_headers())
+    assert job.json()["status"] == "succeeded"
+    with begin() as conn:
+        copy = files.recognition_copy(conn, north.context, uuid.UUID(file["id"]))
+    assert copy is not None and copy.media is not None and copy.media["audio_streams"][0]["sample_rate"] == 16000
+    media_log = (daemons.data / "daemon-0.log").read_text()
+    inference_log = (daemons.data / "daemon-1.log").read_text()
+    # the media daemon loads no model; the inference daemon does (the same log line)
+    model_load = re.compile(r"Loading \S+ \(device=|PRELOAD_MODEL=false: the model loads")
+    assert "prepared" in media_log and model_load.search(media_log) is None
+    assert model_load.search(inference_log) is not None

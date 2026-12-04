@@ -1,10 +1,17 @@
-"""Files: media the service holds (uploads now; conversions and edits later)."""
+"""Files: media the service holds (uploads, their recognition audio; conversions and edits later).
+
+A derived file (``derived_from_id``) is made from another file of the same tenant: the
+``recognition`` audio of an upload is one (at most one live copy per file: the unique
+index ``uq_files_recognition_copy``). A copy expires with its source, and deleting a
+file deletes its derived copies that hold the same audio (``derived_copies``).
+"""
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Connection, insert, select, update
@@ -46,7 +53,27 @@ _COLUMNS = (
     files.c.deleted_at,
     files.c.created_at,
     files.c.updated_at,
+    files.c.media,
+    files.c.derived_from_id,
 )
+
+# Roles of the copies that hold a file's own audio: deleted with it.
+SAME_AUDIO_ROLES = ("recognition",)
+
+
+@dataclass(frozen=True)
+class NewDerivedFile:
+    """A file a worker made from another one: its content is written before the row."""
+
+    id: uuid.UUID
+    derived_from_id: uuid.UUID
+    role: str
+    blob_key: str
+    size: int
+    sha256: str
+    media: dict[str, Any] | None = None
+    # A copy expires with its source.
+    expires_at: datetime | None = None
 
 
 @tenant_scoped
@@ -69,6 +96,82 @@ def create(conn: Connection, tenant: TenantContext, new: NewFile) -> FileRow:
         .returning(*_COLUMNS)
     )
     return one(conn, stmt, FileRow)
+
+
+@tenant_scoped
+def create_derived(conn: Connection, tenant: TenantContext, new: NewDerivedFile) -> FileRow:
+    """Record a stored derived file (``ready``): call after its content is written."""
+    stmt = (
+        insert(files)
+        .values(
+            id=new.id,
+            tenant_id=tenant.tenant_id,
+            status="ready",
+            role=new.role,
+            derived_from_id=new.derived_from_id,
+            blob_key=new.blob_key,
+            bytes=new.size,
+            sha256=new.sha256,
+            media=new.media,
+            expires_at=new.expires_at,
+        )
+        .returning(*_COLUMNS)
+    )
+    return one(conn, stmt, FileRow)
+
+
+@tenant_scoped
+def set_media(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, media: dict[str, Any]) -> bool:
+    """Store a file's probe result."""
+    stmt = (
+        update(files)
+        .where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id)
+        .values(media=media, updated_at=utcnow())
+    )
+    return changed(conn.execute(stmt))
+
+
+@tenant_scoped
+def recognition_copy(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> FileRow | None:
+    """The newest ready ``recognition`` audio made from the file, if any."""
+    stmt = (
+        select(*_COLUMNS)
+        .where(
+            files.c.tenant_id == tenant.tenant_id,
+            files.c.derived_from_id == file_id,
+            files.c.role == "recognition",
+            files.c.status == "ready",
+        )
+        .order_by(files.c.id.desc())
+        .limit(1)
+    )
+    return one_or_none(conn, stmt, FileRow)
+
+
+@tenant_scoped
+def derived_copies(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, lock: RowLock = None) -> list[FileRow]:
+    """The file's copies that hold its own audio (``SAME_AUDIO_ROLES``) and are not
+    deleted yet: they go when the file goes. ``lock="update"`` waits for a job being
+    created from a copy (it holds the copy ``FOR SHARE``), so a check after it sees
+    that job."""
+    stmt = select(*_COLUMNS).where(
+        files.c.tenant_id == tenant.tenant_id,
+        files.c.derived_from_id == file_id,
+        files.c.role.in_(SAME_AUDIO_ROLES),
+        files.c.status != "deleted",
+    )
+    return all_rows(conn, locked(stmt.order_by(files.c.id), lock), FileRow)
+
+
+@tenant_scoped
+def delete_copies(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> list[str]:
+    """Mark the file's same-audio copies deleted (the file itself is going); the blob
+    keys to remove once the transaction is committed."""
+    keys: list[str] = []
+    for copy in derived_copies(conn, tenant, file_id):
+        if mark_deleted(conn, tenant, copy.id) and copy.blob_key:
+            keys.append(copy.blob_key)
+    return keys
 
 
 @tenant_scoped

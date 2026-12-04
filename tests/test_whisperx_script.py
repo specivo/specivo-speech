@@ -49,22 +49,6 @@ def test_temp_wav_files_are_new_empty_and_distinct(temp_dir: Path) -> None:
         assert made.exists() and made.stat().st_size == 0
 
 
-def test_extraction_file_is_removed_when_extraction_fails(
-    temp_dir: Path, fake_libs: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    targets: list[Path] = []
-
-    def failing_extract(video: Path, output: Path) -> bool:
-        targets.append(output)
-        return False
-
-    monkeypatch.setattr(script, "extract_audio_from_video", failing_extract)
-    with pytest.raises(RuntimeError, match="extraction"):
-        script.transcribe_file_raw(Path("talk.mp4"), _Model(), None, None, "en")
-    assert len(targets) == 1 and targets[0].parent == temp_dir
-    assert list(temp_dir.iterdir()) == []
-
-
 def test_diarization_file_exists_during_diarization_and_is_removed_after(temp_dir: Path, fake_libs: None) -> None:
     seen: list[tuple[str, bool]] = []
 

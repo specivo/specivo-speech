@@ -7,7 +7,9 @@ back to ``queued``:
 - a transient failure: ``attempts + 1``, ``run_after`` set to a backoff;
 - a hand-back (the worker is stopping): ``handbacks + 1``, nothing else spent;
 - an expired lease (the worker died): ``lease_losses + 1``; at the poison limit the
-  job fails instead.
+  job fails instead;
+- a hand-over: the worker finished a stage whose successor runs in another pool
+  (``pool`` changes; nothing is counted).
 
 A cancel of a ``queued`` job ends it at once. A ``running`` job gets
 ``cancel_requested``: its worker stops at the next safe point and ends it
@@ -27,15 +29,16 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Connection, Select, case, func, insert, literal_column, select, update
+from sqlalchemy import Connection, Select, case, func, insert, literal_column, select, union_all, update
 from sqlalchemy import delete as sql_delete
 
+from specivo_speech.core import pools
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.notify import wake
 from specivo_speech.store.repos._rows import RowLock, all_rows, changed, locked, one, one_or_none
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
-from specivo_speech.store.tables import jobs, tenants
+from specivo_speech.store.tables import files, jobs, tenants
 from specivo_speech.store.types import utc_after, utcnow
 
 _COLUMNS = tuple(jobs.c[f] for f in JobRow.__dataclass_fields__)
@@ -48,7 +51,7 @@ class NewJob:
     input_file_id: uuid.UUID | None = None
     key_id: uuid.UUID | None = None
     type: str = "transcription"
-    pool: str = "inference"
+    pool: str = pools.MEDIA
     priority: int = 5
     primary_model_id: str | None = None
     max_attempts: int = 3
@@ -207,10 +210,23 @@ def scan(conn: Connection, tenant: TenantContext, bounds: ScanBounds, budget: in
 
 @tenant_scoped
 def reads_file(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> bool:
-    """A queued or running job uses the file as its input."""
+    """A queued or running job reads the file: its input is the file, a live
+    recognition copy of the file, or, when the file is such a copy, the file it was
+    made from (a job of the source reads the copy; a job of the copy keeps its source,
+    which goes with the copy)."""
+    mine = files.c.tenant_id == tenant.tenant_id
+    recognition = files.c.role == "recognition"
+    copies = select(files.c.id).where(
+        mine, recognition, files.c.derived_from_id == file_id, files.c.status != "deleted"
+    )
+    parent = select(files.c.derived_from_id).where(mine, recognition, files.c.id == file_id)
+    # The ids first, then one lookup: an IN list of values (``= ANY`` to PostgreSQL) is
+    # an index condition on ix_jobs_tenant_id_input_file_id; an IN subquery was planned
+    # as a scan of all the tenant's jobs, joined afterwards.
+    ids = [file_id, *conn.execute(union_all(copies, parent)).scalars()]
     stmt = select(jobs.c.id).where(
         jobs.c.tenant_id == tenant.tenant_id,
-        jobs.c.input_file_id == file_id,
+        jobs.c.input_file_id.in_(ids),
         jobs.c.status.in_([_QUEUED, _RUNNING]),
     )
     return conn.execute(stmt.limit(1)).first() is not None
@@ -279,8 +295,8 @@ def delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> bool:
 
 @tenant_scoped
 def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow | None:
-    """Put a ``failed`` job back in the queue with fresh attempts and lease losses; None
-    when not failed."""
+    """Put a ``failed`` job back in the queue with fresh attempts, lease losses and
+    hand-overs; None when not failed."""
     stmt = (
         update(jobs)
         .where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id, jobs.c.status == "failed")
@@ -289,6 +305,7 @@ def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow 
             stage=None,
             attempts=0,
             lease_losses=0,
+            handovers=0,
             cancel_requested=False,
             error=None,
             result=None,
@@ -408,6 +425,34 @@ def hand_back(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, wor
         update(jobs)
         .where(*_mine(tenant, job_id, worker_id))
         .values(stage=None, handbacks=jobs.c.handbacks + 1, updated_at=utcnow(), **_RELEASED, **_REQUEUE_OR_CANCEL)
+        .returning(jobs.c.status, jobs.c.pool)
+    )
+    row = conn.execute(stmt).first()
+    if row is None:
+        return None
+    if row.status == "queued":
+        wake(conn, row.pool)
+    return HandBack(status=row.status, pool=row.pool)
+
+
+@tenant_scoped
+def hand_over(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID, pool: str
+) -> HandBack | None:
+    """The worker finished its stage; the next one belongs to ``pool``: the job is
+    ``queued`` there at once (``cancelled`` instead when a cancel was requested).
+    Counts a hand-over, no attempt and no hand-back. None when the job is no longer ours."""
+    stmt = (
+        update(jobs)
+        .where(*_mine(tenant, job_id, worker_id))
+        .values(
+            pool=pool,
+            stage=None,
+            handovers=jobs.c.handovers + 1,
+            updated_at=utcnow(),
+            **_RELEASED,
+            **_REQUEUE_OR_CANCEL,
+        )
         .returning(jobs.c.status, jobs.c.pool)
     )
     row = conn.execute(stmt).first()

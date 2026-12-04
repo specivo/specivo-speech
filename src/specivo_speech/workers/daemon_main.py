@@ -1,6 +1,8 @@
 """Daemon entry point: prepare the schema, register, load the model, run the worker loop.
 
-Each start registers a new row in ``workers`` (a fresh id). Besides the worker loop the
+Each start registers a new row in ``workers`` (a fresh id). A daemon whose pools are
+only ``media`` (``WORKER_POOLS=media``) is a media worker: it never loads a model, and
+its row says ``kind = media``. Besides the worker loop the
 daemon runs the housekeeping loop that returns jobs with an expired lease to the queue
 and, in a thread of its own, the blob sweep (there is no separate housekeeper process
 yet). Each daemon has its own scratch directory, ``<SCRATCH_DIR>/<worker id>/``.
@@ -28,6 +30,7 @@ from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
+from specivo_speech.core import pools
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import DaemonSettings, load_daemon_settings
 from specivo_speech.queue.claims import report_state
@@ -111,6 +114,25 @@ def main() -> None:
         _run()
 
 
+def _media_only(config: QueueConfig) -> bool:
+    return tuple(config.pools) == (pools.MEDIA,)
+
+
+def _harden(settings: DaemonSettings, config: QueueConfig) -> None:
+    """Non-dumpable process; the media tools' sandbox checked against the kernel. A
+    daemon of the media pool without the sandbox it requires ends with exit code 1."""
+    from specivo_speech.media import sandbox
+
+    sandbox.harden_process(runs_tools=pools.MEDIA in config.pools)
+    if pools.MEDIA not in config.pools:
+        return
+    try:
+        sandbox.check(settings.media_sandbox)
+    except sandbox.SandboxUnavailable as exc:
+        log.error("%s", exc)
+        sys.exit(1)
+
+
 def _register(config: QueueConfig) -> uuid.UUID:
     from specivo_speech.store.engine import begin
     from specivo_speech.store.repos import workers
@@ -121,7 +143,7 @@ def _register(config: QueueConfig) -> uuid.UUID:
             conn,
             workers.NewWorker(
                 id=worker_id,
-                kind="inference",
+                kind=pools.MEDIA if _media_only(config) else pools.INFERENCE,
                 host=socket.gethostname(),
                 version=_version(),
                 pool=",".join(config.pools),
@@ -168,12 +190,13 @@ def _run() -> None:
     settings = load_daemon_settings()
     settings.require_database_password()
     worker_id: uuid.UUID | None = None
+    config = QueueConfig.from_settings(settings)
+    _harden(settings, config)
     try:
         wait_for_schema(settings)
-        config = QueueConfig.from_settings(settings)
         worker_id = _register(config)
         _check_stop()
-        manager = _load_model(settings, worker_id)
+        manager = None if _media_only(config) else _load_model(settings, worker_id)
         _check_stop()
     except StartAborted:
         log.info("Stopped while starting")
@@ -216,7 +239,7 @@ def _blob_sweep(settings: DaemonSettings, blobs: Any) -> Any:
 
 def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID) -> str:
     """This daemon's scratch directory; the directories of workers that no longer run
-    (stopped, unknown, or not seen for two leases) are removed first."""
+    (stopped, unknown, or not seen for two leases; untouched for a lease) are removed first."""
     from specivo_speech.blob import scratch
     from specivo_speech.store.engine import begin
     from specivo_speech.store.repos import workers
@@ -225,7 +248,7 @@ def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.
     try:
         with begin() as conn:
             live = {w.id for w in workers.list_live(conn, 2 * config.lease_secs)}
-        scratch.remove_stale(base, live | {worker_id})
+        scratch.remove_stale(base, live | {worker_id}, min_age_secs=config.lease_secs)
     except Exception as exc:
         log.warning("Could not clean the scratch directory: %s", str(exc).strip()[:200])
     return str(scratch.worker_dir(base, worker_id))
@@ -233,13 +256,15 @@ def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.
 
 def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, manager: Any) -> None:
     from specivo_speech.blob.factory import open_store
+    from specivo_speech.media import runner
+    from specivo_speech.media.policy import MediaPolicy
     from specivo_speech.queue.recovery import Housekeeper
     from specivo_speech.queue.wakeup import make_waiter
     from specivo_speech.store.engine import dispose_sync, sync_engine
     from specivo_speech.workers.daemon import Worker
 
     blobs = open_store(settings, scratch_dir=_scratch_dir(settings, config, worker_id))
-    loaded = manager.current_id()
+    loaded = manager.current_id() if manager is not None else None
     report_state(worker_id, "idle", [loaded] if loaded else [])
     worker = Worker(
         worker_id=worker_id,
@@ -249,6 +274,7 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
         waiter=make_waiter(config, sync_engine()),
         idle_unload_secs=settings.model_idle_unload_secs,
         hurry=hurry_flag,
+        media_policy=MediaPolicy.from_settings(settings),
     )
     housekeeper = Housekeeper(config).start()
     sweep = _blob_sweep(settings, blobs)
@@ -262,6 +288,8 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
             sweep.stop(_SWEEP_STOP_SECS)  # before the engine goes; a stuck one touches no database after
         worker.waiter.close()
         worker.finish_pending()
+        if runner.kill_all():  # a tool of a job left running at shutdown
+            log.warning("Killed media tools still running at shutdown")
         _mark_stopped(worker_id)
         dispose_sync()
     log.info("Daemon stopped")

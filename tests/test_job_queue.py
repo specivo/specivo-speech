@@ -162,7 +162,7 @@ class TestPools:
 
     def test_the_new_jobs_default_pool_is_inference(self, north: Tenant) -> None:
         with begin() as conn:
-            job = jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}))
+            job = jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference"))
         assert job.pool == "inference"
 
 
@@ -211,6 +211,22 @@ class TestLease:
         with begin() as conn:
             again = jobs.retry(conn, north.context, job_id)
         assert again is not None and (again.status, again.lease_losses, again.attempts) == ("queued", 0, 0)
+
+    def test_a_retry_request_clears_the_hand_overs(self, north: Tenant) -> None:
+        """A job that failed at the hand-over limit starts from zero hand-overs again."""
+        from specivo_speech.core import pools
+
+        job_id = _job(north, pool="media")
+        pool = "media"
+        for _ in range(pools.MAX_HANDOVERS):
+            job = helpers.claim(pools=(pool,))
+            pool = "inference" if pool == "media" else "media"
+            with begin() as conn:
+                assert jobs.hand_over(conn, north.context, job.id, worker_id=helpers.WORKER, pool=pool) is not None
+        helpers.fail(helpers.claim(pools=(pool,)))
+        with begin() as conn:
+            again = jobs.retry(conn, north.context, job_id)
+        assert again is not None and (again.status, again.handovers) == ("queued", 0)
 
     def test_a_live_lease_is_left_alone(self, north: Tenant) -> None:
         _job(north)
@@ -350,7 +366,7 @@ class TestWakeUps:
         listener = self._listener("inference")
         try:
             with pytest.raises(RuntimeError), begin() as conn:
-                jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}))
+                jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference"))
                 raise RuntimeError("roll back")
             assert listener.wait(0.3) is False
         finally:
@@ -542,3 +558,12 @@ class TestSweep:
         assert recovery.prune_worker_rows(7 * 86400) == 1
         with guard.unguarded(), begin() as conn:
             assert conn.execute(select(workers_table.c.id)).scalars().all() == [fresh]
+
+
+def test_the_default_pools_of_a_queue_config_are_the_settings_default() -> None:
+    from specivo_speech.core import pools
+    from specivo_speech.core.settings import QueueSettings
+
+    default = QueueSettings.model_fields["worker_pools"].default
+    assert QueueConfig().pools == pools.DEFAULT_WORKER_POOLS == tuple(default.split(","))
+    assert set(QueueConfig().pools) == {pools.MEDIA, pools.INFERENCE}

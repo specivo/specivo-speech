@@ -12,6 +12,9 @@ A worker that is told to stop hands its job back (``hand_back``): ``queued`` aga
 once, no attempt spent; ``cancelled`` instead when a cancel was requested. A beat also
 reports a requested cancel (``cancel_requested``): the worker then stops the job at its
 next safe point and ends it with ``end_cancelled``.
+
+A job whose next stage runs in another pool is handed over (``hand_over``): queued in
+that pool, in the transaction that records the finished stage.
 """
 
 from __future__ import annotations
@@ -20,7 +23,12 @@ import logging
 import threading
 import time
 import uuid
+from collections.abc import Callable
 
+from sqlalchemy import Connection
+
+from specivo_speech.core import pools
+from specivo_speech.core.errors import HandOverLimit
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.failures import job_cancelled
@@ -70,6 +78,23 @@ def hand_back(job: JobRow, worker_id: uuid.UUID) -> bool:
     return outcome is not None
 
 
+def hand_over(job: JobRow, worker_id: uuid.UUID, pool: str, conn: Connection) -> str | None:
+    """Queue ``job`` in ``pool`` for its next stage, inside the caller's transaction (the
+    one that records the stage's output). Returns the job's new status (``queued``, or
+    ``cancelled`` when a cancel was requested); None when the job is no longer ours.
+    Raises ``HandOverLimit`` for a job that moved ``MAX_HANDOVERS`` times already."""
+    if job.handovers >= pools.MAX_HANDOVERS:
+        raise HandOverLimit(f"job {job.id} moved between pools {job.handovers} times")
+    tenant = TenantContext(job.tenant_id)
+    outcome = jobs.hand_over(conn, tenant, job.id, worker_id=worker_id, pool=pool)
+    if outcome is None:
+        return None
+    job_events.add(conn, tenant, job.id, "handed_over", {"worker_id": str(worker_id), "pool": pool})
+    if outcome.status == "cancelled":
+        job_cancelled(conn, tenant, job.id, "hand_over")
+    return outcome.status
+
+
 def end_cancelled(job: JobRow, worker_id: uuid.UUID) -> bool:
     """The job stopped at a safe point because its cancel was requested: ``cancelled``.
     False when it is no longer ours."""
@@ -92,8 +117,18 @@ class Heartbeat:
     extending the lease; it only keeps the worker's row alive until it is stopped.
     """
 
-    def __init__(self, tenant: TenantContext, job_id: uuid.UUID, worker_id: uuid.UUID, config: QueueConfig) -> None:
+    def __init__(
+        self,
+        tenant: TenantContext,
+        job_id: uuid.UUID,
+        worker_id: uuid.UUID,
+        config: QueueConfig,
+        on_beat: Callable[[], None] | None = None,
+    ) -> None:
         self._tenant = tenant
+        # Called after every beat of the worker's row (the worker marks its scratch
+        # directory alive); its errors are logged, never raised.
+        self._on_beat = on_beat
         self._job_id = job_id
         self._worker_id = worker_id
         self._config = config
@@ -147,6 +182,15 @@ class Heartbeat:
                 workers.heartbeat(conn, self._worker_id)
         except Exception as exc:
             log.warning("Worker heartbeat failed: %s", str(exc).strip()[:200])
+        self._call_on_beat()
+
+    def _call_on_beat(self) -> None:
+        if self._on_beat is None:
+            return
+        try:
+            self._on_beat()
+        except Exception as exc:
+            log.warning("Heartbeat hook failed: %s", str(exc).strip()[:200])
 
     def beat(self) -> bool:
         """One beat; False once the job is lost (the caller stops beating)."""
@@ -168,6 +212,7 @@ class Heartbeat:
         else:
             self.beats += 1
             self._last_ok = time.monotonic()
+            self._call_on_beat()
             if ours:
                 return True
             log.warning("Job %s is no longer ours (its lease ran out and it was handed on)", self._job_id)

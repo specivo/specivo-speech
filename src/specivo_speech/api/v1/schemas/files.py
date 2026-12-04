@@ -30,6 +30,7 @@ class FileStatus(StrEnum):
 
 class FileRole(StrEnum):
     SOURCE = "source"
+    RECOGNITION = "recognition"
     CONVERTED = "converted"
     EDITED = "edited"
 
@@ -62,13 +63,39 @@ class FileUploadForm(RequestModel):
     )
 
 
+class AudioStreamInfo(ResponseModel):
+    index: int = Field(description="Position among the file's audio streams, from 0.")
+    codec: str | None
+    sample_rate: int | None
+    channels: int | None
+    duration_ms: int | None
+
+
+class MediaInfo(ResponseModel):
+    """What the media worker's probe found in the content."""
+
+    container: str = Field(description="The container as ffprobe names it, e.g. `wav`, `mov,mp4,m4a,3gp,3g2,mj2`.")
+    duration_ms: int | None
+    stream_count: int = Field(description="Streams of every kind (audio, video, subtitles, data).")
+    has_video: bool
+    audio_streams: list[AudioStreamInfo]
+
+
 class FileResource(ResponseModel):
     id: uuid.UUID
     status: FileStatus = Field(
         description="`ready` after an upload. `deleted`: the content is gone (deleted by the client, by "
         "`retention.source = delete_on_success` of a job, or by expiry); the row stays while jobs refer to it."
     )
-    role: str = open_string(FileRole, "`source` (an upload); later `converted`, `edited`.")
+    role: str = open_string(
+        FileRole,
+        "`source` (an upload); `recognition`: the audio the recognisers get, made from a source by the media "
+        "worker (FLAC, 16 kHz, mono; deleted with its source); later `converted`, `edited`.",
+    )
+    derived_from: uuid.UUID | None = Field(default=None, description="The file this one was made from.")
+    media: MediaInfo | None = Field(
+        default=None, description="The probe of the content; null until a media job has read the file."
+    )
     bytes: int | None = Field(description="Size of the content; null while `pending`.")
     sha256: str | None = Field(description="Hex SHA-256 of the content; null while `pending`.")
     filename: FileName | None

@@ -1,9 +1,9 @@
 """The batch daemon with a model manager that only waits: for tests that run it as a process.
 
 ``python -m tests.fake_daemon`` runs ``specivo_speech.workers.daemon_main`` unchanged,
-with ``FAKE_TRANSCRIBE_SECS`` (default 1) as the time one transcription takes and no
-ffprobe. Everything else (settings, schema check, claims, heartbeat, signals, sweeps,
-wake-ups) is the real daemon.
+with ``FAKE_TRANSCRIBE_SECS`` (default 1) as the time one transcription takes.
+Everything else (settings, schema check, claims, heartbeat, signals, sweeps, wake-ups,
+the media pool's real ffmpeg work) is the real daemon.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from specivo_speech.engines import model_manager
-from specivo_speech.media import probe
 from specivo_speech.registry import model_registry as reg
 
 
@@ -48,7 +47,6 @@ class WaitingManager:
 
 def main() -> None:
     model_manager.ModelManager = WaitingManager  # ty: ignore[invalid-assignment]
-    probe.duration_seconds = lambda path: 1.5  # ty: ignore[invalid-assignment]
     from specivo_speech.workers import daemon_main
 
     daemon_main.main()

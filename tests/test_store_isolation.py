@@ -360,6 +360,20 @@ def test_a_tenant_with_data_cannot_be_deleted(north: Tenant) -> None:
 def north_data(north: Tenant, test_settings) -> dict[str, Any]:
     with begin() as conn:
         file = _file(conn, north)
+        copy_id = uuid.uuid4()
+        files.create_derived(
+            conn,
+            north.context,
+            files.NewDerivedFile(
+                id=copy_id,
+                derived_from_id=file.id,
+                role="recognition",
+                blob_key=f"k/{copy_id}",
+                size=1,
+                sha256="0" * 64,
+                media={"duration_ms": 1500},
+            ),
+        )
         key, _ = keys.create(conn, north.context, name="k", scopes=["batch"])
         job = _job(conn, north, file.id, key.id)
         job_events.add(conn, north.context, job.id, "created")
@@ -409,6 +423,10 @@ MATRIX = {
     "files.delete": (lambda c, t, d: files.delete(c, t, d["file"]), False),
     "files.live_blob_keys": (lambda c, t, d: files.live_blob_keys(c, t, [d["file"]]), set()),
     "files.is_stored": (lambda c, t, d: files.is_stored(c, t, d["file"], d["file_key"]), False),
+    "files.set_media": (lambda c, t, d: files.set_media(c, t, d["file"], {"duration_ms": 1}), False),
+    "files.recognition_copy": (lambda c, t, d: files.recognition_copy(c, t, d["file"]), None),
+    "files.derived_copies": (lambda c, t, d: files.derived_copies(c, t, d["file"]), []),
+    "files.delete_copies": (lambda c, t, d: files.delete_copies(c, t, d["file"]), []),
     "jobs.get": (lambda c, t, d: jobs.get(c, t, d["job"]), None),
     "jobs.list_recent": (lambda c, t, d: jobs.list_recent(c, t), []),
     "jobs.delete": (lambda c, t, d: jobs.delete(c, t, d["job"]), False),
@@ -448,6 +466,10 @@ MATRIX = {
         None,
     ),
     "jobs.hand_back": (lambda c, t, d: jobs.hand_back(c, t, d["running"], worker_id=helpers.WORKER), None),
+    "jobs.hand_over": (
+        lambda c, t, d: jobs.hand_over(c, t, d["running"], worker_id=helpers.WORKER, pool="media"),
+        None,
+    ),
     "jobs.recover_lease": (
         lambda c, t, d: jobs.recover_lease(c, t, d["running"], max_lease_losses=3, error={}),
         None,
@@ -467,6 +489,7 @@ MATRIX = {
 # Tenant-scoped functions that only add rows of the caller's own tenant.
 WRITERS = {
     "files.create",
+    "files.create_derived",
     "jobs.create",
     "job_events.add",
     "transcripts.create",
@@ -501,6 +524,7 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
             MATRIX[name][0](conn, south.context, north_data)
     with begin() as conn:
         assert files.get(conn, north.context, north_data["file"]) is not None
+        assert files.recognition_copy(conn, north.context, north_data["file"]) is not None
         job = jobs.get(conn, north.context, north_data["job"])
         assert job is not None and job.status == "succeeded"
         assert jobs.get(conn, north.context, north_data["failed"]) is not None

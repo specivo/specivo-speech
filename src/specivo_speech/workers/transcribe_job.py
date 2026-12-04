@@ -1,4 +1,10 @@
-"""One transcription job, start to finish, for the batch daemon.
+"""The recognition part of a transcription job, for a worker of the ``inference`` pool.
+
+The job reads the ``recognition`` audio a media worker made from its input
+(``workers.media_job``), or the input itself when that is recognition audio; when there
+is none (the copy was deleted meanwhile), or the copy's content is gone, it hands the
+job over to the ``media`` pool first (a hand-over like any other, counted against the
+limit). The engines only ever read that audio, never the upload itself.
 
 The job's request (``{"transcription": {...}}``) carries everything decided at
 submission (model, language, word timings, diarization, retention); the worker reads no
@@ -22,16 +28,17 @@ import logging
 import time
 import uuid
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from sqlalchemy import Connection
 
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
+from specivo_speech.core import pools
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
@@ -43,15 +50,14 @@ from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.transcript import v1
 from specivo_speech.transcript.assemble import Run, assemble, ms
+from specivo_speech.workers.steps import LostClaim, hand_over, input_file, remove_quietly, set_stage
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.job")
 
 TRANSCRIPT_FORMAT_VERSION = v1.VERSION
 
-
-class LostClaim(Exception):
-    """The job is no longer this worker's: handed to another worker, or deleted."""
+__all__ = ["LostClaim", "Settings", "plan_for", "process"]
 
 
 @dataclass(frozen=True)
@@ -113,30 +119,25 @@ def plan_for(settings: Settings, spec: reg.ModelSpec) -> Plan:
     )
 
 
-def _input(conn: Connection, tenant: TenantContext, job: JobRow) -> FileRow:
-    file = files.get(conn, tenant, job.input_file_id) if job.input_file_id else None
-    if file is None or file.status != "ready" or not file.blob_key:
-        raise SourceMissing("the job's input file is gone")
-    return file
+class _CopyLost(Exception):
+    """The content of the input's recognition copy is gone (the input is still there)."""
 
 
 @contextmanager
-def _source(blobs: TenantBlobs, file: FileRow, stop: StopSignal) -> Generator[Path]:
-    """The input as a local file for ffprobe and the engines (a copy from object
+def _source(blobs: TenantBlobs, file: FileRow, stop: StopSignal, *, copy: bool) -> Generator[Path]:
+    """The recognition audio as a local file for the engines (a copy from object
     storage in the daemon's scratch directory, removed when the block ends; the blob's
-    own file on a local store). A stop request ends the copy between chunks."""
-    try:
-        with blobs.materialise(file.blob_key or "", stop.check) as path:
-            yield path
-    except BlobNotFound as exc:
-        raise SourceMissing(f"source content is missing for file {file.id}") from exc
-
-
-def _stage(tenant: TenantContext, job: JobRow, worker_id: uuid.UUID, stage: str, data: dict[str, Any]) -> None:
-    with begin(tenant) as conn:
-        if not jobs.set_stage(conn, tenant, job.id, worker_id=worker_id, stage=stage):
-            raise LostClaim(str(job.id))
-        job_events.add(conn, tenant, job.id, stage, data)
+    own file on a local store). A stop request ends the copy between chunks. Missing
+    content: ``_CopyLost`` for a copy made from the input, ``SourceMissing`` for the
+    input itself."""
+    with ExitStack() as stack:
+        try:  # only the copy-out: nothing the engines raise is taken for missing content
+            path = stack.enter_context(blobs.materialise(file.blob_key or "", stop.check))
+        except BlobNotFound as exc:
+            if copy:
+                raise _CopyLost(str(file.id)) from exc
+            raise SourceMissing(f"source content is missing for file {file.id}") from exc
+        yield path
 
 
 def _write_transcript(job: JobRow, blobs: TenantBlobs, document: dict[str, Any]) -> NewTranscript:
@@ -197,7 +198,9 @@ def _finish(
 
 
 def _release_source(blobs: TenantBlobs, job: JobRow, file: FileRow) -> None:
-    """After success: drop the uploaded content when the request's retention says so.
+    """After success: drop the uploaded content, and its recognition audio, when the
+    request's retention says so, and no other queued or running job reads the file (the
+    last of them releases it, when its own retention says so).
 
     The job has succeeded (committed) already: a failure here is logged, never reported
     as the job's failure.
@@ -207,8 +210,16 @@ def _release_source(blobs: TenantBlobs, job: JobRow, file: FileRow) -> None:
     tenant = blobs.tenant
     try:
         with begin(tenant) as conn:
+            # FOR UPDATE: waits for a job being created from the file, so the check sees it.
+            files.get(conn, tenant, file.id, lock="update")
+            files.derived_copies(conn, tenant, file.id, lock="update")  # and from one of its copies
+            if jobs.reads_file(conn, tenant, file.id):
+                log.info("Job %s succeeded; its source stays for the other jobs that read it", job.id)
+                return
             files.mark_deleted(conn, tenant, file.id)
-        blobs.delete(file.blob_key or "")
+            keys = [file.blob_key or "", *files.delete_copies(conn, tenant, file.id)]
+        for key in keys:
+            blobs.delete(key)
     except Exception as exc:
         log.warning("Job %s succeeded, but its source could not be released: %s", job.id, exc)
 
@@ -220,9 +231,15 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
     tenant = TenantContext(job.tenant_id)
     blobs = store.for_tenant(tenant)
     with begin(tenant) as conn:
-        file = _input(conn, tenant, job)
-    with _source(blobs, file, stop) as source:
-        outcome = _recognise(job, manager, worker_id, source, stop)
+        file = input_file(conn, tenant, job)
+        audio = file if file.role == "recognition" else files.recognition_copy(conn, tenant, file.id)
+    if audio is None:
+        _to_media(job, worker_id)
+    try:
+        with _source(blobs, audio, stop, copy=audio is not file) as source:
+            outcome = _recognise(job, manager, worker_id, _Audio(source, _duration_secs(audio)), stop)
+    except _CopyLost:
+        _to_media(job, worker_id, lost=audio)
     # Finishing: a shutdown lets it store the result (with a bounded extra grace); a
     # lost lease or a cancel stops it here, before anything is written.
     stop.finishing.set()
@@ -236,7 +253,7 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
         if commit_outcome_unknown(exc):
             log.warning("Job %s: the connection broke while finishing; transcript %s kept", job.id, transcript.id)
         else:
-            _remove_quietly(blobs, transcript.blob_key)
+            remove_quietly(blobs, transcript.blob_key)
         raise
     _release_source(blobs, job, file)
     log.info(
@@ -248,6 +265,31 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
     )
 
 
+def _to_media(job: JobRow, worker_id: uuid.UUID, lost: FileRow | None = None) -> NoReturn:
+    """No recognition audio: the job goes to the media pool to be prepared first (a
+    hand-over, counted against ``MAX_HANDOVERS``). ``lost``: a copy whose content is
+    gone; it is marked deleted in the same transaction, so the media worker makes a
+    new one."""
+    tenant = TenantContext(job.tenant_id)
+    with begin(tenant) as conn:
+        if lost is not None:
+            files.mark_deleted(conn, tenant, lost.id)
+        outcome = hand_over(conn, job, worker_id, pools.MEDIA)
+    if lost is not None:
+        log.warning(
+            "Job %s: the content of recognition audio %s is gone; it goes back to the media pool", job.id, lost.id
+        )
+    else:
+        log.info("Job %s has no recognition audio (any more); it goes back to the media pool", job.id)
+    raise outcome
+
+
+def _duration_secs(audio: FileRow) -> float | None:
+    """The audio's duration from its probe, when known."""
+    duration_ms = (audio.media or {}).get("duration_ms")
+    return duration_ms / 1000 if isinstance(duration_ms, int | float) else None
+
+
 @dataclass(frozen=True)
 class _Outcome:
     plan: Plan
@@ -256,26 +298,29 @@ class _Outcome:
     facts: dict[str, Any]
 
 
-def _recognise(job: JobRow, manager: Any, worker_id: uuid.UUID, source: Path, stop: StopSignal) -> _Outcome:
-    """Load the model, probe and transcribe the local copy of the input."""
-    from specivo_speech.media.probe import duration_seconds
+@dataclass(frozen=True)
+class _Audio:
+    path: Path  # local copy of the recognition audio
+    duration: float | None  # seconds, from its probe
 
+
+def _recognise(job: JobRow, manager: Any, worker_id: uuid.UUID, audio: _Audio, stop: StopSignal) -> _Outcome:
+    """Load the model and transcribe the local copy of the recognition audio."""
     tenant = TenantContext(job.tenant_id)
     settings = Settings.of(job)
     stop.check()
     spec = manager.ensure(settings.model_id or reg.DEFAULT_MODEL_ID)
     plan = plan_for(settings, spec)
-    duration = duration_seconds(source)
     stop.check()
-    _stage(tenant, job, worker_id, "transcribing", {"model": plan.model_id, "language": plan.language})
+    set_stage(tenant, job, worker_id, "transcribing", {"model": plan.model_id, "language": plan.language})
     started = time.monotonic()
-    raw = manager.transcribe(plan.model_id, source, plan.language, plan.diarize_method)
+    raw = manager.transcribe(plan.model_id, audio.path, plan.language, plan.diarize_method)
     transcribe_secs = time.monotonic() - started
     facts = {
         "model": plan.model_id,
         "language": plan.language,
         "diarize_method": plan.diarize_method,
-        "duration_secs": duration,
+        "duration_secs": audio.duration,
         "transcribe_secs": round(transcribe_secs, 3),
         "device": manager._device,
         "warnings": plan.warnings,
@@ -307,11 +352,3 @@ def _document(job: JobRow, file: FileRow, manager: Any, outcome: _Outcome) -> di
         warnings=plan.warnings,
     )
     return assemble(outcome.raw, run)
-
-
-def _remove_quietly(blobs: TenantBlobs, key: str) -> None:
-    """Best effort: a blob left behind is an orphan the blob sweep removes."""
-    try:
-        blobs.delete(key)
-    except Exception as exc:
-        log.warning("Could not remove blob of tenant %s: %s", blobs.tenant.tenant_id, str(exc).strip()[:200])

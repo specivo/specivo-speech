@@ -28,6 +28,7 @@ from specivo_speech.store.tables import workers as workers_table
 from specivo_speech.transcript.v1 import Transcript
 from specivo_speech.workers import transcribe_job
 from specivo_speech.workers.daemon import Worker
+from tests import helpers
 from tests.conftest import Tenant
 
 
@@ -82,13 +83,6 @@ class FakeManager:
         self.released += 1
 
 
-@pytest.fixture(autouse=True)
-def _no_ffprobe(monkeypatch: pytest.MonkeyPatch) -> None:
-    from specivo_speech.media import probe
-
-    monkeypatch.setattr(probe, "duration_seconds", lambda path: 1.5)
-
-
 @pytest.fixture
 def blobs(tmp_path: Path) -> BlobStore:
     return LocalBlobStore(tmp_path / "blobs")
@@ -130,10 +124,14 @@ def _submit(tenant: Tenant, blobs: BlobStore, request: dict | None = None, max_a
     req = _request()
     with begin() as conn:
         files.create(conn, tenant.context, files.NewFile(id=file_id, blob_key=key, size=12, sha256="0" * 64))
+    helpers.add_recognition_copy(blobs, tenant.context, file_id)
+    with begin() as conn:
         job = jobs.create(
             conn,
             tenant.context,
-            jobs.NewJob(id=new_id(), request=request or req, input_file_id=file_id, max_attempts=max_attempts),
+            jobs.NewJob(
+                id=new_id(), request=request or req, input_file_id=file_id, max_attempts=max_attempts, pool="inference"
+            ),
         )
     return job.id
 
@@ -190,7 +188,7 @@ def test_the_source_stays_when_retention_says_keep(north: Tenant, blobs: BlobSto
     job_id = _submit(north, blobs, _request(retention="keep"))
     _worker(blobs).round(threading.Event())
     assert _job(north, job_id).status == "succeeded"
-    assert len(_keys(blobs, "files")) == 1
+    assert len(_keys(blobs, "files")) == 2  # the source and its recognition audio
 
 
 def test_a_failure_is_retried_later(north: Tenant, blobs: BlobStore) -> None:
@@ -222,7 +220,10 @@ def test_a_missing_source_fails_at_once_on_either_store(north: Tenant, blob_stor
     job_id = _submit(north, blob_store)
     for key in _keys(blob_store, "files"):
         blob_store.delete(key)
-    _worker(blob_store).round(threading.Event())
+    worker = _worker(blob_store)
+    worker.round(threading.Event())  # the copy's content is gone: back to the media pool
+    assert (_job(north, job_id).status, _job(north, job_id).pool) == ("queued", "media")
+    worker.round(threading.Event())  # and the upload's too
     assert _job(north, job_id).error["code"] == "source_missing"
 
 
@@ -230,7 +231,9 @@ def test_a_missing_source_fails_at_once(north: Tenant, blobs: BlobStore) -> None
     job_id = _submit(north, blobs)
     for key in _keys(blobs, "files"):
         blobs.delete(key)
-    _worker(blobs).round(threading.Event())
+    worker = _worker(blobs)
+    for _ in range(2):  # inference hands it to media (copy gone), media finds no upload
+        worker.round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.error["code"], job.error["retryable"]) == ("failed", "source_missing", False)
     assert job.error["message"] == "The uploaded media is no longer available."
@@ -822,7 +825,7 @@ def test_a_cancel_stops_a_running_job_at_its_next_safe_point(north: Tenant, blob
     assert _kinds(north, job_id)[-1] == "cancelled"
     assert [e["type"] for e in _table(outbox_events)] == ["job.cancelled"]
     assert _table(transcripts) == []
-    assert len(_keys(blobs, "files")) == 1  # the input file is kept
+    assert len(_keys(blobs, "files")) == 2  # the input file and its recognition audio are kept
 
 
 def test_a_cancel_that_comes_while_the_result_is_stored_lets_the_job_succeed(

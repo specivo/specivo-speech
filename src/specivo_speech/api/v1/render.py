@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from specivo_speech.api.v1.schemas.files import FileResource, FileStatus
+from specivo_speech.api.v1.schemas.files import FileResource, FileStatus, MediaInfo
 from specivo_speech.api.v1.schemas.jobs import (
     JobError,
     JobEvent,
@@ -30,6 +30,8 @@ def file_resource(row: FileRow) -> FileResource:
         created_at=row.created_at,
         expires_at=row.expires_at,
         deleted_at=row.deleted_at,
+        derived_from=row.derived_from_id,
+        media=MediaInfo.model_validate(row.media) if row.media else None,
     )
 
 
