@@ -246,12 +246,19 @@ def load_audio_16k(filepath: Path, recognition_only: bool = False) -> object:
 
     The batch daemon's input is the recognition audio the media worker prepared (FLAC,
     16 kHz, mono), read here with libsndfile; with ``recognition_only`` (the daemon)
-    anything else is ``UnsupportedInput``, so the daemon never starts ffmpeg. Without it
+    its header must say FLAC, 16-bit PCM, 16 kHz, mono (``recognition_audio.require``)
+    and anything else is ``UnsupportedInput``, so the daemon never starts ffmpeg. Without it
     (the standalone command on a local recording) other files go through WhisperX's
     own loader, which runs ffmpeg.
     """
     import soundfile as sf
 
+    if recognition_only:
+        from specivo_speech.engines import recognition_audio
+
+        recognition_audio.require(filepath)  # FLAC, 16-bit PCM, 16 kHz, mono, before any decoding
+        audio, _rate = sf.read(str(filepath), dtype="float32")
+        return audio
     try:
         info = sf.info(str(filepath))
     except Exception:
@@ -259,10 +266,6 @@ def load_audio_16k(filepath: Path, recognition_only: bool = False) -> object:
     if info is not None and info.samplerate == 16000 and info.channels == 1:
         audio, _rate = sf.read(str(filepath), dtype="float32")
         return audio
-    if recognition_only:
-        from specivo_speech.core.errors import UnsupportedInput
-
-        raise UnsupportedInput("the input is not 16 kHz mono recognition audio")
     import whisperx
 
     return whisperx.load_audio(str(filepath), sr=16000)

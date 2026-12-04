@@ -284,7 +284,9 @@ def _to_wav(src: Path, dst: Path) -> None:
     import soundfile
 
     from specivo_speech.core.errors import UnsupportedInput
+    from specivo_speech.engines import recognition_audio
 
+    recognition_audio.require(src)  # FLAC, 16-bit PCM, 16 kHz, mono, before any decoding
     try:
         with soundfile.SoundFile(str(src)) as audio:
             if audio.samplerate != SAMPLE_RATE or audio.channels != 1:
@@ -301,18 +303,20 @@ _LOADER_USERS = ("gigaam", "gigaam.preprocess", "gigaam.model", "gigaam.vad_util
 
 def load_recognition_audio(audio_path: str, sample_rate: int = SAMPLE_RATE):
     """The package's ``load_audio`` without ffmpeg: a float32 tensor of 16 kHz mono
-    audio read with soundfile; ``UnsupportedInput`` for anything else."""
+    audio read with soundfile (the WAV ``_to_wav`` wrote from checked recognition
+    audio); ``UnsupportedInput`` for anything else, from the header, before decoding."""
     import soundfile
     import torch
 
     from specivo_speech.core.errors import UnsupportedInput
 
     try:
-        data, rate = soundfile.read(str(audio_path), dtype="float32", always_2d=True)
-    except soundfile.LibsndfileError as exc:
+        info = soundfile.info(str(audio_path))
+        if info.samplerate != sample_rate or info.channels != 1:
+            raise UnsupportedInput("the input is not 16 kHz mono recognition audio")
+        data, _rate = soundfile.read(str(audio_path), dtype="float32", always_2d=True)
+    except (soundfile.LibsndfileError, RuntimeError) as exc:
         raise UnsupportedInput("the recognition audio could not be read") from exc
-    if rate != sample_rate or data.shape[1] != 1:
-        raise UnsupportedInput("the input is not 16 kHz mono recognition audio")
     return torch.from_numpy(data[:, 0].copy())
 
 
