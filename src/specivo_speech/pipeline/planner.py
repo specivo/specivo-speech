@@ -273,6 +273,12 @@ def _unsupported(language: str, available: Available, model: str | None = None) 
 
 
 def _no_detection(request: Request, available: Available) -> PlanRefused:
+    """Detection is needed and nothing installed detects. A plain ``auto`` keeps the
+    answer it had before detection options existed (``unsupported_language``, with
+    ``reason``); ``languages`` or ``code_switching`` get ``language_detection_unavailable``."""
+    if not request.candidates and request.code_switching == "off":
+        details = {"language": AUTO, "supported": available.languages(), "reason": "detection_unavailable"}
+        return PlanRefused(UNSUPPORTED_LANGUAGE, "No installed model detects the language; give `language`.", details)
     details: dict[str, Any] = {"supported": available.languages()}
     if request.candidates:
         details["candidates"] = list(request.candidates)
@@ -399,7 +405,7 @@ def _recognition(
     languages = request.candidates or entry.languages
     others: dict[str, str] = {}
     for language in languages:
-        own = _routed(Request(language=language, tier=request.tier), available, rules).model or ""
+        own = _routed(replace(request, language=language, candidates=()), available, rules).model or ""
         if own != entry.id:
             others[language] = own
     recognition = Choice(chosen.status, model=chosen.model, rule=chosen.rule, models=others or None)

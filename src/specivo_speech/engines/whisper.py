@@ -270,7 +270,10 @@ def _span(
         (code, max(p, 0.0)) for code, p in found if (not candidates or code in candidates) and (not own or code in own)
     ]
     if not kept:  # nothing allowed was scored: the first allowed language, unsure
-        fallback = (candidates or own or tuple(code for code, _ in found[:1]) or ("en",))[0]
+        allowed = candidates or own or tuple(code for code, _ in found[:1])
+        if not allowed:
+            raise RuntimeError("the model scored no language")
+        fallback = allowed[0]
         kept = [(fallback, 0.0)]
     kept.sort(key=lambda item: -item[1])
     total = sum(p for _, p in kept)

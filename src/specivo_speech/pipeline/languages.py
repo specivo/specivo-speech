@@ -14,7 +14,8 @@ Each language's share is its sum over the total. A winner under ``uncertain_shar
 **Per chunk** (``segments``): every chunk is identified, then smoothed:
 
 1. A chunk shorter than ``min_run_ms``, or answered with a confidence under
-   ``min_confidence``, takes the language of its longer neighbour.
+   ``min_confidence``, takes the language of its longer neighbour that is neither
+   (without one it keeps its own).
 2. A single chunk in another language between two runs of one language keeps its own
    only when it is longer than ``island_ms`` and its confidence is above
    ``island_confidence``.
@@ -162,12 +163,14 @@ def _length(chunk: Chunk) -> int:
 def _absorb_weak(
     chunks: Sequence[Chunk], labels: list[str], confidence: Sequence[float], policy: DetectionPolicy
 ) -> list[str]:
-    """A short or unsure chunk takes the language of its longer neighbour (as identified)."""
+    """A short or unsure chunk takes the language of its longer strong neighbour (long
+    and sure enough itself); without a strong neighbour it keeps its own."""
+    strong = [_length(c) >= policy.min_run_ms and confidence[i] >= policy.min_confidence for i, c in enumerate(chunks)]
     out = list(labels)
-    for i, chunk in enumerate(chunks):
-        if _length(chunk) >= policy.min_run_ms and confidence[i] >= policy.min_confidence:
+    for i in range(len(chunks)):
+        if strong[i]:
             continue
-        neighbours = [j for j in (i - 1, i + 1) if 0 <= j < len(chunks)]
+        neighbours = [j for j in (i - 1, i + 1) if 0 <= j < len(chunks) and strong[j]]
         if neighbours:
             longer = max(neighbours, key=lambda j: (_length(chunks[j]), -j))
             out[i] = labels[longer]

@@ -80,9 +80,9 @@ class LanguageCoverage(ResponseModel):
     punctuators: list[str]
     word_unit: str | None = Field(
         default=None,
-        description="What a timed word is for the language: the first aligner's unit (`word`, `token`, `char`), "
+        description="What a timed word is for the language: the first aligner's unit (`word`, `character`), "
         "or `word` with a recogniser that times words itself; null without word timings. Added in 0.2.0.",
-        json_schema_extra={"x-known-values": ["word", "token", "char"]},
+        json_schema_extra={"x-known-values": ["word", "character"]},
     )
 
 

@@ -26,7 +26,7 @@ Refused at submit with `422`:
 |---|---|
 | `invalid_params` | `languages` or `code_switching: segments` together with a `language` other than `auto`; more than 5 candidates |
 | `unsupported_language` | A language or candidate that no installed recogniser covers (`details.supported` lists the codes that are), or a pinned recogniser that does not cover every candidate |
-| `language_detection_unavailable` | Detection was asked for, and no installed recogniser detects the language (among the candidates). `language: auto` on a deployment with a single installed language runs that language instead |
+| `language_detection_unavailable` | `languages` or `code_switching: segments`, and no installed recogniser detects the language (among the candidates). A plain `language: auto` gets `unsupported_language` with `details.reason: detection_unavailable` instead, and on a deployment with a single installed language runs that language |
 | `alignment_unavailable` | `word_timings: required` and a language the job may run in (each candidate, or every language detection may find) has no aligner |
 
 ## Detection
@@ -49,7 +49,7 @@ warning `language_uncertain`; when two languages each have more than 0.3, also
 **Per chunk** (`code_switching: segments`): every chunk is identified, then smoothed:
 
 1. A chunk shorter than 3 s, or identified with a confidence under 0.5, takes the language of its
-   longer neighbour.
+   longer neighbour that is neither (without one it keeps its own).
 2. A single chunk in another language between two runs of one language keeps its own only when it
    is longer than 5 s and its confidence is above 0.8.
 3. At most 3 languages per file: the ones with the least speech beyond that take their
@@ -88,6 +88,7 @@ timings.
 | Same, `word_timings: required` | | | Refused at submit with `alignment_unavailable` |
 | The recogniser times words itself | `alignment` not run for its language | `word_timings: native` | None |
 | Detection unsure | `language_id`: `detected` with shares | The winner's language | `language_uncertain` |
+| Detection failed | `language_id`: `failed` | Recognised by the main recogniser, which detects the language itself | `language_id_failed` |
 
 A client that only checks `status == "succeeded"` and ignores `warnings` still gets correct data:
 what is missing is `null`, never invented.

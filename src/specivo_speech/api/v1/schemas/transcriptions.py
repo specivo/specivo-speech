@@ -88,7 +88,7 @@ CODE_SWITCHING_TEXT = (
     "than `auto`. Added in 0.2.0."
 )
 LANGUAGES_TEXT = (
-    "Candidate languages (2 to 5, compared by their primary subtag): detection may only answer with one "
+    "Candidate languages (1 to 5, compared by their primary subtag): detection may only answer with one "
     "of them. Implies detection: refused (422 `invalid_params`) with a `language` other than `auto`. "
     "One candidate runs that language without detection. A candidate no installed recogniser covers is "
     "422 `unsupported_language`; no installed recogniser that detects among them, 422 "
@@ -109,7 +109,8 @@ Language = Annotated[
         description="`auto` (detect) or a language code. Without it the tenant's default language "
         "applies, else `auto`; with `languages` or `code_switching: segments`, `auto`. On a deployment "
         "where no installed recogniser detects the language, `auto` runs the one language installed, "
-        "or is refused with 422 `language_detection_unavailable`.",
+        "or is refused with 422 `unsupported_language` (`details.reason`: `detection_unavailable`; "
+        "`language_detection_unavailable` with `languages` or `code_switching: segments`).",
         examples=["auto", "th"],
     ),
 ]

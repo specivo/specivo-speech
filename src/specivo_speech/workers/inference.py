@@ -210,6 +210,9 @@ def stages(
 
 
 def _language_id(job_plan: Plan, pool: ModelPool, policy: DetectionPolicy) -> PlannedStage:
+    """Detection is preferred: when it fails the job goes on with ``language_id_failed``,
+    every chunk goes to the main recogniser, which detects the language itself (within the
+    candidates)."""
     choice = job_plan.language_id
     if choice.status != planner.PLANNED or not choice.model:
         return _not_run(StageName.LANGUAGE_ID, choice)
@@ -219,6 +222,7 @@ def _language_id(job_plan: Plan, pool: ModelPool, policy: DetectionPolicy) -> Pl
         routes=(_route(pool, "recognizer", choice.model),),
         options=LanguageIdOptions(candidates=job_plan.candidates, per_chunk=per_chunk),
         then=LanguageAssigner(policy, per_chunk=per_chunk),
+        requirement="preferred",
     )
 
 
@@ -304,7 +308,12 @@ def uncovered_alignment(job_plan: Plan, alignment_ok: bool, segments: Sequence[R
     counts = Counter(
         s.language
         for s in segments
-        if s.words is None and s.language and s.language not in covered and primary(s.language) not in covered
+        if s.words is None
+        and s.word_source != "native"
+        and s.text.strip()
+        and s.language
+        and s.language not in covered
+        and primary(s.language) not in covered
     )
     return [
         {

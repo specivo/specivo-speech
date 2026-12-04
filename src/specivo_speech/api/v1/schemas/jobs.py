@@ -221,9 +221,12 @@ class JobResource(ResponseModel):
     plan: dict[str, Any] | None = Field(
         default=None,
         description="Transcriptions: the model of each stage as the planner chose it at submit, with the reason "
-        "(`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable` or `not_requested`; `model`, or "
-        "`models` per language for the alignment; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, "
-        "`coverage`, `default`). The shape may grow inside `/v1`.",
+        "(`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable`, `not_requested` or `not_needed`; "
+        "`model`; `models`: for the alignment the aligner of every language, for the recognition only the "
+        "languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, "
+        "`tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: "
+        "the `language_id` stage, and `candidates` and `code_switching` when the request gave them. The shape "
+        "may grow inside `/v1`.",
     )
     input_file_id: uuid.UUID | None
     attempt: int = Field(description="Attempts spent so far (restarts and deploys spend none).")

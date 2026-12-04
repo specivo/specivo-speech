@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from specivo_speech.pipeline.drivers import DRIVERS, Carry, Route, halve_batch
+from specivo_speech.pipeline.drivers import DRIVERS, Carry, Route, RouteLoadFailed, halve_batch
 from specivo_speech.pipeline.records import FAILED, StageRecord
 from specivo_speech.pipeline.retry import RetryPolicy
 from specivo_speech.pipeline.state import PipelineState
@@ -323,7 +323,9 @@ class Runner:
     ) -> tuple[Any | None, str | None]:
         """Run the stage; its output and the digest of its checkpoint (None, None for a
         preferred stage that failed). A model that fails to load ends the attempt before
-        the stage starts: its record stays ``pending`` and the job's error names no stage."""
+        the stage starts: its record stays ``pending`` and the job's error names no stage.
+        With several routes a later one loads inside the stage; its failure ends the
+        attempt the same way (the error names no stage), not as a failure of the stage."""
         self.stop.check()
         # One route: its model loads before the stage is timed. Several (recognisers of
         # several languages): each loads when its turn comes (``drivers``).
@@ -337,6 +339,8 @@ class Runner:
             output, tries, elapsed = self._tries(index, planned, state)
         except StageStopped:
             raise
+        except RouteLoadFailed as exc:
+            raise exc.error from exc.error.__cause__
         except Exception as exc:
             self._failed(index, planned, exc)
             return None, None

@@ -575,7 +575,9 @@ class TestSubmit:
             conn.execute(delete(workers_table))
         helpers.register_inference_worker(["gigaam-v4-ctc", "whisper-th-large-v3-combined", "silero-vad-v6"])
         file = await upload(client)
-        found = error(await transcribe(client, file["id"], language="auto"), 422)
+        plain = error(await transcribe(client, file["id"], language="auto"), 422)
+        assert (plain["code"], plain["details"]["reason"]) == ("unsupported_language", "detection_unavailable")
+        found = error(await transcribe(client, file["id"], code_switching="segments"), 422)
         assert (found["code"], found["details"]["supported"]) == ("language_detection_unavailable", ["ru", "th"])
 
     async def test_capabilities_show_the_word_unit_and_detection(self, client: Any) -> None:
@@ -632,3 +634,44 @@ def test_a_two_language_job_runs_through_the_worker(
     ]
     assert document["warnings"] == job.warnings
     assert sorted(transcript["languages"]) == ["en", "th"]
+
+
+def test_two_weak_chunks_side_by_side_keep_their_own_languages() -> None:
+    short = _chunks((0, 2_000), (2_500, 4_800))
+    detection = languages.per_chunk(short, [_span(short[0], "en"), _span(short[1], "th")], DetectionPolicy())
+    assert dict(detection.chunk_languages) == {0: "en", 1: "th"}, "no strong neighbour: never swapped"
+    unsure = _chunks((0, 8_000), (8_500, 16_000))
+    spans = [_span(unsure[0], "en", 0.2), _span(unsure[1], "th", 0.2)]
+    assert dict(languages.per_chunk(unsure, spans, DetectionPolicy()).chunk_languages) == {0: "en", 1: "th"}
+
+
+def test_a_second_recogniser_that_fails_to_load_ends_the_attempt_not_the_stage(audio: AudioRef, tmp_path: Path) -> None:
+    from specivo_speech.core.models_dir import ModelNotInstalled
+
+    events: list[str] = []
+    pool = _pool(events, {})
+    real_load = pool.load
+
+    def load(kind: Any, model_id: str | None = None) -> None:
+        if model_id == "whisper-th-large-v3-combined":
+            raise ModelNotInstalled("Model whisper-th-large-v3-combined is not installed.")
+        real_load(kind, model_id)
+
+    pool.load = load
+    with pytest.raises(ModelNotInstalled):
+        _run(_plan(candidates=("en", "th"), code_switching="segments"), pool, audio, tmp_path)
+
+
+class _Deaf(Whisper):
+    def identify(self, audio: AudioRef, chunks: Sequence[Chunk], candidates: Any, *, ctx: Any) -> list[LanguageSpan]:
+        raise RuntimeError("the model scored no language")
+
+
+def test_failed_detection_goes_on_with_the_main_recogniser(audio: AudioRef, tmp_path: Path) -> None:
+    seen: dict[str, list[int]] = {}
+    pool = _pool([], seen)
+    pool.adapters = {**pool.adapters, "faster-whisper": lambda: _Deaf([], seen)}
+    result = _run(_plan(candidates=("en", "th"), code_switching="segments"), pool, audio, tmp_path)
+    assert [w["code"] for w in result.warnings] == ["language_id_failed"]
+    assert result.state.detection is None
+    assert seen == {"whisper-small": [0, 1, 2, 3]}, "every chunk to the main recogniser"

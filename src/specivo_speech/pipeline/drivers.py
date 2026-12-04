@@ -21,6 +21,7 @@ from typing import Any
 from specivo_speech.pipeline import languages
 from specivo_speech.pipeline.state import PipelineState
 from specivo_speech.registry.catalogue import primary
+from specivo_speech.stages.errors import StageStopped
 from specivo_speech.stages.protocols import StageContext
 from specivo_speech.stages.types import (
     Chunk,
@@ -98,7 +99,7 @@ def _recognition(routes: Sequence[Route], options: Any, state: PipelineState, ct
         if not missing:
             continue
         if len(routes) > 1 and route.load is not None:
-            route.load()  # several recognisers take turns: each loads when its chunks come
+            _load(route)  # several recognisers take turns: each loads when its chunks come
             ctx.check()
         wanted = {c.index for c in missing}
         results = route.adapter.recognize(state.audio, missing, opts, ctx=ctx)
@@ -115,6 +116,26 @@ def _recognition(routes: Sequence[Route], options: Any, state: PipelineState, ct
         if absent:
             raise AdapterContractError(f"the recogniser gave no result for chunks {sorted(absent)}")
     return tuple(carry.recognized[i] for i in sorted(carry.recognized))
+
+
+class RouteLoadFailed(Exception):
+    """A route's model failed to load inside a stage (recognisers taking turns). The
+    runner ends the attempt with ``error``, as for a model that fails to load before the
+    stage: not a failure of the stage."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+def _load(route: Route) -> None:
+    assert route.load is not None
+    try:
+        route.load()
+    except StageStopped:
+        raise
+    except Exception as exc:
+        raise RouteLoadFailed(exc) from exc
 
 
 def _check_chunk(item: RecognizedChunk, wanted: set[int]) -> None:

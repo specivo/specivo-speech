@@ -4705,7 +4705,7 @@
               }
             ],
             "title": "Plan",
-            "description": "Transcriptions: the model of each stage as the planner chose it at submit, with the reason (`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable` or `not_requested`; `model`, or `models` per language for the alignment; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, `coverage`, `default`). The shape may grow inside `/v1`."
+            "description": "Transcriptions: the model of each stage as the planner chose it at submit, with the reason (`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable`, `not_requested` or `not_needed`; `model`; `models`: for the alignment the aligner of every language, for the recognition only the languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: the `language_id` stage, and `candidates` and `code_switching` when the request gave them. The shape may grow inside `/v1`."
           },
           "input_file_id": {
             "anyOf": [
@@ -5112,11 +5112,10 @@
               }
             ],
             "title": "Word Unit",
-            "description": "What a timed word is for the language: the first aligner's unit (`word`, `token`, `char`), or `word` with a recogniser that times words itself; null without word timings. Added in 0.2.0.",
+            "description": "What a timed word is for the language: the first aligner's unit (`word`, `character`), or `word` with a recogniser that times words itself; null without word timings. Added in 0.2.0.",
             "x-known-values": [
               "word",
-              "token",
-              "char"
+              "character"
             ]
           }
         },
@@ -6891,7 +6890,7 @@
           "language": {
             "anyOf": [
               {
-                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`; with `languages` or `code_switching: segments`, `auto`. On a deployment where no installed recogniser detects the language, `auto` runs the one language installed, or is refused with 422 `language_detection_unavailable`.",
+                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`; with `languages` or `code_switching: segments`, `auto`. On a deployment where no installed recogniser detects the language, `auto` runs the one language installed, or is refused with 422 `unsupported_language` (`details.reason`: `detection_unavailable`; `language_detection_unavailable` with `languages` or `code_switching: segments`).",
                 "examples": [
                   "auto",
                   "th"
@@ -6926,7 +6925,7 @@
               }
             ],
             "default": null,
-            "description": "Candidate languages (2 to 5, compared by their primary subtag): detection may only answer with one of them. Implies detection: refused (422 `invalid_params`) with a `language` other than `auto`. One candidate runs that language without detection. A candidate no installed recogniser covers is 422 `unsupported_language`; no installed recogniser that detects among them, 422 `language_detection_unavailable`. Added in 0.2.0.",
+            "description": "Candidate languages (1 to 5, compared by their primary subtag): detection may only answer with one of them. Implies detection: refused (422 `invalid_params`) with a `language` other than `auto`. One candidate runs that language without detection. A candidate no installed recogniser covers is 422 `unsupported_language`; no installed recogniser that detects among them, 422 `language_detection_unavailable`. Added in 0.2.0.",
             "title": "Languages"
           },
           "code_switching": {
@@ -7027,7 +7026,7 @@
           "language": {
             "anyOf": [
               {
-                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`; with `languages` or `code_switching: segments`, `auto`. On a deployment where no installed recogniser detects the language, `auto` runs the one language installed, or is refused with 422 `language_detection_unavailable`.",
+                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`; with `languages` or `code_switching: segments`, `auto`. On a deployment where no installed recogniser detects the language, `auto` runs the one language installed, or is refused with 422 `unsupported_language` (`details.reason`: `detection_unavailable`; `language_detection_unavailable` with `languages` or `code_switching: segments`).",
                 "examples": [
                   "auto",
                   "th"
@@ -7062,7 +7061,7 @@
               }
             ],
             "default": null,
-            "description": "Candidate languages (2 to 5, compared by their primary subtag): detection may only answer with one of them. Implies detection: refused (422 `invalid_params`) with a `language` other than `auto`. One candidate runs that language without detection. A candidate no installed recogniser covers is 422 `unsupported_language`; no installed recogniser that detects among them, 422 `language_detection_unavailable`. Added in 0.2.0.",
+            "description": "Candidate languages (1 to 5, compared by their primary subtag): detection may only answer with one of them. Implies detection: refused (422 `invalid_params`) with a `language` other than `auto`. One candidate runs that language without detection. A candidate no installed recogniser covers is 422 `unsupported_language`; no installed recogniser that detects among them, 422 `language_detection_unavailable`. Added in 0.2.0.",
             "title": "Languages"
           },
           "code_switching": {

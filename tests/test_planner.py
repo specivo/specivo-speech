@@ -104,7 +104,13 @@ def test_a_language_nobody_covers_is_refused() -> None:
     assert _plan(available=only_russian, language="auto").language == "ru", "auto: the one language installed"
     two = Available.of([RUSSIAN, THAI, VAD])
     refused = _refused(available=two, language="auto")
-    assert (refused.code, refused.details["supported"]) == ("language_detection_unavailable", ["ru", "th"])
+    assert (refused.code, refused.details["supported"], refused.details["reason"]) == (
+        "unsupported_language",
+        ["ru", "th"],
+        "detection_unavailable",
+    ), "a plain auto keeps the answer it had before detection options"
+    segments = _refused(available=two, language="auto", code_switching="segments")
+    assert segments.code == "language_detection_unavailable"
 
 
 def test_the_aligner_of_the_language_and_the_word_timing_modes() -> None:

@@ -45,7 +45,17 @@ Languages (added in 0.2.0):
   one model. Jobs queued before the upgrade run as planned then (detection inside the
   recogniser).
 - **`language: auto` without a recogniser that detects the language** now runs the one installed
-  language, or is refused with `422 language_detection_unavailable` (was `unsupported_language`).
+  language; otherwise it is still refused with `422 unsupported_language`, now with
+  `details.reason: detection_unavailable`.
+- **Upgrade every inference worker together with the API.** A 0.1.x worker that claims a job
+  planned by 0.2.0 ignores the new `language_id` stage and the per-language routes and runs the
+  whole file with one recogniser. Stop the 0.1.x workers before the 0.2.0 API takes jobs.
+- **Chunks and punctuation follow every recogniser a job may route to.** With detection, a job
+  is cut for the shortest window among them (GigaAM: 25 s instead of Whisper's 30 s when both
+  are installed), and punctuation counts as done by the recogniser only when all of them
+  punctuate (all built-in recognisers do).
+- **Jobs in flight redo their stages** after the upgrade (their checkpoint keys changed); no
+  data is lost. A change of a `LANGUAGE_*` setting likewise runs a job's detection again.
 - **New settings** with defaults that need no action: `LANGUAGE_UNCERTAIN_SHARE`,
   `LANGUAGE_MIXED_SHARE`, `LANGUAGE_MIN_RUN_MS`, `LANGUAGE_MIN_CONFIDENCE`, `LANGUAGE_ISLAND_MS`,
   `LANGUAGE_ISLAND_CONFIDENCE`, `MAX_LANGUAGES` ([Settings](operators/settings.md)).

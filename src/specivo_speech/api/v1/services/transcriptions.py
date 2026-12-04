@@ -26,7 +26,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import Connection
 
 from specivo_speech.api.blobs import blob_io
-from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
+from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldCode, FieldError, invalid_params, retry_later
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.common import RequestModel
@@ -108,7 +108,9 @@ def _language(options: TranscriptionOptions, own: TenantRow | None) -> str:
         if options.language not in (None, planner.AUTO):
             field = "languages" if options.languages else "code_switching"
             message = f"`{field}` needs detection: leave `language` out or set it to `auto`."
-            raise ApiError(422, ErrorCode.INVALID_PARAMS, message, details={"field": field})
+            raise invalid_params(
+                [FieldError(location="body", field=field, code=FieldCode.INVALID_VALUE, message=message)]
+            )
         return planner.AUTO
     return options.language or (own.default_language if own else None) or planner.AUTO
 
