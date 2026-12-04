@@ -1,0 +1,439 @@
+name: Release
+
+# Runs on a release tag vX.Y.Z or vX.Y.Z-suffix. Nothing is built for any other tag: the
+# first job refuses it. Images are gated but not published (no registry), unless the
+# repository variable SPECIVO_SPEECH_PUBLISH_IMAGES is "true" (see the job publish-images
+# and docs/development/security-scanning.md, "Publishing images (switched off)").
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  # Trivy version of every scan in this workflow. Keep in step with trivy.yml and the
+  # local commands in docs/development/security-scanning.md.
+  TRIVY_VERSION: v0.76.1
+
+jobs:
+  # Refuses any tag that is not a release tag of this package's version, before anything
+  # is built.
+  check-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag
+        id: tag
+        env:
+          # The tag name goes through the environment, never into the script text.
+          TAG: ${{ github.ref_name }}
+        run: scripts/check_release_tag.sh "$TAG" pyproject.toml >> "$GITHUB_OUTPUT"
+
+  # Full CI first: the same workflow as on every push and pull request, plus the
+  # OpenAPI compatibility check.
+  ci:
+    needs: check-tag
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  # Repository scan: a fixable HIGH or CRITICAL finding in the lockfile, the Dockerfile or
+  # the committed tree blocks the release. (trivy.yml reports the same scan without failing.)
+  trivy-repo:
+    needs: check-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Repository gate
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: fs
+          scan-ref: .
+          trivy-config: trivy.yaml
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: '1'
+
+  # Builds each image target once for linux/amd64 and loads it into the runner (nothing is
+  # pushed). The Trivy image gate and the image SBOM run on that local image.
+  build-images:
+    needs: [check-tag, ci, trivy-repo]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        # cuda is not gated: it is several GB and slow on hosted runners.
+        target: [api, cpu]
+    env:
+      IMAGE: specivo-speech-release-scan:${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image for the gate (amd64, loaded, not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ env.IMAGE }}
+
+      # Release gate: fails on HIGH or CRITICAL vulnerabilities that have a fixed version.
+      # The same command as `make trivy-image` (see docs/development/security-scanning.md).
+      - name: Trivy image gate
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}
+          trivy-config: trivy.yaml
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: '1'
+
+      - name: Image SBOM (CycloneDX, inventory only)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}
+          trivy-config: trivy.yaml
+          scanners: license
+          format: cyclonedx
+          output: specivo-speech-${{ needs.check-tag.outputs.version }}-${{ matrix.target }}.cdx.json
+          exit-code: '0'
+
+      - name: Validate the image SBOM
+        env:
+          SBOM: specivo-speech-${{ needs.check-tag.outputs.version }}-${{ matrix.target }}.cdx.json
+        run: scripts/check_sbom.sh "$SBOM"
+
+      - name: Upload the image SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-image-${{ matrix.target }}
+          path: specivo-speech-${{ needs.check-tag.outputs.version }}-${{ matrix.target }}.cdx.json
+          if-no-files-found: error
+          retention-days: 90
+
+  # CycloneDX SBOM of the source: the lockfile's packages and the project itself.
+  sbom-source:
+    needs: check-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Source SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: fs
+          scan-ref: .
+          trivy-config: trivy.yaml
+          scanners: license
+          format: cyclonedx
+          output: specivo-speech-${{ needs.check-tag.outputs.version }}-source.cdx.json
+          exit-code: '0'
+
+      - name: Validate the source SBOM
+        env:
+          SBOM: specivo-speech-${{ needs.check-tag.outputs.version }}-source.cdx.json
+        run: scripts/check_sbom.sh "$SBOM"
+
+      - name: Upload the source SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-source
+          path: specivo-speech-${{ needs.check-tag.outputs.version }}-source.cdx.json
+          if-no-files-found: error
+          retention-days: 90
+
+  # Signs each SBOM as a blob (keyless, GitHub OIDC), verifies each signature against this
+  # workflow's release identity, then records build provenance for the files.
+  sign:
+    needs: [check-tag, build-images, sbom-source]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Keyless signing and attestations need the job's OIDC token.
+      id-token: write
+      attestations: write
+    env:
+      # The certificate identity cosign checks: this workflow file at the tag.
+      CERT_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+      OIDC_ISSUER: https://token.actions.githubusercontent.com
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sbom-*
+          merge-multiple: true
+          path: release-assets
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the SBOMs
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(*.cdx.json)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No SBOM to sign." >&2
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+
+      - name: Verify the signatures against the release identity
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for f in *.cdx.json; do
+            cosign verify-blob \
+              --bundle "$f.sigstore.json" \
+              --certificate-identity "$CERT_IDENTITY" \
+              --certificate-oidc-issuer "$OIDC_ISSUER" \
+              "$f"
+          done
+
+      - name: Build provenance for the SBOMs
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/*.cdx.json
+
+      - name: Upload the release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 90
+
+  # Disabled unless the repository variable SPECIVO_SPEECH_PUBLISH_IMAGES is "true".
+  # Gates each platform of the image before anything is pushed, pushes the image to GHCR
+  # by digest, gates the pushed digest, signs it (keyless), and tags it. Not run and not
+  # tested on a tag yet: see docs/development/security-scanning.md, "Publishing images
+  # (switched off)".
+  publish-images:
+    if: vars.SPECIVO_SPEECH_PUBLISH_IMAGES == 'true'
+    needs: [check-tag, build-images, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # Environment with required reviewers (create it in the repository settings first).
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [api, cpu]
+    env:
+      VERSION: ${{ needs.check-tag.outputs.version }}
+      PRERELEASE: ${{ needs.check-tag.outputs.prerelease }}
+      REPO_IMAGE: ghcr.io/${{ github.repository }}
+      TARGET_IMAGE: specivo-speech-release-scan:${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Gate each platform before anything is pushed: build it loaded, scan it with the
+      # same gate as build-images.
+      - name: Build amd64 for the gate
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ env.TARGET_IMAGE }}-amd64
+
+      - name: Trivy gate amd64
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: image
+          image-ref: ${{ env.TARGET_IMAGE }}-amd64
+          trivy-config: trivy.yaml
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: '1'
+
+      - name: Build arm64 for the gate
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/arm64
+          push: false
+          load: true
+          tags: ${{ env.TARGET_IMAGE }}-arm64
+
+      - name: Trivy gate arm64
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: image
+          image-ref: ${{ env.TARGET_IMAGE }}-arm64
+          trivy-config: trivy.yaml
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: '1'
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The index is built again from the same Dockerfile for both platforms; the rebuild
+      # can differ from the loaded images (apt upgrades at build time), so the pushed
+      # digest is gated below as well.
+      - name: Build and push (by digest)
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          outputs: type=image,name=${{ env.REPO_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Trivy gate on the pushed digest
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: image
+          image-ref: ${{ env.REPO_IMAGE }}@${{ steps.push.outputs.digest }}
+          trivy-config: trivy.yaml
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: '1'
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Cosign sign the digest
+        env:
+          DIGEST_REF: ${{ env.REPO_IMAGE }}@${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$DIGEST_REF"
+
+      - name: Tag the signed digest
+        env:
+          DIGEST_REF: ${{ env.REPO_IMAGE }}@${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "$REPO_IMAGE:$VERSION-${{ matrix.target }}" "$DIGEST_REF"
+          # A final release also gets the bare version and latest on the cpu image; a
+          # pre-release never moves them.
+          if [ "${{ matrix.target }}" = cpu ] && [ "$PRERELEASE" = false ]; then
+            docker buildx imagetools create --tag "$REPO_IMAGE:$VERSION" "$DIGEST_REF"
+          fi
+
+  # Creates the GitHub release with the SBOMs, their signature bundles and the provenance.
+  # Runs only when everything before it passed (publish-images may be skipped).
+  release:
+    needs: [check-tag, sign, publish-images]
+    if: >-
+      always() &&
+      needs.sign.result == 'success' &&
+      (needs.publish-images.result == 'success' || needs.publish-images.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      PRERELEASE: ${{ needs.check-tag.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Create the GitHub release
+        env:
+          PUBLISH_IMAGES: ${{ vars.SPECIVO_SPEECH_PUBLISH_IMAGES }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH_IMAGES" = "true" ]; then
+            image_line="Container images for this release are at ghcr.io/$REPO (tags ${TAG#v}-api and ${TAG#v}-cpu)."
+          else
+            image_line="No container images are published with this release."
+          fi
+          notes="$RUNNER_TEMP/notes.md"
+          cat > "$notes" <<NOTES
+          ## Verify this release
+
+          The release was built from commit \`$COMMIT\`. Check an SBOM (replace FILE):
+
+          \`\`\`bash
+          cosign verify-blob --bundle FILE.sigstore.json \\
+            --certificate-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$TAG" \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \\
+            --certificate-github-workflow-sha "$COMMIT" \\
+            FILE
+          gh attestation verify FILE --repo $REPO \\
+            --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG
+          trivy sbom FILE
+          \`\`\`
+
+          $image_line
+          NOTES
+          args=(--repo "$REPO" --verify-tag --title "Specivo Speech ${TAG#v}" --notes-file "$notes" --generate-notes)
+          if [ "$PRERELEASE" = true ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" "${args[@]}" release-assets/*
