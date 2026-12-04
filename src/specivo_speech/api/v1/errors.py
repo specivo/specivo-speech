@@ -30,6 +30,7 @@ class ErrorCode(StrEnum):
 
     # 400
     BAD_REQUEST = "bad_request"
+    BAD_AUDIO = "bad_audio"  # recognize: the body is not decodable audio
     # 401
     UNAUTHORIZED = "unauthorized"
     # 403
@@ -54,6 +55,7 @@ class ErrorCode(StrEnum):
     FILE_FAILED = "file_failed"
     TRANSCRIPT_NOT_READY = "transcript_not_ready"
     TRANSCRIPT_UNAVAILABLE = "transcript_unavailable"
+    MODEL_NOT_LOADED = "model_not_loaded"  # recognize: a known model this worker does not pin
     # 410 (retention sets it; reserved now)
     TRANSCRIPT_EXPIRED = "transcript_expired"
     # 413
@@ -79,6 +81,8 @@ class ErrorCode(StrEnum):
     # 503
     NOT_READY = "not_ready"
     BUSY = "busy"
+    # 504 (recognize)
+    DEADLINE_EXCEEDED = "deadline_exceeded"
 
 
 class FieldCode(StrEnum):
@@ -157,6 +161,7 @@ STATUS_DESCRIPTIONS: dict[int, str] = {
     429: "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",
     500: "Unexpected server error (`internal_error`); retryable.",
     503: "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`.",
+    504: "No result within the deadline (`deadline_exceeded`); the same request may succeed later.",
 }
 
 # Statuses whose answers always carry Retry-After.

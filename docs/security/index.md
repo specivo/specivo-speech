@@ -64,7 +64,7 @@ flowchart LR
   exception's own text goes only to the server log. The access log of the API is off unless
   `--access-log` is given, and drops query strings.
 - **Every API answer** carries `X-Content-Type-Options: nosniff`, `X-Robots-Tag` and
-  `X-Request-Id`; `/v1` answers carry `Cache-Control: no-store`. The realtime worker sets `X-Request-Id`.
+  `X-Request-Id`; `/v1` answers carry `Cache-Control: no-store`. The realtime worker answers `/v1/recognize` with the same headers.
 - **No host control.** No process of the service needs rights over its host. The compose
   examples run every container as a non-root user with no capabilities and
   `no-new-privileges`.

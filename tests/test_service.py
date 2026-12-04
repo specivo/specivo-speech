@@ -65,7 +65,7 @@ class TestProbes:
         assert [r.status_code for r in answers] == [200] * 5
         assert (await unauth_client.get("/readyz")).status_code == 200
         assert len(calls) == 1  # one probe at a time, then the cached result
-        monkeypatch.setattr(status, "READY_CACHE_SECS", 0.0)
+        monkeypatch.setattr(status.READY, "ttl_secs", 0.0)
         assert (await unauth_client.get("/readyz")).status_code == 200
         assert len(calls) == 2
 

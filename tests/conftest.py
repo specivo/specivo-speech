@@ -183,10 +183,12 @@ def _stored_transcripts_are_valid(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _fresh_readiness() -> None:
-    """``/readyz`` reuses its result for two seconds: every test probes afresh."""
+    """``/readyz`` (API and realtime) reuses its result for two seconds: every test probes afresh."""
     from specivo_speech.api.v1.services.status import READY
+    from specivo_speech.realtime.main import DATABASE_READY
 
     READY.clear()
+    DATABASE_READY.clear()
 
 
 @pytest.fixture(scope="session")

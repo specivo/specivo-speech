@@ -99,11 +99,12 @@ services:
     depends_on:
       speech-api: {condition: service_healthy}   # schema migrated before keys are read
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/recognize/health"]
+      # Ready: every pinned model (REALTIME_MODELS) loaded and warm, the database answering.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
       interval: 15s
       timeout: 5s
       retries: 4
-      start_period: 60s   # loads the installed checkpoint (models install gigaam-v4-ctc first)
+      start_period: 60s   # loads the pinned models (models install gigaam-v4-ctc first)
 
   speech-daemon:
     <<: *common

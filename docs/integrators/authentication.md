@@ -25,7 +25,7 @@ Ask the operator for the narrowest key that does the job:
 |---|---|---|
 | `read` | Read | `GET` of files, file content, jobs, job events, transcripts, capabilities, models |
 | `batch` | Submit and manage work; implies `read` | `POST /v1/files`, `POST /v1/transcriptions`, cancel, retry, `DELETE` of files and jobs |
-| `recognize` | Use the realtime worker | `POST /api/v1/recognize` |
+| `recognize` | Use the realtime worker | `POST /v1/recognize` |
 | `admin` | Everything of its own tenant | All of the above |
 | `operator` | The deployment's status, across tenants | `GET /v1/admin/status` |
 

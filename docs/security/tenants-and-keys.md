@@ -20,7 +20,7 @@ tenant's data.
 
 | Scope | Grants | Typical holder |
 |---|---|---|
-| `recognize` | `POST /api/v1/recognize` on the realtime worker | A voice input feature |
+| `recognize` | `POST /v1/recognize` on the realtime worker | A voice input feature |
 | `read` | Reading files, jobs, transcripts, capabilities and models | A dashboard |
 | `batch` | Uploading, creating, cancelling, retrying and deleting; implies `read` | A backend that submits work |
 | `admin` | Everything of its own tenant: `recognize`, `read` and `batch` | The tenant's administrator |

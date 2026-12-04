@@ -59,6 +59,8 @@ DEV_DATABASE_PASSWORD = "devpassword"
 ENGINE_MAX_SECONDS = 25.0
 # Upper bound for RECOGNIZE_MAX_SECONDS: the recognize path is for phrases, not files.
 RECOGNIZE_HARD_MAX_SECONDS = 60.0
+# The most models one realtime worker pins (REALTIME_MODELS).
+MAX_PINNED_MODELS = 8
 
 _FALSE = ("0", "false", "no", "off")
 
@@ -378,8 +380,21 @@ class RealtimeSettings(ProxySettings, SandboxSettings):
 
     host: str = Field(default="0.0.0.0", alias="REALTIME_HOST")
     port: int = Field(default=8000, alias="REALTIME_PORT")
+    # The models this worker loads at start and keeps loaded (comma-separated catalogue
+    # ids, each with the capability `recognize`); the first is the default of a request
+    # that names neither a model nor a language. Empty: REALTIME_MODEL alone.
+    models: str = Field(default="", alias="REALTIME_MODELS")
+    # Deprecated in 0.2.0: one pinned model; read only when REALTIME_MODELS is empty.
     model: str = Field(default="gigaam-v4-ctc", alias="REALTIME_MODEL")
     device: str = Field(default="cpu", alias="DEVICE")
+    # CTranslate2 compute type of a pinned Whisper model (GigaAM ignores it); its own name,
+    # so the daemon's COMPUTE_TYPE (float16 for a GPU) in a shared .env does not apply here.
+    compute_type: str = Field(default="int8", alias="REALTIME_COMPUTE_TYPE")
+    # Memory in MB the pinned models may take together, by their catalogue memory_mb: on
+    # the CPU (0: no check; the container's limit is the operator's sizing) and on a CUDA
+    # card (0: 90 % of the card). Pinned models that do not fit stop the start.
+    memory_budget_mb: int = Field(default=0, ge=0, alias="REALTIME_MEMORY_BUDGET_MB")
+    gpu_memory_budget_mb: int = Field(default=0, ge=0, alias="REALTIME_GPU_MEMORY_BUDGET_MB")
     max_seconds: float = Field(default=45.0, alias="RECOGNIZE_MAX_SECONDS")
     # Audio up to this long is one model call; longer audio is cut at pauses into windows
     # of at most this length.
@@ -410,6 +425,18 @@ class RealtimeSettings(ProxySettings, SandboxSettings):
         if not 8.0 <= v <= ENGINE_MAX_SECONDS:
             raise ValueError(f"RECOGNIZE_WINDOW_SECONDS must be in [8, {ENGINE_MAX_SECONDS:g}]")
         return v
+
+    @field_validator("models")
+    @classmethod
+    def _model_list(cls, v: str) -> str:
+        names = list(dict.fromkeys(name.strip() for name in v.split(",") if name.strip()))
+        if len(names) > MAX_PINNED_MODELS:
+            raise ValueError(f"REALTIME_MODELS: at most {MAX_PINNED_MODELS} models")
+        return ",".join(names)
+
+    def pinned_model_ids(self) -> tuple[str, ...]:
+        """The pinned models in order: ``REALTIME_MODELS``, else ``REALTIME_MODEL``."""
+        return tuple(self.models.split(",")) if self.models else (self.model,)
 
 
 @lru_cache

@@ -38,7 +38,7 @@ development password is accepted only with `ENVIRONMENT=development`.
 | Media | `MEDIA_SANDBOX`, `MEDIA_MAX_INPUT_BYTES`, `MEDIA_MAX_DURATION_SECS`, `MEDIA_TOOL_MEMORY_MB`, `MEDIA_THREADS` |
 | Models and engines | `MODELS_DIR`, `MODELS_HOST_DIR` (compose), `MODELS_OVERLAY_DIR`, `MODELS_READ_ONLY`, `ROUTING_RULES`, `DEVICE`, `COMPUTE_TYPE`, `DIARIZE_DEVICE`, `WORKER_MEMORY_BUDGET_MB`, `WORKER_GPU_MEMORY_BUDGET_MB`, `WARM_MODELS`, `ALIGNERS_KEPT`, `MODEL_IDLE_UNLOAD_SECS` |
 | Transcripts | `TRANSCRIPT_RENDERS_PER_TENANT`, `TRANSCRIPT_RENDER_CACHE_MB`, `TRANSCRIPT_RENDER_MAX_MB` |
-| Realtime | `REALTIME_MODEL`, `RECOGNIZE_MAX_SECONDS`, `RECOGNIZE_MAX_BYTES`, `RECOGNIZE_DEADLINE_SECONDS` |
+| Realtime | `REALTIME_MODELS`, `RECOGNIZE_MAX_SECONDS`, `RECOGNIZE_MAX_BYTES`, `RECOGNIZE_DEADLINE_SECONDS` |
 | Reverse proxy | `ROOT_PATH`, `PROXY_HEADERS`, `FORWARDED_ALLOW_IPS` |
 
 Secrets are never printed by the processes. Keys are not configured in `.env` at all: they are
@@ -87,7 +87,8 @@ Put TLS in front of the API and the realtime worker. Then:
 |---|---|---|
 | `GET /healthz` | None | The API process answers |
 | `GET /readyz` | None | The database and the blob store answer; otherwise `503 not_ready`, without saying which |
-| `GET /api/v1/recognize/health` (realtime) | None | The realtime model is loaded |
+| `GET /healthz` (realtime) | None | The realtime process answers |
+| `GET /readyz` (realtime) | None | Every pinned model is loaded and warm, and the database answers (added in 0.2.0; replaces the deprecated `GET /api/v1/recognize/health`) |
 | `GET /v1/admin/status` | `operator` scope | Database and blob store latency, open jobs per pool (queued, running, expired leases), and the live workers with their state, version and models |
 
 `expired_leases` staying above zero means no daemon is running the lease sweep. Workers on an
@@ -95,8 +96,8 @@ older release than the API show it in `workers[].version`.
 
 The images declare no Docker health check, because each image runs more than one kind of
 process. Set the probe per service: `curl -fsS http://127.0.0.1:8000/healthz` for the API (as
-every compose example does) and `/api/v1/recognize/health` for the realtime worker (as the
-`cpu-server` example does). The daemons have no HTTP port and no probe.
+every compose example does) and `/readyz` for the realtime worker (as the `cpu-server` example
+does since 0.2.0). The daemons have no HTTP port and no probe.
 
 ## Logs
 

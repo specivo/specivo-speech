@@ -92,7 +92,7 @@ class BurstRecognizer:
     def load(self) -> None:
         pass
 
-    def recognize(self, pcm: np.ndarray, word_timestamps: bool) -> Recognition:
+    def recognize(self, pcm: np.ndarray, word_timestamps: bool, language=None) -> Recognition:
         self.chunk_lengths.append(len(pcm))
         self.inputs.append(pcm)
         words = []
@@ -172,6 +172,7 @@ def test_no_word_lost_or_broken_at_the_seam(seed):
 
     assert len(rec.chunk_lengths) == 2
     assert all(17 * SR <= n <= 22 * SR for n in rec.chunk_lengths)
+    assert result.text_raw is not None
     assert result.text_raw.split() == [f"w{i}" for i in range(len(spans))]
     assert "~" not in result.text
     # word times are on the timeline of the whole input
@@ -231,7 +232,7 @@ async def test_longer_than_45_seconds_is_refused(db_session, recognize_key):
 
 async def test_windows_after_the_deadline_are_skipped(db_session, recognize_key):
     class Slow(BurstRecognizer):
-        def recognize(self, pcm, word_timestamps):
+        def recognize(self, pcm, word_timestamps, language=None):
             import time
 
             time.sleep(1.0)
@@ -253,7 +254,7 @@ async def test_windows_after_the_deadline_are_skipped(db_session, recognize_key)
 
 async def test_long_audio_gets_the_long_deadline_short_audio_keeps_its_own(db_session, recognize_key):
     class Slow(BurstRecognizer):
-        def recognize(self, pcm, word_timestamps):
+        def recognize(self, pcm, word_timestamps, language=None):
             import time
 
             time.sleep(0.4)

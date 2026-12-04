@@ -1,0 +1,392 @@
+"""``/v1/recognize`` on the new base: the ``/v1`` key check and error body, readiness of the
+pinned models, routing between several pinned models, and usage records.
+
+The pinned models are real catalogue entries loaded through the model pool with the real
+stage adapters (GigaAM and Whisper) on fake backends; decoding (ffmpeg), keys and usage
+(PostgreSQL) and the HTTP layer are real.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import pytest
+from sqlalchemy import select
+
+from specivo_speech.core import keys
+from specivo_speech.core.settings import RealtimeSettings, get_settings
+from specivo_speech.engines import pool as pool_mod
+from specivo_speech.engines.gigaam_asr import _W, GigaAMRecognizer
+from specivo_speech.engines.whisper import WhisperRecognizer
+from specivo_speech.realtime import pinned as pinned_mod
+from specivo_speech.realtime.main import DATABASE_READY, create_app
+from specivo_speech.store import engine as store_engine
+from specivo_speech.store import guard
+from specivo_speech.store.engine import begin as begin_db
+from specivo_speech.store.tables import usage_records
+from tests.conftest import Tenant, get_test_settings
+from tests.test_realtime import (
+    URL,
+    FakeRecognizer,
+    _assert_error,
+    _client,
+    _h,
+    _make,
+    _restrict,
+    _wav,
+    create_key,
+)
+
+
+@pytest.fixture
+def recognize_key(north: Tenant) -> str:
+    return create_key(north, "phone", ["recognize"])
+
+
+def _assert_v1_error(resp, status: int, code: str, *, retryable: bool = False) -> dict[str, Any]:
+    """The one ``/v1`` error body, with its headers."""
+    _assert_error(resp, status, code)
+    error = resp.json()["error"]
+    assert set(error) >= {"code", "message", "retryable", "details", "fields"}
+    assert error["retryable"] is retryable
+    assert resp.headers["X-Request-Id"] == resp.json()["request_id"]
+    if resp.request.url.path.startswith("/v1/"):
+        assert resp.headers["Cache-Control"] == "no-store"
+    assert "Deprecation" not in resp.headers
+    return error
+
+
+# --- the /v1 key check and error body ----------------------------------------------
+
+
+async def test_key_refusals_in_the_v1_order_and_body(db, north, recognize_key):
+    batch = create_key(north, "uploader", ["batch"])
+    app, _ = _make(db)
+    async with _client(app) as c:
+        resp = await c.post(URL, content=_wav(), headers={"Content-Type": "audio/wav"})
+        _assert_v1_error(resp, 401, "unauthorized")
+        assert resp.headers["WWW-Authenticate"] == "Bearer"
+        error = _assert_v1_error(await c.post(URL, content=_wav(), headers=_h(batch)), 403, "insufficient_scope")
+        assert error["details"] == {"required_scope": "recognize"}
+
+        _restrict(recognize_key, allowed_cidrs=["192.0.2.0/24"])
+        error = _assert_v1_error(
+            await c.post(URL, content=_wav(), headers=_h(recognize_key)), 403, "address_not_allowed"
+        )
+        assert "192.0.2" not in str(error)  # the networks are never echoed
+
+        # The networks come before the rate limits, the rate limits before the scope.
+        _restrict(batch, allowed_cidrs=["192.0.2.0/24"], rate_limits={"requests_per_minute": 60})
+        _assert_v1_error(await c.post(URL, content=_wav(), headers=_h(batch)), 403, "address_not_allowed")
+        _restrict(batch, allowed_cidrs=None)
+        _assert_v1_error(await c.post(URL, content=_wav(), headers=_h(batch)), 403, "forbidden")
+
+        _restrict(recognize_key, allowed_cidrs=None, local_only=True)
+        assert (await c.post(URL, content=_wav(), headers=_h(recognize_key))).status_code == 200
+        forwarded = _h(recognize_key, **{"X-Forwarded-For": "127.0.0.1"})
+        _assert_v1_error(await c.post(URL, content=_wav(), headers=forwarded), 403, "address_not_allowed")
+
+
+async def test_refusals_before_the_model_never_reach_it(db, recognize_key):
+    rec = FakeRecognizer()
+    app, _ = _make(db, rec)
+    async with _client(app) as c:
+        await c.post(URL, content=_wav(), headers={"Content-Type": "audio/wav"})
+        await c.post(URL, content=_wav(), headers=_h(keys.generate_key()))
+    assert rec.calls == 0
+
+
+async def test_busy_and_deadline_are_retryable_v1_errors(db, recognize_key):
+    app, _ = _make(db, FakeRecognizer(delay=0.4), max_waiting=0)
+    async with _client(app) as c:
+        first, second = await asyncio.gather(
+            c.post(URL, content=_wav(), headers=_h(recognize_key)),
+            c.post(URL, content=_wav(), headers=_h(recognize_key)),
+        )
+    busy = next(r for r in (first, second) if r.status_code == 503)
+    _assert_v1_error(busy, 503, "busy", retryable=True)
+    assert busy.headers["Retry-After"] == "1"
+
+    app, _ = _make(db, FakeRecognizer(delay=0.5), deadline_secs=0.2)
+    async with _client(app) as c:
+        resp = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+        await asyncio.sleep(0.4)
+    _assert_v1_error(resp, 504, "deadline_exceeded", retryable=True)
+
+
+async def test_body_errors_use_the_v1_body(db, recognize_key):
+    app, _ = _make(db, max_bytes=10_000)
+    async with _client(app) as c:
+        _assert_v1_error(await c.post(URL, content=b"not audio", headers=_h(recognize_key)), 400, "bad_audio")
+        _assert_v1_error(
+            await c.post(URL, content=b"hello", headers=_h(recognize_key, "text/plain")), 415, "unsupported_media_type"
+        )
+        _assert_v1_error(await c.post(URL, content=_wav(seconds=2), headers=_h(recognize_key)), 413, "too_large")
+        error = _assert_v1_error(
+            await c.post(f"{URL}?words=maybe&extra=1", content=_wav(), headers=_h(recognize_key)), 422, "invalid_params"
+        )
+    assert {(f["location"], f["field"]) for f in error["fields"]} == {("query", "words"), ("query", "extra")}
+
+
+# --- pinned models through the pool ---------------------------------------------------
+
+
+@dataclass
+class FakeBackends:
+    """Fake GigaAM and Whisper backends: what the real adapters load in tests."""
+
+    whisper_gate: threading.Event = field(default_factory=threading.Event)
+    whisper_loading: threading.Event = field(default_factory=threading.Event)
+    whisper_fails: bool = False
+    calls: list[tuple[str, str | None]] = field(default_factory=list)
+
+    def gigaam(self, model: Any, device: str) -> Any:
+        backends = self
+
+        class Model:
+            def recognize(self, pcms, word_timestamps):
+                backends.calls.append(("gigaam-v4-ctc", "ru"))
+                words = [_W("Hello", 0.1, 0.4), _W("there.", 0.5, 0.9)]
+                return [{"e2e": ("Hello there.", words), "raw": ("hello there", words)} for _ in pcms]
+
+        return Model()
+
+    def whisper(self, model: Any, device: str, compute_type: str) -> Any:
+        self.whisper_loading.set()
+        if not self.whisper_gate.wait(10):
+            raise TimeoutError("the test never let the Whisper model load")
+        if self.whisper_fails:
+            raise RuntimeError("weights missing at a private path")
+        backends = self
+
+        class Model:
+            def languages(self, pcm):
+                return [("th", 0.9), ("en", 0.1)]
+
+            def transcribe(self, pcms, language):
+                backends.calls.append(("whisper-base", language))
+                return [f" Spoken {language}  text. " for _ in pcms]
+
+        return Model()
+
+
+@pytest.fixture
+def backends(monkeypatch: pytest.MonkeyPatch) -> FakeBackends:
+    fake = FakeBackends()
+    monkeypatch.setitem(pool_mod.ADAPTERS, "gigaam", lambda: GigaAMRecognizer(backend=fake.gigaam))
+    monkeypatch.setitem(pool_mod.ADAPTERS, "faster-whisper", lambda: WhisperRecognizer(backend=fake.whisper))
+    # Every entry counts as installed: the backends are fakes.
+    monkeypatch.setattr(
+        "specivo_speech.registry.installed.loadable_ids", lambda cat, models_dir, devices: [e.id for e in cat]
+    )
+    return fake
+
+
+def _pinned_app(**cfg: Any):
+    settings = RealtimeSettings().model_copy(
+        update={"models": "gigaam-v4-ctc,whisper-base", "keepwarm_secs": 0, "max_waiting": 2, **cfg}
+    )
+    models = pinned_mod.build(settings)
+    app = create_app(models=models, settings=settings)
+    app.dependency_overrides[get_settings] = get_test_settings
+    return app, models
+
+
+async def _until(predicate, secs: float = 10.0) -> None:
+    deadline = time.monotonic() + secs
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out"
+        await asyncio.sleep(0.02)
+
+
+def test_the_pinned_models_come_from_the_setting_in_order():
+    assert RealtimeSettings().pinned_model_ids() == ("gigaam-v4-ctc",)
+    assert RealtimeSettings(REALTIME_MODEL="whisper-base").pinned_model_ids() == ("whisper-base",)
+    both = RealtimeSettings(REALTIME_MODELS=" whisper-base, gigaam-v4-ctc,whisper-base", REALTIME_MODEL="x")
+    assert both.pinned_model_ids() == ("whisper-base", "gigaam-v4-ctc")
+    with pytest.raises(ValueError):
+        RealtimeSettings(REALTIME_MODELS=",".join(f"m{i}" for i in range(9)))
+
+
+def test_a_model_not_allowed_on_this_path_stops_the_start():
+    settings = RealtimeSettings(REALTIME_MODELS="gigaam-v4-ctc,whisper-large-v3")
+    with pytest.raises(ValueError, match="not allowed for recognize"):
+        pinned_mod.build(settings)
+
+
+async def test_readyz_is_false_until_every_pinned_model_is_loaded(db, recognize_key, backends):
+    app, models = _pinned_app()
+    async with _client(app) as c:
+        _assert_v1_error(await c.get("/readyz"), 503, "not_ready", retryable=True)
+        loader = asyncio.create_task(asyncio.to_thread(models.load_and_warm_up))
+        # GigaAM has loaded; Whisper's load waits for the test.
+        await _until(backends.whisper_loading.is_set)
+        assert not models.ready
+        _assert_v1_error(await c.get("/readyz"), 503, "not_ready", retryable=True)
+        _assert_v1_error(await c.post(URL, content=_wav(), headers=_h(recognize_key)), 503, "not_ready", retryable=True)
+        assert (await c.get("/healthz")).status_code == 200
+        backends.whisper_gate.set()
+        await loader
+        assert models.ready and models.load_error is None
+        DATABASE_READY.clear()
+        assert (await c.get("/readyz")).json() == {"status": "ready"}
+
+
+async def test_a_pinned_model_that_fails_to_load_keeps_the_worker_not_ready(db, recognize_key, backends):
+    backends.whisper_fails = True
+    backends.whisper_gate.set()
+    app, models = _pinned_app()
+    async with _client(app) as c:
+        await asyncio.to_thread(models.load_and_warm_up)
+        resp = await c.get("/readyz")
+        status = await c.get("/api/v1/recognize/status", headers=_h(recognize_key))
+    _assert_v1_error(resp, 503, "not_ready", retryable=True)
+    assert "private path" not in resp.text
+    assert status.json()["status"] == "not_ready" and "RuntimeError" in status.json()["load_error"]
+
+
+async def test_pinned_models_that_do_not_fit_the_budget_stop_the_load(db, backends):
+    backends.whisper_gate.set()
+    app, models = _pinned_app(memory_budget_mb=2500)  # GigaAM 1900 + Whisper base 1500 MB
+    await asyncio.to_thread(models.load_and_warm_up)
+    assert not models.ready
+    assert models.load_error is not None and models.load_error.startswith("ModelDoesNotFit")
+
+
+async def test_readyz_is_false_when_the_database_does_not_answer(db, monkeypatch):
+    app, _ = _make(db)
+
+    async def down() -> None:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(store_engine, "ping", down)
+    async with _client(app) as c:
+        _assert_v1_error(await c.get("/readyz"), 503, "not_ready", retryable=True)
+
+
+async def test_requests_are_routed_between_two_pinned_models(db, recognize_key, backends):
+    backends.whisper_gate.set()
+    app, models = _pinned_app()
+    await asyncio.to_thread(models.load_and_warm_up)
+    backends.calls.clear()
+
+    async def ask(query: str):
+        return await c.post(f"{URL}{query}", content=_wav(), headers=_h(recognize_key))
+
+    async with _client(app) as c:
+        default = (await ask("")).json()
+        russian = (await ask("?language=ru&words=true")).json()
+        thai = (await ask("?language=th&words=true")).json()
+        detected = (await ask("?model=whisper-base")).json()
+        english = (await ask("?model=whisper-base&language=en-GB")).json()
+        not_loaded = await ask("?model=whisper-small")
+        uncovered = await ask("?model=gigaam-v4-ctc&language=th")
+        nowhere = await ask("?language=xx")
+
+    # Without model or language: the first pinned model.
+    assert default["model"] == "gigaam-v4-ctc" and default["language"] == "ru"
+    assert default["text"] == "Hello there." and default["text_raw"] == "hello there"
+    # By language: the pinned model that covers it.
+    assert russian["model"] == "gigaam-v4-ctc" and [w["w"] for w in russian["words"]] == ["Hello", "there."]
+    assert thai["model"] == "whisper-base" and thai["language"] == "th"
+    assert thai["text"] == "Spoken th text." and thai["text_raw"] is None
+    assert thai["words"] is None  # Whisper gives no word times
+    # A detecting model without a language detects it.
+    assert detected["model"] == "whisper-base" and detected["language"] == "th"
+    # A regional code reaches Whisper as its primary subtag; the answer keeps it.
+    assert english["language"] == "en-GB" and english["text"] == "Spoken en text."
+    assert backends.calls == [
+        ("gigaam-v4-ctc", "ru"),
+        ("gigaam-v4-ctc", "ru"),
+        ("whisper-base", "th"),
+        ("whisper-base", "th"),
+        ("whisper-base", "en"),
+    ]
+    error = _assert_v1_error(not_loaded, 409, "model_not_loaded")
+    assert error["details"] == {"pinned": ["gigaam-v4-ctc", "whisper-base"]}
+    assert "whisper-small" not in error["message"]  # the value sent is never echoed
+    assert _assert_v1_error(uncovered, 422, "unsupported_language")["details"] == {"supported": ["ru"]}
+    assert "th" in _assert_v1_error(nowhere, 422, "unsupported_language")["details"]["supported"]
+
+
+async def test_each_pinned_model_has_its_own_gate(db, recognize_key, backends):
+    """A slow recognition on one model does not make the other one busy."""
+    backends.whisper_gate.set()
+    app, models = _pinned_app(max_waiting=0)
+    await asyncio.to_thread(models.load_and_warm_up)
+    gigaam = models.services["gigaam-v4-ctc"]
+    await gigaam.gate.acquire(asyncio.get_running_loop().time() + 1)  # a long Russian phrase runs
+    try:
+        async with _client(app) as c:
+            busy = await c.post(f"{URL}?language=ru", content=_wav(), headers=_h(recognize_key))
+            thai = await c.post(f"{URL}?language=th", content=_wav(), headers=_h(recognize_key))
+    finally:
+        gigaam.gate.release()
+    _assert_v1_error(busy, 503, "busy", retryable=True)
+    assert thai.status_code == 200 and thai.json()["model"] == "whisper-base"
+
+
+def test_a_long_phrase_keeps_the_language_detected_in_its_first_window(backends):
+    """Windows after the first are decoded in the language the first one was detected in."""
+    backends.whisper_gate.set()
+    settings = RealtimeSettings().model_copy(update={"models": "whisper-base"})
+    models = pinned_mod.build(settings)
+    models.load_and_warm_up()
+    backends.calls.clear()
+    service = models.services["whisper-base"]
+    rng = np.random.default_rng(5)
+    pcm = (0.1 * rng.standard_normal(16000 * 40)).astype(np.float32)
+    result = service.recognize_windows(pcm, False)
+    assert result.language == "th"
+    assert [language for _, language in backends.calls] == ["th", "th"]
+
+
+# --- usage records ------------------------------------------------------------------
+
+
+def _usage_rows() -> list[Any]:
+    with guard.unguarded(), begin_db() as conn:
+        return list(conn.execute(select(usage_records).order_by(usage_records.c.id)))
+
+
+async def test_each_answered_call_writes_one_usage_record(db, north, recognize_key):
+    app, _ = _make(db)
+    async with _client(app) as c:
+        ok = await c.post(URL, content=_wav(seconds=2), headers=_h(recognize_key))
+        silent = await c.post(URL, content=_wav(seconds=1, amplitude=0.0), headers=_h(recognize_key))
+        legacy = await c.post("/api/v1/recognize", content=_wav(seconds=3), headers=_h(recognize_key))
+        await c.post(URL, content=b"not audio", headers=_h(recognize_key))
+        await c.post(URL, content=_wav(), headers={"Content-Type": "audio/wav"})
+    assert ok.status_code == silent.status_code == legacy.status_code == 200
+    rows = _usage_rows()
+    assert [(r.kind, r.model_id, r.audio_ms) for r in rows] == [
+        ("recognize", "gigaam-v4-ctc", 2000),
+        ("recognize", "gigaam-v4-ctc", 1000),
+        ("recognize", "gigaam-v4-ctc", 3000),
+    ]
+    [key_row] = {r.key_id for r in rows}
+    assert key_row is not None
+    assert all(r.tenant_id == north.id and r.job_id is None and r.device == "cpu" for r in rows)
+    assert rows[1].compute_ms == 0  # silence: the model never ran
+    assert all(r.location == "local" and r.bytes_in is None for r in rows)
+
+
+async def test_a_failed_usage_write_does_not_change_the_answer(db, recognize_key, monkeypatch, caplog):
+    from specivo_speech.store.repos import usage
+
+    def broken(*a: Any, **k: Any) -> None:
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(usage, "add", broken)
+    app, _ = _make(db)
+    with caplog.at_level("WARNING", logger="realtime.usage"):
+        async with _client(app) as c:
+            resp = await c.post(URL, content=_wav(), headers=_h(recognize_key, **{"X-Request-Id": "rq-7"}))
+    assert resp.status_code == 200
+    assert "request rq-7: usage record not written: RuntimeError" in caplog.text
+    assert _usage_rows() == []

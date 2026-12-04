@@ -58,7 +58,7 @@ The `cpu` target takes a build argument, `CPU_ENGINE_EXTRA`:
 Every image runs as uid and gid 10005, listens on port 8000 and declares no Docker health check,
 because each image runs more than one kind of process. Set a probe per service instead, as
 the compose examples do: `GET /healthz` for the API (every example) and
-`GET /api/v1/recognize/health` for the realtime worker (the `cpu-server` example). No model weights or tokens are in any image.
+`GET /readyz` for the realtime worker (the `cpu-server` example). No model weights or tokens are in any image.
 
 Before you run what you built, scan it as the release does; see
 [Production checklist](production.md#build-from-a-tag-and-scan-what-you-build).

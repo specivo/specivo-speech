@@ -52,8 +52,8 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
     docker compose run --rm models verify
     ```
 
-    In `cpu-server` also install the realtime worker's model, `gigaam-v4-ctc` by default
-    (`REALTIME_MODEL`); its health check fails until it is there.
+    In `cpu-server` also install the realtime worker's pinned models, `gigaam-v4-ctc` by default
+    (`REALTIME_MODELS`); its health check (`/readyz`) fails until they are there.
 
 4. **Start** the stack: `docker compose up -d`. The API migrates the database at start.
 5. **Make keys** (see [Tenants and keys](tenants-and-keys.md); the service is `speech-api` in the

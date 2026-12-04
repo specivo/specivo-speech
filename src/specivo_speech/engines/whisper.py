@@ -231,6 +231,22 @@ class WhisperRecognizer:
                 for chunk, text in zip(batch, texts, strict=True):
                     yield _chunk_result(chunk, text, language)
 
+    def transcribe_pcm(self, pcm: Any, language: str | None) -> tuple[str, str]:
+        """Up to one window (30 s) of samples held in memory, for the realtime worker, which
+        never writes audio to disk. Returns the text and its language: ``language``, or the
+        one Whisper detects on these samples (among the model's own languages)."""
+        if self._model is None:
+            raise RuntimeError("the Whisper model is not loaded")
+        model = self._model
+        if language is None:
+            with out_of_memory_as_exhausted("detecting the language"):
+                found = model.languages(pcm)
+            allowed = [code for code, _ in found if not self._languages or code in self._languages]
+            language = allowed[0] if allowed else (self._languages or (found[0][0],))[0]
+        with out_of_memory_as_exhausted("recognising"):
+            [text] = model.transcribe([pcm], language)
+        return _SPACES.sub(" ", text).strip(), language
+
     def _language_of(
         self, model: WhisperBackend, audio: AudioRef, chunks: Sequence[Chunk], options: RecognizeOptions
     ) -> str:

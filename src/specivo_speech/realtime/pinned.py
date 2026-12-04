@@ -1,0 +1,131 @@
+"""The models a realtime worker pins: loaded at start, warm, each behind its own gate.
+
+``REALTIME_MODELS`` names them (catalogue ids with the capability ``recognize``; the first
+is the default). They are loaded through the model pool as warm models (``engines.pool``:
+never unloaded, checked together against ``REALTIME_MEMORY_BUDGET_MB`` /
+``REALTIME_GPU_MEMORY_BUDGET_MB``, loaded only from ``MODELS_DIR``), then each is warmed up
+by its ``RecognizeService``, which keeps the gate, the waiting limit, the windowing and the
+keep-warm of one model. The worker is ready only when every pinned model is.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable, Sequence
+
+from specivo_speech.core.settings import RealtimeSettings, load_engine_settings
+from specivo_speech.realtime import routing
+from specivo_speech.realtime.service import RecognizeService, known_model, model_entry
+from specivo_speech.registry.catalogue import ModelEntry
+
+log = logging.getLogger("realtime.pinned")
+
+
+class PinnedModels:
+    def __init__(
+        self,
+        services: Sequence[RecognizeService],
+        entries: Sequence[ModelEntry],
+        prepare: Callable[[], None] | None = None,
+        device: str = "cpu",
+    ) -> None:
+        if not services or len(services) != len(entries):
+            raise ValueError("one service per pinned model, at least one")
+        self.entries = list(entries)
+        self.services = {e.id: s for e, s in zip(entries, services, strict=True)}
+        self.device = device
+        self._prepare = prepare
+        self._load_error: str | None = None
+
+    @classmethod
+    def of(cls, service: RecognizeService) -> PinnedModels:
+        """One model behind an existing service (tests, and a worker built by hand)."""
+        return cls([service], [model_entry(service.recognizer.model_id)])
+
+    # -- state ----------------------------------------------------------------
+
+    @property
+    def ids(self) -> list[str]:
+        return [e.id for e in self.entries]
+
+    @property
+    def ready(self) -> bool:
+        """Every pinned model is loaded and warmed up."""
+        return all(s.ready for s in self.services.values())
+
+    @property
+    def load_error(self) -> str | None:
+        return self._load_error or next((s.load_error for s in self.services.values() if s.load_error), None)
+
+    @property
+    def waiting(self) -> int:
+        return sum(s.gate.waiting for s in self.services.values())
+
+    @property
+    def idle_secs(self) -> float:
+        """Seconds since the most recently used pinned model last finished a recognition."""
+        return min(s.idle_secs for s in self.services.values())
+
+    # -- start ----------------------------------------------------------------
+
+    def load_and_warm_up(self) -> None:
+        """Load the pinned models (the pool's warm models), then warm each one up. A
+        failure is kept in ``load_error`` and the worker stays not ready."""
+        if self._prepare is not None:
+            try:
+                self._prepare()
+            except Exception as exc:
+                self._load_error = f"{type(exc).__name__}: {exc}"
+                log.exception("Pinned models failed to load")
+                return
+        for service in self.services.values():
+            service.load_and_warm_up()
+            if not service.ready:
+                return  # logged by the service; the rest would not make the worker ready
+        log.info("Ready: %s", ", ".join(self.ids))
+
+    def keep_warm(self, interval_secs: float, decode_slots: asyncio.Semaphore | None = None) -> asyncio.Future:
+        """Each pinned model's keep-warm task (see ``RecognizeService.keep_warm``), started
+        now; cancel the future to stop them all."""
+        return asyncio.gather(*(s.keep_warm(interval_secs, decode_slots) for s in self.services.values()))
+
+    # -- requests -------------------------------------------------------------
+
+    def route(self, model: str | None, language: str | None) -> tuple[RecognizeService, ModelEntry, str | None]:
+        """The service, catalogue entry and language of a request (``ApiError`` when refused)."""
+        chosen = routing.choose(self.entries, model, language, known_model)
+        entry = next(e for e in self.entries if e.id == chosen.model_id)
+        return self.services[chosen.model_id], entry, chosen.language
+
+
+def build(cfg: RealtimeSettings) -> PinnedModels:
+    """The pinned models of ``cfg`` (not loaded yet). ``ValueError`` for an unknown model, one
+    without the capability ``recognize``, or one whose adapter has no in-memory path."""
+    from specivo_speech.engines.pool import Budget, ModelPool
+    from specivo_speech.realtime.recognizers import PooledRecognizer
+    from specivo_speech.registry import catalogue
+
+    ids = cfg.pinned_model_ids()
+    entries = [model_entry(model_id) for model_id in ids]
+    engine = load_engine_settings()
+    budget = Budget(
+        cfg.memory_budget_mb or None,
+        cfg.gpu_memory_budget_mb or None,
+        "REALTIME_MEMORY_BUDGET_MB" if cfg.memory_budget_mb else "no limit",
+    )
+    pool = ModelPool(
+        device=cfg.device,
+        compute_type=cfg.compute_type,
+        catalogue=catalogue.cached(engine.models_overlay_dir),
+        models_dir=engine.models_dir,
+        budget=budget,
+        warm=ids,
+    )
+    services = [
+        RecognizeService(
+            PooledRecognizer(pool, entry), cfg.max_waiting, cfg.wait_secs, cfg.max_seconds, cfg.window_secs
+        )
+        for entry in entries
+    ]
+    return PinnedModels(services, entries, prepare=pool.load_warm, device=cfg.device)
