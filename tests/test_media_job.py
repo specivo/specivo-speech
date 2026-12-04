@@ -26,36 +26,26 @@ from specivo_speech.store.repos import files, job_events, jobs, workers
 from specivo_speech.workers.daemon import Worker
 from tests import helpers, media_samples
 from tests.conftest import Tenant, auth_headers
+from tests.fake_host import FakeHost
 from tests.v1 import transcribe, upload
 
 
-class RecognitionOnlyManager:
-    """A model manager that accepts nothing but the recognition audio."""
+class RecognitionOnlyManager(FakeHost):
+    """A model host whose recogniser records the audio it was given: only the
+    recognition audio may reach it."""
 
-    def __init__(self) -> None:
+    def __init__(self, fail: BaseException | None = None) -> None:
+        super().__init__(fail=fail, expect_bytes=None)
         self.seen: list[tuple[int, int, str]] = []
-        self._device, self._compute_type = "cpu", "int8"
+        recognizer = self._adapters["recognizer"]
+        inner = recognizer.recognize
 
-    def ensure(self, model_id: str):
-        from specivo_speech.registry import model_registry as reg
+        def recognize(audio, chunks, options, *, ctx):
+            info = soundfile.info(str(audio.path))
+            self.seen.append((info.samplerate, info.channels, info.format))
+            yield from inner(audio, chunks, options, ctx=ctx)
 
-        return reg.get(model_id)
-
-    def transcribe(self, model_id, filepath, language, diarize_method) -> dict:
-        info = soundfile.info(str(filepath))
-        self.seen.append((info.samplerate, info.channels, info.format))
-        return {
-            "result": {"segments": [{"start": 0.0, "end": 1.5, "text": " Good morning."}]},
-            "detected_language": "en",
-            "model_name": model_id,
-            "duration_secs": info.duration,
-        }
-
-    def current_id(self) -> str | None:
-        return None
-
-    def release(self) -> None:
-        pass
+        recognizer.recognize = recognize
 
 
 def _worker(store: BlobStore, pools: tuple[str, ...], manager=None, policy: MediaPolicy | None = None) -> Worker:
@@ -757,8 +747,8 @@ async def test_missing_content_raised_by_an_engine_is_not_taken_for_a_lost_copy(
     from specivo_speech.blob.base import BlobNotFound
 
     class Failing(RecognitionOnlyManager):
-        def transcribe(self, model_id, filepath, language, diarize_method) -> dict:
-            raise BlobNotFound("something inside the engine")
+        def __init__(self) -> None:
+            super().__init__(fail=BlobNotFound("something inside the engine"))
 
     store = helpers.store_of(test_settings)
     file_id, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "t.wav")
