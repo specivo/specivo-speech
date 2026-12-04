@@ -1,5 +1,6 @@
-# CPU server profile: API, realtime worker and batch daemon from the `cpu` image, on a
-# shared host next to other services. An example; deployment is reworked later.
+# CPU server profile: API, realtime worker, batch daemon (inference pool) and media
+# worker (media pool: ffmpeg on uploaded files) from the `cpu` image, on a shared host
+# next to other services. An example; deployment is reworked later.
 #
 # - No published ports: clients join the network `speech_net` and call
 #   http://speech-api:8000 and http://speech-realtime:8000.
@@ -84,6 +85,7 @@ services:
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
     environment:
+      WORKER_POOLS: inference   # ffmpeg runs in speech-media only
       DEVICE: cpu
       COMPUTE_TYPE: int8
       DEFAULT_MODEL: gigaam-v4-ctc
@@ -94,6 +96,32 @@ services:
     volumes:
       - blobs:/data/blobs
       - gigaam:/home/app/.cache/gigaam
+    networks: [db_net]
+    depends_on:
+      speech-api: {condition: service_healthy}
+
+  speech-media:
+    <<: *common
+    # The media pool: probes uploads and prepares the audio the daemon transcribes. No
+    # model is loaded. Untrusted files are decoded here, so this container gets the
+    # least: a read-only root, scratch on tmpfs, no capabilities, no other network.
+    command: ["specivo-speech", "daemon"]
+    stop_grace_period: 50s
+    environment:
+      WORKER_POOLS: media
+      SCRATCH_DIR: /scratch
+      MEDIA_THREADS: "1"
+    cpus: 1
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpu_shares: 256
+    pids_limit: 64
+    read_only: true
+    tmpfs:
+      - /scratch:size=4g,mode=0700,uid=10005,gid=10005
+      - /tmp:size=64m,mode=1777
+    volumes:
+      - blobs:/data/blobs
     networks: [db_net]
     depends_on:
       speech-api: {condition: service_healthy}

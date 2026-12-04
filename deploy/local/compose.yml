@@ -4,6 +4,7 @@
 #   API          http://localhost:8037   (a key: make dev-key)
 #   realtime     http://localhost:8038   (profile realtime: make dev-up PROFILES="--profile realtime")
 #   daemon       no port                 (profile daemon, CPU engines incl. WhisperX)
+#   media        no port                 (profile daemon, ffmpeg work: probe, prepare)
 #
 # PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
 #
@@ -94,10 +95,38 @@ services:
       HF_TOKEN: ${HF_TOKEN:-}
       DEFAULT_MODEL: ${DEFAULT_MODEL:-}
       TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-}
+      WORKER_POOLS: inference   # ffmpeg runs in the media service only
     volumes:
       - blobs:/data/blobs
       - huggingface:/home/app/.cache/huggingface
       - gigaam:/home/app/.cache/gigaam
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  media:
+    profiles: [daemon]
+    # The media pool: probes uploads and prepares the audio the daemon transcribes
+    # (ffmpeg on untrusted files). No model: the small `api` image is enough. Read-only
+    # root, scratch on tmpfs (size it above the largest upload), no capabilities.
+    build:
+      context: ../..
+      target: api
+    command: ["specivo-speech", "daemon"]
+    stop_grace_period: 50s
+    environment:
+      <<: *db-env
+      WORKER_POOLS: media
+      SCRATCH_DIR: /scratch
+    read_only: true
+    tmpfs:
+      - /scratch:size=4g,mode=0700,uid=10005,gid=10005
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 1536m
+    volumes:
+      - blobs:/data/blobs
     depends_on:
       postgres: {condition: service_healthy}
 

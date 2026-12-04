@@ -1,5 +1,5 @@
-# GPU VM profile: PostgreSQL, the API and the CUDA batch daemon on one rented GPU
-# machine. Needs the NVIDIA container toolkit. An example; deployment is reworked later.
+# GPU VM profile: PostgreSQL, the API, the CUDA batch daemon (inference pool) and the
+# media worker (media pool) on one rented GPU machine. Needs the NVIDIA container toolkit. An example; deployment is reworked later.
 # Clients authenticate with scoped keys made by the key command, e.g.
 #   docker compose exec api specivo-speech keys create --tenant main --create-tenant --name uploader --scopes batch
 # PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
@@ -63,6 +63,7 @@ services:
       DEVICE: ${DEVICE:-cuda}
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
       HF_TOKEN: ${HF_TOKEN:-}
+      WORKER_POOLS: inference   # ffmpeg runs in the media service only
     volumes:
       - blobs:/data/blobs
       - huggingface:/home/app/.cache/huggingface
@@ -75,6 +76,32 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
+
+  media:
+    # The media pool: probes uploads and prepares the audio the daemon transcribes
+    # (ffmpeg on untrusted files). No model: the small `api` image is enough. Read-only
+    # root, scratch on tmpfs (size it above the largest upload), no capabilities.
+    build:
+      context: ../..
+      target: api
+    command: ["specivo-speech", "daemon"]
+    stop_grace_period: 50s
+    environment:
+      <<: *db-env
+      WORKER_POOLS: media
+      SCRATCH_DIR: /scratch
+    read_only: true
+    tmpfs:
+      - /scratch:size=4g,mode=0700,uid=10005,gid=10005
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 1536m
+    volumes:
+      - blobs:/data/blobs
+    depends_on:
+      postgres: {condition: service_healthy}
 
 volumes:
   postgres_data:
