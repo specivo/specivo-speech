@@ -34,8 +34,10 @@ class StageRecord:
     progress: float | None = None
     # True when a later attempt took the output from this stage's checkpoint.
     restored: bool = False
-    # What the checkpoint was made with (``PlannedStage.key``): reused only when equal.
+    # The stage's chained key (``runner.chain``): its checkpoint is reused only when equal.
     key: str | None = None
+    # The digest of its checkpoint's bytes: what the next stage's key builds on.
+    digest: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None and v is not False}

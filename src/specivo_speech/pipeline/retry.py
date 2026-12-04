@@ -21,6 +21,10 @@ class RetryPolicy:
     max_secs: float = 60.0
     jitter: float = 0.5
 
+    def __post_init__(self) -> None:
+        if self.tries < 1:
+            raise ValueError("RetryPolicy.tries must be at least 1")
+
     def delay(self, failed_tries: int, error: TransientStageError, rand: Callable[[], float] = random.random) -> float:
         if error.retry_after is not None:
             return min(max(error.retry_after, 0.0), self.max_secs)

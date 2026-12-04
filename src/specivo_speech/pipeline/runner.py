@@ -85,14 +85,37 @@ class PlannedStage:
     not_run: NotRun | None = None
 
     def key(self) -> str:
-        """What makes a checkpoint of this stage reusable: the same schema, models,
-        adapters, routes and options."""
-        parts = [codec.SCHEMA, str(self.stage), repr(self.options)]
+        """The stage's own part of its checkpoint key: the schema, the models, adapters,
+        routes and options, or why it does not run. The runner chains it with what came
+        before (``chain``), so a checkpoint is reused only on the same inputs.
+
+        No model weight revision is in it (``AdapterInfo.version`` is None for the whole
+        engines): new weights under the same model id would reuse a checkpoint. That is
+        harmless while a checkpoint lives only as long as its job; add the revision when
+        the catalogue gives one."""
+        parts: list[Any] = [codec.SCHEMA, str(self.stage), repr(self.options)]
+        if self.not_run is not None:
+            parts.append([self.not_run.status, self.not_run.reason])
         for route in self.routes:
             info = route.adapter.info()
             parts.append([route.model_id, info.name, info.version, route.language, route.chunks])
-        digest = hashlib.sha256(json.dumps(parts, default=str).encode("utf-8")).hexdigest()
-        return digest[:16]
+        return _digest(json.dumps(parts, default=str).encode("utf-8"))
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def chain(before: str, planned: PlannedStage) -> str:
+    """The stage's checkpoint key: its own key after everything before it (``before``
+    folds in the key and the output of every earlier stage)."""
+    return _digest(f"{before}|{planned.key()}".encode())
+
+
+def after(key: str, output_digest: str | None) -> str:
+    """What a later stage's key builds on: this stage's key and the digest of its output
+    (None for a stage without output)."""
+    return _digest(f"{key}|{output_digest or '-'}".encode())
 
 
 class Stopper(Protocol):
@@ -179,28 +202,66 @@ class Runner:
     def run(self, plan: Sequence[PlannedStage], state: PipelineState) -> RunResult:
         earlier = self.journal.previous()
         self._plan = plan
-        self._records = [self._initial(p) for p in plan]
+        self._records = self._initial(plan, earlier)
         self.journal.record(self._records, None, self._progress(), None)
+        try:
+            state = self._stages(plan, state, earlier)
+        except BaseException:
+            self._reset_running()
+            raise
+        return RunResult(state=state, records=tuple(self._records), warnings=tuple(self._warnings))
+
+    def _stages(self, plan: Sequence[PlannedStage], state: PipelineState, earlier: Mapping[str, StageRecord]) -> Any:
+        before = ""
         for index, planned in enumerate(plan):
+            key = chain(before, planned)
             if planned.not_run is not None:
+                before = after(key, None)
                 continue
-            restored = self._restore(index, planned, earlier.get(str(planned.stage)))
-            if restored is not None:
-                state = state.with_output(planned.stage, restored)
-                continue
-            output = self._run_stage(index, planned, state)
+            found = self._restore(index, planned, key, earlier.get(str(planned.stage)))
+            if found is None:
+                found = self._run_stage(index, planned, state, key)
+            output, digest = found
             if output is not None:
                 state = state.with_output(planned.stage, output)
-        return RunResult(state=state, records=tuple(self._records), warnings=tuple(self._warnings))
+            before = after(key, digest)
+        return state
 
     # -- records -------------------------------------------------------------
 
-    def _initial(self, planned: PlannedStage) -> StageRecord:
-        record = StageRecord(stage=str(planned.stage), model=_model_of(planned))
-        if planned.not_run is not None:
-            status = "ok" if planned.not_run.status == "ok" else "skipped"
-            return record.but(status=status, reason=planned.not_run.reason)
-        return record.but(key=planned.key())
+    def _initial(self, plan: Sequence[PlannedStage], earlier: Mapping[str, StageRecord]) -> list[StageRecord]:
+        """The first records of this attempt. An earlier attempt's ``ok`` record stays as
+        it is while its key still matches the chain of the records kept before it, so a
+        crash before its restore loses nothing; the chain stops at the first stage that
+        must run again (what follows it depends on that stage's new output)."""
+        records, before, intact = [], "", True
+        for planned in plan:
+            key = chain(before, planned)
+            record = StageRecord(stage=str(planned.stage), model=_model_of(planned))
+            if planned.not_run is not None:
+                status = "ok" if planned.not_run.status == "ok" else "skipped"
+                records.append(record.but(status=status, reason=planned.not_run.reason, key=key))
+                before = after(key, None)
+                continue
+            kept = earlier.get(str(planned.stage))
+            if intact and kept is not None and kept.status == "ok" and kept.key == key and kept.digest:
+                records.append(kept)
+                before = after(key, kept.digest)
+            else:
+                records.append(record)
+                intact = False
+        return records
+
+    def _reset_running(self) -> None:
+        """On the way out (a stop, a failure): a stage left ``running`` goes back to
+        ``pending``, so a job that is no longer running shows none. Best effort."""
+        if not any(r.status == "running" for r in self._records):
+            return
+        self._records = [r.but(status="pending", progress=None) if r.status == "running" else r for r in self._records]
+        try:
+            self.journal.record(self._records, None, self._progress(), None)
+        except Exception as exc:  # also a lost claim: the job is no longer ours to record
+            log.info("Job %s: running stage records not reset: %s", self.job_id, type(exc).__name__)
 
     def _set(self, index: int, record: StageRecord, event: tuple[str, dict] | None) -> None:
         self._records[index] = record
@@ -223,27 +284,40 @@ class Runner:
 
     # -- one stage -----------------------------------------------------------
 
-    def _restore(self, index: int, planned: PlannedStage, earlier: StageRecord | None) -> Any | None:
-        if earlier is None or earlier.status != "ok" or earlier.key != planned.key():
+    def _restore(
+        self, index: int, planned: PlannedStage, key: str, earlier: StageRecord | None
+    ) -> tuple[Any, str] | None:
+        """The output of an earlier attempt and its digest, when that attempt finished
+        the stage on the same inputs (the chained ``key``) and its checkpoint reads back."""
+        if earlier is None or earlier.status != "ok" or earlier.key != key:
             return None
-        data = self.journal.load_checkpoint(str(planned.stage))
+        try:
+            data = self.journal.load_checkpoint(str(planned.stage))
+        except Exception as exc:  # best effort: the stage runs again
+            log.warning("Job %s: the checkpoint of stage %s could not be read: %s", self.job_id, planned.stage, exc)
+            data = None
         output = codec.load(planned.stage, data) if data is not None else None
-        if output is None:
+        if data is None or output is None:
             log.info(
                 "Job %s: the checkpoint of stage %s is gone or unreadable; it runs again", self.job_id, planned.stage
             )
             return None
-        record = earlier.but(restored=True, progress=1.0)
+        record = earlier.but(restored=True, progress=1.0, digest=_digest(data))
         self._set(index, record, ("stage_restored", {"stage": str(planned.stage)}))
-        return output
+        return output, _digest(data)
 
-    def _run_stage(self, index: int, planned: PlannedStage, state: PipelineState) -> Any | None:
+    def _run_stage(
+        self, index: int, planned: PlannedStage, state: PipelineState, key: str
+    ) -> tuple[Any | None, str | None]:
+        """Run the stage; its output and the digest of its checkpoint (None, None for a
+        preferred stage that failed). A model that fails to load ends the attempt before
+        the stage starts: its record stays ``pending`` and the job's error names no stage."""
         self.stop.check()
         for route in planned.routes:
             if route.load is not None:
                 route.load()
                 self.stop.check()
-        record = self._records[index].but(status="running", progress=0.0)
+        record = self._records[index].but(status="running", progress=0.0, key=key)
         started_event = {"stage": str(planned.stage), **({"model": record.model} if record.model else {})}
         self._set(index, record, ("stage_started", started_event))
         try:
@@ -251,13 +325,26 @@ class Runner:
         except StageStopped:
             raise
         except Exception as exc:
-            return self._failed(index, planned, exc)
-        self.journal.save_checkpoint(str(planned.stage), codec.dump(planned.stage, output))
+            self._failed(index, planned, exc)
+            return None, None
+        data = codec.dump(planned.stage, output)
+        self._save(planned, data)
         duration_ms = round(elapsed * 1000)
-        done = self._records[index].but(status="ok", progress=1.0, tries=tries, duration_ms=duration_ms)
+        done = self._records[index].but(
+            status="ok", progress=1.0, tries=tries, duration_ms=duration_ms, digest=_digest(data)
+        )
         finished = {"stage": str(planned.stage), "status": "ok", "tries": tries, "duration_ms": duration_ms}
         self._set(index, done, ("stage_finished", finished))
-        return output
+        return output, _digest(data)
+
+    def _save(self, planned: PlannedStage, data: bytes) -> None:
+        """Best effort: without its checkpoint the stage only runs again on a later attempt."""
+        try:
+            self.journal.save_checkpoint(str(planned.stage), data)
+        except StageStopped:
+            raise
+        except Exception as exc:
+            log.warning("Job %s: the checkpoint of stage %s was not stored: %s", self.job_id, planned.stage, exc)
 
     def _tries(self, index: int, planned: PlannedStage, state: PipelineState) -> tuple[Any, int, float]:
         """The stage's output, the tries it took, and the seconds they ran (the waits
@@ -276,7 +363,7 @@ class Runner:
                 if attempt == self.policy.tries:
                     raise
                 self._before_retry(index, planned, exc, attempt, carry)
-        raise AssertionError("unreachable")
+        raise AssertionError("RetryPolicy.tries is at least 1")
 
     def _before_retry(
         self, index: int, planned: PlannedStage, exc: TransientStageError, attempt: int, carry: Carry
