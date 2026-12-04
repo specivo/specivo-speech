@@ -88,7 +88,15 @@ def test_models_dir_expands_the_home_directory(environ, monkeypatch, tmp_path):
 
 def test_every_cache_variable_points_under_the_directory(tmp_path):
     env = md.cache_environment(tmp_path, read_only=False)
-    assert set(env) == {"HF_HOME", "HF_HUB_CACHE", "HF_ASSETS_CACHE", "HF_XET_CACHE", "TORCH_HOME", "XDG_CACHE_HOME"}
+    assert set(env) == {
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "HF_ASSETS_CACHE",
+        "HF_XET_CACHE",
+        "TORCH_HOME",
+        "XDG_CACHE_HOME",
+        "NLTK_DATA",
+    }
     assert all(Path(v).is_relative_to(tmp_path) for v in env.values())
     assert env["HF_HUB_CACHE"] == str(tmp_path / "huggingface" / "hub")
     assert env["TORCH_HOME"] == str(tmp_path / "torch")
@@ -111,6 +119,14 @@ def test_prepare_sets_the_variables_and_drops_legacy_ones(environ, tmp_path):
     assert "TRANSFORMERS_CACHE" not in os.environ
     assert "HUGGINGFACE_HUB_CACHE" not in os.environ
     assert os.environ["PYANNOTE_METRICS_ENABLED"] == "false"
+    assert os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
+    assert (root / "nltk_data").is_dir()  # NLTK downloads only into a directory that exists
+
+
+def test_a_writable_directory_clears_an_inherited_offline_flag(environ, tmp_path):
+    environ.setenv("HF_HUB_OFFLINE", "1")
+    md.prepare(_settings(tmp_path))
+    assert "HF_HUB_OFFLINE" not in os.environ
 
 
 def test_prepare_keeps_an_operators_metrics_choice(environ, tmp_path):
@@ -260,6 +276,7 @@ def fake_whisperx(monkeypatch):
     pkg.alignment = alignment
     monkeypatch.setitem(sys.modules, "whisperx", pkg)
     monkeypatch.setitem(sys.modules, "whisperx.alignment", alignment)
+    monkeypatch.setattr(md, "ensure_punkt", lambda settings: "present")  # covered below
     return calls
 
 
@@ -285,3 +302,43 @@ def test_writable_aligner_failure_stays_alignment_unavailable(environ, fake_whis
     with pytest.raises(PermanentStageError):
         align._load_backend("xx", "cpu")  # no model for the language at all
     assert len(fake_whisperx) == 1
+
+
+# -- NLTK's sentence splitter ------------------------------------------------
+
+
+@pytest.fixture
+def nltk_downloads(monkeypatch):
+    import nltk
+
+    calls: list[tuple[str, str]] = []
+
+    def download(package: str, download_dir: str, quiet: bool = False) -> bool:
+        calls.append((package, download_dir))
+        (Path(download_dir) / "tokenizers" / package).mkdir(parents=True)
+        return True
+
+    monkeypatch.setattr(nltk, "download", download)
+    return calls
+
+
+def test_punkt_is_downloaded_under_models_dir_once(nltk_downloads, tmp_path):
+    settings = _settings(tmp_path)
+    assert md.ensure_punkt(settings) == "downloaded"
+    assert nltk_downloads == [("punkt_tab", str(tmp_path / "models" / "nltk_data"))]
+    assert md.ensure_punkt(settings) == "present"
+    assert len(nltk_downloads) == 1
+
+
+def test_punkt_missing_from_a_read_only_directory_names_fetch_models(nltk_downloads, tmp_path):
+    with pytest.raises(md.ModelNotInstalled, match="punkt_tab.*fetch-models"):
+        md.ensure_punkt(_settings(tmp_path, read_only=True))
+    assert nltk_downloads == []
+
+
+def test_a_failed_punkt_download_is_an_os_error(monkeypatch, tmp_path):
+    import nltk
+
+    monkeypatch.setattr(nltk, "download", lambda *a, **k: False)
+    with pytest.raises(OSError, match="punkt_tab"):
+        md.ensure_punkt(_settings(tmp_path))

@@ -41,6 +41,7 @@ _CLEARED = (
     "HF_HUB_OFFLINE",
     "MODELS_READ_ONLY",
     "MPLCONFIGDIR",
+    "NLTK_DATA",
 )
 
 
@@ -84,7 +85,8 @@ def test_every_adapter_writes_only_under_models_dir(probe_run):
     assert _files(home) == []
     outcomes = report["outcomes"]
     assert outcomes["silero"] == "loaded"  # the ONNX file in the wheel: no download
-    for name in ("whisper", "gigaam", "aligner-en", "aligner-th", "pyannote"):
+    assert outcomes["punkt"] == "loaded"  # the fake download returns as NLTK's does
+    for name in ("whisper", "gigaam", "punkt", "aligner-en", "aligner-th", "pyannote"):
         assert report["written"].get(name), f"{name} downloaded nothing: {outcomes[name]}"
         assert "PermissionError" not in outcomes[name], outcomes[name]
     written = [Path(p) for paths in report["written"].values() for p in paths]
@@ -101,6 +103,7 @@ def test_each_library_writes_into_its_own_cache(probe_run):
     assert first["pyannote"].is_relative_to(hub / "models--pyannote--speaker-diarization-community-1")
     assert first["aligner-en"].is_relative_to(models / "torch" / "hub" / "checkpoints")
     assert first["gigaam"] == models / "gigaam" / "v4_ctc.ckpt"
+    assert first["punkt"].is_relative_to(models / "nltk_data" / "tokenizers" / "punkt_tab")
 
 
 def test_every_cache_variable_resolves_under_models_dir(probe_run):
@@ -110,4 +113,5 @@ def test_every_cache_variable_resolves_under_models_dir(probe_run):
     assert resolved["HF_HOME"] == models / "huggingface"
     assert resolved["HF_HUB_CACHE"] == models / "huggingface" / "hub"
     assert resolved["torch.hub"] == models / "torch" / "hub"
+    assert resolved["nltk.data.path[0]"] == models / "nltk_data"
     assert all(p.is_relative_to(models) for p in resolved.values()), resolved

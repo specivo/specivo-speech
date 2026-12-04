@@ -89,7 +89,7 @@ class _FakeUtils(types.ModuleType):
 
 
 @pytest.fixture
-def fake_whisper(monkeypatch):
+def fake_whisper(monkeypatch, models):
     """A stand-in for faster_whisper.utils.download_model over a cache in memory."""
     import os
 
@@ -107,6 +107,8 @@ def fake_whisper(monkeypatch):
     utils.download_model = download_model
     monkeypatch.setitem(sys.modules, "faster_whisper", types.ModuleType("faster_whisper"))
     monkeypatch.setitem(sys.modules, "faster_whisper.utils", utils)
+    # NLTK's sentence splitter for the aligner (tests/test_models_dir.py covers it).
+    monkeypatch.setattr(models_dir, "ensure_punkt", lambda: calls.append(("punkt_tab", False, "")) or "present")
     return calls
 
 
@@ -115,12 +117,13 @@ def test_whisper_lands_in_the_hub_cache_under_models_dir(fake_gigaam, fake_whisp
     assert fake_whisper == [
         ("base", True, str(models / "huggingface" / "hub")),
         ("base", False, str(models / "huggingface" / "hub")),
+        ("punkt_tab", False, ""),
     ]
-    assert "whisper-base: downloaded" in capsys.readouterr().out
+    assert "whisper-base: weights downloaded" in capsys.readouterr().out
     fake_whisper.clear()
     assert fm.main(["whisper-base"]) == 0
-    assert [c[1] for c in fake_whisper] == [True]
-    assert "whisper-base: present" in capsys.readouterr().out
+    assert [c[1] for c in fake_whisper] == [True, False]
+    assert "whisper-base: weights present" in capsys.readouterr().out
     assert fake_gigaam.calls == []
 
 
@@ -162,3 +165,10 @@ def test_fetch_ignores_read_only_mode_but_needs_write_access(fake_gigaam, enviro
 def test_cache_dir_option_is_gone(fake_gigaam):
     with pytest.raises(SystemExit):
         fm.main(["--cache-dir", "/tmp/x", "gigaam-v4-ctc"])
+
+
+def test_defaults_skip_an_engine_this_image_lacks(monkeypatch, capsys):
+    monkeypatch.setattr(fm.reg, "engine_installed", lambda spec: spec.engine != "gigaam")
+    assert fm.installed_defaults(["gigaam-v4-ctc", "whisper-base"]) == ["whisper-base"]
+    assert "gigaam-v4-ctc: skipped" in capsys.readouterr().out
+    assert fm.installed_defaults(["no-such-model"]) == ["no-such-model"]  # fails later, as before

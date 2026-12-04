@@ -102,7 +102,9 @@ class _Model:
 def checkpoint_dir(model: ModelEntry, settings: EngineSettings) -> str:
     """Where GigaAM's checkpoint is (``MODELS_DIR/gigaam``, not the package's
     ``~/.cache/gigaam``). With a read-only directory a missing checkpoint fails here,
-    before the package would try to download it."""
+    before the package would try to download it. Only the checkpoint is checked: enough
+    for ``v4_ctc``; GigaAM models with tokenizer files (``*_rnnt``, ``*e2e*``) need
+    those too (here and in ``fetch-models``) before they are registered."""
     root = models_dir.gigaam_dir(settings.models_dir)
     name = model.weights or "v4_ctc"
     if settings.models_read_only and not (root / f"{name}.ckpt").is_file():

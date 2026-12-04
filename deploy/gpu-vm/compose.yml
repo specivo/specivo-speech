@@ -24,7 +24,8 @@
 #     docker compose run --rm fetch-models [MODEL_ID ...]
 #   Read-only: fetch first, then mount with :ro and set MODELS_READ_ONLY=true for the
 #   service; nothing is downloaded then, and a missing model fails with a message that
-#   names fetch-models.
+#   names fetch-models. Fetching first also keeps two services from downloading the
+#   same file at once on their first start.
 x-db-env: &db-env
   POSTGRES_USER: ${POSTGRES_USER:-transcribe}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}

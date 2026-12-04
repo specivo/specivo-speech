@@ -139,9 +139,12 @@ Rules:
   bind-mounted from `MODELS_HOST_DIR` in compose), never in `~/.cache` or an image.
   `core.models_dir.prepare()` checks it (writable, or readable with
   `MODELS_READ_ONLY=true`) and sets the libraries' cache variables (`HF_HOME`,
-  `HF_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, ...); the inference daemon, the
-  realtime worker and `fetch-models` call it before any ML import. GigaAM ignores the
-  environment: its adapter passes `MODELS_DIR/gigaam`. An adapter's library load goes
+  `HF_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, `NLTK_DATA`, ...); the inference
+  daemon, the realtime worker and `fetch-models` call it before any ML import. GigaAM
+  ignores the environment: its adapter passes `MODELS_DIR/gigaam`. The aligner fetches
+  NLTK's `punkt_tab` into `MODELS_DIR/nltk_data` when it loads (`models_dir.ensure_punkt`),
+  never from inside WhisperX's `align()`. `make dev-up` creates `deploy/local/models` (on Linux owned by
+  uid 10005). An adapter's library load goes
   through `models_dir.loading()`, so a model missing from a read-only directory is
   `ModelNotInstalled` with a message that names `fetch-models`.
   `tests/test_models_dir_escape.py` checks that nothing is written elsewhere.

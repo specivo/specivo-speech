@@ -30,7 +30,8 @@
 #     docker compose -p specivo-speech-dev -f deploy/local/compose.yml run --rm fetch-models [MODEL_ID ...]
 #   Read-only: fetch first, then mount with :ro and set MODELS_READ_ONLY=true for the
 #   service; nothing is downloaded then, and a missing model fails with a message that
-#   names fetch-models.
+#   names fetch-models. Fetching first also keeps two services from downloading the
+#   same file at once on their first start.
 x-db-env: &db-env
   # The development database password is accepted only here.
   ENVIRONMENT: development

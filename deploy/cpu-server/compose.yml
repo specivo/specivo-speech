@@ -31,7 +31,8 @@
 #     docker compose run --rm fetch-models [MODEL_ID ...]
 #   Read-only: fetch first, then mount with :ro and set MODELS_READ_ONLY=true for the
 #   service; nothing is downloaded then, and a missing model fails with a message that
-#   names fetch-models.
+#   names fetch-models. Fetching first also keeps two services from downloading the
+#   same file at once on their first start.
 x-common: &common
   image: ${SPECIVO_SPEECH_IMAGE:-specivo/specivo-speech}:${IMAGE_TAG:?set IMAGE_TAG}
   env_file: .env
@@ -70,6 +71,7 @@ services:
     command: ["specivo-speech", "realtime"]
     environment:
       REALTIME_PORT: "8000"
+      MODELS_DIR: /models   # here, not in .env: environment wins over env_file
     cpus: 2
     mem_limit: 2g
     memswap_limit: 2g
@@ -107,6 +109,7 @@ services:
       DEVICE: cpu
       COMPUTE_TYPE: int8
       DEFAULT_MODEL: gigaam-v4-ctc
+      MODELS_DIR: /models
     cpus: 1.5
     mem_limit: 2560m
     memswap_limit: 2560m
@@ -126,6 +129,9 @@ services:
     restart: "no"
     # An entrypoint, so the model ids given to `run` are its arguments.
     entrypoint: ["specivo-speech", "fetch-models"]
+    environment:
+      MODELS_DIR: /models
+      DEFAULT_MODEL: gigaam-v4-ctc   # the daemon's, so the defaults are what runs here
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models
     networks: [default]   # the internet; no database needed

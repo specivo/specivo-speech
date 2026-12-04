@@ -152,6 +152,12 @@ def is_available(spec: ModelSpec) -> bool:
     return True
 
 
+def engine_installed(spec: ModelSpec) -> bool:
+    """The library of the spec's engine is importable here."""
+    module = {"gigaam": "gigaam", "whisperx": "faster_whisper"}.get(spec.engine)
+    return module is None or importlib.util.find_spec(module) is not None
+
+
 def enabled_models(enabled_ids: list[str] | None) -> list[ModelSpec]:
     """Return available models, optionally filtered to an enabled-id allowlist.
 

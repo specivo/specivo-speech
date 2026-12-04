@@ -27,17 +27,22 @@ written: dict[str, list[str]] = {}
 current = ["?"]
 
 
-def _write(path: str | Path) -> None:
+def _store(path: str | Path) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"fake weights")
     written.setdefault(current[0], []).append(str(target))
-    raise Fetched(str(target))
+
+
+def _write(path: str | Path) -> None:
+    _store(path)
+    raise Fetched(str(path))
 
 
 def _patch_downloads() -> None:
     import gigaam
     import huggingface_hub
+    import nltk
     import pyannote.audio.utils.hf_hub as pyannote_hub
     import torch.hub
     import transformers.utils.hub as transformers_hub
@@ -64,6 +69,13 @@ def _patch_downloads() -> None:
         return file_path
 
     # The fakes take what the real functions take; ty compares the full signatures.
+    def nltk_download(package: str, download_dir: str | None = None, **kwargs: Any) -> bool:
+        # Returns as the real one does, so an aligner's load goes on to its model.
+        root = Path(download_dir or nltk.downloader.Downloader().default_download_dir())
+        _store(root / "tokenizers" / package / "english.pickle")
+        return True
+
+    nltk.download = nltk_download  # ty: ignore[invalid-assignment] (NLTK's sentence splitter)
     huggingface_hub.snapshot_download = snapshot_download  # ty: ignore[invalid-assignment] (faster-whisper)
     transformers_hub.hf_hub_download = hf_hub_download  # ty: ignore[invalid-assignment] (aligners)
     pyannote_hub.hf_hub_download = hf_hub_download  # ty: ignore[invalid-assignment] (pyannote)
@@ -73,9 +85,11 @@ def _patch_downloads() -> None:
 
 def _resolved() -> dict[str, str]:
     import huggingface_hub.constants as hf
+    import nltk
     import torch.hub
 
     out = {
+        "nltk.data.path[0]": nltk.data.path[0],
         "HF_HOME": hf.HF_HOME,
         "HF_HUB_CACHE": hf.HF_HUB_CACHE,
         "HF_ASSETS_CACHE": hf.HF_ASSETS_CACHE,
@@ -99,6 +113,7 @@ def _loads() -> dict[str, Any]:
         "silero": lambda: SileroVad().load(),
         "whisper": lambda: WhisperRecognizer().load(reg.get("whisper-base"), "cpu", "int8"),
         "gigaam": lambda: GigaAMRecognizer().load(reg.get("gigaam-v4-ctc"), "cpu"),
+        "punkt": models_dir.ensure_punkt,
         "aligner-en": lambda: Wav2Vec2Aligner()._for("en"),
         "aligner-th": lambda: Wav2Vec2Aligner()._for("th"),
         "pyannote": lambda: PyannoteDiarizer(token="hf_fake").load(),

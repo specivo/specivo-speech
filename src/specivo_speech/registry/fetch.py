@@ -125,12 +125,29 @@ def _fetch_gigaam_files(spec: reg.ModelSpec, root: Path, done: set[str]) -> int:
 
 
 def _fetch_whisper_files(spec: reg.ModelSpec) -> int:
-    try:
-        print(f"{spec.id}: {fetch_whisper(spec)}")
-        return 0
-    except Exception as exc:
-        print(f"{spec.id}: FAILED: {exc}", file=sys.stderr)
-        return 1
+    """The Whisper files, and NLTK's sentence splitter its aligner needs."""
+    failures = 0
+    for what, step in (("weights", lambda: fetch_whisper(spec)), (models_dir.PUNKT, models_dir.ensure_punkt)):
+        try:
+            print(f"{spec.id}: {what} {step()}")
+        except Exception as exc:
+            print(f"{spec.id}: {what} FAILED: {exc}", file=sys.stderr)
+            failures += 1
+    return failures
+
+
+def installed_defaults(model_ids: list[str]) -> list[str]:
+    """The default ids whose engine library is in this image (an image without GigaAM,
+    such as ``cuda``, skips REALTIME_MODEL's default with a note). Ids named on the
+    command line are never skipped."""
+    kept = []
+    for model_id in model_ids:
+        spec = reg.get(model_id)
+        if spec is not None and not reg.engine_installed(spec):
+            print(f"{model_id}: skipped, engine '{spec.engine}' is not installed here (name it to fetch it anyway)")
+            continue
+        kept.append(model_id)
+    return kept
 
 
 def fetch(model_ids: list[str], root: Path) -> int:
@@ -162,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     # Before any ML import: the libraries read their cache variables when imported.
     root = models_dir.prepare(writable=True)
-    failures = fetch(args.models or default_model_ids(), root)
+    failures = fetch(args.models or installed_defaults(default_model_ids()), root)
     return 1 if failures else 0
 
 

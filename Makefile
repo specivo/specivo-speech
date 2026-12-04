@@ -31,7 +31,8 @@ TARGET ?= cpu
 BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/release/*' | head -1)
 
 .PHONY: help install lint format test test-db-up test-db-down dev-up dev-down \
-	dev-key complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi transcript-schema
+	dev-key complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi transcript-schema \
+	dev-models-dir
 
 help:  ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t 18
@@ -68,7 +69,19 @@ test-db-up:  ## Start the test PostgreSQL on localhost:5455 and the S3 server on
 test-db-down:  ## Stop and remove the test PostgreSQL
 	$(TEST_COMPOSE) down -v
 
-dev-up:  ## Start the dev stack: PostgreSQL :5454, API :8037 (PROFILES for realtime, daemon)
+# The dev stack's models directory (deploy/local/models unless MODELS_HOST_DIR is set):
+# created, and on Linux given to uid 10005 (the containers' user) by a throw-away
+# container, so no sudo is needed. Docker Desktop (macOS) maps ownership itself.
+DEV_MODELS_DIR = $(CURDIR)/deploy/local/models
+dev-models-dir:
+	@if [ -z "$$MODELS_HOST_DIR" ]; then \
+		mkdir -p "$(DEV_MODELS_DIR)"; \
+		if [ "$$(uname)" = Linux ] && [ "$$(stat -c %u "$(DEV_MODELS_DIR)")" != 10005 ]; then \
+			docker run --rm -v "$(DEV_MODELS_DIR):/models" "$(SPECIVO_SPEECH_PG_IMAGE)" chown 10005:10005 /models; \
+		fi; \
+	fi
+
+dev-up: dev-models-dir  ## Start the dev stack: PostgreSQL :5454, API :8037 (PROFILES for realtime, daemon)
 	$(DEV_COMPOSE) $(PROFILES) up -d --build
 
 # Prints the key once; the database keeps only its hash. Key names are unique within a

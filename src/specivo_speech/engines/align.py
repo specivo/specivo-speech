@@ -97,6 +97,9 @@ def _load_backend(language: str, device: str) -> AlignBackend:
         # Hugging Face models go to the hub cache, torchaudio bundles to TORCH_HOME/hub,
         # both under MODELS_DIR.
         with models_dir.loading(f"the aligner {name} ({language})", None, settings):
+            # WhisperX's align() splits sentences with NLTK and would download its data
+            # into ~/nltk_data at job time: fetched (or required) under MODELS_DIR here.
+            models_dir.ensure_punkt(settings)
             model, metadata = whisperx.load_align_model(
                 language_code=language, device=device, model_name=name, model_cache_only=settings.models_read_only
             )
@@ -105,7 +108,7 @@ def _load_backend(language: str, device: str) -> AlignBackend:
             raise models_dir.not_installed(
                 f"the aligner {name} ({language})", settings.models_dir, models_dir.fetch_hint(None)
             ) from exc
-        raise PermanentStageError("alignment_unavailable", f"no aligner for {language}") from exc
+        raise PermanentStageError("alignment_unavailable", f"the aligner {name} for {language} did not load") from exc
     return _Model(model, metadata, device)
 
 

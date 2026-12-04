@@ -7,8 +7,9 @@ any ML library is imported. It
 - points every library cache at ``MODELS_DIR`` by setting the variables the libraries
   read when they are imported (``cache_environment``): Hugging Face (faster-whisper,
   the wav2vec2 aligners of transformers, pyannote), torch hub (the torchaudio
-  aligners) and XDG for anything else that follows it. GigaAM ignores the
-  environment; its adapter passes ``gigaam_dir()`` itself;
+  aligners), NLTK (the sentence splitter WhisperX's alignment uses) and XDG for
+  anything else that follows it. GigaAM ignores the environment; its adapter passes
+  ``gigaam_dir()`` itself;
 - checks that the process may use the directory: writable (models are downloaded on
   first use), or readable with ``MODELS_READ_ONLY=true``. Otherwise it raises
   ``ModelsDirError`` with the fix (a container runs as uid 10005).
@@ -37,7 +38,11 @@ HUGGINGFACE = "huggingface"
 TORCH = "torch"
 GIGAAM = "gigaam"
 XDG_CACHE = "cache"
-CACHE_SUBDIRS = (HUGGINGFACE, TORCH, GIGAAM, XDG_CACHE)
+NLTK = "nltk_data"
+CACHE_SUBDIRS = (HUGGINGFACE, TORCH, GIGAAM, XDG_CACHE, NLTK)
+# NLTK's sentence splitter, which WhisperX's alignment loads (and would download into
+# ~/nltk_data at job time when it is missing).
+PUNKT = "punkt_tab"
 
 # The user of the images (Dockerfile).
 CONTAINER_UID = 10005
@@ -51,7 +56,16 @@ _LEGACY_CACHE_VARS = (
 )
 
 # Modules that read their cache variables once, when they are imported.
-_READS_AT_IMPORT = ("huggingface_hub", "transformers", "torch", "torchaudio", "faster_whisper", "whisperx", "pyannote")
+_READS_AT_IMPORT = (
+    "huggingface_hub",
+    "transformers",
+    "torch",
+    "torchaudio",
+    "faster_whisper",
+    "whisperx",
+    "pyannote",
+    "nltk",
+)
 
 
 class ModelsDirError(ConfigurationError):
@@ -81,6 +95,8 @@ def cache_environment(models_dir: Path, read_only: bool) -> dict[str, str]:
         "TORCH_HOME": models_dir / TORCH,
         # Anything else that follows the XDG base directories for its cache.
         "XDG_CACHE_HOME": models_dir / XDG_CACHE,
+        # NLTK searches it first (and downloads into it, see ensure_punkt).
+        "NLTK_DATA": models_dir / NLTK,
     }
     out = {name: str(path) for name, path in env.items()}
     if read_only:
@@ -90,14 +106,19 @@ def cache_environment(models_dir: Path, read_only: bool) -> dict[str, str]:
 
 def apply_environment(models_dir: Path, read_only: bool) -> None:
     """Set the cache variables in this process (before any ML import), and turn off
-    pyannote's usage metrics unless the operator chose otherwise."""
+    pyannote's usage metrics and the hub's telemetry unless the operator chose otherwise.
+    A writable directory clears an inherited ``HF_HUB_OFFLINE`` (downloads are what it
+    is writable for)."""
     loaded = sorted(name for name in _READS_AT_IMPORT if name in sys.modules)
     if loaded:
         log.warning("ML modules imported before the models directory was set: %s", ", ".join(loaded))
     for name in _LEGACY_CACHE_VARS:
         os.environ.pop(name, None)
+    if not read_only:
+        os.environ.pop("HF_HUB_OFFLINE", None)
     os.environ.update(cache_environment(models_dir, read_only))
     os.environ.setdefault("PYANNOTE_METRICS_ENABLED", "false")
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 
 def prepare(settings: EngineSettings | None = None, *, writable: bool | None = None) -> Path:
@@ -162,8 +183,12 @@ def _check_readable(models_dir: Path) -> None:
 
 
 def _check_writable(models_dir: Path) -> None:
+    """Only the directory and its cache subdirectories are checked: a deeper entry owned
+    by someone else (an old copy) fails when it is used; ``chown -R`` fixes both."""
     try:
         models_dir.mkdir(parents=True, exist_ok=True)
+        # NLTK downloads only into a directory that exists (else into ~/nltk_data).
+        (models_dir / NLTK).mkdir(exist_ok=True)
         # A real write: access() is not reliable on every mount (root squash, ACLs).
         fd, probe = tempfile.mkstemp(prefix=".write-check-", dir=models_dir)
         os.close(fd)
@@ -219,3 +244,30 @@ def loading(what: str, model_id: str | None = None, settings: EngineSettings | N
         if not settings.models_read_only:
             raise
         raise not_installed(what, settings.models_dir, fetch_hint(model_id)) from exc
+
+
+def ensure_punkt(settings: EngineSettings | None = None) -> str:
+    """NLTK's ``punkt_tab`` under ``MODELS_DIR/nltk_data``, downloaded there when it is
+    missing and the directory is writable; ``ModelNotInstalled`` when it is read-only.
+    Returns "present" or "downloaded". (A copy elsewhere on NLTK's path is not used:
+    nothing of the models may live outside the directory.)"""
+    import nltk
+
+    settings = settings or load_engine_settings()
+    root = settings.models_dir / NLTK
+    try:
+        nltk.data.find(f"tokenizers/{PUNKT}", paths=[str(root)])
+        return "present"
+    except LookupError:
+        pass
+    if settings.models_read_only:
+        raise not_installed(
+            f"NLTK's {PUNKT} sentence splitter (used by the aligner)",
+            settings.models_dir,
+            "Fetch it with `specivo-speech fetch-models` and a Whisper model id (with write access to the "
+            "directory), or set MODELS_READ_ONLY=false to download it on first use.",
+        )
+    root.mkdir(parents=True, exist_ok=True)
+    if not nltk.download(PUNKT, download_dir=str(root), quiet=True):
+        raise OSError(f"download of NLTK's {PUNKT} into {root} failed")
+    return "downloaded"

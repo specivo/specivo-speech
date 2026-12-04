@@ -87,6 +87,8 @@ _MODELS_ENV_VARS = (
     "XDG_CACHE_HOME",
     "HF_HUB_OFFLINE",
     "PYANNOTE_METRICS_ENABLED",
+    "HF_HUB_DISABLE_TELEMETRY",
+    "NLTK_DATA",
     "HUGGINGFACE_HUB_CACHE",
     "TRANSFORMERS_CACHE",
     "PYTORCH_TRANSFORMERS_CACHE",
@@ -96,12 +98,15 @@ _MODELS_ENV_VARS = (
 
 
 @pytest.fixture
-def environ(monkeypatch):
+def environ(monkeypatch) -> Iterator[pytest.MonkeyPatch]:
     """The test starts without the variables ``core.models_dir.prepare`` sets or removes;
     they come back afterwards."""
+    saved = dict(os.environ)
     for name in _MODELS_ENV_VARS:
-        monkeypatch.delenv(name, raising=False)
-    return monkeypatch
+        os.environ.pop(name, None)
+    yield monkeypatch
+    os.environ.clear()
+    os.environ.update(saved)
 
 
 # The one source of the test database's address: POSTGRES_HOST / POSTGRES_PORT.
