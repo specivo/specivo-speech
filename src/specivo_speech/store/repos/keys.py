@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from specivo_speech.core import keys as keygen
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, changed, one, one_or_none
+from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none
 from specivo_speech.store.rows import KeyListing, KeyRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import api_keys, tenants
@@ -56,7 +56,7 @@ def create(
         stmt = (
             insert(api_keys)
             .values(
-                id=new_id(),
+                **identity(new_id()),
                 tenant_id=tenant.tenant_id,
                 name=name,
                 prefix=keygen.key_prefix(key),

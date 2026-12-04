@@ -17,10 +17,11 @@ import secrets
 import threading
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 _MAX_COUNTER = 0xFFF
 _MS_MASK = (1 << 48) - 1
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 _lock = threading.Lock()
 _last_ms = 0
@@ -64,12 +65,17 @@ def id_time(value: uuid.UUID) -> datetime:
 
 
 def time_bound(at: datetime, *, after: bool) -> uuid.UUID:
-    """A bound for comparing ids with a time (millisecond precision).
+    """A bound for comparing ids with a time, exclusive, exact for any ``at``.
 
-    ``after=True``: the greatest value of ``at``'s millisecond, so ``id > bound`` means
-    "made after ``at``". ``after=False``: the least value, so ``id < bound`` means "made
-    before ``at``". Not an id itself, only a value to compare ids with.
+    An id's time is a whole millisecond. ``after=True``: the greatest value of the
+    millisecond ``at`` falls in, so ``id > bound`` means "the id's time is later than
+    ``at``". ``after=False``: the least value of the first millisecond not before
+    ``at``, so ``id < bound`` means "the id's time is earlier than ``at``" (``at`` =
+    12:00:00.1235 takes in an id of 12:00:00.123). Not an id itself, only a value to
+    compare ids with.
     """
-    ms = max(0, min(_MS_MASK, int(at.timestamp() * 1000)))
+    micros = (at - _EPOCH) // timedelta(microseconds=1)
+    ms = micros // 1000 if after else -(-micros // 1000)
+    ms = max(0, min(_MS_MASK, ms))
     low = ms << 80
     return uuid.UUID(int=low | ((1 << 80) - 1) if after else low)

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Any
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.blob.factory import open_store
-from specivo_speech.core.ids import new_id
+from specivo_speech.core.ids import id_time, new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import jobs
@@ -94,13 +95,12 @@ def add_recognition_copy(
 
 def document(job: JobRow, raw: dict[str, Any] | None = None, **run: Any) -> dict[str, Any]:
     """The version 1 transcript the worker would write for ``raw``."""
-    from datetime import UTC, datetime
-
+    transcript_id = run.pop("transcript_id", None) or new_id()
     given: dict[str, Any] = {
-        "transcript_id": new_id(),
+        "transcript_id": transcript_id,
         "job_id": job.id,
         "file_id": job.input_file_id or new_id(),
-        "created_at": datetime.now(UTC),
+        "created_at": id_time(transcript_id),  # as the worker sets it
         "request": (job.request or {}).get("transcription") or {},
         "model_id": "whisper-large-v3",
         "engine": "whisperx",
@@ -142,6 +142,20 @@ def store_of(settings: Any) -> BlobStore:
 
 def other_id() -> uuid.UUID:
     return new_id()
+
+
+def pin_id_clock(monkeypatch: Any, at: datetime) -> None:
+    """Make ``new_id()`` read ``at`` as the time, also when ``at`` is earlier than the
+    ids made before (the module's monotonic state is reset and restored by
+    ``monkeypatch``). The database's ``now()`` stays the real time, so a row whose
+    ``created_at`` came from the database clock no longer matches its id."""
+    from types import SimpleNamespace
+
+    from specivo_speech.core import ids
+
+    ns = int(at.timestamp()) * 1_000_000_000 + at.microsecond * 1_000
+    monkeypatch.setattr(ids, "time", SimpleNamespace(time_ns=lambda: ns))
+    monkeypatch.setattr(ids, "_last_ms", 0)
 
 
 def move_to_pool(tenant: Any, job_id: uuid.UUID, pool: str) -> None:

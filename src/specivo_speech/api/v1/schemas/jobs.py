@@ -175,8 +175,8 @@ class JobListQuery(ListQuery):
     created_after: AwareDatetime | None = Field(
         default=None,
         description="RFC 3339 with a time zone offset (`Z` or `+07:00`), exclusive. Compared with the "
-        "time inside the job's id (UUID v7, millisecond precision), which is its creation time to within "
-        "clock skew between API processes.",
+        "job's `created_at`, which is the time inside its id (UUID v7, whole milliseconds); a bound may "
+        "have finer digits.",
     )
     created_before: AwareDatetime | None = Field(
         default=None, description="RFC 3339 with a time zone offset, exclusive; compared like `created_after`."

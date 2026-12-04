@@ -19,7 +19,10 @@ Rules:
   a purged tenant stays as a scrubbed ``deleted`` row.
 - **Enumerations** are ``text`` with a named ``CHECK``, never PostgreSQL enum types.
 - **Time.** ``UTCDateTime`` columns; columns that SQL compares against "now" default to
-  ``utcnow()`` (the database's clock).
+  ``utcnow()`` (the database's clock). The exception is ``created_at`` of a row with a
+  UUID v7 id: the repositories set it to the id's time (``repos._rows.identity``), so
+  it is the instant the list filters compare; its default serves only rows without such
+  an id (``idempotency_keys``).
 - **Never index lease or heartbeat columns** (``jobs.lease_expires_at``,
   ``workers.heartbeat_at``), nor other columns rewritten on every heartbeat or progress
   update (``updated_at``, ``progress``). Those updates must stay HOT (heap-only, no

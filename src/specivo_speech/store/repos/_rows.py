@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any, Literal
 
 from sqlalchemy import Connection, Executable, Select
 
+from specivo_speech.core.ids import id_time
 from specivo_speech.store.rows import from_row
+
+
+def identity(row_id: uuid.UUID) -> dict[str, Any]:
+    """The ``id`` and ``created_at`` of a new row: ``created_at`` is the time inside the
+    UUID v7 id (millisecond precision), never the database clock, so the list filters
+    ``created_after`` / ``created_before`` (which compare the id) agree with the
+    ``created_at`` a client sees."""
+    return {"id": row_id, "created_at": id_time(row_id)}
 
 
 def one_or_none[T](conn: Connection, stmt: Executable, cls: type[T]) -> T | None:

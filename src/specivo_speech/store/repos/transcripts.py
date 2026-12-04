@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from sqlalchemy import Connection, insert, select
 
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, one, one_or_none
+from specivo_speech.store.repos._rows import all_rows, identity, one, one_or_none
 from specivo_speech.store.rows import BlobRef, TranscriptRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import transcripts
@@ -35,7 +35,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewTranscript) -> Trans
     stmt = (
         insert(transcripts)
         .values(
-            id=new.id,
+            **identity(new.id),
             tenant_id=tenant.tenant_id,
             job_id=new.job_id,
             blob_key=new.blob_key,

@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select, update
 
+from specivo_speech.core.ids import id_time
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.tables import files, job_events, jobs, outbox_events, transcripts
@@ -266,6 +268,29 @@ class TestList:
         assert [j["id"] for j in after["data"]] == [job["id"]]
         before = (await client.get(f"/v1/jobs?created_before={created}", headers=auth_headers())).json()
         assert before["data"] == []
+
+    async def test_the_filters_compare_with_the_shown_created_at(self, client: AsyncClient, monkeypatch) -> None:
+        """The id is made at a pinned time, the row is inserted later by the database's
+        clock: ``created_at`` is still the id's time, so both exclusive bounds at a job's
+        own ``created_at`` leave it out, and a bound just past it either side takes it in."""
+        helpers.pin_id_clock(monkeypatch, datetime(2026, 6, 1, 12, 0, 0, 123456, tzinfo=UTC))
+        job = await create_job(client)
+        assert job["created_at"] in ("2026-06-01T12:00:00.123000Z", "2026-06-01T12:00:00.123Z")
+        assert datetime.fromisoformat(job["created_at"]) == id_time(uuid.UUID(job["id"]))
+
+        async def listed(query: str) -> list[str]:
+            resp = await client.get(f"/v1/jobs?{query}", headers=auth_headers())
+            assert resp.status_code == 200, resp.text
+            return [j["id"] for j in resp.json()["data"]]
+
+        assert await listed("created_before=2026-06-01T12:00:00.123Z") == []
+        assert await listed("created_after=2026-06-01T12:00:00.123Z") == []
+        assert await listed("created_before=2026-06-01T12:00:00.124Z") == [job["id"]]
+        assert await listed("created_after=2026-06-01T12:00:00.122Z") == [job["id"]]
+        # finer bounds than the millisecond compare exactly
+        assert await listed("created_before=2026-06-01T12:00:00.1231Z") == [job["id"]]
+        assert await listed("created_after=2026-06-01T12:00:00.1229Z") == [job["id"]]
+        assert await listed("created_after=2026-06-01T12:00:00.1231Z") == []
 
     async def test_times_without_an_offset_are_refused(self, client: AsyncClient) -> None:
         resp = await client.get("/v1/jobs?created_after=2026-01-01T00:00:00", headers=auth_headers())

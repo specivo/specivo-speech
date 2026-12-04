@@ -360,7 +360,7 @@ def test_a_tenant_with_data_cannot_be_deleted(north: Tenant) -> None:
 def north_data(north: Tenant, test_settings) -> dict[str, Any]:
     with begin() as conn:
         file = _file(conn, north)
-        copy_id = uuid.uuid4()
+        copy_id = new_id()
         files.create_derived(
             conn,
             north.context,

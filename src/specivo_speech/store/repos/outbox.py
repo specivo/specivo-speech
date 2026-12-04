@@ -13,6 +13,7 @@ from sqlalchemy import Connection, insert
 
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.repos._rows import identity
 from specivo_speech.store.scope import tenant_scoped
 from specivo_speech.store.tables import outbox_events
 
@@ -29,7 +30,7 @@ def add(
     event_id = new_id()
     conn.execute(
         insert(outbox_events).values(
-            id=event_id, tenant_id=tenant.tenant_id, type=event_type, subject_id=subject_id, payload=payload
+            **identity(event_id), tenant_id=tenant.tenant_id, type=event_type, subject_id=subject_id, payload=payload
         )
     )
     return event_id
