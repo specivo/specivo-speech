@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import pytest
@@ -26,6 +27,21 @@ def _set_key(tenant: Tenant, key_id, **values) -> None:
 
     with guard.unguarded(), begin() as conn:
         conn.execute(update(api_keys).where(api_keys.c.id == key_id).values(**values))
+
+
+@asynccontextmanager
+async def _client_from(settings, peer=("127.0.0.1", 123), root_path: str = "", raise_errors: bool = True):
+    """A client of the API app from ``peer``, optionally under ``root_path``."""
+    from specivo_speech.api.main import app
+    from specivo_speech.core.settings import get_settings
+
+    app.dependency_overrides[get_settings] = lambda: settings
+    transport = ASGITransport(app=app, client=peer, root_path=root_path, raise_app_exceptions=raise_errors)
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            yield ac
+    finally:
+        app.dependency_overrides.clear()
 
 
 class TestAuthentication:
@@ -87,6 +103,34 @@ class TestForbidden:
         resp = await client.get("/v1/models", headers=_h(NORTH_READ))
         assert (resp.status_code, resp.json()["error"]["code"]) == (403, "forbidden")
 
+    async def test_a_local_only_key_from_loopback(self, client: AsyncClient, north: Tenant) -> None:
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        _set_key(north, key_id, local_only=True)
+        assert (await client.get("/v1/models", headers=_h(NORTH_READ))).status_code == 200
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            {"X-Forwarded-For": "127.0.0.1"},
+            {"X-Forwarded-For": "198.51.100.4, 127.0.0.1"},
+            {"Forwarded": "for=127.0.0.1"},
+        ],
+        ids=["xff-loopback", "xff-appended", "forwarded"],
+    )
+    async def test_a_local_only_key_with_a_forwarding_header(self, client: AsyncClient, north: Tenant, header) -> None:
+        """A request that went through a proxy (or claims to) is never local, whatever it says."""
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        _set_key(north, key_id, local_only=True)
+        resp = await client.get("/v1/models", headers={**_h(NORTH_READ), **header})
+        assert (resp.status_code, resp.json()["error"]["code"]) == (403, "address_not_allowed")
+
+    async def test_a_local_only_key_from_another_peer(self, north: Tenant, test_settings) -> None:
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        _set_key(north, key_id, local_only=True)
+        async with _client_from(test_settings, ("192.0.2.10", 40000)) as ac:
+            resp = await ac.get("/v1/models", headers=_h(NORTH_READ))
+        assert (resp.status_code, resp.json()["error"]["code"]) == (403, "address_not_allowed")
+
     async def test_a_revoked_key(self, client: AsyncClient, north: Tenant) -> None:
         key_id = store_key(north, NORTH_READ, ["read"], name="read")
         _set_key(north, key_id, revoked_at=datetime.now(UTC))
@@ -109,6 +153,26 @@ class TestHeaders:
     async def test_x_robots_tag(self, unauth_client: AsyncClient) -> None:
         for path in ("/healthz", "/robots.txt", "/v1/models"):
             assert (await unauth_client.get(path)).headers.get("x-robots-tag") == "noindex, nofollow"
+
+    async def test_nosniff_on_every_answer(self, unauth_client: AsyncClient) -> None:
+        for path in ("/healthz", "/robots.txt", "/v1/models", "/v1/nothing-here"):
+            assert (await unauth_client.get(path)).headers.get("x-content-type-options") == "nosniff"
+
+    async def test_an_unexpected_error_gets_the_same_headers(self, north: Tenant, test_settings, monkeypatch) -> None:
+        from specivo_speech.api.v1.routers import service
+
+        def broken(settings):
+            raise RuntimeError("bug")
+
+        monkeypatch.setattr(service.status, "models", broken)
+        store_key(north, NORTH_READ, ["read"], name="read")
+        async with _client_from(test_settings, raise_errors=False) as ac:
+            resp = await ac.get("/v1/models", headers={**_h(NORTH_READ), "X-Request-Id": "trace-0500"})
+        assert error(resp, 500)["code"] == "internal_error"
+        assert resp.headers["cache-control"] == "no-store"
+        assert resp.headers["x-content-type-options"] == "nosniff"
+        assert resp.headers["x-robots-tag"] == "noindex, nofollow"
+        assert resp.headers["x-request-id"] == "trace-0500"
 
     async def test_robots_txt_disallow_all(self, unauth_client: AsyncClient) -> None:
         resp = await unauth_client.get("/robots.txt")
@@ -159,3 +223,53 @@ class TestNoWebPages:
         from specivo_speech.api.main import app
 
         assert not [r for r in app.routes if "shutdown" in getattr(r, "path", "")]
+
+
+class TestUnderARootPath:
+    """Served under ``ROOT_PATH`` (``/speech``): the same headers and limits."""
+
+    async def test_no_store_and_nosniff(self, north: Tenant, test_settings) -> None:
+        store_key(north, NORTH_READ, ["read"], name="read")
+        async with _client_from(test_settings, root_path="/speech") as ac:
+            resp = await ac.get("/speech/v1/models", headers=_h(NORTH_READ))
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "no-store"
+        assert resp.headers["x-content-type-options"] == "nosniff"
+
+    async def test_an_upload_over_the_limit_is_413(self, north: Tenant, test_settings) -> None:
+        settings = test_settings.model_copy(update={"max_upload_bytes": 10})
+        store_key(north, NORTH_READ, ["batch"], name="read")
+        body = b"x" * (2 * 1024 * 1024)
+        headers = {**_h(NORTH_READ), "Content-Type": "multipart/form-data; boundary=x"}
+        async with _client_from(settings, root_path="/speech") as ac:
+            resp = await ac.post("/speech/v1/files", content=body, headers=headers)
+        assert error(resp, 413)["code"] == "too_large"
+
+    async def test_too_many_uploads_is_503(self, north: Tenant, test_settings) -> None:
+        from specivo_speech.api.main import app
+
+        settings = test_settings.model_copy(update={"max_concurrent_uploads": 1})
+        store_key(north, NORTH_READ, ["batch"], name="read")
+        limits = _upload_limits(app)
+        headers = {**_h(NORTH_READ), "Content-Type": "multipart/form-data; boundary=x"}
+        limits.active = 1  # one upload in progress
+        try:
+            async with _client_from(settings, root_path="/speech") as ac:
+                resp = await ac.post("/speech/v1/files", content=b"--x--", headers=headers)
+        finally:
+            limits.active = 0
+        assert error(resp, 503)["code"] == "busy"
+        assert resp.headers["retry-after"] == "5"
+
+
+def _upload_limits(app):
+    """The app's ``UploadLimits`` instance (the middleware stack is built on first use)."""
+    from specivo_speech.api.upload_limits import UploadLimits
+
+    if app.middleware_stack is None:
+        app.middleware_stack = app.build_middleware_stack()
+    layer = app.middleware_stack
+    while layer is not None and not isinstance(layer, UploadLimits):
+        layer = getattr(layer, "app", None)
+    assert layer is not None
+    return layer

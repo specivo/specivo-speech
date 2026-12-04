@@ -74,8 +74,10 @@ Rules:
   ids only, never a client file name). The interface is synchronous; the API calls it
   only through `api.blobs.blob_io` (a thread pool of its own, `BLOB_IO_THREADS`; also
   for parsing or rendering a stored transcript), never on the event loop or in the
-  default pool. Upload requests pass `api/upload_limits.py` (size before the body is
-  read, `MAX_CONCURRENT_UPLOADS`). The API and the workers use
+  default pool. Upload requests pass `api/upload_limits.py` (matched on the route path, also
+  under `ROOT_PATH`: size before the body is read, `MAX_CONCURRENT_UPLOADS`, a minimum
+  rate), then the per-tenant slots (`MAX_CONCURRENT_UPLOADS_PER_TENANT`) and the form
+  reader's own size cap. The API and the workers use
   `store.for_tenant(tenant)`, which refuses keys of another tenant; only the sweep
   lists across tenants. A blob is stored before its row is committed; the row is the
   truth, and the sweep (`blob/sweep.py`, a daemon thread of its own, never in the lease

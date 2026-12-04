@@ -34,13 +34,16 @@ from specivo_speech.api.v1.services.creates import (
     JOB,
     Answer,
     StoredUpload,
+    create_from_upload,
     discard_upload,
     idempotent,
     job_location,
     store_upload,
+    upload_body_limit,
 )
 from specivo_speech.api.v1.services.files import FileFields, new_file, readable
 from specivo_speech.blob.base import BlobStore, TenantBlobs
+from specivo_speech.core import quotas
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
@@ -48,7 +51,7 @@ from specivo_speech.registry import model_registry as reg
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import files, job_events, jobs, tenants
 from specivo_speech.store.repos.idempotency import Created
-from specivo_speech.store.rows import JobRow
+from specivo_speech.store.rows import JobRow, TenantRow
 
 OPERATION = "transcriptions.create"
 FORM_PARTS = ("filename", "options")
@@ -96,9 +99,15 @@ def _unsupported_language(specs: list[reg.ModelSpec]) -> ApiError:
     )
 
 
-def plan(options: TranscriptionOptions, settings: Settings, tenant_language: str | None) -> Plan:
-    """The job's request with every default resolved, or the 422 that refuses it."""
-    language = options.language or tenant_language or "auto"
+def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | None) -> Plan:
+    """The job's request with every default resolved, or the 422 that refuses it.
+    ``own``: the caller's tenant (its default language and quotas)."""
+    allowed = quotas.max_priority(own.quotas if own else None)
+    if options.priority > allowed:
+        message = f"This tenant may ask for a priority of at most {allowed}."
+        details = {"max_priority": allowed}
+        raise ApiError(422, ErrorCode.PRIORITY_NOT_ALLOWED, message, details=details)
+    language = options.language or (own.default_language if own else None) or "auto"
     spec = _model(options, language, settings)
     try:
         language = reg.resolve_language(spec, language)
@@ -132,7 +141,7 @@ class _Submit:
 
     def __call__(self, conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> JobRow:
         own = tenants.get_own(conn, tenant)
-        job_plan = plan(self.options, self.settings, own.default_language if own else None)
+        job_plan = plan(self.options, self.settings, own)
         job = jobs.create(
             conn,
             tenant,
@@ -161,7 +170,8 @@ def _answer(job: JobRow) -> Answer:
 
 
 def _for_file(conn: Connection, tenant: TenantContext, body: TranscriptionRequest, submit: _Submit) -> JobRow:
-    file = readable(files.get(conn, tenant, body.file_id))
+    # FOR SHARE: a delete of the file waits until the job is in (and then refuses).
+    file = readable(files.get(conn, tenant, body.file_id, lock="share"))
     return submit(conn, tenant, file.id)
 
 
@@ -219,7 +229,7 @@ class _Multipart:
         # Refuse what cannot run before the upload is stored.
         async with abegin(self.tenant) as conn:
             own = await conn.run_sync(tenants.get_own, self.tenant)
-        plan(options, settings, own.default_language if own else None)
+        plan(options, settings, own)
         stored = await store_upload(self.blobs, (await self.reader.read()).file, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
         submit = _Submit(self.key_id, options, settings, self.idem, request_hash)
@@ -249,8 +259,5 @@ async def create(
         return await _from_json(request, tenant, key_id, idem)
     if media != forms.MULTIPART:
         raise forms.unsupported(ACCEPTED)
-    work = _Multipart(tenant, key_id, store.for_tenant(tenant), idem, forms.FormReader(request, FORM_PARTS))
-    try:
-        return await idempotent(idem, known_hash=None, fingerprint_body=work.fingerprint_body, create=work.create)
-    finally:
-        await work.reader.close()
+    reader = forms.FormReader(request, FORM_PARTS, upload_body_limit(idem.settings))
+    return await create_from_upload(idem, _Multipart(tenant, key_id, store.for_tenant(tenant), idem, reader))

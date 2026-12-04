@@ -259,6 +259,21 @@
               }
             }
           },
+          "408": {
+            "description": "An upload arrived too slowly (`request_timeout`): below the deployment's minimum rate after a grace period. The connection is closed; retry, faster or from closer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
           "409": {
             "description": "A conflict with the state of a resource or of an idempotency key. Codes: `idempotency_key_in_progress`, `idempotency_key_reused`.",
             "content": {
@@ -429,7 +444,8 @@
               "anyOf": [
                 {
                   "type": "string",
-                  "maxLength": 512
+                  "maxLength": 512,
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                 },
                 {
                   "type": "null"
@@ -484,7 +500,8 @@
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 200,
-                  "description": "An opaque reference of the client (at most 200 characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system."
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                  "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system."
                 },
                 {
                   "type": "null"
@@ -1305,6 +1322,21 @@
               }
             }
           },
+          "408": {
+            "description": "An upload arrived too slowly (`request_timeout`): below the deployment's minimum rate after a grace period. The connection is closed; retry, faster or from closer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
           "409": {
             "description": "A conflict with the state of a resource or of an idempotency key. Codes: `file_deleted`, `file_failed`, `file_not_ready`, `idempotency_key_in_progress`, `idempotency_key_reused`.",
             "content": {
@@ -1354,7 +1386,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `alignment_unavailable`, `diarization_unavailable`, `invalid_params`, `model_unavailable`, `unsupported_language`.",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `alignment_unavailable`, `diarization_unavailable`, `invalid_params`, `model_unavailable`, `priority_not_allowed`, `unsupported_language`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1482,7 +1514,8 @@
               "anyOf": [
                 {
                   "type": "string",
-                  "maxLength": 512
+                  "maxLength": 512,
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                 },
                 {
                   "type": "null"
@@ -1535,7 +1568,8 @@
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 200,
-                  "description": "An opaque reference of the client (at most 200 characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system."
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                  "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system."
                 },
                 {
                   "type": "null"
@@ -1558,10 +1592,10 @@
                   "type": "null"
                 }
               ],
-              "description": "RFC 3339, exclusive. Compared with the time inside the job's id (UUID v7, millisecond precision), which is its creation time to within clock skew between API processes.",
+              "description": "RFC 3339 with a time zone offset (`Z` or `+07:00`), exclusive. Compared with the time inside the job's id (UUID v7, millisecond precision), which is its creation time to within clock skew between API processes.",
               "title": "Created After"
             },
-            "description": "RFC 3339, exclusive. Compared with the time inside the job's id (UUID v7, millisecond precision), which is its creation time to within clock skew between API processes."
+            "description": "RFC 3339 with a time zone offset (`Z` or `+07:00`), exclusive. Compared with the time inside the job's id (UUID v7, millisecond precision), which is its creation time to within clock skew between API processes."
           },
           {
             "name": "created_before",
@@ -1577,10 +1611,10 @@
                   "type": "null"
                 }
               ],
-              "description": "RFC 3339, exclusive; compared like `created_after`.",
+              "description": "RFC 3339 with a time zone offset, exclusive; compared like `created_after`.",
               "title": "Created Before"
             },
-            "description": "RFC 3339, exclusive; compared like `created_after`."
+            "description": "RFC 3339 with a time zone offset, exclusive; compared like `created_after`."
           },
           {
             "$ref": "#/components/parameters/XRequestId"
@@ -2501,7 +2535,8 @@
               "anyOf": [
                 {
                   "type": "string",
-                  "maxLength": 512
+                  "maxLength": 512,
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                 },
                 {
                   "type": "null"
@@ -2727,11 +2762,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "JSON: false sets every segment's `words` to null.",
+              "description": "JSON: false sets every segment's `words` to null and leaves its `word_timings` as recorded (`native` or `aligned` says the words exist; ask with `words=true` to get them).",
               "default": true,
               "title": "Words"
             },
-            "description": "JSON: false sets every segment's `words` to null."
+            "description": "JSON: false sets every segment's `words` to null and leaves its `word_timings` as recorded (`native` or `aligned` says the words exist; ask with `words=true` to get them)."
           },
           {
             "name": "from_ms",
@@ -3041,11 +3076,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "JSON: false sets every segment's `words` to null.",
+              "description": "JSON: false sets every segment's `words` to null and leaves its `word_timings` as recorded (`native` or `aligned` says the words exist; ask with `words=true` to get them).",
               "default": true,
               "title": "Words"
             },
-            "description": "JSON: false sets every segment's `words` to null."
+            "description": "JSON: false sets every segment's `words` to null and leaves its `word_timings` as recorded (`native` or `aligned` says the words exist; ask with `words=true` to get them)."
           },
           {
             "name": "from_ms",
@@ -3663,6 +3698,7 @@
               "address_not_allowed",
               "not_found",
               "method_not_allowed",
+              "request_timeout",
               "idempotency_key_reused",
               "idempotency_key_in_progress",
               "job_not_cancellable",
@@ -3684,6 +3720,7 @@
               "alignment_unavailable",
               "diarization_unavailable",
               "format_unavailable",
+              "priority_not_allowed",
               "rate_limited",
               "quota_exceeded",
               "queue_full",
@@ -3862,7 +3899,8 @@
                 "type": "string",
                 "maxLength": 255,
                 "minLength": 1,
-                "description": "The original file name, stored only when sent as this field (the multipart part's own file name is ignored). Shown back to the client; never used in a path or a download name."
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "description": "The original file name (no control characters), stored only when sent as this field (the multipart part's own file name is ignored). Shown back to the client; never used in a path or a download name."
               },
               {
                 "type": "null"
@@ -3876,7 +3914,8 @@
                 "type": "string",
                 "maxLength": 200,
                 "minLength": 1,
-                "description": "An opaque reference of the client (at most 200 characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system."
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system."
               },
               {
                 "type": "null"
@@ -3888,7 +3927,7 @@
             "anyOf": [
               {
                 "type": "object",
-                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON), returned unchanged. Not searchable."
+                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON, no NUL characters), returned unchanged. Not searchable."
               },
               {
                 "type": "null"
@@ -4295,7 +4334,8 @@
                 "type": "string",
                 "maxLength": 200,
                 "minLength": 1,
-                "description": "An opaque reference of the client (at most 200 characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system."
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system."
               },
               {
                 "type": "null"
@@ -4307,7 +4347,7 @@
             "anyOf": [
               {
                 "type": "object",
-                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON), returned unchanged. Not searchable."
+                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON, no NUL characters), returned unchanged. Not searchable."
               },
               {
                 "type": "null"
@@ -5365,9 +5405,10 @@
           "filename": {
             "anyOf": [
               {
-                "description": "The original file name, stored only when sent as this field (the multipart part's own file name is ignored). Shown back to the client; never used in a path or a download name.",
+                "description": "The original file name (no control characters), stored only when sent as this field (the multipart part's own file name is ignored). Shown back to the client; never used in a path or a download name.",
                 "maxLength": 255,
                 "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
                 "type": "string"
               },
               {
@@ -5380,9 +5421,10 @@
           "client_ref": {
             "anyOf": [
               {
-                "description": "An opaque reference of the client (at most 200 characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
+                "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
                 "maxLength": 200,
                 "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
                 "type": "string"
               },
               {
@@ -5460,8 +5502,10 @@
           "filename": {
             "anyOf": [
               {
+                "description": "The original file name (no control characters), stored only when sent as this field (the multipart part's own file name is ignored). Shown back to the client; never used in a path or a download name.",
                 "maxLength": 255,
                 "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
                 "type": "string"
               },
               {
@@ -5546,7 +5590,7 @@
           },
           "priority": {
             "default": 5,
-            "description": "0 to 9; higher runs first.",
+            "description": "0 to 9; higher runs first. Above the tenant's `max_priority` (5 unless the operator set another): 422 `priority_not_allowed` with `details.max_priority`.",
             "maximum": 9,
             "minimum": 0,
             "title": "Priority",
@@ -5566,9 +5610,10 @@
           "client_ref": {
             "anyOf": [
               {
-                "description": "An opaque reference of the client (at most 200 characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
+                "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
                 "maxLength": 200,
                 "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
                 "type": "string"
               },
               {
@@ -5581,7 +5626,7 @@
           "metadata": {
             "anyOf": [
               {
-                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON), returned unchanged. Not searchable.",
+                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON, no NUL characters), returned unchanged. Not searchable.",
                 "type": "object"
               },
               {
@@ -5648,7 +5693,7 @@
           },
           "priority": {
             "default": 5,
-            "description": "0 to 9; higher runs first.",
+            "description": "0 to 9; higher runs first. Above the tenant's `max_priority` (5 unless the operator set another): 422 `priority_not_allowed` with `details.max_priority`.",
             "maximum": 9,
             "minimum": 0,
             "title": "Priority",
@@ -5668,9 +5713,10 @@
           "client_ref": {
             "anyOf": [
               {
-                "description": "An opaque reference of the client (at most 200 characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
+                "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
                 "maxLength": 200,
                 "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
                 "type": "string"
               },
               {
@@ -5683,7 +5729,7 @@
           "metadata": {
             "anyOf": [
               {
-                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON), returned unchanged. Not searchable.",
+                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON, no NUL characters), returned unchanged. Not searchable.",
                 "type": "object"
               },
               {

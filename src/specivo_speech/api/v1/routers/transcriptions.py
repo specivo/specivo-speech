@@ -37,6 +37,7 @@ REQUEST_BODY = {
         errors={
             400: (),
             404: (),
+            408: (),
             413: (),
             415: (),
             409: (
@@ -52,6 +53,7 @@ REQUEST_BODY = {
                 "model_unavailable",
                 "alignment_unavailable",
                 "diarization_unavailable",
+                "priority_not_allowed",
             ),
         },
         create_body=REQUEST_BODY,

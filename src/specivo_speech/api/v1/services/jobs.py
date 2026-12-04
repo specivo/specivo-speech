@@ -96,9 +96,9 @@ def _cancel(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> tuple
         raise ApiError(409, ErrorCode.JOB_NOT_CANCELLABLE, f"The job has {job.status}; it cannot be cancelled.")
     if outcome == "cancelled":
         job_cancelled(conn, tenant, job_id, "api")
-    elif outcome == "requested":
+    elif outcome == "requested":  # once: asking again changes nothing and records nothing
         job_events.add(conn, tenant, job_id, "cancel_requested", {"source": "api"})
-    return (202 if outcome == "requested" else 200), job
+    return (202 if outcome in ("requested", "requested_before") else 200), job
 
 
 async def cancel(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
@@ -110,10 +110,11 @@ async def cancel(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
 
 
 def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow:
-    job = _found(jobs.get(conn, tenant, job_id))
+    job = _found(jobs.get(conn, tenant, job_id, lock="update"))
     if job.status != JobStatus.FAILED:
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, f"Only a failed job can be retried; this one is {job.status}.")
-    source = files.get(conn, tenant, job.input_file_id) if job.input_file_id else None
+    # FOR SHARE: the file cannot be deleted between this check and the job's requeue.
+    source = files.get(conn, tenant, job.input_file_id, lock="share") if job.input_file_id else None
     if source is None or source.status != "ready":
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, "The job's input file is no longer available.")
     previous = {"attempts": job.attempts, "error_code": (job.error or {}).get("code")}
@@ -134,12 +135,11 @@ async def retry(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
 
 
 def _delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> set[str]:
-    job = _found(jobs.get(conn, tenant, job_id))
-    if job.status in _OPEN:
-        raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
+    job = _found(jobs.get(conn, tenant, job_id, lock="update"))
     transcript_id = (job.result or {}).get("transcript_id")
     keys = transcripts.blob_keys(conn, tenant, [uuid.UUID(transcript_id)]) if transcript_id else set()
-    jobs.delete(conn, tenant, job_id)
+    if not jobs.delete(conn, tenant, job_id):  # conditional on status: never an open job
+        raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
     return keys
 
 

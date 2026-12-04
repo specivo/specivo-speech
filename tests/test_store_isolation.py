@@ -428,6 +428,7 @@ MATRIX = {
     "files.get_many": (lambda c, t, d: files.get_many(c, t, [d["file"]]), []),
     "job_events.page_for_job": (lambda c, t, d: job_events.page_for_job(c, t, d["job"], after_id=None, limit=10), []),
     "idempotency.get": (lambda c, t, d: idempotency.get(c, t, IDEM), None),
+    "idempotency.is_held": (lambda c, t, d: idempotency.is_held(c, t, IDEM), False),
     "idempotency.extend_lock": (
         lambda c, t, d: idempotency.extend_lock(c, t, IDEM, lock_token=IDEM_TOKEN, lock_secs=60),
         False,

@@ -36,10 +36,13 @@ WORKER_CRASHED = {
 
 
 def is_retryable(exc: BaseException) -> bool:
+    """A database ``DataError`` (a value it refuses) fails the same way on every attempt."""
+    from sqlalchemy.exc import DataError
+
     from specivo_speech.core.errors import PermanentFileError
     from specivo_speech.registry import model_registry as reg
 
-    return not isinstance(exc, (PermanentFileError, reg.ComboError))
+    return not isinstance(exc, (PermanentFileError, reg.ComboError, DataError))
 
 
 def _known_failures() -> list[tuple[type[BaseException], str, str]]:

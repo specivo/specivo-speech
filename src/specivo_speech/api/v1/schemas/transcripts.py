@@ -25,7 +25,11 @@ class TranscriptQuery(RequestModel):
         description="`json` is the canonical document. This release serves `json` only; the exports answer "
         "422 `format_unavailable`.",
     )
-    words: bool = Field(default=True, description="JSON: false sets every segment's `words` to null.")
+    words: bool = Field(
+        default=True,
+        description="JSON: false sets every segment's `words` to null and leaves its `word_timings` as recorded "
+        "(`native` or `aligned` says the words exist; ask with `words=true` to get them).",
+    )
     from_ms: int | None = Field(
         default=None,
         ge=0,

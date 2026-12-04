@@ -10,6 +10,7 @@ from typing import Annotated
 from pydantic import Field, StringConstraints
 
 from specivo_speech.api.v1.schemas.common import (
+    NO_CONTROLS,
     ClientRef,
     ListQuery,
     Metadata,
@@ -35,10 +36,11 @@ class FileRole(StrEnum):
 
 FileName = Annotated[
     str,
-    StringConstraints(min_length=1, max_length=255),
+    StringConstraints(min_length=1, max_length=255, pattern=NO_CONTROLS),
     Field(
-        description="The original file name, stored only when sent as this field (the multipart part's own "
-        "file name is ignored). Shown back to the client; never used in a path or a download name."
+        description="The original file name (no control characters), stored only when sent as this field "
+        "(the multipart part's own file name is ignored). Shown back to the client; never used in a path or a "
+        "download name."
     ),
 ]
 

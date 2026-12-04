@@ -53,20 +53,37 @@ CLIENT_REF_MAX = 200
 METADATA_MAX_KEYS = 50
 METADATA_MAX_BYTES = 8192
 
+# Text fields echoed back or used as filters hold no control characters (C0, DEL): a
+# NUL cannot reach the database, a line break cannot forge a log line.
+NO_CONTROLS = r"^[^\x00-\x1f\x7f]+$"
+
 PAGE_LIMIT_DEFAULT = 50
 PAGE_LIMIT_MAX = 200
 
 ClientRef = Annotated[
     str,
-    StringConstraints(min_length=1, max_length=CLIENT_REF_MAX),
+    StringConstraints(min_length=1, max_length=CLIENT_REF_MAX, pattern=NO_CONTROLS),
     Field(
-        description="An opaque reference of the client (at most 200 characters), returned unchanged "
-        "and usable as a list filter. Do not put anything here you would not store in another system."
+        description="An opaque reference of the client (at most 200 characters, no control characters), "
+        "returned unchanged and usable as a list filter. Do not put anything here you would not store in "
+        "another system."
     ),
 ]
 
 
+def _has_nul(value: object) -> bool:
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, dict):
+        return any(_has_nul(k) or _has_nul(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_has_nul(v) for v in value)
+    return False
+
+
 def _check_metadata(value: dict[str, Any]) -> dict[str, Any]:
+    if _has_nul(value):
+        raise ValueError("no NUL characters (\\u0000) in keys or strings")
     if len(value) > METADATA_MAX_KEYS:
         raise ValueError(f"at most {METADATA_MAX_KEYS} keys")
     if len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()) > METADATA_MAX_BYTES:
@@ -78,8 +95,8 @@ Metadata = Annotated[
     dict[str, Any],
     AfterValidator(_check_metadata),
     Field(
-        description="Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON), "
-        "returned unchanged. Not searchable."
+        description="Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON, no NUL "
+        "characters), returned unchanged. Not searchable."
     ),
 ]
 
@@ -110,6 +127,7 @@ class ListQuery(RequestModel):
     cursor: str | None = Field(
         default=None,
         max_length=512,
+        pattern=NO_CONTROLS,
         description="`next_cursor` of the previous page. Opaque; valid only with the same filters "
         "(else 400 `bad_request`).",
     )

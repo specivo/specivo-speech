@@ -13,7 +13,7 @@ from sqlalchemy import select, update
 
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
-from specivo_speech.store.tables import files, jobs, outbox_events, transcripts
+from specivo_speech.store.tables import files, job_events, jobs, outbox_events, transcripts
 from specivo_speech.transcript.v1 import Transcript
 from tests import helpers
 from tests.conftest import auth_headers, other_headers
@@ -77,12 +77,12 @@ class TestCreateFromAFile:
             models={"recognition": "whisper-small"},
             diarization="off",
             retention={"source": "delete_on_success"},
-            priority=7,
+            priority=3,
         )
         settings = job["request"]["transcription"]
         assert (settings["language"], settings["models"]["recognition"]) == ("en", "whisper-small")
         assert (settings["diarization"], settings["retention"]) == ({"mode": "off"}, {"source": "delete_on_success"})
-        assert job["priority"] == 7
+        assert job["priority"] == 3
 
     async def test_records_a_created_event(self, client: AsyncClient) -> None:
         job = await create_job(client)
@@ -157,6 +157,37 @@ class TestCreateRefused:
         found = error(resp, 409)
         assert (found["code"], found["retryable"]) == ("file_not_ready", True)
         assert int(resp.headers["retry-after"]) > 0
+
+
+class TestPriority:
+    async def test_up_to_the_default_maximum(self, client: AsyncClient) -> None:
+        assert (await create_job(client, priority=5))["priority"] == 5
+
+    async def test_above_the_tenants_maximum(self, client: AsyncClient) -> None:
+        file = await upload(client)
+        found = error(await transcribe(client, file["id"], priority=6), 422)
+        assert (found["code"], found["details"]) == ("priority_not_allowed", {"max_priority": 5})
+        assert _rows(jobs) == []
+
+    async def test_the_operator_raises_the_maximum(self, client: AsyncClient, north) -> None:
+        from specivo_speech.core import quotas
+        from specivo_speech.store.repos import tenants
+
+        with begin() as conn:
+            tenants.set_quota(conn, north.id, quotas.MAX_PRIORITY, 8)
+        assert (await create_job(client, priority=8))["priority"] == 8
+        file = await upload(client)
+        assert error(await transcribe(client, file["id"], priority=9), 422)["code"] == "priority_not_allowed"
+
+    async def test_multipart_is_checked_before_the_upload_is_stored(self, client: AsyncClient, test_settings) -> None:
+        resp = await client.post(
+            "/v1/transcriptions",
+            data={"options": json.dumps({"priority": 9})},
+            files={"file": ("t.mp3", CONTENT, "audio/mpeg")},
+            headers=auth_headers(),
+        )
+        assert error(resp, 422)["code"] == "priority_not_allowed"
+        assert _rows(files) == [] and _blob_files(test_settings) == []
 
 
 class TestCreateMultipart:
@@ -236,6 +267,15 @@ class TestList:
         before = (await client.get(f"/v1/jobs?created_before={created}", headers=auth_headers())).json()
         assert before["data"] == []
 
+    async def test_times_without_an_offset_are_refused(self, client: AsyncClient) -> None:
+        resp = await client.get("/v1/jobs?created_after=2026-01-01T00:00:00", headers=auth_headers())
+        assert field_codes(resp) == [("query", "created_after", "invalid_value")]
+
+    async def test_times_with_an_offset(self, client: AsyncClient) -> None:
+        job = await create_job(client)
+        resp = await client.get("/v1/jobs?created_after=2000-01-01T07:00:00%2B07:00", headers=auth_headers())
+        assert [j["id"] for j in resp.json()["data"]] == [job["id"]]
+
     @pytest.mark.parametrize("query", ["limit=0", "limit=201", "status=lost", "cursor=bad", "sort=asc"])
     async def test_bad_queries(self, client: AsyncClient, query: str) -> None:
         resp = await client.get(f"/v1/jobs?{query}", headers=auth_headers())
@@ -266,6 +306,14 @@ class TestCancel:
         events = (await client.get(f"/v1/jobs/{job['id']}/events", headers=auth_headers())).json()["data"]
         kinds = [e["kind"] for e in events]
         assert kinds[-1] == "cancel_requested"
+
+    async def test_asking_again_records_nothing_more(self, client: AsyncClient) -> None:
+        job = await create_job(client)
+        helpers.claim()
+        for _ in range(3):
+            resp = await client.post(f"/v1/jobs/{job['id']}/cancel", headers=auth_headers())
+            assert (resp.status_code, resp.json()["cancel_requested"]) == (202, True)
+        assert [e["kind"] for e in _rows(job_events)].count("cancel_requested") == 1
 
     async def test_a_finished_job_is_not_cancellable(self, client: AsyncClient, test_settings) -> None:
         job = await create_job(client)
@@ -329,6 +377,16 @@ class TestDelete:
         assert error(await client.delete(f"/v1/jobs/{job['id']}", headers=auth_headers()), 409)["code"] == (
             "job_active"
         )
+
+    async def test_the_delete_itself_is_conditional_on_the_status(self, client: AsyncClient, north) -> None:
+        """A job that became open again between the read and the delete (a retry) stays."""
+        from specivo_speech.store.repos import jobs as job_repo
+
+        job = await create_job(client)
+        helpers.claim()
+        with begin() as conn:
+            assert job_repo.delete(conn, north.context, uuid.UUID(job["id"])) is False
+        assert len(_rows(jobs)) == 1
 
 
 class TestEvents:

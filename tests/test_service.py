@@ -40,6 +40,28 @@ class TestProbes:
         assert resp.json()["error"]["code"] == "not_ready"
         assert "db.internal" not in resp.text
 
+    async def test_readyz_reuses_its_result_for_two_seconds(self, unauth_client: AsyncClient, monkeypatch) -> None:
+        import asyncio
+
+        from specivo_speech.api.v1.services import status
+
+        calls: list[int] = []
+        real = status.ping
+
+        async def counted() -> None:
+            calls.append(1)
+            await asyncio.sleep(0.05)
+            await real()
+
+        monkeypatch.setattr(status, "ping", counted)
+        answers = await asyncio.gather(*(unauth_client.get("/readyz") for _ in range(5)))
+        assert [r.status_code for r in answers] == [200] * 5
+        assert (await unauth_client.get("/readyz")).status_code == 200
+        assert len(calls) == 1  # one probe at a time, then the cached result
+        monkeypatch.setattr(status, "READY_CACHE_SECS", 0.0)
+        assert (await unauth_client.get("/readyz")).status_code == 200
+        assert len(calls) == 2
+
 
 class TestModels:
     async def test_needs_a_key(self, unauth_client: AsyncClient) -> None:

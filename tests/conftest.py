@@ -119,6 +119,14 @@ def _no_dotenv() -> None:
     _ignore_dotenv()
 
 
+@pytest.fixture(autouse=True)
+def _fresh_readiness() -> None:
+    """``/readyz`` reuses its result for two seconds: every test probes afresh."""
+    from specivo_speech.api.v1.services.status import READY
+
+    READY.clear()
+
+
 @pytest.fixture(scope="session")
 def store_engines() -> Iterator[Engine]:
     """Guarded engines for the store (async without a pool: each test has its own loop)."""

@@ -96,6 +96,18 @@ def get(conn: Connection, tenant: TenantContext, ref: KeyRef) -> IdempotencyRow 
 
 
 @tenant_scoped
+def is_held(conn: Connection, tenant: TenantContext, ref: KeyRef) -> bool:
+    """A request holds the key now: in progress with a live lock (by the database clock)."""
+    stmt = select(keys.c.key).where(
+        *_pk(tenant, ref),
+        keys.c.expires_at > utcnow(),
+        keys.c.state == "in_progress",
+        keys.c.locked_until > utcnow(),
+    )
+    return conn.execute(stmt).first() is not None
+
+
+@tenant_scoped
 def claim(conn: Connection, tenant: TenantContext, ref: KeyRef, new: NewClaim) -> Claim:
     """Take the key for this request: insert it, or take over an expired key or one whose
     lock ran out. Otherwise return the row that holds it."""

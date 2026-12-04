@@ -170,6 +170,23 @@ def test_tenant_commands(db, capsys) -> None:
     assert tenants_main(["suspend", "nobody"]) == 1
 
 
+def test_tenant_quota_command(db, capsys) -> None:
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import tenants
+
+    lakeside = make_tenant("lakeside")
+    assert tenants_main(["set", "lakeside", "--max-priority", "7"]) == 0
+    with begin() as conn:
+        assert tenants.get(conn, lakeside.id).quotas == {"max_priority": 7}  # ty: ignore[missing-union-attribute]
+    assert tenants_main(["list"]) == 0
+    assert "max_priority=7" in capsys.readouterr().out
+    assert tenants_main(["set", "lakeside", "--max-priority", "default"]) == 0
+    with begin() as conn:
+        assert tenants.get(conn, lakeside.id).quotas == {}  # ty: ignore[missing-union-attribute]
+    assert tenants_main(["set", "lakeside", "--max-priority", "10"]) == 1
+    assert tenants_main(["set", "nobody", "--max-priority", "3"]) == 1
+
+
 def test_key_commands_create_list_revoke(db, capsys) -> None:
     make_tenant("lakeside")
     assert keys_main(["create", "--tenant", "lakeside", "--name", "uploader", "--scopes", "batch"]) == 0

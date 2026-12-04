@@ -17,6 +17,7 @@ from typing import Annotated
 from pydantic import Field, StringConstraints
 
 from specivo_speech.api.v1.schemas.common import LANGUAGE_PATTERN, ClientRef, Metadata, RequestModel
+from specivo_speech.api.v1.schemas.files import FileName
 
 
 class WordTimings(StrEnum):
@@ -85,7 +86,13 @@ class TranscriptionOptions(RequestModel):
         default=DiarizationMode.PREFERRED,
         description="A mode (`required`, `preferred`, `off`) or an object with `mode`.",
     )
-    priority: int = Field(default=5, ge=0, le=9, description="0 to 9; higher runs first.")
+    priority: int = Field(
+        default=5,
+        ge=0,
+        le=9,
+        description="0 to 9; higher runs first. Above the tenant's `max_priority` (5 unless the operator "
+        "set another): 422 `priority_not_allowed` with `details.max_priority`.",
+    )
     retention: Retention | None = None
     client_ref: ClientRef | None = None
     metadata: Metadata | None = None
@@ -107,7 +114,7 @@ class TranscriptionForm(RequestModel):
     """
 
     file: bytes = Field(json_schema_extra={"format": "binary"}, description="The media.")
-    filename: Annotated[str, StringConstraints(min_length=1, max_length=255)] | None = Field(
+    filename: FileName | None = Field(
         default=None, description="Stored with the file only when sent; see `POST /v1/files`."
     )
     options: str | None = Field(

@@ -37,7 +37,14 @@ LOCATION = {"Location": {"description": "The file: `/v1/files/{id}`.", "schema":
     summary="Upload a file",
     **route(
         scope=BATCH,
-        errors={400: (), 409: ("idempotency_key_reused", "idempotency_key_in_progress"), 413: (), 415: (), 422: ()},
+        errors={
+            400: (),
+            408: (),
+            409: ("idempotency_key_reused", "idempotency_key_in_progress"),
+            413: (),
+            415: (),
+            422: (),
+        },
         create_body=UPLOAD_BODY,
         extra_responses={201: {"description": "The file, `status: ready`.", "headers": LOCATION}},
     ),

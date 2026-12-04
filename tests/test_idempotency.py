@@ -3,6 +3,7 @@ keys in progress, take-over of an expired lock, release after an error."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -206,6 +207,69 @@ class TestTranscriptions:
         assert (first.status_code, again.status_code) == (202, 202)
         assert again.headers["idempotency-replayed"] == "true" and again.json()["id"] == first.json()["id"]
         assert _count(files) == _count(jobs) == 1
+
+
+class TestRaces:
+    async def test_two_json_creates_with_the_same_key_make_one_job(self, client: AsyncClient) -> None:
+        file = await upload(client)
+
+        async def create():
+            body = {"file_id": file["id"]}
+            return await client.post("/v1/transcriptions", json=body, headers=_h("together"))
+
+        answers = await asyncio.gather(create(), create())
+        assert sorted(r.status_code for r in answers) in ([202, 202], [202, 409])
+        assert _count(jobs) == 1
+        ids = {r.json()["id"] for r in answers if r.status_code == 202}
+        assert len(ids) == 1
+
+    async def test_the_lock_is_renewed_while_an_upload_is_slow(
+        self, client: AsyncClient, north: Tenant, test_settings, monkeypatch
+    ) -> None:
+        """The lock (1 s here) would run out during a 1.5 s store; renewal keeps it ours."""
+        from specivo_speech.api.v1.services import files as service
+
+        monkeypatch.setattr(test_settings, "idempotency_lock_secs", 1)
+        monkeypatch.setattr(test_settings, "idempotency_lock_renew_secs", 0.2)
+        real = service.store_upload
+        held_during: list[bool] = []
+
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(1.5)
+            with begin() as conn:
+                held_during.append(idempotency.is_held(conn, north.context, idempotency.KeyRef("files.create", "slow")))
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(service, "store_upload", slow)
+        assert (await _upload(client, "slow")).status_code == 201
+        assert held_during == [True]
+
+    async def test_a_key_that_vanishes_while_claiming_is_claimed_again(self, client: AsyncClient, monkeypatch) -> None:
+        from specivo_speech.api.v1 import idempotency as api_idem
+
+        real = api_idem.repo.claim
+        calls: list[int] = []
+
+        def vanishing_once(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise LookupError("idempotency key vanished while claiming")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(api_idem.repo, "claim", vanishing_once)
+        assert (await _upload(client, "swept")).status_code == 201
+        assert len(calls) == 2
+
+    async def test_a_key_that_keeps_vanishing_is_409_in_progress(self, client: AsyncClient, monkeypatch) -> None:
+        from specivo_speech.api.v1 import idempotency as api_idem
+
+        def vanishing(*args, **kwargs):
+            raise LookupError("idempotency key vanished while claiming")
+
+        monkeypatch.setattr(api_idem.repo, "claim", vanishing)
+        resp = await _upload(client, "swept")
+        assert error(resp, 409)["code"] == "idempotency_key_in_progress"
+        assert _count(files) == 0
 
 
 def test_expired_keys_are_swept(north: Tenant) -> None:

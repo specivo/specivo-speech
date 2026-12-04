@@ -25,10 +25,11 @@ from specivo_speech.api.v1.services.creates import (
     FILE,
     Answer,
     StoredUpload,
+    create_from_upload,
     discard_upload,
     file_location,
-    idempotent,
     store_upload,
+    upload_body_limit,
 )
 from specivo_speech.blob.base import BlobStore, TenantBlobs
 from specivo_speech.core.settings import Settings
@@ -79,6 +80,10 @@ class _Create:
     idem: IdempotentCreate
     reader: forms.FormReader
 
+    @property
+    def tenant(self) -> TenantContext:
+        return self.blobs.tenant
+
     async def fingerprint_body(self) -> str:
         upload = await self.reader.read()
         fields = file_fields(upload.texts)
@@ -126,11 +131,8 @@ async def create(
     await idem.precheck()
     if forms.media_type(request) != forms.MULTIPART:
         raise forms.unsupported({forms.MULTIPART})
-    work = _Create(request, settings, store.for_tenant(tenant), idem, forms.FormReader(request, UPLOAD_PARTS))
-    try:
-        return await idempotent(idem, known_hash=None, fingerprint_body=work.fingerprint_body, create=work.create)
-    finally:
-        await work.reader.close()
+    reader = forms.FormReader(request, UPLOAD_PARTS, upload_body_limit(settings))
+    return await create_from_upload(idem, _Create(request, settings, store.for_tenant(tenant), idem, reader))
 
 
 # -- read --------------------------------------------------------------------------
@@ -202,8 +204,15 @@ async def content(tenant: TenantContext, file_id: uuid.UUID, store: BlobStore, r
         url = await blob_io(blobs.presign_get, key, PRESIGN_SECS, str(row.id))
         if url is not None:
             return Content(row, redirect_to=url)
+    return Content(row, chunks=_stream(blobs, key))
+
+
+async def _stream(blobs: TenantBlobs, key: str) -> AsyncIterator[bytes]:
+    """The blob's bytes, opened only when the response starts sending (a response that is
+    never sent leaves nothing open)."""
     stream = await blob_io(blobs.open, key)
-    return Content(row, chunks=blob_chunks(stream))
+    async for chunk in blob_chunks(stream):
+        yield chunk
 
 
 # -- delete ------------------------------------------------------------------------
@@ -211,7 +220,9 @@ async def content(tenant: TenantContext, file_id: uuid.UUID, store: BlobStore, r
 
 def _delete(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> str | None:
     """Mark the file deleted; the blob key to remove (None when nothing is left to remove)."""
-    row = files.get(conn, tenant, file_id)
+    # FOR UPDATE: waits for a job being created from the file (it holds FOR SHARE), so the
+    # job check below sees that job.
+    row = files.get(conn, tenant, file_id, lock="update")
     if row is None:
         raise not_found("file")
     if row.status == FileStatus.DELETED:

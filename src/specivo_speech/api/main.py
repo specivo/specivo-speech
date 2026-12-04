@@ -6,7 +6,7 @@ The realtime recognizer is a separate process (``specivo_speech.realtime``).
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
 
 from specivo_speech.api.blobs import close_blob_io
@@ -37,7 +37,7 @@ async def lifespan(app: FastAPI):
 # No CORS middleware: browsers on other origins get no access. A deployment that needs
 # cross-origin access adds it at its reverse proxy. FastAPI's own docs routes are off
 # (no HTML API browser: no third-party script is served); /v1/openapi.json is api.v1.docs.
-app = FastAPI(
+app = http.SpeechAPI(
     title="Specivo Speech API",
     version=release_version(),
     lifespan=lifespan,
@@ -45,13 +45,6 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
-
-
-@app.middleware("http")
-async def add_noindex_header(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["X-Robots-Tag"] = "noindex, nofollow"
-    return response
 
 
 @app.get("/robots.txt", include_in_schema=False)
@@ -71,10 +64,8 @@ def _settings():
 app.add_middleware(
     UploadLimits,
     paths=UPLOAD_PATHS,
-    max_body=lambda: _settings().max_upload_bytes,
-    max_active=lambda: _settings().max_concurrent_uploads,
+    limits=_settings,
 )
-# Added last, so it runs first: every answer, also the upload limits', gets a request id.
 http.install(app)
 
 app.include_router(service.probes)

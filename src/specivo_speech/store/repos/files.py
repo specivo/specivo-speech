@@ -11,7 +11,7 @@ from sqlalchemy import Connection, insert, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, changed, one, one_or_none
+from specivo_speech.store.repos._rows import RowLock, all_rows, changed, locked, one, one_or_none
 from specivo_speech.store.rows import BlobRef, FileRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import files
@@ -72,8 +72,10 @@ def create(conn: Connection, tenant: TenantContext, new: NewFile) -> FileRow:
 
 
 @tenant_scoped
-def get(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> FileRow | None:
-    stmt = select(*_COLUMNS).where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id)
+def get(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, lock: RowLock = None) -> FileRow | None:
+    """The file; ``lock``: ``share`` keeps it from being deleted until the transaction ends
+    (a job that reads it is being created), ``update`` waits for those (a delete)."""
+    stmt = locked(select(*_COLUMNS).where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id), lock)
     return one_or_none(conn, stmt, FileRow)
 
 

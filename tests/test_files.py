@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 
+from specivo_speech.api.v1.errors import ApiError
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.tables import files, idempotency_keys
@@ -222,6 +225,95 @@ class TestDelete:
         assert (await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())).status_code == 204
         assert (await client.get(f"/v1/files/{file['id']}", headers=auth_headers())).json()["status"] == "deleted"
         assert any("Could not remove the content" in r.getMessage() for r in caplog.records)
+
+
+def _in_thread(fn, *args):
+    """Run ``fn(conn, *args)`` in its own transaction on another thread; the future."""
+    pool = ThreadPoolExecutor(1)
+
+    def run():
+        with begin() as conn:
+            return fn(conn, *args)
+
+    future = pool.submit(run)
+    pool.shutdown(wait=False)
+    return future
+
+
+def _outcome(future):
+    try:
+        return future.result(timeout=10)
+    except ApiError as exc:
+        return exc.code
+
+
+class TestDeleteRaces:
+    """A file delete and a job that reads the file, at the same time: the file row lock
+    (FOR UPDATE in the delete, FOR SHARE in the create and the retry) orders them."""
+
+    async def test_a_delete_waits_for_a_job_being_created_and_then_refuses(self, client: AsyncClient, north) -> None:
+        from specivo_speech.api.v1.services.files import _delete
+        from specivo_speech.store.repos import files as file_repo
+        from specivo_speech.store.repos import jobs as job_repo
+
+        file_id = uuid.UUID((await upload(client))["id"])
+        with begin() as creating:
+            assert file_repo.get(creating, north.context, file_id, lock="share") is not None
+            deleting = _in_thread(_delete, north.context, file_id)
+            await asyncio.sleep(0.3)
+            assert not deleting.done()  # waits for the create's transaction
+            job_repo.create(
+                creating, north.context, job_repo.NewJob(id=uuid.uuid4(), request={}, input_file_id=file_id)
+            )
+        assert _outcome(deleting) == "file_in_use"
+
+    async def test_a_create_waits_for_a_delete_and_then_refuses(self, client: AsyncClient, north) -> None:
+        from specivo_speech.api.v1.services.files import readable
+        from specivo_speech.store.repos import files as file_repo
+
+        file_id = uuid.UUID((await upload(client))["id"])
+        with begin() as deleting:
+            assert file_repo.get(deleting, north.context, file_id, lock="update") is not None
+            creating = _in_thread(lambda c: readable(file_repo.get(c, north.context, file_id, lock="share")))
+            await asyncio.sleep(0.3)
+            assert not creating.done()
+            file_repo.mark_deleted(deleting, north.context, file_id)
+        assert _outcome(creating) == "file_deleted"
+
+    async def test_a_delete_waits_for_a_retry_and_then_refuses(self, client: AsyncClient, north) -> None:
+        from specivo_speech.api.v1.services.files import _delete
+        from specivo_speech.api.v1.services.jobs import _retry
+
+        job = await create_job(client)
+        helpers.fail(helpers.claim())
+        with begin() as retrying:
+            assert _retry(retrying, north.context, uuid.UUID(job["id"])).status == "queued"
+            deleting = _in_thread(_delete, north.context, uuid.UUID(job["input_file_id"]))
+            await asyncio.sleep(0.3)
+            assert not deleting.done()
+        assert _outcome(deleting) == "file_in_use"
+
+
+class TestContent:
+    async def test_the_blob_is_opened_only_when_the_body_is_sent(self, north, test_settings, client) -> None:
+        from specivo_speech.api.v1.services import files as service
+
+        file = await upload(client)
+        opened: list[str] = []
+        store = helpers.store_of(test_settings)
+        real_open = type(store.for_tenant(north.context)).open
+
+        def tracking(self, key):
+            opened.append(key)
+            return real_open(self, key)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(type(store.for_tenant(north.context)), "open", tracking)
+            content = await service.content(north.context, uuid.UUID(file["id"]), store, redirect=False)
+            assert opened == []
+            assert content.chunks is not None
+            assert b"".join([c async for c in content.chunks]) == CONTENT
+        assert len(opened) == 1
 
 
 class TestTenantIsolation:

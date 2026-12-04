@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 
 from specivo_speech.api.v1.schemas.common import (
     ClientRef,
@@ -154,13 +154,14 @@ class JobListQuery(ListQuery):
     type: JobType | None = None
     status: JobStatus | None = None
     client_ref: ClientRef | None = None
-    created_after: datetime | None = Field(
+    created_after: AwareDatetime | None = Field(
         default=None,
-        description="RFC 3339, exclusive. Compared with the time inside the job's id (UUID v7, millisecond "
-        "precision), which is its creation time to within clock skew between API processes.",
+        description="RFC 3339 with a time zone offset (`Z` or `+07:00`), exclusive. Compared with the "
+        "time inside the job's id (UUID v7, millisecond precision), which is its creation time to within "
+        "clock skew between API processes.",
     )
-    created_before: datetime | None = Field(
-        default=None, description="RFC 3339, exclusive; compared like `created_after`."
+    created_before: AwareDatetime | None = Field(
+        default=None, description="RFC 3339 with a time zone offset, exclusive; compared like `created_after`."
     )
 
 

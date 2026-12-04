@@ -40,6 +40,6 @@ def keyed(north: Tenant, tmp_path):
 
 @pytest.mark.contract
 @schema.parametrize()
-@settings(max_examples=30, deadline=None, suppress_health_check=list(HealthCheck))
+@settings(max_examples=30, deadline=None, derandomize=True, database=None, suppress_health_check=list(HealthCheck))
 def test_every_operation_answers_as_documented(case, keyed) -> None:
     case.call_and_validate(headers={"Authorization": f"Bearer {TEST_API_KEY}"}, checks=CHECKS)

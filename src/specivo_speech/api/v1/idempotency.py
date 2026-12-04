@@ -35,7 +35,6 @@ import logging
 import uuid
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import Connection
@@ -108,8 +107,8 @@ class IdempotentCreate:
         if self.key is None:
             return
         async with abegin(self.tenant) as conn:
-            row = await conn.run_sync(repo.get, self.tenant, self.ref)
-        if row is not None and row.state == "in_progress" and _live(row):
+            held = await conn.run_sync(repo.is_held, self.tenant, self.ref)
+        if held:
             raise in_progress(close=True)
 
     async def claim(self, request_hash: str) -> IdempotencyRow | None:
@@ -124,12 +123,21 @@ class IdempotentCreate:
             lock_secs=self.settings.idempotency_lock_secs,
             ttl_secs=self.settings.idempotency_ttl_secs,
         )
-        async with abegin(self.tenant) as conn:
-            outcome = await conn.run_sync(repo.claim, self.tenant, self.ref, new)
+        outcome = await self._claim_once(new) or await self._claim_once(new)
+        if outcome is None:  # deleted twice while claiming: as busy as a held key
+            raise in_progress(close=True)
         if outcome.claimed:
             self.token = token
             return None
         return outcome.row
+
+    async def _claim_once(self, new: NewClaim) -> repo.Claim | None:
+        """One claim; None when the row vanished in between (the sweep deleted it)."""
+        try:
+            async with abegin(self.tenant) as conn:
+                return await conn.run_sync(repo.claim, self.tenant, self.ref, new)
+        except LookupError:
+            return None
 
     async def current(self) -> IdempotencyRow | None:
         async with abegin(self.tenant) as conn:
@@ -195,7 +203,3 @@ def judge(row: IdempotencyRow, request_hash: str) -> IdempotencyRow:
     if row.request_hash != request_hash:
         raise _reused()
     return row
-
-
-def _live(row: IdempotencyRow) -> bool:
-    return row.locked_until is not None and row.locked_until > datetime.now(UTC)

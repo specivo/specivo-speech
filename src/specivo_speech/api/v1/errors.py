@@ -20,9 +20,9 @@ from collections.abc import Iterable, Mapping
 from enum import StrEnum
 from typing import Any, TypedDict, Unpack
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
-from specivo_speech.api.v1.schemas.common import ResponseModel, open_string
+from specivo_speech.api.v1.schemas.common import NO_CONTROLS, ResponseModel, open_string
 
 
 class ErrorCode(StrEnum):
@@ -40,6 +40,8 @@ class ErrorCode(StrEnum):
     NOT_FOUND = "not_found"
     # 405
     METHOD_NOT_ALLOWED = "method_not_allowed"
+    # 408
+    REQUEST_TIMEOUT = "request_timeout"
     # 409
     IDEMPOTENCY_KEY_REUSED = "idempotency_key_reused"
     IDEMPOTENCY_KEY_IN_PROGRESS = "idempotency_key_in_progress"
@@ -66,6 +68,7 @@ class ErrorCode(StrEnum):
     ALIGNMENT_UNAVAILABLE = "alignment_unavailable"
     DIARIZATION_UNAVAILABLE = "diarization_unavailable"
     FORMAT_UNAVAILABLE = "format_unavailable"
+    PRIORITY_NOT_ALLOWED = "priority_not_allowed"
     # 429 (quotas and rate limits come later; the codes are reserved now)
     RATE_LIMITED = "rate_limited"
     QUOTA_EXCEEDED = "quota_exceeded"
@@ -90,6 +93,10 @@ class FieldCode(StrEnum):
     INVALID_JSON = "invalid_json"
 
 
+# The longest field name an error echoes (a client can send any parameter name).
+FIELD_NAME_MAX = 200
+
+
 class FieldError(ResponseModel):
     """One invalid input field. Never carries the submitted value."""
 
@@ -100,6 +107,12 @@ class FieldError(ResponseModel):
     )
     code: str = open_string(FieldCode, "Why it is invalid.")
     message: str = Field(description="For people; may change.")
+
+    @field_validator("field", mode="before")
+    @classmethod
+    def _short(cls, value: object) -> object:
+        """A field name is echoed from the request: never more than ``FIELD_NAME_MAX`` characters."""
+        return value[:FIELD_NAME_MAX] if isinstance(value, str) else value
 
 
 class ErrorDetail(ResponseModel):
@@ -133,6 +146,8 @@ STATUS_DESCRIPTIONS: dict[int, str] = {
     "is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
     404: "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
     405: "The path exists, the method does not (`method_not_allowed`); `Allow` lists the methods.",
+    408: "An upload arrived too slowly (`request_timeout`): below the deployment's minimum rate after a grace "
+    "period. The connection is closed; retry, faster or from closer.",
     409: "A conflict with the state of a resource or of an idempotency key.",
     410: "Gone for good (`transcript_expired`: deleted by retention).",
     413: "Body or file above the deployment's limit (`too_large`).",
@@ -292,6 +307,8 @@ def _deepest(found: list[FieldError]) -> list[FieldError]:
 
 def _message(error: Mapping[str, Any]) -> str:
     """Pydantic's message, which names the constraint, never the input value."""
+    if error.get("type") == "string_pattern_mismatch" and (error.get("ctx") or {}).get("pattern") == NO_CONTROLS:
+        return "No control characters (U+0000 to U+001F, U+007F) allowed."
     message = str(error.get("msg", "Invalid value"))
     # A custom validator's ValueError is prefixed "Value error, ".
     return message.removeprefix("Value error, ")

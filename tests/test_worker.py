@@ -246,6 +246,17 @@ def test_client_errors_have_codes_and_fixed_messages() -> None:
     assert detail == {"code": "transcription_failed", "message": "The transcription failed.", "retryable": True}
 
 
+def test_a_value_the_database_refuses_is_not_retried() -> None:
+    from sqlalchemy.exc import DataError
+
+    refused = DataError("INSERT ...", None, ValueError("NUL character"))
+    assert failures.client_error(refused) == {
+        "code": "transcription_failed",
+        "message": "The transcription failed.",
+        "retryable": False,
+    }
+
+
 def test_a_lost_claim_drops_the_result(north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch) -> None:
     job_id = _submit(north, blobs)
     worker = _worker(blobs)

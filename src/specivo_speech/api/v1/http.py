@@ -1,9 +1,17 @@
-"""What every answer of the API gets: a request id, the error body, no caching of ``/v1``.
+"""What every answer of the API gets: a request id, the error body, safe headers.
+
+``RequestContext`` wraps the whole application, outside Starlette's error middleware, so
+an unexpected 500 gets the same headers as every other answer:
 
 - ``X-Request-Id``: the client's value when it is 1 to 128 of ``A-Z a-z 0-9 . _ : -``,
   else a new UUID v7. On every response, and in every error body.
 - ``Cache-Control: no-store`` on every ``/v1`` response that does not set its own:
   jobs change, content and transcripts are private.
+- ``X-Content-Type-Options: nosniff`` and ``X-Robots-Tag: noindex, nofollow`` on every
+  response.
+
+Paths are matched on the route path (``route_path``): without ``ROOT_PATH``'s prefix, so
+a deployment under a path prefix gets the same headers and limits.
 - Every error, also FastAPI's validation errors, an unknown path (404), a wrong method
   (405 with ``Allow``) and an unexpected exception (500), answers with ``ErrorBody``.
 """
@@ -17,6 +25,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DataError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -45,8 +54,20 @@ def request_id_of(scope: Scope) -> str:
     return scope.get("state", {}).get("request_id") or ""
 
 
+def route_path(scope: Scope) -> str:
+    """The path the routes match: ``scope["path"]`` without the ``root_path`` prefix."""
+    path: str = scope["path"]
+    root: str = scope.get("root_path", "")
+    if root and path.startswith(root):
+        return path[len(root) :] or "/"
+    return path
+
+
+_ALWAYS = ((b"x-content-type-options", b"nosniff"), (b"x-robots-tag", b"noindex, nofollow"))
+
+
 class RequestContext:
-    """ASGI middleware: the request id, and ``Cache-Control: no-store`` under ``/v1``."""
+    """ASGI middleware: the request id and the headers every answer carries."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -58,7 +79,7 @@ class RequestContext:
         given = _header(scope, b"x-request-id")
         rid = given if given and _VALID_ID.match(given) else str(new_id())
         scope.setdefault("state", {})["request_id"] = rid
-        no_store = scope["path"].startswith("/v1/")
+        no_store = route_path(scope).startswith("/v1/")
 
         async def send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -68,6 +89,7 @@ class RequestContext:
                     headers.append((b"x-request-id", rid.encode()))
                 if no_store and b"cache-control" not in names:
                     headers.append((b"cache-control", b"no-store"))
+                headers += [(name, value) for name, value in _ALWAYS if name not in names]
                 message = {**message, "headers": headers}
             await send(message)
 
@@ -113,6 +135,17 @@ async def _http_error(request: Request, exc: Exception) -> JSONResponse:
     return error_response(error, request_id_of(request.scope))
 
 
+async def _data_error(request: Request, exc: Exception) -> JSONResponse:
+    """A value the validation let through but the database refuses: the same request
+    fails again, so 400 and not retryable. Logged without the statement's parameters
+    (the engines hide them)."""
+    rid = request_id_of(request.scope)
+    orig = getattr(exc, "orig", None)
+    log.warning("Value refused by the database (request %s): %s", rid, type(orig or exc).__name__)
+    message = "The request holds a value that cannot be stored."
+    return error_response(ApiError(400, ErrorCode.BAD_REQUEST, message, retryable=False), rid)
+
+
 async def _unexpected(request: Request, exc: Exception) -> JSONResponse:
     rid = request_id_of(request.scope)
     log.error("Unexpected error (request %s)", rid, exc_info=exc)
@@ -120,10 +153,18 @@ async def _unexpected(request: Request, exc: Exception) -> JSONResponse:
     return error_response(error, rid)
 
 
+class SpeechAPI(FastAPI):
+    """FastAPI with ``RequestContext`` outside the whole middleware stack (also outside
+    the error middleware that answers an unexpected exception)."""
+
+    def build_middleware_stack(self) -> ASGIApp:
+        return RequestContext(super().build_middleware_stack())
+
+
 def install(app: FastAPI) -> None:
-    """The request context middleware and the error handlers."""
-    app.add_middleware(RequestContext)
+    """The error handlers (``RequestContext`` comes with ``SpeechAPI``)."""
     app.add_exception_handler(ApiError, _api_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
     app.add_exception_handler(StarletteHTTPException, _http_error)
+    app.add_exception_handler(DataError, _data_error)
     app.add_exception_handler(Exception, _unexpected)

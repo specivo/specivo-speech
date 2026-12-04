@@ -32,7 +32,7 @@ from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.notify import wake
-from specivo_speech.store.repos._rows import all_rows, changed, one, one_or_none
+from specivo_speech.store.repos._rows import RowLock, all_rows, changed, locked, one, one_or_none
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import jobs, tenants
@@ -161,8 +161,8 @@ def create(conn: Connection, tenant: TenantContext, new: NewJob) -> JobRow:
 
 
 @tenant_scoped
-def get(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow | None:
-    stmt = select(*_COLUMNS).where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id)
+def get(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, lock: RowLock = None) -> JobRow | None:
+    stmt = locked(select(*_COLUMNS).where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id), lock)
     return one_or_none(conn, stmt, JobRow)
 
 
@@ -221,14 +221,20 @@ def cancel(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> tuple[
     """Cancel a job. Returns what happened and the job after it, or None when unknown:
 
     - ``cancelled``: it was queued and is cancelled now;
-    - ``requested``: it is running; ``cancel_requested`` is set (also when it was already);
+    - ``requested``: it is running; ``cancel_requested`` is set now;
+    - ``requested_before``: it is running and was asked to stop before; nothing changed;
     - ``already``: it was cancelled before;
     - ``finished``: it succeeded or failed; nothing changed.
     """
     mine = (jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id)
-    status = conn.execute(select(jobs.c.status).where(*mine).with_for_update()).scalar_one_or_none()
-    if status is None:
+    found = conn.execute(select(jobs.c.status, jobs.c.cancel_requested).where(*mine).with_for_update()).first()
+    if found is None:
         return None
+    status, requested = found
+    if status == "running" and requested:
+        job = get(conn, tenant, job_id)
+        assert job is not None
+        return "requested_before", job
     if status == "queued":
         values: dict[str, Any] = {"status": "cancelled", "stage": None, "finished_at": utcnow()}
         outcome = "cancelled"
@@ -263,8 +269,11 @@ def list_recent(conn: Connection, tenant: TenantContext, limit: int = 50) -> lis
 
 @tenant_scoped
 def delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> bool:
-    """Delete the job; its events and transcript rows go with it (cascade)."""
-    stmt = sql_delete(jobs).where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id)
+    """Delete a finished job (not queued or running); its events and transcript rows go
+    with it (cascade). False when it is unknown or still open."""
+    stmt = sql_delete(jobs).where(
+        jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id, jobs.c.status.notin_(("queued", "running"))
+    )
     return changed(conn.execute(stmt))
 
 

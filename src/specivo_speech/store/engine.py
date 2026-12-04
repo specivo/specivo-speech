@@ -63,6 +63,9 @@ def make_sync_engine(settings: DatabaseSettings | None = None, **options: Any) -
     settings = settings or load_database_settings()
     options.setdefault("pool_pre_ping", True)
     options.setdefault("connect_args", dict(CONNECT_ARGS))
+    # Statement parameters (client references, metadata, file names) never reach an
+    # exception message or a log line.
+    options.setdefault("hide_parameters", True)
     engine = create_engine(settings.database_url, **options)
     for hook in _hooks:
         hook(engine)
@@ -74,6 +77,9 @@ def make_async_engine(settings: DatabaseSettings | None = None, **options: Any) 
     settings = settings or load_database_settings()
     options.setdefault("pool_pre_ping", True)
     options.setdefault("connect_args", dict(CONNECT_ARGS))
+    # Statement parameters (client references, metadata, file names) never reach an
+    # exception message or a log line.
+    options.setdefault("hide_parameters", True)
     engine = create_async_engine(settings.database_url, **options)
     for hook in _hooks:
         hook(engine.sync_engine)

@@ -5,7 +5,9 @@ idempotency key is checked and claimed before a large upload is received.
 
 - A multipart body takes exactly one file part, ``file``, and small text parts; an
   unknown part is ``unknown_field``. Starlette spools the file (memory, then a temporary
-  file); the upload limits (``api.upload_limits``) cap it while it arrives.
+  file); the upload limits (``api.upload_limits``) cap it while it arrives, and the
+  reader caps it once more itself (``max_body``), so a route never depends on the
+  middleware alone.
 - A JSON text part (``options``, ``metadata``) is validated as JSON of its model; its
   errors are named inside the part: ``location: form``, ``field: options.diarization.mode``.
 """
@@ -20,6 +22,7 @@ from typing import Any
 from fastapi import Request
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from starlette.datastructures import FormData, UploadFile
+from starlette.types import Message
 
 from specivo_speech.api.v1.errors import (
     ApiError,
@@ -66,21 +69,41 @@ class Upload:
 
 
 class FormReader:
-    """Reads the multipart body once, when first asked; ``close()`` frees the spooled file."""
+    """Reads the multipart body once, when first asked; ``close()`` frees the spooled file.
+    A body past ``max_body`` bytes is cut off with 413."""
 
-    def __init__(self, request: Request, text_parts: Collection[str]) -> None:
+    def __init__(self, request: Request, text_parts: Collection[str], max_body: int) -> None:
         self._request = request
         self._text_parts = frozenset(text_parts)
+        self._max_body = max_body
         self._upload: Upload | None = None
 
     async def read(self) -> Upload:
         if self._upload is None:
-            self._upload = await _read_upload(self._request, self._text_parts)
+            capped = Request(self._request.scope, _capped(self._request.receive, self._max_body))
+            self._upload = await _read_upload(capped, self._text_parts)
         return self._upload
 
     async def close(self) -> None:
         if self._upload is not None:
             await self._upload.close()
+
+
+def _capped(receive, limit: int):
+    """``receive`` that refuses a body longer than ``limit`` bytes."""
+    received = 0
+
+    async def capped() -> Message:
+        nonlocal received
+        message = await receive()
+        if message["type"] == "http.request":
+            received += len(message.get("body", b""))
+            if received > limit:
+                message_text = f"The body is larger than {limit} bytes."
+                raise ApiError(413, ErrorCode.TOO_LARGE, message_text, headers={"Connection": "close"})
+        return message
+
+    return capped
 
 
 async def _read_upload(request: Request, text_parts: frozenset[str]) -> Upload:
