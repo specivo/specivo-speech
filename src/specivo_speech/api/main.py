@@ -1,11 +1,12 @@
 import asyncio
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
 
+from specivo_speech.api.blobs import close_blob_io
 from specivo_speech.api.routers import admin, files, health, models_router
+from specivo_speech.api.upload_limits import UploadLimits
 from specivo_speech.core.settings import get_settings
 from specivo_speech.store import engine
 
@@ -21,11 +22,8 @@ async def lifespan(app: FastAPI):
 
     await asyncio.to_thread(prepare_schema, settings.migrate_on_start)
 
-    # Ensure the upload and transcript directories exist
-    Path(settings.uploads_dir).mkdir(parents=True, exist_ok=True)
-    Path(settings.transcripts_dir).mkdir(parents=True, exist_ok=True)
-
     yield
+    close_blob_io()
     await engine.dispose_async()
 
 
@@ -55,6 +53,19 @@ async def robots_txt():
 
 
 API_PREFIX = "/api/v1"
+
+
+def _settings():
+    """The settings the routes see (also when a test overrides the dependency)."""
+    return app.dependency_overrides.get(get_settings, get_settings)()
+
+
+app.add_middleware(
+    UploadLimits,
+    paths={f"{API_PREFIX}/files/upload"},
+    max_body=lambda: _settings().max_upload_bytes,
+    max_active=lambda: _settings().max_concurrent_uploads,
+)
 
 app.include_router(health.router, prefix=API_PREFIX)
 app.include_router(files.router, prefix=API_PREFIX)

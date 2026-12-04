@@ -70,7 +70,7 @@ async def admin_status(
         counts = await conn.run_sync(jobs.count_by_status)
     # nvidia-smi may take seconds and statvfs may block on a network mount: off the loop.
     gpu_info, disk_usage = await asyncio.gather(
-        asyncio.to_thread(_get_gpu_info), asyncio.to_thread(_get_disk_usage, settings.uploads_dir)
+        asyncio.to_thread(_get_gpu_info), asyncio.to_thread(_get_disk_usage, settings.disk_path())
     )
     return AdminStatusResponse(
         workers=[

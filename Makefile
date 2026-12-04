@@ -1,12 +1,12 @@
 # Specivo Speech: development commands. `make help` lists them.
 #
 # Ports (local machine):  dev API 8037, dev realtime 8038, dev PostgreSQL 5454,
-#                         test PostgreSQL 5455.
+#                         test PostgreSQL 5455, test S3 server 9455.
 
 RUN = uv run --frozen
-# The extras of the development environment: the API, the CPU engines (mocked in the
+# The extras of the development environment: the API, the S3 client, the CPU engines (mocked in the
 # tests, but imported) and the dev tools.
-EXTRAS = --extra server --extra daemon-cpu --extra dev
+EXTRAS = --extra server --extra s3 --extra daemon-cpu --extra dev
 
 # PostgreSQL image of the test and dev stacks.
 SPECIVO_SPEECH_PG_IMAGE ?= postgres:19
@@ -49,11 +49,12 @@ format:  ## Fix lint findings that ruff can fix, and format
 	$(RUN) ruff check --fix .
 	$(RUN) ruff format .
 
-test:  ## The test suite against the test database (make test-db-up first)
+test:  ## The test suite against the test database (make test-db-up first; starts the S3 server)
 	@echo "Test database: $(TEST_DB_ENV)" | sed 's/POSTGRES_PASSWORD=[^ ]*/POSTGRES_PASSWORD=***/'
+	$(TEST_COMPOSE) up -d --wait test-s3
 	$(TEST_DB_ENV) $(RUN) pytest -q $(ARGS)
 
-test-db-up:  ## Start the test PostgreSQL on localhost:5455 (tmpfs)
+test-db-up:  ## Start the test PostgreSQL on localhost:5455 and the S3 server on :9455 (tmpfs)
 	$(TEST_COMPOSE) up -d --wait
 
 test-db-down:  ## Stop and remove the test PostgreSQL

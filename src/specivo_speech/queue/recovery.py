@@ -1,6 +1,8 @@
 """Lease recovery: return jobs whose worker died to the queue, by a housekeeping loop.
 
 The same loop deletes the rows of workers not seen for ``WORKER_ROWS_KEEP_DAYS``.
+Nothing else runs in it: slower periodic work (the blob sweep) has a thread of its own,
+so it never delays the recovery of a job.
 
 There is no separate housekeeper process yet, so every daemon runs this loop in a
 thread of its own (``Housekeeper``), every ``JOB_SWEEP_SECS``. Several daemons sweeping

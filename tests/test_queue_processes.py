@@ -18,8 +18,9 @@ from typing import IO
 
 import pytest
 
+from specivo_speech.blob import keys as blob_keys
+from specivo_speech.blob.local import LocalBlobStore
 from specivo_speech.core.ids import new_id
-from specivo_speech.store import blob_keys
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, job_events, jobs
 from specivo_speech.store.rows import JobRow
@@ -48,8 +49,7 @@ class Daemons:
             "MIGRATE_ON_START": "false",
             "PRELOAD_MODEL": "false",
             "DEVICE": "cpu",
-            "UPLOADS_DIR": str(self.data / "uploads"),
-            "TRANSCRIPTS_DIR": str(self.data / "transcripts"),
+            "BLOB_LOCAL_DIR": str(self.data / "blobs"),
             "JOB_LEASE_SECS": "4",
             "JOB_HEARTBEAT_SECS": "1",
             "JOB_SWEEP_SECS": "0.5",
@@ -96,9 +96,7 @@ def daemons(tmp_path: Path) -> Iterator[Daemons]:
 def _submit(tenant: Tenant, data: Path) -> uuid.UUID:
     file_id = new_id()
     key = blob_keys.file_content(tenant.context, file_id)
-    target = blob_keys.local_path(data / "uploads", key)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(b"spoken words")
+    LocalBlobStore(data / "blobs").put_bytes(key, b"spoken words")
     request = {"model": "whisper-small", "language": "en", "no_diarize": True, "retention": {"source": "keep"}}
     with begin() as conn:
         files.create(conn, tenant.context, files.NewFile(id=file_id, blob_key=key, size=12, sha256="0" * 64))

@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from sqlalchemy import Connection, insert, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import changed, one, one_or_none
-from specivo_speech.store.rows import FileRow
-from specivo_speech.store.scope import tenant_scoped
+from specivo_speech.store.repos._rows import all_rows, changed, one, one_or_none
+from specivo_speech.store.rows import BlobRef, FileRow
+from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import files
 from specivo_speech.store.types import utcnow
 
@@ -87,3 +88,46 @@ def delete(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> bool:
     """Delete the row (refused by the database while a job refers to it)."""
     stmt = sql_delete(files).where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id)
     return changed(conn.execute(stmt))
+
+
+# A file whose content is stored: its blob must exist.
+_STORED = "ready"
+
+
+@tenant_scoped
+def live_blob_keys(conn: Connection, tenant: TenantContext, file_ids: Collection[uuid.UUID]) -> set[str]:
+    """The blob keys of these files whose content is still wanted (any status but
+    ``deleted``): the blob sweep keeps them."""
+    if not file_ids:
+        return set()
+    stmt = select(files.c.blob_key).where(
+        files.c.tenant_id == tenant.tenant_id,
+        files.c.id.in_(list(file_ids)),
+        files.c.status != "deleted",
+        files.c.blob_key.is_not(None),
+    )
+    return {key for key in conn.execute(stmt).scalars() if key}
+
+
+@cross_tenant
+def stored_after(conn: Connection, after: uuid.UUID | None, limit: int) -> list[BlobRef]:
+    """Files of every tenant whose content should be stored, in id order after
+    ``after`` (the blob sweep's check for missing blobs; reads the primary key)."""
+    stmt = select(files.c.tenant_id, files.c.id, files.c.blob_key).where(
+        files.c.status == _STORED, files.c.blob_key.is_not(None)
+    )
+    if after is not None:
+        stmt = stmt.where(files.c.id > after)
+    return all_rows(conn, stmt.order_by(files.c.id).limit(limit), BlobRef)
+
+
+@tenant_scoped
+def is_stored(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, blob_key: str) -> bool:
+    """The file still says its content is stored under ``blob_key``."""
+    stmt = select(files.c.id).where(
+        files.c.tenant_id == tenant.tenant_id,
+        files.c.id == file_id,
+        files.c.status == _STORED,
+        files.c.blob_key == blob_key,
+    )
+    return conn.execute(stmt).first() is not None

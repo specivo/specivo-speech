@@ -6,6 +6,18 @@
 #   daemon       no port                 (profile daemon, CPU engines incl. WhisperX)
 #
 # PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
+#
+# Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API and the
+# daemon (BLOB_STORE=local). For S3-compatible object storage instead (required once
+# daemons run on several hosts), add to the environment of the API and the daemon and
+# drop the `blobs` mounts:
+#   BLOB_STORE: s3
+#   S3_BUCKET: speech-blobs
+#   S3_ENDPOINT_URL: https://s3.example.test   # empty for AWS
+#   S3_REGION: us-east-1
+#   S3_ADDRESSING_STYLE: path                  # virtual for AWS-style bucket host names
+#   S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
+#   S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
 x-db-env: &db-env
   # The development database password is accepted only here.
   ENVIRONMENT: development
@@ -41,8 +53,7 @@ services:
       <<: *db-env
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
     volumes:
-      - uploads:/data/uploads
-      - transcripts:/data/transcripts
+      - blobs:/data/blobs
     ports:
       - "127.0.0.1:${DEV_HTTP_PORT:-8037}:8000"
     depends_on:
@@ -84,8 +95,7 @@ services:
       DEFAULT_MODEL: ${DEFAULT_MODEL:-}
       TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-}
     volumes:
-      - uploads:/data/uploads
-      - transcripts:/data/transcripts
+      - blobs:/data/blobs
       - huggingface:/home/app/.cache/huggingface
       - gigaam:/home/app/.cache/gigaam
     depends_on:
@@ -93,7 +103,6 @@ services:
 
 volumes:
   postgres_data:
-  uploads:
-  transcripts:
+  blobs:
   huggingface:
   gigaam:

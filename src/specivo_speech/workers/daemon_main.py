@@ -2,7 +2,8 @@
 
 Each start registers a new row in ``workers`` (a fresh id). Besides the worker loop the
 daemon runs the housekeeping loop that returns jobs with an expired lease to the queue
-(there is no separate housekeeper process yet).
+and, in a thread of its own, the blob sweep (there is no separate housekeeper process
+yet). Each daemon has its own scratch directory, ``<SCRATCH_DIR>/<worker id>/``.
 
 SIGTERM and SIGINT stop claiming and hand the current job back (see ``workers.daemon``);
 a second one hands it back without waiting for the grace period. A signal during the
@@ -25,7 +26,6 @@ import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
 from typing import Any
 
 from specivo_speech.core.ids import new_id
@@ -191,29 +191,75 @@ def _mark_stopped(worker_id: uuid.UUID) -> None:
         log.warning("Could not mark the worker stopped: %s", exc)
 
 
+# The first blob sweep waits this long after the start: a daemon in a restart loop does not sweep each time.
+_FIRST_BLOB_SWEEP_SECS = 60.0
+# How long shutdown waits for a blob sweep to end its current store call.
+_SWEEP_STOP_SECS = 15.0
+
+
+def _blob_sweep(settings: DaemonSettings, blobs: Any) -> Any:
+    """The blob sweep loop (not started), or None when ``BLOB_SWEEP_SECS`` is 0."""
+    from specivo_speech.blob.sweep import BlobSweeper, SweepLoop
+
+    if settings.blob_sweep_secs <= 0:
+        return None
+    sweeper = BlobSweeper(
+        blobs,
+        grace_secs=settings.blob_orphan_grace_secs,
+        batch=settings.blob_sweep_batch,
+        max_secs=settings.blob_sweep_max_secs,
+    )
+    return SweepLoop(
+        sweeper, settings.blob_sweep_secs, first_after_secs=min(_FIRST_BLOB_SWEEP_SECS, settings.blob_sweep_secs)
+    )
+
+
+def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID) -> str:
+    """This daemon's scratch directory; the directories of workers that no longer run
+    (stopped, unknown, or not seen for two leases) are removed first."""
+    from specivo_speech.blob import scratch
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import workers
+
+    base = settings.scratch_base()
+    try:
+        with begin() as conn:
+            live = {w.id for w in workers.list_live(conn, 2 * config.lease_secs)}
+        scratch.remove_stale(base, live | {worker_id})
+    except Exception as exc:
+        log.warning("Could not clean the scratch directory: %s", str(exc).strip()[:200])
+    return str(scratch.worker_dir(base, worker_id))
+
+
 def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, manager: Any) -> None:
+    from specivo_speech.blob.factory import open_store
     from specivo_speech.queue.recovery import Housekeeper
     from specivo_speech.queue.wakeup import make_waiter
     from specivo_speech.store.engine import dispose_sync, sync_engine
     from specivo_speech.workers.daemon import Worker
-    from specivo_speech.workers.transcribe_job import Dirs
 
+    blobs = open_store(settings, scratch_dir=_scratch_dir(settings, config, worker_id))
     loaded = manager.current_id()
     report_state(worker_id, "idle", [loaded] if loaded else [])
     worker = Worker(
         worker_id=worker_id,
         manager=manager,
-        dirs=Dirs(uploads=Path(settings.uploads_dir), transcripts=Path(settings.transcripts_dir)),
+        blobs=blobs,
         config=config,
         waiter=make_waiter(config, sync_engine()),
         idle_unload_secs=settings.model_idle_unload_secs,
         hurry=hurry_flag,
     )
     housekeeper = Housekeeper(config).start()
+    sweep = _blob_sweep(settings, blobs)
+    if sweep is not None:
+        sweep.start()
     try:
         worker.run(shutdown_flag)
     finally:
         housekeeper.stop()
+        if sweep is not None:
+            sweep.stop(_SWEEP_STOP_SECS)  # before the engine goes; a stuck one touches no database after
         worker.waiter.close()
         worker.finish_pending()
         _mark_stopped(worker_id)

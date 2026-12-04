@@ -12,19 +12,21 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
+from specivo_speech.blob import keys as blob_keys
+from specivo_speech.blob.base import BlobStore
+from specivo_speech.blob.local import LocalBlobStore
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import new_id
 from specivo_speech.queue import claims, failures, recovery
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.registry import model_registry as reg
-from specivo_speech.store import blob_keys, guard
+from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, job_events, jobs, workers
 from specivo_speech.store.tables import outbox_events, transcripts, usage_records
 from specivo_speech.store.tables import workers as workers_table
 from specivo_speech.workers import transcribe_job
 from specivo_speech.workers.daemon import Worker
-from specivo_speech.workers.transcribe_job import Dirs
 from tests.conftest import Tenant
 
 
@@ -87,26 +89,29 @@ def _no_ffprobe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def dirs(tmp_path: Path) -> Dirs:
-    return Dirs(uploads=tmp_path / "uploads", transcripts=tmp_path / "transcripts")
+def blobs(tmp_path: Path) -> BlobStore:
+    return LocalBlobStore(tmp_path / "blobs")
 
 
-def _worker(dirs: Dirs, manager: FakeManager | None = None, **kw) -> Worker:
+def _keys(blobs: BlobStore, part: str) -> list[str]:
+    """Stored keys whose path has ``/<part>/`` (``files``, ``transcripts``)."""
+    return [info.key for info in blobs.list("t/") if f"/{part}/" in info.key]
+
+
+def _worker(blobs: BlobStore, manager: FakeManager | None = None, **kw) -> Worker:
     worker_id = new_id()
     with begin() as conn:
         workers.register(conn, workers.NewWorker(id=worker_id, kind="inference", host="node-1", version="0.1.0"))
     config = kw.pop("config", None) or QueueConfig(
         heartbeat_secs=0.05, lease_secs=30, backoff_secs=60, poll_secs=0.01, shutdown_grace_secs=5
     )
-    return Worker(worker_id=worker_id, manager=manager or FakeManager(), dirs=dirs, config=config, **kw)
+    return Worker(worker_id=worker_id, manager=manager or FakeManager(), blobs=blobs, config=config, **kw)
 
 
-def _submit(tenant: Tenant, dirs: Dirs, request: dict | None = None, max_attempts: int = 3) -> uuid.UUID:
+def _submit(tenant: Tenant, blobs: BlobStore, request: dict | None = None, max_attempts: int = 3) -> uuid.UUID:
     file_id = new_id()
     key = blob_keys.file_content(tenant.context, file_id)
-    path = blob_keys.local_path(dirs.uploads, key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"spoken words")
+    blobs.put_bytes(key, b"spoken words")
     req = {"model": "whisper-small", "language": "th", "no_diarize": True, "retention": {"source": "delete_on_success"}}
     with begin() as conn:
         files.create(conn, tenant.context, files.NewFile(id=file_id, blob_key=key, size=12, sha256="0" * 64))
@@ -133,16 +138,16 @@ def _table(table):
         return [dict(r) for r in conn.execute(select(table)).mappings()]
 
 
-def test_a_job_runs_to_success(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
-    worker = _worker(dirs)
+def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    worker = _worker(blobs)
     assert worker.round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.claimed_by, job.lease_expires_at) == ("succeeded", None, None)
     assert job.result["model"] == "whisper-small" and job.result["language"] == "th"
     assert _kinds(north, job_id) == ["claimed", "transcribing", "succeeded"]
     (transcript,) = _table(transcripts)
-    stored = json.loads(blob_keys.local_path(dirs.transcripts, transcript["blob_key"]).read_text())
+    stored = json.loads(blobs.read_bytes(transcript["blob_key"]))
     assert stored["segments"][0]["text"] == "Good morning."
     assert transcript["segment_count"] == 1 and transcript["duration_ms"] == 1500
     (usage,) = _table(usage_records)
@@ -152,23 +157,22 @@ def test_a_job_runs_to_success(north: Tenant, dirs: Dirs) -> None:
     with begin() as conn:
         source = files.get(conn, north.context, job.input_file_id)
     assert source is not None and source.status == "deleted"
-    assert not any(p.is_file() for p in dirs.uploads.rglob("*"))
-    assert list(dirs.uploads.glob("t/*/files/*")) == []  # nor its files/<id>/ directory
+    assert _keys(blobs, "files") == []
     (row,) = _table(workers_table)
     assert (row["state"], row["current_job_id"], row["models"]) == ("idle", None, ["whisper-small"])
 
 
-def test_the_source_stays_when_retention_says_keep(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs, {"model": "whisper-small", "retention": {"source": "keep"}})
-    _worker(dirs).round(threading.Event())
+def test_the_source_stays_when_retention_says_keep(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs, {"model": "whisper-small", "retention": {"source": "keep"}})
+    _worker(blobs).round(threading.Event())
     assert _job(north, job_id).status == "succeeded"
-    assert any(p.is_file() for p in dirs.uploads.rglob("*"))
+    assert len(_keys(blobs, "files")) == 1
 
 
-def test_a_failure_is_retried_later(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
+def test_a_failure_is_retried_later(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
     failing = FakeManager(fail=RuntimeError("out of memory while loading /models/secret-weights.bin"))
-    _worker(dirs, failing).round(threading.Event())
+    _worker(blobs, failing).round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.attempts, job.error["code"]) == ("queued", 1, "transcription_failed")
     # the client sees a fixed message; the exception's text stays in the server log
@@ -178,12 +182,31 @@ def test_a_failure_is_retried_later(north: Tenant, dirs: Dirs) -> None:
     assert _table(transcripts) == []
 
 
-def test_a_missing_source_fails_at_once(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
-    for path in dirs.uploads.rglob("*"):
-        if path.is_file():
-            path.unlink()
-    _worker(dirs).round(threading.Event())
+def test_a_job_runs_on_either_blob_store(north: Tenant, blob_store: BlobStore) -> None:
+    """Input materialised for the engine (a copy from S3, removed after), transcript
+    stored, source released: the bucket or directory keeps only the transcript."""
+    job_id = _submit(north, blob_store)
+    assert _worker(blob_store).round(threading.Event())
+    assert _job(north, job_id).status == "succeeded"
+    (transcript,) = _table(transcripts)
+    assert json.loads(blob_store.read_bytes(transcript["blob_key"]))["segments"][0]["text"] == "Good morning."
+    assert [info.key for info in blob_store.list("t/")] == [transcript["blob_key"]]
+    assert blob_store.scratch_dir is not None and list(blob_store.scratch_dir.iterdir()) == []
+
+
+def test_a_missing_source_fails_at_once_on_either_store(north: Tenant, blob_store: BlobStore) -> None:
+    job_id = _submit(north, blob_store)
+    for key in _keys(blob_store, "files"):
+        blob_store.delete(key)
+    _worker(blob_store).round(threading.Event())
+    assert _job(north, job_id).error["code"] == "source_missing"
+
+
+def test_a_missing_source_fails_at_once(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    for key in _keys(blobs, "files"):
+        blobs.delete(key)
+    _worker(blobs).round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.error["code"], job.error["retryable"]) == ("failed", "source_missing", False)
     assert job.error["message"] == "The uploaded media is no longer available."
@@ -199,9 +222,9 @@ def test_client_errors_have_codes_and_fixed_messages() -> None:
     assert detail == {"code": "transcription_failed", "message": "The transcription failed.", "retryable": True}
 
 
-def test_a_lost_claim_drops_the_result(north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch) -> None:
-    job_id = _submit(north, dirs)
-    worker = _worker(dirs)
+def test_a_lost_claim_drops_the_result(north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    job_id = _submit(north, blobs)
+    worker = _worker(blobs)
     real = transcribe_job._finish
 
     def finish_after_losing(conn, job, worker_id, transcript, facts):
@@ -212,15 +235,15 @@ def test_a_lost_claim_drops_the_result(north: Tenant, dirs: Dirs, monkeypatch: p
     worker.round(threading.Event())
     assert _job(north, job_id).status == "running"
     assert _table(transcripts) == []
-    assert not any(p.is_file() for p in dirs.transcripts.rglob("*"))
+    assert _keys(blobs, "transcripts") == []
 
 
 def test_a_job_deleted_while_running_is_a_lost_claim(
-    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The finish updates the job first: no foreign key error, no traceback, nothing written."""
-    job_id = _submit(north, dirs)
-    worker = _worker(dirs)
+    job_id = _submit(north, blobs)
+    worker = _worker(blobs)
     real = transcribe_job._finish
 
     def delete_then_finish(conn, job, worker_id, transcript, facts):
@@ -242,44 +265,46 @@ def test_a_job_deleted_while_running_is_a_lost_claim(
 
 
 def test_a_broken_connection_at_the_finish_keeps_the_transcript(
-    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Whether the finish committed is unknown: the transcript blob stays (the row may point to it)."""
     from sqlalchemy.exc import DBAPIError
 
-    _submit(north, dirs)
+    _submit(north, blobs)
 
     def broken(conn, job, worker_id, transcript, facts):
         raise DBAPIError("COMMIT", {}, Exception("server closed the connection"), connection_invalidated=True)
 
     monkeypatch.setattr(transcribe_job, "_finish", broken)
-    worker = _worker(dirs)
+    worker = _worker(blobs)
     worker.round(threading.Event())
-    assert len([p for p in dirs.transcripts.rglob("*.json")]) == 1
+    assert len(_keys(blobs, "transcripts")) == 1
 
 
-def test_a_failed_finish_removes_the_transcript(north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch) -> None:
-    _submit(north, dirs)
+def test_a_failed_finish_removes_the_transcript(
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _submit(north, blobs)
 
     def refused(conn, job, worker_id, transcript, facts):
         raise RuntimeError("constraint violated")
 
     monkeypatch.setattr(transcribe_job, "_finish", refused)
-    _worker(dirs).round(threading.Event())
-    assert list(dirs.transcripts.rglob("*.json")) == []
+    _worker(blobs).round(threading.Event())
+    assert _keys(blobs, "transcripts") == []
 
 
 def test_releasing_the_source_never_fails_a_succeeded_job(
-    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    job_id = _submit(north, dirs)
+    job_id = _submit(north, blobs)
 
     def broken(*args, **kwargs):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr(blob_keys, "remove_local", broken)
+    monkeypatch.setattr(LocalBlobStore, "_delete", broken)
     caplog.set_level("WARNING")
-    _worker(dirs).round(threading.Event())
+    _worker(blobs).round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.error) == ("succeeded", None)
     assert any("could not be released" in r.getMessage() for r in caplog.records)
@@ -314,9 +339,9 @@ def _give_to_another_worker(job_id: uuid.UUID) -> None:
         conn.execute(update(jobs_table).where(jobs_table.c.id == job_id).values(claimed_by=new_id()))
 
 
-def test_the_sweep_writes_events_per_tenant(north: Tenant, south: Tenant, dirs: Dirs) -> None:
-    ids = {t.name: _submit(t, dirs) for t in (north, south)}
-    gone = _worker(dirs)
+def test_the_sweep_writes_events_per_tenant(north: Tenant, south: Tenant, blobs: BlobStore) -> None:
+    ids = {t.name: _submit(t, blobs) for t in (north, south)}
+    gone = _worker(blobs)
     assert claims.claim(gone.worker_id, gone.config) is not None
     assert claims.claim(gone.worker_id, gone.config) is not None
     _expire_all_leases()
@@ -325,21 +350,21 @@ def test_the_sweep_writes_events_per_tenant(north: Tenant, south: Tenant, dirs: 
     assert _kinds(south, ids["south"]) == ["claimed", "lease_lost"]
 
 
-def test_a_job_of_a_dead_worker_runs_again_and_spends_no_attempt(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
-    gone = _worker(dirs)
+def test_a_job_of_a_dead_worker_runs_again_and_spends_no_attempt(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    gone = _worker(blobs)
     assert claims.claim(gone.worker_id, gone.config) is not None
     _expire_all_leases()
     recovery.recover_expired_leases(max_lease_losses=3)
-    _worker(dirs).round(threading.Event())
+    _worker(blobs).round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.attempts, job.lease_losses) == ("succeeded", 0, 1)
     assert _kinds(north, job_id) == ["claimed", "lease_lost", "claimed", "transcribing", "succeeded"]
 
 
-def test_the_housekeeper_sweeps_in_the_background(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
-    gone = _worker(dirs)
+def test_the_housekeeper_sweeps_in_the_background(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    gone = _worker(blobs)
     assert claims.claim(gone.worker_id, gone.config) is not None
     _expire_all_leases()
     keeper = recovery.Housekeeper(QueueConfig(sweep_secs=0.05)).start()
@@ -352,9 +377,9 @@ def test_the_housekeeper_sweeps_in_the_background(north: Tenant, dirs: Dirs) -> 
     assert _job(north, job_id).status == "queued" and keeper.sweeps >= 1
 
 
-def test_heartbeat_extends_the_lease_and_notices_a_loss(north: Tenant, dirs: Dirs) -> None:
-    _submit(north, dirs)
-    worker = _worker(dirs)
+def test_heartbeat_extends_the_lease_and_notices_a_loss(north: Tenant, blobs: BlobStore) -> None:
+    _submit(north, blobs)
+    worker = _worker(blobs)
     job = claims.claim(worker.worker_id, worker.config)
     assert job is not None
     beat = claims.Heartbeat(north.context, job.id, worker.worker_id, QueueConfig(lease_secs=900))
@@ -366,9 +391,9 @@ def test_heartbeat_extends_the_lease_and_notices_a_loss(north: Tenant, dirs: Dir
     assert lost.lost.is_set()
 
 
-def test_the_heartbeat_stops_after_the_lease_is_lost(north: Tenant, dirs: Dirs) -> None:
-    _submit(north, dirs)
-    worker = _worker(dirs)
+def test_the_heartbeat_stops_after_the_lease_is_lost(north: Tenant, blobs: BlobStore) -> None:
+    _submit(north, blobs)
+    worker = _worker(blobs)
     job = claims.claim(worker.worker_id, worker.config)
     assert job is not None
     with claims.Heartbeat(north.context, job.id, worker.worker_id, QueueConfig(heartbeat_secs=0.02)) as beat:
@@ -386,10 +411,10 @@ def test_the_heartbeat_stops_after_the_lease_is_lost(north: Tenant, dirs: Dirs) 
 
 
 def test_without_the_database_for_a_whole_lease_the_lease_is_presumed_lost(
-    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _submit(north, dirs)
-    worker = _worker(dirs)
+    _submit(north, blobs)
+    worker = _worker(blobs)
     job = claims.claim(worker.worker_id, worker.config)
     assert job is not None
     beat = claims.Heartbeat(north.context, job.id, worker.worker_id, QueueConfig(lease_secs=0.2, heartbeat_secs=0.1))
@@ -404,10 +429,10 @@ def test_without_the_database_for_a_whole_lease_the_lease_is_presumed_lost(
 
 
 def test_an_unrecorded_failure_is_recorded_when_the_database_is_back(
-    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    job_id = _submit(north, dirs)
-    worker = _worker(dirs, FakeManager(fail=RuntimeError("boom")))
+    job_id = _submit(north, blobs)
+    worker = _worker(blobs, FakeManager(fail=RuntimeError("boom")))
     real = Worker.record_failure
     calls = {"n": 0}
 
@@ -426,10 +451,10 @@ def test_an_unrecorded_failure_is_recorded_when_the_database_is_back(
     assert "retry_scheduled" in _kinds(north, job_id)
 
 
-def test_the_model_is_released_after_idle_time(north: Tenant, dirs: Dirs) -> None:
+def test_the_model_is_released_after_idle_time(north: Tenant, blobs: BlobStore) -> None:
     manager = FakeManager()
     manager.loaded = "whisper-small"
-    worker = _worker(dirs, manager, idle_unload_secs=0.01)
+    worker = _worker(blobs, manager, idle_unload_secs=0.01)
     worker.last_work = 0
     worker.round(threading.Event())
     assert manager.released == 1
@@ -437,8 +462,8 @@ def test_the_model_is_released_after_idle_time(north: Tenant, dirs: Dirs) -> Non
     assert row["models"] == []
 
 
-def test_the_loop_waits_when_the_database_is_unreachable(dirs: Dirs, db, monkeypatch: pytest.MonkeyPatch) -> None:
-    worker = _worker(dirs, reconnect_delay=0.01)
+def test_the_loop_waits_when_the_database_is_unreachable(blobs: BlobStore, db, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = _worker(blobs, reconnect_delay=0.01)
     stop = threading.Event()
     attempts = {"n": 0}
 
@@ -462,11 +487,11 @@ def _run_round(worker: Worker, shutdown: threading.Event) -> threading.Thread:
     return thread
 
 
-def test_a_lost_lease_stops_the_job_at_its_next_safe_point(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
+def test_a_lost_lease_stops_the_job_at_its_next_safe_point(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
     hold = threading.Event()
     manager = FakeManager(hold_load=hold)
-    worker = _worker(dirs, manager)
+    worker = _worker(blobs, manager)
     round_ = _run_round(worker, threading.Event())
     assert manager.loading.wait(5)
     _recover_by_sweep()  # handed on while the model loads
@@ -480,11 +505,11 @@ def test_a_lost_lease_stops_the_job_at_its_next_safe_point(north: Tenant, dirs: 
     assert _table(transcripts) == []
 
 
-def test_a_result_after_a_lost_lease_is_dropped(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
+def test_a_result_after_a_lost_lease_is_dropped(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
     hold = threading.Event()
     manager = FakeManager(hold_transcribe=hold)
-    worker = _worker(dirs, manager)
+    worker = _worker(blobs, manager)
     round_ = _run_round(worker, threading.Event())
     assert manager.transcribing.wait(5)
     _recover_by_sweep()
@@ -493,14 +518,14 @@ def test_a_result_after_a_lost_lease_is_dropped(north: Tenant, dirs: Dirs) -> No
     hold.set()
     round_.join(5)
     assert _job(north, job_id).claimed_by == other.claimed_by
-    assert _table(transcripts) == [] and not any(dirs.transcripts.rglob("*.json"))
+    assert _table(transcripts) == [] and _keys(blobs, "transcripts") == []
 
 
-def test_shutdown_lets_a_job_finish_within_the_grace_period(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
+def test_shutdown_lets_a_job_finish_within_the_grace_period(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
     hold = threading.Event()
     manager = FakeManager(hold_transcribe=hold)
-    worker = _worker(dirs, manager)
+    worker = _worker(blobs, manager)
     shutdown = threading.Event()
     round_ = _run_round(worker, shutdown)
     assert manager.transcribing.wait(5)
@@ -512,12 +537,12 @@ def test_shutdown_lets_a_job_finish_within_the_grace_period(north: Tenant, dirs:
     assert (job.status, job.handbacks, worker.abandoned) == ("succeeded", 0, False)
 
 
-def test_shutdown_hands_back_a_job_that_does_not_finish_in_time(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs, max_attempts=1)
+def test_shutdown_hands_back_a_job_that_does_not_finish_in_time(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs, max_attempts=1)
     hold = threading.Event()
     manager = FakeManager(hold_transcribe=hold)
     config = QueueConfig(heartbeat_secs=0.05, lease_secs=30, poll_secs=0.01, shutdown_grace_secs=0.3)
-    worker = _worker(dirs, manager, config=config)
+    worker = _worker(blobs, manager, config=config)
     shutdown = threading.Event()
     round_ = _run_round(worker, shutdown)
     assert manager.transcribing.wait(5)
@@ -532,11 +557,11 @@ def test_shutdown_hands_back_a_job_that_does_not_finish_in_time(north: Tenant, d
     assert _job(north, job_id).status == "queued" and _table(transcripts) == []
 
 
-def test_shutdown_during_the_model_load_hands_back_before_transcribing(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
+def test_shutdown_during_the_model_load_hands_back_before_transcribing(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
     hold = threading.Event()
     manager = FakeManager(hold_load=hold)
-    worker = _worker(dirs, manager)
+    worker = _worker(blobs, manager)
     shutdown = threading.Event()
     round_ = _run_round(worker, shutdown)
     assert manager.loading.wait(5)
@@ -549,20 +574,20 @@ def test_shutdown_during_the_model_load_hands_back_before_transcribing(north: Te
     assert (job.status, job.attempts, job.handbacks) == ("queued", 0, 1)
 
 
-def test_after_shutdown_nothing_is_claimed(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
+def test_after_shutdown_nothing_is_claimed(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
     shutdown = threading.Event()
     shutdown.set()
-    assert _worker(dirs).round(shutdown) is False
+    assert _worker(blobs).round(shutdown) is False
     assert _job(north, job_id).status == "queued"
 
 
-def test_two_workers_never_run_the_same_job(north: Tenant, south: Tenant, dirs: Dirs) -> None:
+def test_two_workers_never_run_the_same_job(north: Tenant, south: Tenant, blobs: BlobStore) -> None:
     ids = [
-        _submit(north if i % 2 else south, dirs, {"model": "whisper-small", "retention": {"source": "keep"}})
+        _submit(north if i % 2 else south, blobs, {"model": "whisper-small", "retention": {"source": "keep"}})
         for i in range(8)
     ]
-    pair = [_worker(dirs), _worker(dirs)]
+    pair = [_worker(blobs), _worker(blobs)]
     stop = threading.Event()
 
     def loop(worker: Worker) -> None:
@@ -583,10 +608,10 @@ def test_two_workers_never_run_the_same_job(north: Tenant, south: Tenant, dirs: 
     assert len(_table(transcripts)) == 8
 
 
-def test_a_lease_without_a_successful_beat_counts_as_lost(north: Tenant, dirs: Dirs) -> None:
+def test_a_lease_without_a_successful_beat_counts_as_lost(north: Tenant, blobs: BlobStore) -> None:
     """Also while a beat hangs: the supervisor's check does not wait for the beat."""
-    _submit(north, dirs)
-    worker = _worker(dirs)
+    _submit(north, blobs)
+    worker = _worker(blobs)
     job = claims.claim(worker.worker_id, worker.config)
     assert job is not None
     beat = claims.Heartbeat(north.context, job.id, worker.worker_id, QueueConfig(lease_secs=0.2, heartbeat_secs=0.1))
@@ -621,12 +646,14 @@ def _held_finish(monkeypatch: pytest.MonkeyPatch, hold: threading.Event, started
     monkeypatch.setattr(transcribe_job, "_write_transcript", slow_write)
 
 
-def test_a_finishing_job_gets_the_finish_grace(north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch) -> None:
-    job_id = _submit(north, dirs)
+def test_a_finishing_job_gets_the_finish_grace(
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = _submit(north, blobs)
     hold, finishing = threading.Event(), threading.Event()
     _held_finish(monkeypatch, hold, finishing)
     config = QueueConfig(heartbeat_secs=0.05, poll_secs=0.01, shutdown_grace_secs=0.2, finish_grace_secs=5)
-    worker = _worker(dirs, config=config)
+    worker = _worker(blobs, config=config)
     shutdown = threading.Event()
     round_ = _run_round(worker, shutdown)
     assert finishing.wait(5)
@@ -637,12 +664,12 @@ def test_a_finishing_job_gets_the_finish_grace(north: Tenant, dirs: Dirs, monkey
     assert (_job(north, job_id).status, worker.abandoned) == ("succeeded", False)
 
 
-def test_the_finish_grace_is_bounded(north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch) -> None:
-    job_id = _submit(north, dirs)
+def test_the_finish_grace_is_bounded(north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    job_id = _submit(north, blobs)
     hold, finishing = threading.Event(), threading.Event()
     _held_finish(monkeypatch, hold, finishing)
     config = QueueConfig(heartbeat_secs=0.05, poll_secs=0.01, shutdown_grace_secs=0.1, finish_grace_secs=0.3)
-    worker = _worker(dirs, config=config)
+    worker = _worker(blobs, config=config)
     shutdown = threading.Event()
     round_ = _run_round(worker, shutdown)
     assert finishing.wait(5)
@@ -655,11 +682,11 @@ def test_the_finish_grace_is_bounded(north: Tenant, dirs: Dirs, monkeypatch: pyt
     assert _table(transcripts) == []
 
 
-def test_a_second_signal_hands_back_at_once(north: Tenant, dirs: Dirs) -> None:
-    job_id = _submit(north, dirs)
+def test_a_second_signal_hands_back_at_once(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
     hold = threading.Event()
     manager = FakeManager(hold_transcribe=hold)
-    worker = _worker(dirs, manager)  # 5 s grace
+    worker = _worker(blobs, manager)  # 5 s grace
     shutdown = threading.Event()
     round_ = _run_round(worker, shutdown)
     assert manager.transcribing.wait(5)
@@ -673,12 +700,12 @@ def test_a_second_signal_hands_back_at_once(north: Tenant, dirs: Dirs) -> None:
 
 
 def test_a_lost_lease_after_the_transcription_writes_nothing(
-    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    job_id = _submit(north, dirs)
+    job_id = _submit(north, blobs)
     hold = threading.Event()
     manager = FakeManager(hold_transcribe=hold)
-    worker = _worker(dirs, manager)
+    worker = _worker(blobs, manager)
     written: list[object] = []
     monkeypatch.setattr(transcribe_job, "_write_transcript", lambda *a, **k: written.append(a))
     round_ = _run_round(worker, threading.Event())
@@ -691,10 +718,10 @@ def test_a_lost_lease_after_the_transcription_writes_nothing(
 
 
 def test_a_failure_that_cannot_be_recorded_hands_the_job_back(
-    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    job_id = _submit(north, dirs)
-    worker = _worker(dirs, FakeManager(fail=RuntimeError("boom")))
+    job_id = _submit(north, blobs)
+    worker = _worker(blobs, FakeManager(fail=RuntimeError("boom")))
 
     def broken(self, job, error):
         raise RuntimeError("check constraint violated")
@@ -707,10 +734,10 @@ def test_a_failure_that_cannot_be_recorded_hands_the_job_back(
 
 
 def test_a_pending_failure_is_written_or_handed_back_at_exit(
-    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ids = [_submit(north, dirs) for _ in range(2)]
-    worker = _worker(dirs)
+    ids = [_submit(north, blobs) for _ in range(2)]
+    worker = _worker(blobs)
     first = claims.claim(worker.worker_id, worker.config)
     assert first is not None
     worker.unrecorded = (first, RuntimeError("boom"))

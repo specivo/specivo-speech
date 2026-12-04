@@ -27,6 +27,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from specivo_speech.blob.base import BlobStore
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue import claims, failures
 from specivo_speech.queue.config import QueueConfig
@@ -42,7 +43,7 @@ from specivo_speech.workers.supervisor import (
     StopSignal,
     supervise,
 )
-from specivo_speech.workers.transcribe_job import Dirs, LostClaim, process
+from specivo_speech.workers.transcribe_job import LostClaim, process
 
 log = logging.getLogger("daemon.worker")
 
@@ -53,7 +54,7 @@ _MAX_RECONNECT_DELAY = 30.0
 class Worker:
     worker_id: uuid.UUID
     manager: Any
-    dirs: Dirs
+    blobs: BlobStore
     config: QueueConfig = field(default_factory=QueueConfig)
     waiter: Waiter = field(default_factory=PollingWaiter)
     idle_unload_secs: float = 0
@@ -116,7 +117,7 @@ class Worker:
     def work_on(self, job: JobRow, shutdown: threading.Event | None = None) -> None:
         log.info("Processing job %s (tenant %s, pool %s)", job.id, job.tenant_id, job.pool)
         shutdown = shutdown or threading.Event()
-        thread = JobThread(lambda stop: process(job, self.manager, self.worker_id, self.dirs, stop), f"job-{job.id}")
+        thread = JobThread(lambda stop: process(job, self.manager, self.worker_id, self.blobs, stop), f"job-{job.id}")
         grace = Grace(self.config.shutdown_grace_secs, self.config.finish_grace_secs)
         with claims.Heartbeat(TenantContext(job.tenant_id), job.id, self.worker_id, self.config) as beat:
             thread.start()

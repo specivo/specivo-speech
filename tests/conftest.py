@@ -30,7 +30,7 @@ def _ignore_dotenv() -> None:
     """
     for cls in (
         _settings_module.DatabaseSettings,
-        _settings_module.DataDirSettings,
+        _settings_module.BlobSettings,
         _settings_module.ProxySettings,
         _settings_module.JobSettings,
         _settings_module.Settings,
@@ -94,8 +94,7 @@ def get_test_settings(data_dir: Path | None = None) -> Settings:
         POSTGRES_USER="transcribe",
         POSTGRES_PASSWORD="devpassword",
         POSTGRES_DB="transcribe",
-        UPLOADS_DIR=str(base / "uploads"),
-        TRANSCRIPTS_DIR=str(base / "transcripts"),
+        BLOB_LOCAL_DIR=str(base / "blobs"),
     )
 
 
@@ -232,3 +231,78 @@ async def upload_file(
     resp = await client.post("/api/v1/files/upload", data=data, files=files, headers=headers or auth_headers())
     assert resp.status_code == 201, resp.text
     return resp.json()
+
+
+# --- blob stores ----------------------------------------------------------------------------
+
+# The S3-compatible test server of deploy/test/compose.yml (service test-s3).
+TEST_S3_ENDPOINT = os.environ.get("TEST_S3_ENDPOINT", "http://127.0.0.1:9455")
+TEST_S3_ACCESS_KEY = "speech-test"
+TEST_S3_SECRET_KEY = "speech-test-secret-not-for-production"
+TEST_S3_BUCKET = "speech-test"
+# The smallest part S3 allows, so multipart uploads are exercised with little data.
+TEST_S3_PART_SIZE = 5 * 1024 * 1024
+
+
+@pytest.fixture(scope="session")
+def s3_client():
+    """A client of the test server, with the test bucket created. Fails (never skips)
+    when the server is down: deselect with -m "not s3" on purpose."""
+    from botocore.exceptions import ClientError, EndpointConnectionError
+
+    from specivo_speech.blob.s3 import S3Config, make_client
+
+    client = make_client(
+        S3Config(
+            bucket=TEST_S3_BUCKET,
+            endpoint_url=TEST_S3_ENDPOINT,
+            access_key_id=TEST_S3_ACCESS_KEY,
+            secret_access_key=TEST_S3_SECRET_KEY,
+            max_attempts=1,
+        )
+    )
+    import time
+
+    deadline = time.monotonic() + 15  # the container may have just started
+    while True:
+        try:
+            client.create_bucket(Bucket=TEST_S3_BUCKET)
+            return client
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
+                return client
+            raise
+        except EndpointConnectionError as exc:
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"S3 test server not reachable at {TEST_S3_ENDPOINT}: run `make test-db-up`"
+                ) from exc
+            time.sleep(0.5)
+
+
+def make_s3_store(s3_client, scratch_dir: Path | None = None):
+    """An S3 store on the test bucket under a key prefix of its own (tests never see
+    each other's blobs)."""
+    from specivo_speech.blob.s3 import S3BlobStore, S3Config
+
+    config = S3Config(
+        bucket=TEST_S3_BUCKET,
+        endpoint_url=TEST_S3_ENDPOINT,
+        access_key_id=TEST_S3_ACCESS_KEY,
+        secret_access_key=TEST_S3_SECRET_KEY,
+        key_prefix=f"run-{uuid.uuid4().hex}/",
+        part_size=TEST_S3_PART_SIZE,
+    )
+    return S3BlobStore(config, scratch_dir=scratch_dir, client=s3_client)
+
+
+@pytest.fixture(params=["local", pytest.param("s3", marks=pytest.mark.s3)])
+def blob_store(request: pytest.FixtureRequest, tmp_path: Path):
+    """Each blob store implementation in turn: a directory, and the S3 test server."""
+    from specivo_speech.blob.local import LocalBlobStore
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    if request.param == "local":
+        return LocalBlobStore(tmp_path / "blobs", scratch_dir=scratch)
+    return make_s3_store(request.getfixturevalue("s3_client"), scratch_dir=scratch)

@@ -6,19 +6,20 @@ in the path is the transcription job's id. Replaced by the ``/v1`` API.
 
 from __future__ import annotations
 
-import json
 import uuid
-from typing import Annotated
+from collections.abc import AsyncIterator
+from typing import Annotated, BinaryIO
 
-import aiofiles
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from specivo_speech.api import legacy_files
 from specivo_speech.api.auth import Principal, require_read_batch
+from specivo_speech.api.blobs import Blobs, blob_io
 from specivo_speech.api.schemas import FileResponse, FileUploadResponse, JobEventResponse
-from specivo_speech.api.storage import TooLarge
+from specivo_speech.blob.base import CHUNK, TooLarge
 from specivo_speech.core.settings import Settings, get_settings
 
 router = APIRouter(prefix="/files", tags=["files"])
@@ -48,6 +49,7 @@ class UploadFields(BaseModel):
 async def upload_file(
     principal: Caller,
     settings: AppSettings,
+    blobs: Blobs,
     fields: Annotated[UploadFields, Form()],
 ) -> FileUploadResponse:
     """Upload media and queue its transcription. ``queue_name`` is kept as the job's ``client_ref``.
@@ -70,7 +72,7 @@ async def upload_file(
         recording_datetime=fields.recording_datetime,
     )
     try:
-        return await legacy_files.upload(principal, file, form, settings)
+        return await legacy_files.upload(principal, file, form, settings, blobs)
     except TooLarge as exc:
         raise _too_large(settings) from exc
     except legacy_files.InvalidRequest as exc:
@@ -111,38 +113,35 @@ async def retry_file(file_id: uuid.UUID, principal: Caller) -> FileResponse:
 async def get_transcript(
     file_id: uuid.UUID,
     principal: Caller,
-    settings: AppSettings,
+    blobs: Blobs,
     format: str = Query(default="json", pattern="^(json|md)$"),
     words: bool = Query(default=True, description="Include word timings (JSON only)"),
 ) -> Response:
-    found, path = await legacy_files.transcript_path(principal.tenant, file_id, settings)
-    if not found:
-        raise _not_found()
-    if path is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transcript not yet available")
     try:
-        async with aiofiles.open(path, "rb") as f:
-            content = await f.read()
-    except FileNotFoundError as exc:
+        body = await legacy_files.transcript(principal.tenant, file_id, blobs, format, words)
+    except legacy_files.NoTranscriptYet as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transcript not yet available") from exc
+    except legacy_files.TranscriptMissing as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transcript file missing") from exc
-    name = f"{file_id}"
-    if format == "md":
-        from specivo_speech.transcript.builder import json_to_markdown
-
-        return Response(
-            content=json_to_markdown(json.loads(content)).encode("utf-8"),
-            media_type="text/markdown; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{name}.md"'},
+    if body is None:
+        raise _not_found()
+    headers = {"Content-Disposition": f'attachment; filename="{file_id}.{body.extension}"'}
+    if body.stream is not None:
+        if body.size is not None:
+            headers["Content-Length"] = str(body.size)
+        # Closed after the response, also when the client goes away early.
+        return StreamingResponse(
+            _chunks(body.stream),
+            media_type=body.media_type,
+            headers=headers,
+            background=BackgroundTask(body.stream.close),
         )
-    if not words:
-        from specivo_speech.transcript.builder import without_words
+    return Response(content=body.content, media_type=body.media_type, headers=headers)
 
-        content = json.dumps(without_words(json.loads(content)), ensure_ascii=False).encode("utf-8")
-    return Response(
-        content=content,
-        media_type="application/json",
-        headers={"Content-Disposition": f'attachment; filename="{name}.json"'},
-    )
+
+async def _chunks(stream: BinaryIO) -> AsyncIterator[bytes]:
+    while chunk := await blob_io(stream.read, CHUNK):
+        yield chunk
 
 
 @router.get("/{file_id}/logs", response_model=list[JobEventResponse])
@@ -155,7 +154,7 @@ async def get_file_logs(file_id: uuid.UUID, principal: Caller) -> list[JobEventR
 
 
 @router.delete("/{file_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_file(file_id: uuid.UUID, principal: Caller, settings: AppSettings) -> Response:
-    if not await legacy_files.delete(principal.tenant, file_id, settings):
+async def delete_file(file_id: uuid.UUID, principal: Caller, blobs: Blobs) -> Response:
+    if not await legacy_files.delete(principal.tenant, file_id, blobs):
         raise _not_found()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

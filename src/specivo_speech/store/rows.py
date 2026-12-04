@@ -144,3 +144,12 @@ class WorkerRow:
     current_job_id: uuid.UUID | None
     started_at: datetime
     heartbeat_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class BlobRef:
+    """A row that names a stored blob: what the blob sweep checks against the store."""
+
+    tenant_id: uuid.UUID
+    id: uuid.UUID
+    blob_key: str

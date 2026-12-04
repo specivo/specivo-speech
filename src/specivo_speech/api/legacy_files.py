@@ -7,23 +7,24 @@ found", the same as an unknown id. The ``/v1`` API replaces this module.
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from fastapi import UploadFile
 from sqlalchemy import Connection
 
 from specivo_speech.api.auth import Principal
+from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.schemas import FileResponse, FileUploadResponse, JobError, JobEventResponse
-from specivo_speech.api.storage import write_upload
+from specivo_speech.blob import keys as blob_keys
+from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.registry import model_registry as reg
-from specivo_speech.store import blob_keys
 from specivo_speech.store.engine import abegin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, tenants, transcripts
 from specivo_speech.store.rows import FileRow, JobRow, TranscriptRow
@@ -45,6 +46,14 @@ class UploadForm:
 
 class InvalidRequest(ValueError):
     """The resolved model, language and diarization cannot run (HTTP 422)."""
+
+
+class NoTranscriptYet(Exception):
+    """The job has no transcript (yet)."""
+
+
+class TranscriptMissing(Exception):
+    """The transcript's row exists, its blob does not."""
 
 
 class NotFailed(Exception):
@@ -106,21 +115,20 @@ def _submit(
 
 
 async def upload(
-    principal: Principal, upload_file: UploadFile, form: UploadForm, settings: Settings
+    principal: Principal, upload_file: UploadFile, form: UploadForm, settings: Settings, store: BlobStore
 ) -> FileUploadResponse:
     """Store the upload (content first, rows second), then queue its transcription.
 
-    Raises ``InvalidRequest`` when the resolved request cannot run.
+    The content streams into the blob store in a blob I/O thread, with its size limit
+    (``blob.base.TooLarge``, 413) and checksum; the store leaves nothing behind on an
+    error. Raises ``InvalidRequest`` when the resolved request cannot run.
     """
     tenant = principal.tenant
+    blobs = store.for_tenant(tenant)
     file_id = new_id()
     key = blob_keys.file_content(tenant, file_id)
-    target = blob_keys.local_path(settings.uploads_dir, key)
-    try:
-        blob = await write_upload(upload_file, target, settings.max_upload_bytes)
-    except BaseException:
-        _remove_blob(settings.uploads_dir, key)  # the empty files/<id>/ directory
-        raise
+    # Starlette spooled the upload (memory, then a temporary file) and rewound it.
+    blob = await blob_io(blobs.put, key, upload_file.file, max_bytes=settings.max_upload_bytes)
     try:
         async with abegin(tenant) as conn:
             job = await conn.run_sync(
@@ -142,7 +150,7 @@ async def upload(
             # The rows may exist: keep the content they would point to.
             log.warning("Upload %s: the connection broke while committing; content kept", file_id)
         else:
-            _remove_blob(settings.uploads_dir, key)
+            await blob_io(_remove_blob, blobs, key)
         raise
     return FileUploadResponse(
         file_id=job.id,
@@ -233,13 +241,58 @@ def _transcript(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> t
     return True, transcripts.get(conn, tenant, uuid.UUID(transcript_id))
 
 
-async def transcript_path(tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -> tuple[bool, Path | None]:
-    """(job exists, path of its transcript file or None when there is none yet)."""
+@dataclass(frozen=True)
+class TranscriptBody:
+    """A transcript ready to send: ``stream`` (the stored JSON as it is; close it) or
+    ``content`` (rendered)."""
+
+    media_type: str
+    extension: str
+    content: bytes = b""
+    stream: BinaryIO | None = None
+    size: int | None = None  # of the stream, when the store knows it
+
+
+_JSON = "application/json"
+
+
+async def transcript(
+    tenant: TenantContext, job_id: uuid.UUID, store: BlobStore, fmt: str, words: bool
+) -> TranscriptBody | None:
+    """The job's transcript as JSON (``words=False`` drops word timings) or Markdown.
+
+    None when the job is unknown; ``NoTranscriptYet`` or ``TranscriptMissing`` otherwise.
+    Reading, parsing and rendering run in a blob I/O thread.
+    """
     async with abegin(tenant) as conn:
         found, row = await conn.run_sync(_transcript, tenant, job_id)
+    if not found:
+        return None
     if row is None:
-        return found, None
-    return True, blob_keys.local_path(settings.transcripts_dir, row.blob_key)
+        raise NoTranscriptYet
+    blobs = store.for_tenant(tenant)
+    try:
+        if fmt == "json" and words:
+            return await blob_io(_open, blobs, row.blob_key)
+        return await blob_io(_render, blobs, row.blob_key, fmt, words)
+    except BlobNotFound as exc:
+        raise TranscriptMissing from exc
+
+
+def _open(blobs: TenantBlobs, key: str) -> TranscriptBody:
+    info = blobs.stat(key)
+    if info is None:
+        raise BlobNotFound(key)
+    return TranscriptBody(_JSON, "json", stream=blobs.open(key), size=info.size)
+
+
+def _render(blobs: TenantBlobs, key: str, fmt: str, words: bool) -> TranscriptBody:
+    from specivo_speech.transcript.builder import json_to_markdown, without_words
+
+    document = json.loads(blobs.read_bytes(key))
+    if fmt == "md":
+        return TranscriptBody("text/markdown; charset=utf-8", "md", json_to_markdown(document).encode("utf-8"))
+    return TranscriptBody(_JSON, "json", json.dumps(without_words(document), ensure_ascii=False).encode("utf-8"))
 
 
 async def events(tenant: TenantContext, job_id: uuid.UUID) -> list[JobEventResponse] | None:
@@ -263,23 +316,23 @@ def _delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> tuple
     return (file.blob_key if file else None), (transcript.blob_key if transcript else None)
 
 
-async def delete(tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -> bool:
+async def delete(tenant: TenantContext, job_id: uuid.UUID, store: BlobStore) -> bool:
     """Delete the job, its events, transcript and input file; then their blobs."""
     async with abegin(tenant) as conn:
         keys = await conn.run_sync(_delete, tenant, job_id)
     if keys is None:
         return False
-    file_key, transcript_key = keys
-    if file_key:
-        _remove_blob(settings.uploads_dir, file_key)
-    if transcript_key:
-        _remove_blob(settings.transcripts_dir, transcript_key)
+    blobs = store.for_tenant(tenant)
+    for key in keys:
+        if key:
+            await blob_io(_remove_blob, blobs, key)
     return True
 
 
-def _remove_blob(root: str, key: str) -> None:
-    """Best effort: the rows are gone already; a blob left behind is only logged."""
+def _remove_blob(blobs: TenantBlobs, key: str) -> None:
+    """Best effort: the rows are gone already; a blob left behind is logged, and the
+    blob sweep removes it later."""
     try:
-        blob_keys.remove_local(root, key)
-    except OSError as exc:
-        log.warning("Could not remove blob %s: %s", key, exc)
+        blobs.delete(key)
+    except Exception as exc:
+        log.warning("Could not remove a blob of tenant %s: %s", blobs.tenant.tenant_id, str(exc).strip()[:200])

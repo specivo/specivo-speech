@@ -43,7 +43,6 @@ server = [
     "python-multipart==0.0.19",
     "psutil==6.1.1",
     "httpx==0.28.1",
-    "aiofiles==24.1.0",
 ]
 
 # --------------------------------------------------------------------------
@@ -113,6 +112,15 @@ dev = [
 ]
 
 # --------------------------------------------------------------------------
+# S3-compatible blob store (BLOB_STORE=s3). Optional: boto3 and botocore are large and
+# only needed when blobs live in object storage. Every image installs it, so switching
+# the store is a setting, not a rebuild. Only `specivo_speech.blob` imports it.
+# --------------------------------------------------------------------------
+s3 = [
+    "boto3==1.44.18",
+]
+
+# --------------------------------------------------------------------------
 # uv tooling configuration
 # --------------------------------------------------------------------------
 [tool.uv]
@@ -176,6 +184,10 @@ packages = ["src/specivo_speech"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# `s3`: needs the S3-compatible test server (deploy/test/compose.yml, started by
+# `make test-db-up` and `make test`). Without it these tests fail; deselect them on
+# purpose with -m "not s3".
+markers = ["s3: runs against the S3-compatible test server"]
 asyncio_default_fixture_loop_scope = "function"
 
 # --------------------------------------------------------------------------
@@ -231,7 +243,7 @@ include = ["src", "tests"]
 # --------------------------------------------------------------------------
 [tool.importlinter]
 root_package = "specivo_speech"
-include_external_packages = false
+include_external_packages = true
 
 [[tool.importlinter.contracts]]
 name = "transcript imports nothing from store or api"
@@ -279,6 +291,7 @@ type = "forbidden"
 source_modules = ["specivo_speech.store"]
 forbidden_modules = [
     "specivo_speech.api",
+    "specivo_speech.blob",
     "specivo_speech.queue",
     "specivo_speech.registry",
     "specivo_speech.engines",
@@ -295,6 +308,7 @@ type = "forbidden"
 source_modules = ["specivo_speech.core"]
 forbidden_modules = [
     "specivo_speech.api",
+    "specivo_speech.blob",
     "specivo_speech.store",
     "specivo_speech.queue",
     "specivo_speech.registry",
@@ -305,3 +319,39 @@ forbidden_modules = [
     "specivo_speech.workers",
     "specivo_speech.cli",
 ]
+
+[[tool.importlinter.contracts]]
+name = "blob imports only core and store"
+type = "forbidden"
+source_modules = ["specivo_speech.blob"]
+forbidden_modules = [
+    "specivo_speech.api",
+    "specivo_speech.queue",
+    "specivo_speech.registry",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.transcript",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "only blob talks to object storage (boto3)"
+type = "forbidden"
+source_modules = [
+    "specivo_speech.api",
+    "specivo_speech.cli",
+    "specivo_speech.core",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.queue",
+    "specivo_speech.realtime",
+    "specivo_speech.registry",
+    "specivo_speech.store",
+    "specivo_speech.transcript",
+    "specivo_speech.workers",
+]
+forbidden_modules = ["boto3", "botocore", "s3transfer"]
+# Through the blob store is the way: only direct imports are refused.
+allow_indirect_imports = true

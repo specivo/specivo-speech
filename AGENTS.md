@@ -11,7 +11,8 @@ Self-hosted speech-to-text HTTP service: batch transcription of audio and video 
 
 `src/specivo_speech/`: `api/` (FastAPI app, routers, Pydantic schemas), `core/` (settings,
 key helpers, ids, `TenantContext`, errors), `store/` (tables, engines, repositories,
-tenant guard, Alembic migrations), `queue/` (claims, leases, heartbeats, hand-back,
+tenant guard, Alembic migrations), `blob/` (the blob store: key layout, local directory,
+S3, orphan sweep), `queue/` (claims, leases, heartbeats, hand-back,
 lease recovery, failures and backoff, wake-ups),
 `registry/` (model registry, weight fetch), `engines/` (GigaAM, WhisperX, model manager),
 `media/`, `transcript/`, `realtime/`, `workers/` (batch daemon), `cli/`. Tests in
@@ -57,6 +58,25 @@ Rules:
   watched by `workers/supervisor.py`; it checks `stop.check()` before each slow step.
   Never index lease or heartbeat columns; sweeps find expired leases through
   `ix_jobs_running`.
+- **Blobs:** uploads and transcripts live in the blob store (`blob/`), never in paths
+  the code builds. `blob/keys.py` is the only place keys are made (`t/<tenant_id>/...`,
+  ids only, never a client file name). The interface is synchronous; the API calls it
+  only through `api.blobs.blob_io` (a thread pool of its own, `BLOB_IO_THREADS`; also
+  for parsing or rendering a stored transcript), never on the event loop or in the
+  default pool. Upload requests pass `api/upload_limits.py` (size before the body is
+  read, `MAX_CONCURRENT_UPLOADS`). The API and the workers use
+  `store.for_tenant(tenant)`, which refuses keys of another tenant; only the sweep
+  lists across tenants. A blob is stored before its row is committed; the row is the
+  truth, and the sweep (`blob/sweep.py`, a daemon thread of its own, never in the lease
+  recovery loop; one daemon per interval by an advisory lock; bounded in items and
+  time) deletes blobs without a row after `BLOB_ORPHAN_GRACE_SECS`. A worker that needs
+  a file for ffmpeg or an engine uses `materialise(key, stop.check)`: a copy for S3 in
+  the daemon's own `<SCRATCH_DIR>/<worker id>/`, removed on every way out of the
+  block; a daemon killed meanwhile leaves it, and the next daemon start removes the
+  directories of workers that no longer run (`blob/scratch.py`). Only
+  `blob/local.py` touches blob files on disk and only `blob/s3.py` imports boto3 (the
+  optional extra `s3`, installed in every image). Both stores pass the same contract
+  tests (`tests/test_blob_contract.py`).
 - **Migrations:** Alembic, revisions in `store/alembic/versions/`, run by `specivo-speech
   migrate` (`--status`, `--to REV`) or at process start (`MIGRATE_ON_START`, advisory
   lock; with it off, start-up refuses an old schema and needs no DDL rights). A
@@ -73,7 +93,8 @@ Rules:
   `transcript` imports nothing from `store` or `api`; `engines` import only `core` and
   `registry`; `api` never imports an engine; `store` imports only `core`; `api`,
   `realtime`, `workers` and `cli` never import `store.tables` (repositories only);
-  `queue` imports no worker, engine or api module;
+  `queue` imports no worker, engine or api module; `blob` imports only `core` and
+  `store`; nothing but `blob` imports boto3 or botocore;
   `core` imports nothing else of the package.
 
 ## Build and test
@@ -82,11 +103,11 @@ Python 3.13 (`.python-version`; 3.14 is blocked by WhisperX and GigaAM pins), `u
 PostgreSQL 19 (`SPECIVO_SPEECH_PG_IMAGE` overrides the image of the test and dev stacks).
 
 ```
-make install                  # .venv with server, daemon-cpu and dev extras
+make install                  # .venv with server, s3, daemon-cpu and dev extras
 make lint                     # ruff check, ruff format --check, ty check, lint-imports
 make format                   # ruff --fix and ruff format
-make test-db-up               # test PostgreSQL on localhost:5455 (tmpfs, project specivo-speech-test)
-make test                     # the whole suite; ARGS="tests/test_x.py" for a part
+make test-db-up               # test PostgreSQL :5455 and S3 server :9455 (tmpfs, project specivo-speech-test)
+make test                     # the whole suite (starts the S3 server); ARGS="tests/test_x.py" for a part
 make test-db-down
 make dev-up / dev-down        # dev stack (project specivo-speech-dev); PROFILES="--profile realtime --profile daemon"
 make dev-key [NAME=..]        # a new admin + operator key of tenant "dev" (created when missing); keys only via `specivo-speech keys`
@@ -109,12 +130,15 @@ make sbom [TARGET=..] [IMAGE=..]  # CycloneDX SBOM of a local image
   listed in `per-file-ignores`. Remove an entry when its module is rewritten; never add
   one for new code.
 - One test run at a time on a machine; stop the test database when done.
+- Tests marked `s3` run against the S3-compatible test server (Versity S3 Gateway in
+  `deploy/test/compose.yml`). They fail, not skip, when it is down; deselect them on
+  purpose with `-m "not s3"`.
 - Docker: one `Dockerfile` with targets `api`, `cpu`, `cuda`; compose examples in
   `deploy/` (`local`, `cpu-server`, `gpu-vm`, `test`). No weights at build time, no
   tokens as build arguments.
 
 Ports on a development machine: dev API 8037, dev realtime 8038, dev PostgreSQL 5454,
-test PostgreSQL 5455. Containers listen on 8000.
+test PostgreSQL 5455, test S3 server 9455. Containers listen on 8000.
 
 ## Contributing
 
