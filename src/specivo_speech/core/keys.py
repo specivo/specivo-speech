@@ -12,7 +12,7 @@ Scopes of a tenant's key (``--scopes``):
 ``batch``      everything ``read`` allows, plus uploads and changes
 ``admin``      everything of its own tenant
 
-``operator`` is the deployment's scope, not a tenant's: GET /admin/status (workers,
+``operator`` is the deployment's scope, not a tenant's: GET /v1/admin/status (workers,
 job counts of every tenant, GPU, disk). It is granted only by ``keys create
 --operator``, never by ``--scopes``, and ``admin`` does not imply it.
 """

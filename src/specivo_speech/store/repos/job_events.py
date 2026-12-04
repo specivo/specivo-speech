@@ -31,3 +31,16 @@ def list_for_job(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, lim
         .limit(limit)
     )
     return all_rows(conn, stmt, JobEventRow)
+
+
+@tenant_scoped
+def page_for_job(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, after_id: int | None, limit: int
+) -> list[JobEventRow]:
+    """The job's events after ``after_id``, oldest first (a history reads forward)."""
+    stmt = select(job_events.c.id, job_events.c.job_id, job_events.c.at, job_events.c.kind, job_events.c.data).where(
+        job_events.c.tenant_id == tenant.tenant_id, job_events.c.job_id == job_id
+    )
+    if after_id is not None:
+        stmt = stmt.where(job_events.c.id > after_id)
+    return all_rows(conn, stmt.order_by(job_events.c.id).limit(limit), JobEventRow)

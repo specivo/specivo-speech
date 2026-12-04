@@ -28,7 +28,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from specivo_speech.api.auth import KEY_CHECKS, authenticate
+from specivo_speech.api.auth import KEY_CHECKS, Restriction, authenticate, check_restrictions
 from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
 from specivo_speech.realtime import audio
 from specivo_speech.realtime.service import (
@@ -343,6 +343,11 @@ async def _authorize(request: Request) -> None:
     principal = await authenticate(token)
     if principal is None:
         raise RecognizeError(401, "unauthorized", "invalid or missing API key", {"WWW-Authenticate": "Bearer"})
+    restriction = check_restrictions(principal, request.client.host if request.client else None, request.headers)
+    if restriction is Restriction.ADDRESS:
+        raise RecognizeError(403, "address_not_allowed", "this key cannot be used from this address")
+    if restriction is Restriction.RATE_LIMITS:
+        raise RecognizeError(403, "forbidden", "this key has rate limits, which this release cannot enforce")
     if not principal.allows("recognize"):
         raise RecognizeError(403, "forbidden", "API key lacks scope 'recognize'")
     request.state.principal = principal

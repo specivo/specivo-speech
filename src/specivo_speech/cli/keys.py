@@ -4,13 +4,14 @@
     specivo-speech tenants list
     specivo-speech tenants suspend NAME      # keys stop working, queued jobs wait
     specivo-speech tenants activate NAME
+    specivo-speech tenants set NAME --max-priority 7   # quotas; "default" removes one
 
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize [--create-tenant]
     specivo-speech keys create --tenant ops --name status --operator [--create-tenant]
     specivo-speech keys list [--tenant NAME]
     specivo-speech keys revoke PREFIX [--tenant NAME]
 
-``--operator`` makes a key of the deployment's operator (``GET /admin/status``: every
+``--operator`` makes a key of the deployment's operator (``GET /v1/admin/status``: every
 tenant's job counts, the workers, the host). Give it to whoever runs the service, never
 to a tenant; keep it in a tenant of its own.
 
@@ -28,6 +29,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from specivo_speech.core import keys as keygen
+from specivo_speech.core import quotas
 
 _STORE_HINT = "Store this key now; it is not shown again."
 
@@ -39,6 +41,13 @@ def tenants_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--default-language", default=None, help="language code used when a job names none")
     sub.add_parser("list", help="list tenants")
+    p = sub.add_parser("set", help="set a tenant's quotas")
+    p.add_argument("name")
+    p.add_argument(
+        "--max-priority",
+        required=True,
+        help=f"highest job priority the tenant may ask for, 0 to 9, or 'default' ({quotas.DEFAULT_MAX_PRIORITY})",
+    )
     for cmd, text in (
         ("suspend", "stop every key of a tenant; its queued jobs wait (not claimed) until it is activated"),
         ("activate", "let a suspended tenant's keys work and its queued jobs run"),
@@ -58,7 +67,7 @@ def keys_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--operator",
         action="store_true",
-        help="the deployment operator's scope (GET /admin/status over all tenants); never for a tenant's own key",
+        help="the deployment operator's scope (GET /v1/admin/status over all tenants); never for a tenant's own key",
     )
     p.add_argument("--expires-in-days", type=int, default=None, help="the key stops working after this many days")
     p.add_argument("--create-tenant", action="store_true", help="create the tenant when it does not exist")
@@ -96,12 +105,27 @@ def tenants_main(argv: list[str] | None = None) -> int:
             print(row.id)
         elif args.cmd == "list":
             for row in tenants.list_all(conn):
-                print(f"{row.name:24} {row.status:10} {row.id}")
+                print(f"{row.name:24} {row.status:10} max_priority={quotas.max_priority(row.quotas)} {row.id}")
+        elif args.cmd == "set":
+            return _set_quotas(conn, args)
         else:
             row = tenants.get_by_name(conn, args.name)
             if row is None:
                 return _fail(f"no tenant named {args.name!r}")
             tenants.set_status(conn, row.id, "active" if args.cmd == "activate" else "suspended")
+    return 0
+
+
+def _set_quotas(conn: Any, args: argparse.Namespace) -> int:
+    from specivo_speech.store.repos import tenants
+
+    raw = args.max_priority.strip().lower()
+    if raw != "default" and not (raw.isdigit() and int(raw) in quotas.PRIORITY_RANGE):
+        return _fail("--max-priority must be 0 to 9 or 'default'")
+    row = tenants.get_by_name(conn, args.name)
+    if row is None:
+        return _fail(f"no tenant named {args.name!r}")
+    tenants.set_quota(conn, row.id, quotas.MAX_PRIORITY, None if raw == "default" else int(raw))
     return 0
 
 

@@ -23,7 +23,7 @@ from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
-from sqlalchemy import Connection, Engine, create_engine
+from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
@@ -63,6 +63,9 @@ def make_sync_engine(settings: DatabaseSettings | None = None, **options: Any) -
     settings = settings or load_database_settings()
     options.setdefault("pool_pre_ping", True)
     options.setdefault("connect_args", dict(CONNECT_ARGS))
+    # Statement parameters (client references, metadata, file names) never reach an
+    # exception message or a log line.
+    options.setdefault("hide_parameters", True)
     engine = create_engine(settings.database_url, **options)
     for hook in _hooks:
         hook(engine)
@@ -74,6 +77,9 @@ def make_async_engine(settings: DatabaseSettings | None = None, **options: Any) 
     settings = settings or load_database_settings()
     options.setdefault("pool_pre_ping", True)
     options.setdefault("connect_args", dict(CONNECT_ARGS))
+    # Statement parameters (client references, metadata, file names) never reach an
+    # exception message or a log line.
+    options.setdefault("hide_parameters", True)
     engine = create_async_engine(settings.database_url, **options)
     for hook in _hooks:
         hook(engine.sync_engine)
@@ -164,3 +170,9 @@ def commit_outcome_unknown(exc: BaseException) -> bool:
     of deleting it: an orphaned blob is harmless, a row without its blob is not.
     """
     return isinstance(exc, DBAPIError) and exc.connection_invalidated
+
+
+async def ping() -> None:
+    """One round trip to the database (readiness); raises when it does not answer."""
+    async with async_engine().connect() as conn:
+        await conn.execute(text("SELECT 1"))

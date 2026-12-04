@@ -250,15 +250,46 @@ class Settings(ProxySettings, BlobSettings, JobSettings, DatabaseSettings):
     model_config = _COMMON
 
     max_upload_bytes: int = Field(default=2 * 1024 * 1024 * 1024, alias="MAX_UPLOAD_BYTES")  # 2 GB
+
+    def tenant_upload_slots(self) -> int:
+        """Uploads one tenant may have in progress at once."""
+        return self.max_concurrent_uploads_per_tenant or max(1, self.max_concurrent_uploads // 2)
+
     # Uploads received at once: one more is answered 503 with Retry-After before its
     # body is read. Threads for blob store calls (uploads, transcript reads, deletes),
     # apart from the default thread pool that short calls use.
     max_concurrent_uploads: int = Field(default=8, ge=1, le=1000, alias="MAX_CONCURRENT_UPLOADS")
+    # Uploads one tenant may have in progress at once (per API process); 0: half of
+    # MAX_CONCURRENT_UPLOADS, at least 1. One more gets 503 `busy` with Retry-After.
+    max_concurrent_uploads_per_tenant: int = Field(default=0, ge=0, le=1000, alias="MAX_CONCURRENT_UPLOADS_PER_TENANT")
+    # A slow upload holds a slot: after UPLOAD_RATE_GRACE_SECS its body must have arrived
+    # at UPLOAD_MIN_BYTES_PER_SEC on average, else 408 `request_timeout` and the
+    # connection is closed. 0 turns the check off.
+    upload_min_bytes_per_sec: int = Field(default=16 * 1024, ge=0, alias="UPLOAD_MIN_BYTES_PER_SEC")
+    upload_rate_grace_secs: float = Field(default=30.0, gt=0, le=3600, alias="UPLOAD_RATE_GRACE_SECS")
     blob_io_threads: int = Field(default=16, ge=1, le=256, alias="BLOB_IO_THREADS")
     # Apply pending schema migrations at start (store.migrate). Turn off when a
     # deployment runs `specivo-speech migrate` as a separate step: the process then
     # refuses to start while the database is not at the current schema.
     migrate_on_start: bool = Field(default=True, alias="MIGRATE_ON_START")
+    # /v1/openapi.json without a key (there is no HTML API browser).
+    api_docs_enabled: bool = Field(default=True, alias="API_DOCS_ENABLED")
+    # How long an Idempotency-Key is remembered (24 hours), and the lock of a request
+    # still running: taken for IDEMPOTENCY_LOCK_SECS, renewed every
+    # IDEMPOTENCY_LOCK_RENEW_SECS while the request (an upload) runs. A lock that ran
+    # out (its request died) may be taken over by a retry.
+    idempotency_ttl_secs: int = Field(default=86400, ge=60, le=7 * 86400, alias="IDEMPOTENCY_TTL_SECS")
+    idempotency_lock_secs: int = Field(default=90, ge=10, le=3600, alias="IDEMPOTENCY_LOCK_SECS")
+    idempotency_lock_renew_secs: int = Field(default=30, ge=1, le=1800, alias="IDEMPOTENCY_LOCK_RENEW_SECS")
+    # Rows a filtered list reads at most per page; a page may come back short (even
+    # empty) with a next_cursor when its filters match few of them.
+    list_scan_budget: int = Field(default=1000, ge=200, le=100_000, alias="LIST_SCAN_BUDGET")
+
+    @model_validator(mode="after")
+    def _lock_renewed_in_time(self) -> Settings:
+        if self.idempotency_lock_renew_secs * 2 > self.idempotency_lock_secs:
+            raise ValueError("IDEMPOTENCY_LOCK_RENEW_SECS must be at most half of IDEMPOTENCY_LOCK_SECS")
+        return self
 
 
 @lru_cache

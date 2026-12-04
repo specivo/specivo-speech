@@ -174,9 +174,11 @@ class BlobStore(ABC):
         and started before ``older_than``; returns how many."""
         return self._sweep_incomplete(older_than, limit)
 
-    def presign_get(self, key: str, ttl_secs: int) -> str | None:
+    def presign_get(self, key: str, ttl_secs: int, download_name: str = "download") -> str | None:
         """A URL that reads the blob without credentials for ``ttl_secs`` (at most
-        ``MAX_PRESIGN_SECS``), or None when the store cannot make one (local)."""
+        ``MAX_PRESIGN_SECS``), or None when the store cannot make one (local). The URL's
+        response is an attachment named ``download_name`` (plain ASCII, made by the
+        caller, never a client's file name), typed ``application/octet-stream``."""
         keys.validate(key)
         return None
 
@@ -257,8 +259,8 @@ class TenantBlobs:
     def delete(self, key: str) -> None:
         self.store.delete(self._own(key))
 
-    def presign_get(self, key: str, ttl_secs: int) -> str | None:
-        return self.store.presign_get(self._own(key), ttl_secs)
+    def presign_get(self, key: str, ttl_secs: int, download_name: str = "download") -> str | None:
+        return self.store.presign_get(self._own(key), ttl_secs, download_name)
 
     def materialise(self, key: str, check: Callable[[], object] | None = None) -> AbstractContextManager[Path]:
         return self.store.materialise(self._own(key), check)

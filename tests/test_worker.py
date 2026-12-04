@@ -25,6 +25,7 @@ from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, job_events, jobs, workers
 from specivo_speech.store.tables import outbox_events, transcripts, usage_records
 from specivo_speech.store.tables import workers as workers_table
+from specivo_speech.transcript.v1 import Transcript
 from specivo_speech.workers import transcribe_job
 from specivo_speech.workers.daemon import Worker
 from tests.conftest import Tenant
@@ -108,11 +109,25 @@ def _worker(blobs: BlobStore, manager: FakeManager | None = None, **kw) -> Worke
     return Worker(worker_id=worker_id, manager=manager or FakeManager(), blobs=blobs, config=config, **kw)
 
 
+def _request(retention: str = "delete_on_success", language: str = "th", **settings: object) -> dict:
+    """A job's request as the API stores it (every default resolved)."""
+    return {
+        "transcription": {
+            "language": language,
+            "models": {"recognition": "whisper-small"},
+            "word_timings": "preferred",
+            "diarization": {"mode": "off"},
+            "retention": {"source": retention},
+            **settings,
+        }
+    }
+
+
 def _submit(tenant: Tenant, blobs: BlobStore, request: dict | None = None, max_attempts: int = 3) -> uuid.UUID:
     file_id = new_id()
     key = blob_keys.file_content(tenant.context, file_id)
     blobs.put_bytes(key, b"spoken words")
-    req = {"model": "whisper-small", "language": "th", "no_diarize": True, "retention": {"source": "delete_on_success"}}
+    req = _request()
     with begin() as conn:
         files.create(conn, tenant.context, files.NewFile(id=file_id, blob_key=key, size=12, sha256="0" * 64))
         job = jobs.create(
@@ -149,6 +164,15 @@ def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
     (transcript,) = _table(transcripts)
     stored = json.loads(blobs.read_bytes(transcript["blob_key"]))
     assert stored["segments"][0]["text"] == "Good morning."
+    # the written document is a version 1 transcript, true to the run
+    document = Transcript.model_validate(stored)
+    assert (document.format, document.version, document.job_id) == ("speech-transcript", 1, job_id)
+    assert str(document.id) == str(transcript["id"]) and document.source.file_id == job.input_file_id
+    assert document.request["models"] == {"recognition": "whisper-small"}
+    assert document.segments[0].confidence is None  # never derived from log probabilities
+    assert document.segments[0].word_timings == "failed"  # text without word times from the engine
+    assert [s.stage for s in document.stages] == ["recognition", "alignment", "diarization"]
+    assert document.stages[2].reason == "not_requested" and document.speakers == []
     assert transcript["segment_count"] == 1 and transcript["duration_ms"] == 1500
     (usage,) = _table(usage_records)
     assert (usage["kind"], usage["audio_ms"], usage["model_id"]) == ("transcription", 1500, "whisper-small")
@@ -163,7 +187,7 @@ def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
 
 
 def test_the_source_stays_when_retention_says_keep(north: Tenant, blobs: BlobStore) -> None:
-    job_id = _submit(north, blobs, {"model": "whisper-small", "retention": {"source": "keep"}})
+    job_id = _submit(north, blobs, _request(retention="keep"))
     _worker(blobs).round(threading.Event())
     assert _job(north, job_id).status == "succeeded"
     assert len(_keys(blobs, "files")) == 1
@@ -220,6 +244,17 @@ def test_client_errors_have_codes_and_fixed_messages() -> None:
     assert failures.client_error(reg.ComboError("bad"))["code"] == "invalid_request"
     detail = failures.client_error(MemoryError("CUDA out of memory on host gpu-7"))
     assert detail == {"code": "transcription_failed", "message": "The transcription failed.", "retryable": True}
+
+
+def test_a_value_the_database_refuses_is_not_retried() -> None:
+    from sqlalchemy.exc import DataError
+
+    refused = DataError("INSERT ...", None, ValueError("NUL character"))
+    assert failures.client_error(refused) == {
+        "code": "transcription_failed",
+        "message": "The transcription failed.",
+        "retryable": False,
+    }
 
 
 def test_a_lost_claim_drops_the_result(north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -583,10 +618,7 @@ def test_after_shutdown_nothing_is_claimed(north: Tenant, blobs: BlobStore) -> N
 
 
 def test_two_workers_never_run_the_same_job(north: Tenant, south: Tenant, blobs: BlobStore) -> None:
-    ids = [
-        _submit(north if i % 2 else south, blobs, {"model": "whisper-small", "retention": {"source": "keep"}})
-        for i in range(8)
-    ]
+    ids = [_submit(north if i % 2 else south, blobs, _request(retention="keep")) for i in range(8)]
     pair = [_worker(blobs), _worker(blobs)]
     stop = threading.Event()
 
@@ -631,7 +663,9 @@ def test_the_supervisor_stops_the_job_when_the_lease_check_says_lost() -> None:
     thread = JobThread(job, "job-test")
     thread.start()
     lost_after = time.monotonic() + 0.3
-    ending = supervise(thread, lambda: time.monotonic() > lost_after, threading.Event(), Grace(5))
+    ending = supervise(
+        thread, lambda: LEASE_LOST if time.monotonic() > lost_after else None, threading.Event(), Grace(5)
+    )
     assert ending is Ending.FINISHED and thread.stop.reason == LEASE_LOST
 
 
@@ -754,3 +788,126 @@ def test_a_pending_failure_is_written_or_handed_back_at_exit(
     worker.finish_pending()
     job = _job(north, second.id)
     assert (job.status, job.attempts, job.handbacks, worker.unrecorded) == ("queued", 0, 1, None)
+
+
+# --- cancel -------------------------------------------------------------------------------
+
+
+def _cancel(tenant: Tenant, job_id: uuid.UUID) -> str:
+    with begin() as conn:
+        found = jobs.cancel(conn, tenant.context, job_id)
+    assert found is not None
+    return found[0]
+
+
+def _run_in_background(worker: Worker) -> threading.Thread:
+    thread = threading.Thread(target=worker.round, args=(threading.Event(),))
+    thread.start()
+    return thread
+
+
+def test_a_cancel_stops_a_running_job_at_its_next_safe_point(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs, _request(retention="keep"))
+    hold = threading.Event()
+    manager = FakeManager(hold_load=hold)
+    thread = _run_in_background(_worker(blobs, manager))
+    assert manager.loading.wait(5)
+    assert _cancel(north, job_id) == "requested"
+    time.sleep(0.2)  # a few beats: the worker learns of the cancel
+    hold.set()  # the load ends; the next safe point stops the job
+    thread.join(10)
+    job = _job(north, job_id)
+    assert (job.status, job.cancel_requested, job.claimed_by) == ("cancelled", True, None)
+    assert job.finished_at is not None and manager.transcriptions == 0
+    assert _kinds(north, job_id)[-1] == "cancelled"
+    assert [e["type"] for e in _table(outbox_events)] == ["job.cancelled"]
+    assert _table(transcripts) == []
+    assert len(_keys(blobs, "files")) == 1  # the input file is kept
+
+
+def test_a_cancel_that_comes_while_the_result_is_stored_lets_the_job_succeed(
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The documented race: past the transcription the job finishes; it ends ``succeeded``
+    with ``cancel_requested`` set."""
+    job_id = _submit(north, blobs, _request(retention="keep"))
+    real = transcribe_job._document
+
+    def slow_document(*args, **kwargs):
+        assert _cancel(north, job_id) == "requested"
+        time.sleep(0.2)  # beats see the cancel while the job is finishing
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(transcribe_job, "_document", slow_document)
+    _worker(blobs).round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, job.cancel_requested) == ("succeeded", True)
+    assert len(_table(transcripts)) == 1
+
+
+def test_a_transient_failure_of_a_job_whose_cancel_was_requested_ends_it(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    hold = threading.Event()
+    manager = FakeManager(fail=RuntimeError("device lost"), hold_transcribe=hold)
+    thread = _run_in_background(_worker(blobs, manager))
+    assert manager.transcribing.wait(5)
+    _cancel(north, job_id)
+    hold.set()
+    thread.join(10)
+    job = _job(north, job_id)
+    assert (job.status, job.attempts, job.error) == ("cancelled", 1, None)
+    assert _kinds(north, job_id)[-1] == "cancelled"
+    assert [e["type"] for e in _table(outbox_events)] == ["job.cancelled"]
+
+
+def test_a_shutdown_hand_back_of_a_job_whose_cancel_was_requested_ends_it(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    worker = _worker(blobs)
+    job = claims.claim(worker.worker_id, worker.config)
+    assert job is not None
+    _cancel(north, job_id)
+    assert claims.hand_back(job, worker.worker_id)
+    after = _job(north, job_id)
+    assert (after.status, after.handbacks, after.finished_at is not None) == ("cancelled", 1, True)
+    assert _kinds(north, job_id)[-2:] == ["handed_back", "cancelled"]
+
+
+def test_lease_recovery_of_a_job_whose_cancel_was_requested_ends_it(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    worker = _worker(blobs)
+    assert claims.claim(worker.worker_id, worker.config) is not None
+    _cancel(north, job_id)
+    _expire_all_leases()
+    recovery.recover_expired_leases(max_lease_losses=3)
+    job = _job(north, job_id)
+    assert (job.status, job.lease_losses) == ("cancelled", 1)
+    assert _kinds(north, job_id)[-1] == "cancelled"
+    assert [e["type"] for e in _table(outbox_events)] == ["job.cancelled"]
+
+
+def test_the_heartbeat_reports_a_requested_cancel(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    worker = _worker(blobs)
+    job = claims.claim(worker.worker_id, worker.config)
+    assert job is not None
+    beat = claims.Heartbeat(north.context, job.id, worker.worker_id, QueueConfig(lease_secs=900))
+    assert beat.beat() and beat.stop_reason() is None
+    _cancel(north, job_id)
+    assert beat.beat() and beat.stop_reason() == claims.CANCELLED
+
+
+def test_a_cancel_during_the_transcription_stores_nothing(north: Tenant, blobs: BlobStore) -> None:
+    """The transcription runs to its end; the job stops before its result is stored."""
+    job_id = _submit(north, blobs, _request(retention="keep"))
+    hold = threading.Event()
+    manager = FakeManager(hold_transcribe=hold)
+    thread = _run_in_background(_worker(blobs, manager))
+    assert manager.transcribing.wait(5)
+    _cancel(north, job_id)
+    time.sleep(0.2)  # a few beats: the worker learns of the cancel
+    hold.set()
+    thread.join(10)
+    job = _job(north, job_id)
+    assert (job.status, job.attempts) == ("cancelled", 0)
+    assert _table(transcripts) == [] and _keys(blobs, "transcripts") == []
+    assert _table(usage_records) == []

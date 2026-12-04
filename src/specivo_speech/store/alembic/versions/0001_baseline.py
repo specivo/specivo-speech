@@ -1,4 +1,5 @@
-"""Baseline: tenants, keys, files, jobs, events, transcripts, workers, usage, outbox.
+"""Baseline: tenants, keys, files, jobs, events, transcripts, workers, usage, outbox,
+idempotency keys.
 
 Revision ID: 0001_baseline
 Revises:
@@ -147,6 +148,13 @@ def _upgrade_files() -> None:
         postgresql_where=sa.text("derived_from_id IS NOT NULL"),
         sqlite_where=sa.text("derived_from_id IS NOT NULL"),
     )
+    op.create_index(
+        op.f("ix_files_tenant_id_client_ref_id"),
+        "files",
+        ["tenant_id", "client_ref", "id"],
+        postgresql_where=sa.text("client_ref IS NOT NULL"),
+        sqlite_where=sa.text("client_ref IS NOT NULL"),
+    )
 
 
 def _upgrade_jobs() -> None:
@@ -249,6 +257,20 @@ def _upgrade_jobs() -> None:
         ["tenant_id", "input_file_id"],
         postgresql_where=sa.text("input_file_id IS NOT NULL"),
         sqlite_where=sa.text("input_file_id IS NOT NULL"),
+    )
+    op.create_index(
+        op.f("ix_jobs_tenant_id_client_ref_id"),
+        "jobs",
+        ["tenant_id", "client_ref", "id"],
+        postgresql_where=sa.text("client_ref IS NOT NULL"),
+        sqlite_where=sa.text("client_ref IS NOT NULL"),
+    )
+    op.create_index(
+        op.f("ix_jobs_tenant_id_id_open"),
+        "jobs",
+        ["tenant_id", "id"],
+        postgresql_where=sa.text("status IN ('queued', 'running')"),
+        sqlite_where=sa.text("status IN ('queued', 'running')"),
     )
 
 
@@ -369,16 +391,51 @@ def _upgrade_operations() -> None:
     )
 
 
+def _upgrade_idempotency() -> None:
+    op.create_table(
+        "idempotency_keys",
+        _tenant_id(),
+        sa.Column("operation", sa.Text, nullable=False),
+        sa.Column("key", sa.Text, nullable=False),
+        sa.Column("request_hash", sa.Text, nullable=False),
+        sa.Column("state", sa.Text, nullable=False),
+        sa.Column("lock_token", UUID, nullable=True),
+        sa.Column("locked_until", TIMESTAMP, nullable=True),
+        sa.Column("resource_type", sa.Text, nullable=True),
+        sa.Column("resource_id", UUID, nullable=True),
+        sa.Column("response_status", sa.SmallInteger, nullable=True),
+        _now_column("created_at"),
+        sa.Column("expires_at", TIMESTAMP, nullable=False),
+        sa.PrimaryKeyConstraint("tenant_id", "operation", "key", name=op.f("pk_idempotency_keys")),
+        sa.CheckConstraint("state IN ('in_progress', 'completed')", name=op.f("ck_idempotency_keys_state")),
+        sa.CheckConstraint("length(operation) BETWEEN 1 AND 64", name=op.f("ck_idempotency_keys_operation_length")),
+        sa.CheckConstraint("length(key) BETWEEN 1 AND 200", name=op.f("ck_idempotency_keys_key_length")),
+        sa.CheckConstraint(
+            "state <> 'in_progress' OR (lock_token IS NOT NULL AND locked_until IS NOT NULL)",
+            name=op.f("ck_idempotency_keys_lock_while_in_progress"),
+        ),
+        sa.CheckConstraint(
+            "state <> 'completed' OR (resource_id IS NOT NULL AND resource_type IS NOT NULL "
+            "AND response_status IS NOT NULL)",
+            name=op.f("ck_idempotency_keys_resource_when_completed"),
+        ),
+        _tenant_fk("idempotency_keys"),
+    )
+    op.create_index(op.f("ix_idempotency_keys_expires_at"), "idempotency_keys", ["expires_at"])
+
+
 def upgrade() -> None:
     _upgrade_tenants_and_keys()
     _upgrade_files()
     _upgrade_jobs()
     _upgrade_job_children()
     _upgrade_operations()
+    _upgrade_idempotency()
 
 
 def downgrade() -> None:
     for table in (
+        "idempotency_keys",
         "outbox_events",
         "usage_records",
         "workers",

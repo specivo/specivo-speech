@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from sqlalchemy import Connection, insert, select, update
 
@@ -50,6 +51,19 @@ def set_status(conn: Connection, tenant_id: uuid.UUID, status: str) -> bool:
         .where(tenants.c.id == tenant_id, tenants.c.status.in_(_SETTABLE_STATUSES))
         .values(status=status, updated_at=utcnow())
     )
+    return changed(conn.execute(stmt))
+
+
+@cross_tenant
+def set_quota(conn: Connection, tenant_id: uuid.UUID, name: str, value: Any) -> bool:
+    """Set one quota (``core.quotas``) of a tenant; None removes it (its default applies)."""
+    row = get(conn, tenant_id)
+    if row is None or row.status == "deleted":
+        return False
+    quotas = {k: v for k, v in row.quotas.items() if k != name}
+    if value is not None:
+        quotas[name] = value
+    stmt = update(tenants).where(tenants.c.id == tenant_id).values(quotas=quotas, updated_at=utcnow())
     return changed(conn.execute(stmt))
 
 

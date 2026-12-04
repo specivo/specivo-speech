@@ -1,45 +1,25 @@
-"""The ``/api/v1/files`` routes over the jobs schema (a "file" is a transcription job)."""
+"""``/v1/files``: upload, read, list, download, delete."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 
+from specivo_speech.api.v1.errors import ApiError
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
-from specivo_speech.store.tables import files, job_events, jobs, outbox_events, transcripts, usage_records
+from specivo_speech.store.tables import files, idempotency_keys
 from tests import helpers
-from tests.conftest import auth_headers, other_headers, upload_file
-
-V2 = {
-    "v": 2,
-    "meta": {"file_id": "x", "original_name": "t.mp3", "word_timestamps": True, "punctuation": True},
-    "segments": [
-        {
-            "id": 0,
-            "start": 1.0,
-            "end": 2.5,
-            "text": "Good evening.",
-            "text_raw": "good evening",
-            "speaker": None,
-            "word_count": 2,
-            "words": [
-                {"w": "Good", "start": 1.0, "end": 1.4, "conf": None},
-                {"w": "evening.", "start": 1.6, "end": 2.5, "conf": None},
-            ],
-        }
-    ],
-}
-
-
-def _file_dirs(settings) -> list[Path]:
-    """The per-file directories (``t/<tenant>/files/<id>/``) of the local blob store."""
-    return list(Path(settings.blob_local_dir).glob("t/*/files/*"))
+from tests.conftest import auth_headers, other_headers
+from tests.v1 import CONTENT, create_job, error, field_codes, upload
 
 
 def _blob_files(settings) -> list[Path]:
@@ -55,132 +35,54 @@ def _rows(table, **where):
         return [dict(r) for r in conn.execute(stmt).mappings()]
 
 
-async def _get(client: AsyncClient, job_id: str, headers=None) -> dict:
-    resp = await client.get(f"/api/v1/files/{job_id}", headers=headers or auth_headers())
-    assert resp.status_code == 200, resp.text
-    return resp.json()
+async def _post(client: AsyncClient, content: bytes = CONTENT, **data: str):
+    return await client.post(
+        "/v1/files", data=data, files={"file": ("t.mp3", content, "audio/mpeg")}, headers=auth_headers()
+    )
 
 
 class TestUpload:
-    async def test_upload_queues_a_job_with_its_input_file(self, client: AsyncClient, test_settings) -> None:
-        result = await upload_file(client, "lessons", filename="lesson.mp3", content=b"spoken words")
-        assert result["status"] == "queued"
-        assert result["original_name"] == "lesson.mp3"
-        assert result["client_ref"] == "lessons"
-        assert result["file_size_bytes"] == len(b"spoken words")
-        (file_row,) = _rows(files, id=uuid.UUID(result["input_file_id"]))
-        assert file_row["status"] == "ready"
-        assert file_row["sha256"] == hashlib.sha256(b"spoken words").hexdigest()
-        assert file_row["blob_key"] == f"t/{file_row['tenant_id']}/files/{file_row['id']}/content"
-        assert helpers.store_of(test_settings).read_bytes(file_row["blob_key"]) == b"spoken words"
+    async def test_stores_the_content_and_answers_201_with_location(self, client: AsyncClient, test_settings) -> None:
+        resp = await _post(client, client_ref="lesson-1", metadata=json.dumps({"course": "a1"}))
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert resp.headers["location"] == f"/v1/files/{body['id']}"
+        assert (body["status"], body["role"], body["bytes"]) == ("ready", "source", len(CONTENT))
+        # the part's own file name is ignored: only the `filename` field is stored
+        assert (body["filename"], body["client_ref"], body["metadata"]) == (None, "lesson-1", {"course": "a1"})
+        assert body["sha256"] == hashlib.sha256(CONTENT).hexdigest()
+        assert body["expires_at"] is None and body["deleted_at"] is None
+        (row,) = _rows(files, id=uuid.UUID(body["id"]))
+        assert row["blob_key"] == f"t/{row['tenant_id']}/files/{row['id']}/content"
+        assert helpers.store_of(test_settings).read_bytes(row["blob_key"]) == CONTENT
 
-    async def test_defaults_are_resolved_at_submission(self, client: AsyncClient) -> None:
-        body = await _get(client, (await upload_file(client))["file_id"])
-        assert body["language"] == "auto"
-        assert body["quality"] == "best"
-        assert body["model"] == "whisper-large-v3"
-        assert body["no_diarize"] is False
-        assert body["max_attempts"] == 3
+    async def test_the_filename_part_wins(self, client: AsyncClient) -> None:
+        assert (await upload(client, part_name="x.mp3", filename="lesson.mp3"))["filename"] == "lesson.mp3"
 
-    async def test_the_tenants_default_language_applies(self, client: AsyncClient) -> None:
-        result = await upload_file(client, headers=other_headers())
-        assert (await _get(client, result["file_id"], other_headers()))["language"] == "th"
+    async def test_bad_metadata_names_the_form_field(self, client: AsyncClient, test_settings) -> None:
+        resp = await _post(client, metadata="{not json")
+        assert field_codes(resp) == [("form", "metadata", "invalid_json")]
+        assert _rows(files) == [] and _blob_files(test_settings) == []
 
-    async def test_form_fields_are_kept(self, client: AsyncClient) -> None:
-        result = await upload_file(
-            client, language="en", no_diarize="true", model="whisper-medium", diarize_method="none"
-        )
-        body = await _get(client, result["file_id"])
-        assert (body["language"], body["no_diarize"], body["model"], body["diarize_method"]) == (
-            "en",
-            True,
-            "whisper-medium",
-            "none",
-        )
+    async def test_an_unknown_form_field_is_refused(self, client: AsyncClient) -> None:
+        resp = await _post(client, language="en")
+        assert field_codes(resp) == [("form", "language", "unknown_field")]
 
-    async def test_quality_alias_selects_the_model(self, client: AsyncClient) -> None:
-        body = await _get(client, (await upload_file(client, quality="small"))["file_id"])
-        assert body["model"] == "whisper-small"
-
-    async def test_a_bad_model_combination_is_refused(self, client: AsyncClient) -> None:
+    async def test_without_the_file_part(self, client: AsyncClient) -> None:
         resp = await client.post(
-            "/api/v1/files/upload",
-            data={"model": "gigaam-v4-ctc", "language": "th"},
-            files={"file": ("t.mp3", b"x", "audio/mpeg")},
-            headers=auth_headers(),
+            "/v1/files", data={"client_ref": "x"}, files={"other": ("a", b"b")}, headers=auth_headers()
         )
-        assert resp.status_code == 422
-        assert _rows(jobs) == []
+        assert ("form", "file", "missing") in field_codes(resp)
 
-    async def _refused(self, client: AsyncClient, test_settings, headers=None, **data: str) -> str:
-        resp = await client.post(
-            "/api/v1/files/upload",
-            data=data,
-            files={"file": ("t.mp3", b"x", "audio/mpeg")},
-            headers=headers or auth_headers(),
-        )
-        assert resp.status_code == 422, resp.text
-        assert _rows(jobs) == _rows(files) == []
-        assert _file_dirs(test_settings) == []
-        return resp.json()["detail"]
-
-    async def test_the_tenants_default_language_is_checked_against_the_default_model(
-        self, client: AsyncClient, test_settings, monkeypatch
-    ) -> None:
-        """Tenant "south" defaults to Thai; a Russian-only default model cannot run it."""
-        monkeypatch.setattr(test_settings, "default_model", "gigaam-v4-ctc")
-        detail = await self._refused(client, test_settings, headers=other_headers())
-        assert "only supports language 'ru'" in detail
-        # the caller can still name a language the model supports
-        assert (await upload_file(client, headers=other_headers(), language="ru"))["status"] == "queued"
-
-    async def test_a_diarization_method_without_a_model_is_checked_against_the_default(
-        self, client: AsyncClient, test_settings, monkeypatch
-    ) -> None:
-        monkeypatch.setattr(test_settings, "default_model", "gigaam-v4-ctc")
-        detail = await self._refused(client, test_settings, diarize_method="pyannote")
-        assert "diarization 'pyannote'" in detail
-        monkeypatch.setattr(test_settings, "default_model", None)
-        assert (await upload_file(client, diarize_method="pyannote"))["status"] == "queued"
-
-    async def test_an_unknown_model_is_refused(self, client: AsyncClient, test_settings) -> None:
-        assert "unknown model" in await self._refused(client, test_settings, model="whisper-huge-v9")
-
-    async def test_a_model_that_is_not_enabled_is_refused(
-        self, client: AsyncClient, test_settings, monkeypatch
-    ) -> None:
-        monkeypatch.setattr(test_settings, "enabled_models", "whisper-small")
-        assert "not enabled" in await self._refused(client, test_settings, model="whisper-medium")
-        assert "not enabled" in await self._refused(client, test_settings)  # the default model
-        assert (await upload_file(client, model="whisper-small"))["status"] == "queued"
-
-    async def test_a_broken_connection_at_commit_keeps_the_content(
-        self, client: AsyncClient, test_settings, monkeypatch
-    ) -> None:
-        """Whether the rows committed is unknown: the content stays (a row may point to it)."""
-        from sqlalchemy.exc import DBAPIError
-
-        from specivo_speech.api import legacy_files
-
-        def broken(*args, **kwargs):
-            raise DBAPIError("COMMIT", {}, Exception("server closed the connection"), connection_invalidated=True)
-
-        monkeypatch.setattr(legacy_files, "_submit", broken)
-        with pytest.raises(DBAPIError):
-            await client.post(
-                "/api/v1/files/upload", files={"file": ("t.mp3", b"spoken", "audio/mpeg")}, headers=auth_headers()
-            )
-        assert [p.read_bytes() for p in _blob_files(test_settings)] == [b"spoken"]
+    async def test_json_is_unsupported_media(self, client: AsyncClient) -> None:
+        resp = await client.post("/v1/files", json={"file": "x"}, headers=auth_headers())
+        assert error(resp, 415)["code"] == "unsupported_media_type"
 
     async def test_too_large_leaves_nothing_behind(self, client: AsyncClient, test_settings, monkeypatch) -> None:
         monkeypatch.setattr(test_settings, "max_upload_bytes", 4)
-        resp = await client.post(
-            "/api/v1/files/upload", files={"file": ("t.mp3", b"too long", "audio/mpeg")}, headers=auth_headers()
-        )
-        assert resp.status_code == 413
-        assert _rows(files) == []
-        assert _blob_files(test_settings) == []
-        assert _file_dirs(test_settings) == []
+        resp = await _post(client, b"too long")
+        assert error(resp, 413)["code"] == "too_large"
+        assert _rows(files) == [] and _blob_files(test_settings) == []
 
     async def test_an_oversized_body_is_refused_before_it_is_parsed(
         self, client: AsyncClient, test_settings, monkeypatch
@@ -188,239 +90,273 @@ class TestUpload:
         from specivo_speech.api.upload_limits import MULTIPART_OVERHEAD
 
         monkeypatch.setattr(test_settings, "max_upload_bytes", 4)
-        resp = await client.post(
-            "/api/v1/files/upload",
-            files={"file": ("t.mp3", b"a" * (MULTIPART_OVERHEAD + 64), "audio/mpeg")},
-            headers=auth_headers(),
-        )
-        assert resp.status_code == 413
-        assert "Request body exceeds" in resp.json()["detail"]
+        resp = await _post(client, b"a" * (MULTIPART_OVERHEAD + 64))
+        assert error(resp, 413)["code"] == "too_large"
+        assert resp.headers["connection"] == "close"
+        assert resp.json()["request_id"] == resp.headers["x-request-id"]
         assert _rows(files) == [] and _blob_files(test_settings) == []
 
-    async def test_upload_records_a_created_event(self, client: AsyncClient) -> None:
-        result = await upload_file(client)
-        events = (await client.get(f"/api/v1/files/{result['file_id']}/logs", headers=auth_headers())).json()
-        assert [e["kind"] for e in events] == ["created"]
+    async def test_a_failed_insert_removes_the_content(self, client: AsyncClient, test_settings, monkeypatch) -> None:
+        from specivo_speech.api.v1.services import files as service
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("constraint")
+
+        monkeypatch.setattr(service._Create, "_insert", broken)
+        with pytest.raises(RuntimeError):
+            await _post(client)
+        assert _blob_files(test_settings) == []
+        assert _rows(idempotency_keys) == []
+
+    async def test_a_broken_connection_at_commit_keeps_the_content(
+        self, client: AsyncClient, test_settings, monkeypatch
+    ) -> None:
+        """Whether the row committed is unknown: the content stays (a row may point to it)."""
+        from sqlalchemy.exc import DBAPIError
+
+        from specivo_speech.api.v1.services import files as service
+
+        def broken(*args, **kwargs):
+            raise DBAPIError("COMMIT", {}, Exception("server closed the connection"), connection_invalidated=True)
+
+        monkeypatch.setattr(service._Create, "_insert", broken)
+        with pytest.raises(DBAPIError):
+            await _post(client, b"spoken")
+        assert [p.read_bytes() for p in _blob_files(test_settings)] == [b"spoken"]
 
 
-class TestTenantIsolation:
-    """Another tenant's job is "not found", exactly like an unknown id."""
+class TestRead:
+    async def test_get(self, client: AsyncClient) -> None:
+        file = await upload(client)
+        resp = await client.get(f"/v1/files/{file['id']}", headers=auth_headers())
+        assert (resp.status_code, resp.json()) == (200, file)
 
-    @pytest.mark.parametrize(
-        ("method", "suffix"),
-        [("get", ""), ("get", "/transcript"), ("get", "/logs"), ("post", "/retry"), ("delete", "")],
-    )
-    async def test_another_tenants_job_is_404(self, client: AsyncClient, method: str, suffix: str) -> None:
-        job_id = (await upload_file(client))["file_id"]
-        resp = await client.request(method, f"/api/v1/files/{job_id}{suffix}", headers=other_headers())
-        assert resp.status_code == 404
-        unknown = await client.request(method, f"/api/v1/files/{uuid.uuid4()}{suffix}", headers=other_headers())
-        assert unknown.json() == resp.json()
-        assert len(_rows(jobs)) == 1
+    async def test_unknown_and_malformed_ids(self, client: AsyncClient) -> None:
+        assert error(await client.get(f"/v1/files/{helpers.other_id()}", headers=auth_headers()), 404)["code"] == (
+            "not_found"
+        )
+        assert field_codes(await client.get("/v1/files/nope", headers=auth_headers())) == [
+            ("path", "file_id", "invalid_value")
+        ]
+
+    async def test_unknown_query_parameters_are_refused(self, client: AsyncClient) -> None:
+        file = await upload(client)
+        resp = await client.get(f"/v1/files/{file['id']}?expand=jobs", headers=auth_headers())
+        assert field_codes(resp) == [("query", "expand", "unknown_field")]
+
+    async def test_content_streams(self, client: AsyncClient) -> None:
+        file = await upload(client)
+        resp = await client.get(f"/v1/files/{file['id']}/content", headers=auth_headers())
+        assert resp.status_code == 200 and resp.content == CONTENT
+        assert resp.headers["content-type"] == "application/octet-stream"
+        assert "attachment" in resp.headers["content-disposition"]
+
+    async def test_content_redirect_on_a_local_store_streams(self, client: AsyncClient) -> None:
+        file = await upload(client)
+        resp = await client.get(f"/v1/files/{file['id']}/content?redirect=true", headers=auth_headers())
+        assert resp.status_code == 200 and resp.content == CONTENT
+
+    async def test_content_of_a_deleted_file(self, client: AsyncClient) -> None:
+        file = await upload(client)
+        assert (await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())).status_code == 204
+        resp = await client.get(f"/v1/files/{file['id']}/content", headers=auth_headers())
+        assert error(resp, 409)["code"] == "file_deleted"
 
 
-class TestTranscript:
-    async def test_not_yet_available(self, client: AsyncClient) -> None:
-        result = await upload_file(client)
-        resp = await client.get(f"/api/v1/files/{result['file_id']}/transcript", headers=auth_headers())
-        assert resp.status_code == 404
-        assert "not yet available" in resp.json()["detail"]
+class TestList:
+    async def test_newest_first_with_a_cursor(self, client: AsyncClient) -> None:
+        ids = [(await upload(client, client_ref=f"r{i}"))["id"] for i in range(5)]
+        first = (await client.get("/v1/files?limit=2", headers=auth_headers())).json()
+        assert [f["id"] for f in first["data"]] == ids[:-3:-1]
+        rest = (await client.get(f"/v1/files?limit=10&cursor={first['next_cursor']}", headers=auth_headers())).json()
+        assert [f["id"] for f in rest["data"]] == ids[2::-1] and rest["next_cursor"] is None
 
-    async def test_unknown_job(self, client: AsyncClient) -> None:
-        resp = await client.get(f"/api/v1/files/{uuid.uuid4()}/transcript", headers=auth_headers())
-        assert resp.status_code == 404
+    async def test_deleted_files_only_on_request(self, client: AsyncClient) -> None:
+        kept, gone = (await upload(client))["id"], (await upload(client))["id"]
+        await client.delete(f"/v1/files/{gone}", headers=auth_headers())
+        default = (await client.get("/v1/files", headers=auth_headers())).json()["data"]
+        assert [f["id"] for f in default] == [kept]
+        deleted = (await client.get("/v1/files?status=deleted", headers=auth_headers())).json()["data"]
+        assert [(f["id"], f["status"]) for f in deleted] == [(gone, "deleted")]
 
-    async def _done(self, client: AsyncClient, test_settings) -> str:
-        result = await upload_file(client)
-        helpers.succeed(helpers.claim(), helpers.store_of(test_settings), V2)
-        return result["file_id"]
+    async def test_by_client_ref(self, client: AsyncClient) -> None:
+        await upload(client, client_ref="a")
+        wanted = await upload(client, client_ref="b")
+        data = (await client.get("/v1/files?client_ref=b", headers=auth_headers())).json()["data"]
+        assert [f["id"] for f in data] == [wanted["id"]]
 
-    async def test_served_as_stored(self, client: AsyncClient, test_settings) -> None:
-        job_id = await self._done(client, test_settings)
-        resp = await client.get(f"/api/v1/files/{job_id}/transcript", headers=auth_headers())
-        assert resp.status_code == 200
-        assert "application/json" in resp.headers["content-type"]
-        assert int(resp.headers["content-length"]) == len(resp.content)
-        assert resp.json()["segments"][0]["words"][1]["w"] == "evening."
+    async def test_a_cursor_with_other_filters_is_refused(self, client: AsyncClient) -> None:
+        for _ in range(2):
+            await upload(client, client_ref="a")
+        cursor = (await client.get("/v1/files?limit=1&client_ref=a", headers=auth_headers())).json()["next_cursor"]
+        resp = await client.get(f"/v1/files?limit=1&client_ref=b&cursor={cursor}", headers=auth_headers())
+        assert error(resp, 400)["code"] == "bad_request"
 
-    async def test_words_false_omits_words(self, client: AsyncClient, test_settings) -> None:
-        job_id = await self._done(client, test_settings)
-        body = (await client.get(f"/api/v1/files/{job_id}/transcript?words=false", headers=auth_headers())).json()
-        assert "words" not in body["segments"][0]
-        assert body["segments"][0]["text_raw"] == "good evening"
-
-    async def test_markdown(self, client: AsyncClient, test_settings) -> None:
-        job_id = await self._done(client, test_settings)
-        resp = await client.get(f"/api/v1/files/{job_id}/transcript?format=md", headers=auth_headers())
-        assert resp.status_code == 200
-        assert "text/markdown" in resp.headers["content-type"]
-        assert "Good evening." in resp.text
-
-    async def test_a_finished_job_reports_its_transcript(self, client: AsyncClient, test_settings) -> None:
-        job_id = await self._done(client, test_settings)
-        body = await _get(client, job_id)
-        assert body["status"] == "succeeded"
-        (row,) = _rows(transcripts)
-        assert body["transcript_id"] == str(row["id"])
-        assert row["blob_key"] == f"t/{row['tenant_id']}/transcripts/{row['id']}.json"
-        assert len(_rows(usage_records)) == 1
-        assert [e["type"] for e in _rows(outbox_events)] == ["job.succeeded"]
+    async def test_unknown_query_parameters_are_refused(self, client: AsyncClient) -> None:
+        resp = await client.get("/v1/files?sort=asc", headers=auth_headers())
+        assert field_codes(resp) == [("query", "sort", "unknown_field")]
 
 
 class TestDelete:
-    async def test_delete_removes_rows_and_blobs(self, client: AsyncClient, test_settings) -> None:
-        job_id = (await upload_file(client))["file_id"]
-        helpers.succeed(helpers.claim(), helpers.store_of(test_settings), V2)
-        resp = await client.delete(f"/api/v1/files/{job_id}", headers=auth_headers())
-        assert resp.status_code == 204
-        assert (await client.get(f"/api/v1/files/{job_id}", headers=auth_headers())).status_code == 404
-        assert _rows(jobs) == _rows(files) == _rows(transcripts) == _rows(job_events) == []
+    async def test_marks_deleted_and_removes_the_content(self, client: AsyncClient, test_settings) -> None:
+        file = await upload(client)
+        assert (await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())).status_code == 204
+        body = (await client.get(f"/v1/files/{file['id']}", headers=auth_headers())).json()
+        assert body["status"] == "deleted" and body["deleted_at"] is not None
         assert _blob_files(test_settings) == []
-        assert _file_dirs(test_settings) == []  # no empty files/<id>/ left behind
+        # again: nothing left to do
+        assert (await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())).status_code == 204
 
-    async def test_unknown(self, client: AsyncClient) -> None:
-        assert (await client.delete(f"/api/v1/files/{uuid.uuid4()}", headers=auth_headers())).status_code == 404
+    async def test_a_file_a_queued_job_reads_is_in_use(self, client: AsyncClient) -> None:
+        job = await create_job(client)
+        resp = await client.delete(f"/v1/files/{job['input_file_id']}", headers=auth_headers())
+        assert error(resp, 409)["code"] == "file_in_use"
 
-
-class TestRetry:
-    async def test_a_failed_job_goes_back_to_the_queue(self, client: AsyncClient) -> None:
-        job_id = (await upload_file(client))["file_id"]
-        outcome = helpers.fail(helpers.claim())
-        assert outcome is not None and outcome.status == "failed"
-        resp = await client.post(f"/api/v1/files/{job_id}/retry", headers=auth_headers())
-        assert resp.status_code == 200
-        body = resp.json()
-        assert (body["status"], body["attempts"], body["error"]) == ("queued", 0, None)
-        kinds = [e["kind"] for e in (await client.get(f"/api/v1/files/{job_id}/logs", headers=auth_headers())).json()]
-        assert kinds[0] == "retried"
-
-    async def test_a_job_that_did_not_fail_is_a_conflict(self, client: AsyncClient) -> None:
-        job_id = (await upload_file(client))["file_id"]
-        resp = await client.post(f"/api/v1/files/{job_id}/retry", headers=auth_headers())
-        assert resp.status_code == 409
-        assert "queued" in resp.json()["detail"]
-
-    async def test_needs_the_batch_scope(self, client: AsyncClient, north) -> None:
-        from tests.conftest import store_key
-
-        job_id = (await upload_file(client))["file_id"]
-        store_key(north, "ssk_north-read-only-key-000000000001", ["read"], name="reader")
-        resp = await client.post(
-            f"/api/v1/files/{job_id}/retry", headers={"Authorization": "Bearer ssk_north-read-only-key-000000000001"}
-        )
-        assert resp.status_code == 403
-
-
-class TestBlobStore:
-    """The routes reach the blob store only from worker threads, on either store."""
-
-    async def test_a_missing_transcript_blob_is_404(self, client: AsyncClient, test_settings) -> None:
-        job_id = (await upload_file(client))["file_id"]
-        helpers.succeed(helpers.claim(), helpers.store_of(test_settings), V2)
-        (row,) = _rows(transcripts)
-        helpers.store_of(test_settings).delete(row["blob_key"])
-        for query in ("", "?format=md", "?words=false"):
-            resp = await client.get(f"/api/v1/files/{job_id}/transcript{query}", headers=auth_headers())
-            assert (resp.status_code, resp.json()["detail"]) == (404, "Transcript file missing")
-
-    async def test_a_failed_blob_delete_still_deletes_the_job(
-        self, client: AsyncClient, test_settings, monkeypatch, caplog
-    ) -> None:
+    async def test_a_failed_blob_delete_still_deletes_the_file(self, client: AsyncClient, monkeypatch, caplog) -> None:
         from specivo_speech.blob.local import LocalBlobStore
 
-        job_id = (await upload_file(client))["file_id"]
+        file = await upload(client)
 
         def broken(self, key):
             raise OSError("read-only file system")
 
         monkeypatch.setattr(LocalBlobStore, "_delete", broken)
         caplog.set_level("WARNING")
-        assert (await client.delete(f"/api/v1/files/{job_id}", headers=auth_headers())).status_code == 204
-        assert _rows(jobs) == _rows(files) == []
-        assert any("Could not remove a blob" in r.getMessage() for r in caplog.records)
+        assert (await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())).status_code == 204
+        assert (await client.get(f"/v1/files/{file['id']}", headers=auth_headers())).json()["status"] == "deleted"
+        assert any("Could not remove the content" in r.getMessage() for r in caplog.records)
 
-    async def test_blob_calls_run_off_the_event_loop(self, client: AsyncClient, test_settings) -> None:
-        import asyncio
 
-        from specivo_speech.api.blobs import get_blob_store
-        from specivo_speech.api.main import app
-        from specivo_speech.blob.local import LocalBlobStore
+def _in_thread(fn, *args):
+    """Run ``fn(conn, *args)`` in its own transaction on another thread; the future."""
+    pool = ThreadPoolExecutor(1)
 
-        calls: list[str] = []
+    def run():
+        with begin() as conn:
+            return fn(conn, *args)
 
-        class OffLoopStore(LocalBlobStore):
-            def _check(self, name: str) -> None:
-                with pytest.raises(RuntimeError):
-                    asyncio.get_running_loop()  # a worker thread has no running loop
-                calls.append(name)
+    future = pool.submit(run)
+    pool.shutdown(wait=False)
+    return future
 
-            def _put(self, key, source):
-                self._check("put")
-                return super()._put(key, source)
 
-            def _open(self, key):
-                self._check("open")
-                return super()._open(key)
+def _outcome(future):
+    try:
+        return future.result(timeout=10)
+    except ApiError as exc:
+        return exc.code
 
-            def _delete(self, key):
-                self._check("delete")
-                super()._delete(key)
 
-        store = OffLoopStore(test_settings.blob_local_dir)
-        app.dependency_overrides[get_blob_store] = lambda: store
-        job_id = (await upload_file(client))["file_id"]
-        await asyncio.to_thread(helpers.succeed, helpers.claim(), store, V2)  # the worker's part
-        for query in ("", "?format=md", "?words=false"):
-            resp = await client.get(f"/api/v1/files/{job_id}/transcript{query}", headers=auth_headers())
-            assert resp.status_code == 200
-        assert (await client.delete(f"/api/v1/files/{job_id}", headers=auth_headers())).status_code == 204
-        assert calls.count("put") == 2 and calls.count("open") >= 3 and calls.count("delete") == 2
+class TestDeleteRaces:
+    """A file delete and a job that reads the file, at the same time: the file row lock
+    (FOR UPDATE in the delete, FOR SHARE in the create and the retry) orders them."""
 
-    async def test_the_streamed_transcript_is_closed_after_the_response(
-        self, client: AsyncClient, test_settings
-    ) -> None:
-        import io
+    async def test_a_delete_waits_for_a_job_being_created_and_then_refuses(self, client: AsyncClient, north) -> None:
+        from specivo_speech.api.v1.services.files import _delete
+        from specivo_speech.store.repos import files as file_repo
+        from specivo_speech.store.repos import jobs as job_repo
 
-        from specivo_speech.api.blobs import get_blob_store
-        from specivo_speech.api.main import app
-        from specivo_speech.blob.local import LocalBlobStore
+        file_id = uuid.UUID((await upload(client))["id"])
+        with begin() as creating:
+            assert file_repo.get(creating, north.context, file_id, lock="share") is not None
+            deleting = _in_thread(_delete, north.context, file_id)
+            await asyncio.sleep(0.3)
+            assert not deleting.done()  # waits for the create's transaction
+            job_repo.create(
+                creating, north.context, job_repo.NewJob(id=uuid.uuid4(), request={}, input_file_id=file_id)
+            )
+        assert _outcome(deleting) == "file_in_use"
 
-        opened: list[io.BytesIO] = []
+    async def test_a_create_waits_for_a_delete_and_then_refuses(self, client: AsyncClient, north) -> None:
+        from specivo_speech.api.v1.services.files import readable
+        from specivo_speech.store.repos import files as file_repo
 
-        class TrackingStore(LocalBlobStore):
-            def _open(self, key):
-                with super()._open(key) as real:
-                    stream = io.BytesIO(real.read())
-                opened.append(stream)
-                return stream
+        file_id = uuid.UUID((await upload(client))["id"])
+        with begin() as deleting:
+            assert file_repo.get(deleting, north.context, file_id, lock="update") is not None
+            creating = _in_thread(lambda c: readable(file_repo.get(c, north.context, file_id, lock="share")))
+            await asyncio.sleep(0.3)
+            assert not creating.done()
+            file_repo.mark_deleted(deleting, north.context, file_id)
+        assert _outcome(creating) == "file_deleted"
 
-        store = TrackingStore(test_settings.blob_local_dir)
-        app.dependency_overrides[get_blob_store] = lambda: store
-        job_id = (await upload_file(client))["file_id"]
-        helpers.succeed(helpers.claim(), store, V2)
-        resp = await client.get(f"/api/v1/files/{job_id}/transcript", headers=auth_headers())
-        assert resp.status_code == 200
-        assert len(opened) == 1 and opened[0].closed
+    async def test_a_delete_waits_for_a_retry_and_then_refuses(self, client: AsyncClient, north) -> None:
+        from specivo_speech.api.v1.services.files import _delete
+        from specivo_speech.api.v1.services.jobs import _retry
+
+        job = await create_job(client)
+        helpers.fail(helpers.claim())
+        with begin() as retrying:
+            assert _retry(retrying, north.context, uuid.UUID(job["id"])).status == "queued"
+            deleting = _in_thread(_delete, north.context, uuid.UUID(job["input_file_id"]))
+            await asyncio.sleep(0.3)
+            assert not deleting.done()
+        assert _outcome(deleting) == "file_in_use"
+
+
+class TestContent:
+    async def test_the_blob_is_opened_only_when_the_body_is_sent(self, north, test_settings, client) -> None:
+        from specivo_speech.api.v1.services import files as service
+
+        file = await upload(client)
+        opened: list[str] = []
+        store = helpers.store_of(test_settings)
+        real_open = type(store.for_tenant(north.context)).open
+
+        def tracking(self, key):
+            opened.append(key)
+            return real_open(self, key)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(type(store.for_tenant(north.context)), "open", tracking)
+            content = await service.content(north.context, uuid.UUID(file["id"]), store, redirect=False)
+            assert opened == []
+            assert content.chunks is not None
+            assert b"".join([c async for c in content.chunks]) == CONTENT
+        assert len(opened) == 1
+
+
+class TestTenantIsolation:
+    """Another tenant's file is "not found", exactly like an unknown id."""
+
+    @pytest.mark.parametrize(("method", "suffix"), [("get", ""), ("get", "/content"), ("delete", "")])
+    async def test_another_tenants_file_is_404(self, client: AsyncClient, method: str, suffix: str) -> None:
+        file = await upload(client)
+        resp = await client.request(method, f"/v1/files/{file['id']}{suffix}", headers=other_headers())
+        assert error(resp, 404)["code"] == "not_found"
+
+    async def test_lists_are_per_tenant(self, client: AsyncClient) -> None:
+        await upload(client)
+        assert (await client.get("/v1/files", headers=other_headers())).json()["data"] == []
+
+    async def test_a_job_on_another_tenants_file_is_404(self, client: AsyncClient) -> None:
+        from tests.v1 import transcribe
+
+        file = await upload(client)
+        assert error(await transcribe(client, file["id"], headers=other_headers()), 404)["code"] == "not_found"
 
 
 @pytest.mark.s3
 class TestOnS3:
-    async def test_upload_transcribe_fetch_delete(self, client: AsyncClient, s3_client, tmp_path) -> None:
+    async def test_upload_download_redirect_delete(self, client: AsyncClient, s3_client, tmp_path) -> None:
+        import httpx
+
         from specivo_speech.api.blobs import get_blob_store
         from specivo_speech.api.main import app
         from tests.conftest import make_s3_store
 
         store = make_s3_store(s3_client, scratch_dir=tmp_path)
         app.dependency_overrides[get_blob_store] = lambda: store
-        result = await upload_file(client, content=b"spoken words")
-        (file_row,) = _rows(files)
-        assert store.read_bytes(file_row["blob_key"]) == b"spoken words"
-        helpers.succeed(helpers.claim(), store, V2)
-        resp = await client.get(f"/api/v1/files/{result['file_id']}/transcript", headers=auth_headers())
-        assert resp.json()["segments"][0]["text"] == "Good evening."
-        md = await client.get(f"/api/v1/files/{result['file_id']}/transcript?format=md", headers=auth_headers())
-        assert "Good evening." in md.text
-        assert (await client.delete(f"/api/v1/files/{result['file_id']}", headers=auth_headers())).status_code == 204
+        file = await upload(client)
+        (row,) = _rows(files)
+        assert store.read_bytes(row["blob_key"]) == CONTENT
+        streamed = await client.get(f"/v1/files/{file['id']}/content", headers=auth_headers())
+        assert streamed.content == CONTENT
+        redirect = await client.get(f"/v1/files/{file['id']}/content?redirect=true", headers=auth_headers())
+        assert redirect.status_code == 302
+        fetched = httpx.get(redirect.headers["location"])
+        assert fetched.content == CONTENT and "attachment" in fetched.headers["content-disposition"]
+        assert (await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())).status_code == 204
         assert list(store.list("")) == []
 
     async def test_too_large_leaves_nothing_in_the_bucket(
@@ -433,8 +369,5 @@ class TestOnS3:
         store = make_s3_store(s3_client, scratch_dir=tmp_path)
         app.dependency_overrides[get_blob_store] = lambda: store
         monkeypatch.setattr(test_settings, "max_upload_bytes", 4)
-        resp = await client.post(
-            "/api/v1/files/upload", files={"file": ("t.mp3", b"too long", "audio/mpeg")}, headers=auth_headers()
-        )
-        assert resp.status_code == 413
+        assert (await _post(client, b"too long")).status_code == 413
         assert list(store.list("")) == []

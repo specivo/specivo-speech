@@ -24,6 +24,8 @@ _KEY_COLUMNS = (
     api_keys.c.prefix,
     api_keys.c.scopes,
     api_keys.c.local_only,
+    api_keys.c.allowed_cidrs,
+    api_keys.c.rate_limits,
     api_keys.c.expires_at,
     api_keys.c.created_at,
     api_keys.c.last_used_at,

@@ -181,7 +181,7 @@ def test_api_options_default_to_the_settings() -> None:
         "host": "0.0.0.0",
         "port": 8000,
         "reload": False,
-        "access_log": True,
+        "access_log": False,
         "root_path": "/speech",
         "proxy_headers": False,
         "forwarded_allow_ips": "192.0.2.1",
@@ -206,8 +206,25 @@ def test_no_proxy_headers_flag_turns_them_off(parser) -> None:
 
 
 def test_api_flags_for_listening_and_logging() -> None:
-    options = cli.api_options(cli.api_parser().parse_args(["--port", "8100", "--no-access-log"]), _settings())
-    assert (options["port"], options["access_log"]) == (8100, False)
+    options = cli.api_options(cli.api_parser().parse_args(["--port", "8100", "--access-log"]), _settings())
+    assert (options["port"], options["access_log"]) == (8100, True)
+
+
+def test_the_access_log_drops_the_query_string() -> None:
+    import logging
+
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("192.0.2.7:5000", "GET", "/v1/jobs?client_ref=marker", "1.1", 200),
+        None,
+    )
+    assert cli._NoQueryString().filter(record)
+    assert "marker" not in record.getMessage()
+    assert "/v1/jobs" in record.getMessage()
 
 
 @pytest.fixture

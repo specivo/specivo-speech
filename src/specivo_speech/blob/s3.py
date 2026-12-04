@@ -172,12 +172,17 @@ class S3BlobStore(BlobStore):
             raise
         return BlobInfo(key=key, size=int(head["ContentLength"]), modified=head["LastModified"])
 
-    def presign_get(self, key: str, ttl_secs: int) -> str | None:
-        super().presign_get(key, ttl_secs)  # checks the key
+    def presign_get(self, key: str, ttl_secs: int, download_name: str = "download") -> str | None:
+        super().presign_get(key, ttl_secs, download_name)  # checks the key
         expires = max(1, min(int(ttl_secs), MAX_PRESIGN_SECS))
-        return self.client.generate_presigned_url(
-            "get_object", Params={"Bucket": self.bucket, "Key": self._k(key)}, ExpiresIn=expires
-        )
+        params = {
+            "Bucket": self.bucket,
+            "Key": self._k(key),
+            # The URL downloads, never renders: a browser opening it saves an opaque file.
+            "ResponseContentDisposition": f'attachment; filename="{download_name}"',
+            "ResponseContentType": "application/octet-stream",
+        }
+        return self.client.generate_presigned_url("get_object", Params=params, ExpiresIn=expires)
 
     # -- delete and list -----------------------------------------------------------
 

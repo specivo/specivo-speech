@@ -36,10 +36,13 @@ WORKER_CRASHED = {
 
 
 def is_retryable(exc: BaseException) -> bool:
+    """A database ``DataError`` (a value it refuses) fails the same way on every attempt."""
+    from sqlalchemy.exc import DataError
+
     from specivo_speech.core.errors import PermanentFileError
     from specivo_speech.registry import model_registry as reg
 
-    return not isinstance(exc, (PermanentFileError, reg.ComboError))
+    return not isinstance(exc, (PermanentFileError, reg.ComboError, DataError))
 
 
 def _known_failures() -> list[tuple[type[BaseException], str, str]]:
@@ -71,6 +74,16 @@ def job_failed(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, error
     )
 
 
+def job_cancelled(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, via: str) -> None:
+    """The event and outbox entry of a job that ended ``cancelled``; call in that transaction.
+
+    ``via`` says which step ended it: ``api`` (it was queued), ``worker`` (stopped at a
+    safe point), ``hand_back``, ``retry`` (a retry was due) or ``lease_lost``.
+    """
+    job_events.add(conn, tenant, job_id, "cancelled", {"via": via})
+    outbox.add(conn, tenant, event_type="job.cancelled", subject_id=job_id, payload={"job_id": str(job_id)})
+
+
 def record_failure(
     job: JobRow, exc: BaseException, worker_id: uuid.UUID, config: QueueConfig
 ) -> jobs.FailureOutcome | None:
@@ -85,11 +98,15 @@ def record_failure(
         if outcome.status == "queued":
             data = {"attempts": outcome.attempts, "delay_secs": outcome.delay_secs, "code": details["code"]}
             job_events.add(conn, tenant, job.id, "retry_scheduled", data)
+        elif outcome.status == "cancelled":
+            job_cancelled(conn, tenant, job.id, "retry")
         else:
             job_events.add(conn, tenant, job.id, "failed", {"attempts": outcome.attempts, "code": details["code"]})
             job_failed(conn, tenant, job.id, details)
     if outcome.status == "queued":
         log.warning("Job %s will be retried in %.0fs (attempt %d failed)", job.id, outcome.delay_secs, outcome.attempts)
+    elif outcome.status == "cancelled":
+        log.info("Job %s failed an attempt and is cancelled (a cancel was requested)", job.id)
     else:
         log.warning("Job %s failed for good after %d attempts (%s)", job.id, outcome.attempts, details["code"])
     return outcome

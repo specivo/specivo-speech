@@ -46,6 +46,8 @@ class KeyRow:
     prefix: str
     scopes: list[str]
     local_only: bool
+    allowed_cidrs: list[str] | None
+    rate_limits: dict[str, Any] | None
     expires_at: datetime | None
     created_at: datetime
     last_used_at: datetime | None
@@ -77,6 +79,8 @@ class FileRow:
     sha256: str | None
     filename: str | None
     client_ref: str | None
+    metadata: dict[str, Any] | None
+    expires_at: datetime | None
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
@@ -102,9 +106,12 @@ class JobRow:
     lease_expires_at: datetime | None
     handbacks: int
     lease_losses: int
+    cancel_requested: bool
     result: dict[str, Any] | None
     error: dict[str, Any] | None
+    warnings: list[dict[str, Any]] | None
     client_ref: str | None
+    metadata: dict[str, Any] | None
     created_at: datetime
     updated_at: datetime
     started_at: datetime | None

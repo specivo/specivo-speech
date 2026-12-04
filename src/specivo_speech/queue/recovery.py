@@ -22,9 +22,9 @@ import time
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
-from specivo_speech.queue.failures import WORKER_CRASHED, job_failed
+from specivo_speech.queue.failures import WORKER_CRASHED, job_cancelled, job_failed
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import job_events, jobs, workers
+from specivo_speech.store.repos import idempotency, job_events, jobs, workers
 
 log = logging.getLogger("daemon.recovery")
 
@@ -60,6 +60,8 @@ def _recover_one(found: jobs.ExpiredLease, max_lease_losses: int) -> jobs.LeaseO
         )
         if outcome.status == "failed":
             job_failed(conn, tenant, found.id, WORKER_CRASHED)
+        elif outcome.status == "cancelled":
+            job_cancelled(conn, tenant, found.id, "lease_lost")
     log.warning(
         "Job %s lost its worker (lease ran out): now %s after %d lease losses",
         found.id,
@@ -77,13 +79,27 @@ def prune_worker_rows(older_than_secs: float) -> int:
     return removed
 
 
-# How often the housekeeping loop prunes worker rows.
+def purge_idempotency_keys(batch: int = 1000, max_batches: int = 20) -> int:
+    """Delete expired ``Idempotency-Key`` records of every tenant, in bounded batches."""
+    removed = 0
+    for _ in range(max_batches):
+        with begin() as conn:
+            gone = idempotency.delete_expired(conn, batch)
+        removed += gone
+        if gone < batch:
+            break
+    if removed:
+        log.info("Removed %d expired idempotency keys", removed)
+    return removed
+
+
+# How often the housekeeping loop prunes worker rows and expired idempotency keys.
 _PRUNE_EVERY_SECS = 3600.0
 
 
 class Housekeeper:
-    """Run the lease sweep every ``sweep_secs`` (and prune old worker rows hourly) in a
-    background thread until stopped."""
+    """Run the lease sweep every ``sweep_secs`` (and prune old worker rows and expired
+    idempotency keys hourly) in a background thread until stopped."""
 
     def __init__(self, config: QueueConfig) -> None:
         self._config = config
@@ -108,6 +124,7 @@ class Housekeeper:
                 self.sweeps += 1
                 if time.monotonic() >= next_prune:
                     prune_worker_rows(self._config.worker_rows_keep_secs)
+                    purge_idempotency_keys()
                     next_prune = time.monotonic() + _PRUNE_EVERY_SECS
             except Exception as exc:
                 log.warning("Housekeeping failed: %s", str(exc).strip()[:200])

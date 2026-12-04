@@ -5,12 +5,13 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import Connection, insert, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, changed, one, one_or_none
+from specivo_speech.store.repos._rows import RowLock, all_rows, changed, locked, one, one_or_none
 from specivo_speech.store.rows import BlobRef, FileRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import files
@@ -27,6 +28,7 @@ class NewFile:
     sha256: str
     filename: str | None = None
     client_ref: str | None = None
+    metadata: dict[str, Any] | None = None
 
 
 _COLUMNS = (
@@ -39,6 +41,8 @@ _COLUMNS = (
     files.c.sha256,
     files.c.filename,
     files.c.client_ref,
+    files.c.metadata,
+    files.c.expires_at,
     files.c.deleted_at,
     files.c.created_at,
     files.c.updated_at,
@@ -60,6 +64,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewFile) -> FileRow:
             sha256=new.sha256,
             filename=new.filename,
             client_ref=new.client_ref,
+            metadata=new.metadata,
         )
         .returning(*_COLUMNS)
     )
@@ -67,9 +72,52 @@ def create(conn: Connection, tenant: TenantContext, new: NewFile) -> FileRow:
 
 
 @tenant_scoped
-def get(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> FileRow | None:
-    stmt = select(*_COLUMNS).where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id)
+def get(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, lock: RowLock = None) -> FileRow | None:
+    """The file; ``lock``: ``share`` keeps it from being deleted until the transaction ends
+    (a job that reads it is being created), ``update`` waits for those (a delete)."""
+    stmt = locked(select(*_COLUMNS).where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id), lock)
     return one_or_none(conn, stmt, FileRow)
+
+
+@dataclass(frozen=True)
+class ScannedFile:
+    """What a list scan reads of each file: enough to filter, not the whole row."""
+
+    id: uuid.UUID
+    role: str
+    status: str
+
+
+@tenant_scoped
+def scan(
+    conn: Connection,
+    tenant: TenantContext,
+    *,
+    before: uuid.UUID | None,
+    client_ref: str | None,
+    budget: int,
+) -> list[ScannedFile]:
+    """Up to ``budget`` files, newest first, below ``before``; the caller filters the rest
+    (so a filtered list reads a bounded number of rows per page)."""
+    stmt = select(files.c.id, files.c.role, files.c.status).where(files.c.tenant_id == tenant.tenant_id)
+    if before is not None:
+        stmt = stmt.where(files.c.id < before)
+    if client_ref is not None:
+        stmt = stmt.where(files.c.client_ref == client_ref)
+    return all_rows(conn, stmt.order_by(files.c.id.desc()).limit(budget), ScannedFile)
+
+
+@tenant_scoped
+def get_many(conn: Connection, tenant: TenantContext, file_ids: Collection[uuid.UUID]) -> list[FileRow]:
+    """These files, newest first."""
+    if not file_ids:
+        return []
+    stmt = (
+        select(*_COLUMNS)
+        .where(files.c.tenant_id == tenant.tenant_id, files.c.id.in_(list(file_ids)))
+        .order_by(files.c.id.desc())
+    )
+    return all_rows(conn, stmt, FileRow)
 
 
 @tenant_scoped

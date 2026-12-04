@@ -30,6 +30,7 @@ from specivo_speech.store import guard
 from specivo_speech.store.engine import abegin, async_engine, begin
 from specivo_speech.store.repos import (
     files,
+    idempotency,
     job_events,
     jobs,
     keys,
@@ -47,7 +48,18 @@ from specivo_speech.store.tables import transcripts as transcripts_table
 from tests import helpers
 from tests.conftest import Tenant
 
-REPOSITORIES: tuple[ModuleType, ...] = (files, job_events, jobs, keys, outbox, tenants, transcripts, usage, workers)
+REPOSITORIES: tuple[ModuleType, ...] = (
+    files,
+    idempotency,
+    job_events,
+    jobs,
+    keys,
+    outbox,
+    tenants,
+    transcripts,
+    usage,
+    workers,
+)
 
 
 def _public_functions(module: ModuleType) -> list[tuple[str, object]]:
@@ -250,7 +262,16 @@ def test_cross_tenant_functions_pass(north: Tenant) -> None:
 
 def test_every_tenant_table_is_marked() -> None:
     names = {t.name for t in TENANT_TABLES}
-    assert names == {"api_keys", "files", "jobs", "job_events", "transcripts", "usage_records", "outbox_events"}
+    assert names == {
+        "api_keys",
+        "files",
+        "jobs",
+        "job_events",
+        "transcripts",
+        "usage_records",
+        "outbox_events",
+        "idempotency_keys",
+    }
     assert all(t.info.get("tenant_scoped") for t in TENANT_TABLES)
 
 
@@ -343,7 +364,7 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
         job = _job(conn, north, file.id, key.id)
         job_events.add(conn, north.context, job.id, "created")
     claimed = helpers.claim()
-    transcript_id = helpers.succeed(claimed, helpers.store_of(test_settings), {"segments": []})
+    transcript_id = helpers.succeed(claimed, helpers.store_of(test_settings))
     with begin() as conn:
         _job(conn, north)
     running = helpers.claim()
@@ -351,6 +372,8 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
         _job(conn, north)
     helpers.fail(helpers.claim())
     failed = [j for j in _all_jobs(north) if j.status == "failed"][0]
+    with begin() as conn:
+        idempotency.claim(conn, north.context, IDEM, idempotency.NewClaim("h", IDEM_TOKEN, 60, 600))
     return {
         "file": file.id,
         "key": key.id,
@@ -361,6 +384,10 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
         "file_key": file.blob_key,
         "transcript_key": _transcript_key(north, transcript_id),
     }
+
+
+IDEM = idempotency.KeyRef("files.create", "north-key-1")
+IDEM_TOKEN = uuid.UUID("00000000-0000-4000-8000-000000000001")
 
 
 def _transcript_key(tenant: Tenant, transcript_id: uuid.UUID) -> str:
@@ -388,9 +415,31 @@ MATRIX = {
     "jobs.retry": (lambda c, t, d: jobs.retry(c, t, d["failed"]), None),
     "jobs.set_stage": (lambda c, t, d: jobs.set_stage(c, t, d["running"], worker_id=helpers.WORKER, stage="x"), False),
     "jobs.extend_lease": (
-        lambda c, t, d: jobs.extend_lease(c, t, d["running"], worker_id=helpers.WORKER, lease_secs=60),
+        lambda c, t, d: bool(jobs.extend_lease(c, t, d["running"], worker_id=helpers.WORKER, lease_secs=60)),
         False,
     ),
+    "jobs.get_many": (lambda c, t, d: jobs.get_many(c, t, [d["job"], d["running"]]), []),
+    "jobs.scan": (lambda c, t, d: jobs.scan(c, t, jobs.ScanBounds(), 100), []),
+    "jobs.reads_file": (lambda c, t, d: jobs.reads_file(c, t, d["file"]), False),
+    "jobs.cancel": (lambda c, t, d: jobs.cancel(c, t, d["running"]), None),
+    "jobs.end_cancelled": (lambda c, t, d: jobs.end_cancelled(c, t, d["running"], worker_id=helpers.WORKER), False),
+    "jobs.set_warnings": (lambda c, t, d: jobs.set_warnings(c, t, d["job"], [{"code": "x", "message": "x"}]), None),
+    "files.scan": (lambda c, t, d: files.scan(c, t, before=None, client_ref=None, budget=100), []),
+    "files.get_many": (lambda c, t, d: files.get_many(c, t, [d["file"]]), []),
+    "job_events.page_for_job": (lambda c, t, d: job_events.page_for_job(c, t, d["job"], after_id=None, limit=10), []),
+    "idempotency.get": (lambda c, t, d: idempotency.get(c, t, IDEM), None),
+    "idempotency.is_held": (lambda c, t, d: idempotency.is_held(c, t, IDEM), False),
+    "idempotency.extend_lock": (
+        lambda c, t, d: idempotency.extend_lock(c, t, IDEM, lock_token=IDEM_TOKEN, lock_secs=60),
+        False,
+    ),
+    "idempotency.complete": (
+        lambda c, t, d: idempotency.complete(
+            c, t, IDEM, lock_token=IDEM_TOKEN, created=idempotency.Created("file", d["file"], 201, "h")
+        ),
+        False,
+    ),
+    "idempotency.release": (lambda c, t, d: idempotency.release(c, t, IDEM, lock_token=IDEM_TOKEN), False),
     "jobs.succeed": (lambda c, t, d: jobs.succeed(c, t, d["running"], worker_id=helpers.WORKER, result={}), False),
     "jobs.record_failure": (
         lambda c, t, d: jobs.record_failure(
@@ -398,7 +447,7 @@ MATRIX = {
         ),
         None,
     ),
-    "jobs.hand_back": (lambda c, t, d: jobs.hand_back(c, t, d["running"], worker_id=helpers.WORKER), False),
+    "jobs.hand_back": (lambda c, t, d: jobs.hand_back(c, t, d["running"], worker_id=helpers.WORKER), None),
     "jobs.recover_lease": (
         lambda c, t, d: jobs.recover_lease(c, t, d["running"], max_lease_losses=3, error={}),
         None,
@@ -425,6 +474,7 @@ WRITERS = {
     "outbox.add",
     "keys.create",
     "keys.touch_last_used",
+    "idempotency.claim",
 }
 
 
@@ -461,6 +511,9 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
         assert len(job_events.list_for_job(conn, north.context, north_data["job"])) >= 2
         running = jobs.get(conn, north.context, north_data["running"])
         assert running is not None and (running.status, running.stage) == ("running", None)
+        assert not running.cancel_requested and not job.warnings
+        held = idempotency.get(conn, north.context, IDEM)
+        assert held is not None and (held.state, held.lock_token) == ("in_progress", IDEM_TOKEN)
 
 
 def test_touch_last_used_of_another_tenants_key_changes_nothing(north_data, south: Tenant) -> None:

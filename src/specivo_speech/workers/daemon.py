@@ -5,6 +5,8 @@ stays open while a model loads or transcribes). The job runs in a thread of its 
 (``workers.supervisor``) while the loop watches its lease and the shutdown flag:
 
 - a lost lease stops the job at its next safe point and drops its result;
+- a requested cancel (seen by the heartbeat) stops the job at its next safe point and
+  ends it ``cancelled``; a job already storing its result finishes instead;
 - a shutdown (SIGTERM, SIGINT) stops claiming, lets the job stop at a safe point or
   finish within ``WORKER_SHUTDOWN_GRACE_SECS`` (plus ``WORKER_FINISH_GRACE_SECS`` when
   it is already storing its result), and otherwise hands it back (no attempt spent)
@@ -30,12 +32,12 @@ from typing import Any
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue import claims, failures
+from specivo_speech.queue.claims import CANCELLED, LEASE_LOST
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.wakeup import PollingWaiter, Waiter
 from specivo_speech.store.engine import db_unreachable
 from specivo_speech.store.rows import JobRow
 from specivo_speech.workers.supervisor import (
-    LEASE_LOST,
     Ending,
     Grace,
     JobThread,
@@ -121,7 +123,7 @@ class Worker:
         grace = Grace(self.config.shutdown_grace_secs, self.config.finish_grace_secs)
         with claims.Heartbeat(TenantContext(job.tenant_id), job.id, self.worker_id, self.config) as beat:
             thread.start()
-            ending = supervise(thread, beat.is_lost, shutdown, grace, self.hurry)
+            ending = supervise(thread, beat.stop_reason, shutdown, grace, self.hurry)
         if ending is Ending.ABANDONED:
             self.abandoned, self.abandoned_thread = True, thread
             log.warning("Job %s still running at the end of the shutdown grace period; handing it back", job.id)
@@ -137,6 +139,8 @@ class Worker:
             return
         if isinstance(error, LostClaim) or stop.reason == LEASE_LOST:
             log.warning("Job %s is no longer ours (lease lost, handed on or deleted); its result is dropped", job.id)
+        elif isinstance(error, StopRequested) and stop.reason == CANCELLED:
+            self._end_cancelled(job)
         elif isinstance(error, StopRequested):
             self._hand_back(job)
         else:
@@ -169,6 +173,14 @@ class Worker:
         except Exception as exc:
             # The lease runs out and the sweep returns the job (one lease loss).
             log.warning("Could not hand job %s back: %s", job.id, str(exc).strip()[:200])
+
+    def _end_cancelled(self, job: JobRow) -> None:
+        try:
+            if not claims.end_cancelled(job, self.worker_id):
+                log.warning("Job %s is no longer ours; not marking it cancelled", job.id)
+        except Exception as exc:
+            # The lease runs out; the sweep ends it ``cancelled`` (cancel_requested is set).
+            log.warning("Could not end job %s as cancelled: %s", job.id, str(exc).strip()[:200])
 
     def _record_or_keep(self, job: JobRow, error: BaseException) -> None:
         """Record the failure; keep it for later when the database is unreachable; hand

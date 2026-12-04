@@ -22,6 +22,7 @@ from specivo_speech.core import keys
 from specivo_speech.core.settings import RealtimeSettings, get_settings
 from specivo_speech.realtime.main import create_app
 from specivo_speech.realtime.service import Recognition, RecognizeService, Word, recognizer_for
+from specivo_speech.store.engine import begin as begin_db
 from tests.conftest import Tenant, get_test_settings
 
 URL = "/api/v1/recognize"
@@ -193,6 +194,40 @@ async def test_missing_and_wrong_scope_keys(db_session, pg):
         # the admin scope carries every scope
         admin = create_key(pg, "operator", ["admin"])
         assert (await c.post(URL, content=_wav(), headers=_h(admin))).status_code == 200
+
+
+def _restrict(key: str, **values) -> None:
+    from sqlalchemy import update
+
+    from specivo_speech.store import guard
+    from specivo_speech.store.tables import api_keys
+
+    with guard.unguarded(), begin_db() as conn:
+        conn.execute(update(api_keys).where(api_keys.c.prefix == keys.key_prefix(key)).values(**values))
+
+
+async def test_a_key_restricted_to_other_networks_is_refused(db_session, recognize_key):
+    """The realtime worker applies a key's restrictions like ``/v1`` does."""
+    _restrict(recognize_key, allowed_cidrs=["192.0.2.0/24"])
+    app, _ = _make(db_session)
+    async with _client(app) as c:  # the test client's address is 127.0.0.1
+        _assert_error(await c.post(URL, content=_wav(), headers=_h(recognize_key)), 403, "address_not_allowed")
+
+
+async def test_a_local_only_key_through_a_proxy_is_refused(db_session, recognize_key):
+    _restrict(recognize_key, local_only=True)
+    app, _ = _make(db_session)
+    async with _client(app) as c:
+        assert (await c.post(URL, content=_wav(), headers=_h(recognize_key))).status_code == 200
+        forwarded = _h(recognize_key, **{"X-Forwarded-For": "127.0.0.1"})
+        _assert_error(await c.post(URL, content=_wav(), headers=forwarded), 403, "address_not_allowed")
+
+
+async def test_a_key_with_rate_limits_is_refused(db_session, recognize_key):
+    _restrict(recognize_key, rate_limits={"requests_per_minute": 60})
+    app, _ = _make(db_session)
+    async with _client(app) as c:
+        _assert_error(await c.post(URL, content=_wav(), headers=_h(recognize_key)), 403, "forbidden")
 
 
 async def test_unsupported_media_type(db_session, recognize_key):

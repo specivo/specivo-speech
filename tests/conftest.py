@@ -119,6 +119,14 @@ def _no_dotenv() -> None:
     _ignore_dotenv()
 
 
+@pytest.fixture(autouse=True)
+def _fresh_readiness() -> None:
+    """``/readyz`` reuses its result for two seconds: every test probes afresh."""
+    from specivo_speech.api.v1.services.status import READY
+
+    READY.clear()
+
+
 @pytest.fixture(scope="session")
 def store_engines() -> Iterator[Engine]:
     """Guarded engines for the store (async without a pool: each test has its own loop)."""
@@ -213,24 +221,6 @@ def other_headers() -> dict[str, str]:
 
 def operator_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {OPERATOR_API_KEY}"}
-
-
-async def upload_file(
-    client: AsyncClient,
-    queue_name: str | None = None,
-    filename: str = "test.mp3",
-    content: bytes = b"fake audio data",
-    headers: dict[str, str] | None = None,
-    **form_fields: str,
-) -> dict:
-    """Upload a file and return the response JSON (``file_id`` is the job's id)."""
-    data = {**form_fields}
-    if queue_name is not None:
-        data["queue_name"] = queue_name
-    files = {"file": (filename, content, "audio/mpeg")}
-    resp = await client.post("/api/v1/files/upload", data=data, files=files, headers=headers or auth_headers())
-    assert resp.status_code == 201, resp.text
-    return resp.json()
 
 
 # --- blob stores ----------------------------------------------------------------------------

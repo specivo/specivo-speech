@@ -42,6 +42,7 @@ from sqlalchemy import (
     Index,
     Integer,
     MetaData,
+    PrimaryKeyConstraint,
     SmallInteger,
     Table,
     Text,
@@ -179,6 +180,15 @@ files = Table(
         postgresql_where=text("derived_from_id IS NOT NULL"),
         sqlite_where=text("derived_from_id IS NOT NULL"),
     ),
+    # The list filter ?client_ref=, newest first.
+    Index(
+        "ix_files_tenant_id_client_ref_id",
+        "tenant_id",
+        "client_ref",
+        "id",
+        postgresql_where=text("client_ref IS NOT NULL"),
+        sqlite_where=text("client_ref IS NOT NULL"),
+    ),
     info=TENANT,
 )
 
@@ -257,6 +267,23 @@ jobs = Table(
         "input_file_id",
         postgresql_where=text("input_file_id IS NOT NULL"),
         sqlite_where=text("input_file_id IS NOT NULL"),
+    ),
+    # The list filter ?client_ref=, newest first.
+    Index(
+        "ix_jobs_tenant_id_client_ref_id",
+        "tenant_id",
+        "client_ref",
+        "id",
+        postgresql_where=text("client_ref IS NOT NULL"),
+        sqlite_where=text("client_ref IS NOT NULL"),
+    ),
+    # A tenant's open jobs (?status=queued|running), newest first. Small: open jobs only.
+    Index(
+        "ix_jobs_tenant_id_id_open",
+        "tenant_id",
+        "id",
+        postgresql_where=text("status IN ('queued', 'running')"),
+        sqlite_where=text("status IN ('queued', 'running')"),
     ),
     info=TENANT,
 )
@@ -404,6 +431,44 @@ outbox_events = Table(
         postgresql_where=text("dispatched_at IS NULL"),
         sqlite_where=text("dispatched_at IS NULL"),
     ),
+    info=TENANT,
+)
+
+idempotency_keys = Table(
+    "idempotency_keys",
+    metadata,
+    _tenant_fk(),
+    # A stable operation name (files.create, transcriptions.create), not a path.
+    Column("operation", Text, nullable=False),
+    Column("key", Text, nullable=False),
+    # Hex SHA-256 of the request's fingerprint.
+    Column("request_hash", Text, nullable=False),
+    Column("state", Text, nullable=False),
+    # The request holding the key while in progress: takeover, completion and release
+    # are conditional on it.
+    _uuid("lock_token"),
+    Column("locked_until", UTCDateTime(), nullable=True),
+    # What the first request created; a replay renders the resource as it is now.
+    Column("resource_type", Text, nullable=True),
+    _uuid("resource_id"),
+    Column("response_status", SmallInteger, nullable=True),
+    _created_at(),
+    Column("expires_at", UTCDateTime(), nullable=False),
+    PrimaryKeyConstraint("tenant_id", "operation", "key"),
+    CheckConstraint(_in("state", ("in_progress", "completed")), name="state"),
+    CheckConstraint("length(operation) BETWEEN 1 AND 64", name="operation_length"),
+    CheckConstraint("length(key) BETWEEN 1 AND 200", name="key_length"),
+    CheckConstraint(
+        "state <> 'in_progress' OR (lock_token IS NOT NULL AND locked_until IS NOT NULL)",
+        name="lock_while_in_progress",
+    ),
+    CheckConstraint(
+        "state <> 'completed' OR (resource_id IS NOT NULL AND resource_type IS NOT NULL "
+        "AND response_status IS NOT NULL)",
+        name="resource_when_completed",
+    ),
+    # The expiry sweep.
+    Index("ix_idempotency_keys_expires_at", "expires_at"),
     info=TENANT,
 )
 

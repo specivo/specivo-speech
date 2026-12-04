@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
-from sqlalchemy import Connection, Executable
+from sqlalchemy import Connection, Executable, Select
 
 from specivo_speech.store.rows import from_row
 
@@ -21,6 +21,16 @@ def all_rows[T](conn: Connection, stmt: Executable, cls: type[T]) -> list[T]:
 def one[T](conn: Connection, stmt: Executable, cls: type[T]) -> T:
     row = conn.execute(stmt).mappings().one()
     return from_row(cls, row)
+
+
+# A row lock for a read: FOR SHARE, FOR UPDATE, or none.
+type RowLock = Literal["share", "update"] | None
+
+
+def locked(stmt: Select, lock: RowLock) -> Select:
+    if lock is None:
+        return stmt
+    return stmt.with_for_update(read=lock == "share")
 
 
 def changed(result: Any) -> bool:

@@ -35,12 +35,12 @@ specivo-speech = "specivo_speech.cli.main:main"
 # The `api` image target installs this alone.
 # --------------------------------------------------------------------------
 server = [
-    "fastapi==0.115.6",
+    "fastapi==0.165.1",
     "uvicorn[standard]==0.34.0",
     "psycopg[binary]==3.3.9",   # one driver: sync (daemon, commands, migrations) and async (API)
     "sqlalchemy[asyncio]==2.0.36",
     "alembic==1.18.4",
-    "python-multipart==0.0.19",
+    "python-multipart==0.0.34",
     "psutil==6.1.1",
     "httpx==0.28.1",
 ]
@@ -109,6 +109,8 @@ dev = [
     "ty>=1.1",
     "import-linter>=2.17",
     "complexipy>=9",
+    "openapi-spec-validator==0.9.0",
+    "schemathesis==4.10.2",
 ]
 
 # --------------------------------------------------------------------------
@@ -187,7 +189,10 @@ asyncio_mode = "auto"
 # `s3`: needs the S3-compatible test server (deploy/test/compose.yml, started by
 # `make test-db-up` and `make test`). Without it these tests fail; deselect them on
 # purpose with -m "not s3".
-markers = ["s3: runs against the S3-compatible test server"]
+markers = [
+    "s3: runs against the S3-compatible test server",
+    "contract: Schemathesis requests generated from the OpenAPI document",
+]
 asyncio_default_fixture_loop_scope = "function"
 
 # --------------------------------------------------------------------------
@@ -218,7 +223,6 @@ extend-immutable-calls = [
 "src/specivo_speech/engines/whisperx_script.py" = ["C901", "E402", "PLR09"]
 "src/specivo_speech/realtime/main.py" = ["C901", "PLR09"]
 "src/specivo_speech/realtime/service.py" = ["PLR09"]
-"src/specivo_speech/transcript/builder.py" = ["PLR09"]
 "tests/**" = ["E402", "PLR09"]
 
 [tool.ruff.lint.isort]
