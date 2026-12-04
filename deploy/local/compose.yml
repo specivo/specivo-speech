@@ -72,6 +72,10 @@ services:
       args:
         CPU_ENGINE_EXTRA: daemon-cpu
     command: ["specivo-speech", "daemon"]
+    # SIGTERM: the daemon hands its job back within WORKER_SHUTDOWN_GRACE_SECS (30 s by
+    # default), plus WORKER_FINISH_GRACE_SECS (10 s) for a job storing its result; the
+    # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
+    stop_grace_period: 50s
     environment:
       <<: *db-env
       DEVICE: cpu

@@ -5,6 +5,7 @@ from __future__ import annotations
 import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -64,3 +65,44 @@ def test_handlers_are_restored_when_the_daemon_fails(monkeypatch: pytest.MonkeyP
     with pytest.raises(RuntimeError):
         daemon_main.main()
     assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_a_second_signal_asks_to_hand_back_at_once() -> None:
+    daemon_main.shutdown_flag.clear()
+    daemon_main.hurry_flag.clear()
+    try:
+        daemon_main._handle_signal(signal.SIGTERM, None)
+        assert daemon_main.shutdown_flag.is_set() and not daemon_main.hurry_flag.is_set()
+        daemon_main._handle_signal(signal.SIGINT, None)
+        assert daemon_main.hurry_flag.is_set()
+    finally:
+        daemon_main.shutdown_flag.clear()
+        daemon_main.hurry_flag.clear()
+
+
+def test_a_signal_while_waiting_for_the_database_stops_the_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No model load, no worker loop: _run returns (exit code 0)."""
+    from sqlalchemy.exc import OperationalError
+
+    from specivo_speech.store import migrate
+
+    waits = {"n": 0}
+
+    def not_ready(migrate_on_start: bool) -> None:
+        waits["n"] += 1
+        daemon_main.shutdown_flag.set()  # SIGTERM arrives while PostgreSQL is not ready
+        raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(migrate, "prepare_schema", not_ready)
+
+    def no_model(*args: object) -> None:
+        raise AssertionError("must not load a model")
+
+    monkeypatch.setattr(daemon_main, "_load_model", no_model)
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    started = time.monotonic()
+    try:
+        daemon_main._run()
+    finally:
+        daemon_main.shutdown_flag.clear()
+    assert waits["n"] == 1 and time.monotonic() - started < 2

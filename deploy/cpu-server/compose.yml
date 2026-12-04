@@ -8,6 +8,8 @@
 #   connection settings come from .env (see .env.example). A direct connection or a
 #   transaction pooler (PgBouncer in transaction mode) both work: the engines turn off
 #   psycopg's prepared statements, and the migration lock is held per transaction.
+#   Behind a transaction pooler set QUEUE_LISTEN=false: the daemon then polls for new
+#   jobs every QUEUE_POLL_SECS instead of waiting for a notification.
 # - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
 #   CPU weight, so the host's other services keep priority.
 # - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
@@ -68,8 +70,13 @@ services:
 
   speech-daemon:
     <<: *common
-    # A job cut off by a restart is taken again once its lease (STALE_CLAIM_SECS) runs out.
+    # On a restart the daemon hands its job back at once (no attempt spent); a job of a
+    # killed daemon is taken again once its lease (JOB_LEASE_SECS) runs out.
     command: ["specivo-speech", "daemon"]
+    # SIGTERM: the daemon hands its job back within WORKER_SHUTDOWN_GRACE_SECS (30 s by
+    # default), plus WORKER_FINISH_GRACE_SECS (10 s) for a job storing its result; the
+    # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
+    stop_grace_period: 50s
     environment:
       DEVICE: cpu
       COMPUTE_TYPE: int8

@@ -25,9 +25,9 @@ FACTS = {
 }
 
 
-def claim(worker_id: uuid.UUID = WORKER, lease_secs: float = 300) -> JobRow:
+def claim(worker_id: uuid.UUID = WORKER, lease_secs: float = 300, pools: tuple[str, ...] = ("inference",)) -> JobRow:
     with begin() as conn:
-        job = jobs.claim_next(conn, pool="default", worker_id=worker_id, lease_secs=lease_secs)
+        job = jobs.claim_next(conn, pools=pools, worker_id=worker_id, lease_secs=lease_secs)
     assert job is not None, "nothing to claim"
     return job
 

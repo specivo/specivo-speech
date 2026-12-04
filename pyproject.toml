@@ -268,6 +268,12 @@ forbidden_modules = ["specivo_speech.store.tables"]
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
+name = "queue never imports a worker, an engine or the api"
+type = "forbidden"
+source_modules = ["specivo_speech.queue"]
+forbidden_modules = ["specivo_speech.workers", "specivo_speech.engines", "specivo_speech.api"]
+
+[[tool.importlinter.contracts]]
 name = "store imports only core"
 type = "forbidden"
 source_modules = ["specivo_speech.store"]

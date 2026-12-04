@@ -6,7 +6,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from sqlalchemy import Connection, insert, select, update
+from sqlalchemy import Connection, delete, insert, select, update
 
 from specivo_speech.store.repos._rows import all_rows, changed
 from specivo_speech.store.rows import WorkerRow
@@ -66,3 +66,13 @@ def list_live(conn: Connection, max_age_secs: float) -> list[WorkerRow]:
         .order_by(workers.c.started_at)
     )
     return all_rows(conn, stmt, WorkerRow)
+
+
+@cross_tenant
+def prune(conn: Connection, older_than_secs: float) -> int:
+    """Delete the rows of workers that stopped, or were last seen, ``older_than_secs``
+    ago (a killed worker never marks itself stopped). Returns how many."""
+    # A running worker refreshes heartbeat_at every heartbeat (idle or busy), so the
+    # age of the last sign of life covers both stopped and dead workers.
+    stmt = delete(workers).where(workers.c.heartbeat_at < utc_after(-older_than_secs))
+    return conn.execute(stmt).rowcount

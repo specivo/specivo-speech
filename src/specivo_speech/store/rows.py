@@ -100,6 +100,8 @@ class JobRow:
     run_after: datetime
     claimed_by: uuid.UUID | None
     lease_expires_at: datetime | None
+    handbacks: int
+    lease_losses: int
     result: dict[str, Any] | None
     error: dict[str, Any] | None
     client_ref: str | None

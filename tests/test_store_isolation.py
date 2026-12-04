@@ -386,6 +386,11 @@ MATRIX = {
         ),
         None,
     ),
+    "jobs.hand_back": (lambda c, t, d: jobs.hand_back(c, t, d["running"], worker_id=helpers.WORKER), False),
+    "jobs.recover_lease": (
+        lambda c, t, d: jobs.recover_lease(c, t, d["running"], max_lease_losses=3, error={}),
+        None,
+    ),
     "job_events.list_for_job": (lambda c, t, d: job_events.list_for_job(c, t, d["job"]), []),
     "transcripts.get": (lambda c, t, d: transcripts.get(c, t, d["transcript"]), None),
     "keys.list_for_tenant": (lambda c, t, d: keys.list_for_tenant(c, t), []),
