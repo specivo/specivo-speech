@@ -20,14 +20,16 @@ from specivo_speech.core.ids import new_id
 from specivo_speech.queue import claims, failures, recovery
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.registry import model_registry as reg
+from specivo_speech.stages.errors import StageStopped
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, job_events, jobs, workers
 from specivo_speech.store.tables import outbox_events, transcripts, usage_records
 from specivo_speech.store.tables import workers as workers_table
 from specivo_speech.transcript.v1 import Transcript
-from specivo_speech.workers import transcribe_job
+from specivo_speech.workers import inference, transcribe_job
 from specivo_speech.workers.daemon import Worker
+from specivo_speech.workers.steps import LostClaim
 from tests import helpers
 from tests.conftest import Tenant
 
@@ -914,6 +916,7 @@ def test_a_cancel_during_the_transcription_stores_nothing(north: Tenant, blobs: 
     assert (job.status, job.attempts) == ("cancelled", 0)
     assert _table(transcripts) == [] and _keys(blobs, "transcripts") == []
     assert _table(usage_records) == []
+    assert _keys(blobs, "work") == []  # the checkpoints ended with the job
 
 
 # -- the stage runner on the store -------------------------------------------------
@@ -1014,3 +1017,85 @@ def test_a_stage_failure_names_its_stage_in_the_retry_event(north: Tenant, blobs
         (event,) = [e for e in job_events.list_for_job(conn, north.context, job_id) if e.kind == "retry_scheduled"]
     assert event.data is not None and event.data["stage"] == "recognition"
     assert _stages(north, job_id)["recognition"] == ("failed", "failed")  # the next attempt runs it again
+
+
+# -- the runner's journal on the job row ------------------------------------------
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _journal(tenant: Tenant, blobs: BlobStore) -> tuple[inference.StoreJournal, Clock]:
+    worker = _worker(blobs)
+    _submit(tenant, blobs)
+    job = claims.claim(worker.worker_id, worker.config)
+    assert job is not None
+    clock = Clock()
+    return inference.StoreJournal(job, worker.worker_id, blobs.for_tenant(tenant.context), clock=clock), clock
+
+
+def test_progress_writes_are_throttled(north: Tenant, blobs: BlobStore) -> None:
+    journal, clock = _journal(north, blobs)
+    journal.progress(0.1)
+    assert _job(north, journal.job.id).progress == 0.1
+    clock.now += inference.PROGRESS_EVERY_SECS / 2
+    journal.progress(0.2)
+    assert _job(north, journal.job.id).progress == 0.1  # too soon
+    clock.now += inference.PROGRESS_EVERY_SECS
+    journal.progress(0.3)
+    assert _job(north, journal.job.id).progress == 0.3
+
+
+def test_a_record_write_counts_as_a_progress_write(north: Tenant, blobs: BlobStore) -> None:
+    journal, clock = _journal(north, blobs)
+    journal.record([], None, 0.5, None)
+    clock.now += 0.1
+    journal.progress(0.6)
+    assert _job(north, journal.job.id).progress == 0.5
+
+
+def test_a_failed_progress_write_is_only_logged(
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal, _ = _journal(north, blobs)
+    calls = []
+
+    def broken(*args: object, **kw: object) -> bool:
+        if calls:
+            raise AssertionError("progress written twice")
+        calls.append(1)
+        raise OperationalError("UPDATE", {}, Exception("database down"))
+
+    monkeypatch.setattr(inference.jobs, "set_progress", broken)
+    journal.progress(0.4)  # no error
+    assert calls == [1]
+
+
+def test_progress_and_record_raise_lost_claim_when_the_job_is_no_longer_ours(north: Tenant, blobs: BlobStore) -> None:
+    journal, clock = _journal(north, blobs)
+    _expire_all_leases()
+    recovery.recover_expired_leases(max_lease_losses=3)  # handed back: no longer this worker's
+    with pytest.raises(LostClaim):
+        journal.progress(0.5)
+    assert issubclass(LostClaim, StageStopped)
+    clock.now += inference.PROGRESS_EVERY_SECS
+    with pytest.raises(LostClaim):
+        journal.record([], None, 0.5, ("stage_started", {"stage": "recognition"}))
+    assert "stage_started" not in _kinds(north, journal.job.id)
+
+
+def test_a_checkpoint_the_store_cannot_read_is_none(north: Tenant, blobs: BlobStore) -> None:
+    journal, _ = _journal(north, blobs)
+    assert journal.load_checkpoint("recognition") is None
+    journal.save_checkpoint("recognition", b"{}")
+    assert journal.load_checkpoint("recognition") == b"{}"
+    key = blob_keys.work(journal._tenant, journal.job.id, "recognition.json")
+    blobs.delete(key)
+    assert isinstance(blobs, LocalBlobStore)
+    (blobs.root / key).mkdir(parents=True)  # unreadable: a directory where the blob was
+    assert journal.load_checkpoint("recognition") is None

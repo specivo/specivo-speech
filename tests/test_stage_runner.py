@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -465,3 +466,186 @@ def test_stage_records_read_back_and_skip_what_they_cannot_read() -> None:
         "x": StageRecord("x"),
     }
     assert records_of(None) == {}
+
+
+# -- checkpoints are best effort, chained, and survive a crash -------------------
+
+
+class BrokenStore(Journal):
+    """A journal whose blob store fails: on save, on load, or both."""
+
+    def __init__(self, save: bool = False, load: bool = False, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.fail_save, self.fail_load = save, load
+
+    def save_checkpoint(self, stage: str, data: bytes) -> None:
+        if self.fail_save:
+            raise OSError("store down")
+        super().save_checkpoint(stage, data)
+
+    def load_checkpoint(self, stage: str) -> bytes | None:
+        if self.fail_load:
+            raise OSError("store down")
+        return super().load_checkpoint(stage)
+
+
+def test_a_checkpoint_that_cannot_be_stored_leaves_the_stage_ok(caplog: pytest.LogCaptureFixture) -> None:
+    journal = BrokenStore(save=True)
+    result = _runner(journal).run([_recognition(Recognizer())], _state())
+    assert _record(result, StageName.RECOGNITION).status == "ok"
+    assert journal.checkpoints == {} and "was not stored" in caplog.text
+
+
+def test_a_checkpoint_that_cannot_be_read_runs_the_stage_again() -> None:
+    done = _finished_recognition()
+    again = BrokenStore(load=True, earlier=done.earlier, checkpoints=done.checkpoints)
+    recognizer = Recognizer()
+    result = _runner(again).run([_recognition(recognizer)], _state())
+    assert recognizer.calls == [[0, 1]] and not _record(result, StageName.RECOGNITION).restored
+
+
+class Texts(Recognizer):
+    """Recognises each chunk as ``<word> <n>``: another word, another output."""
+
+    def __init__(self, word: str) -> None:
+        super().__init__()
+        self.word = word
+
+    def recognize(
+        self, audio: AudioRef, chunks: Sequence[Chunk], options: RecognizeOptions, *, ctx: Any
+    ) -> Iterator[RecognizedChunk]:
+        self.calls.append([c.index for c in chunks])
+        for chunk in chunks:
+            yield RecognizedChunk(chunk.index, chunk.language, (_segment(chunk, f"{self.word} {chunk.index}"),))
+
+
+def _aligned_plan(recognizer: Recognizer, aligner: Aligner) -> list[PlannedStage]:
+    routes = (Route(aligner, model_id="align-en", language="en"), Route(aligner, model_id="align-th", language="th"))
+    return [
+        PlannedStage(StageName.RECOGNITION, routes=(Route(recognizer, model_id="fake-1"),)),
+        PlannedStage(StageName.ALIGNMENT, routes=routes),
+    ]
+
+
+def test_a_later_checkpoint_is_not_restored_on_top_of_an_earlier_stage_that_ran_again() -> None:
+    first = Journal()
+    _runner(first).run(_aligned_plan(Texts("hello"), Aligner()), _state())
+    # The recognition checkpoint is gone: recognition runs again and says something else.
+    again = Journal(earlier={r.stage: r for r in first.last}, checkpoints={"alignment": first.checkpoints["alignment"]})
+    aligner = Aligner()
+    result = _runner(again).run(_aligned_plan(Texts("goodbye"), aligner), _state())
+    assert aligner.languages == ["en", "th"]  # aligned again, on the new words
+    assert [s.text for s in result.state.segments or ()] == ["goodbye 0", "goodbye 1"]
+    assert not _record(result, StageName.ALIGNMENT).restored
+
+
+def test_the_same_output_of_an_earlier_stage_keeps_the_later_checkpoint() -> None:
+    first = Journal()
+    _runner(first).run(_aligned_plan(Texts("hello"), Aligner()), _state())
+    again = Journal(earlier={r.stage: r for r in first.last}, checkpoints={"alignment": first.checkpoints["alignment"]})
+    aligner = Aligner()
+    result = _runner(again).run(_aligned_plan(Texts("hello"), aligner), _state())
+    assert aligner.languages == [] and _record(result, StageName.ALIGNMENT).restored
+
+
+def test_a_different_earlier_stage_changes_every_later_key() -> None:
+    first, second = Journal(), Journal()
+    _runner(first).run(_aligned_plan(Texts("hello"), Aligner()), _state())
+    other = _aligned_plan(Texts("hello"), Aligner())
+    other[0] = replace(other[0], options=RecognizeOptions(word_timings=False))
+    _runner(second).run(other, _state())
+    assert first.last[1].key != second.last[1].key
+
+
+class CrashOnWrite(Journal):
+    """A journal whose worker dies at the ``n``-th write (1-based)."""
+
+    def __init__(self, n: int, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.n = n
+
+    def record(self, records: Sequence[StageRecord], current: str | None, progress: float, event: Any) -> None:
+        if len(self.writes) + 1 == self.n:
+            raise KeyboardInterrupt("worker killed")
+        super().record(records, current, progress, event)
+
+
+def test_the_first_write_keeps_finished_stages_so_a_crash_before_the_restore_loses_nothing() -> None:
+    first = Journal()
+    try:
+        _runner(first).run(_with_alignment(Aligner(fail=RuntimeError("x")), "required"), _state())
+    except StageFailed:
+        pass
+    # The second attempt writes its first records, then dies before restoring anything.
+    crashed = CrashOnWrite(2, earlier={r.stage: r for r in first.last}, checkpoints=dict(first.checkpoints))
+    with pytest.raises(KeyboardInterrupt):
+        _runner(crashed).run(_with_alignment(Aligner()), _state())
+    kept = {r.stage: r for r in crashed.last}
+    assert kept["recognition"].status == "ok" and kept["recognition"].key == first.last[0].key
+    assert kept["alignment"].status == "pending"
+    # The third attempt still restores the recognition.
+    third = Journal(earlier=kept, checkpoints=dict(first.checkpoints))
+    recognizer = Recognizer()
+    plan = _with_alignment(Aligner())
+    plan[0] = _recognition(recognizer)
+    result = _runner(third).run(plan, _state())
+    assert recognizer.calls == [] and _record(result, StageName.RECOGNITION).restored
+
+
+def test_a_stop_resets_the_running_stage_to_pending() -> None:
+    stop = Stop()
+
+    class Stops(Recognizer):
+        def recognize(self, audio: AudioRef, chunks: Sequence[Chunk], options: Any, *, ctx: Any) -> Any:
+            stop.event.set()
+            yield from super().recognize(audio, chunks, options, ctx=ctx)
+
+    journal = Journal()
+    with pytest.raises(StageStopped):
+        _runner(journal, stop).run([_recognition(Stops())], _state())
+    assert journal.writes[-2][0][0].status == "running"
+    assert journal.last[0].status == "pending" and journal.writes[-1][1] is None
+
+
+def test_a_failed_reset_is_only_logged(caplog: pytest.LogCaptureFixture) -> None:
+    class Refuses(Journal):
+        def record(self, records: Sequence[StageRecord], current: str | None, progress: float, event: Any) -> None:
+            if any(r.status == "pending" for r in records) and self.writes:
+                raise RuntimeError("database down")
+            super().record(records, current, progress, event)
+
+    caplog.set_level(logging.INFO)
+    stop = Stop()
+    stage = PlannedStage(StageName.RECOGNITION, routes=(Route(Recognizer(fail_always=StageStopped("stop")), "m"),))
+    with pytest.raises(StageStopped):
+        _runner(Refuses(), stop).run([stage], _state())
+    assert "not reset" in caplog.text
+
+
+def test_a_lost_claim_noticed_by_a_progress_write_passes_through_unwrapped() -> None:
+    from specivo_speech.workers.steps import LostClaim
+
+    class Lost(Journal):
+        def progress(self, progress: float) -> None:
+            raise LostClaim("job-1")
+
+    journal = Lost()
+    recognizer = Recognizer()
+    with pytest.raises(LostClaim):
+        _runner(journal).run([_recognition(recognizer)], _state())
+    assert recognizer.closed == 1 and "stage_finished" not in journal.kinds()
+
+
+def test_retry_policy_needs_one_try() -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        RetryPolicy(tries=0)
+
+
+def test_a_stored_stage_record_that_does_not_read_is_left_out_of_the_response(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from specivo_speech.api.v1 import render
+
+    stored: Any = [{"stage": "recognition", "status": "ok", "key": "k"}, {"status": "ok"}, "not a record"]
+    assert [s.stage for s in render._stages(stored)] == ["recognition"]
+    assert caplog.text.count("left out") == 2

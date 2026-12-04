@@ -72,6 +72,22 @@ GIGAAM_RAW: dict[str, Any] = {
 }
 
 
+# Segments that start together: the same second, and the same millisecond after rounding.
+SAME_START_RAW: dict[str, Any] = {
+    "result": {
+        "segments": [
+            {"start": 1.0, "end": 2.0, "text": " First at one.", "speaker": "SPEAKER_01"},
+            {"start": 1.0, "end": 1.5, "text": " Second at one.", "speaker": "SPEAKER_00"},
+            {"start": 3.0004, "end": 4.0, "text": " Later by a fraction."},
+            {"start": 3.0001, "end": 3.5, "text": " Earlier by a fraction."},
+        ]
+    },
+    "detected_language": "en",
+    "model_name": "large-v3",
+    "duration_secs": 6.0,
+}
+
+
 def _run(engine: str, diarize_method: str = "pyannote", **given: Any) -> Run:
     transcript_id = uuid.UUID("01900000-0000-7000-8000-000000000001")
     values: dict[str, Any] = {
@@ -114,6 +130,8 @@ def _bytes(document: dict[str, Any]) -> bytes:
         (WHISPERX_RAW, _run("whisperx", diarize_method="none")),
         (WHISPERX_RAW, _run("whisperx", word_timings="off")),
         (GIGAAM_RAW, _run("gigaam", diarize_method="none")),
+        (SAME_START_RAW, _run("whisperx")),
+        (SAME_START_RAW, _run("whisperx", diarize_method="none")),
         ({"result": {"segments": []}, "detected_language": "th"}, _run("whisperx")),
         ({"result": {"segments": []}, "detected_language": "auto"}, _run("whisperx")),
         ({"detected_language": None}, _run("whisperx")),

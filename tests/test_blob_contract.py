@@ -361,3 +361,15 @@ def test_metered_read_without_a_size_reads_to_the_end() -> None:
     assert len(metered.read()) == 2 * CHUNK + 5
     assert metered.read() == b""
     assert metered.stored().size == 2 * CHUNK + 5
+
+
+def test_a_tenant_view_deletes_only_its_own_prefix(blob_store: BlobStore) -> None:
+    south_key = _key(tenant=SOUTH)
+    blob_store.put_bytes(south_key, b"south")
+    north = blob_store.for_tenant(NORTH)
+    south_prefix = south_key.rsplit("/", 1)[0] + "/"
+    with pytest.raises(keys.KeyOutsideTenant):
+        north.delete_prefix(south_prefix)
+    with pytest.raises(keys.KeyOutsideTenant):
+        north.delete_prefix(keys.tenant_prefix(SOUTH))
+    assert blob_store.read_bytes(south_key) == b"south"
