@@ -66,7 +66,9 @@ class StageContext(Protocol):
         ...
 
     def report(self, progress: float) -> None:
-        """The stage's own progress, 0 to 1 (cheap; the runner throttles the writes)."""
+        """The stage's own progress, 0 to 1 (cheap; the runner throttles the writes).
+        Call it from the thread that called the stage method, never from a thread of
+        the adapter's own: the runner's records are not locked."""
         ...
 
     def cancelled(self) -> bool:

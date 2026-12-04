@@ -4159,7 +4159,16 @@
               }
             ],
             "title": "Stage",
-            "description": "The stage that failed, when known."
+            "description": "The stage that failed, when known. Null for a failure outside a stage (a model that could not be loaded, storing the result). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "preparing",
+              "vad",
+              "language_id",
+              "recognition",
+              "alignment",
+              "diarization",
+              "punctuation"
+            ]
           },
           "retryable": {
             "type": "boolean",
@@ -4341,7 +4350,7 @@
               }
             ],
             "title": "Stage",
-            "description": "The stage running now, or the last one that ran. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "The stage running now: `preparing` in the media pool, then a pipeline stage. Null while the job is queued, between two stages, and after it ended (see `stages` for what ran). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "preparing",
               "vad",

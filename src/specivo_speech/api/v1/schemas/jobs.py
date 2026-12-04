@@ -133,7 +133,12 @@ class JobError(ResponseModel):
 
     code: str = open_string(JOB_ERROR_CODES, "Why it failed.", examples=["unsupported_input"])
     message: str
-    stage: str | None = Field(default=None, description="The stage that failed, when known.")
+    stage: str | None = open_string(
+        STAGES,
+        "The stage that failed, when known. Null for a failure outside a stage (a model that could not "
+        "be loaded, storing the result).",
+        default=None,
+    )
     retryable: bool = Field(description="True when `POST /v1/jobs/{id}/retry` may succeed without a change.")
 
 
@@ -169,7 +174,11 @@ class JobResource(ResponseModel):
     id: uuid.UUID
     type: str = open_string(JobType, "`transcription`; later `conversion`, `edit`.")
     status: JobStatus
-    stage: str | None = open_string(STAGES, "The stage running now, or the last one that ran.")
+    stage: str | None = open_string(
+        STAGES,
+        "The stage running now: `preparing` in the media pool, then a pipeline stage. Null while the job is "
+        "queued, between two stages, and after it ended (see `stages` for what ran).",
+    )
     progress: float | None = Field(
         default=None, ge=0, le=1, description="Overall progress of the transcription stages, 0 to 1; null before."
     )
