@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import time
+import types
 import uuid
 from pathlib import Path
 
@@ -53,14 +54,19 @@ def test_a_recent_directory_is_left_alone(tmp_path: Path) -> None:
 def test_a_directory_removed_meanwhile_is_no_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     gone = new_id()
     scratch.worker_dir(tmp_path, gone)
-    real_rmtree = shutil.rmtree  # the module object is shared: keep the real function
+    calls: list[str] = []
 
     def raced(target: str, onexc=None) -> None:
-        real_rmtree(target)  # another daemon was first
+        # Never patch the shared ``shutil`` module itself: a fake that calls
+        # ``shutil.rmtree`` would then call itself without end.
+        calls.append(target)
+        assert len(calls) == 1, "rmtree called again"
+        shutil.rmtree(target)  # another daemon was first
         raise FileNotFoundError(target)
 
-    monkeypatch.setattr(scratch.shutil, "rmtree", raced)
+    monkeypatch.setattr(scratch, "shutil", types.SimpleNamespace(rmtree=raced))
     assert scratch.remove_stale(tmp_path, set()) == 0
+    assert calls == [str(tmp_path / str(gone))] and not (tmp_path / str(gone)).exists()
 
 
 def test_a_missing_base_is_nothing_to_remove(tmp_path: Path) -> None:
