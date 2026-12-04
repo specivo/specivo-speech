@@ -66,7 +66,10 @@ services:
     volumes:
       - gigaam:/home/app/.cache/gigaam
     # Audio is decoded here too (ffmpeg on short phrases, under the same Landlock
-    # sandbox and limits); its scratch is a small private /tmp.
+    # sandbox and limits): a read-only root, and its scratch is a small private /tmp.
+    # Landlock does not block UDP, Unix sockets with a path, or netlink: never mount a
+    # socket (docker.sock, the PostgreSQL socket directory) into this container.
+    read_only: true
     tmpfs:
       - /tmp:size=64m,mode=0700,uid=10005,gid=10005
     networks: [db_net, speech_net]
@@ -110,7 +113,11 @@ services:
     # model is loaded. Untrusted files are decoded here, so this container gets the
     # least: a read-only root, no capabilities, and the tools run under Landlock
     # (MEDIA_SANDBOX=required, the default: the worker does not start without it), so
-    # they see only their job's scratch directory and open no TCP connection.
+    # they see only the files of their own call and open no TCP connection.
+    # Landlock does not block UDP (DNS included), Unix sockets with a path, or netlink:
+    # the network this container joins is all a hostile file could reach that way, and
+    # no socket (docker.sock, the PostgreSQL socket directory, any other) may ever be
+    # mounted into it.
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
     environment:
@@ -135,10 +142,15 @@ services:
       # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
       # (read-write). With S3, drop this mount.
       - blobs:/data/blobs
-    # The database only. db_net is the database's network: on a host where it carries
-    # other services too, give this worker a network of its own that holds only the
-    # database (or its pooler), and with BLOB_STORE=s3 one that reaches the endpoint.
-    networks: [db_net]
+    # A network of its own that holds only the database (or its pooler): not db_net,
+    # which carries other services of the host. Create it once, internal (no way out),
+    # and attach the database to it:
+    #   docker network create --internal speech_media_db
+    #   docker network connect speech_media_db <postgres or pooler container>
+    # and set POSTGRES_HOST in .env to a name the database has on it. With
+    # BLOB_STORE=s3 the worker also needs the endpoint: attach the endpoint (or a proxy
+    # that forwards only to it) to this network as well, never a network with a way out.
+    networks: [media_db_net]
     depends_on:
       speech-api: {condition: service_healthy}
 
@@ -150,5 +162,8 @@ volumes:
 networks:
   db_net:
     external: true
+  media_db_net:
+    external: true
+    name: ${MEDIA_DB_NETWORK:-speech_media_db}
   speech_net:
     external: true

@@ -72,11 +72,15 @@ services:
       REALTIME_PORT: "8000"
     volumes:
       - gigaam:/home/app/.cache/gigaam
-    # ffmpeg decodes uploaded phrases here too (under Landlock); a small private /tmp.
+    # ffmpeg decodes uploaded phrases here too (under Landlock): a read-only root and a
+    # small private /tmp. Landlock does not block UDP, Unix sockets with a path, or
+    # netlink: never mount a socket (docker.sock, the PostgreSQL socket directory) here.
+    read_only: true
     tmpfs:
       - /tmp:size=64m,mode=0700,uid=10005,gid=10005
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
     ports:
       - "127.0.0.1:${DEV_REALTIME_PORT:-8038}:8000"
     depends_on:
@@ -114,8 +118,12 @@ services:
     # The media pool: probes uploads and prepares the audio the daemon transcribes
     # (ffmpeg on untrusted files). No model: the small `api` image is enough. Read-only
     # root, no capabilities, and the tools run under Landlock (MEDIA_SANDBOX=required,
-    # the default: the worker does not start without it), so they see only their job's
-    # scratch directory and open no TCP connection.
+    # the default: the worker does not start without it), so they see only the files of
+    # their own call and open no TCP connection.
+    # Landlock does not block UDP (DNS included), Unix sockets with a path, or netlink:
+    # the network this container joins is all a hostile file could reach that way, and
+    # no socket (docker.sock, the PostgreSQL socket directory, any other) may ever be
+    # mounted into it.
     build:
       context: ../..
       target: api
