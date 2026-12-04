@@ -1,24 +1,34 @@
-"""specivo-speech fetch-models: weights downloaded explicitly into the engine cache."""
+"""specivo-speech fetch-models: weights downloaded explicitly into the models directory."""
 
 from __future__ import annotations
 
 import hashlib
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from specivo_speech.core import models_dir
 from specivo_speech.registry import fetch as fm
 
 
 @pytest.fixture
-def fake_gigaam(monkeypatch, tmp_path):
+def models(environ, tmp_path):
+    """MODELS_DIR of the test; the cache variables come back afterwards."""
+    root = tmp_path / "models"
+    environ.setenv("MODELS_DIR", str(root))
+    return root
+
+
+@pytest.fixture
+def fake_gigaam(monkeypatch, models):
     """A stand-in for the gigaam package: download writes known bytes."""
     payload = {"v4_ctc": b"weights-v4", "vad": b"weights-vad"}
     calls: list[str] = []
     mod = types.ModuleType("gigaam")
-    mod._CACHE_DIR = str(tmp_path / "cache")
+    mod._CACHE_DIR = str(models_dir.gigaam_dir(models))
     mod._MODEL_HASHES = {k: hashlib.md5(v).hexdigest() for k, v in payload.items()}
 
     def _download_model(name, root):
@@ -74,10 +84,58 @@ def test_network_failure_exits_non_zero(fake_gigaam, capsys):
     assert "FAILED" in capsys.readouterr().err
 
 
-def test_other_engines_are_left_to_themselves(fake_gigaam, capsys):
-    assert fm.main(["whisper-large-v3"]) == 0
+class _FakeUtils(types.ModuleType):
+    download_model: Callable[..., str]
+
+
+@pytest.fixture
+def fake_whisper(monkeypatch, models):
+    """A stand-in for faster_whisper.utils.download_model over a cache in memory."""
+    import os
+
+    cached: set[str] = set()
+    calls: list[tuple[str, bool, str]] = []
+    utils = _FakeUtils("faster_whisper.utils")
+
+    def download_model(name, local_files_only=False):
+        calls.append((name, local_files_only, os.environ["HF_HUB_CACHE"]))
+        if local_files_only and name not in cached:
+            raise FileNotFoundError(name)
+        cached.add(name)
+        return name
+
+    utils.download_model = download_model
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.ModuleType("faster_whisper"))
+    monkeypatch.setitem(sys.modules, "faster_whisper.utils", utils)
+    # NLTK's sentence splitter for the aligner (tests/test_models_dir.py covers it).
+    monkeypatch.setattr(models_dir, "ensure_punkt", lambda: calls.append(("punkt_tab", False, "")) or "present")
+    return calls
+
+
+def test_whisper_lands_in_the_hub_cache_under_models_dir(fake_gigaam, fake_whisper, models, capsys):
+    assert fm.main(["whisper-base"]) == 0
+    assert fake_whisper == [
+        ("base", True, str(models / "huggingface" / "hub")),
+        ("base", False, str(models / "huggingface" / "hub")),
+        ("punkt_tab", False, ""),
+    ]
+    assert "whisper-base: weights downloaded" in capsys.readouterr().out
+    fake_whisper.clear()
+    assert fm.main(["whisper-base"]) == 0
+    assert [c[1] for c in fake_whisper] == [True, False]
+    assert "whisper-base: weights present" in capsys.readouterr().out
     assert fake_gigaam.calls == []
-    assert "fetches its weights itself" in capsys.readouterr().out
+
+
+def test_whisper_download_failure_exits_non_zero(fake_whisper, monkeypatch, models, capsys):
+    import faster_whisper.utils as utils
+
+    def offline(name, local_files_only=False):
+        raise OSError("no route to host")
+
+    monkeypatch.setattr(utils, "download_model", offline)
+    assert fm.main(["whisper-base"]) == 1
+    assert "FAILED" in capsys.readouterr().err
 
 
 def test_unknown_model_fails(fake_gigaam):
@@ -92,7 +150,25 @@ def test_defaults_come_from_the_environment_without_repeats(monkeypatch):
     assert fm.default_model_ids() == ["gigaam-v4-ctc", "whisper-large-v3"]
 
 
-def test_cache_dir_option(fake_gigaam, tmp_path):
-    target = tmp_path / "elsewhere"
-    assert fm.main(["--cache-dir", str(target), "gigaam-v4-ctc"]) == 0
-    assert (target / "vad.ckpt").exists()
+def test_files_land_under_models_dir(fake_gigaam, models):
+    assert fm.main(["gigaam-v4-ctc"]) == 0
+    assert (models / "gigaam" / "vad.ckpt").exists()
+    assert (models / "gigaam" / "v4_ctc.ckpt").exists()
+
+
+def test_fetch_ignores_read_only_mode_but_needs_write_access(fake_gigaam, environ, models):
+    environ.setenv("MODELS_READ_ONLY", "true")
+    assert fm.main(["gigaam-v4-ctc"]) == 0
+    assert (models / "gigaam" / "v4_ctc.ckpt").exists()
+
+
+def test_cache_dir_option_is_gone(fake_gigaam):
+    with pytest.raises(SystemExit):
+        fm.main(["--cache-dir", "/tmp/x", "gigaam-v4-ctc"])
+
+
+def test_defaults_skip_an_engine_this_image_lacks(monkeypatch, capsys):
+    monkeypatch.setattr(fm.reg, "engine_installed", lambda spec: spec.engine != "gigaam")
+    assert fm.installed_defaults(["gigaam-v4-ctc", "whisper-base"]) == ["whisper-base"]
+    assert "gigaam-v4-ctc: skipped" in capsys.readouterr().out
+    assert fm.installed_defaults(["no-such-model"]) == ["no-such-model"]  # fails later, as before

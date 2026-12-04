@@ -232,10 +232,13 @@ def server_runs(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[tuple, d
     """Record ``uvicorn.run`` calls; development environment, proxy settings from the test."""
     import uvicorn
 
+    from specivo_speech.core import models_dir
     from specivo_speech.core.settings import get_settings
 
     seen: list[tuple[tuple, dict]] = []
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: seen.append((a, k)))
+    # The realtime worker prepares the models directory first (tests/test_models_dir.py).
+    monkeypatch.setattr(models_dir, "prepare", lambda *a, **k: seen.append((("models_dir.prepare",), {})))
     monkeypatch.setenv("ENVIRONMENT", "development")
     for name in (*_PROXY_VARS, "REALTIME_HOST", "REALTIME_PORT"):
         monkeypatch.delenv(name, raising=False)
@@ -260,7 +263,8 @@ def test_api_command_passes_the_proxy_options_to_uvicorn(server_runs) -> None:
 
 def test_realtime_command_passes_the_proxy_options_to_uvicorn(server_runs) -> None:
     assert cli.main(["realtime", "--root-path", "/recognize"]) == 0
-    [(args, kwargs)] = server_runs
+    prepared, (args, kwargs) = server_runs
+    assert prepared[0] == ("models_dir.prepare",)
     assert args == ("specivo_speech.realtime.main:app",)
     assert (kwargs["host"], kwargs["port"], kwargs["workers"], kwargs["access_log"]) == ("0.0.0.0", 8000, 1, False)
     assert (kwargs["root_path"], kwargs["proxy_headers"], kwargs["forwarded_allow_ips"]) == (

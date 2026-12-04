@@ -14,6 +14,18 @@
 #   S3_ADDRESSING_STYLE: path                  # virtual for AWS-style bucket host names
 #   S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
 #   S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+# - Models: weights live in one host directory, bind-mounted at /models (MODELS_DIR)
+#   into every service that loads or fetches models: ${MODELS_HOST_DIR:-./models}
+#   (relative paths are relative to this file). The containers run as uid 10005, so the
+#   directory must belong to it, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR
+#   (or give the services `user: "<uid>:<gid>"` of the directory's owner). A process
+#   that cannot write it stops at start with this fix in its message. Fetch ahead of
+#   time with the fetch-models service:
+#     docker compose run --rm fetch-models [MODEL_ID ...]
+#   Read-only: fetch first, then mount with :ro and set MODELS_READ_ONLY=true for the
+#   service; nothing is downloaded then, and a missing model fails with a message that
+#   names fetch-models. Fetching first also keeps two services from downloading the
+#   same file at once on their first start.
 x-db-env: &db-env
   POSTGRES_USER: ${POSTGRES_USER:-transcribe}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
@@ -65,9 +77,10 @@ services:
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
       HF_TOKEN: ${HF_TOKEN:-}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
+      MODELS_READ_ONLY: ${MODELS_READ_ONLY:-false}
     volumes:
       - blobs:/data/blobs
-      - huggingface:/home/app/.cache/huggingface
+      - ${MODELS_HOST_DIR:-./models}:/models
     depends_on:
       postgres: {condition: service_healthy}
     deploy:
@@ -77,6 +90,21 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
+
+  fetch-models:
+    # One-off: downloads weights into the models directory (always read-write here),
+    # e.g. `docker compose run --rm fetch-models whisper-large-v3`. Never started by `up`.
+    profiles: [tools]
+    build:
+      context: ../..
+      target: cuda
+    # An entrypoint, so the model ids given to `run` are its arguments.
+    entrypoint: ["specivo-speech", "fetch-models"]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-}
+    volumes:
+      - ${MODELS_HOST_DIR:-./models}:/models
 
   media:
     # The media pool: probes uploads and prepares the audio the daemon transcribes
@@ -125,7 +153,6 @@ services:
 volumes:
   postgres_data:
   blobs:
-  huggingface:
   media-scratch:
 
 networks:

@@ -37,7 +37,7 @@ commands:
   migrate       apply database schema migrations (--status shows the revision)
   tenants       manage tenants
   keys          manage the API keys of tenants
-  fetch-models  download model weights into the engine cache
+  fetch-models  download model weights into the models directory (MODELS_DIR)
 
 `specivo-speech COMMAND --help` describes a command.
 """

@@ -54,6 +54,7 @@ os.environ.setdefault("POSTGRES_USER", "transcribe")
 os.environ.setdefault("POSTGRES_PASSWORD", "devpassword")
 os.environ.setdefault("POSTGRES_DB", "transcribe")
 
+
 from specivo_speech.api.main import app
 from specivo_speech.core import keys
 from specivo_speech.core.settings import DatabaseSettings, Settings, get_settings
@@ -63,6 +64,50 @@ from specivo_speech.store import guard
 from specivo_speech.store.repos import keys as key_repo
 from specivo_speech.store.repos import tenants as tenant_repo
 from specivo_speech.store.tables import metadata
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _models_dir_of_the_tests(tmp_path_factory) -> Iterator[None]:
+    """No test reaches the developer's models directory (the native default under HOME)."""
+    previous = os.environ.get("MODELS_DIR")
+    os.environ["MODELS_DIR"] = str(tmp_path_factory.mktemp("models"))
+    yield
+    if previous is None:
+        os.environ.pop("MODELS_DIR", None)
+    else:
+        os.environ["MODELS_DIR"] = previous
+
+
+_MODELS_ENV_VARS = (
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "HF_ASSETS_CACHE",
+    "HF_XET_CACHE",
+    "TORCH_HOME",
+    "XDG_CACHE_HOME",
+    "HF_HUB_OFFLINE",
+    "PYANNOTE_METRICS_ENABLED",
+    "HF_HUB_DISABLE_TELEMETRY",
+    "NLTK_DATA",
+    "HUGGINGFACE_HUB_CACHE",
+    "TRANSFORMERS_CACHE",
+    "PYTORCH_TRANSFORMERS_CACHE",
+    "PYTORCH_PRETRAINED_BERT_CACHE",
+    "MODELS_READ_ONLY",
+)
+
+
+@pytest.fixture
+def environ(monkeypatch) -> Iterator[pytest.MonkeyPatch]:
+    """The test starts without the variables ``core.models_dir.prepare`` sets or removes;
+    they come back afterwards."""
+    saved = dict(os.environ)
+    for name in _MODELS_ENV_VARS:
+        os.environ.pop(name, None)
+    yield monkeypatch
+    os.environ.clear()
+    os.environ.update(saved)
+
 
 # The one source of the test database's address: POSTGRES_HOST / POSTGRES_PORT.
 TEST_PG_HOST = os.environ.get("POSTGRES_HOST", "localhost")

@@ -19,6 +19,19 @@
 #   S3_ADDRESSING_STYLE: path                  # virtual for AWS-style bucket host names
 #   S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
 #   S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+#
+# - Models: weights live in one host directory, bind-mounted at /models (MODELS_DIR)
+#   into every service that loads or fetches models: ${MODELS_HOST_DIR:-./models}
+#   (relative paths are relative to this file). The containers run as uid 10005, so the
+#   directory must belong to it, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR
+#   (or give the services `user: "<uid>:<gid>"` of the directory's owner). A process
+#   that cannot write it stops at start with this fix in its message. Fetch ahead of
+#   time with the fetch-models service:
+#     docker compose -p specivo-speech-dev -f deploy/local/compose.yml run --rm fetch-models [MODEL_ID ...]
+#   Read-only: fetch first, then mount with :ro and set MODELS_READ_ONLY=true for the
+#   service; nothing is downloaded then, and a missing model fails with a message that
+#   names fetch-models. Fetching first also keeps two services from downloading the
+#   same file at once on their first start.
 x-db-env: &db-env
   # The development database password is accepted only here.
   ENVIRONMENT: development
@@ -70,8 +83,9 @@ services:
     environment:
       <<: *db-env
       REALTIME_PORT: "8000"
+      MODELS_READ_ONLY: ${MODELS_READ_ONLY:-false}
     volumes:
-      - gigaam:/home/app/.cache/gigaam
+      - ${MODELS_HOST_DIR:-./models}:/models
     # ffmpeg decodes uploaded phrases here too (under Landlock): a read-only root and a
     # small private /tmp. Landlock does not block UDP, Unix sockets with a path, or
     # netlink: never mount a socket (docker.sock, the PostgreSQL socket directory) here.
@@ -106,12 +120,28 @@ services:
       DEFAULT_MODEL: ${DEFAULT_MODEL:-}
       TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
+      MODELS_READ_ONLY: ${MODELS_READ_ONLY:-false}
     volumes:
       - blobs:/data/blobs
-      - huggingface:/home/app/.cache/huggingface
-      - gigaam:/home/app/.cache/gigaam
+      - ${MODELS_HOST_DIR:-./models}:/models
     depends_on:
       postgres: {condition: service_healthy}
+
+  fetch-models:
+    # One-off: downloads weights into the models directory (always read-write here),
+    # e.g. `... run --rm fetch-models whisper-base`. Never started by `up`.
+    profiles: [tools]
+    build:
+      context: ../..
+      target: cpu
+      args:
+        CPU_ENGINE_EXTRA: daemon-cpu
+    # An entrypoint, so the model ids given to `run` are its arguments.
+    entrypoint: ["specivo-speech", "fetch-models"]
+    environment:
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-}
+    volumes:
+      - ${MODELS_HOST_DIR:-./models}:/models
 
   media:
     profiles: [daemon]
@@ -161,8 +191,6 @@ services:
 volumes:
   postgres_data:
   blobs:
-  huggingface:
-  gigaam:
   media-scratch:
 
 networks:

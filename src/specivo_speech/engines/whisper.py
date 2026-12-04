@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from specivo_speech.core import models_dir
 from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.engines import batching, recognition_audio
 from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
@@ -129,8 +130,16 @@ def _load_backend(model: ModelEntry, device: str, compute_type: str) -> WhisperB
     from faster_whisper.transcribe import TranscriptionOptions
     from whisperx.asr import WhisperModel
 
-    threads = load_engine_settings().whisper_threads
-    loaded = WhisperModel(whisper_model_name(model), device=device, compute_type=compute_type, cpu_threads=threads)
+    settings = load_engine_settings()
+    # The weights come from the Hugging Face cache under MODELS_DIR (HF_HUB_CACHE).
+    with models_dir.loading(f"Whisper model {model.id}", model.id, settings):
+        loaded = WhisperModel(
+            whisper_model_name(model),
+            device=device,
+            compute_type=compute_type,
+            cpu_threads=settings.whisper_threads,
+            local_files_only=settings.models_read_only,
+        )
     options = TranscriptionOptions(**{**_OPTIONS, "multilingual": loaded.model.is_multilingual})
     return _Model(loaded, options)
 

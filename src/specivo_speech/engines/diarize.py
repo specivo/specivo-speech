@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from specivo_speech.core import models_dir
 from specivo_speech.engines import recognition_audio
 from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
 from specivo_speech.engines.versions import library_version
@@ -49,7 +50,9 @@ class _Pipeline:
 def _load_backend(token: str | None, device: str) -> DiarizeBackend:
     from whisperx.diarize import DiarizationPipeline
 
-    return _Pipeline(DiarizationPipeline(model_name=_PIPELINE, token=token, device=device))
+    # The pipeline and its models come from the Hugging Face cache under MODELS_DIR.
+    with models_dir.loading(f"the diarization pipeline {_PIPELINE}"):
+        return _Pipeline(DiarizationPipeline(model_name=_PIPELINE, token=token, device=device))
 
 
 @dataclass

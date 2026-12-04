@@ -25,3 +25,5 @@ transcripts/
 
 # Local agent settings
 .claude/
+# Model directories of the compose examples (MODELS_HOST_DIR default)
+/deploy/*/models/

@@ -24,6 +24,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
+from specivo_speech.core import models_dir
+from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.engines import recognition_audio
 from specivo_speech.engines.memory import free_device_memory, is_out_of_memory
 from specivo_speech.engines.versions import library_version
@@ -74,15 +76,39 @@ class _Model:
         return [(str(w.get("word", "")), w.get("start"), w.get("end"), w.get("score")) for w in result["word_segments"]]
 
 
+def model_name(language: str) -> str | None:
+    """The aligner model of ``language``: ours first, then WhisperX's defaults."""
+    from whisperx.alignment import DEFAULT_ALIGN_MODELS_HF, DEFAULT_ALIGN_MODELS_TORCH
+
+    for table in (ALIGNMENT_MODELS, DEFAULT_ALIGN_MODELS_TORCH, DEFAULT_ALIGN_MODELS_HF):
+        if language in table:
+            return table[language]
+    return None
+
+
 def _load_backend(language: str, device: str) -> AlignBackend:
     import whisperx
 
+    name = model_name(language)
+    if name is None:
+        raise PermanentStageError("alignment_unavailable", f"no aligner for {language}")
+    settings = load_engine_settings()
     try:
-        model, metadata = whisperx.load_align_model(
-            language_code=language, device=device, model_name=ALIGNMENT_MODELS.get(language)
-        )
-    except ValueError as exc:  # WhisperX has no model for the language
-        raise PermanentStageError("alignment_unavailable", f"no aligner for {language}") from exc
+        # Hugging Face models go to the hub cache, torchaudio bundles to TORCH_HOME/hub,
+        # both under MODELS_DIR.
+        with models_dir.loading(f"the aligner {name} ({language})", None, settings):
+            # WhisperX's align() splits sentences with NLTK and would download its data
+            # into ~/nltk_data at job time: fetched (or required) under MODELS_DIR here.
+            models_dir.ensure_punkt(settings)
+            model, metadata = whisperx.load_align_model(
+                language_code=language, device=device, model_name=name, model_cache_only=settings.models_read_only
+            )
+    except ValueError as exc:  # WhisperX could not load the model
+        if settings.models_read_only:  # not in the read-only directory
+            raise models_dir.not_installed(
+                f"the aligner {name} ({language})", settings.models_dir, models_dir.fetch_hint(None)
+            ) from exc
+        raise PermanentStageError("alignment_unavailable", f"the aligner {name} for {language} did not load") from exc
     return _Model(model, metadata, device)
 
 
