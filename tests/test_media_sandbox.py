@@ -31,6 +31,10 @@ pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Li
 
 LAUNCHER = Path(launcher.__file__)
 PYTHON = os.path.realpath(sys.executable)
+# The stand-in tool is this interpreter: it needs its whole installation (the standard
+# library next to its bin/), which lies outside /usr when Python is not the system one
+# (uv, pyenv, a CI runner's tool cache). The real tools, ffmpeg and ffprobe, live in /usr.
+PYTHON_PREFIX = os.path.realpath(sys.base_prefix)
 ABI = launcher.landlock_abi()
 
 
@@ -54,7 +58,7 @@ def _launch(
         "ppid": os.getpid() if ppid is None else ppid,
         "sandbox": sandbox,
         "limits": {"memory": -1, "cpu": 20, "fsize": 10 * 1024 * 1024},
-        "exec_dirs": sorted({"/usr", "/lib", "/lib64", "/bin", os.path.dirname(PYTHON)}),
+        "exec_dirs": sorted({"/usr", "/lib", "/lib64", "/bin", os.path.dirname(PYTHON), PYTHON_PREFIX}),
         "grants": grants if grants is not None else [[str(work / "input"), "read"], [str(work / "output"), "write"]],
         "token": "t0",
     }
