@@ -301,21 +301,15 @@ def test_database_url_keeps_every_part_intact(clean_env: pytest.MonkeyPatch) -> 
     url = Settings().database_url
     parsed = make_url(url.render_as_string(hide_password=False))
     for candidate in (url, parsed):
-        assert candidate.drivername == "postgresql+asyncpg"
+        assert candidate.drivername == "postgresql+psycopg"
         assert (candidate.username, candidate.password) == ("speech user", _AWKWARD_PASSWORD)
         assert (candidate.host, candidate.port, candidate.database) == ("db.example.test", 6543, "speech/db")
     assert _AWKWARD_PASSWORD not in str(url) and _AWKWARD_PASSWORD not in repr(url)
 
 
-def test_psycopg_params_are_separate_keyword_arguments(clean_env: pytest.MonkeyPatch) -> None:
-    clean_env.setenv("POSTGRES_PASSWORD", _AWKWARD_PASSWORD)
-    assert DatabaseSettings().psycopg_params() == {
-        "host": "localhost",
-        "port": 5432,
-        "user": "transcribe",
-        "password": _AWKWARD_PASSWORD,
-        "dbname": "transcribe",
-    }
+def test_psycopg_params_are_gone() -> None:
+    """One driver, one URL: no separate keyword arguments for a second driver."""
+    assert not hasattr(DatabaseSettings, "psycopg_params")
 
 
 # --- data directories ---------------------------------------------------------------------

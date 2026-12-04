@@ -3,8 +3,9 @@
     specivo-speech api [--host H] [--port P] [--reload] [--no-access-log] [PROXY FLAGS]
     specivo-speech daemon
     specivo-speech realtime [PROXY FLAGS]
-    specivo-speech migrate [--status]
-    specivo-speech keys create --name NAME --scopes recognize
+    specivo-speech migrate [--status | --to REV]
+    specivo-speech tenants create NAME
+    specivo-speech keys create --tenant NAME --name LABEL --scopes recognize
     specivo-speech fetch-models [MODEL_ID ...]
 
 Every subcommand has its own argument parser: ``--help`` prints its usage and exits
@@ -33,8 +34,9 @@ commands:
   api           run the HTTP API (uvicorn)
   daemon        run the batch transcription daemon
   realtime      run the realtime recognize worker
-  migrate       apply database schema migrations (--status lists them)
-  keys          manage API clients and keys
+  migrate       apply database schema migrations (--status shows the revision)
+  tenants       manage tenants
+  keys          manage the API keys of tenants
   fetch-models  download model weights into the engine cache
 
 `specivo-speech COMMAND --help` describes a command.
@@ -136,15 +138,21 @@ def _realtime(argv: Sequence[str]) -> int:
 
 
 def _migrate(argv: Sequence[str]) -> int:
-    from specivo_speech.store.migrate import main
+    from specivo_speech.cli.migrate import main
 
     return main(list(argv))
+
+
+def _tenants(argv: Sequence[str]) -> int:
+    from specivo_speech.cli.keys import tenants_main
+
+    return tenants_main(list(argv))
 
 
 def _keys(argv: Sequence[str]) -> int:
-    from specivo_speech.core.keys import main
+    from specivo_speech.cli.keys import keys_main
 
-    return main(list(argv))
+    return keys_main(list(argv))
 
 
 def _fetch_models(argv: Sequence[str]) -> int:
@@ -158,6 +166,7 @@ COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
     "daemon": _daemon,
     "realtime": _realtime,
     "migrate": _migrate,
+    "tenants": _tenants,
     "keys": _keys,
     "fetch-models": _fetch_models,
 }

@@ -12,6 +12,7 @@ defaults are the ones the processes used before they shared this module.
   environment, or a test changing a variable, sees the current value).
 - ``EngineSettings``: what the engines read when they load a model.
 - ``DatabaseSettings``: the connection alone, for the migration and key commands.
+- ``JobSettings``: model defaults and retries of jobs (API and daemon).
 - ``DataDirSettings``: the upload and transcript directories (API and daemon).
 - ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
 
@@ -88,15 +89,17 @@ class DatabaseSettings(BaseSettings):
 
     @property
     def database_url(self) -> URL:
-        """SQLAlchemy URL of the API (asyncpg driver).
+        """SQLAlchemy URL of every process (psycopg 3 driver).
 
+        One URL for both sides: ``create_engine`` uses psycopg synchronously (daemon,
+        commands, migrations), ``create_async_engine`` asynchronously (API, realtime).
         Built from its parts, so any character in the user name or password is safe.
         ``str()`` and ``repr()`` of the URL mask the password.
         """
         from sqlalchemy import URL  # every extra that connects installs SQLAlchemy
 
         return URL.create(
-            "postgresql+asyncpg",
+            "postgresql+psycopg",
             username=self.postgres_user,
             password=self.postgres_password.get_secret_value(),
             host=self.postgres_host,
@@ -117,20 +120,6 @@ class DatabaseSettings(BaseSettings):
                 f"'{DEV_DATABASE_PASSWORD}'. Set a real password, or ENVIRONMENT=development "
                 "for a local development setup."
             )
-
-    def psycopg_params(self) -> dict[str, Any]:
-        """Keyword arguments of ``psycopg2.connect`` (migration runner, daemon, keys).
-
-        Separate arguments, not a connection string, so no value needs quoting. The
-        dictionary holds the password: pass it on, never log it.
-        """
-        return {
-            "host": self.postgres_host,
-            "port": self.postgres_port,
-            "user": self.postgres_user,
-            "password": self.postgres_password.get_secret_value(),
-            "dbname": self.postgres_db,
-        }
 
 
 class DataDirSettings(BaseSettings):
@@ -174,14 +163,33 @@ class ProxySettings(BaseSettings):
         }
 
 
-class Settings(ProxySettings, DataDirSettings, DatabaseSettings):
+class JobSettings(BaseSettings):
+    """How transcription jobs are made and retried: read by the API (at submit) and the daemon."""
+
+    model_config = _COMMON
+
+    # Unset: the registry's default model.
+    default_model: str | None = Field(default=None, alias="DEFAULT_MODEL")
+    # Comma-separated model ids offered by GET /models; empty: every model.
+    enabled_models: str = Field(default="", alias="ENABLED_MODELS")
+    # Automatic retries of a failed or interrupted job: it gets 1 + MAX_FILE_RETRIES attempts.
+    max_file_retries: int = Field(default=2, ge=0, alias="MAX_FILE_RETRIES")
+
+    def enabled_model_ids(self) -> list[str] | None:
+        """The ENABLED_MODELS list, or None for every model."""
+        ids = [x.strip() for x in self.enabled_models.split(",") if x.strip()]
+        return ids or None
+
+
+class Settings(ProxySettings, DataDirSettings, JobSettings, DatabaseSettings):
     """The API process."""
 
     model_config = _COMMON
 
     max_upload_bytes: int = Field(default=2 * 1024 * 1024 * 1024, alias="MAX_UPLOAD_BYTES")  # 2 GB
     # Apply pending schema migrations at start (store.migrate). Turn off when a
-    # deployment runs `specivo-speech migrate` as a separate step.
+    # deployment runs `specivo-speech migrate` as a separate step: the process then
+    # refuses to start while the database is not at the current schema.
     migrate_on_start: bool = Field(default=True, alias="MIGRATE_ON_START")
 
 
@@ -257,7 +265,7 @@ def load_engine_settings() -> EngineSettings:
     return EngineSettings()
 
 
-class DaemonSettings(EngineSettings, DataDirSettings, DatabaseSettings):
+class DaemonSettings(EngineSettings, DataDirSettings, JobSettings, DatabaseSettings):
     """The batch daemon."""
 
     model_config = _COMMON
@@ -265,17 +273,16 @@ class DaemonSettings(EngineSettings, DataDirSettings, DatabaseSettings):
     device: str = Field(default="cuda", alias="DEVICE")
     compute_type: str = Field(default="float16", alias="COMPUTE_TYPE")
     diarize_device: str | None = Field(default=None, alias="DIARIZE_DEVICE")
-    # Unset: the registry's default model.
-    default_model: str | None = Field(default=None, alias="DEFAULT_MODEL")
     # Load the default model at start (true) or with the first file (false).
     preload_model: EnvFlag = Field(default=True, alias="PRELOAD_MODEL")
     # Release the model after this many idle seconds; 0 keeps it loaded.
     model_idle_unload_secs: float = Field(default=0.0, alias="MODEL_IDLE_UNLOAD_SECS")
     migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")
-    # File claims and retries (see queue.claims.RecoveryConfig).
+    # Job claims and retries (see queue.claims.RecoveryConfig). A claimed job's lease
+    # runs STALE_CLAIM_SECS from the last heartbeat; a job whose lease ran out is
+    # returned to the queue by the sweep (an interruption costs an attempt).
     claim_heartbeat_secs: int = Field(default=30, alias="CLAIM_HEARTBEAT_SECS")
     stale_claim_secs: int = Field(default=300, alias="STALE_CLAIM_SECS")
-    max_file_retries: int = Field(default=2, alias="MAX_FILE_RETRIES")
     retry_backoff_secs: int = Field(default=60, alias="RETRY_BACKOFF_SECS")
     retry_backoff_max_secs: int = Field(default=3600, alias="RETRY_BACKOFF_MAX_SECS")
 

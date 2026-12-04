@@ -7,7 +7,7 @@ unauthenticated caller learns only that the process is up. The service details a
 
 from fastapi import APIRouter
 
-from specivo_speech.api.models import LivenessResponse
+from specivo_speech.api.schemas import LivenessResponse
 
 router = APIRouter(tags=["health"])
 

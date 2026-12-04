@@ -1,8 +1,10 @@
 """Admin endpoints (admin scope).
 
-``GET /admin/status`` carries what the unauthenticated ``GET /health`` used to show: the
-daemon state, the current file, GPU and disk usage, and the queue and file counts.
+``GET /admin/status``: the live workers (state, loaded models, current job), job counts
+by status over all tenants, GPU and disk usage.
 """
+
+from __future__ import annotations
 
 import asyncio
 import subprocess
@@ -10,23 +12,17 @@ from typing import Annotated
 
 import psutil
 from fastapi import APIRouter, Depends
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from specivo_speech.api.auth import require_admin
-from specivo_speech.api.database import get_db
-from specivo_speech.api.models import (
-    AdminStatusResponse,
-    DiskUsage,
-    File,
-    FileStatusCount,
-    GpuInfo,
-    Queue,
-    QueueSummary,
-    Setting,
-)
+from specivo_speech.api.auth import Principal, require_admin
+from specivo_speech.api.schemas import AdminStatusResponse, DiskUsage, GpuInfo, JobStatusCount, WorkerStatus
+from specivo_speech.core.settings import Settings, get_settings
+from specivo_speech.store.engine import abegin
+from specivo_speech.store.repos import jobs, workers
 
-router = APIRouter(tags=["admin"], dependencies=[Depends(require_admin)])
+router = APIRouter(tags=["admin"])
+
+# A worker counts as live when it was heard from within this many seconds.
+LIVE_WORKER_SECS = 300.0
 
 
 def _get_gpu_info() -> GpuInfo:
@@ -63,37 +59,33 @@ def _get_disk_usage(path: str) -> DiskUsage | None:
 
 
 @router.get("/admin/status", response_model=AdminStatusResponse)
-async def admin_status(db: Annotated[AsyncSession, Depends(get_db)]) -> AdminStatusResponse:
-    """Daemon state, current file, GPU, disk and queue and file counts (admin scope)."""
-    settings_result = await db.execute(
-        select(Setting).where(Setting.key.in_(["daemon_status", "models_loaded", "current_file_id"]))
-    )
-    settings_map: dict[str, str] = {row.key: row.value for row in settings_result.scalars()}
-
-    daemon_status = settings_map.get("daemon_status", "unknown")
-    models_loaded = settings_map.get("models_loaded", "false").lower() == "true"
-    current_file_id = settings_map.get("current_file_id") or None
-
-    queue_counts_result = await db.execute(select(Queue.status, func.count(Queue.id)).group_by(Queue.status))
-    queue_summary = QueueSummary()
-    for status_val, count in queue_counts_result:
-        setattr(queue_summary, status_val.value, count)
-
-    file_counts_result = await db.execute(select(File.status, func.count(File.id)).group_by(File.status))
-    file_summary = FileStatusCount()
-    for status_val, count in file_counts_result:
-        setattr(file_summary, status_val.value, count)
-
+async def admin_status(
+    _: Annotated[Principal, Depends(require_admin)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AdminStatusResponse:
+    """Live workers, job counts by status, GPU and disk (admin scope)."""
+    async with abegin() as conn:
+        live = await conn.run_sync(workers.list_live, LIVE_WORKER_SECS)
+        counts = await conn.run_sync(jobs.count_by_status)
     # nvidia-smi may take seconds and statvfs may block on a network mount: off the loop.
     gpu_info, disk_usage = await asyncio.gather(
-        asyncio.to_thread(_get_gpu_info), asyncio.to_thread(_get_disk_usage, "/data")
+        asyncio.to_thread(_get_gpu_info), asyncio.to_thread(_get_disk_usage, settings.uploads_dir)
     )
     return AdminStatusResponse(
-        daemon_status=daemon_status,
-        models_loaded=models_loaded,
-        current_file_id=current_file_id,
+        workers=[
+            WorkerStatus(
+                id=w.id,
+                kind=w.kind,
+                pool=w.pool,
+                state=w.state,
+                models=list(w.models),
+                current_job_id=w.current_job_id,
+                started_at=w.started_at,
+                heartbeat_at=w.heartbeat_at,
+            )
+            for w in live
+        ],
+        jobs=JobStatusCount(**counts),
         gpu_info=gpu_info,
         disk_usage=disk_usage,
-        queue_summary=queue_summary,
-        file_summary=file_summary,
     )

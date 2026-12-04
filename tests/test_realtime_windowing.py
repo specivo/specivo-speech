@@ -14,10 +14,8 @@ import itertools
 import wave
 
 import numpy as np
-import psycopg2
 import pytest
 
-from specivo_speech.core import keys
 from specivo_speech.core.settings import RealtimeSettings
 from specivo_speech.realtime import windowing
 from specivo_speech.realtime.service import (
@@ -26,19 +24,19 @@ from specivo_speech.realtime.service import (
     Word,
     join_recognitions,
 )
-from tests.conftest import TEST_PG_DSN
-from tests.test_realtime import URL, _assert_error, _client, _h, _make
+from tests.test_realtime import URL, _assert_error, _client, _h, _make, create_key
 
 SR = 16000
 
 
 @pytest.fixture
-def recognize_key(db_session) -> str:
-    conn = psycopg2.connect(TEST_PG_DSN)
-    try:
-        return keys.create_client(conn, "phone", ["recognize"])
-    finally:
-        conn.close()
+def db_session(db):
+    return db
+
+
+@pytest.fixture
+def recognize_key(north) -> str:
+    return create_key(north, "phone", ["recognize"])
 
 
 BASE_HZ = 300.0

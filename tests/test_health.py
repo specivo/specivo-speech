@@ -1,20 +1,15 @@
 """Liveness without a key, the service details behind the admin scope."""
 
-import psycopg2
 import pytest
 from httpx import AsyncClient
 
-from specivo_speech.core import keys
-from tests.conftest import TEST_PG_DSN, auth_headers, create_queue, upload_file
+from specivo_speech.core.ids import new_id
+from specivo_speech.store.engine import begin
+from specivo_speech.store.repos import workers
+from tests import helpers
+from tests.conftest import auth_headers, store_key, upload_file
 
 STATUS_URL = "/api/v1/admin/status"
-
-
-@pytest.fixture
-def pg(db_session):
-    conn = psycopg2.connect(TEST_PG_DSN)
-    yield conn
-    conn.close()
 
 
 def _h(key: str) -> dict[str, str]:
@@ -37,8 +32,9 @@ class TestAdminStatus:
         assert (await unauth_client.get(STATUS_URL)).status_code == 401
 
     @pytest.mark.parametrize("scope", ["read", "batch", "recognize"])
-    async def test_needs_the_admin_scope(self, unauth_client: AsyncClient, pg, scope: str):
-        key = keys.create_client(pg, f"no-admin-{scope}", [scope])
+    async def test_needs_the_admin_scope(self, unauth_client: AsyncClient, north, scope: str):
+        key = f"ssk_north-{scope}-key-for-the-status-test-0001"
+        store_key(north, key, [scope], name=scope)
         resp = await unauth_client.get(STATUS_URL, headers=_h(key))
         assert resp.status_code == 403
         assert "admin" in resp.json()["detail"]
@@ -47,34 +43,35 @@ class TestAdminStatus:
         resp = await client.get(STATUS_URL, headers=auth_headers())
         assert resp.status_code == 200
         data = resp.json()
-        assert set(data) == {
-            "daemon_status",
-            "models_loaded",
-            "current_file_id",
-            "gpu_info",
-            "disk_usage",
-            "queue_summary",
-            "file_summary",
-        }
-        assert data["daemon_status"] == "stopped"
-        assert data["models_loaded"] is False
-        assert data["current_file_id"] is None
+        assert set(data) == {"workers", "jobs", "gpu_info", "disk_usage"}
+        assert data["workers"] == []
+        assert set(data["jobs"].values()) == {0}
         assert isinstance(data["gpu_info"]["available"], bool)
-        assert data["queue_summary"] == {"active": 0, "paused": 0, "completed": 0, "archived": 0}
-        assert set(data["file_summary"].values()) == {0}
 
-    async def test_counts_queues_and_files(self, client: AsyncClient):
-        q = await create_queue(client, "status-queue")
-        await upload_file(client, q["name"])
+    async def test_counts_jobs_of_every_tenant(self, client: AsyncClient):
+        from tests.conftest import other_headers
+
+        await upload_file(client)
+        await upload_file(client, headers=other_headers())
+        helpers.claim()
         data = (await client.get(STATUS_URL, headers=auth_headers())).json()
-        assert data["queue_summary"]["active"] == 1
-        assert data["file_summary"]["pending"] == 1
+        assert data["jobs"]["queued"] == 1
+        assert data["jobs"]["running"] == 1
+
+    async def test_lists_live_workers(self, client: AsyncClient):
+        worker_id = new_id()
+        with begin() as conn:
+            workers.register(conn, workers.NewWorker(id=worker_id, kind="inference", host="node-1", version="0.1.0"))
+            workers.update_state(conn, worker_id, state="idle", models=["gigaam-v4-ctc"])
+        (worker,) = (await client.get(STATUS_URL, headers=auth_headers())).json()["workers"]
+        assert worker["id"] == str(worker_id)
+        assert (worker["state"], worker["models"]) == ("idle", ["gigaam-v4-ctc"])
 
     async def test_gpu_and_disk_probes_run_off_the_event_loop(self, client: AsyncClient, monkeypatch):
         import threading
 
-        from specivo_speech.api.models import GpuInfo
         from specivo_speech.api.routers import admin
+        from specivo_speech.api.schemas import GpuInfo
 
         loop_thread = threading.get_ident()
         seen: list[int] = []

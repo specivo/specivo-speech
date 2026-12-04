@@ -1,384 +1,165 @@
+"""``/api/v1/files``: upload, status, retry, transcript, events, delete.
+
+The earlier service's routes over the jobs schema (see ``api/legacy_files.py``): the id
+in the path is the transcription job's id. Replaced by the ``/v1`` API.
+"""
+
+from __future__ import annotations
+
 import json
-import os
 import uuid
-from datetime import datetime
-from pathlib import Path
 from typing import Annotated
 
 import aiofiles
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile, status
-from fastapi import File as FastAPIFile
 from fastapi.responses import Response
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel, Field
 
-from specivo_speech.api.auth import require_read_batch
-from specivo_speech.api.database import get_db
-from specivo_speech.api.models import (
-    File,
-    FileResponse,
-    FileStatus,
-    FileUploadResponse,
-    Log,
-    LogLevel,
-    LogResponse,
-    Queue,
-    QueueStatus,
-)
-from specivo_speech.api.routers.queues import _validate_model_selection
-from specivo_speech.api.storage import remove_file_artifacts
+from specivo_speech.api import legacy_files
+from specivo_speech.api.auth import Principal, require_read_batch
+from specivo_speech.api.schemas import FileResponse, FileUploadResponse, JobEventResponse
+from specivo_speech.api.storage import TooLarge
 from specivo_speech.core.settings import Settings, get_settings
+from specivo_speech.registry import model_registry as reg
 
-router = APIRouter(
-    prefix="/files",
-    tags=["files"],
-    dependencies=[Depends(require_read_batch)],
-)
+router = APIRouter(prefix="/files", tags=["files"])
 
-
-async def _get_or_create_queue(db: AsyncSession, queue_name: str) -> Queue:
-    result = await db.execute(select(Queue).where(Queue.name == queue_name))
-    queue = result.scalar_one_or_none()
-    if queue is None:
-        queue = Queue(id=uuid.uuid4(), name=queue_name)
-        db.add(queue)
-        await db.flush()
-    return queue
+Caller = Annotated[Principal, Depends(require_read_batch)]
+AppSettings = Annotated[Settings, Depends(get_settings)]
 
 
-def reopen_if_completed(queue: Queue) -> bool:
-    """Reopen a completed queue that gets a new file (status active, completed_at null).
-
-    Clients may reuse one queue name for files that arrive over time; "completed" only
-    means nothing was left to do. A paused or archived queue keeps its status.
-    """
-    if queue.status != QueueStatus.completed:
-        return False
-    queue.status = QueueStatus.active
-    queue.completed_at = None
-    return True
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
 
 
-async def _next_position(db: AsyncSession, queue_id: uuid.UUID) -> int:
-    result = await db.execute(select(func.max(File.position)).where(File.queue_id == queue_id))
-    max_pos = result.scalar_one_or_none()
-    return (max_pos + 1) if max_pos is not None else 0
+def _validate_model_selection(model: str | None, language: str | None, diarize_method: str | None) -> None:
+    if model is None and diarize_method is None:
+        return
+    try:
+        reg.validate_combo(model or reg.DEFAULT_MODEL_ID, language, diarize_method)
+    except reg.ComboError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+class UploadFields(BaseModel):
+    """The upload's form: the media and its options."""
+
+    file: UploadFile
+    queue_name: str | None = Field(default=None, max_length=200)
+    language: str | None = None
+    quality: str | None = None
+    no_diarize: bool | None = None
+    model: str | None = None
+    diarize_method: str | None = None
+    recording_datetime: str | None = None
 
 
 @router.post("/upload", response_model=FileUploadResponse, status_code=status.HTTP_201_CREATED)
 async def upload_file(
-    db: Annotated[AsyncSession, Depends(get_db)],
-    settings: Annotated[Settings, Depends(get_settings)],
-    file: UploadFile = FastAPIFile(...),
-    queue_name: str = Form(...),
-    language: str | None = Form(default=None),
-    quality: str | None = Form(default=None),
-    no_diarize: bool | None = Form(default=None),
-    model: str | None = Form(default=None),
-    diarize_method: str | None = Form(default=None),
-    recording_datetime: str | None = Form(default=None),
+    principal: Caller,
+    settings: AppSettings,
+    fields: Annotated[UploadFields, Form()],
 ) -> FileUploadResponse:
-    _validate_model_selection(model, language, diarize_method)
-
-    # Validate content length if provided
-    content_length = file.size
-    if content_length is not None and content_length > settings.max_upload_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File exceeds maximum size of {settings.max_upload_bytes} bytes",
-        )
-
-    upload_dir = Path(settings.uploads_dir)
-    upload_dir.mkdir(parents=True, exist_ok=True)
-
-    original_name = file.filename or "upload"
-    ext = Path(original_name).suffix
-    file_id = uuid.uuid4()
-    stored_filename = f"{file_id}{ext}"
-    stored_path = str(upload_dir / stored_filename)
-
-    # Stream file to disk
-    total_bytes = 0
-    chunk_size = 1024 * 1024  # 1 MB
+    """Upload media and queue its transcription. ``queue_name`` is kept as the job's ``client_ref``."""
+    file = fields.file
+    _validate_model_selection(fields.model, fields.language, fields.diarize_method)
+    if file.size is not None and file.size > settings.max_upload_bytes:
+        raise _too_large(settings)
+    form = legacy_files.UploadForm(
+        filename=file.filename or "upload",
+        client_ref=fields.queue_name,
+        language=fields.language,
+        quality=fields.quality,
+        no_diarize=fields.no_diarize,
+        model=fields.model,
+        diarize_method=fields.diarize_method,
+        recording_datetime=fields.recording_datetime,
+    )
     try:
-        async with aiofiles.open(stored_path, "wb") as out_file:
-            while True:
-                chunk = await file.read(chunk_size)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > settings.max_upload_bytes:
-                    await out_file.close()
-                    os.unlink(stored_path)
-                    raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail=f"File exceeds maximum size of {settings.max_upload_bytes} bytes",
-                    )
-                await out_file.write(chunk)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        if os.path.exists(stored_path):
-            os.unlink(stored_path)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to store file: {exc}",
-        ) from exc
+        return await legacy_files.upload(principal, file, form, settings)
+    except TooLarge as exc:
+        raise _too_large(settings) from exc
 
-    queue = await _get_or_create_queue(db, queue_name)
-    reopened = reopen_if_completed(queue)
-    position = await _next_position(db, queue.id)
 
-    # The recording time, when the client sends one (ISO 8601); ignored when unparsable.
-    rec_dt = None
-    if recording_datetime:
-        try:
-            rec_dt = datetime.fromisoformat(recording_datetime)
-        except (ValueError, TypeError):
-            pass
-
-    db_file = File(
-        id=file_id,
-        queue_id=queue.id,
-        original_name=original_name,
-        stored_path=stored_path,
-        file_size_bytes=total_bytes,
-        language=language,
-        quality=quality,
-        no_diarize=no_diarize,
-        model=model,
-        diarize_method=diarize_method,
-        position=position,
-        recording_datetime=rec_dt,
-    )
-    db.add(db_file)
-
-    log_entry = Log(
-        file_id=file_id,
-        queue_id=queue.id,
-        event="file_uploaded",
-        level=LogLevel.info,
-        data={"original_name": original_name, "size_bytes": total_bytes, "position": position},
-    )
-    db.add(log_entry)
-    if reopened:
-        db.add(
-            Log(
-                file_id=file_id,
-                queue_id=queue.id,
-                event="queue_reopened",
-                level=LogLevel.info,
-                data={"source": "upload"},
-            )
-        )
-    await db.commit()
-
-    return FileUploadResponse(
-        file_id=db_file.id,
-        status=db_file.status,
-        position=db_file.position,
-        queue_id=queue.id,
-        queue_name=queue.name,
-        queue_status=queue.status,
-        original_name=original_name,
-        file_size_bytes=total_bytes,
+def _too_large(settings: Settings) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+        detail=f"File exceeds maximum size of {settings.max_upload_bytes} bytes",
     )
 
 
 @router.get("/{file_id}", response_model=FileResponse)
-async def get_file(
-    file_id: uuid.UUID,
-    db: Annotated[AsyncSession, Depends(get_db)],
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> FileResponse:
-    result = await db.execute(select(File).where(File.id == file_id))
-    db_file = result.scalar_one_or_none()
-    if db_file is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
-
-    # Resolve effective settings: file overrides queue overrides defaults
-    queue_result = await db.execute(select(Queue).where(Queue.id == db_file.queue_id))
-    queue = queue_result.scalar_one_or_none()
-
-    response = FileResponse.model_validate(db_file)
-
-    # Annotate with resolved settings (what the daemon will actually use)
-    if queue:
-        if response.language is None:
-            response.language = queue.language
-        if response.quality is None:
-            response.quality = queue.quality
-        if response.no_diarize is None:
-            response.no_diarize = queue.no_diarize
-        if response.model is None:
-            response.model = queue.model
-        if response.diarize_method is None:
-            response.diarize_method = queue.diarize_method
-
-    return response
+async def get_file(file_id: uuid.UUID, principal: Caller) -> FileResponse:
+    view = await legacy_files.get(principal.tenant, file_id)
+    if view is None:
+        raise _not_found()
+    return view
 
 
 @router.post("/{file_id}/retry", response_model=FileResponse)
-async def retry_file(
-    file_id: uuid.UUID,
-    db: Annotated[AsyncSession, Depends(get_db)],
-) -> FileResponse:
-    """Put a failed file back in its queue for a new run.
-
-    Only a ``failed`` file can be retried (409 otherwise). The retry counter starts
-    again from zero, so the file gets the usual automatic retries; the previous count
-    and error are kept in the ``file_retry`` log event. A completed queue is reopened
-    (``active``) so the daemon picks the file up; a paused queue stays paused.
-    """
-    result = await db.execute(select(File).where(File.id == file_id).with_for_update())
-    db_file = result.scalar_one_or_none()
-    if db_file is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
-    if db_file.status != FileStatus.failed:
+async def retry_file(file_id: uuid.UUID, principal: Caller) -> FileResponse:
+    """Put a failed job back in the queue with fresh attempts (409 unless it failed)."""
+    try:
+        view = await legacy_files.retry(principal.tenant, file_id)
+    except legacy_files.NotFailed as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Only a failed file can be retried; this one is {db_file.status.value}",
-        )
-
-    previous = {"retry_count": db_file.retry_count, "error": db_file.error_message}
-    db_file.status = FileStatus.pending
-    db_file.error_message = None
-    db_file.retry_count = 0
-    db_file.next_attempt_at = None
-    db_file.claimed_by = None
-    db_file.heartbeat_at = None
-    db_file.started_at = None
-    db_file.completed_at = None
-
-    queue = (await db.execute(select(Queue).where(Queue.id == db_file.queue_id))).scalar_one()
-    reopened = queue.status == QueueStatus.completed
-    if reopened:
-        queue.status = QueueStatus.active
-        queue.completed_at = None
-
-    db.add(
-        Log(
-            file_id=db_file.id,
-            queue_id=queue.id,
-            event="file_retry",
-            level=LogLevel.info,
-            data={
-                "source": "api",
-                "queue_reopened": reopened,
-                "previous_retry_count": previous["retry_count"],
-                "previous_error": (previous["error"] or "")[:2000] or None,
-            },
-        )
-    )
-    await db.commit()
-    await db.refresh(db_file)
-    return FileResponse.model_validate(db_file)
+            detail=f"Only a failed file can be retried; this one is {exc.status}",
+        ) from exc
+    if view is None:
+        raise _not_found()
+    return view
 
 
 @router.get("/{file_id}/transcript")
 async def get_transcript(
     file_id: uuid.UUID,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    principal: Caller,
+    settings: AppSettings,
     format: str = Query(default="json", pattern="^(json|md)$"),
     words: bool = Query(default=True, description="Include word timings (JSON only)"),
 ) -> Response:
-    result = await db.execute(select(File).where(File.id == file_id))
-    db_file = result.scalar_one_or_none()
-    if db_file is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
-
-    if not db_file.transcript_path:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Transcript not yet available",
-        )
-
-    transcript_path = Path(db_file.transcript_path)
-    if not transcript_path.exists():
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Transcript file missing from disk",
-        )
-
-    async with aiofiles.open(transcript_path, "rb") as f:
-        content = await f.read()
-
+    found, path = await legacy_files.transcript_path(principal.tenant, file_id, settings)
+    if not found:
+        raise _not_found()
+    if path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transcript not yet available")
+    try:
+        async with aiofiles.open(path, "rb") as f:
+            content = await f.read()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transcript file missing") from exc
+    name = f"{file_id}"
     if format == "md":
-        # If the file is JSON, convert to markdown
-        if transcript_path.suffix == ".json":
-            from specivo_speech.transcript.builder import json_to_markdown
+        from specivo_speech.transcript.builder import json_to_markdown
 
-            transcript_data = json.loads(content)
-            md_content = json_to_markdown(transcript_data)
-            md_filename = transcript_path.stem + ".md"
-            return Response(
-                content=md_content.encode("utf-8"),
-                media_type="text/markdown; charset=utf-8",
-                headers={
-                    "Content-Disposition": f'attachment; filename="{md_filename}"',
-                },
-            )
-        # Already markdown (legacy files)
         return Response(
-            content=content,
+            content=json_to_markdown(json.loads(content)).encode("utf-8"),
             media_type="text/markdown; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{transcript_path.name}"',
-            },
+            headers={"Content-Disposition": f'attachment; filename="{name}.md"'},
         )
+    if not words:
+        from specivo_speech.transcript.builder import without_words
 
-    # Default: serve as JSON
-    if transcript_path.suffix == ".json":
-        if not words:
-            from specivo_speech.transcript.builder import without_words
-
-            data = without_words(json.loads(content))
-            content = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        return Response(
-            content=content,
-            media_type="application/json",
-            headers={
-                "Content-Disposition": f'attachment; filename="{transcript_path.name}"',
-            },
-        )
-    # Legacy .md file requested as JSON — return as-is with markdown type
+        content = json.dumps(without_words(json.loads(content)), ensure_ascii=False).encode("utf-8")
     return Response(
         content=content,
-        media_type="text/markdown; charset=utf-8",
-        headers={
-            "Content-Disposition": f'attachment; filename="{transcript_path.name}"',
-        },
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{name}.json"'},
     )
 
 
-@router.get("/{file_id}/logs", response_model=list[LogResponse])
-async def get_file_logs(
-    file_id: uuid.UUID,
-    db: Annotated[AsyncSession, Depends(get_db)],
-) -> list[LogResponse]:
-    result = await db.execute(select(File.id).where(File.id == file_id))
-    if result.scalar_one_or_none() is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
-
-    logs_result = await db.execute(select(Log).where(Log.file_id == file_id).order_by(Log.created_at.desc()).limit(500))
-    return [LogResponse.model_validate(log) for log in logs_result.scalars()]
+@router.get("/{file_id}/logs", response_model=list[JobEventResponse])
+async def get_file_logs(file_id: uuid.UUID, principal: Caller) -> list[JobEventResponse]:
+    """The job's events, newest first."""
+    events = await legacy_files.events(principal.tenant, file_id)
+    if events is None:
+        raise _not_found()
+    return events
 
 
 @router.delete("/{file_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_file(
-    file_id: uuid.UUID,
-    db: Annotated[AsyncSession, Depends(get_db)],
-) -> None:
-    result = await db.execute(select(File).where(File.id == file_id))
-    db_file = result.scalar_one_or_none()
-    if db_file is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
-
-    stored_path = db_file.stored_path
-    transcript_path = db_file.transcript_path
-
-    await db.delete(db_file)
-    await db.commit()
-
-    # Clean up disk files after DB commit succeeds
-    remove_file_artifacts(stored_path, transcript_path)
+async def delete_file(file_id: uuid.UUID, principal: Caller, settings: AppSettings) -> Response:
+    if not await legacy_files.delete(principal.tenant, file_id, settings):
+        raise _not_found()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

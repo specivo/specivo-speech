@@ -1,16 +1,4 @@
-from specivo_speech.api.models import ModelInfo, ModelsListResponse, QueueCreate
-
-
-def test_queue_create_accepts_new_fields():
-    qc = QueueCreate(name="q", model="gigaam-v4-ctc", diarize_method="none")
-    assert qc.model == "gigaam-v4-ctc"
-    assert qc.diarize_method == "none"
-
-
-def test_queue_create_defaults_new_fields_none():
-    qc = QueueCreate(name="q")
-    assert qc.model is None
-    assert qc.diarize_method is None
+from specivo_speech.api.schemas import ModelInfo, ModelsListResponse
 
 
 def test_models_list_response_shape():

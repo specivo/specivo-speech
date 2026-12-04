@@ -1,20 +1,24 @@
-"""Shared fixtures for API tests.
+"""Shared fixtures: the test database, two tenants, HTTP clients.
 
-Uses the running postgres container (docker compose up postgres).
-Tables are truncated before each test for full isolation.
+The schema is built once per session by the Alembic migrations (into an emptied
+``public`` schema). Every statement the store executes passes the tenant guard
+(``store.guard``); tests that set up or inspect rows directly use ``unguarded()``.
+Tables are truncated before each test that uses the database.
 """
 
 from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy import Engine, text
+from sqlalchemy.pool import NullPool
 
 from specivo_speech.core import settings as _settings_module
 
@@ -28,6 +32,7 @@ def _ignore_dotenv() -> None:
         _settings_module.DatabaseSettings,
         _settings_module.DataDirSettings,
         _settings_module.ProxySettings,
+        _settings_module.JobSettings,
         _settings_module.Settings,
         _settings_module.RealtimeSettings,
         _settings_module.EngineSettings,
@@ -46,30 +51,38 @@ os.environ.setdefault("POSTGRES_USER", "transcribe")
 os.environ.setdefault("POSTGRES_PASSWORD", "devpassword")
 os.environ.setdefault("POSTGRES_DB", "transcribe")
 
-from specivo_speech.api.database import get_db
 from specivo_speech.api.main import app
 from specivo_speech.core import keys
-from specivo_speech.core.settings import Settings, get_settings
+from specivo_speech.core.settings import DatabaseSettings, Settings, get_settings
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store import engine as store_engine
+from specivo_speech.store import guard
+from specivo_speech.store.repos import keys as key_repo
+from specivo_speech.store.repos import tenants as tenant_repo
+from specivo_speech.store.tables import metadata
 
-# A scoped key with the admin scope (every scope), stored by the `client` fixture.
-TEST_API_KEY = keys.KEY_PREFIX + "test-admin-key-for-the-api-tests"
 # The one source of the test database's address: POSTGRES_HOST / POSTGRES_PORT.
 TEST_PG_HOST = os.environ.get("POSTGRES_HOST", "localhost")
-_PG_PORT = os.environ.get("POSTGRES_PORT", "5455")
-TEST_PG_PORT = int(_PG_PORT)
-# psycopg2.connect keyword arguments of the test database (the migration runner takes these).
-TEST_PG_PARAMS: dict[str, str | int] = {
-    "host": TEST_PG_HOST,
-    "port": TEST_PG_PORT,
-    "user": "transcribe",
-    "password": "devpassword",
-    "dbname": "transcribe",
-}
-TEST_DB_URL = f"postgresql+asyncpg://transcribe:devpassword@{TEST_PG_HOST}:{_PG_PORT}/transcribe"
-TEST_PG_DSN = f"host={TEST_PG_HOST} port={_PG_PORT} user=transcribe password=devpassword dbname=transcribe"
+TEST_PG_PORT = int(os.environ.get("POSTGRES_PORT", "5455"))
+
+# The admin key of tenant "north" that ``auth_headers()`` sends (stored by ``client``).
+TEST_API_KEY = keys.KEY_PREFIX + "north-admin-key-for-the-api-tests-0001"
+OTHER_API_KEY = keys.KEY_PREFIX + "south-admin-key-for-the-api-tests-0002"
 
 
-def get_test_settings() -> Settings:
+def database_settings() -> DatabaseSettings:
+    return DatabaseSettings(
+        ENVIRONMENT="development",
+        POSTGRES_HOST=TEST_PG_HOST,
+        POSTGRES_PORT=TEST_PG_PORT,
+        POSTGRES_USER="transcribe",
+        POSTGRES_PASSWORD="devpassword",
+        POSTGRES_DB="transcribe",
+    )
+
+
+def get_test_settings(data_dir: Path | None = None) -> Settings:
+    base = data_dir or Path("/tmp/specivo-speech-tests")
     # Settings are found by their variable names only (no field names).
     return Settings(
         ENVIRONMENT="production",
@@ -78,9 +91,24 @@ def get_test_settings() -> Settings:
         POSTGRES_USER="transcribe",
         POSTGRES_PASSWORD="devpassword",
         POSTGRES_DB="transcribe",
-        UPLOADS_DIR="/tmp/test-uploads",
-        TRANSCRIPTS_DIR="/tmp/test-transcripts",
+        UPLOADS_DIR=str(base / "uploads"),
+        TRANSCRIPTS_DIR=str(base / "transcripts"),
     )
+
+
+def make_test_engine() -> Engine:
+    """A guarded sync engine on the test database without a pool."""
+    return store_engine.make_sync_engine(database_settings(), poolclass=NullPool)
+
+
+def reset_schema(eng: Engine) -> None:
+    """Empty ``public`` and migrate it to the newest revision."""
+    from specivo_speech.store.migrate import run_migrations
+
+    with guard.unguarded(), eng.begin() as conn:
+        conn.execute(text("DROP SCHEMA public CASCADE"))
+        conn.execute(text("CREATE SCHEMA public"))
+    run_migrations(eng)
 
 
 @pytest.fixture(autouse=True)
@@ -89,98 +117,85 @@ def _no_dotenv() -> None:
     _ignore_dotenv()
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _migrated_schema() -> None:
-    """Bring the test database to the current schema once per test session."""
-    from specivo_speech.store.migrate import run_migrations
+@pytest.fixture(scope="session")
+def store_engines() -> Iterator[Engine]:
+    """Guarded engines for the store (async without a pool: each test has its own loop)."""
+    store_engine.add_engine_hook(guard.install)
+    sync = store_engine.make_sync_engine(database_settings(), pool_size=2, max_overflow=4)
+    async_ = store_engine.make_async_engine(database_settings(), poolclass=NullPool)
+    store_engine.configure(sync=sync, async_=async_)
+    reset_schema(sync)
+    yield sync
+    sync.dispose()
 
-    run_migrations(TEST_PG_PARAMS)
+
+def truncate_all(eng: Engine) -> None:
+    names = ", ".join(t.name for t in reversed(metadata.sorted_tables))
+    with guard.unguarded(), eng.begin() as conn:
+        conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
+
+
+@pytest.fixture
+def db(store_engines: Engine) -> Engine:
+    """An empty database (every table truncated); returns the sync engine."""
+    truncate_all(store_engines)
+    return store_engines
+
+
+@dataclass(frozen=True)
+class Tenant:
+    id: uuid.UUID
+    name: str
+    context: TenantContext
+
+
+def make_tenant(name: str, default_language: str | None = None) -> Tenant:
+    with store_engine.begin() as conn:
+        row = tenant_repo.create(conn, name=name, default_language=default_language)
+    return Tenant(row.id, row.name, TenantContext(row.id))
+
+
+def store_key(tenant: Tenant, key: str, scopes: list[str], name: str = "tests") -> uuid.UUID:
+    """Store ``key`` as a key of ``tenant`` (the repository makes random keys)."""
+    from unittest import mock
+
+    with mock.patch.object(keys, "generate_key", return_value=key), store_engine.begin() as conn:
+        row, _ = key_repo.create(conn, tenant.context, name=name, scopes=scopes)
+    return row.id
+
+
+@pytest.fixture
+def north(db: Engine) -> Tenant:
+    return make_tenant("north")
+
+
+@pytest.fixture
+def south(db: Engine) -> Tenant:
+    return make_tenant("south", default_language="th")
+
+
+@pytest.fixture
+def test_settings(tmp_path: Path) -> Settings:
+    return get_test_settings(tmp_path)
 
 
 @pytest_asyncio.fixture
-async def db_session() -> AsyncGenerator[AsyncSession]:
-    """Create a fresh session per test with table truncation for isolation."""
-    engine = create_async_engine(TEST_DB_URL)
-
-    async with engine.begin() as conn:
-        # Truncate all tables and re-insert default settings
-        await conn.execute(
-            text("TRUNCATE logs, files, queues, settings, api_keys, api_clients RESTART IDENTITY CASCADE")
-        )
-        await conn.execute(
-            text("""
-            INSERT INTO settings (key, value) VALUES
-                ('daemon_status', 'stopped'),
-                ('models_loaded', 'false'),
-                ('current_file_id', ''),
-                ('log_retention_days', '30'),
-                ('default_language', 'auto'),
-                ('default_quality', 'best'),
-                ('delete_source_after_complete', 'true'),
-                ('after_processed', 'keep_locally'),
-                ('whisper_model', 'large-v3'),
-                ('whisper_models_dir', ''),
-                ('device', 'cuda'),
-                ('compute_type', 'float16'),
-                ('default_model', 'whisper-large-v3'),
-                ('enabled_models', '')
-        """)
-        )
-
-    session = AsyncSession(bind=engine, expire_on_commit=False)
-    try:
-        yield session
-    finally:
-        await session.close()
-        await engine.dispose()
-
-
-async def _store_test_key(db_session: AsyncSession) -> None:
-    """Store TEST_API_KEY as the key of an admin client (``auth_headers()`` sends it)."""
-    client_id = (
-        await db_session.execute(
-            text("INSERT INTO api_clients (name, scopes) VALUES ('api-tests', ARRAY['admin']) RETURNING id")
-        )
-    ).scalar_one()
-    await db_session.execute(
-        text("INSERT INTO api_keys (client_id, prefix, key_hash) VALUES (:client_id, :prefix, :key_hash)"),
-        {"client_id": client_id, "prefix": keys.key_prefix(TEST_API_KEY), "key_hash": keys.hash_key(TEST_API_KEY)},
-    )
-    await db_session.commit()
-
-
-@pytest_asyncio.fixture
-async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient]:
-    """Async HTTP client with DB session override; ``auth_headers()`` carries an admin key."""
-    await _store_test_key(db_session)
-
-    async def _override_get_db() -> AsyncGenerator[AsyncSession]:
-        yield db_session
-
-    app.dependency_overrides[get_db] = _override_get_db
-    app.dependency_overrides[get_settings] = get_test_settings
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+async def client(north: Tenant, south: Tenant, test_settings: Settings) -> AsyncGenerator[AsyncClient]:
+    """HTTP client; ``auth_headers()`` is an admin key of ``north``, ``other_headers()`` of ``south``."""
+    store_key(north, TEST_API_KEY, ["admin"])
+    store_key(south, OTHER_API_KEY, ["admin"])
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         yield ac
-
     app.dependency_overrides.clear()
 
 
 @pytest_asyncio.fixture
-async def unauth_client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient]:
-    """HTTP client without auth header, still with DB override."""
-
-    async def _override_get_db() -> AsyncGenerator[AsyncSession]:
-        yield db_session
-
-    app.dependency_overrides[get_db] = _override_get_db
-    app.dependency_overrides[get_settings] = get_test_settings
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+async def unauth_client(db: Engine, test_settings: Settings) -> AsyncGenerator[AsyncClient]:
+    """HTTP client with no key stored."""
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         yield ac
-
     app.dependency_overrides.clear()
 
 
@@ -188,24 +203,23 @@ def auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {TEST_API_KEY}"}
 
 
-async def create_queue(client: AsyncClient, name: str | None = None, **kwargs) -> dict:
-    """Helper: create a queue and return the response JSON."""
-    payload = {"name": name or f"q-{uuid.uuid4().hex[:8]}", **kwargs}
-    resp = await client.post("/api/v1/queues", json=payload, headers=auth_headers())
-    assert resp.status_code == 201, resp.text
-    return resp.json()
+def other_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {OTHER_API_KEY}"}
 
 
 async def upload_file(
     client: AsyncClient,
-    queue_name: str,
+    queue_name: str | None = None,
     filename: str = "test.mp3",
     content: bytes = b"fake audio data",
-    **form_fields,
+    headers: dict[str, str] | None = None,
+    **form_fields: str,
 ) -> dict:
-    """Helper: upload a file and return the response JSON."""
-    data = {"queue_name": queue_name, **form_fields}
+    """Upload a file and return the response JSON (``file_id`` is the job's id)."""
+    data = {**form_fields}
+    if queue_name is not None:
+        data["queue_name"] = queue_name
     files = {"file": (filename, content, "audio/mpeg")}
-    resp = await client.post("/api/v1/files/upload", data=data, files=files, headers=auth_headers())
+    resp = await client.post("/api/v1/files/upload", data=data, files=files, headers=headers or auth_headers())
     assert resp.status_code == 201, resp.text
     return resp.json()

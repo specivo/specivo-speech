@@ -1,0 +1,392 @@
+"""The database schema as SQLAlchemy Core tables: the one source of truth.
+
+The Alembic baseline (``store/alembic/versions/0001_baseline.py``) creates exactly these
+tables; a test compares the catalogue of both and fails on any difference. Until the
+first release is published, a schema change edits this module and the baseline
+together.
+
+Rules:
+
+- **Ids.** UUID version 7 for everything a client can name, made by
+  ``core.ids.new_id()`` and always passed by the application (no database default).
+  Append-only internal tables (``job_events``, ``usage_records``) use a bigint identity.
+- **Tenants.** Every table that holds tenant data has ``tenant_id`` (not null) as its
+  first column, is marked ``info={"tenant_scoped": True}`` (read by the statement guard
+  in ``store.guard``) and has ``UNIQUE (tenant_id, id)``. That index serves "newest
+  first" listing and is the target of composite foreign keys ``(tenant_id, x_id) ->
+  parent (tenant_id, id)``, so the database refuses a reference across tenants.
+  Foreign keys to ``tenants`` are ``ON DELETE RESTRICT``: tenant rows are never deleted,
+  a purged tenant stays as a scrubbed ``deleted`` row.
+- **Enumerations** are ``text`` with a named ``CHECK``, never PostgreSQL enum types.
+- **Time.** ``UTCDateTime`` columns; columns that SQL compares against "now" default to
+  ``utcnow()`` (the database's clock).
+- **Never index lease or heartbeat columns** (``jobs.lease_expires_at``,
+  ``workers.heartbeat_at``), nor other columns rewritten on every heartbeat or progress
+  update (``updated_at``, ``progress``). Those updates must stay HOT (heap-only, no
+  index writes); ``jobs`` keeps free space on each page for them (fillfactor 85). The
+  lease sweep reads the small partial index ``ix_jobs_running`` and filters.
+- Constraint and index names follow ``NAMING_CONVENTION``; long ones are named by hand.
+"""
+
+from __future__ import annotations
+
+from sqlalchemy import (
+    DDL,
+    REAL,
+    Boolean,
+    CheckConstraint,
+    Column,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Identity,
+    Index,
+    Integer,
+    MetaData,
+    SmallInteger,
+    Table,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    event,
+    text,
+)
+
+from specivo_speech.store.types import BigInt, JSONType, UTCDateTime, utcnow
+
+NAMING_CONVENTION = {
+    "ix": "ix_%(table_name)s_%(column_0_N_name)s",
+    "uq": "uq_%(table_name)s_%(column_0_N_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_N_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+TENANT = {"tenant_scoped": True}
+
+JOB_STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
+FINISHED_STATUSES = ("succeeded", "failed", "cancelled")
+
+
+def _in(column: str, values: tuple[str, ...]) -> str:
+    listed = ", ".join(f"'{v}'" for v in values)
+    return f"{column} IN ({listed})"
+
+
+def _uuid(name: str, *, nullable: bool = True, primary_key: bool = False) -> Column:
+    return Column(name, Uuid(as_uuid=True), nullable=nullable and not primary_key, primary_key=primary_key)
+
+
+def _created_at() -> Column:
+    return Column("created_at", UTCDateTime(), nullable=False, server_default=utcnow())
+
+
+def _updated_at() -> Column:
+    return Column("updated_at", UTCDateTime(), nullable=False, server_default=utcnow())
+
+
+def _tenant_fk() -> Column:
+    return Column("tenant_id", Uuid(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False)
+
+
+tenants = Table(
+    "tenants",
+    metadata,
+    _uuid("id", primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("status", Text, nullable=False, server_default=text("'active'")),
+    Column("policy", JSONType, nullable=False, server_default=text("'{}'")),
+    Column("quotas", JSONType, nullable=False, server_default=text("'{}'")),
+    Column("retention", JSONType, nullable=False, server_default=text("'{}'")),
+    Column("default_language", Text, nullable=True),
+    _created_at(),
+    _updated_at(),
+    CheckConstraint("length(name) BETWEEN 1 AND 100", name="name_length"),
+    CheckConstraint(_in("status", ("active", "suspended", "deleting", "deleted")), name="status"),
+    Index(
+        "uq_tenants_name",
+        "name",
+        unique=True,
+        postgresql_where=text("status <> 'deleted'"),
+        sqlite_where=text("status <> 'deleted'"),
+    ),
+)
+
+api_keys = Table(
+    "api_keys",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    Column("name", Text, nullable=False),
+    Column("prefix", Text, nullable=False),
+    Column("key_hash", Text, nullable=False),
+    Column("scopes", JSONType, nullable=False),
+    Column("local_only", Boolean, nullable=False, server_default=text("false")),
+    Column("allowed_cidrs", JSONType, nullable=True),
+    Column("rate_limits", JSONType, nullable=True),
+    Column("expires_at", UTCDateTime(), nullable=True),
+    _created_at(),
+    Column("last_used_at", UTCDateTime(), nullable=True),
+    Column("revoked_at", UTCDateTime(), nullable=True),
+    UniqueConstraint("key_hash"),
+    UniqueConstraint("prefix"),
+    UniqueConstraint("tenant_id", "id"),
+    UniqueConstraint("tenant_id", "name"),
+    CheckConstraint("length(key_hash) = 64", name="key_hash_length"),
+    CheckConstraint("length(name) BETWEEN 1 AND 100", name="name_length"),
+    info=TENANT,
+)
+
+files = Table(
+    "files",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    Column("status", Text, nullable=False, server_default=text("'pending'")),
+    Column("role", Text, nullable=False, server_default=text("'source'")),
+    Column("blob_key", Text, nullable=True),
+    Column("bytes", BigInt, nullable=True),
+    Column("sha256", Text, nullable=True),
+    Column("media", JSONType, nullable=True),
+    _uuid("derived_from_id"),
+    Column("filename", Text, nullable=True),
+    Column("client_ref", Text, nullable=True),
+    Column("metadata", JSONType, nullable=True),
+    Column("expires_at", UTCDateTime(), nullable=True),
+    Column("deleted_at", UTCDateTime(), nullable=True),
+    _created_at(),
+    _updated_at(),
+    UniqueConstraint("tenant_id", "id"),
+    ForeignKeyConstraint(
+        ["tenant_id", "derived_from_id"],
+        ["files.tenant_id", "files.id"],
+        ondelete="RESTRICT",
+        name="fk_files_tenant_id_derived_from_id_files",
+    ),
+    CheckConstraint(_in("status", ("pending", "ready", "failed", "deleted")), name="status"),
+    CheckConstraint(_in("role", ("source", "converted", "edited")), name="role"),
+    CheckConstraint("status <> 'ready' OR blob_key IS NOT NULL", name="ready_has_blob"),
+    CheckConstraint("(status = 'deleted') = (deleted_at IS NOT NULL)", name="deleted_at"),
+    CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name="client_ref_length"),
+    Index(
+        "ix_files_tenant_id_derived_from_id",
+        "tenant_id",
+        "derived_from_id",
+        postgresql_where=text("derived_from_id IS NOT NULL"),
+        sqlite_where=text("derived_from_id IS NOT NULL"),
+    ),
+    info=TENANT,
+)
+
+jobs = Table(
+    "jobs",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    _uuid("key_id"),
+    Column("type", Text, nullable=False),
+    Column("status", Text, nullable=False, server_default=text("'queued'")),
+    Column("stage", Text, nullable=True),
+    Column("pool", Text, nullable=False, server_default=text("'default'")),
+    Column("priority", SmallInteger, nullable=False, server_default=text("5")),
+    Column("request", JSONType, nullable=False),
+    Column("plan", JSONType, nullable=True),
+    Column("stages", JSONType, nullable=True),
+    Column("primary_model_id", Text, nullable=True),
+    _uuid("input_file_id"),
+    Column("progress", REAL, nullable=True),
+    Column("attempts", Integer, nullable=False, server_default=text("0")),
+    Column("max_attempts", Integer, nullable=False, server_default=text("3")),
+    Column("run_after", UTCDateTime(), nullable=False, server_default=utcnow()),
+    # The worker that holds the job. No foreign key: an operational pointer, compared
+    # by the conditional updates of the claim, the heartbeat and the finish.
+    _uuid("claimed_by"),
+    Column("lease_expires_at", UTCDateTime(), nullable=True),
+    Column("handbacks", Integer, nullable=False, server_default=text("0")),
+    Column("lease_losses", Integer, nullable=False, server_default=text("0")),
+    Column("cancel_requested", Boolean, nullable=False, server_default=text("false")),
+    Column("result", JSONType, nullable=True),
+    Column("error", JSONType, nullable=True),
+    Column("warnings", JSONType, nullable=True),
+    Column("client_ref", Text, nullable=True),
+    Column("metadata", JSONType, nullable=True),
+    _created_at(),
+    _updated_at(),
+    Column("started_at", UTCDateTime(), nullable=True),
+    Column("finished_at", UTCDateTime(), nullable=True),
+    UniqueConstraint("tenant_id", "id"),
+    # Purge deletes a tenant's jobs before its keys: NO ACTION, no index on key_id.
+    ForeignKeyConstraint(
+        ["tenant_id", "key_id"],
+        ["api_keys.tenant_id", "api_keys.id"],
+        name="fk_jobs_tenant_id_key_id_api_keys",
+    ),
+    ForeignKeyConstraint(
+        ["tenant_id", "input_file_id"],
+        ["files.tenant_id", "files.id"],
+        ondelete="RESTRICT",
+        name="fk_jobs_tenant_id_input_file_id_files",
+    ),
+    CheckConstraint(_in("type", ("transcription", "conversion", "edit")), name="type"),
+    CheckConstraint(_in("status", JOB_STATUSES), name="status"),
+    CheckConstraint("priority BETWEEN 0 AND 9", name="priority"),
+    CheckConstraint("(status = 'running') = (claimed_by IS NOT NULL)", name="claimed_while_running"),
+    CheckConstraint("(status = 'running') = (lease_expires_at IS NOT NULL)", name="lease_while_running"),
+    CheckConstraint(f"({_in('status', FINISHED_STATUSES)}) = (finished_at IS NOT NULL)", name="finished_at"),
+    CheckConstraint("attempts >= 0 AND max_attempts >= 1 AND attempts <= max_attempts", name="attempts"),
+    CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name="client_ref_length"),
+    # Running jobs per tenant (the claim's per-tenant limit) and the lease sweep.
+    Index(
+        "ix_jobs_running",
+        "tenant_id",
+        postgresql_where=text("status = 'running'"),
+        sqlite_where=text("status = 'running'"),
+    ),
+    # Foreign key check when a file is deleted; "file in use".
+    Index(
+        "ix_jobs_tenant_id_input_file_id",
+        "tenant_id",
+        "input_file_id",
+        postgresql_where=text("input_file_id IS NOT NULL"),
+        sqlite_where=text("input_file_id IS NOT NULL"),
+    ),
+    info=TENANT,
+)
+
+# Free space on each page for HOT updates of the lease, stage and progress columns.
+JOBS_FILLFACTOR_DDL = "ALTER TABLE jobs SET (fillfactor = 85)"
+event.listen(jobs, "after_create", DDL(JOBS_FILLFACTOR_DDL).execute_if(dialect="postgresql"))
+
+# The claim: WHERE status = 'queued' AND pool = :p AND run_after <= now()
+# ORDER BY priority DESC, id. run_after is a filter, not a key column.
+Index(
+    "ix_jobs_claim",
+    jobs.c.pool,
+    jobs.c.priority.desc(),
+    jobs.c.id,
+    postgresql_where=text("status = 'queued'"),
+    sqlite_where=text("status = 'queued'"),
+)
+
+job_events = Table(
+    "job_events",
+    metadata,
+    Column("id", BigInt, Identity(), primary_key=True),
+    # Must reference an existing job of the same tenant (composite key below), so no
+    # foreign key of its own to tenants.
+    Column("tenant_id", Uuid(as_uuid=True), nullable=False),
+    _uuid("job_id", nullable=False),
+    Column("at", UTCDateTime(), nullable=False, server_default=utcnow()),
+    Column("kind", Text, nullable=False),
+    Column("data", JSONType, nullable=True),
+    ForeignKeyConstraint(
+        ["tenant_id", "job_id"],
+        ["jobs.tenant_id", "jobs.id"],
+        ondelete="CASCADE",
+        name="fk_job_events_tenant_id_job_id_jobs",
+    ),
+    CheckConstraint("length(kind) BETWEEN 1 AND 64", name="kind_length"),
+    Index("ix_job_events_tenant_id_job_id_id", "tenant_id", "job_id", "id"),
+    info=TENANT,
+)
+
+transcripts = Table(
+    "transcripts",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    _uuid("job_id", nullable=False),
+    Column("blob_key", Text, nullable=False),
+    Column("bytes", BigInt, nullable=False),
+    Column("sha256", Text, nullable=False),
+    Column("format_version", SmallInteger, nullable=False),
+    Column("languages", JSONType, nullable=True),
+    Column("duration_ms", BigInt, nullable=True),
+    Column("segment_count", Integer, nullable=True),
+    Column("complete", Boolean, nullable=False, server_default=text("true")),
+    Column("expires_at", UTCDateTime(), nullable=True),
+    _created_at(),
+    UniqueConstraint("tenant_id", "id"),
+    ForeignKeyConstraint(
+        ["tenant_id", "job_id"],
+        ["jobs.tenant_id", "jobs.id"],
+        ondelete="CASCADE",
+        name="fk_transcripts_tenant_id_job_id_jobs",
+    ),
+    Index("ix_transcripts_tenant_id_job_id", "tenant_id", "job_id"),
+    info=TENANT,
+)
+
+workers = Table(
+    "workers",
+    metadata,
+    _uuid("id", primary_key=True),
+    Column("kind", Text, nullable=False),
+    Column("pool", Text, nullable=True),
+    Column("host", Text, nullable=False),
+    Column("version", Text, nullable=False),
+    Column("devices", JSONType, nullable=False, server_default=text("'[]'")),
+    Column("models", JSONType, nullable=False, server_default=text("'[]'")),
+    Column("state", Text, nullable=False),
+    # No foreign key: an operational pointer, like jobs.claimed_by.
+    _uuid("current_job_id"),
+    Column("started_at", UTCDateTime(), nullable=False, server_default=utcnow()),
+    Column("heartbeat_at", UTCDateTime(), nullable=False, server_default=utcnow()),
+    CheckConstraint(_in("kind", ("inference", "media", "housekeeper", "realtime", "local")), name="kind"),
+    CheckConstraint(
+        _in("state", ("starting", "loading", "idle", "busy", "draining", "stopped", "error")), name="state"
+    ),
+)
+
+usage_records = Table(
+    "usage_records",
+    metadata,
+    Column("id", BigInt, Identity(), primary_key=True),
+    _tenant_fk(),
+    # No foreign keys: usage outlives keys and jobs.
+    _uuid("key_id"),
+    _uuid("job_id"),
+    Column("at", UTCDateTime(), nullable=False, server_default=utcnow()),
+    Column("kind", Text, nullable=False),
+    Column("model_id", Text, nullable=True),
+    Column("location", Text, nullable=False, server_default=text("'local'")),
+    Column("vendor", Text, nullable=True),
+    Column("audio_ms", BigInt, nullable=False, server_default=text("0")),
+    Column("compute_ms", BigInt, nullable=False, server_default=text("0")),
+    Column("device", Text, nullable=True),
+    Column("bytes_in", BigInt, nullable=True),
+    Column("bytes_out", BigInt, nullable=True),
+    # Millionths of the currency unit: exact sums without a decimal type.
+    Column("cost_micros", BigInt, nullable=True),
+    Column("currency", Text, nullable=True),
+    Column("cost_estimated", Boolean, nullable=False, server_default=text("false")),
+    CheckConstraint(_in("location", ("local", "remote")), name="location"),
+    CheckConstraint("currency IS NULL OR length(currency) = 3", name="currency"),
+    Index("ix_usage_records_tenant_id_at", "tenant_id", "at"),
+    info=TENANT,
+)
+
+outbox_events = Table(
+    "outbox_events",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    Column("type", Text, nullable=False),
+    # The job (or other resource) the event is about. No foreign key: the event may
+    # outlive it.
+    _uuid("subject_id"),
+    Column("payload", JSONType, nullable=False),
+    _created_at(),
+    Column("dispatched_at", UTCDateTime(), nullable=True),
+    UniqueConstraint("tenant_id", "id"),
+    Index(
+        "ix_outbox_events_undispatched",
+        "id",
+        postgresql_where=text("dispatched_at IS NULL"),
+        sqlite_where=text("dispatched_at IS NULL"),
+    ),
+    info=TENANT,
+)
+
+TENANT_TABLES = tuple(t for t in metadata.sorted_tables if t.info.get("tenant_scoped"))

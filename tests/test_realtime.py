@@ -15,16 +15,14 @@ import time
 import wave
 
 import numpy as np
-import psycopg2
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from specivo_speech.core import keys
 from specivo_speech.core.settings import RealtimeSettings, get_settings
 from specivo_speech.realtime.main import create_app
 from specivo_speech.realtime.service import Recognition, RecognizeService, Word, recognizer_for
-from tests.conftest import TEST_PG_DSN, get_test_settings
+from tests.conftest import Tenant, get_test_settings
 
 URL = "/api/v1/recognize"
 
@@ -70,15 +68,29 @@ class FakeRecognizer:
 
 
 @pytest.fixture
-def pg(db_session):
-    conn = psycopg2.connect(TEST_PG_DSN)
-    yield conn
-    conn.close()
+def db_session(db):
+    """The emptied test database (the name the tests below were written with)."""
+    return db
 
 
 @pytest.fixture
-def recognize_key(pg) -> str:
-    return keys.create_client(pg, "phone", ["recognize"])
+def pg(north: Tenant) -> Tenant:
+    """The tenant whose keys the tests make."""
+    return north
+
+
+def create_key(tenant: Tenant, name: str, scopes: list[str]) -> str:
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import keys as key_repo
+
+    with begin() as conn:
+        _, key = key_repo.create(conn, tenant.context, name=name, scopes=scopes)
+    return key
+
+
+@pytest.fixture
+def recognize_key(pg: Tenant) -> str:
+    return create_key(pg, "phone", ["recognize"])
 
 
 def _make(db_session, recognizer=None, ready=True, **cfg):
@@ -86,8 +98,7 @@ def _make(db_session, recognizer=None, ready=True, **cfg):
     service = RecognizeService(recognizer or FakeRecognizer(), settings.max_waiting, settings.wait_secs)
     if ready:
         service.mark_ready()
-    factory = async_sessionmaker(db_session.bind, class_=AsyncSession, expire_on_commit=False)
-    app = create_app(service=service, settings=settings, session_factory=factory)
+    app = create_app(service=service, settings=settings)
     app.dependency_overrides[get_settings] = get_test_settings
     return app, service
 
@@ -171,7 +182,7 @@ def _assert_error(resp, status: int, code: str) -> None:
 
 
 async def test_missing_and_wrong_scope_keys(db_session, pg):
-    batch = keys.create_client(pg, "uploader", ["batch"])
+    batch = create_key(pg, "uploader", ["batch"])
     app, _ = _make(db_session)
     async with _client(app) as c:
         _assert_error(await c.post(URL, content=_wav(), headers={"Content-Type": "audio/wav"}), 401, "unauthorized")
@@ -180,7 +191,7 @@ async def test_missing_and_wrong_scope_keys(db_session, pg):
         # a token that is not a stored key (the old shared-key default) is refused
         _assert_error(await c.post(URL, content=_wav(), headers=_h("dev-api-key")), 401, "unauthorized")
         # the admin scope carries every scope
-        admin = keys.create_client(pg, "operator", ["admin"])
+        admin = create_key(pg, "operator", ["admin"])
         assert (await c.post(URL, content=_wav(), headers=_h(admin))).status_code == 200
 
 
@@ -540,8 +551,8 @@ async def test_health_while_loading_hides_the_load_error(db_session):
 
 
 async def test_status_needs_a_recognize_or_admin_key(db_session, pg):
-    batch = keys.create_client(pg, "uploader", ["batch"])
-    admin = keys.create_client(pg, "operator", ["admin"])
+    batch = create_key(pg, "uploader", ["batch"])
+    admin = create_key(pg, "operator", ["admin"])
     app, _ = _make(db_session)
     async with _client(app) as c:
         _assert_error(await c.get(f"{URL}/status"), 401, "unauthorized")
@@ -569,9 +580,10 @@ async def test_failed_requests_are_logged_without_text(db_session, recognize_key
             await c.post(URL, content=_wav(seconds=50), headers=_h(recognize_key))
     lines = _failure_lines(caplog)
     assert len(lines) == 3
-    assert "status=401 code=unauthorized client=- audio_ms=-" in lines[0]
-    assert "status=400 code=bad_audio client=phone" in lines[1]
-    assert "status=413 code=too_large client=phone audio_ms=" in lines[2]
+    prefix = keys.key_prefix(recognize_key)
+    assert "status=401 code=unauthorized key=- audio_ms=-" in lines[0]
+    assert f"status=400 code=bad_audio key={prefix}" in lines[1]
+    assert f"status=413 code=too_large key={prefix} audio_ms=" in lines[2]
     assert "decode=" in lines[2] and "total=" in lines[2]
     assert "notes" not in caplog.text.lower()
 
@@ -585,7 +597,9 @@ async def test_deadline_exceeded_logs_timings_and_the_abandoned_inference(db_ses
             await asyncio.sleep(0.6)
     assert resp.status_code == 504
     [line] = _failure_lines(caplog)
-    assert line.startswith("request rq-1 failed: status=504 code=deadline_exceeded client=phone")
+    assert line.startswith(
+        f"request rq-1 failed: status=504 code=deadline_exceeded key={keys.key_prefix(recognize_key)}"
+    )
     for key in ("audio_ms=", "decode=", "wait=", "inference=", "total="):
         assert key in line
     finished = [r.getMessage() for r in caplog.records if "abandoned recognition" in r.getMessage()]

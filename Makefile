@@ -66,8 +66,8 @@ dev-up:  ## Start the dev stack: PostgreSQL :5454, API :8037 (PROFILES for realt
 # run makes a new client dev-admin-<timestamp>; a NAME=... that exists is refused (add a
 # key to it with `specivo-speech keys add-key --name NAME` instead).
 NAME ?= dev-admin-$(shell date +%Y%m%d%H%M%S)
-dev-key:  ## New admin key for the dev stack; client dev-admin-<timestamp> per run, or NAME=... (must be new)
-	$(DEV_COMPOSE) exec api specivo-speech keys create --name "$(NAME)" --scopes admin
+dev-key:  ## New admin key of tenant "dev" (created when missing); label dev-admin-<timestamp>, or NAME=...
+	$(DEV_COMPOSE) exec api specivo-speech keys create --tenant dev --create-tenant --name "$(NAME)" --scopes admin
 
 dev-down:  ## Stop the dev stack (volumes are kept)
 	$(DEV_COMPOSE) --profile realtime --profile daemon down

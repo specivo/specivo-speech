@@ -1,0 +1,82 @@
+"""Tenants. The table holds no tenant data of its own: most functions are cross-tenant."""
+
+from __future__ import annotations
+
+import uuid
+
+from sqlalchemy import Connection, insert, select, update
+
+from specivo_speech.core.ids import new_id
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.repos._rows import all_rows, changed, one, one_or_none
+from specivo_speech.store.rows import TenantRow
+from specivo_speech.store.scope import cross_tenant, tenant_scoped
+from specivo_speech.store.tables import tenants
+from specivo_speech.store.types import utcnow
+
+_SETTABLE_STATUSES = ("active", "suspended")
+
+
+@cross_tenant
+def create(conn: Connection, *, name: str, default_language: str | None = None) -> TenantRow:
+    stmt = insert(tenants).values(id=new_id(), name=name, default_language=default_language).returning(*tenants.c)
+    return one(conn, stmt, TenantRow)
+
+
+@cross_tenant
+def get(conn: Connection, tenant_id: uuid.UUID) -> TenantRow | None:
+    return one_or_none(conn, select(tenants).where(tenants.c.id == tenant_id), TenantRow)
+
+
+@cross_tenant
+def get_by_name(conn: Connection, name: str) -> TenantRow | None:
+    stmt = select(tenants).where(tenants.c.name == name, tenants.c.status != "deleted")
+    return one_or_none(conn, stmt, TenantRow)
+
+
+@cross_tenant
+def list_all(conn: Connection) -> list[TenantRow]:
+    stmt = select(tenants).where(tenants.c.status != "deleted").order_by(tenants.c.name)
+    return all_rows(conn, stmt, TenantRow)
+
+
+@cross_tenant
+def set_status(conn: Connection, tenant_id: uuid.UUID, status: str) -> bool:
+    """Suspend or reactivate a tenant (its keys stop or start working at once)."""
+    if status not in _SETTABLE_STATUSES:
+        raise ValueError(f"status must be one of {', '.join(_SETTABLE_STATUSES)}")
+    stmt = (
+        update(tenants)
+        .where(tenants.c.id == tenant_id, tenants.c.status.in_(_SETTABLE_STATUSES))
+        .values(status=status, updated_at=utcnow())
+    )
+    return changed(conn.execute(stmt))
+
+
+@cross_tenant
+def mark_deleted(conn: Connection, tenant_id: uuid.UUID) -> bool:
+    """Turn a purged tenant into a scrubbed tombstone (the row stays for usage and audit).
+
+    The name becomes ``deleted-<id>`` (free for reuse), policy, quotas and retention are
+    cleared. The purge job deletes the tenant's data before calling this.
+    """
+    stmt = (
+        update(tenants)
+        .where(tenants.c.id == tenant_id, tenants.c.status != "deleted")
+        .values(
+            status="deleted",
+            name=f"deleted-{tenant_id}",
+            policy={},
+            quotas={},
+            retention={},
+            default_language=None,
+            updated_at=utcnow(),
+        )
+    )
+    return changed(conn.execute(stmt))
+
+
+@tenant_scoped
+def get_own(conn: Connection, tenant: TenantContext) -> TenantRow | None:
+    """The caller's own tenant row (defaults such as ``default_language``)."""
+    return one_or_none(conn, select(tenants).where(tenants.c.id == tenant.tenant_id), TenantRow)

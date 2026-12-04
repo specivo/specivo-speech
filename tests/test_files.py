@@ -1,277 +1,224 @@
-"""Tests for file endpoints."""
+"""The ``/api/v1/files`` routes over the jobs schema (a "file" is a transcription job)."""
 
-import json
-import os
-import tempfile
+from __future__ import annotations
+
+import hashlib
 import uuid
-from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
+import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 
-from tests.conftest import auth_headers, create_queue, upload_file
+from specivo_speech.store import guard
+from specivo_speech.store.engine import begin
+from specivo_speech.store.tables import files, job_events, jobs, outbox_events, transcripts, usage_records
+from tests import helpers
+from tests.conftest import auth_headers, other_headers, upload_file
+
+V2 = {
+    "v": 2,
+    "meta": {"file_id": "x", "original_name": "t.mp3", "word_timestamps": True, "punctuation": True},
+    "segments": [
+        {
+            "id": 0,
+            "start": 1.0,
+            "end": 2.5,
+            "text": "Good evening.",
+            "text_raw": "good evening",
+            "speaker": None,
+            "word_count": 2,
+            "words": [
+                {"w": "Good", "start": 1.0, "end": 1.4, "conf": None},
+                {"w": "evening.", "start": 1.6, "end": 2.5, "conf": None},
+            ],
+        }
+    ],
+}
 
 
-class TestUploadFile:
-    async def test_upload_file(self, client: AsyncClient):
-        await create_queue(client, "upload-q", language="th")
-        result = await upload_file(client, "upload-q", filename="lesson.mp3")
+def _rows(table, **where):
+    stmt = select(table)
+    for name, value in where.items():
+        stmt = stmt.where(table.c[name] == value)
+    with guard.unguarded(), begin() as conn:
+        return [dict(r) for r in conn.execute(stmt).mappings()]
 
-        assert result["status"] == "pending"
+
+async def _get(client: AsyncClient, job_id: str, headers=None) -> dict:
+    resp = await client.get(f"/api/v1/files/{job_id}", headers=headers or auth_headers())
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+class TestUpload:
+    async def test_upload_queues_a_job_with_its_input_file(self, client: AsyncClient, test_settings) -> None:
+        result = await upload_file(client, "lessons", filename="lesson.mp3", content=b"spoken words")
+        assert result["status"] == "queued"
         assert result["original_name"] == "lesson.mp3"
-        assert result["queue_name"] == "upload-q"
-        assert result["queue_status"] == "active"
-        assert result["file_size_bytes"] > 0
-        assert result["position"] == 0
+        assert result["client_ref"] == "lessons"
+        assert result["file_size_bytes"] == len(b"spoken words")
+        (file_row,) = _rows(files, id=uuid.UUID(result["input_file_id"]))
+        assert file_row["status"] == "ready"
+        assert file_row["sha256"] == hashlib.sha256(b"spoken words").hexdigest()
+        assert file_row["blob_key"] == f"t/{file_row['tenant_id']}/files/{file_row['id']}/content"
+        assert (Path(test_settings.uploads_dir) / file_row["blob_key"]).read_bytes() == b"spoken words"
 
-    async def test_upload_auto_creates_queue(self, client: AsyncClient):
-        result = await upload_file(client, "auto-created-q")
+    async def test_defaults_are_resolved_at_submission(self, client: AsyncClient) -> None:
+        body = await _get(client, (await upload_file(client))["file_id"])
+        assert body["language"] == "auto"
+        assert body["quality"] == "best"
+        assert body["model"] == "whisper-large-v3"
+        assert body["no_diarize"] is False
+        assert body["max_attempts"] == 3
 
-        assert result["queue_name"] == "auto-created-q"
-        assert result["queue_status"] == "active"
+    async def test_the_tenants_default_language_applies(self, client: AsyncClient) -> None:
+        result = await upload_file(client, headers=other_headers())
+        assert (await _get(client, result["file_id"], other_headers()))["language"] == "th"
 
-    async def test_upload_preserves_extension(self, client: AsyncClient):
-        result = await upload_file(client, "ext-q", filename="video.mp4")
-        file_resp = await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())
-        assert file_resp.json()["stored_path"].endswith(".mp4")
+    async def test_form_fields_are_kept(self, client: AsyncClient) -> None:
+        result = await upload_file(
+            client, language="en", no_diarize="true", model="whisper-medium", diarize_method="none"
+        )
+        body = await _get(client, result["file_id"])
+        assert (body["language"], body["no_diarize"], body["model"], body["diarize_method"]) == (
+            "en",
+            True,
+            "whisper-medium",
+            "none",
+        )
 
-    async def test_upload_with_language(self, client: AsyncClient):
-        result = await upload_file(client, "lang-q", language="en")
-        file_resp = await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())
-        assert file_resp.json()["language"] == "en"
+    async def test_quality_alias_selects_the_model(self, client: AsyncClient) -> None:
+        body = await _get(client, (await upload_file(client, quality="small"))["file_id"])
+        assert body["model"] == "whisper-small"
 
-    async def test_dual_lang_is_gone(self, client: AsyncClient):
-        result = await upload_file(client, "mixed-q", language="th", dual_lang="th,en")
-        body = (await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())).json()
-        assert "dual_lang" not in body
-        assert body["language"] == "th"
+    async def test_a_bad_model_combination_is_refused(self, client: AsyncClient) -> None:
+        resp = await client.post(
+            "/api/v1/files/upload",
+            data={"model": "gigaam-v4-ctc", "language": "th"},
+            files={"file": ("t.mp3", b"x", "audio/mpeg")},
+            headers=auth_headers(),
+        )
+        assert resp.status_code == 422
+        assert _rows(jobs) == []
 
-    async def test_recording_time_is_not_parsed_from_the_file_name(self, client: AsyncClient):
-        result = await upload_file(client, "rec-q", filename="20260801040304.m4a")
-        body = (await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())).json()
-        assert body["recording_datetime"] is None
+    async def test_too_large_leaves_nothing_behind(self, client: AsyncClient, test_settings, monkeypatch) -> None:
+        monkeypatch.setattr(test_settings, "max_upload_bytes", 4)
+        resp = await client.post(
+            "/api/v1/files/upload", files={"file": ("t.mp3", b"too long", "audio/mpeg")}, headers=auth_headers()
+        )
+        assert resp.status_code == 413
+        assert _rows(files) == []
+        assert not any(p.is_file() for p in Path(test_settings.uploads_dir).rglob("*"))
 
-    async def test_recording_time_from_the_form(self, client: AsyncClient):
-        result = await upload_file(client, "rec-q2", recording_datetime="2026-08-01T04:03:04+07:00")
-        body = (await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())).json()
-        sent = datetime(2026, 8, 1, 4, 3, 4, tzinfo=timezone(timedelta(hours=7)))
-        assert datetime.fromisoformat(body["recording_datetime"]) == sent
-
-    async def test_upload_with_no_diarize(self, client: AsyncClient):
-        result = await upload_file(client, "nodiar-q", no_diarize="true")
-        file_resp = await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())
-        assert file_resp.json()["no_diarize"] is True
-
-    async def test_upload_increments_position(self, client: AsyncClient):
-        await create_queue(client, "pos-q")
-        f1 = await upload_file(client, "pos-q", filename="first.mp3")
-        f2 = await upload_file(client, "pos-q", filename="second.mp3")
-        f3 = await upload_file(client, "pos-q", filename="third.mp3")
-
-        assert f1["position"] == 0
-        assert f2["position"] == 1
-        assert f3["position"] == 2
-
-    async def test_upload_creates_log_entry(self, client: AsyncClient):
-        result = await upload_file(client, "log-q")
-        resp = await client.get(f"/api/v1/files/{result['file_id']}/logs", headers=auth_headers())
-        logs = resp.json()
-        assert len(logs) == 1
-        assert logs[0]["event"] == "file_uploaded"
-        assert logs[0]["level"] == "info"
-        assert logs[0]["data"]["original_name"] == "test.mp3"
+    async def test_upload_records_a_created_event(self, client: AsyncClient) -> None:
+        result = await upload_file(client)
+        events = (await client.get(f"/api/v1/files/{result['file_id']}/logs", headers=auth_headers())).json()
+        assert [e["kind"] for e in events] == ["created"]
 
 
-class TestGetFile:
-    async def test_get_file(self, client: AsyncClient):
-        result = await upload_file(client, "get-file-q")
-        resp = await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["id"] == result["file_id"]
-        assert data["status"] == "pending"
+class TestTenantIsolation:
+    """Another tenant's job is "not found", exactly like an unknown id."""
 
-    async def test_get_file_inherits_queue_language(self, client: AsyncClient):
-        await create_queue(client, "inherit-q", language="th", quality="turbo")
-        result = await upload_file(client, "inherit-q")
-
-        resp = await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())
-        data = resp.json()
-        # File has no language set, should inherit from queue
-        assert data["language"] == "th"
-        assert data["quality"] == "turbo"
-
-    async def test_get_file_override_beats_queue(self, client: AsyncClient):
-        await create_queue(client, "override-q", language="th")
-        result = await upload_file(client, "override-q", language="en")
-
-        resp = await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())
-        assert resp.json()["language"] == "en"
-
-    async def test_get_file_not_found(self, client: AsyncClient):
-        resp = await client.get(f"/api/v1/files/{uuid.uuid4()}", headers=auth_headers())
+    @pytest.mark.parametrize(
+        ("method", "suffix"),
+        [("get", ""), ("get", "/transcript"), ("get", "/logs"), ("post", "/retry"), ("delete", "")],
+    )
+    async def test_another_tenants_job_is_404(self, client: AsyncClient, method: str, suffix: str) -> None:
+        job_id = (await upload_file(client))["file_id"]
+        resp = await client.request(method, f"/api/v1/files/{job_id}{suffix}", headers=other_headers())
         assert resp.status_code == 404
+        unknown = await client.request(method, f"/api/v1/files/{uuid.uuid4()}{suffix}", headers=other_headers())
+        assert unknown.json() == resp.json()
+        assert len(_rows(jobs)) == 1
 
 
-class TestGetTranscript:
-    async def test_transcript_not_available(self, client: AsyncClient):
-        result = await upload_file(client, "no-transcript-q")
+class TestTranscript:
+    async def test_not_yet_available(self, client: AsyncClient) -> None:
+        result = await upload_file(client)
         resp = await client.get(f"/api/v1/files/{result['file_id']}/transcript", headers=auth_headers())
         assert resp.status_code == 404
         assert "not yet available" in resp.json()["detail"]
 
-    async def test_transcript_file_not_found(self, client: AsyncClient):
+    async def test_unknown_job(self, client: AsyncClient) -> None:
         resp = await client.get(f"/api/v1/files/{uuid.uuid4()}/transcript", headers=auth_headers())
         assert resp.status_code == 404
 
-    async def test_transcript_json_default(self, client: AsyncClient, db_session):
-        """Transcript endpoint returns JSON by default when file is .json."""
-        result = await upload_file(client, "json-transcript-q")
-        file_id = result["file_id"]
+    async def _done(self, client: AsyncClient, test_settings) -> str:
+        result = await upload_file(client)
+        helpers.succeed(helpers.claim(), helpers.dirs_of(test_settings), V2)
+        return result["file_id"]
 
-        # Create a JSON transcript on disk and set transcript_path in DB
-        transcript_data = {
-            "v": 1,
-            "meta": {"file_id": file_id, "original_name": "test.mp3"},
-            "segments": [{"id": 0, "text": "hello"}],
-            "words": None,
-        }
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix=f"{file_id}_", delete=False) as f:
-            json.dump(transcript_data, f)
-            transcript_path = f.name
+    async def test_served_as_stored(self, client: AsyncClient, test_settings) -> None:
+        job_id = await self._done(client, test_settings)
+        resp = await client.get(f"/api/v1/files/{job_id}/transcript", headers=auth_headers())
+        assert resp.status_code == 200
+        assert "application/json" in resp.headers["content-type"]
+        assert resp.json()["segments"][0]["words"][1]["w"] == "evening."
 
-        try:
-            from sqlalchemy import text as sql_text
+    async def test_words_false_omits_words(self, client: AsyncClient, test_settings) -> None:
+        job_id = await self._done(client, test_settings)
+        body = (await client.get(f"/api/v1/files/{job_id}/transcript?words=false", headers=auth_headers())).json()
+        assert "words" not in body["segments"][0]
+        assert body["segments"][0]["text_raw"] == "good evening"
 
-            await db_session.execute(
-                sql_text("UPDATE files SET transcript_path = :path, status = 'completed' WHERE id = :fid"),
-                {"path": transcript_path, "fid": file_id},
-            )
-            await db_session.commit()
+    async def test_markdown(self, client: AsyncClient, test_settings) -> None:
+        job_id = await self._done(client, test_settings)
+        resp = await client.get(f"/api/v1/files/{job_id}/transcript?format=md", headers=auth_headers())
+        assert resp.status_code == 200
+        assert "text/markdown" in resp.headers["content-type"]
+        assert "Good evening." in resp.text
 
-            resp = await client.get(f"/api/v1/files/{file_id}/transcript", headers=auth_headers())
-            assert resp.status_code == 200
-            assert "application/json" in resp.headers["content-type"]
-            body = resp.json()
-            assert body["v"] == 1
-        finally:
-            os.unlink(transcript_path)
-
-    async def test_transcript_md_format(self, client: AsyncClient, db_session):
-        """Transcript endpoint returns markdown when ?format=md."""
-        result = await upload_file(client, "md-transcript-q")
-        file_id = result["file_id"]
-
-        transcript_data = {
-            "v": 1,
-            "meta": {
-                "file_id": file_id,
-                "original_name": "test.mp3",
-                "duration_secs": 60.0,
-                "detected_language": "en",
-                "transcribed_at": "2026-03-01T14:30:00Z",
-                "model_name": "large-v3",
-                "no_diarize": True,
-                "speaker_stats": {"count": 0, "speakers": {}},
-            },
-            "segments": [{"id": 0, "text": "hello world"}],
-            "words": None,
-        }
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", prefix=f"{file_id}_", delete=False) as f:
-            json.dump(transcript_data, f)
-            transcript_path = f.name
-
-        try:
-            from sqlalchemy import text as sql_text
-
-            await db_session.execute(
-                sql_text("UPDATE files SET transcript_path = :path, status = 'completed' WHERE id = :fid"),
-                {"path": transcript_path, "fid": file_id},
-            )
-            await db_session.commit()
-
-            resp = await client.get(f"/api/v1/files/{file_id}/transcript?format=md", headers=auth_headers())
-            assert resp.status_code == 200
-            assert "text/markdown" in resp.headers["content-type"]
-            body = resp.text
-            assert "# test" in body
-            assert "hello world" in body
-        finally:
-            os.unlink(transcript_path)
+    async def test_a_finished_job_reports_its_transcript(self, client: AsyncClient, test_settings) -> None:
+        job_id = await self._done(client, test_settings)
+        body = await _get(client, job_id)
+        assert body["status"] == "succeeded"
+        (row,) = _rows(transcripts)
+        assert body["transcript_id"] == str(row["id"])
+        assert row["blob_key"] == f"t/{row['tenant_id']}/transcripts/{row['id']}.json"
+        assert len(_rows(usage_records)) == 1
+        assert [e["type"] for e in _rows(outbox_events)] == ["job.succeeded"]
 
 
-class TestDeleteFile:
-    async def test_delete_file(self, client: AsyncClient):
-        result = await upload_file(client, "del-file-q")
-        resp = await client.delete(f"/api/v1/files/{result['file_id']}", headers=auth_headers())
+class TestDelete:
+    async def test_delete_removes_rows_and_blobs(self, client: AsyncClient, test_settings) -> None:
+        job_id = (await upload_file(client))["file_id"]
+        helpers.succeed(helpers.claim(), helpers.dirs_of(test_settings), V2)
+        resp = await client.delete(f"/api/v1/files/{job_id}", headers=auth_headers())
         assert resp.status_code == 204
+        assert (await client.get(f"/api/v1/files/{job_id}", headers=auth_headers())).status_code == 404
+        assert _rows(jobs) == _rows(files) == _rows(transcripts) == _rows(job_events) == []
+        root = Path(test_settings.uploads_dir).parent
+        assert not any(p.is_file() for p in root.rglob("*"))
 
-        resp2 = await client.get(f"/api/v1/files/{result['file_id']}", headers=auth_headers())
-        assert resp2.status_code == 404
-
-    async def test_delete_file_not_found(self, client: AsyncClient):
-        resp = await client.delete(f"/api/v1/files/{uuid.uuid4()}", headers=auth_headers())
-        assert resp.status_code == 404
+    async def test_unknown(self, client: AsyncClient) -> None:
+        assert (await client.delete(f"/api/v1/files/{uuid.uuid4()}", headers=auth_headers())).status_code == 404
 
 
-class TestTranscriptVersions:
-    _V2 = {
-        "v": 2,
-        "meta": {"file_id": "x", "original_name": "t.mp3", "word_timestamps": True, "punctuation": True},
-        "segments": [
-            {
-                "id": 0,
-                "start": 1.0,
-                "end": 2.5,
-                "text": "Good evening.",
-                "text_raw": "good evening",
-                "speaker": None,
-                "word_count": 2,
-                "words": [
-                    {"w": "Good", "start": 1.0, "end": 1.4, "conf": None},
-                    {"w": "evening.", "start": 1.6, "end": 2.5, "conf": None},
-                ],
-            }
-        ],
-    }
+class TestRetry:
+    async def test_a_failed_job_goes_back_to_the_queue(self, client: AsyncClient) -> None:
+        job_id = (await upload_file(client))["file_id"]
+        outcome = helpers.fail(helpers.claim())
+        assert outcome is not None and outcome.status == "failed"
+        resp = await client.post(f"/api/v1/files/{job_id}/retry", headers=auth_headers())
+        assert resp.status_code == 200
+        body = resp.json()
+        assert (body["status"], body["attempts"], body["error"]) == ("queued", 0, None)
+        kinds = [e["kind"] for e in (await client.get(f"/api/v1/files/{job_id}/logs", headers=auth_headers())).json()]
+        assert kinds[0] == "retried"
 
-    async def _with_transcript(self, client, db_session, data):
-        result = await upload_file(client, f"v-q-{uuid.uuid4().hex[:6]}")
-        file_id = result["file_id"]
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-            path = f.name
-        from sqlalchemy import text as sql_text
+    async def test_a_job_that_did_not_fail_is_a_conflict(self, client: AsyncClient) -> None:
+        job_id = (await upload_file(client))["file_id"]
+        resp = await client.post(f"/api/v1/files/{job_id}/retry", headers=auth_headers())
+        assert resp.status_code == 409
+        assert "queued" in resp.json()["detail"]
 
-        await db_session.execute(
-            sql_text("UPDATE files SET transcript_path = :p, status = 'completed' WHERE id = :fid"),
-            {"p": path, "fid": file_id},
+    async def test_needs_the_batch_scope(self, client: AsyncClient, north) -> None:
+        from tests.conftest import store_key
+
+        job_id = (await upload_file(client))["file_id"]
+        store_key(north, "ssk_north-read-only-key-000000000001", ["read"], name="reader")
+        resp = await client.post(
+            f"/api/v1/files/{job_id}/retry", headers={"Authorization": "Bearer ssk_north-read-only-key-000000000001"}
         )
-        await db_session.commit()
-        return file_id, path
-
-    async def test_stored_v2_served_as_is(self, client, db_session):
-        file_id, path = await self._with_transcript(client, db_session, self._V2)
-        try:
-            body = (await client.get(f"/api/v1/files/{file_id}/transcript", headers=auth_headers())).json()
-            assert body["v"] == 2
-            assert len(body["segments"][0]["words"]) == 2
-        finally:
-            os.unlink(path)
-
-    async def test_version_1_is_not_offered(self, client, db_session):
-        file_id, path = await self._with_transcript(client, db_session, self._V2)
-        try:
-            body = (await client.get(f"/api/v1/files/{file_id}/transcript?v=1", headers=auth_headers())).json()
-            assert body["v"] == 2
-            assert "words" not in body
-        finally:
-            os.unlink(path)
-
-    async def test_words_false_omits_words(self, client, db_session):
-        file_id, path = await self._with_transcript(client, db_session, self._V2)
-        try:
-            body = (await client.get(f"/api/v1/files/{file_id}/transcript?words=false", headers=auth_headers())).json()
-            assert "words" not in body["segments"][0]
-            assert body["segments"][0]["text_raw"] == "good evening"
-        finally:
-            os.unlink(path)
+        assert resp.status_code == 403

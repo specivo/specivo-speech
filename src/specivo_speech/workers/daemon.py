@@ -1,833 +1,187 @@
-"""Worker loop: poll DB for pending files, process them, write results back."""
+"""Worker loop of the batch daemon: sweep, claim, process, record, one job at a time.
 
-import json
+Every database step is its own short transaction on the shared engine (no transaction
+stays open while a model loads or transcribes). When the database is unreachable the
+loop waits and retries with a growing delay; a failure that could not be recorded is
+kept and recorded once the database is back, so the job does not stay claimed until
+its lease runs out.
+"""
+
+from __future__ import annotations
+
 import logging
 import threading
 import time
-from pathlib import Path
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
 
-import psycopg2
-import psycopg2.extensions
+from sqlalchemy.exc import DBAPIError, OperationalError
 
-from specivo_speech.core.errors import SourceMissing
+from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue import claims
-from specivo_speech.registry import model_registry as reg
-from specivo_speech.store import db
+from specivo_speech.store.engine import begin
+from specivo_speech.store.repos import job_events, jobs, workers
+from specivo_speech.store.rows import JobRow
+from specivo_speech.workers.transcribe_job import Dirs, LostClaim, process
 
 log = logging.getLogger("daemon.worker")
 
-# ---------------------------------------------------------------------------
-# SQL constants
-# ---------------------------------------------------------------------------
-
-# Next pending file that belongs to an active queue whose chain dependency (if
-# any) has already completed, and whose retry time (if any) has come. A completed
-# queue counts as active: "completed" only means nothing was left to do, and a
-# client may add files to it later (the API reopens it then; this catches a file
-# that slipped in while the daemon was closing the queue). Paused queues wait. FOR UPDATE
-# SKIP LOCKED plus the claim update in the same transaction (claims.claim_next)
-# prevent double-processing when several daemons share one database.
-NEXT_FILE_SQL = """
-SELECT
-    f.id,
-    f.stored_path,
-    f.original_name,
-    f.queue_id,
-    f.language    AS f_language,
-    f.quality     AS f_quality,
-    f.no_diarize  AS f_no_diarize,
-    q.language    AS q_language,
-    q.quality     AS q_quality,
-    q.no_diarize  AS q_no_diarize,
-    f.model          AS f_model,
-    f.diarize_method AS f_diarize_method,
-    q.model          AS q_model,
-    q.diarize_method AS q_diarize_method
-FROM files f
-JOIN queues q ON f.queue_id = q.id
-WHERE f.status = 'pending'
-  AND (f.next_attempt_at IS NULL OR f.next_attempt_at <= NOW())
-  AND q.status IN ('active', 'completed')
-  AND (
-      q.chain_after_id IS NULL
-      OR EXISTS (
-          SELECT 1 FROM queues cq
-          WHERE cq.id = q.chain_after_id
-            AND cq.status = 'completed'
-      )
-  )
-ORDER BY q.priority ASC, f.position ASC
-LIMIT 1
-FOR UPDATE OF f SKIP LOCKED
-"""
-
-QUEUE_COMPLETE_CHECK_SQL = """
-SELECT COUNT(*) AS remaining
-FROM files
-WHERE queue_id = %s
-  AND status NOT IN ('completed', 'failed')
-"""
-
-LOG_RETENTION_SQL = """
-DELETE FROM logs
-WHERE created_at < NOW() - (
-    (SELECT value FROM settings WHERE key = 'log_retention_days')::int
-    * INTERVAL '1 day'
-)
-"""
-
-
-# ---------------------------------------------------------------------------
-# DB helpers
-# ---------------------------------------------------------------------------
-
-
-def _log_event(
-    conn: psycopg2.extensions.connection,
-    event: str,
-    level: str = "info",
-    file_id: str | None = None,
-    queue_id: str | None = None,
-    data: dict | None = None,
-) -> None:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO logs (file_id, queue_id, event, level, data)
-            VALUES (%s, %s, %s, %s::log_level, %s)
-            """,
-            (
-                file_id,
-                queue_id,
-                event,
-                level,
-                json.dumps(data) if data else None,
-            ),
-        )
-    conn.commit()
-
-
-def _set_file_status(
-    conn: psycopg2.extensions.connection,
-    file_id: str,
-    status: str,
-    **extra_fields,
-) -> None:
-    """Update files.status and any additional columns in a single query.
-
-    Timestamp columns (started_at, completed_at) accept either a datetime
-    object or the sentinel string "NOW()" which is injected as a SQL literal.
-    """
-    # Columns where we allow the "NOW()" sentinel (inserted as SQL literal,
-    # not as a parameterised value, to avoid type mismatch).
-    TIMESTAMP_COLS = {"started_at", "completed_at"}
-
-    sets = ["status = %s::file_status", "updated_at = NOW()"]
-    values: list = [status]
-
-    allowed = {
-        "error_message",
-        "retry_count",
-        "transcript_path",
-        "duration_secs",
-        "transcribe_secs",
-        "started_at",
-        "completed_at",
-    }
-    for col, val in extra_fields.items():
-        if col not in allowed:
-            raise ValueError(f"Unknown file column: {col!r}")
-        if col in TIMESTAMP_COLS and val == "NOW()":
-            sets.append(f"{col} = NOW()")
-            # no value appended — this is a SQL literal
-        else:
-            sets.append(f"{col} = %s")
-            values.append(val)
-
-    if status == "completed":
-        # Errors and claims of earlier attempts are history (kept in the logs table),
-        # not the state of a finished file.
-        sets += ["error_message = NULL", "next_attempt_at = NULL", "claimed_by = NULL", "heartbeat_at = NULL"]
-
-    values.append(file_id)
-    sql = f"UPDATE files SET {', '.join(sets)} WHERE id = %s"
-    with conn.cursor() as cur:
-        cur.execute(sql, values)
-    conn.commit()
-
-
-def _update_setting(conn: psycopg2.extensions.connection, key: str, value: str) -> None:
-    with conn.cursor() as cur:
-        cur.execute(
-            "UPDATE settings SET value = %s, updated_at = NOW() WHERE key = %s",
-            (value, key),
-        )
-    conn.commit()
-
-
-def _get_setting(conn: psycopg2.extensions.connection, key: str) -> str | None:
-    with conn.cursor() as cur:
-        cur.execute("SELECT value FROM settings WHERE key = %s", (key,))
-        row = cur.fetchone()
-    return row["value"] if row else None
-
-
-# ---------------------------------------------------------------------------
-# Parameter resolution helpers
-# ---------------------------------------------------------------------------
-
-
-def _resolve_language(
-    conn: psycopg2.extensions.connection,
-    f_language: str | None,
-    q_language: str | None,
-) -> str:
-    """Return effective language: file → queue → settings.default_language → 'auto'."""
-    if f_language:
-        return f_language
-    if q_language:
-        return q_language
-    return _get_setting(conn, "default_language") or "auto"
-
-
-def _resolve_quality(
-    conn: psycopg2.extensions.connection,
-    f_quality: str | None,
-    q_quality: str | None,
-) -> str:
-    """Return effective quality: file → queue → settings.default_quality → 'best'."""
-    if f_quality:
-        return f_quality
-    if q_quality:
-        return q_quality
-    return _get_setting(conn, "default_quality") or "best"
-
-
-def _resolve_no_diarize(
-    f_no_diarize: bool | None,
-    q_no_diarize: bool | None,
-) -> bool:
-    """Return effective no_diarize: file → queue → False."""
-    if f_no_diarize is not None:
-        return f_no_diarize
-    if q_no_diarize is not None:
-        return q_no_diarize
-    return False
-
-
-def _resolve_model_ids(
-    f_model: str | None,
-    q_model: str | None,
-    f_quality: str | None,
-    q_quality: str | None,
-    default_model: str | None,
-) -> str:
-    """Effective model id: file model → queue model → quality alias → default.
-
-    Pure helper (no DB) so it is directly unit-testable.
-    """
-    if f_model:
-        return f_model
-    if q_model:
-        return q_model
-    alias = reg.quality_to_model_id(f_quality) or reg.quality_to_model_id(q_quality)
-    if alias:
-        return alias
-    return default_model or reg.DEFAULT_MODEL_ID
-
-
-def _resolve_model(
-    conn: psycopg2.extensions.connection,
-    f_model: str | None,
-    q_model: str | None,
-    f_quality: str | None,
-    q_quality: str | None,
-) -> str:
-    """Resolve the effective model id, reading the settings default from the DB."""
-    default_model = _get_setting(conn, "default_model") or reg.DEFAULT_MODEL_ID
-    return _resolve_model_ids(f_model, q_model, f_quality, q_quality, default_model)
-
-
-def _resolve_diarize_method(
-    f_dm: str | None,
-    q_dm: str | None,
-    no_diarize: bool,
-    spec: reg.ModelSpec,
-) -> str:
-    """Effective diarization method: explicit (file→queue) → derived from
-    no_diarize → 'pyannote'; coerced to 'none' if the model can't do it."""
-    method = f_dm or q_dm
-    if method is None:
-        method = "none" if no_diarize else "pyannote"
-    if method not in spec.diarization:
-        method = "none"
-    return method
-
-
-# ---------------------------------------------------------------------------
-# Queue completion
-# ---------------------------------------------------------------------------
-
-
-def _check_queue_complete(
-    conn: psycopg2.extensions.connection,
-    queue_id: str,
-) -> bool:
-    """Return True if no files in the queue remain in a non-terminal state."""
-    with conn.cursor() as cur:
-        cur.execute(QUEUE_COMPLETE_CHECK_SQL, (queue_id,))
-        row = cur.fetchone()
-    return (row["remaining"] == 0) if row else False
-
-
-def _mark_queue_completed(
-    conn: psycopg2.extensions.connection,
-    queue_id: str,
-) -> bool:
-    """Mark the queue completed unless a file is still to do. Returns True when marked.
-
-    The check and the update are one statement, so a file added since the caller's
-    check keeps the queue open.
-    """
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            UPDATE queues
-            SET status = 'completed'::queue_status, completed_at = NOW(), updated_at = NOW()
-            WHERE id = %s AND status = 'active'
-              AND NOT EXISTS (SELECT 1 FROM files
-                              WHERE queue_id = %s AND status NOT IN ('completed', 'failed'))
-            """,
-            (queue_id, queue_id),
-        )
-        marked = cur.rowcount == 1
-    conn.commit()
-    if not marked:
-        return False
-    _log_event(conn, "queue_complete", queue_id=queue_id)
-    log.info("Queue %s marked completed", queue_id)
-    return True
-
-
-def _complete_queue_if_done(
-    conn: psycopg2.extensions.connection,
-    queue_id: str,
-) -> bool:
-    """Mark the queue completed when no file is left to do. Returns True when marked.
-
-    A file waiting for a retry is ``pending``, so it keeps its queue open.
-    """
-    if not _check_queue_complete(conn, queue_id):
-        return False
-    return _mark_queue_completed(conn, queue_id)
-
-
-# ---------------------------------------------------------------------------
-# File cleanup
-# ---------------------------------------------------------------------------
-
-
-def _cleanup_uploaded_file(
-    conn: psycopg2.extensions.connection,
-    filepath: Path,
-    file_id: str,
-) -> None:
-    """Delete the uploaded media file if delete_source_after_complete setting is true."""
-    delete_source = (_get_setting(conn, "delete_source_after_complete") or "true").lower() == "true"
-    if not delete_source:
-        return
-    try:
-        if filepath.exists():
-            filepath.unlink()
-            log.info("Deleted uploaded file: %s (file_id=%s)", filepath.name, file_id)
-    except OSError as exc:
-        log.warning("Could not delete uploaded file %s: %s", filepath, exc)
-
-
-# ---------------------------------------------------------------------------
-# Single-file processing
-# ---------------------------------------------------------------------------
-
-
-def _get_recording_datetime(
-    conn: psycopg2.extensions.connection,
-    file_id: str,
-) -> str | None:
-    """Get recording_datetime from files table."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT recording_datetime FROM files WHERE id = %s", (file_id,))
-        row = cur.fetchone()
-    if row and row["recording_datetime"]:
-        return row["recording_datetime"].isoformat()
-    return None
-
-
-def _source_path(stored_path: str, uploads_dir: Path) -> Path:
-    """Absolute path of the uploaded file; SourceMissing when it is gone (no retry helps)."""
-    filepath = Path(stored_path)
-    if not filepath.is_absolute():
-        filepath = uploads_dir / stored_path
-    if not filepath.exists():
-        raise SourceMissing(f"source file is missing: {filepath.name}")
-    return filepath
-
-
-def _process_single(
-    conn: psycopg2.extensions.connection,
-    file_row: dict,
-    manager,
-    transcripts_dir: Path,
-    uploads_dir: Path,
-) -> None:
-    """Process one file in single-language mode using the ModelManager."""
-    from specivo_speech.media.probe import duration_seconds as get_duration_seconds
-    from specivo_speech.transcript.builder import build_transcript_json
-
-    file_id = str(file_row["id"])
-    queue_id = str(file_row["queue_id"])
-    stored_path = file_row["stored_path"]
-
-    filepath = _source_path(stored_path, uploads_dir)
-
-    # Resolve model (loads/swaps as needed), then language + diarization
-    # constrained by the resolved model's capabilities.
-    model_id = _resolve_model(
-        conn,
-        file_row["f_model"],
-        file_row["q_model"],
-        file_row["f_quality"],
-        file_row["q_quality"],
-    )
-    spec = manager.ensure(model_id)
-    _set_models_loaded(conn, manager)
-
-    requested_lang = _resolve_language(conn, file_row["f_language"], file_row["q_language"])
-    language = reg.resolve_language(spec, requested_lang)
-
-    no_diarize = _resolve_no_diarize(file_row["f_no_diarize"], file_row["q_no_diarize"])
-    diarize_method = _resolve_diarize_method(
-        file_row["f_diarize_method"],
-        file_row["q_diarize_method"],
-        no_diarize,
-        spec,
-    )
-
-    # Get duration (started_at was set when the file was claimed)
-    duration = get_duration_seconds(filepath)
-    _set_file_status(conn, file_id, "converting", duration_secs=duration)
-    _log_event(
-        conn,
-        "file_start",
-        file_id=file_id,
-        queue_id=queue_id,
-        data={
-            "filename": file_row["original_name"],
-            "model": model_id,
-            "language": language,
-            "diarize_method": diarize_method,
-            "duration_secs": duration,
-        },
-    )
-
-    _set_file_status(conn, file_id, "transcribing")
-    _log_event(
-        conn,
-        "transcribe_start",
-        file_id=file_id,
-        queue_id=queue_id,
-        data={"model": model_id, "language": language, "diarize_method": diarize_method},
-    )
-
-    t0 = time.monotonic()
-    raw = manager.transcribe(model_id, filepath, language, diarize_method)
-    transcribe_secs = time.monotonic() - t0
-
-    _log_event(
-        conn,
-        "transcribe_done",
-        file_id=file_id,
-        queue_id=queue_id,
-        data={"transcribe_secs": round(transcribe_secs, 1)},
-    )
-
-    # Build JSON transcript
-    recording_dt = _get_recording_datetime(conn, file_id)
-
-    transcript = build_transcript_json(
-        raw=raw,
-        file_id=file_id,
-        original_name=file_row["original_name"],
-        language=language,
-        no_diarize=(diarize_method == "none"),
-        device=manager._device,
-        transcribe_secs=transcribe_secs,
-        recording_datetime=recording_dt,
-        compute_type=manager._compute_type,
-        model_id=model_id,
-        diarize_method=diarize_method,
-    )
-
-    # Write JSON to transcripts dir
-    transcripts_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = transcripts_dir / f"{file_id}.json"
-    dest_path.write_text(json.dumps(transcript, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    _set_file_status(
-        conn,
-        file_id,
-        "completed",
-        transcript_path=str(dest_path),
-        transcribe_secs=transcribe_secs,
-        completed_at="NOW()",
-    )
-    _log_event(
-        conn,
-        "file_complete",
-        file_id=file_id,
-        queue_id=queue_id,
-        data={
-            "transcript_path": str(dest_path),
-            "transcribe_secs": round(transcribe_secs, 1),
-        },
-    )
-
-    # Delete uploaded media file to free disk space
-    _cleanup_uploaded_file(conn, filepath, file_id)
-
-    log.info(
-        "File %s completed in %.1fs (model=%s language=%s)",
-        file_row["original_name"],
-        transcribe_secs,
-        model_id,
-        language,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Log cleanup
-# ---------------------------------------------------------------------------
-
-_last_log_cleanup: float = 0.0
-_LOG_CLEANUP_INTERVAL = 3600.0  # run once per hour
-
-
-def _maybe_cleanup_logs(conn: psycopg2.extensions.connection) -> None:
-    global _last_log_cleanup
-    now = time.monotonic()
-    if now - _last_log_cleanup < _LOG_CLEANUP_INTERVAL:
-        return
-    _last_log_cleanup = now
-    try:
-        with conn.cursor() as cur:
-            cur.execute(LOG_RETENTION_SQL)
-            deleted = cur.rowcount
-        conn.commit()
-        if deleted:
-            log.info("Log cleanup: removed %d old log rows", deleted)
-    except db.CONNECTION_ERRORS:
-        raise
-    except Exception as exc:
-        conn.rollback()
-        log.warning("Log cleanup failed: %s", exc)
-
-
-# ---------------------------------------------------------------------------
-# Main worker loop
-# ---------------------------------------------------------------------------
-
-
-def _recover_files(conn, rows: list[dict], reason: str) -> None:
-    """Log recovered files and close queues whose last file has now failed for good."""
-    for row in rows:
-        file_id, queue_id = str(row["id"]), str(row["queue_id"])
-        level = "warning" if row["status"] == "pending" else "error"
-        log.warning(
-            "Recovered file %s (%s): now %s, attempt %d failed", file_id, reason, row["status"], row["retry_count"]
-        )
-        _log_event(
-            conn,
-            "file_recovered",
-            level=level,
-            file_id=file_id,
-            queue_id=queue_id,
-            data={
-                "reason": reason,
-                "status": row["status"],
-                "retry_count": row["retry_count"],
-                "previous_claimant": row.get("previous_claimant"),
-            },
-        )
-    for queue_id in {str(r["queue_id"]) for r in rows if r["status"] == "failed"}:
+POOL = "default"
+_MAX_RECONNECT_DELAY = 30.0
+
+
+def _db_unreachable(exc: BaseException) -> bool:
+    """A lost or refused connection (worth waiting for), not a failed statement."""
+    return isinstance(exc, OperationalError) or (isinstance(exc, DBAPIError) and exc.connection_invalidated)
+
+
+@dataclass
+class Worker:
+    worker_id: uuid.UUID
+    manager: Any
+    dirs: Dirs
+    recovery: claims.RecoveryConfig = field(default_factory=claims.RecoveryConfig)
+    idle_unload_secs: float = 0
+    idle_sleep: float = 5.0
+    reconnect_delay: float = 2.0
+    pool: str = POOL
+    # A failure that could not be written yet: (job, error).
+    unrecorded: tuple[JobRow, Exception] | None = None
+    last_sweep: float = 0.0
+    last_work: float = field(default_factory=time.monotonic)
+    last_beat: float = 0.0
+
+    # -- the loop ------------------------------------------------------------
+
+    def run(self, shutdown: threading.Event) -> None:
+        log.info("Worker loop started (worker %s)", self.worker_id)
+        delay = self.reconnect_delay
+        while not shutdown.is_set():
+            try:
+                self.round(shutdown)
+                delay = self.reconnect_delay
+            except Exception as exc:
+                if _db_unreachable(exc):
+                    log.warning("Database unreachable (%s); retrying in %.0fs", str(exc).strip()[:200], delay)
+                    shutdown.wait(timeout=delay)
+                    delay = min(delay * 2, _MAX_RECONNECT_DELAY)
+                else:
+                    log.exception("Worker loop error: %s", exc)
+                    shutdown.wait(timeout=self.idle_sleep)
+        log.info("Shutdown requested; worker loop stops")
+
+    def round(self, shutdown: threading.Event) -> bool:
+        """One pass: overdue bookkeeping, then at most one job. True when a job ran."""
+        if self.unrecorded is not None:
+            job, error = self.unrecorded
+            self.record_failure(job, error)
+            self.unrecorded = None
+        now = time.monotonic()
+        if now - self.last_sweep >= self.recovery.sweep_every_secs:
+            self.sweep()
+            self.last_sweep = now
+        job = self.claim()
+        if job is None:
+            self.idle()
+            shutdown.wait(timeout=self.idle_sleep)
+            return False
+        self.work_on(job)
+        self.last_work = time.monotonic()
+        return True
+
+    # -- steps ---------------------------------------------------------------
+
+    def sweep(self) -> None:
+        """Return jobs whose lease ran out (their worker stopped) to the queue."""
+        with begin() as conn:
+            recovered = jobs.recover_expired(conn)
+            for r in recovered:
+                job_events.add(
+                    conn, TenantContext(r.tenant_id), r.id, "recovered", {"status": r.status, "attempts": r.attempts}
+                )
+        for r in recovered:
+            log.warning("Recovered job %s (lease ran out): now %s after %d attempts", r.id, r.status, r.attempts)
+
+    def claim(self) -> JobRow | None:
+        with begin() as conn:
+            job = jobs.claim_next(conn, pool=self.pool, worker_id=self.worker_id, lease_secs=self.recovery.stale_secs)
+            if job is not None:
+                job_events.add(
+                    conn, TenantContext(job.tenant_id), job.id, "claimed", {"worker_id": str(self.worker_id)}
+                )
+                workers.update_state(conn, self.worker_id, state="busy", current_job_id=job.id)
+        return job
+
+    def idle(self) -> None:
+        self._maybe_unload()
+        now = time.monotonic()
+        if now - self.last_beat >= self.recovery.heartbeat_secs:
+            with begin() as conn:
+                workers.update_state(conn, self.worker_id, state="idle", current_job_id=None, models=self._models())
+            self.last_beat = now
+
+    def work_on(self, job: JobRow) -> None:
+        log.info("Processing job %s (tenant %s)", job.id, job.tenant_id)
+        tenant = TenantContext(job.tenant_id)
         try:
-            _complete_queue_if_done(conn, queue_id)
+            with claims.Heartbeat(tenant, job.id, self.worker_id, self.recovery):
+                process(job, self.manager, self.worker_id, self.dirs)
+        except LostClaim:
+            log.warning("Job %s was handed to another worker; its result is dropped", job.id)
         except Exception as exc:
-            log.warning("Could not check queue completion for %s: %s", queue_id, exc)
+            log.exception("Job %s failed: %s", job.id, exc)
+            self._record_or_keep(job, exc)
+        self._back_to_idle()
 
-
-def recover_at_start(conn, claimant: str, config: claims.RecoveryConfig) -> None:
-    """Return files an earlier daemon left in a working status to the queue."""
-    try:
-        rows = claims.recover_own_host(conn, claimant, config.max_retries)
-    except db.CONNECTION_ERRORS:
-        raise  # the loop reconnects and tries again
-    except Exception as exc:
-        log.warning("Recovery of this host's earlier claims failed: %s", exc)
-        rows = []
-    if rows:
-        _recover_files(conn, rows, "restart")
-    _sweep(conn, config)
-
-
-def _sweep(conn, config: claims.RecoveryConfig) -> None:
-    try:
-        rows = claims.recover_stale(conn, config.stale_secs, config.max_retries)
-    except db.CONNECTION_ERRORS:
-        raise  # the loop reconnects
-    except Exception as exc:
-        log.warning("Stale-claim sweep failed: %s", exc)
-        return
-    if rows:
-        _recover_files(conn, rows, "stale heartbeat")
-
-
-def _record_attempt_failure(conn, file_id: str, queue_id: str, exc: Exception, config: claims.RecoveryConfig) -> None:
-    error = f"{type(exc).__name__}: {exc}"[:2000]
-    retryable = claims.is_retryable(exc)
-    try:
-        outcome = claims.record_failure(conn, file_id, error, retryable, config)
-        data = {"error": error, "retryable": retryable, **outcome}
-        if outcome["status"] == "pending":
+    def record_failure(self, job: JobRow, error: Exception) -> None:
+        tenant = TenantContext(job.tenant_id)
+        retryable = claims.is_retryable(error)
+        details = {"code": type(error).__name__, "message": str(error)[:2000], "retryable": retryable}
+        with begin(tenant) as conn:
+            failure = jobs.Failure(error=details, retryable=retryable, backoff=self.recovery.backoff_for)
+            outcome = jobs.record_failure(conn, tenant, job.id, worker_id=self.worker_id, failure=failure)
+            if outcome is not None:
+                kind = "retry_scheduled" if outcome.status == "queued" else "failed"
+                job_events.add(
+                    conn, tenant, job.id, kind, {"attempts": outcome.attempts, "delay_secs": outcome.delay_secs}
+                )
+        if outcome is not None and outcome.status == "queued":
             log.warning(
-                "File %s will be retried in %ds (attempt %d failed)",
-                file_id,
-                outcome["delay_secs"],
-                outcome["retry_count"],
+                "Job %s will be retried in %ds (attempt %d failed)", job.id, outcome.delay_secs, outcome.attempts
             )
-            _log_event(conn, "file_retry_scheduled", level="warning", file_id=file_id, queue_id=queue_id, data=data)
-        else:
-            _log_event(conn, "file_error", level="error", file_id=file_id, queue_id=queue_id, data=data)
-    except Exception as inner_exc:
-        if db.is_lost(conn, inner_exc):
-            # The loop reconnects and records it then; the file must not stay claimed.
-            raise _UnrecordedFailure(file_id, queue_id, exc) from inner_exc
-        log.error("Could not record failure for file %s: %s", file_id, inner_exc)
 
+    # -- helpers -------------------------------------------------------------
 
-class _UnrecordedFailure(Exception):
-    """A file's failure could not be written because the connection was lost."""
-
-    def __init__(self, file_id: str, queue_id: str, error: Exception) -> None:
-        super().__init__(f"failure of file {file_id} not recorded")
-        self.file_id, self.queue_id, self.error = file_id, queue_id, error
-
-
-def _set_models_loaded(conn, manager) -> None:
-    _update_setting(conn, "models_loaded", "true" if manager.current_id() else "false")
-
-
-def _maybe_unload_idle(conn, manager, idle_unload_secs: float, last_work: float) -> None:
-    """Release the resident model after ``idle_unload_secs`` without work (0 = never).
-
-    The next file loads it again (ModelManager.ensure). Unloaded-while-idle is a normal
-    state: ``models_loaded`` reads false, ``daemon_status`` stays ``idle``.
-    """
-    if idle_unload_secs <= 0 or manager.current_id() is None:
-        return
-    idle_for = time.monotonic() - last_work
-    if idle_for < idle_unload_secs:
-        return
-    model_id = manager.current_id()
-    manager.release()
-    log.info("Model %s unloaded after %.0fs without work", model_id, idle_for)
-    try:
-        _set_models_loaded(conn, manager)
-        _log_event(conn, "model_unloaded", data={"model": model_id, "idle_secs": int(idle_for)})
-    except Exception as exc:
-        log.warning("Could not record model unload: %s", exc)
-
-
-def run_worker_loop(
-    conn_factory,
-    manager,
-    device: str,
-    compute_type: str,
-    transcripts_dir: Path,
-    uploads_dir: Path,
-    shutdown_flag: threading.Event,
-    recovery: claims.RecoveryConfig | None = None,
-    idle_unload_secs: float = 0,
-    claimant: str | None = None,
-    idle_sleep: float = 5.0,
-    reconnect_delay: float = 2.0,
-) -> None:
-    """Poll the database for pending work and process files one at a time.
-
-    Parameters
-    ----------
-    conn_factory:
-        Zero-argument callable that returns a fresh psycopg2 connection.
-    manager:
-        A ModelManager that resolves + swaps transcription engines on demand.
-    device:
-        'cuda' or 'cpu'.  Retained for logging; the manager owns the real device.
-    compute_type:
-        'float16', 'int8', etc.  Retained for logging.
-    transcripts_dir:
-        Directory where finished .json files are stored as {file_id}.json.
-    uploads_dir:
-        Root directory for uploaded files.  Used to resolve relative paths.
-    shutdown_flag:
-        threading.Event that is set when a SIGTERM/SIGINT is received.
-    recovery:
-        Heartbeat, stale-claim and retry settings (default: from the environment).
-    idle_unload_secs:
-        Release the model after this long without work; 0 keeps it loaded.
-    claimant:
-        This process's claim identity (default: a new ``host:pid:token``).
-    idle_sleep:
-        Seconds between polls when there is nothing to do.
-    reconnect_delay:
-        First wait before reconnecting after a lost connection (doubles, up to 30 s).
-    """
-    recovery = recovery or claims.RecoveryConfig.from_env()
-    claimant = claimant or claims.new_claimant()
-    log.info("Worker loop started (claimant %s)", claimant)
-
-    conn = None
-    started = False  # start-up recovery done
-    pending_failure: _UnrecordedFailure | None = None
-    delay = reconnect_delay
-    last_sweep = time.monotonic()
-    last_work = time.monotonic()
-
-    while not shutdown_flag.is_set():
+    def _record_or_keep(self, job: JobRow, error: Exception) -> None:
         try:
-            # --- (Re)connect: every daemon connection runs in autocommit (specivo_speech.store.db) ---
-            if db.is_lost(conn):
-                db.close_quietly(conn)
-                conn = db.connect(conn_factory)
-                delay = reconnect_delay
-            if not started:
-                recover_at_start(conn, claimant, recovery)
-                last_sweep = time.monotonic()
-                started = True
-            if pending_failure is not None:
-                p = pending_failure
-                _record_attempt_failure(conn, p.file_id, p.queue_id, p.error, recovery)
-                pending_failure = None
+            self.record_failure(job, error)
+        except Exception as inner:
+            if not _db_unreachable(inner):
+                raise
+            log.warning("Database unreachable while recording the failure of job %s; recording it later", job.id)
+            self.unrecorded = (job, error)
 
-            if time.monotonic() - last_sweep >= recovery.sweep_every_secs:
-                _sweep(conn, recovery)
-                last_sweep = time.monotonic()
-
-            if _poll_and_process(
-                conn,
-                conn_factory,
-                manager,
-                transcripts_dir,
-                uploads_dir,
-                shutdown_flag,
-                recovery,
-                claimant,
-                idle_unload_secs,
-                idle_sleep,
-                last_work,
-            ):
-                last_work = time.monotonic()
-        except _UnrecordedFailure as lost:
-            log.warning(
-                "Connection lost while recording the failure of file %s; reconnecting to record it", lost.file_id
-            )
-            pending_failure = lost
-            db.close_quietly(conn)
-            conn = None
-        except db.CONNECTION_ERRORS as exc:
-            log.warning(
-                "Database connection lost (%s: %s) — reconnecting in %.0fs",
-                type(exc).__name__,
-                str(exc).strip()[:200],
-                delay,
-            )
-            db.close_quietly(conn)
-            conn = None
-            shutdown_flag.wait(timeout=delay)
-            delay = min(delay * 2, 30.0)
+    def _back_to_idle(self) -> None:
+        try:
+            with begin() as conn:
+                workers.update_state(conn, self.worker_id, state="idle", current_job_id=None, models=self._models())
+            self.last_beat = time.monotonic()
         except Exception as exc:
-            log.exception("Worker loop error: %s", exc)
-            shutdown_flag.wait(timeout=idle_sleep)
+            log.warning("Could not reset the worker state: %s", exc)
 
-    log.info("Shutdown flag set — exiting worker loop")
-    db.close_quietly(conn)
+    def _models(self) -> list[str]:
+        current = self.manager.current_id()
+        return [current] if current else []
 
-
-def _poll_and_process(
-    conn,
-    conn_factory,
-    manager,
-    transcripts_dir: Path,
-    uploads_dir: Path,
-    shutdown_flag: threading.Event,
-    recovery: claims.RecoveryConfig,
-    claimant: str,
-    idle_unload_secs: float,
-    idle_sleep: float,
-    last_work: float,
-) -> bool:
-    """One round of the loop. Returns True when a file was processed.
-
-    Connection errors propagate to the loop, which reconnects.
-    """
-    _maybe_cleanup_logs(conn)
-
-    file_row = claims.claim_next(conn, NEXT_FILE_SQL, claimant)
-    if file_row is None:
-        _maybe_unload_idle(conn, manager, idle_unload_secs, last_work)
-        shutdown_flag.wait(timeout=idle_sleep)
-        return False
-
-    file_id = str(file_row["id"])
-    queue_id = str(file_row["queue_id"])
-    if file_row.get("queue_reopened"):
-        log.info("Queue %s reopened: file %s was added after it completed", queue_id, file_id)
-        _log_event(conn, "queue_reopened", queue_id=queue_id, file_id=file_id, data={"source": "daemon"})
-
-    with claims.Heartbeat(conn_factory, file_id, claimant, recovery.heartbeat_secs):
-        _process_claimed(conn, file_row, manager, transcripts_dir, uploads_dir, recovery)
-
-    # --- Reset daemon idle state ---
-    try:
-        _update_setting(conn, "daemon_status", "idle")
-        _update_setting(conn, "current_file_id", "")
-        _set_models_loaded(conn, manager)
-    except db.CONNECTION_ERRORS:
-        raise
-    except Exception as exc:
-        log.warning("Could not reset daemon state: %s", exc)
-
-    # --- Check queue completion ---
-    try:
-        _complete_queue_if_done(conn, queue_id)
-    except db.CONNECTION_ERRORS:
-        raise
-    except Exception as exc:
-        log.warning("Could not check/mark queue completion for %s: %s", queue_id, exc)
-    return True
-
-
-def _process_claimed(
-    conn, file_row: dict, manager, transcripts_dir: Path, uploads_dir: Path, recovery: claims.RecoveryConfig
-) -> None:
-    """Process one claimed file; on error schedule a retry or mark it failed."""
-    file_id = str(file_row["id"])
-    queue_id = str(file_row["queue_id"])
-    try:
-        _update_setting(conn, "daemon_status", "processing")
-        _update_setting(conn, "current_file_id", file_id)
-        log.info("Processing file: %s  (id=%s queue=%s)", file_row["original_name"], file_id, queue_id)
-
-        _process_single(
-            conn=conn, file_row=file_row, manager=manager, transcripts_dir=transcripts_dir, uploads_dir=uploads_dir
-        )
-    except Exception as exc:
-        log.exception("Error processing file %s: %s", file_id, exc)
-        _record_attempt_failure(conn, file_id, queue_id, exc, recovery)
+    def _maybe_unload(self) -> None:
+        """Release the resident model after ``idle_unload_secs`` without work (0: never)."""
+        if self.idle_unload_secs <= 0 or self.manager.current_id() is None:
+            return
+        idle_for = time.monotonic() - self.last_work
+        if idle_for < self.idle_unload_secs:
+            return
+        model_id = self.manager.current_id()
+        self.manager.release()
+        self.last_beat = 0.0  # report the change with the next beat
+        log.info("Model %s unloaded after %.0fs without work", model_id, idle_for)
