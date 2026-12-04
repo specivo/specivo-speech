@@ -76,12 +76,12 @@ async def upload_file(
     except TooLarge as exc:
         raise _too_large(settings) from exc
     except legacy_files.InvalidRequest as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
 
 def _too_large(settings: Settings) -> HTTPException:
     return HTTPException(
-        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
         detail=f"File exceeds maximum size of {settings.max_upload_bytes} bytes",
     )
 

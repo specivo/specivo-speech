@@ -35,12 +35,12 @@ specivo-speech = "specivo_speech.cli.main:main"
 # The `api` image target installs this alone.
 # --------------------------------------------------------------------------
 server = [
-    "fastapi==0.115.6",
+    "fastapi==0.165.1",
     "uvicorn[standard]==0.34.0",
     "psycopg[binary]==3.3.9",   # one driver: sync (daemon, commands, migrations) and async (API)
     "sqlalchemy[asyncio]==2.0.36",
     "alembic==1.18.4",
-    "python-multipart==0.0.19",
+    "python-multipart==0.0.34",
     "psutil==6.1.1",
     "httpx==0.28.1",
 ]

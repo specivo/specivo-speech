@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 from fastapi.dependencies.models import Dependant
-from fastapi.routing import APIRoute
+from fastapi.routing import RouteContext, iter_route_contexts
 
 from specivo_speech.api.auth import KEY_CHECKS
 from specivo_speech.api.main import app as api_app
@@ -36,10 +36,11 @@ REALTIME_ROUTES = {
 REALTIME_OPEN = {("GET", "/api/v1/recognize/health")}
 
 
-def _routes(app: FastAPI) -> dict[tuple[str, str], APIRoute]:
-    out: dict[tuple[str, str], APIRoute] = {}
-    for route in app.routes:
-        assert isinstance(route, APIRoute), f"unexpected route type {type(route).__name__}: {route}"
+def _routes(app: FastAPI) -> dict[tuple[str, str], RouteContext]:
+    """Every route with its full path, also those of included routers."""
+    out: dict[tuple[str, str], RouteContext] = {}
+    for route in iter_route_contexts(app.routes):
+        assert route.methods and route.path, f"unexpected route without methods: {route}"
         for method in route.methods:
             out[(method, route.path)] = route
     return out
