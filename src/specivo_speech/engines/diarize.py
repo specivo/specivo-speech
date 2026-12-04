@@ -1,0 +1,99 @@
+"""``pyannote``: speaker diarization with pyannote's community-1 pipeline (through
+WhisperX's wrapper), over the whole file so speakers stay consistent across it.
+
+The pipeline is gated on the model hub: it needs a Hugging Face token (``HF_TOKEN``)
+of an account that accepted its terms. Without one the model host offers no diarizer
+and the stage is skipped as ``unavailable``.
+
+Speakers are named ``S1``, ``S2``, ... in the order they first speak.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from specivo_speech.engines import recognition_audio
+from specivo_speech.engines.memory import free_device_memory
+from specivo_speech.engines.versions import library_version
+from specivo_speech.stages.protocols import ModelEntry, StageContext
+from specivo_speech.stages.types import AdapterInfo, AudioRef, DiarizeOptions, Turn
+
+MODEL_ID = "pyannote-community-1"
+_PIPELINE = "pyannote/speaker-diarization-community-1"
+
+# A turn as the pipeline gives it: start and end in seconds, and its own label.
+RawTurn = tuple[float, float, str]
+
+
+class DiarizeBackend(Protocol):
+    def __call__(self, pcm: Any, options: DiarizeOptions, progress: Callable[[float], None]) -> list[RawTurn]: ...
+
+
+@dataclass
+class _Pipeline:
+    pipeline: Any
+
+    def __call__(self, pcm: Any, options: DiarizeOptions, progress: Callable[[float], None]) -> list[RawTurn]:
+        frame = self.pipeline(
+            pcm,
+            num_speakers=options.num_speakers,
+            min_speakers=options.min_speakers,
+            max_speakers=options.max_speakers,
+            progress_callback=lambda pct: progress(pct / 100),
+        )
+        return [(float(r.start), float(r.end), str(r.speaker)) for r in frame.itertuples()]
+
+
+def _load_backend(token: str | None, device: str) -> DiarizeBackend:
+    from whisperx.diarize import DiarizationPipeline
+
+    return _Pipeline(DiarizationPipeline(model_name=_PIPELINE, token=token, device=device))
+
+
+@dataclass
+class PyannoteDiarizer:
+    """``Diarizer``. ``backend`` loads the pipeline (a fake in tests)."""
+
+    token: str | None = None
+    backend: Callable[[str | None, str], DiarizeBackend] = _load_backend
+    _pipeline: DiarizeBackend | None = None
+
+    def __repr__(self) -> str:  # never the token
+        return f"PyannoteDiarizer(loaded={self._pipeline is not None})"
+
+    def info(self) -> AdapterInfo:
+        return AdapterInfo(name="pyannote", library="pyannote.audio", version=library_version("pyannote.audio"))
+
+    def load(self, model: ModelEntry | None = None, device: str = "cpu", compute_type: str = "") -> None:
+        if self._pipeline is None:
+            self._pipeline = self.backend(self.token, device)
+
+    def unload(self) -> None:
+        if self._pipeline is not None:
+            self._pipeline = None
+            free_device_memory()
+
+    def diarize(self, audio: AudioRef, options: DiarizeOptions, *, ctx: StageContext) -> list[Turn]:
+        if self._pipeline is None:
+            raise RuntimeError("the diarization pipeline is not loaded")
+        ctx.check()
+        pcm = recognition_audio.read_pcm(audio.path)
+        raw = self._pipeline(pcm, options, ctx.report)
+        return named_turns(raw, audio.duration_ms)
+
+
+def named_turns(raw: list[RawTurn], duration_ms: int) -> list[Turn]:
+    """The pipeline's turns in time order, clamped to the audio, with speakers renamed
+    ``S1``, ``S2``, ... by first appearance."""
+    names: dict[str, str] = {}
+    turns = []
+    for start, end, label in sorted(raw, key=lambda t: (t[0], t[1])):
+        start_ms = min(max(0, round(start * 1000)), duration_ms)
+        end_ms = min(max(start_ms, round(end * 1000)), duration_ms)
+        if end_ms <= start_ms:
+            continue
+        name = names.setdefault(label, f"S{len(names) + 1}")
+        turns.append(Turn(start_ms=start_ms, end_ms=end_ms, speaker=name))
+    return turns

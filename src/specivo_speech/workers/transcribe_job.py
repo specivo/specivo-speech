@@ -13,10 +13,11 @@ more than the stage: the job's result first (conditional on the job still being 
 then the transcript row, a usage record, an outbox event and a job event, in one
 transaction.
 
-The recognition runs through the stage runner (``workers.inference``): the job's stages
-are recorded on its row, the finished recognition is kept as a checkpoint that a later
-attempt of the same job restores instead of transcribing again, and the engine runs
-whole as the recognition stage (alignment and diarization inside it).
+The recognition runs through the stage runner (``workers.inference``): voice activity
+and the chunk planner, recognition, alignment and diarization as stage adapters. The
+job's stages are recorded on its row; each finished stage is kept as a checkpoint that
+a later attempt of the same job restores instead of running it again. ``assemble``
+(``pipeline.assemble``) then makes the final segments, which the transcript is built from.
 
 The job stops at safe points (``stop.check()``, before each stage, after the model load
 and between retries) when the worker asks it to: its lease was lost, its cancel was
@@ -45,11 +46,13 @@ from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
 from specivo_speech.core import pools
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import id_time, new_id
+from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import recognition_audio
+from specivo_speech.pipeline.assemble import assemble as assemble_segments
 from specivo_speech.pipeline.legacy import engine_raw
 from specivo_speech.registry import model_registry as reg
-from specivo_speech.stages.types import AudioRef, StageName
+from specivo_speech.stages.types import AudioRef, StageName, VadOptions
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, outbox, transcripts, usage
 from specivo_speech.store.repos.transcripts import NewTranscript
@@ -104,14 +107,15 @@ class Plan:
     warnings: list[dict[str, Any]] = field(default_factory=list)
 
 
-def plan_for(settings: Settings, spec: reg.ModelSpec) -> Plan:
-    """What runs: the model's language, pyannote when diarization is wanted and the model
-    can, and a warning for each preferred feature the model lacks."""
+def plan_for(settings: Settings, spec: reg.ModelSpec, can_diarize: bool = True) -> Plan:
+    """What runs: the model's language, pyannote when diarization is wanted, the model
+    allows it and the worker has a diarizer, and a warning for each preferred feature
+    that is missing."""
     warnings: list[dict[str, Any]] = []
     wants_speakers = settings.diarization != "off"
-    method = "pyannote" if wants_speakers and "pyannote" in spec.diarization else "none"
+    method = "pyannote" if wants_speakers and can_diarize and "pyannote" in spec.diarization else "none"
     if wants_speakers and method == "none":
-        message = "the model cannot tell speakers apart"
+        message = "no speaker separation is available for this model on this worker"
         warnings.append({"code": "diarization_unavailable", "stage": "diarization", "message": message})
     if settings.word_timings != "off" and not spec.word_timestamps:
         warnings.append(
@@ -332,7 +336,7 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
     """The job's stages through the runner (the model is loaded inside, untimed)."""
     settings = Settings.of(job.row)
     spec = _spec(settings)
-    plan = plan_for(settings, spec)
+    plan = plan_for(settings, spec, manager.can_diarize())
     choice = inference.Choice(
         spec=spec,
         language=plan.language,
@@ -340,6 +344,7 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
         word_timings_supported=plan.word_timings_supported,
         diarization=settings.diarization,
         diarize=plan.diarize_method == "pyannote",
+        vad=vad_options(),
     )
     result = inference.run(job, manager, choice, _audio_ref(audio), scratch)
     record = result.record(StageName.RECOGNITION)
@@ -351,11 +356,23 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
         "diarize_method": plan.diarize_method,
         "duration_secs": audio.duration,
         "transcribe_secs": round(transcribe_secs, 3),
-        "device": manager._device,
+        "device": manager.device,
         "warnings": warnings,
     }
     plan = dataclasses.replace(plan, warnings=warnings)
-    return _Outcome(plan=plan, raw=engine_raw(result.state), transcribe_secs=transcribe_secs, facts=facts)
+    segments = assemble_segments(result.state, punctuated=spec.punctuation)
+    return _Outcome(plan=plan, raw=engine_raw(result.state, segments), transcribe_secs=transcribe_secs, facts=facts)
+
+
+def vad_options() -> VadOptions:
+    """The deployment's voice activity settings (``VAD_*``)."""
+    engine = load_engine_settings()
+    return VadOptions(
+        min_speech_ms=engine.vad_min_speech_ms,
+        min_silence_ms=engine.vad_min_silence_ms,
+        threshold=engine.vad_threshold,
+        speech_pad_ms=engine.vad_speech_pad_ms,
+    )
 
 
 def _document(job: JobRow, file: FileRow, manager: Any, outcome: _Outcome) -> dict[str, Any]:
@@ -371,7 +388,7 @@ def _document(job: JobRow, file: FileRow, manager: Any, outcome: _Outcome) -> di
         request=dict(_mapping(job.request.get("transcription"))),
         model_id=plan.model_id,
         engine=plan.engine,
-        device=manager._device,
+        device=manager.device,
         duration_ms=ms(duration) if duration is not None else None,
         transcribe_ms=ms(outcome.transcribe_secs),
         word_timings=settings.word_timings,

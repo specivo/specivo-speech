@@ -16,8 +16,10 @@ S3, orphan sweep), `queue/` (claims, leases, heartbeats, hand-back,
 lease recovery, failures and backoff, wake-ups),
 `registry/` (model registry, weight fetch), `stages/` (stage protocols, their shared
 types and errors, the checkpoint codec), `pipeline/` (the stage runner: plans, stage
-records, retries in place, checkpoints through a journal), `engines/` (GigaAM, WhisperX,
-model manager; `engines/whole.py` wraps each whole as one recogniser),
+records, retries in place, checkpoints through a journal; the chunk planner after voice
+activity; `assemble`, chunk results into one timeline), `engines/` (one stage adapter per
+module: `silero` voice activity, `whisper` and `gigaam_asr` recognition, `align`,
+`diarize`; `host.py` makes and loads them, one recogniser at a time),
 `media/`, `transcript/`, `realtime/`, `workers/` (batch daemon; `workers/inference.py`
 runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.

@@ -11,12 +11,12 @@ def test_default_model_present_and_multilingual():
     assert "pyannote" in spec.diarization
 
 
-def test_gigaam_is_russian_no_pyannote():
+def test_gigaam_is_russian_and_diarization_is_its_own_stage():
     spec = reg.get("gigaam-v4-ctc")
     assert spec is not None
     assert spec.engine == "gigaam"
     assert spec.languages == ("ru",)
-    assert spec.diarization == ("none",)
+    assert spec.diarization == ("pyannote", "none")
 
 
 def test_quality_alias_maps_presets():
@@ -48,7 +48,7 @@ def test_validate_combo_rejects_bad_pairs():
     with pytest.raises(reg.ComboError):
         reg.validate_combo("gigaam-v4-ctc", "th", None)
     with pytest.raises(reg.ComboError):
-        reg.validate_combo("gigaam-v4-ctc", None, "pyannote")
+        reg.validate_combo("gigaam-v4-ctc", None, "bogus")
     # good combos return the spec
     assert reg.validate_combo("whisper-large-v3", "en", "pyannote").id == "whisper-large-v3"
     assert reg.validate_combo("gigaam-v4-ctc", "ru", "none").id == "gigaam-v4-ctc"

@@ -1,17 +1,13 @@
-"""Transcription engine adapters."""
+"""Stage adapters: one module per model family, each behind the protocols of ``stages``.
 
-from specivo_speech.engines.base import Engine
-from specivo_speech.engines.whisperx_engine import WhisperXEngine
+- ``silero``: voice activity (``silero-vad``);
+- ``whisper``: recognition with Whisper (``faster-whisper``);
+- ``gigaam_asr``: recognition with GigaAM (``gigaam``);
+- ``align``: word times by forced alignment (``wav2vec2-align``);
+- ``diarize``: speakers (``pyannote``);
+- ``host``: the worker's adapters and their models.
 
-
-def engine_for(engine_name: str) -> Engine:
-    if engine_name == "whisperx":
-        return WhisperXEngine()
-    if engine_name == "gigaam":
-        from specivo_speech.engines.gigaam_engine import GigaAMEngine
-
-        return GigaAMEngine()
-    raise ValueError(f"unknown engine '{engine_name}'")
-
-
-__all__ = ["Engine", "WhisperXEngine", "engine_for"]
+An adapter imports its library inside ``load`` (never at module import), reads the
+prepared audio only through ``recognition_audio``, and never touches the database,
+downloads at job time on its own account, or logs text.
+"""

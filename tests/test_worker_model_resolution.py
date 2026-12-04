@@ -28,8 +28,10 @@ def test_a_model_that_can_diarize_runs_pyannote_when_wanted() -> None:
     assert plan_for(_settings(diarization="off"), _spec("whisper-large-v3")).diarize_method == "none"
 
 
-def test_a_preferred_feature_the_model_lacks_is_a_warning_not_a_failure() -> None:
-    plan = plan_for(_settings(model_id="gigaam-v4-ctc", language="ru"), _spec("gigaam-v4-ctc"))
+def test_a_preferred_feature_the_worker_lacks_is_a_warning_not_a_failure() -> None:
+    gigaam = _spec("gigaam-v4-ctc")
+    assert plan_for(_settings(model_id="gigaam-v4-ctc", language="ru"), gigaam).diarize_method == "pyannote"
+    plan = plan_for(_settings(model_id="gigaam-v4-ctc", language="ru"), gigaam, can_diarize=False)
     assert plan.diarize_method == "none"
     assert [w["code"] for w in plan.warnings] == ["diarization_unavailable"]
 

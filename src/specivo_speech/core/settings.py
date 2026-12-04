@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 DEV_DATABASE_PASSWORD = "devpassword"
 
 # GigaAM's short form takes up to about 25 s per call; one recognition window never goes
-# beyond it. Longer audio is cut at pauses into windows (realtime.windowing).
+# beyond it. Longer audio is cut at pauses into windows (pipeline.windowing).
 ENGINE_MAX_SECONDS = 25.0
 # Upper bound for RECOGNIZE_MAX_SECONDS: the recognize path is for phrases, not files.
 RECOGNIZE_HARD_MAX_SECONDS = 60.0
@@ -375,6 +375,13 @@ class EngineSettings(BaseSettings):
     # Unset: the engine's own default.
     torch_num_threads: int | None = Field(default=None, alias="TORCH_NUM_THREADS")
     gigaam_batch_size: int | None = Field(default=None, alias="GIGAAM_BATCH_SIZE")
+    # Chunks a Whisper recogniser decodes at once (each padded to 30 s).
+    whisper_batch_size: int = Field(default=16, ge=1, le=256, alias="WHISPER_BATCH_SIZE")
+    # Voice activity (silero-vad), the one pass the chunk planner cuts at.
+    vad_threshold: float = Field(default=0.5, gt=0.0, lt=1.0, alias="VAD_THRESHOLD")
+    vad_min_speech_ms: int = Field(default=250, ge=0, le=10_000, alias="VAD_MIN_SPEECH_MS")
+    vad_min_silence_ms: int = Field(default=500, ge=0, le=10_000, alias="VAD_MIN_SILENCE_MS")
+    vad_speech_pad_ms: int = Field(default=200, ge=0, le=2_000, alias="VAD_SPEECH_PAD_MS")
 
     def hf_token_value(self) -> str | None:
         """The Hugging Face token itself, for the library call that needs it."""

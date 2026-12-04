@@ -17,7 +17,7 @@ from typing import Protocol
 
 import numpy as np
 
-from specivo_speech.realtime import windowing
+from specivo_speech.pipeline import windowing
 from specivo_speech.registry import model_registry as reg
 
 log = logging.getLogger("realtime.service")
@@ -47,7 +47,7 @@ class Recognizer(Protocol):
 
 
 class GigaAMRecognizer:
-    """Adapter from the GigaAM engine to the Recognizer protocol."""
+    """The GigaAM stage adapter (``engines.gigaam_asr``) on in-memory audio."""
 
     def __init__(self, spec: reg.ModelSpec, device: str = "cpu") -> None:
         self.model_id = spec.id
@@ -56,16 +56,16 @@ class GigaAMRecognizer:
         self._engine = None
 
     def load(self) -> None:
-        from specivo_speech.engines.gigaam_engine import GigaAMEngine
+        from specivo_speech.engines.gigaam_asr import GigaAMRecognizer as Adapter
 
-        engine = GigaAMEngine()
-        engine.load(self._spec, self._device, "int8", None)
+        engine = Adapter()
+        engine.load(self._spec, self._device, "int8")
         self._engine = engine
 
     def recognize(self, pcm: np.ndarray, word_timestamps: bool) -> Recognition:
         if self._engine is None:
             raise RuntimeError(f"model '{self.model_id}' is not loaded: call load() first")
-        heads = self._engine.recognize_pcm(pcm, word_timestamps)
+        heads = self._engine.recognize_heads(pcm, word_timestamps)
         e2e_text, e2e_words = heads.get("e2e") or heads.get("") or ("", [])
         raw_text, raw_words = heads.get("raw") or (e2e_text.lower(), e2e_words)
         return Recognition(
@@ -97,7 +97,7 @@ class Abandoned(Exception):
 
 # Audio up to this long goes to the model in one call, as before windowing existed.
 # GigaAM's short form takes about 25 s; a longer input is cut at pauses into windows of
-# at most this length (see specivo_speech.realtime.windowing).
+# at most this length (see specivo_speech.pipeline.windowing).
 DEFAULT_WINDOW_SECS = 22.0
 # Where a cut may go: the quietest point of this many seconds before the window end.
 DEFAULT_SEARCH_SECS = 6.0

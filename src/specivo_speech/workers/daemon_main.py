@@ -153,13 +153,14 @@ def _register(config: QueueConfig) -> uuid.UUID:
 
 
 def _load_model(settings: DaemonSettings, worker_id: uuid.UUID) -> Any:
-    """The model manager, with the default model loaded when ``PRELOAD_MODEL`` says so.
-    A model that fails to load ends the process with exit code 1."""
-    from specivo_speech.engines.model_manager import ModelManager
+    """The model host, with the default recogniser loaded when ``PRELOAD_MODEL`` says so
+    (voice activity, aligner and diarizer models load with the first job that needs
+    them). A model that fails to load ends the process with exit code 1."""
+    from specivo_speech.engines.host import ModelHost
     from specivo_speech.registry import model_registry as reg
     from specivo_speech.store.engine import dispose_sync
 
-    manager = ModelManager(
+    manager = ModelHost(
         device=settings.device,
         compute_type=settings.compute_type,
         hf_token=settings.hf_token_value(),

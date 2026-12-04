@@ -1,0 +1,169 @@
+"""``wav2vec2-align``: word times by forced alignment with a wav2vec2 model per language
+(WhisperX's alignment).
+
+The model of a language is loaded on demand, the first time segments of that language
+come, and replaces the model of the language before it: one aligner model is held at a
+time. (There is no preloaded list of languages: each one costs about 1 GB.) Which model
+serves a language is WhisperX's default list, with ``ALIGNMENT_MODELS`` taking
+precedence; a language with no model is ``alignment_unavailable``.
+
+Each segment is aligned on its own, so the segments come back in the same number and
+order: ``words`` filled with the words the aligner could time (a word it could not
+time, a number for example, is left out), ``start``/``end`` from the first and last
+timed word, ``word_source`` ``aligned``. A segment the aligner fails on keeps no words;
+when every segment fails, the stage fails.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Protocol
+
+from specivo_speech.engines import recognition_audio
+from specivo_speech.engines.memory import free_device_memory
+from specivo_speech.engines.versions import library_version
+from specivo_speech.stages.errors import PermanentStageError, StageStopped
+from specivo_speech.stages.protocols import ModelEntry, StageContext
+from specivo_speech.stages.types import AdapterInfo, AudioRef, RecSegment, Word
+
+log = logging.getLogger("daemon.engines.align")
+
+MODEL_ID = "wav2vec2-align"
+
+# Models that serve a language better than WhisperX's default (or where it has none).
+ALIGNMENT_MODELS: dict[str, str] = {
+    "th": "airesearch/wav2vec2-large-xlsr-53-th",
+}
+
+# A word as the aligner times it: text, start and end in seconds (None: not timed), score.
+TimedWord = tuple[str, float | None, float | None, float | None]
+
+
+class AlignBackend(Protocol):
+    """One language's loaded model."""
+
+    def align(self, pcm: Any, text: str, start: float, end: float) -> list[TimedWord]:
+        """The words of ``text``, spoken between ``start`` and ``end`` seconds of ``pcm``."""
+        ...
+
+
+@dataclass
+class _Model:
+    model: Any
+    metadata: Any
+    device: str
+
+    def align(self, pcm: Any, text: str, start: float, end: float) -> list[TimedWord]:
+        import whisperx
+
+        result = whisperx.align(
+            [{"text": text, "start": start, "end": end}],
+            self.model,
+            self.metadata,
+            pcm,
+            self.device,
+            return_char_alignments=False,
+        )
+        return [(str(w.get("word", "")), w.get("start"), w.get("end"), w.get("score")) for w in result["word_segments"]]
+
+
+def _load_backend(language: str, device: str) -> AlignBackend:
+    import whisperx
+
+    try:
+        model, metadata = whisperx.load_align_model(
+            language_code=language, device=device, model_name=ALIGNMENT_MODELS.get(language)
+        )
+    except ValueError as exc:  # WhisperX has no model for the language
+        raise PermanentStageError("alignment_unavailable", f"no aligner for {language}") from exc
+    return _Model(model, metadata, device)
+
+
+@dataclass
+class Wav2Vec2Aligner:
+    """``Aligner``. ``backend`` loads one language's model (a fake in tests)."""
+
+    backend: Callable[[str, str], AlignBackend] = _load_backend
+    device: str = "cpu"
+    _language: str | None = None
+    _model: AlignBackend | None = None
+
+    def info(self) -> AdapterInfo:
+        return AdapterInfo(name="wav2vec2-align", library="whisperx", version=library_version("whisperx"))
+
+    def load(self, model: ModelEntry | None = None, device: str = "cpu", compute_type: str = "") -> None:
+        """Nothing is loaded yet: a language's model loads when its segments come."""
+        self.device = device
+
+    def unload(self) -> None:
+        if self._model is not None:
+            self._model, self._language = None, None
+            free_device_memory()
+
+    @property
+    def language(self) -> str | None:
+        """The language whose model is loaded now."""
+        return self._language
+
+    def _for(self, language: str) -> AlignBackend:
+        if self._model is None or self._language != language:
+            self.unload()  # one aligner model at a time
+            self._model = self.backend(language, self.device)
+            self._language = language
+        return self._model
+
+    def align(
+        self, audio: AudioRef, segments: Sequence[RecSegment], language: str, *, ctx: StageContext
+    ) -> list[RecSegment]:
+        if not segments:
+            return []
+        model = self._for(language)
+        pcm = recognition_audio.read_pcm(audio.path)
+        out: list[RecSegment] = []
+        failures = 0
+        last_error: Exception | None = None
+        for i, segment in enumerate(segments):
+            ctx.check()
+            try:
+                out.append(_aligned(model, pcm, segment))
+            except StageStopped:
+                raise
+            except Exception as exc:
+                failures, last_error = failures + 1, exc
+                out.append(replace(segment, words=(), word_source="aligned"))
+            ctx.report((i + 1) / len(segments))
+        if last_error is not None:
+            log.warning("Alignment failed on %d of %d segments: %s", failures, len(segments), type(last_error).__name__)
+            if failures == len(segments):
+                raise last_error
+        return out
+
+
+def _aligned(model: AlignBackend, pcm: Any, segment: RecSegment) -> RecSegment:
+    if not segment.text.strip():
+        return segment
+    timed = model.align(pcm, segment.text, segment.start_ms / 1000, segment.end_ms / 1000)
+    words = tuple(
+        Word(w=text.strip(), start_ms=_ms(start), end_ms=max(_ms(start), _ms(end)), conf=_conf(score))
+        for text, start, end, score in timed
+        if start is not None and end is not None and text.strip()
+    )
+    if not words:
+        return replace(segment, words=(), word_source="aligned")
+    return replace(
+        segment,
+        start_ms=words[0].start_ms,
+        end_ms=max(words[-1].end_ms, words[0].start_ms),
+        words=words,
+        word_source="aligned",
+    )
+
+
+def _ms(seconds: float | None) -> int:
+    return max(0, round(float(seconds or 0.0) * 1000))
+
+
+def _conf(score: float | None) -> float | None:
+    return min(max(float(score), 0.0), 1.0) if isinstance(score, (int, float)) else None

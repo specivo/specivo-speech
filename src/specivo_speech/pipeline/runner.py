@@ -76,13 +76,18 @@ class NotRun:
 class PlannedStage:
     """One stage of the plan: run by ``routes`` with ``options`` (the stage's options
     type: ``VadOptions``, the language candidates, ``RecognizeOptions``,
-    ``DiarizeOptions``), or not run (``not_run``)."""
+    ``DiarizeOptions``), or not run (``not_run``).
+
+    ``then`` is a core step on the state after the stage's output is in it, whether the
+    stage ran or was restored (the chunk planner after voice activity). Its ``repr`` is
+    part of the key, so it must name everything that changes its result."""
 
     stage: StageName
     routes: tuple[Route, ...] = ()
     options: Any = None
     requirement: Requirement = "required"
     not_run: NotRun | None = None
+    then: Callable[[PipelineState], PipelineState] | None = None
 
     def key(self) -> str:
         """The stage's own part of its checkpoint key: the schema, the models, adapters,
@@ -96,6 +101,8 @@ class PlannedStage:
         parts: list[Any] = [codec.SCHEMA, str(self.stage), repr(self.options)]
         if self.not_run is not None:
             parts.append([self.not_run.status, self.not_run.reason])
+        if self.then is not None:
+            parts.append(repr(self.then))
         for route in self.routes:
             info = route.adapter.info()
             parts.append([route.model_id, info.name, info.version, route.language, route.chunks])
@@ -224,6 +231,8 @@ class Runner:
             output, digest = found
             if output is not None:
                 state = state.with_output(planned.stage, output)
+                if planned.then is not None:
+                    state = planned.then(state)
             before = after(key, digest)
         return state
 

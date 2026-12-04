@@ -220,7 +220,6 @@ extend-immutable-calls = [
 # rules stay on for every other file; remove an entry when its module is split
 # (the work package that rewrites it).
 [tool.ruff.lint.per-file-ignores]
-"src/specivo_speech/engines/whisperx_script.py" = ["C901", "E402", "PLR09"]
 "src/specivo_speech/realtime/main.py" = ["C901", "PLR09"]
 "src/specivo_speech/realtime/service.py" = ["PLR09"]
 "tests/**" = ["E402", "PLR09"]

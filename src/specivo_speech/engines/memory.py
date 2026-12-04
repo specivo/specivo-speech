@@ -1,17 +1,14 @@
-"""Engine adapter interface: load a model, transcribe, free memory."""
+"""Giving model memory back after an adapter unloads its model."""
 
 from __future__ import annotations
 
 import logging
-from pathlib import Path
-
-from specivo_speech.registry.model_registry import ModelSpec
 
 log = logging.getLogger("daemon.engines")
 
 
-def _free_memory() -> None:
-    """Best-effort GPU/MPS memory release after unloading a model."""
+def free_device_memory() -> None:
+    """Best-effort GPU/MPS cache release after a model was dropped."""
     try:
         import gc
 
@@ -48,14 +45,7 @@ def trim_process_memory() -> None:
         log.debug("malloc_trim unavailable: %s", exc)
 
 
-class Engine:
-    def load(
-        self, spec: ModelSpec, device: str, compute_type: str, hf_token: str | None, diarize_device: str | None = None
-    ) -> None:
-        raise NotImplementedError
-
-    def unload(self) -> None:
-        raise NotImplementedError
-
-    def transcribe(self, filepath: Path, language: str, diarize_method: str) -> dict:
-        raise NotImplementedError
+def is_out_of_memory(exc: BaseException) -> bool:
+    """A library's "out of memory" error (torch and CTranslate2 raise RuntimeError)."""
+    text = str(exc).lower()
+    return "out of memory" in text or "cuda error: out of memory" in text

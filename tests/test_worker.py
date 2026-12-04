@@ -1,4 +1,4 @@
-"""The batch worker on the store, with a fake model manager (no engine, no GPU)."""
+"""The batch worker on the store, with a fake model host (no model, no GPU)."""
 
 from __future__ import annotations
 
@@ -32,57 +32,7 @@ from specivo_speech.workers.daemon import Worker
 from specivo_speech.workers.steps import LostClaim
 from tests import helpers
 from tests.conftest import Tenant
-
-
-class FakeManager:
-    """A model manager without a model. ``loading`` / ``transcribing`` are set while those
-    steps run; ``hold_load`` / ``hold_transcribe`` (when given) must be set to let them end."""
-
-    def __init__(
-        self,
-        fail: BaseException | None = None,
-        hold_load: threading.Event | None = None,
-        hold_transcribe: threading.Event | None = None,
-    ) -> None:
-        self.fail = fail
-        self.loaded: str | None = None
-        self._device, self._compute_type = "cpu", "int8"
-        self.released = 0
-        self.hold_load, self.hold_transcribe = hold_load, hold_transcribe
-        self.loading, self.transcribing = threading.Event(), threading.Event()
-        self.transcriptions = 0
-
-    def ensure(self, model_id: str) -> reg.ModelSpec:
-        spec = reg.get(model_id)
-        assert spec is not None
-        self.loading.set()
-        if self.hold_load is not None:
-            assert self.hold_load.wait(10)
-        self.loaded = model_id
-        return spec
-
-    def transcribe(self, model_id, filepath, language, diarize_method) -> dict:
-        self.transcriptions += 1
-        self.transcribing.set()
-        if self.hold_transcribe is not None:
-            self.hold_transcribe.wait(10)
-        if self.fail is not None:
-            raise self.fail
-        assert Path(filepath).read_bytes() == b"spoken words"
-        segment = {"start": 0.0, "end": 1.5, "text": " Good morning."}
-        return {
-            "result": {"segments": [segment]},
-            "detected_language": "en",
-            "model_name": model_id,
-            "duration_secs": 1.5,
-        }
-
-    def current_id(self) -> str | None:
-        return self.loaded
-
-    def release(self) -> None:
-        self.loaded = None
-        self.released += 1
+from tests.fake_host import FakeHost
 
 
 @pytest.fixture
@@ -95,14 +45,14 @@ def _keys(blobs: BlobStore, part: str) -> list[str]:
     return [info.key for info in blobs.list("t/") if f"/{part}/" in info.key]
 
 
-def _worker(blobs: BlobStore, manager: FakeManager | None = None, **kw) -> Worker:
+def _worker(blobs: BlobStore, manager: FakeHost | None = None, **kw) -> Worker:
     worker_id = new_id()
     with begin() as conn:
         workers.register(conn, workers.NewWorker(id=worker_id, kind="inference", host="node-1", version="0.1.0"))
     config = kw.pop("config", None) or QueueConfig(
         heartbeat_secs=0.05, lease_secs=30, backoff_secs=60, poll_secs=0.01, shutdown_grace_secs=5
     )
-    return Worker(worker_id=worker_id, manager=manager or FakeManager(), blobs=blobs, config=config, **kw)
+    return Worker(worker_id=worker_id, manager=manager or FakeHost(), blobs=blobs, config=config, **kw)
 
 
 def _request(retention: str = "delete_on_success", language: str = "th", **settings: object) -> dict:
@@ -160,7 +110,7 @@ def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
     job = _job(north, job_id)
     assert (job.status, job.claimed_by, job.lease_expires_at) == ("succeeded", None, None)
     assert job.result["model"] == "whisper-small" and job.result["language"] == "th"
-    assert _kinds(north, job_id) == ["claimed", "stage_started", "stage_finished", "succeeded"]
+    assert _kinds(north, job_id) == ["claimed", *["stage_started", "stage_finished"] * 2, "succeeded"]
     (transcript,) = _table(transcripts)
     stored = json.loads(blobs.read_bytes(transcript["blob_key"]))
     assert stored["segments"][0]["text"] == "Good morning."
@@ -195,7 +145,7 @@ def test_the_source_stays_when_retention_says_keep(north: Tenant, blobs: BlobSto
 
 def test_a_failure_is_retried_later(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs)
-    failing = FakeManager(fail=RuntimeError("out of memory while loading /models/secret-weights.bin"))
+    failing = FakeHost(fail=RuntimeError("out of memory while loading /models/secret-weights.bin"))
     _worker(blobs, failing).round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.attempts, job.error["code"]) == ("queued", 1, "transcription_failed")
@@ -399,7 +349,13 @@ def test_a_job_of_a_dead_worker_runs_again_and_spends_no_attempt(north: Tenant, 
     _worker(blobs).round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.attempts, job.lease_losses) == ("succeeded", 0, 1)
-    assert _kinds(north, job_id) == ["claimed", "lease_lost", "claimed", "stage_started", "stage_finished", "succeeded"]
+    assert _kinds(north, job_id) == [
+        "claimed",
+        "lease_lost",
+        "claimed",
+        *["stage_started", "stage_finished"] * 2,
+        "succeeded",
+    ]
 
 
 def test_the_housekeeper_sweeps_in_the_background(north: Tenant, blobs: BlobStore) -> None:
@@ -472,7 +428,7 @@ def test_an_unrecorded_failure_is_recorded_when_the_database_is_back(
     north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_id = _submit(north, blobs)
-    worker = _worker(blobs, FakeManager(fail=RuntimeError("boom")))
+    worker = _worker(blobs, FakeHost(fail=RuntimeError("boom")))
     real = Worker.record_failure
     calls = {"n": 0}
 
@@ -492,7 +448,7 @@ def test_an_unrecorded_failure_is_recorded_when_the_database_is_back(
 
 
 def test_the_model_is_released_after_idle_time(north: Tenant, blobs: BlobStore) -> None:
-    manager = FakeManager()
+    manager = FakeHost()
     manager.loaded = "whisper-small"
     worker = _worker(blobs, manager, idle_unload_secs=0.01)
     worker.last_work = 0
@@ -530,7 +486,7 @@ def _run_round(worker: Worker, shutdown: threading.Event) -> threading.Thread:
 def test_a_lost_lease_stops_the_job_at_its_next_safe_point(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs)
     hold = threading.Event()
-    manager = FakeManager(hold_load=hold)
+    manager = FakeHost(hold_load=hold)
     worker = _worker(blobs, manager)
     round_ = _run_round(worker, threading.Event())
     assert manager.loading.wait(5)
@@ -548,7 +504,7 @@ def test_a_lost_lease_stops_the_job_at_its_next_safe_point(north: Tenant, blobs:
 def test_a_result_after_a_lost_lease_is_dropped(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs)
     hold = threading.Event()
-    manager = FakeManager(hold_transcribe=hold)
+    manager = FakeHost(hold_transcribe=hold)
     worker = _worker(blobs, manager)
     round_ = _run_round(worker, threading.Event())
     assert manager.transcribing.wait(5)
@@ -564,7 +520,7 @@ def test_a_result_after_a_lost_lease_is_dropped(north: Tenant, blobs: BlobStore)
 def test_shutdown_lets_a_job_finish_within_the_grace_period(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs)
     hold = threading.Event()
-    manager = FakeManager(hold_transcribe=hold)
+    manager = FakeHost(hold_transcribe=hold)
     worker = _worker(blobs, manager)
     shutdown = threading.Event()
     round_ = _run_round(worker, shutdown)
@@ -580,7 +536,7 @@ def test_shutdown_lets_a_job_finish_within_the_grace_period(north: Tenant, blobs
 def test_shutdown_hands_back_a_job_that_does_not_finish_in_time(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs, max_attempts=1)
     hold = threading.Event()
-    manager = FakeManager(hold_transcribe=hold)
+    manager = FakeHost(hold_transcribe=hold)
     config = QueueConfig(heartbeat_secs=0.05, lease_secs=30, poll_secs=0.01, shutdown_grace_secs=0.3)
     worker = _worker(blobs, manager, config=config)
     shutdown = threading.Event()
@@ -600,7 +556,7 @@ def test_shutdown_hands_back_a_job_that_does_not_finish_in_time(north: Tenant, b
 def test_shutdown_during_the_model_load_hands_back_before_transcribing(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs)
     hold = threading.Event()
-    manager = FakeManager(hold_load=hold)
+    manager = FakeHost(hold_load=hold)
     worker = _worker(blobs, manager)
     shutdown = threading.Event()
     round_ = _run_round(worker, shutdown)
@@ -724,7 +680,7 @@ def test_the_finish_grace_is_bounded(north: Tenant, blobs: BlobStore, monkeypatc
 def test_a_second_signal_hands_back_at_once(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs)
     hold = threading.Event()
-    manager = FakeManager(hold_transcribe=hold)
+    manager = FakeHost(hold_transcribe=hold)
     worker = _worker(blobs, manager)  # 5 s grace
     shutdown = threading.Event()
     round_ = _run_round(worker, shutdown)
@@ -743,7 +699,7 @@ def test_a_lost_lease_after_the_transcription_writes_nothing(
 ) -> None:
     job_id = _submit(north, blobs)
     hold = threading.Event()
-    manager = FakeManager(hold_transcribe=hold)
+    manager = FakeHost(hold_transcribe=hold)
     worker = _worker(blobs, manager)
     written: list[object] = []
     monkeypatch.setattr(transcribe_job, "_write_transcript", lambda *a, **k: written.append(a))
@@ -760,7 +716,7 @@ def test_a_failure_that_cannot_be_recorded_hands_the_job_back(
     north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_id = _submit(north, blobs)
-    worker = _worker(blobs, FakeManager(fail=RuntimeError("boom")))
+    worker = _worker(blobs, FakeHost(fail=RuntimeError("boom")))
 
     def broken(self, job, error):
         raise RuntimeError("check constraint violated")
@@ -814,7 +770,7 @@ def _run_in_background(worker: Worker) -> threading.Thread:
 def test_a_cancel_stops_a_running_job_at_its_next_safe_point(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs, _request(retention="keep"))
     hold = threading.Event()
-    manager = FakeManager(hold_load=hold)
+    manager = FakeHost(hold_load=hold)
     thread = _run_in_background(_worker(blobs, manager))
     assert manager.loading.wait(5)
     assert _cancel(north, job_id) == "requested"
@@ -853,7 +809,7 @@ def test_a_cancel_that_comes_while_the_result_is_stored_lets_the_job_succeed(
 def test_a_transient_failure_of_a_job_whose_cancel_was_requested_ends_it(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs)
     hold = threading.Event()
-    manager = FakeManager(fail=RuntimeError("device lost"), hold_transcribe=hold)
+    manager = FakeHost(fail=RuntimeError("device lost"), hold_transcribe=hold)
     thread = _run_in_background(_worker(blobs, manager))
     assert manager.transcribing.wait(5)
     _cancel(north, job_id)
@@ -905,7 +861,7 @@ def test_a_cancel_during_the_transcription_stores_nothing(north: Tenant, blobs: 
     """The transcription runs to its end; the job stops before its result is stored."""
     job_id = _submit(north, blobs, _request(retention="keep"))
     hold = threading.Event()
-    manager = FakeManager(hold_transcribe=hold)
+    manager = FakeHost(hold_transcribe=hold)
     thread = _run_in_background(_worker(blobs, manager))
     assert manager.transcribing.wait(5)
     _cancel(north, job_id)
@@ -933,7 +889,7 @@ def test_the_job_records_its_stages_and_the_api_shows_them(north: Tenant, blobs:
     _worker(blobs).round(threading.Event())
     job = _job(north, job_id)
     assert _stages(north, job_id) == {
-        "vad": ("ok", "in_recognition"),
+        "vad": ("ok", None),
         "language_id": ("skipped", "not_needed"),  # the request names the language
         "recognition": ("ok", None),
         "alignment": ("ok", "in_recognition"),
@@ -947,7 +903,7 @@ def test_the_job_records_its_stages_and_the_api_shows_them(north: Tenant, blobs:
     assert "key" not in recognition.model_dump()
     with begin() as conn:
         started = [e.data for e in job_events.list_for_job(conn, north.context, job_id) if e.kind == "stage_started"]
-    assert started == [{"stage": "recognition", "model": "whisper-small"}]
+    assert started == [{"stage": "recognition", "model": "whisper-small"}, {"stage": "vad", "model": "silero-vad-v6"}]
     assert _keys(blobs, "work") == []  # the checkpoints ended with the job
 
 
@@ -965,18 +921,18 @@ def test_a_retried_job_restores_the_finished_recognition(
         return original(*args, **kwargs)
 
     monkeypatch.setattr(transcribe_job, "_write_transcript", fails_once)
-    manager = FakeManager()
+    manager = FakeHost()
     worker = _worker(blobs, manager)
     worker.round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.attempts) == ("queued", 1)
-    assert len(_keys(blobs, "work")) == 1 and _stages(north, job_id)["recognition"] == ("ok", None)
+    assert len(_keys(blobs, "work")) == 2 and _stages(north, job_id)["recognition"] == ("ok", None)
     helpers.make_due(north.context, job_id)
     worker.round(threading.Event())
     assert _job(north, job_id).status == "succeeded"
     assert manager.transcriptions == 1  # the second attempt did not transcribe again
     kinds = _kinds(north, job_id)
-    assert kinds[-3:] == ["claimed", "stage_restored", "succeeded"]
+    assert kinds[-4:] == ["claimed", "stage_restored", "stage_restored", "succeeded"]
     assert "stage_finished" in kinds[: kinds.index("retry_scheduled")]
     (recognition,) = [s for s in _job(north, job_id).stages or [] if s["stage"] == "recognition"]
     assert recognition["restored"] is True
@@ -1001,7 +957,7 @@ def test_a_job_that_fails_for_good_leaves_no_checkpoints(
 
 def test_a_retry_through_the_api_starts_from_the_first_stage(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs, max_attempts=1)
-    _worker(blobs, FakeManager(fail=RuntimeError("device lost"))).round(threading.Event())
+    _worker(blobs, FakeHost(fail=RuntimeError("device lost"))).round(threading.Event())
     job = _job(north, job_id)
     assert job.status == "failed" and job.stages
     assert (job.error["code"], job.error["stage"]) == ("transcription_failed", "recognition")
@@ -1012,7 +968,7 @@ def test_a_retry_through_the_api_starts_from_the_first_stage(north: Tenant, blob
 
 def test_a_stage_failure_names_its_stage_in_the_retry_event(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs)
-    _worker(blobs, FakeManager(fail=RuntimeError("device lost"))).round(threading.Event())
+    _worker(blobs, FakeHost(fail=RuntimeError("device lost"))).round(threading.Event())
     with begin() as conn:
         (event,) = [e for e in job_events.list_for_job(conn, north.context, job_id) if e.kind == "retry_scheduled"]
     assert event.data is not None and event.data["stage"] == "recognition"
