@@ -4,7 +4,7 @@ These tests need a Linux kernel and skip elsewhere (macOS development). They imp
 the standard library, pytest and ``specivo_speech`` (no database, no conftest), so they
 also run inside the service image:
 
-    docker run --rm -v "$PWD/tests:/w/tests:ro" <image> sh -c \\
+    docker run --rm --tmpfs /tmp:exec -v "$PWD/tests:/w/tests:ro" <image> sh -c \\
         'pip install -q --target /tmp/pt pytest && PYTHONPATH=/tmp/pt:/w \\
          python -m pytest -c /dev/null --noconftest -p no:cacheprovider /w/tests/test_media_sandbox.py'
 
@@ -227,7 +227,9 @@ _FAKE_FFMPEG = """#!/bin/sh
 for a in "$@"; do out="$a"; done
 {python} -I -S -c '
 import os, sys, time
-if os.fork():
+child = os.fork()
+if child:
+    os.waitpid(child, 0)  # back once the process below exists (in its own session)
     os._exit(0)
 if sys.argv[2] == "setsid":
     os.setsid()
@@ -243,7 +245,7 @@ while time.time() < end:
         pass
     time.sleep(0.02)
 # specivo-escape-test
-' "${{out#file:}}" {how} &
+' "${{out#file:}}" {how}
 exec {ffmpeg} "$@"
 """
 
@@ -264,7 +266,8 @@ time.sleep(3)  # the escapee would be writing by now
 alive = []
 for pid in os.listdir("/proc"):
     try:
-        if pid.isdigit() and b"specivo-escape-test" in Path(f"/proc/{pid}/cmdline").read_bytes():
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes() if pid.isdigit() and int(pid) != os.getpid() else b""
+        if b"specivo-escape-" + b"test" in cmdline:
             alive.append(int(pid))
     except OSError:
         pass
@@ -292,6 +295,8 @@ def test_a_process_a_tool_leaves_behind_is_killed_and_the_checked_copy_is_stored
     fake.write_text(_FAKE_FFMPEG.format(python=PYTHON, how=how, ffmpeg=real))
     fake.chmod(0o755)
     os.symlink(shutil.which("ffprobe") or "", tools / "ffprobe")
+    if shutil.which("ffmpeg", path=str(tools)) != str(fake):
+        raise pytest.fail.Exception(f"{tools} is on a noexec mount: run with an exec /tmp (--tmpfs /tmp:exec)")
     (work / "output").unlink()
     rate, frames = 16000, 16000
     header = b"RIFF" + (36 + frames * 2).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little")
@@ -307,6 +312,8 @@ def test_a_process_a_tool_leaves_behind_is_killed_and_the_checked_copy_is_stored
     assert report["alive"] == [], "the process the tool left behind still runs"
     assert not report["evil_in_copy"] and not report["copy_changed"]
     assert report["copy_dir"].startswith("checked-") and abs(report["output_ms"] - 1000) < 50
+    # The runner found it among its children (a child subreaper) and reaped it.
+    assert "Killed 1 processes a media tool left running" in done.stderr, done.stderr
 
 
 # -- the launcher's own checks -------------------------------------------------------------------
