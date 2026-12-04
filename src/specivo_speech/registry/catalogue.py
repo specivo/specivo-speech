@@ -179,6 +179,7 @@ COMMERCIAL_LICENCES = frozenset(
         "Unlicense",
     }
 )
+_COMMERCIAL_FOLDED = frozenset(i.casefold() for i in COMMERCIAL_LICENCES)
 _NON_COMMERCIAL = re.compile(r"^CC-BY-NC(-|$)", re.IGNORECASE)
 
 
@@ -186,20 +187,21 @@ def licence_use(weights: str | None) -> LicenceUse:
     """The use class of a weights licence id: ``commercial`` for a known permissive or
     attribution licence, ``non_commercial`` for a Creative Commons NC licence, else
     (no id, or an id this table does not know) ``unknown``."""
-    if weights is None:
+    spdx = (weights or "").strip()  # SPDX ids are case-insensitive
+    if not spdx:
         return "unknown"
-    if _NON_COMMERCIAL.match(weights):
+    if _NON_COMMERCIAL.match(spdx):
         return "non_commercial"
-    return "commercial" if weights in COMMERCIAL_LICENCES else "unknown"
+    return "commercial" if spdx.casefold() in _COMMERCIAL_FOLDED else "unknown"
 
 
 class Licence(_Frozen):
     """SPDX ids where they exist. ``attribution`` is the text a deployment must show.
 
     ``use`` is the class of the weights' licence: ``commercial``, ``non_commercial`` or
-    ``unknown``. Left out, it is derived from ``weights`` (``licence_use``); an entry or
-    an overlay sets it where the id alone does not tell (a licence bought separately, a
-    custom licence read by a person). ``models install`` refuses ``non_commercial`` and
+    ``unknown``. Left out, it is derived from ``weights`` (``licence_use``). The shipped
+    entries leave it out; a deployment overlay sets it where the id alone does not tell
+    (a licence bought separately, a custom licence read by a person). ``models install`` refuses ``non_commercial`` and
     ``unknown`` models unless the operator accepts the licence for that model.
     """
 
@@ -225,6 +227,14 @@ class Licence(_Frozen):
     def describe(self) -> str:
         """For messages: the weights' licence id (or that none is stated) and its class."""
         return f"{self.weights or 'licence not stated'}, {self.use.replace('_', '-')} use"
+
+    def refusal(self) -> str:
+        """Why ``models install`` wants an opt-in for it (``needs_opt_in``)."""
+        if self.use == "non_commercial":
+            return f"its weights' licence, {self.weights}, does not allow commercial use"
+        if not self.weights:
+            return "its weights' licence is not stated"
+        return f"its weights' licence, {self.weights}, is not one this catalogue classifies"
 
 
 class ModelEntry(_Frozen):
@@ -266,6 +276,12 @@ class ModelEntry(_Frozen):
             raise ValueError(f"a {self.kind} lists its languages")
         if "*" in self.languages:
             raise ValueError("list the languages; '*' is not allowed (routing never guesses)")
+        if self.licence.needs_opt_in and self.artifacts and all(a.source == "package" for a in self.artifacts):
+            # Shipped inside a Python package: there is no install that could record the
+            # acceptance, so it would run unaccepted.
+            raise ValueError(
+                f"a model shipped inside a package cannot have a licence that needs an opt-in ({self.licence.use})"
+            )
         return self
 
     # -- what routing asks -----------------------------------------------------

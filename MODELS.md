@@ -14,26 +14,31 @@ publisher states none) and its use class (`licence.use`):
 - `non_commercial`: it does not (CC-BY-NC-*);
 - `unknown`: no licence is stated, or it is not one of the above.
 
-The class is derived from the licence id; an entry or the overlay sets `use` where the id alone
-does not tell (for example a commercial licence bought from the publisher).
+The class is derived from the licence id (SPDX ids, case-insensitive). The shipped entries never
+set `use` themselves; a deployment overlay sets it where the id alone does not tell (for example a
+commercial licence bought from the publisher), and an overlay that changes `weights` without `use`
+gets the class of the new id. A model shipped inside a Python package (`silero-vad-v6`) cannot
+have an opt-in class: there is no install to record the acceptance, so the catalogue refuses it.
 
 `specivo-speech models install` refuses `non_commercial` and `unknown` models unless you accept the
 licence for that model: `--accept-licence MODEL_ID`, repeated per model. Read the licence first;
 accept it only when it allows your use. The model's manifest (`installed.json`) records the
 acceptance (model id, licence id and class); once installed, the model is routed like any other
-(an aligner is then chosen automatically for its language).
+(an aligner is then chosen automatically for its language). A later `models install` of it
+without the flag reports it `present`; `--force` (a reinstall) needs the flag again. An
+`--accept-licence` for a model that is not being installed is ignored with a warning.
 
 ```sh
 specivo-speech models install voxpopuli-base-10k-fr --accept-licence voxpopuli-base-10k-fr
 ```
 
 A model of this kind installed without the acceptance (before this rule, or after its catalogue
-licence changed) shows the state `unaccepted` in `models list`, fails `models verify`, and is not
-loaded or routed. Run the install command above to record the acceptance (nothing is downloaded
+licence changed) shows the state `unaccepted` in `models list` (also with `--installed`), fails
+`models verify`, and is not loaded or routed. Run the install command above to record the acceptance (nothing is downloaded
 again), or delete `MODELS_DIR/<id>/` to drop the model.
 
-`models list` and `GET /v1/capabilities` (`models[].licence.weights` and `.use`) show each model's
-licence and class.
+`models list` shows each catalogue model's licence and class; `GET /v1/models` and
+`GET /v1/capabilities` show them for the models the workers have (`licence.weights`, `licence.use`).
 
 ## Installing
 
@@ -110,7 +115,7 @@ A rule whose model no running worker has is passed over. Pins (`models.recogniti
 | `wav2vec2-large-xlsr-53-arabic` | ar | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-arabic |
 | `wav2vec2-large-xlsr-catala` | ca | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/softcatala/wav2vec2-large-xlsr-catala |
 | `wav2vec2-xls-r-300m-cs-250` | cs | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/comodoro/wav2vec2-xls-r-300m-cs-250 |
-| `wav2vec2-xls-r-300m-ftspeech-da` | da | 1.26 GB | other (Danish Parliament's terms) | unknown (opt-in) | https://huggingface.co/saattrupdan/wav2vec2-xls-r-300m-ftspeech |
+| `wav2vec2-xls-r-300m-ftspeech-da` | da | 1.26 GB | LicenseRef-ft-dk-terms (Danish Parliament's terms) | unknown (opt-in) | https://huggingface.co/saattrupdan/wav2vec2-xls-r-300m-ftspeech |
 | `wav2vec2-large-xlsr-53-greek` | el | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-greek |
 | `wav2vec2-large-xlsr-53-basque` | eu | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/stefan-it/wav2vec2-large-xlsr-53-basque |
 | `wav2vec2-large-xlsr-53-persian` | fa | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-persian |
@@ -190,7 +195,7 @@ or adds entries with a catalogue overlay (`MODELS_OVERLAY_DIR`).
 - `wav2vec2-large-xls-r-300m-urdu`: kingabzpro/wav2vec2-large-xls-r-300m-Urdu on the Hugging Face Hub (Apache-2.0). https://huggingface.co/kingabzpro/wav2vec2-large-xls-r-300m-Urdu
 - `wav2vec2-base-vi-vlsp2020`: nguyenvulebinh/wav2vec2-base-vi-vlsp2020 on the Hugging Face Hub (CC-BY-NC-4.0). https://huggingface.co/nguyenvulebinh/wav2vec2-base-vi-vlsp2020
 - `wav2vec2-large-xlsr-53-chinese-zh-cn`: jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn on the Hugging Face Hub (Apache-2.0). https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn
-- `gigaam-v4-ctc`: GigaAM v4 by Salute Developers (MIT). https://huggingface.co/ai-sage/GigaAM-v4
+- `gigaam-v4-ctc`: GigaAM v4 by Salute Developers (MIT). https://github.com/salute-developers/GigaAM/blob/main/LICENSE
 - `pyannote-community-1`: pyannote speaker-diarization-community-1 by pyannoteAI (CC-BY-4.0). https://huggingface.co/pyannote/speaker-diarization-community-1
 - `silero-vad-v6`: Silero VAD by Silero Team (MIT). https://github.com/snakers4/silero-vad
 - `whisper-th-large-v3-combined`: Thonburian Whisper (biodatlab/whisper-th-large-v3-combined), Apache-2.0. https://huggingface.co/biodatlab/whisper-th-large-v3-combined

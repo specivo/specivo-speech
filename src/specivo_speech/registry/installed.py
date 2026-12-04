@@ -204,6 +204,8 @@ def require(entry: ModelEntry, models_dir: Path) -> Path:
     never download: a model that is not installed fails to load (a transient failure:
     the job's retry may find it once the operator has installed it)."""
     found = status(entry, models_dir)
+    if found.state is State.UNACCEPTED:
+        raise ModelNotInstalled(f"Model {entry.id} in MODELS_DIR {models_dir} is not loaded: {found.detail}.")
     if not found.ok:
         why = f" ({found.state}: {found.detail})" if found.detail else f" ({found.state})"
         raise ModelNotInstalled(

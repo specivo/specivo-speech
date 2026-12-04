@@ -3,7 +3,7 @@
 # Licences: `licence.weights` is the SPDX id of the weights' licence (null: not stated).
 # `licence.use` (commercial, non_commercial, unknown) is derived from it: MIT, Apache-2.0,
 # BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
-# other id is unknown. Set `use` only where the id alone does not tell. `models install`
+# other id is unknown. Shipped entries never set `use`; an overlay may. `models install`
 # installs non_commercial and unknown models only with `--accept-licence <id>`.
 
 models:
@@ -25,14 +25,14 @@ models:
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2000}
       - {device: cpu, compute_types: [float32], memory_mb: 1900, measured: true}
-    # The publisher states MIT for the GigaAM v4 weights on its hub page (ai-sage/GigaAM-v4,
-    # `license: mit`) and for the repository; the checkpoint here is the same v4 CTC file
-    # from its CDN.
+    # MIT: the publisher's GitHub repository, whose README names this CDN checkpoint
+    # (v4_ctc), is MIT since 2024-12; its hub card for GigaAM-v4 (another file format)
+    # also states MIT.
     licence:
       code: MIT
       weights: MIT
       attribution: "GigaAM v4 by Salute Developers (MIT)."
-      terms_url: https://huggingface.co/ai-sage/GigaAM-v4
+      terms_url: https://github.com/salute-developers/GigaAM/blob/main/LICENSE
     options:
       checkpoint: v4_ctc
     artifacts:

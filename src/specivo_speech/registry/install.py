@@ -180,11 +180,10 @@ def _check_terms(entry: ModelEntry, options: InstallOptions) -> None:
 def _check_licence(entry: ModelEntry, options: InstallOptions) -> None:
     if not entry.licence.needs_opt_in or entry.id in options.accept_licence:
         return
-    why = "is not cleared for commercial use" if entry.licence.use == "non_commercial" else "is not known"
-    terms = entry.licence.terms_url or "its publisher's page"
+    read = f"Read the licence at {entry.licence.terms_url}; if" if entry.licence.terms_url else "If"
     raise InstallError(
-        f"{entry.id}: its weights' licence ({entry.licence.describe()}) {why}. Read it at {terms}; if it allows "
-        f"your use, install it with --accept-licence {entry.id}."
+        f"{entry.id}: {entry.licence.refusal()} ({entry.licence.describe()}). {read} it allows your use, "
+        f"install it with --accept-licence {entry.id}."
     )
 
 
@@ -266,18 +265,25 @@ def _manifest(entry: ModelEntry, files: list[dict], conversion: dict | None) -> 
 
 
 def _record_acceptance(entry: ModelEntry, models_dir: Path) -> None:
-    """Record the licence acceptance in the manifest of a model installed without it
-    (files already checked by ``status``): written beside it, then one rename."""
+    """Record the licence acceptance in the manifest of a model installed without it:
+    checked again under the install lock, written beside it, then one rename."""
     with _exclusive(models_dir, entry.id):
+        found = status(entry, models_dir)
         manifest = read_manifest(models_dir, entry.id)
-        if manifest is None:
-            raise InstallError(f"{entry.id}: its manifest went away; install it again")
+        if found.state is not State.UNACCEPTED or manifest is None:
+            raise InstallError(f"{entry.id}: its install changed meanwhile ({found.state}); install it again")
         manifest["licence"] = entry.licence.model_dump(mode="json")
         manifest["licence_accepted"] = acceptance(entry)
         target = manifest_path(models_dir, entry.id)
         part = target.with_name(target.name + ".part")
-        part.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
-        part.replace(target)
+        try:
+            with open(part, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(manifest, indent=1))
+                fh.flush()
+                os.fsync(fh.fileno())
+            part.replace(target)
+        finally:
+            part.unlink(missing_ok=True)
 
 
 def _move_into_place(content: Path, models_dir: Path, model_id: str, staging: Path) -> None:
@@ -339,15 +345,17 @@ def install(entry: ModelEntry, models_dir: Path, options: InstallOptions) -> str
     Raises ``InstallError``."""
     if entry.location != "local":
         raise InstallError(f"{entry.id} runs remotely: there is nothing to install")
-    _check_licence(entry, options)
-    if bundled(entry):
+    if bundled(entry):  # never an opt-in licence (the catalogue refuses that)
         return _install_bundled(entry, options)
     found = status(entry, models_dir).state
-    if not options.force and found in (State.INSTALLED, State.UNACCEPTED):
-        if found is State.UNACCEPTED:
-            _record_acceptance(entry, models_dir)
+    if not options.force and found is State.INSTALLED:  # an opt-in was recorded then
         _support(entry, options)
-        return "present" if found is State.INSTALLED else "accepted"
+        return "present"
+    _check_licence(entry, options)
+    if not options.force and found is State.UNACCEPTED:
+        _record_acceptance(entry, models_dir)
+        _support(entry, options)
+        return "accepted"
     _check_terms(entry, options)
     with _exclusive(models_dir, entry.id):
         _install_files(entry, models_dir, options)

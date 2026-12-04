@@ -3,7 +3,7 @@
 # Licences: `licence.weights` is the SPDX id of the weights' licence (null: not stated).
 # `licence.use` (commercial, non_commercial, unknown) is derived from it: MIT, Apache-2.0,
 # BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
-# other id is unknown. Set `use` only where the id alone does not tell. `models install`
+# other id is unknown. Shipped entries never set `use`; an overlay may. `models install`
 # installs non_commercial and unknown models only with `--accept-licence <id>`.
 
 # Forced aligners (WhisperX's wav2vec2 alignment): word timings for recognisers without
@@ -264,9 +264,10 @@ models:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
       - {device: cpu, compute_types: [float32], memory_mb: 2500}
     licence:
-      weights: null
       # The model card names no SPDX licence (`license: other`): use must follow the Danish
-      # Parliament's terms for its broadcasts (ft.dk, "Deling og rettigheder").
+      # Parliament's terms for its broadcasts (ft.dk, "Deling og rettigheder"). A LicenseRef
+      # id: stated, but not classified (unknown use).
+      weights: LicenseRef-ft-dk-terms
       attribution: "saattrupdan/wav2vec2-xls-r-300m-ftspeech on the Hugging Face Hub (licence: the Danish Parliament's terms, no SPDX id)."
       terms_url: https://huggingface.co/saattrupdan/wav2vec2-xls-r-300m-ftspeech
     artifacts:

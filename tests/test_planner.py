@@ -175,7 +175,7 @@ def test_routing_rules_are_checked_against_the_catalogue() -> None:
         planner.check_rules((RoutingRule(use="vad"),), known)
 
 
-def test_an_installed_opt_in_model_is_routed_like_any_other() -> None:
+def test_the_planner_ignores_licences_an_installed_opt_in_model_is_routed() -> None:
     """The licence opt-in happens at install; the planner routes what is installed."""
     from specivo_speech.registry import catalogue
 

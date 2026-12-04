@@ -158,6 +158,10 @@ UNKNOWN_SHIPPED = {
         ("other", "unknown"),
         ("LicenseRef-vendor", "unknown"),
         ("CC-BY-NCX", "unknown"),
+        ("mit", "commercial"),
+        (" Apache-2.0 ", "commercial"),
+        ("", "unknown"),
+        ("LicenseRef-ft-dk-terms", "unknown"),
     ],
 )
 def test_the_use_class_is_derived_from_the_licence_id(weights: str | None, use: str) -> None:
@@ -180,10 +184,12 @@ def test_every_shipped_entry_has_its_class() -> None:
 
 
 def test_the_shipped_files_set_no_class_by_hand() -> None:
+    import yaml
+
     root = Path(catalogue.__file__).parent / "models"
     for path in root.glob("*.yaml"):
-        text = path.read_text()
-        assert "commercial_use" not in text and "\n      use:" not in text, path.name
+        for item in yaml.safe_load(path.read_text())["models"]:
+            assert not {"use", "commercial_use"} & set(item.get("licence") or {}), f"{path.name}: {item['id']}"
 
 
 def test_models_md_states_the_class_of_every_entry() -> None:
@@ -220,3 +226,11 @@ def test_an_overlay_that_changes_the_licence_id_changes_the_class() -> None:
     assert kept.licence.use == "commercial", "an overlay that leaves the id alone keeps the class"
     overridden = _one(mit, "models:\n  - id: tiny-en\n    licence: {weights: other, use: commercial}\n")
     assert overridden.require("tiny-en").licence.use == "commercial"
+
+
+def test_a_model_shipped_in_a_package_cannot_need_an_opt_in() -> None:
+    """No install could record the acceptance: the catalogue refuses it (here: an overlay)."""
+    silero = Path(catalogue.__file__).parent / "models" / "silero.yaml"
+    overlay = "models:\n  - id: silero-vad-v6\n    licence: {weights: CC-BY-NC-4.0}\n"
+    with pytest.raises(CatalogueError, match="shipped inside a package cannot"):
+        catalogue.build([("silero.yaml", silero.read_text())], [("overlay.yaml", overlay)])

@@ -45,7 +45,9 @@ def _parser() -> argparse.ArgumentParser:
         choices=("recognizer", "aligner", "diarizer", "vad", "language_id", "punctuator"),
         help="only this kind",
     )
-    listing.add_argument("--installed", action="store_true", help="only installed models")
+    listing.add_argument(
+        "--installed", action="store_true", help="only models with files here (also stale, broken or unaccepted)"
+    )
     listing.add_argument("--json", action="store_true", help="one JSON document instead of a table")
     install = sub.add_parser("install", help="download (and convert) models into MODELS_DIR, checksummed")
     install.add_argument("models", nargs="+", metavar="MODEL_ID")
@@ -117,6 +119,8 @@ def _install(found: Any, root: Path, args: argparse.Namespace, settings: Any) ->
         hub_url=settings.hf_endpoint,
         aligner_support=lambda: models_dir.ensure_punkt(settings, download=True),
     )
+    for model_id in sorted(set(args.accept_licence) - set(args.models)):
+        print(f"warning: --accept-licence {model_id}: that model is not being installed", file=sys.stderr)
     failures = 0
     for model_id in dict.fromkeys(args.models):
         try:
@@ -155,7 +159,7 @@ def _rows(found: Any, root: Path, kind: str | None, only_installed: bool) -> lis
         if kind and entry.kind != kind:
             continue
         state = installed.status(entry, root)
-        if only_installed and not state.ok:
+        if only_installed and state.state is installed.State.MISSING:
             continue
         rows.append(
             {
