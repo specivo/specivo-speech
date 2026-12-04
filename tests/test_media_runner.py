@@ -332,7 +332,7 @@ def test_standard_input_is_given_exactly_for_pipe_templates(work: Path) -> None:
 
 def _judged(code: int, stderr: str = "", cpu: float = 0.0, cpu_limit: int = 10) -> str:
     limits = ToolLimits(wall_secs=10, cpu_secs=cpu_limit, memory_bytes=0, output_bytes=1024)
-    run = runner._Run(["/bin/true"], Path("/"), limits, None, lambda: False)
+    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
     result = runner.ToolResult(returncode=code, stdout=b"", stderr=stderr, seconds=1.0, cpu_secs=cpu)
     with pytest.raises(ToolFailed) as info:
         run._judge(None, result)
@@ -355,7 +355,10 @@ def _judged(code: int, stderr: str = "", cpu: float = 0.0, cpu_limit: int = 10) 
         (255, "", 0.2, "exit"),
         (-signal.SIGXFSZ, "", 0.1, "output"),
         (1, "Error: Cannot allocate memory", 0.1, "memory"),
-        (-signal.SIGABRT, "av_malloc failed: Cannot allocate memory", 0.1, "memory"),
+        (-signal.SIGKILL, "av_malloc failed: Cannot allocate memory", 0.1, "memory"),
+        # A crash signal is never hidden by the tool's own words.
+        (-signal.SIGSEGV, "av_malloc failed: Cannot allocate memory", 0.1, "crash"),
+        (-signal.SIGABRT, "Cannot allocate memory", 0.1, "crash"),
     ],
 )
 def test_how_a_failed_run_is_classified(code: int, stderr: str, cpu: float, reason: str) -> None:
@@ -366,10 +369,24 @@ def test_a_launcher_that_could_not_set_up_is_a_sandbox_failure() -> None:
     from specivo_speech.media import launcher
 
     limits = ToolLimits(wall_secs=10, cpu_secs=10, memory_bytes=0, output_bytes=1024)
-    run = runner._Run(["/bin/true"], Path("/"), limits, None, lambda: False)
-    result = runner.ToolResult(125, b"", f"{launcher.MARKER} Landlock is not available\n", 0.1)
-    with pytest.raises(runner.SandboxFailed):
+    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
+    result = runner.ToolResult(125, b"", f"{launcher.MARKER}{run.token} Landlock is not available\n", 0.1)
+    with pytest.raises(runner.SandboxFailed, match="Landlock is not available"):
         run._judge(None, result)
+
+
+def test_a_tool_cannot_fake_the_launchers_failure_line() -> None:
+    """Exit 125 with the marker but without the run's token is the tool's own exit."""
+    from specivo_speech.media import launcher
+
+    limits = ToolLimits(wall_secs=10, cpu_secs=10, memory_bytes=0, output_bytes=1024)
+    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
+    other = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
+    assert run.token != other.token and len(run.token) >= 16
+    for line in (f"{launcher.MARKER} Landlock is not available\n", f"{launcher.MARKER}{other.token} x\n"):
+        with pytest.raises(ToolFailed) as info:
+            run._judge(None, runner.ToolResult(125, b"", line, 0.1))
+        assert info.value.reason == "exit"
 
 
 def test_the_cpu_limit_stops_a_busy_tool(work: Path) -> None:
@@ -402,8 +419,97 @@ def test_the_launcher_passes_the_runner_pid_and_the_sandbox_mode(work: Path, mon
     _probe(sample, work)
     config = json.loads(seen["argv"][4])
     assert seen["argv"][:4] == [sys.executable, "-I", "-S", str(runner._LAUNCHER)]
-    assert config["ppid"] == os.getpid() and config["work_dirs"] == [str(work.resolve())]
+    assert config["ppid"] == os.getpid() and config["grants"] == [[str(sample.resolve()), "read"]]
     assert "/usr" in config["exec_dirs"] and str(work) not in config["exec_dirs"]
+    assert len(config["token"]) == 16
+
+
+def _launch_config(monkeypatch: pytest.MonkeyPatch, call: ToolCall, io: ToolIO) -> dict:
+    import json
+
+    seen: dict = {}
+    real = subprocess.Popen
+
+    def spy(argv, **kw):
+        seen["config"] = json.loads(argv[4])
+        return real(argv, **kw)
+
+    monkeypatch.setattr(runner.subprocess, "Popen", spy)
+    run_media_tool(call, io)
+    return seen["config"]
+
+
+def test_a_conversion_may_write_only_the_output_file_the_runner_created(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample = media_samples.tone(work / "input")
+    output = work / "out.wav"
+    created: list[bool] = []
+    real_grants = runner._grants
+
+    def spy(args, paths):
+        grants = real_grants(args, paths)
+        created.append(output.is_file() and output.stat().st_size == 0 and output.stat().st_mode & 0o777 == 0o600)
+        return grants
+
+    monkeypatch.setattr(runner, "_grants", spy)
+    call = ToolCall(Tool.FFMPEG, ["-i", INPUT, "-f", "wav", OUTPUT], formats.FILE_DECODE, LIMITS)
+    config = _launch_config(monkeypatch, call, ToolIO(work, input_path=sample, output_path=output))
+    assert created == [True]  # before the tool started
+    assert config["grants"] == [[str(sample.resolve()), "read"], [str(output.resolve()), "write"]]
+    assert output.stat().st_size > 0
+
+
+def test_a_pipe_run_touches_no_file(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = media_samples.tone(work / "input").read_bytes()
+    call = ToolCall(Tool.FFMPEG, ["-i", PIPE_IN, "-f", "s16le", PIPE_OUT], formats.PIPE_DECODE, LIMITS)
+    assert _launch_config(monkeypatch, call, ToolIO(work, stdin=data))["grants"] == []
+
+
+def test_the_runner_runs_landlock_required_on_linux_until_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner, "_LINUX", True)
+    assert runner._default_mode() == "required"
+    monkeypatch.setattr(runner, "_LINUX", False)
+    assert runner._default_mode() == "off"
+
+
+# -- the output is taken, not trusted --------------------------------------------------------
+
+
+def test_take_output_copies_a_regular_file_into_a_new_directory(tmp_path: Path) -> None:
+    out = tmp_path / "tool" / "recognition.flac"
+    out.parent.mkdir()
+    out.write_bytes(b"x" * 1000)
+    target = tmp_path / "checked"
+    target.mkdir()
+    copy = runner.take_output(out, target, max_bytes=1000)
+    assert copy == target / "recognition.flac" and copy.read_bytes() == b"x" * 1000
+    assert copy.stat().st_mode & 0o777 == 0o600
+
+
+def test_take_output_follows_no_link_and_takes_no_special_file(tmp_path: Path) -> None:
+    target = tmp_path / "checked"
+    target.mkdir()
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"another tenant's audio")
+    link = tmp_path / "link.flac"
+    link.symlink_to(secret)
+    with pytest.raises(UnsafeInvocation):
+        runner.take_output(link, target, max_bytes=1000)
+    fifo = tmp_path / "fifo.flac"
+    os.mkfifo(fifo)
+    with pytest.raises(UnsafeInvocation):
+        runner.take_output(fifo, target, max_bytes=1000)
+    assert list(target.iterdir()) == []
+
+
+def test_take_output_refuses_a_file_over_the_size_limit(tmp_path: Path) -> None:
+    out = tmp_path / "big.flac"
+    out.write_bytes(b"x" * 1001)
+    target = tmp_path / "checked"
+    target.mkdir()
+    with pytest.raises(UnsafeInvocation):
+        runner.take_output(out, target, max_bytes=1000)
 
 
 def test_the_watch_looks_often_at_first_then_every_tick() -> None:

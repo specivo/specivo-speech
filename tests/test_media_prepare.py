@@ -46,7 +46,10 @@ def test_a_video_becomes_recognition_audio(tmp_path: Path, work: Path) -> None:
     assert (prepared.output.stream_count, out[0].codec, out[0].sample_rate, out[0].channels) == (1, "flac", 16000, 1)
     assert abs((prepared.output.duration_ms or 0) - 2000) < 100
     assert not prepared.output.has_video
-    assert sorted(p.name for p in work.iterdir()) == ["input", "recognition.flac"]
+    # The tool's own output is gone; what was checked is a copy in a directory of its own.
+    assert prepared.path.name == "recognition.flac" and prepared.path.parent.parent == work
+    assert prepared.path.parent.name.startswith("checked-")
+    assert sorted(p.name for p in work.iterdir()) == sorted(["input", prepared.path.parent.name])
 
 
 def test_the_probe_is_stored_as_plain_json(tmp_path: Path, work: Path) -> None:
@@ -202,7 +205,8 @@ def test_raw_aac_has_an_estimated_duration(tmp_path: Path, work: Path) -> None:
 
 
 def test_a_video_is_probed_from_its_headers_and_timed_by_its_output(tmp_path: Path, work: Path) -> None:
-    """No video decoder runs: the first probe reads headers only, and there is no full probe."""
+    """No video frame is decoded: the first probe reads headers only (it still opens the
+    video stream's decoder and parses its codec header), and there is no full probe."""
     source = _as_input(media_samples.video(tmp_path / "clip.mp4"), work)
     info = media_probe.probe(source, work, POLICY)
     assert info.has_video and info.stream_count == 2
@@ -218,3 +222,13 @@ def test_an_unknown_duration_is_budgeted_from_the_size() -> None:
     assert MediaPolicy().budget_secs(known, 2_000_000) == 4.0
     estimated = media_probe.MediaInfo("mp3", 4000, 1, (), False, duration_estimated=True)
     assert MediaPolicy().budget_secs(estimated, 2_000_000) == 1000.0
+
+
+def test_a_claimed_duration_never_buys_more_time_than_the_size_can_hold() -> None:
+    """A 2 MB file whose header claims five hours gets the time of 2 MB at the lowest
+    bit rate (1000 s), not five hours; the base time of a conversion stays the floor."""
+    claims_hours = media_probe.MediaInfo("wav", 5 * 3600 * 1000, 1, (), False)
+    policy = MediaPolicy(min_bitrate_kbps=16)
+    assert policy.budget_secs(claims_hours, 2_000_000) == 1000.0
+    assert policy.budget_secs(claims_hours, 0) == 0
+    assert policy.convert_limits(policy.budget_secs(claims_hours, 0), 1024).wall_secs == policy.timeout_secs

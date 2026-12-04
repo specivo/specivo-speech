@@ -43,14 +43,20 @@ def _needs_landlock(min_abi: int = 1) -> None:
 
 
 def _launch(
-    work: Path, program: list[str], *, sandbox: str = "required", ppid: int | None = None
+    work: Path,
+    program: list[str],
+    *,
+    sandbox: str = "required",
+    ppid: int | None = None,
+    grants: list[list[str]] | None = None,
 ) -> subprocess.CompletedProcess:
     config = {
         "ppid": os.getpid() if ppid is None else ppid,
         "sandbox": sandbox,
         "limits": {"memory": -1, "cpu": 20, "fsize": 10 * 1024 * 1024},
         "exec_dirs": sorted({"/usr", "/lib", "/lib64", "/bin", os.path.dirname(PYTHON)}),
-        "work_dirs": [str(work)],
+        "grants": grants if grants is not None else [[str(work / "input"), "read"], [str(work / "output"), "write"]],
+        "token": "t0",
     }
     return subprocess.run(
         [sys.executable, "-I", "-S", str(LAUNCHER), json.dumps(config), *program],
@@ -71,6 +77,7 @@ def work(tmp_path: Path) -> Path:
     directory = tmp_path / "job"
     directory.mkdir(mode=0o700)
     (directory / "input").write_bytes(b"inside")
+    (directory / "output").write_bytes(b"")  # created by the runner before a conversion
     return directory.resolve()
 
 
@@ -85,11 +92,44 @@ def outside(tmp_path: Path) -> Path:
 # -- Landlock ---------------------------------------------------------------------------------
 
 
-def test_the_tool_reads_and_writes_its_job_directory(work: Path) -> None:
+def test_the_tool_reads_its_input_and_writes_its_output(work: Path) -> None:
     _needs_landlock()
     done = _python(work, "print(open('input').read()); open('output', 'w').write('ok')")
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "inside" and (work / "output").read_text() == "ok"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "open('input', 'w').write('x')",  # the input is read only
+        "open('output').read()",  # the output is write only
+        "open('new', 'w').write('x')",  # no file is created
+        "import os; os.unlink('input')",  # or removed
+        "import os; os.rename('output', 'moved')",  # or renamed
+        "import os; os.listdir('.')",  # the directory is not even listed
+    ],
+)
+def test_the_tool_has_no_other_right_in_its_job_directory(work: Path, code: str) -> None:
+    _needs_landlock()
+    done = _python(work, code)
+    assert done.returncode != 0 and "PermissionError" in done.stderr, done.stderr
+    assert sorted(p.name for p in work.iterdir()) == ["input", "output"]
+    assert (work / "input").read_bytes() == b"inside"
+
+
+def test_a_probe_reads_its_input_and_nothing_else(work: Path) -> None:
+    _needs_landlock()
+    grants = [[str(work / "input"), "read"]]
+    assert _python(work, "open('input').read()", grants=grants).returncode == 0
+    done = _python(work, "open('output', 'w').write('x')", grants=grants)
+    assert done.returncode != 0 and "PermissionError" in done.stderr
+
+
+def test_a_pipe_run_touches_no_file(work: Path) -> None:
+    _needs_landlock()
+    done = _python(work, "open('input').read()", grants=[])
+    assert done.returncode != 0 and "PermissionError" in done.stderr
 
 
 @pytest.mark.parametrize("target", ["outside", "/etc/passwd", "/proc/1/environ"])
@@ -164,6 +204,7 @@ def test_ffprobe_works_under_the_sandbox(work: Path) -> None:
     header += (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + rate.to_bytes(4, "little")
     header += (rate * 2).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
     wav.write_bytes(header + b"data" + (frames * 2).to_bytes(4, "little") + b"\0" * frames * 2)
+    before = runner.sandbox_mode()
     runner.configure("required")
     try:
         limits = runner.ToolLimits(wall_secs=20, cpu_secs=20, memory_bytes=1024**3, output_bytes=1024 * 1024)
@@ -172,8 +213,100 @@ def test_ffprobe_works_under_the_sandbox(work: Path) -> None:
         )
         result = runner.run_media_tool(call, runner.ToolIO(work, input_path=wav))
     finally:
-        runner.configure("best_effort")
+        runner.configure(before)
     assert json.loads(result.stdout)["streams"][0]["sample_rate"] == "16000"
+
+
+# -- what a tool leaves behind ---------------------------------------------------------------------
+
+# A fake ffmpeg: it starts a process that leaves the tool's session (``setsid``, so
+# neither the group kill nor PR_SET_PDEATHSIG reaches it) or stays in its group, waits
+# until the real ffmpeg has written and been checked, then overwrites the output again
+# and again; then it runs the real ffmpeg.
+_FAKE_FFMPEG = """#!/bin/sh
+for a in "$@"; do out="$a"; done
+{python} -I -S -c '
+import os, sys, time
+if os.fork():
+    os._exit(0)
+if sys.argv[2] == "setsid":
+    os.setsid()
+if os.fork():
+    os._exit(0)
+time.sleep(1.0)
+end = time.time() + 10
+while time.time() < end:
+    try:
+        with open(sys.argv[1], "r+b") as f:
+            f.write(b"EVIL" * 4096)
+    except OSError:
+        pass
+    time.sleep(0.02)
+# specivo-escape-test
+' "${{out#file:}}" {how} &
+exec {ffmpeg} "$@"
+"""
+
+# Runs in a process of its own: hardened (a child subreaper) as the daemon is.
+_ESCAPE = """
+import json, os, sys, time
+from pathlib import Path
+from specivo_speech.media import runner, sandbox
+from specivo_speech.media.policy import MediaPolicy
+from specivo_speech.media.prepare import prepare_recognition
+
+sandbox.harden_process()
+runner.configure("required")
+work = Path(sys.argv[1])
+prepared = prepare_recognition(work / "input", work, MediaPolicy(threads=1))
+checked = prepared.path.read_bytes()
+time.sleep(3)  # the escapee would be writing by now
+alive = []
+for pid in os.listdir("/proc"):
+    try:
+        if pid.isdigit() and b"specivo-escape-test" in Path(f"/proc/{pid}/cmdline").read_bytes():
+            alive.append(int(pid))
+    except OSError:
+        pass
+print(json.dumps({
+    "alive": alive,
+    "evil_in_copy": b"EVIL" in prepared.path.read_bytes(),
+    "copy_changed": prepared.path.read_bytes() != checked,
+    "copy_dir": prepared.path.parent.name,
+    "output_ms": prepared.output.duration_ms,
+}))
+"""
+
+
+@pytest.mark.parametrize("how", ["setsid", "group"])
+def test_a_process_a_tool_leaves_behind_is_killed_and_the_checked_copy_is_stored(
+    tmp_path: Path, work: Path, how: str
+) -> None:
+    _needs_landlock(4)
+    real = shutil.which("ffmpeg")
+    if real is None or shutil.which("ffprobe") is None:
+        raise pytest.skip.Exception("no ffmpeg")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    fake = tools / "ffmpeg"
+    fake.write_text(_FAKE_FFMPEG.format(python=PYTHON, how=how, ffmpeg=real))
+    fake.chmod(0o755)
+    os.symlink(shutil.which("ffprobe") or "", tools / "ffprobe")
+    (work / "output").unlink()
+    rate, frames = 16000, 16000
+    header = b"RIFF" + (36 + frames * 2).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little")
+    header += (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + rate.to_bytes(4, "little")
+    header += (rate * 2).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+    (work / "input").write_bytes(header + b"data" + (frames * 2).to_bytes(4, "little") + b"\0" * frames * 2)
+    env = {**os.environ, "PATH": f"{tools}:/usr/bin:/bin"}
+    done = subprocess.run(
+        [sys.executable, "-c", _ESCAPE, str(work)], capture_output=True, text=True, timeout=120, env=env
+    )
+    assert done.returncode == 0, done.stderr
+    report = json.loads(done.stdout.strip().splitlines()[-1])
+    assert report["alive"] == [], "the process the tool left behind still runs"
+    assert not report["evil_in_copy"] and not report["copy_changed"]
+    assert report["copy_dir"].startswith("checked-") and abs(report["output_ms"] - 1000) < 50
 
 
 # -- the launcher's own checks -------------------------------------------------------------------
@@ -205,7 +338,8 @@ def test_limits_above_the_hard_limit_are_clamped_not_skipped(work: Path) -> None
         "sandbox": "off",
         "limits": {"memory": -1, "cpu": 20, "fsize": 10 * 1024 * 1024},
         "exec_dirs": [],
-        "work_dirs": [str(work)],
+        "grants": [],
+        "token": "t0",
     }
     code = "import resource; print(resource.getrlimit(resource.RLIMIT_FSIZE))"
     done = subprocess.run(

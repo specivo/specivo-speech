@@ -94,8 +94,8 @@ def _setup(monkeypatch: pytest.MonkeyPatch, abi: int, mode: str) -> list[int]:
     _abi(monkeypatch, abi)
     monkeypatch.setattr(launcher, "_libc", _FakeLibc)
     monkeypatch.setattr(launcher, "_set_limits", lambda limits: None)
-    monkeypatch.setattr(launcher, "apply_landlock", lambda libc, abi, exec_dirs, work_dirs: applied.append(abi))
-    config = {"ppid": os.getppid(), "sandbox": mode, "limits": {}, "exec_dirs": [], "work_dirs": []}
+    monkeypatch.setattr(launcher, "apply_landlock", lambda libc, abi, exec_dirs, grants: applied.append(abi))
+    config = {"ppid": os.getppid(), "sandbox": mode, "limits": {}, "exec_dirs": [], "grants": []}
     launcher._linux_setup(config)
     return applied
 

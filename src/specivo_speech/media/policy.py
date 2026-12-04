@@ -53,14 +53,16 @@ class MediaPolicy:
         )
 
     def budget_secs(self, info: MediaInfo, input_bytes: int) -> float:
-        """How many seconds of media a conversion is given time for: the probed
-        duration, or, when that is unknown or estimated, the most the file's size can
-        hold at ``min_bitrate_kbps`` (or the estimate, when larger); never more than
-        ``max_duration_secs``. The base time of ``convert_limits`` is the floor."""
-        probed = (info.duration_ms or 0) / 1000
-        if info.duration_ms is None or info.duration_estimated:
-            probed = max(probed, input_bytes / (self.min_bitrate_kbps * 125))
-        return min(self.max_duration_secs, probed)
+        """How many seconds of media a conversion is given time for: never more than
+        the file's size can hold at ``min_bitrate_kbps`` (a header can claim any
+        duration), nor than ``max_duration_secs``; the probed duration when it is
+        known, smaller, and not an estimate. The base time of ``convert_limits`` is
+        the floor."""
+        by_size = input_bytes / (self.min_bitrate_kbps * 125)
+        budget = by_size
+        if info.duration_ms is not None and not info.duration_estimated:
+            budget = min(info.duration_ms / 1000, by_size)
+        return min(self.max_duration_secs, budget)
 
     def convert_limits(self, media_secs: float, output_bytes: int) -> ToolLimits:
         """A conversion of ``media_secs`` of media: a base time plus a share of the

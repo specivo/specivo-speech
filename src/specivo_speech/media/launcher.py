@@ -14,14 +14,20 @@ In order:
    to it, never skipped.
 3. **Landlock** (Linux 5.13+, ``sandbox`` ``required`` or ``best_effort``): the tool may
    execute and read the system's program and library directories, read the dynamic
-   linker's cache, read and write its job directory, and nothing else on the file
-   system (so no ``/proc`` of other processes, no blob store, no secrets). From ABI 4
+   linker's cache, and touch the files of this one call (``grants``): read its input,
+   write and truncate the output file the runner created for it. Nothing else on the
+   file system: it creates, renames and removes no file, not even in its job
+   directory (no ``/proc`` of other processes, no blob store, no secrets). From ABI 4
    it may neither bind nor connect TCP sockets; from ABI 6 it cannot signal processes
    outside its sandbox or reach abstract Unix sockets. ``PR_SET_NO_NEW_PRIVS`` first.
+   Not blocked by Landlock: UDP, Unix sockets with a path, netlink (the deployment
+   mounts no socket into a container that runs tools; the compose files say so).
 4. ``exec`` the tool.
 
 Any failure of steps 1 to 3 on Linux ends the launcher with exit code 125 and a line
-on standard error that starts with ``MARKER``: also ``required`` on a kernel whose
+on standard error that starts with ``MARKER`` followed by the run's random ``token``
+from the config (the tool never sees it, so it cannot fake the line): also
+``required`` on a kernel whose
 Landlock ABI is below 4 (no network rules). ``best_effort`` applies what the kernel
 offers. Elsewhere (macOS, for development) only the limits apply, as far as
 the system honours them.
@@ -59,6 +65,9 @@ _SCOPE_ABSTRACT_UNIX_SOCKET, _SCOPE_SIGNAL = 1 << 0, 1 << 1
 # What the tool may touch besides its job directory.
 _SYSTEM_EXEC_DIRS = ("/usr", "/lib", "/lib64", "/lib32", "/bin")
 _SYSTEM_READ_FILES = ("/etc/ld.so.cache", "/etc/localtime", "/dev/null", "/dev/urandom")
+# The rights a call grants on its own files: read its input, write and truncate an
+# output the runner created (never create, rename or remove a file).
+_GRANTS = {"read": _READ_FILE | _READ_DIR, "write": _WRITE_FILE | _TRUNCATE}
 
 
 # The ABI versions that add TCP rules and scoping. ``required`` needs NETWORK_ABI.
@@ -144,8 +153,11 @@ def _add_rule(libc: ctypes.CDLL, ruleset: int, target: str, access: int) -> None
         os.close(fd)
 
 
-def apply_landlock(libc: ctypes.CDLL, abi: int, exec_dirs: list[str], work_dirs: list[str]) -> None:
-    """Restrict this process (and the tool it becomes) as the module docstring says."""
+def apply_landlock(libc: ctypes.CDLL, abi: int, exec_dirs: list[str], grants: list[list[str]]) -> None:
+    """Restrict this process (and the tool it becomes) as the module docstring says.
+    ``grants``: ``[path, "read" | "write"]`` pairs, the files of this one call."""
+    if any(right not in _GRANTS for _, right in grants):
+        raise SetupError("unknown grant")
     handled = _fs_rights(abi)
     attr = _RulesetAttr(
         handled_access_fs=handled,
@@ -163,9 +175,8 @@ def apply_landlock(libc: ctypes.CDLL, abi: int, exec_dirs: list[str], work_dirs:
             _add_rule(libc, ruleset, target, (_EXECUTE | _READ_FILE | _READ_DIR) & handled)
         for target in _SYSTEM_READ_FILES:
             _add_rule(libc, ruleset, target, _READ_FILE & handled)
-        work = _READ_FILE | _WRITE_FILE | _READ_DIR | _REMOVE_FILE | _MAKE_REG | _TRUNCATE
-        for target in work_dirs:
-            _add_rule(libc, ruleset, target, work & handled & ~_REMOVE_DIR)
+        for target, right in grants:
+            _add_rule(libc, ruleset, target, _GRANTS[right] & handled)
         _check(libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "PR_SET_NO_NEW_PRIVS")
         _check(
             libc.syscall(ctypes.c_long(_SYS_RESTRICT_SELF), ctypes.c_int(ruleset), ctypes.c_uint32(0)),
@@ -211,7 +222,7 @@ def _linux_setup(config: dict) -> None:
         raise SetupError("Landlock is not available" if abi < 1 else f"Landlock ABI {abi} has no network rules")
     if abi < 1:
         return
-    apply_landlock(libc, abi, config["exec_dirs"], config["work_dirs"])
+    apply_landlock(libc, abi, config["exec_dirs"], config["grants"])
 
 
 def main(argv: list[str]) -> None:
@@ -223,7 +234,7 @@ def main(argv: list[str]) -> None:
         else:
             _set_limits(config["limits"])
     except Exception as exc:  # anything at all: never run the tool half set up
-        sys.stderr.write(f"{MARKER} {exc}\n")
+        sys.stderr.write(f"{MARKER}{config.get('token', '')} {exc}\n")
         sys.stderr.flush()
         os._exit(SETUP_FAILED)
     os.execv(program[0], program)

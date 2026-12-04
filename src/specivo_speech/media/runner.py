@@ -20,9 +20,14 @@ process (``tests/test_media_runner.py``). Rules:
   kept up to ``stderr_bytes`` and the rest discarded.
 - **Sandbox:** ``media/launcher.py`` (a fresh ``python -I -S``, because setting limits
   in the child of a threaded process, ``preexec_fn``, can deadlock) sets the limits,
-  ``PR_SET_PDEATHSIG``, and Landlock (``MEDIA_SANDBOX``, ``media/sandbox.py``): the tool
-  reads and writes its job directory and nothing else, and opens no TCP connection.
-  Then it ``exec``s the tool.
+  ``PR_SET_PDEATHSIG``, and Landlock (``MEDIA_SANDBOX``, ``media/sandbox.py``; ``required``
+  on Linux until ``configure`` says otherwise). Rights per call: a probe reads its
+  input file; a conversion reads its input and writes and truncates the output file
+  the runner created for it (no file is created, renamed or removed by the tool); a
+  pipe run touches no file. No TCP connection. Then it ``exec``s the tool.
+- **Output:** the caller takes the output with ``take_output`` (a copy, opened without
+  following links, into a directory no call was granted, after everything the tool
+  started is gone) and checks and keeps that copy.
 - **Outcome:** the runner reaps the tool itself (``wait4``, with its CPU time) and says
   why it failed (``ToolFailed.reason``): ``exit`` (it refused the input), ``crash``
   (SIGSEGV, SIGABRT, ...: a decoder broke on the file), ``memory``, ``cpu``,
@@ -32,20 +37,25 @@ process (``tests/test_media_runner.py``). Rules:
 - **Stop:** ``stop()`` is polled while the tool runs: a lost lease, a cancel or a
   shutdown kills the process group (``ToolStopped``). ``kill_all()`` kills every tool
   still running (the daemon calls it before it exits). A group is killed only while
-  its leader is not reaped yet (never a reused process id).
+  its leader is not reaped yet (never a reused process id), also after a clean exit.
+  After every run ``sweep_orphans`` kills and reaps what the tool left in sessions of
+  their own (the process is a child subreaper: ``sandbox.harden_process``).
 - **Environment:** only ``PATH`` (the tool's directory), ``TMPDIR`` (the working
   directory) and ``LC_ALL=C``; the working directory is the run's directory.
 """
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import json
 import logging
 import os
 import resource
+import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -157,13 +167,26 @@ _LAUNCHER = Path(__file__).with_name("launcher.py")
 # The directories a tool may execute and read from (the launcher adds its own binary's).
 _EXEC_DIRS = ("/usr", "/lib", "/lib64", "/lib32", "/bin")
 
-_sandbox_mode = "best_effort"
+_LINUX = sys.platform.startswith("linux")
+
+
+# ``required`` on Linux until ``media.sandbox.check`` sets the deployment's mode: a run
+# before that never goes without Landlock by accident.
+def _default_mode() -> str:
+    return "required" if _LINUX else "off"
+
+
+_sandbox_mode = _default_mode()
 
 
 def configure(sandbox_mode: str) -> None:
     """The sandbox mode of every later run (``media.sandbox.check`` sets it at start)."""
     global _sandbox_mode
     _sandbox_mode = sandbox_mode
+
+
+def sandbox_mode() -> str:
+    return _sandbox_mode
 
 
 _running: set[subprocess.Popen] = set()
@@ -185,6 +208,74 @@ def _kill(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+# How often the orphan sweep looks again for processes that a killed one left behind.
+_SWEEP_ROUNDS = 100
+
+
+def _children() -> list[int]:
+    """This process's children (every thread's), from ``/proc``: the ``children`` files,
+    or, on a kernel without them, every process whose parent is this one."""
+    if not Path(f"/proc/self/task/{os.getpid()}/children").exists():
+        return [pid for pid in _numbered(Path("/proc")) if _field(pid, 1) == os.getpid()]
+    found: list[int] = []
+    for task in Path("/proc/self/task").iterdir():
+        try:
+            found += [int(pid) for pid in (task / "children").read_text().split()]
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # the thread ended
+    return found
+
+
+def _numbered(directory: Path) -> list[int]:
+    return [int(entry.name) for entry in directory.iterdir() if entry.name.isdigit()]
+
+
+def _field(pid: int, index: int) -> int | None:
+    """A number of ``/proc/<pid>/stat`` after the command (0: state, 1: parent,
+    2: group, 3: session), also of a zombie; None when the process is gone."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    # pid (comm) state ppid pgrp session ...: comm may hold spaces and parentheses.
+    value = text[text.rindex(")") + 2 :].split()[index]
+    return int(value) if value.lstrip("-").isdigit() else None
+
+
+def _session(pid: int) -> int | None:
+    return _field(pid, 3)
+
+
+def sweep_orphans() -> int:
+    """Kill and reap every child of this process that a tool left behind; how many.
+
+    The daemon and the realtime worker are child subreapers (``sandbox.harden_process``):
+    a process a tool started that outlived it, even in a session of its own
+    (``setsid``, out of reach of the group kill and of ``PR_SET_PDEATHSIG``), becomes
+    their child. Every child in another session than this process's own that is not a
+    running tool is such a leftover. Repeated until none is left: a killed one's own
+    children come next. Linux only (nothing elsewhere)."""
+    if not _LINUX:
+        return 0
+    own = os.getsid(0)
+    swept = 0
+    for _ in range(_SWEEP_ROUNDS):
+        with _running_lock:
+            tools = {proc.pid for proc in _running}
+            strays = [pid for pid in _children() if pid not in tools and _session(pid) not in (own, None)]
+            for pid in strays:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+        if not strays:
+            return swept
+        for pid in strays:
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, 0)
+        swept += len(strays)
+    log.error("Processes left behind by a media tool are still being started after %d rounds", _SWEEP_ROUNDS)
+    return swept
 
 
 def _inside(workdir: Path, candidate: Path, *, must_exist: bool) -> Path:
@@ -290,16 +381,70 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
         raise UnsafeInvocation("standard input is given exactly when the template reads PIPE_IN")
     paths = _Paths(base, io.input_path, io.output_path)
     argv = [_executable(call.program), *_common_flags(call.program, call.args), *_fill(call.args, paths, call.guard)]
-    return _Run(argv, base, call.limits, io.stdin, stop or (lambda: False)).run()
+    command = _Command(argv, base, _grants(call.args, paths))
+    return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
+
+
+def _grants(args: Sequence[Arg], paths: _Paths) -> list[list[str]]:
+    """What this one call may touch (Landlock): read its input file, write and truncate
+    its output file, which is created here (empty, mode 0600) so the tool needs no right
+    to create one. A pipe run gets nothing."""
+    grants: list[list[str]] = []
+    if INPUT in args and paths.input_path is not None:
+        grants.append([str(paths.input_path.resolve()), "read"])
+    if OUTPUT in args and paths.output_path is not None:
+        output = paths.output_path.resolve()
+        fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        os.close(fd)
+        grants.append([str(output), "write"])
+    return grants
+
+
+def take_output(path: Path, target_dir: Path, max_bytes: int) -> Path:
+    """A copy of the tool's output ``path`` in ``target_dir`` (a directory no call was
+    granted), made after the tool and everything it started are gone: the copy is what
+    gets checked and kept. ``path`` is opened without following a link and must be a
+    regular file no larger than ``max_bytes`` (``UnsafeInvocation`` otherwise)."""
+    target = target_dir / path.name
+    try:
+        # O_NONBLOCK: a FIFO in its place must not block the open (no effect on a file).
+        src = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        raise UnsafeInvocation("the tool output cannot be opened as a file") from exc
+    try:
+        st = os.fstat(src)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise UnsafeInvocation("the tool output is not a regular file of the allowed size")
+        dst = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with open(src, "rb", closefd=False) as reader, open(dst, "wb") as writer:
+            copied = 0
+            while chunk := reader.read(_STREAM_CHUNK * 16):
+                copied += len(chunk)
+                if copied > max_bytes:
+                    raise UnsafeInvocation("the tool output grew while it was copied")
+                writer.write(chunk)
+    finally:
+        os.close(src)
+    return target
+
+
+@dataclass(frozen=True)
+class _Command:
+    """The filled-in argument list, where it runs, and the files it may touch."""
+
+    argv: list[str]
+    workdir: Path
+    grants: list[list[str]]
 
 
 class _Run:
     """One process: its pipes, its watch loop and its result."""
 
-    def __init__(
-        self, argv: list[str], workdir: Path, limits: ToolLimits, stdin: bytes | None, stop: Callable[[], bool]
-    ) -> None:
-        self.argv, self.workdir, self.limits, self.stdin, self.stop = argv, workdir, limits, stdin, stop
+    def __init__(self, command: _Command, limits: ToolLimits, stdin: bytes | None, stop: Callable[[], bool]) -> None:
+        self.argv, self.workdir, self.grants = command.argv, command.workdir, command.grants
+        self.limits, self.stdin, self.stop = limits, stdin, stop
+        # The launcher's failure line carries it: a tool cannot fake one.
+        self.token = secrets.token_hex(8)
         self.stdout = bytearray()
         self.stderr = bytearray()
         self.output_exceeded = threading.Event()
@@ -316,24 +461,25 @@ class _Run:
                 "fsize": max(self.limits.output_bytes, 1),
             },
             "exec_dirs": sorted({*_EXEC_DIRS, tool_dir}),
-            "work_dirs": [str(self.workdir)],
+            "grants": self.grants,
+            "token": self.token,
         }
         return [sys.executable, "-I", "-S", str(_LAUNCHER), json.dumps(config)]
 
     def run(self) -> ToolResult:
         env = {"PATH": os.path.dirname(self.argv[0]), "TMPDIR": str(self.workdir), "LC_ALL": "C"}
         started = time.monotonic()
-        proc = subprocess.Popen(
-            [*self._launcher(), *self.argv],
-            stdin=subprocess.PIPE if self.stdin is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=self.workdir,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-        )
-        with _running_lock:
+        with _running_lock:  # tracked before an orphan sweep can see it
+            proc = subprocess.Popen(
+                [*self._launcher(), *self.argv],
+                stdin=subprocess.PIPE if self.stdin is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=self.workdir,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+            )
             _running.add(proc)
         threads = self._pumps(proc)
         reason: str | None = "error"
@@ -345,6 +491,8 @@ class _Run:
                     _kill(proc)  # the group, while its leader is not reaped: no reused pid
                     _running.discard(proc)
                 self._reap(proc, block=True)
+            if swept := sweep_orphans():
+                log.warning("Killed %d processes a media tool left running", swept)
             for thread in threads:
                 thread.join(5)
         if reason is None and self.output_exceeded.is_set():
@@ -360,16 +508,29 @@ class _Run:
 
     def _reap(self, proc: subprocess.Popen, *, block: bool) -> bool:
         """Collect the exit status and the CPU time; False while it still runs. A
-        non-blocking reap leaves the running set in the same step (see ``kill_all``)."""
+        non-blocking reap leaves the running set in the same step (see ``kill_all``).
+
+        A tool that exited on its own may leave processes of its group behind: on
+        Linux the exit is seen without reaping (``waitid(WNOWAIT)``), the group is
+        killed while the leader is a zombie (its id cannot be reused yet), then the
+        leader is reaped. Elsewhere (macOS, development) the group is killed right
+        after the reap."""
         if proc.returncode is not None:
             return True
         if block:
             return self._collect(proc, os.wait4(proc.pid, 0))
         with _running_lock:
-            done = self._collect(proc, os.wait4(proc.pid, os.WNOHANG))
-            if done:
-                _running.discard(proc)
-        return done
+            if _LINUX:
+                if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                    return False
+                _kill(proc)
+                self._collect(proc, os.wait4(proc.pid, 0))
+            else:
+                if not self._collect(proc, os.wait4(proc.pid, os.WNOHANG)):
+                    return False
+                _kill(proc)
+            _running.discard(proc)
+        return True
 
     def _collect(self, proc: subprocess.Popen, waited: tuple[int, int, resource.struct_rusage]) -> bool:
         pid, status, usage = waited
@@ -401,25 +562,27 @@ class _Run:
         code = result.returncode
         if code == 0:
             return result
-        if code == launcher.SETUP_FAILED and result.stderr.startswith(launcher.MARKER):
-            raise SandboxFailed(result.stderr.strip()[:300])
+        marker = f"{launcher.MARKER}{self.token} "
+        if code == launcher.SETUP_FAILED and result.stderr.startswith(marker):
+            raise SandboxFailed(f"{launcher.MARKER} {result.stderr[len(marker) :].strip()[:300]}")
         raise ToolFailed(self._reason(code, result), result)
 
     def _reason(self, code: int, result: ToolResult) -> str:
-        """Why a tool that exited on its own failed."""
+        """Why a tool that exited on its own failed. A crash signal comes first: the
+        tool's own words (an out-of-memory message) never hide one."""
+        over_cpu = result.cpu_secs >= self.limits.cpu_secs - 0.05
+        sig = -code if code < 0 else 0
+        if sig in CRASH_SIGNALS:
+            return "crash"
         if any(text in result.stderr.lower() for text in _OUT_OF_MEMORY):
             return "memory"
-        over_cpu = result.cpu_secs >= self.limits.cpu_secs - 0.05
         if code > 0:
             # ffmpeg catches SIGXCPU and exits 255.
             return "cpu" if code == 255 and over_cpu else "exit"
-        sig = -code
         if sig == signal.SIGXCPU or (sig == signal.SIGKILL and over_cpu):
             return "cpu"  # the soft limit, or the hard limit one second later
         if sig == signal.SIGXFSZ:
             return "output"
-        if sig in CRASH_SIGNALS:
-            return "crash"
         return "signal"
 
     def _pumps(self, proc: subprocess.Popen) -> list[threading.Thread]:

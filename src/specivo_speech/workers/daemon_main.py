@@ -123,7 +123,7 @@ def _harden(settings: DaemonSettings, config: QueueConfig) -> None:
     daemon of the media pool without the sandbox it requires ends with exit code 1."""
     from specivo_speech.media import sandbox
 
-    sandbox.harden_process()
+    sandbox.harden_process(runs_tools=pools.MEDIA in config.pools)
     if pools.MEDIA not in config.pools:
         return
     try:

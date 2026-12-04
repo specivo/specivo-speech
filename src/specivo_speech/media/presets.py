@@ -20,6 +20,8 @@ output is capped at the preset's size for the longest duration accepted.
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +40,7 @@ from specivo_speech.media.runner import (
     ToolFailed,
     ToolIO,
     run_media_tool,
+    take_output,
 )
 
 log = logging.getLogger("media.presets")
@@ -125,22 +128,32 @@ def convert(
     """Write ``preset`` from one audio stream of ``source`` next to it (in the scratch
     directory) and check the result. Raises ``MediaRefused``, ``ToolStopped``, or
     ``ToolFailed`` (``signal``: killed from outside, worth another attempt); never
-    leaves a partial output behind."""
+    leaves a partial output behind.
+
+    The tool writes into a file the runner created for it (its only write right). Once
+    it and everything it started are gone, the output is copied (``take_output``) into
+    a new directory that no call was granted; that copy is probed, checked and returned,
+    so nothing can change it between the check and its upload."""
     workdir = source.path.parent
     output = workdir / f"{preset.name}.{preset.container}"
     max_secs = policy.max_duration_secs
     secs = policy.budget_secs(source.info, source.path.stat().st_size)
-    limits = policy.convert_limits(secs, preset.max_output_bytes(max_secs + 1))
+    max_bytes = preset.max_output_bytes(max_secs + 1)
+    limits = policy.convert_limits(secs, max_bytes)
+    checked: Path | None = None
     try:
         run_media_tool(
             ToolCall(Tool.FFMPEG, _template(preset, stream, max_secs, policy.threads), FILE_DECODE, limits),
             ToolIO(workdir=workdir, input_path=source.path, output_path=output),
             stop,
         )
-        info = probe(output, workdir, policy, stop)
+        checked = Path(tempfile.mkdtemp(prefix="checked-", dir=workdir))
+        copy = take_output(output, checked, max_bytes)
+        output.unlink()
+        info = probe(copy, checked, policy, stop)
         verify(preset, info, source.info, max_secs)
     except ToolFailed as exc:
-        output.unlink(missing_ok=True)
+        _discard(output, checked)
         if exc.reason == "signal":
             raise
         log.debug("ffmpeg refused a file: %s", exc.result.stderr[-2000:])
@@ -149,9 +162,15 @@ def convert(
         crashed = exc.reason == "crash"
         raise MediaRefused("unsupported_input", f"conversion {exc.reason}", crashed=crashed) from exc
     except BaseException:
-        output.unlink(missing_ok=True)
+        _discard(output, checked)
         raise
-    return Probed(path=output, info=info)
+    return Probed(path=copy, info=info)
+
+
+def _discard(output: Path, checked: Path | None) -> None:
+    output.unlink(missing_ok=True)
+    if checked is not None:
+        shutil.rmtree(checked, ignore_errors=True)
 
 
 def verify(preset: AudioPreset, out: MediaInfo, source: MediaInfo, max_secs: float) -> None:

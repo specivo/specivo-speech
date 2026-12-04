@@ -12,7 +12,9 @@
 
 ``harden_process`` makes the daemon and the realtime worker non-dumpable: a process of
 the same user (a tool a hostile file took over, were it to escape its sandbox) can
-neither read their memory and environment through ``/proc`` nor attach to them.
+neither read their memory and environment through ``/proc`` nor attach to them. A
+process that runs tools is also a child subreaper: whatever a tool started and left
+behind becomes its child, and ``runner.sweep_orphans`` kills it after the run.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ log = logging.getLogger("media.sandbox")
 
 MODES = ("required", "best_effort", "off")
 _PR_SET_DUMPABLE = 4
+_PR_SET_CHILD_SUBREAPER = 36
 
 
 class SandboxUnavailable(RuntimeError):
@@ -43,7 +46,11 @@ MIN_REQUIRED_ABI = launcher.NETWORK_ABI
 _PROTECTIONS = (
     (1, "file system rules (Landlock ABI 1, Linux 5.13)"),
     (launcher.NETWORK_ABI, "no TCP bind or connect (Landlock ABI 4, Linux 6.7)"),
-    (launcher.SCOPE_ABI, "signal and abstract Unix socket scoping (Landlock ABI 6, Linux 6.12)"),
+    (
+        launcher.SCOPE_ABI,
+        "signal and abstract Unix socket scoping (Landlock ABI 6, Linux 6.12): a tool can send signals "
+        "to the daemon and to every other process of its user",
+    ),
 )
 
 
@@ -77,11 +84,13 @@ def check(mode: str) -> int:
     return abi
 
 
-def harden_process() -> None:
+def harden_process(*, runs_tools: bool = True) -> None:
     """No core dumps, no ``/proc/<pid>/environ`` or memory for other processes, no
-    ptrace attach (Linux; nothing elsewhere)."""
+    ptrace attach; with ``runs_tools``, a child subreaper (Linux; nothing elsewhere)."""
     if not sys.platform.startswith("linux"):
         return
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "PR_SET_DUMPABLE")
+    if runs_tools and libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
