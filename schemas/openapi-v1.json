@@ -5235,13 +5235,13 @@
             "title": "Attribution",
             "description": "The text a deployment shows when it uses the model."
           },
-          "commercial_use": {
+          "use": {
             "type": "string",
-            "title": "Commercial Use",
-            "description": "Whether the weights' licence allows it. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "title": "Use",
+            "description": "The class of the weights' licence: `commercial` (allows commercial use), `non_commercial` (it does not) or `unknown` (no licence stated, or one not classified). The operator installed a `non_commercial` or `unknown` model only after accepting its licence explicitly. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
-              "yes",
-              "no",
+              "commercial",
+              "non_commercial",
               "unknown"
             ]
           },
@@ -5262,7 +5262,7 @@
           "code",
           "weights",
           "attribution",
-          "commercial_use",
+          "use",
           "terms_url"
         ],
         "title": "ModelLicence"

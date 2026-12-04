@@ -1,5 +1,10 @@
 # The built-in model catalogue (see registry/catalogue.py). Pins: a hub commit or a URL,
 # every file with its size and sha256, checked by `specivo-speech models install`.
+# Licences: `licence.weights` is the SPDX id of the weights' licence (null: not stated).
+# `licence.use` (commercial, non_commercial, unknown) is derived from it: MIT, Apache-2.0,
+# BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
+# other id is unknown. Set `use` only where the id alone does not tell. `models install`
+# installs non_commercial and unknown models only with `--accept-licence <id>`.
 
 models:
   # Gated on the hub: accept its terms there, then
@@ -18,7 +23,6 @@ models:
       code: MIT
       weights: CC-BY-4.0
       attribution: "pyannote speaker-diarization-community-1 by pyannoteAI (CC-BY-4.0)."
-      commercial_use: "yes"
       terms_url: https://huggingface.co/pyannote/speaker-diarization-community-1
     gated: true
     artifacts:

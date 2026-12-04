@@ -173,3 +173,15 @@ def test_routing_rules_are_checked_against_the_catalogue() -> None:
         planner.check_rules((RoutingRule(use="smal"),), known)
     with pytest.raises(ConfigurationError, match="is a vad, not a recognizer"):
         planner.check_rules((RoutingRule(use="vad"),), known)
+
+
+def test_an_installed_opt_in_model_is_routed_like_any_other() -> None:
+    """The licence opt-in happens at install; the planner routes what is installed."""
+    from specivo_speech.registry import catalogue
+
+    cat = catalogue.cached()
+    french = cat.require("voxpopuli-base-10k-fr")
+    assert french.licence.use == "non_commercial"
+    available = Available.of(cat.require(i) for i in ("whisper-small", "silero-vad-v6", french.id))
+    plan = planner.plan(Request(language="fr"), available, ())
+    assert plan.alignment.models == {"fr": "voxpopuli-base-10k-fr"}

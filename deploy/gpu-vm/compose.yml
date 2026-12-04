@@ -24,7 +24,9 @@
 #   The directory (${MODELS_HOST_DIR:-./models}, relative to this file) must belong to
 #   uid 10005, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR. Gated models
 #   (pyannote-community-1) need their terms accepted on the hub, `--accept-terms ID` and
-#   HF_TOKEN for that one command (`run --rm -e HF_TOKEN models install ...`). A worker registers what it can load; GET
+#   HF_TOKEN for that one command (`run --rm -e HF_TOKEN models install ...`). Models whose
+#   weights' licence is non-commercial or unknown install only with `--accept-licence ID`
+#   (see MODELS.md). A worker registers what it can load; GET
 #   /v1/capabilities shows it, and a request nobody can serve is refused at submit.
 #   Deployment routing rules (ROUTING_RULES, on the api: first match wins), e.g.
 #     ROUTING_RULES: '[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]'

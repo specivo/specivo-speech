@@ -144,8 +144,11 @@ Rules:
   a hub commit or URLs with each file's size and sha256. Ids carry the model's version
   (a hub model named after its repository is versioned by its pinned commit); new
   weights mean a new id, never an alias. Pin a new entry from the hub API (commit
-  and sha256s), never invent one. Weights that may not be shipped are never in the
-  repository; `MODELS.md` carries the attributions.
+  and sha256s), never invent one. The licence's `use` class (`commercial`, `non_commercial`,
+  `unknown`) is derived from the weights' SPDX id (`catalogue.licence_use`); `models install`
+  installs `non_commercial` and `unknown` models only with `--accept-licence <id>`, the manifest
+  records it, and a model installed without it is `unaccepted` (not loaded). Weights that
+  may not be shipped are never in the repository; `MODELS.md` carries the attributions.
 - **Routing:** `pipeline/planner.py` decides at submit which model runs each stage
   (pins, language coverage, `ROUTING_RULES`, the built-in order) against the models
   every live inference worker registered as loadable (`workers.installed`; any of them

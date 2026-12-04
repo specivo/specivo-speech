@@ -86,6 +86,27 @@ class TestModels:
         assert thai["licence"]["weights"] == "Apache-2.0" and thai["size_bytes"] > 3_000_000_000
         assert thai["capabilities"]["language_detection"] is False
 
+    async def test_each_model_shows_its_licence_and_class(self, client: AsyncClient) -> None:
+        with guard.unguarded(), begin() as conn:
+            conn.execute(delete(workers_table))
+        helpers.register_inference_worker(
+            ["whisper-small", "silero-vad-v6", "voxpopuli-base-10k-fr", "wav2vec2-large-xlsr-hindi"]
+        )
+        body = (await client.get("/v1/models", headers=auth_headers())).json()
+        licences = {m["id"]: (m["licence"]["weights"], m["licence"]["use"]) for m in body["data"]}
+        assert licences == {
+            "whisper-small": ("MIT", "commercial"),
+            "silero-vad-v6": ("MIT", "commercial"),
+            "voxpopuli-base-10k-fr": ("CC-BY-NC-4.0", "non_commercial"),
+            "wav2vec2-large-xlsr-hindi": (None, "unknown"),
+        }
+        assert all("commercial_use" not in m["licence"] for m in body["data"])
+        caps = (await client.get("/v1/capabilities", headers=auth_headers())).json()
+        vox = next(m for m in caps["models"] if m["id"] == "voxpopuli-base-10k-fr")
+        assert (vox["licence"]["weights"], vox["licence"]["use"]) == ("CC-BY-NC-4.0", "non_commercial")
+        french = next(c for c in caps["languages"] if c["code"] == "fr")
+        assert french["aligners"] == ["voxpopuli-base-10k-fr"], "routed like any other installed aligner"
+
     async def test_a_stopped_or_silent_worker_does_not_count(self, client: AsyncClient) -> None:
         with guard.unguarded(), begin() as conn:
             conn.execute(update(workers_table).values(heartbeat_at=datetime.now(UTC) - timedelta(hours=1)))

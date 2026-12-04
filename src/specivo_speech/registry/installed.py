@@ -2,9 +2,11 @@
 
 ``specivo-speech models install <id>`` puts a model's files into ``MODELS_DIR/<id>/``
 and writes a manifest there, ``installed.json``: the id, the pinned revision, every file
-with its size and sha256, a conversion when there was one, the licence fields and the
-time. A model is **installed** when its manifest matches the catalogue entry (same
-revision and pinned files) and every listed file is present with its size: the cheap
+with its size and sha256, a conversion when there was one, the licence fields, the
+licence acceptance (``licence_accepted``) and the time. A model is **installed** when its
+manifest matches the catalogue entry (same revision and pinned files), every listed file
+is present with its size, and, for a model whose licence needs an opt-in (``non_commercial``
+or ``unknown`` use), the manifest records the acceptance of that same licence: the cheap
 check a worker makes at start and with its heartbeat. ``models verify`` re-hashes the
 files (``registry.install.verify``).
 
@@ -47,6 +49,9 @@ class State(StrEnum):
     MISSING = "missing"  # no manifest
     STALE = "stale"  # the manifest is of other pinned files (the catalogue entry changed)
     BROKEN = "broken"  # a listed file is missing or has another size
+    # The licence needs an opt-in and the manifest does not record it for this licence
+    # (installed before the rule, or the catalogue's licence changed since).
+    UNACCEPTED = "unaccepted"
 
 
 @dataclass(frozen=True)
@@ -83,6 +88,20 @@ def pins(entry: ModelEntry) -> list[dict[str, Any]]:
         for i, artifact in enumerate(entry.artifacts)
         for f in artifact.files
     ]
+
+
+def acceptance(entry: ModelEntry) -> dict[str, Any]:
+    """What the manifest records when the operator accepted ``entry``'s licence."""
+    return {"model": entry.id, "weights": entry.licence.weights, "use": entry.licence.use}
+
+
+def licence_accepted(entry: ModelEntry, manifest: Mapping[str, Any]) -> bool:
+    """The licence needs no opt-in, or ``manifest`` records its acceptance."""
+    return not entry.licence.needs_opt_in or manifest.get("licence_accepted") == acceptance(entry)
+
+
+def accept_hint(entry: ModelEntry) -> str:
+    return f"specivo-speech models install --accept-licence {entry.id} {entry.id}"
 
 
 def package_file(artifact: Artifact, path: str) -> Path | None:
@@ -128,14 +147,27 @@ def status(entry: ModelEntry, models_dir: Path) -> Status:
         return Status(State.MISSING)
     if manifest.get("source_files") != pins(entry):
         return Status(State.STALE, "installed from other pinned files than the catalogue lists; install it again")
-    base = model_dir(models_dir, entry.id)
+    broken = _files_problem(model_dir(models_dir, entry.id), manifest)
+    if broken:
+        return Status(State.BROKEN, broken)
+    if not licence_accepted(entry, manifest):
+        return Status(
+            State.UNACCEPTED,
+            f"its licence ({entry.licence.describe()}) needs an opt-in the install did not record; "
+            f"to keep it, run `{accept_hint(entry)}`",
+        )
+    return Status(State.INSTALLED)
+
+
+def _files_problem(base: Path, manifest: Mapping[str, Any]) -> str:
+    """The first listed file that is missing or has another size ("" when none)."""
     for f in manifest.get("files") or []:
         target = listed_file(base, f)
         if target is None:
-            return Status(State.BROKEN, f"the manifest lists a path outside the model's directory: {f.get('path')}")
+            return f"the manifest lists a path outside the model's directory: {f.get('path')}"
         if not target.is_file() or target.stat().st_size != f.get("size"):
-            return Status(State.BROKEN, f"{f.get('path')} is missing or has another size")
-    return Status(State.INSTALLED)
+            return f"{f.get('path')} is missing or has another size"
+    return ""
 
 
 def adapter_available(entry: ModelEntry) -> bool:

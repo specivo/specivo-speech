@@ -157,14 +157,74 @@ class Artifact(_Frozen):
         return self
 
 
+LicenceUse = Literal["commercial", "non_commercial", "unknown"]
+# The classes ``models install`` installs only with ``--accept-licence <id>``.
+OPT_IN_USES: frozenset[str] = frozenset({"non_commercial", "unknown"})
+
+# SPDX ids of weights licences that allow commercial use. Any other id is ``unknown``
+# unless it is a Creative Commons NonCommercial licence (``-NC`` in the id).
+COMMERCIAL_LICENCES = frozenset(
+    {
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "CC-BY-3.0",
+        "CC-BY-4.0",
+        "CC-BY-SA-3.0",
+        "CC-BY-SA-4.0",
+        "CC0-1.0",
+        "ISC",
+        "MIT",
+        "MPL-2.0",
+        "Unlicense",
+    }
+)
+_NON_COMMERCIAL = re.compile(r"^CC-BY-NC(-|$)", re.IGNORECASE)
+
+
+def licence_use(weights: str | None) -> LicenceUse:
+    """The use class of a weights licence id: ``commercial`` for a known permissive or
+    attribution licence, ``non_commercial`` for a Creative Commons NC licence, else
+    (no id, or an id this table does not know) ``unknown``."""
+    if weights is None:
+        return "unknown"
+    if _NON_COMMERCIAL.match(weights):
+        return "non_commercial"
+    return "commercial" if weights in COMMERCIAL_LICENCES else "unknown"
+
+
 class Licence(_Frozen):
-    """SPDX ids where they exist. ``attribution`` is the text a deployment must show."""
+    """SPDX ids where they exist. ``attribution`` is the text a deployment must show.
+
+    ``use`` is the class of the weights' licence: ``commercial``, ``non_commercial`` or
+    ``unknown``. Left out, it is derived from ``weights`` (``licence_use``); an entry or
+    an overlay sets it where the id alone does not tell (a licence bought separately, a
+    custom licence read by a person). ``models install`` refuses ``non_commercial`` and
+    ``unknown`` models unless the operator accepts the licence for that model.
+    """
 
     code: str | None = None
     weights: str | None = None
     attribution: str | None = None
-    commercial_use: Literal["yes", "no", "unknown"] = "unknown"
+    use: LicenceUse = "unknown"
     terms_url: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_use(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and data.get("use") is None:
+            weights = data.get("weights")
+            return {**data, "use": licence_use(weights if isinstance(weights, str) else None)}
+        return data
+
+    @property
+    def needs_opt_in(self) -> bool:
+        """``models install`` installs it only with ``--accept-licence <id>``."""
+        return self.use in OPT_IN_USES
+
+    def describe(self) -> str:
+        """For messages: the weights' licence id (or that none is stated) and its class."""
+        return f"{self.weights or 'licence not stated'}, {self.use.replace('_', '-')} use"
 
 
 class ModelEntry(_Frozen):
@@ -327,7 +387,15 @@ def _merge(base: ModelEntry, override: Mapping[str, Any]) -> dict[str, Any]:
             merged[key] = {**merged.get(key, {}), **value}
         else:
             merged[key] = value
+    _rederive_use(merged, override.get("licence"))
     return merged
+
+
+def _rederive_use(merged: dict[str, Any], licence: Any) -> None:
+    """An overlay that changes the weights' licence id without naming ``use`` gets the
+    class of the new id, not the built-in entry's class of the old one."""
+    if isinstance(licence, Mapping) and "weights" in licence and "use" not in licence:
+        merged["licence"].pop("use", None)
 
 
 def _add_builtin(entries: dict[str, ModelEntry], name: str, text: str) -> None:
