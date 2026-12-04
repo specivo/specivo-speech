@@ -28,8 +28,9 @@ jobs:
         with:
           # The uv of the Dockerfile's UV_IMAGE; update both together.
           version: "0.10.4"
-      # The API, the CPU engines (mocked in tests, but imported) and the dev tools.
-      - run: uv sync --frozen --extra server --extra daemon-cpu --extra dev
+      # The API, the S3 blob store, the CPU engines (mocked in tests, but imported) and the
+      # dev tools: the extras of `make install`.
+      - run: uv sync --frozen --extra server --extra s3 --extra daemon-cpu --extra dev
       - name: Ruff lint
         run: uv run --frozen ruff check .
       - name: Ruff format
@@ -78,8 +79,13 @@ jobs:
       # The realtime tests decode audio through ffmpeg pipes.
       - name: Install ffmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null
-      # The API, the CPU engines (mocked in tests, but imported) and the dev tools.
-      - run: uv sync --frozen --extra server --extra daemon-cpu --extra dev
+      # The API, the S3 blob store, the CPU engines (mocked in tests, but imported) and the
+      # dev tools: the extras of `make install`.
+      - run: uv sync --frozen --extra server --extra s3 --extra daemon-cpu --extra dev
+      # The tests marked s3 run against the S3-compatible test server; they fail, not skip,
+      # when it is down. Same compose file and port (9455) as `make test`.
+      - name: Start the S3 test server
+        run: docker compose -p specivo-speech-test -f deploy/test/compose.yml up -d --wait test-s3
       # ML libraries are mocked: no model weights are downloaded.
       - name: Run tests
         run: uv run --frozen pytest -q
