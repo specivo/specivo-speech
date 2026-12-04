@@ -198,8 +198,9 @@ for each of `api` and `cpu`, in the `release` environment (with its required rev
    gate on an index scans the amd64 manifest unless told otherwise, so the arm64 check is
    the one before the push;
 4. signs the digest with cosign, keyless;
-5. tags the signed digest `X.Y.Z-TARGET`; the `cpu` image also gets `X.Y.Z`
-   only for a final release (a `-suffix` tag never moves it).
+5. tags the signed digest with the tag's version, `X.Y.Z-TARGET` (`X.Y.Z-suffix-TARGET` for
+   a pre-release, so it never overwrites the final version's tag); the `cpu` image also gets
+   the bare `X.Y.Z` for a final release only.
 
 The release job waits for it when it runs, and the release notes then name the image tags.
 To turn it on later: create the `release` environment with required reviewers, set the

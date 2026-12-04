@@ -269,8 +269,8 @@ jobs:
       matrix:
         target: [api, cpu]
     env:
-      VERSION: ${{ needs.check-tag.outputs.version }}
       PRERELEASE: ${{ needs.check-tag.outputs.prerelease }}
+      TAG: ${{ github.ref_name }}
       REPO_IMAGE: ghcr.io/${{ github.repository }}
       TARGET_IMAGE: specivo-speech-release-scan:${{ matrix.target }}
     steps:
@@ -370,13 +370,17 @@ jobs:
       - name: Tag the signed digest
         env:
           DIGEST_REF: ${{ env.REPO_IMAGE }}@${{ steps.push.outputs.digest }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create --tag "$REPO_IMAGE:$VERSION-${{ matrix.target }}" "$DIGEST_REF"
-          # A final release also gets the bare version and latest on the cpu image; a
-          # pre-release never moves them.
-          if [ "${{ matrix.target }}" = cpu ] && [ "$PRERELEASE" = false ]; then
-            docker buildx imagetools create --tag "$REPO_IMAGE:$VERSION" "$DIGEST_REF"
+          # The pre-release suffix stays in the tag (1.0.0-rc.1-api), so a pre-release
+          # never overwrites the tag of the final version.
+          tag_version="${TAG#v}"
+          docker buildx imagetools create --tag "$REPO_IMAGE:$tag_version-$TARGET" "$DIGEST_REF"
+          # A final release also gets the bare version on the cpu image; a pre-release
+          # never moves it.
+          if [ "$TARGET" = cpu ] && [ "$PRERELEASE" = false ]; then
+            docker buildx imagetools create --tag "$REPO_IMAGE:$tag_version" "$DIGEST_REF"
           fi
 
   # Creates the GitHub release with the SBOMs, their signature bundles and the provenance.
