@@ -147,7 +147,7 @@ def test_the_enum_policy(doc):
 
 
 def test_the_api_major_and_the_release(doc):
-    from specivo_speech.api.v1.openapi import release_version
+    from specivo_speech.core.release import release_version
 
     assert doc["info"]["x-api-major"] == 1
     assert doc["info"]["version"] == release_version()

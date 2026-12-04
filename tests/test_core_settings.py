@@ -389,7 +389,7 @@ def test_api_and_daemon_read_the_same_blob_variables(clean_env: pytest.MonkeyPat
         )
     clean_env.setenv("BLOB_LOCAL_DIR", "/srv/speech/blobs")
     for settings in (Settings(), DaemonSettings()):
-        assert settings.blob_local_dir == settings.disk_path() == "/srv/speech/blobs"
+        assert settings.blob_local_dir == "/srv/speech/blobs"
         assert settings.blob_sweep_max_secs == 300
 
 
@@ -409,7 +409,7 @@ def test_the_scratch_base(clean_env: pytest.MonkeyPatch) -> None:
     clean_env.setenv("BLOB_STORE", "s3")
     clean_env.setenv("S3_BUCKET", "speech-blobs")
     settings = DaemonSettings()
-    assert settings.scratch_base() == settings.disk_path() == "/srv/speech/scratch"
+    assert settings.scratch_base() == "/srv/speech/scratch"
 
 
 def test_the_old_directory_variables_are_not_read(clean_env: pytest.MonkeyPatch) -> None:

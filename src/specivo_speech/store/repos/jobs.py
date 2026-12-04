@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from sqlalchemy import Connection, Select, case, func, insert, literal_column, select, union_all, update
@@ -619,11 +619,36 @@ def expired_leases(conn: Connection, limit: int = 100) -> list[ExpiredLease]:
     return all_rows(conn, stmt, ExpiredLease)
 
 
+@dataclass(frozen=True)
+class PoolLoad:
+    """One pool's open jobs over every tenant (the operator's status)."""
+
+    queued: int = 0
+    running: int = 0
+    expired_leases: int = 0  # running, lease run out, not yet recovered by the sweep
+
+
 @cross_tenant
-def count_by_status(conn: Connection) -> dict[str, int]:
-    """Jobs of all tenants by status (admin status)."""
-    rows = conn.execute(select(jobs.c.status, func.count()).group_by(jobs.c.status)).all()
-    return {status: count for status, count in rows}
+def load_by_pool(conn: Connection) -> dict[str, PoolLoad]:
+    """Queued and running jobs of every tenant by pool. Reads only open jobs, through
+    ``ix_jobs_claim`` (queued) and ``ix_jobs_running`` (running), never finished ones."""
+    # One statement, so one snapshot: a job claimed meanwhile is never counted twice or
+    # not at all. Each branch keeps its own partial index.
+    expired = func.count().filter(jobs.c.lease_expires_at < utcnow())
+    queued = select(_QUEUED.label("status"), jobs.c.pool, func.count(), literal_column("0"))
+    running = select(_RUNNING.label("status"), jobs.c.pool, func.count(), expired)
+    stmt = union_all(
+        queued.where(jobs.c.status == _QUEUED).group_by(jobs.c.pool),
+        running.where(jobs.c.status == _RUNNING).group_by(jobs.c.pool),
+    )
+    load: dict[str, PoolLoad] = {}
+    for status, pool, count, lost in conn.execute(stmt):
+        now = load.get(pool, PoolLoad())
+        if status == "queued":
+            load[pool] = replace(now, queued=count)
+        else:
+            load[pool] = replace(now, running=count, expired_leases=lost)
+    return load
 
 
 @tenant_scoped

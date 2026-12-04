@@ -164,6 +164,15 @@ class WorkerRow:
     started_at: datetime
     heartbeat_at: datetime
 
+    @property
+    def pools(self) -> list[str]:
+        return pool_names(self.pool)
+
+
+def pool_names(pool: str | None) -> list[str]:
+    """A worker's pools, stored comma-separated in the order it claims them."""
+    return list(dict.fromkeys(p for p in (pool or "").split(",") if p))
+
 
 @dataclass(frozen=True, slots=True)
 class BlobRef:

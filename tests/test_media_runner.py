@@ -35,7 +35,7 @@ from tests import media_samples
 SRC = Path(__file__).resolve().parents[1] / "src" / "specivo_speech"
 MEDIA = SRC / "media"
 # Modules that may start a process for something other than ffmpeg/ffprobe.
-OTHER_PROCESSES = {SRC / "api" / "v1" / "services" / "status.py": "nvidia-smi for the operator status"}
+OTHER_PROCESSES: dict[Path, str] = {}
 
 _SPAWNING_CALLS = {
     ("os", "system"),

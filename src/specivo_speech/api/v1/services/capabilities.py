@@ -36,6 +36,7 @@ from specivo_speech.core.settings import Settings
 from specivo_speech.pipeline.planner import Available
 from specivo_speech.registry import catalogue as cat
 from specivo_speech.registry.catalogue import TIERS, ModelEntry
+from specivo_speech.store import rows
 from specivo_speech.store.repos import workers
 from specivo_speech.transcript import v1 as transcript_v1
 
@@ -58,7 +59,7 @@ class Snapshot:
 
 
 def _pools_of(pool: str) -> list[str]:
-    return [p for p in pool.split(",") if p and p != pool_names.MEDIA]
+    return [p for p in rows.pool_names(pool) if p != pool_names.MEDIA]
 
 
 def _common(lists: list[list[str]]) -> set[str]:
