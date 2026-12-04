@@ -99,7 +99,7 @@ def test_unaligned_words_are_left_out_and_a_segment_without_any_failed() -> None
 
 def test_gigaam_times_words_natively_without_an_alignment_stage() -> None:
     doc = _doc(
-        _raw(_seg(0.0, 1.0, "privet", words=[{"w": "privet", "start": 0.1, "end": 0.9, "conf": 0.8}]), language="ru"),
+        _raw(_seg(0.0, 1.0, "hello", words=[{"w": "hello", "start": 0.1, "end": 0.9, "conf": 0.8}]), language="ru"),
         engine="gigaam",
         model_id="gigaam-v4-ctc",
         diarization="off",
@@ -144,6 +144,16 @@ def test_diarization_off_lists_no_speakers() -> None:
     doc = _doc(_raw(_seg(0.0, 1.0, "One.")), diarization="off", diarize_method="none")
     assert doc.speakers == [] and doc.segments[0].speaker is None
     assert (doc.stages[-1].status, doc.stages[-1].reason) == ("skipped", "not_requested")
+
+
+def test_engine_labels_without_a_diarization_are_dropped() -> None:
+    doc = _doc(_raw(_seg(0.0, 1.0, "One.", "SPEAKER_00")), diarization="off", diarize_method="none")
+    assert doc.speakers == [] and doc.segments[0].speaker is None
+
+
+def test_segment_ids_follow_time() -> None:
+    doc = _doc(_raw(_seg(5.0, 6.0, "Later."), _seg(0.0, 1.0, "First."), _seg(2.0, 3.0, "Then.")))
+    assert [(s.id, s.text) for s in doc.segments] == [(0, "First."), (1, "Then."), (2, "Later.")]
 
 
 def test_languages_and_stats() -> None:

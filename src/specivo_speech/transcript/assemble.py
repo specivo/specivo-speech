@@ -61,7 +61,10 @@ def assemble(raw: Mapping[str, Any], run: Run) -> dict[str, Any]:
     ``{"result": {"segments": [...]}, "detected_language": ...}``."""
     language = _language(raw.get("detected_language"))
     engine_segments = [s for s in (raw.get("result") or {}).get("segments") or [] if isinstance(s, Mapping)]
-    speaker_ids = _speaker_ids(engine_segments)
+    # Segment ids follow time: an engine that returns segments out of order (stable sort).
+    engine_segments.sort(key=lambda s: _seconds(s.get("start")))
+    # Speaker labels only from a diarization that ran (an engine may label on its own).
+    speaker_ids = _speaker_ids(engine_segments) if run.diarize_method != "none" else {}
     context = _Context(run, language, speaker_ids)
     segments = [_segment(i, seg, context) for i, seg in enumerate(engine_segments)]
     document = v1.Transcript(
@@ -87,6 +90,10 @@ def assemble(raw: Mapping[str, Any], run: Run) -> dict[str, Any]:
     return document.model_dump(mode="json")
 
 
+def _seconds(value: object) -> float:
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
 def _language(detected: object) -> str | None:
     return detected if isinstance(detected, str) and detected and detected != "auto" else None
 
@@ -94,7 +101,7 @@ def _language(detected: object) -> str | None:
 def _speaker_ids(segments: Iterable[Mapping[str, Any]]) -> dict[str, str]:
     """Engine labels (``SPEAKER_00``) to ``S1``, ``S2``, ... in order of first speech."""
     ids: dict[str, str] = {}
-    for seg in sorted(segments, key=lambda s: s.get("start") or 0.0):
+    for seg in segments:
         label = seg.get("speaker")
         if isinstance(label, str) and label and label not in ids:
             ids[label] = f"S{len(ids) + 1}"
