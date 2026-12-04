@@ -1,10 +1,12 @@
 """Split audio longer than one model call into windows cut at pauses.
 
-GigaAM's short-form path takes about 25 s per call. A longer phrase is cut into
-windows of at most ``window_secs`` and of about equal length; each cut goes to the
-quietest point near its aim, so it falls into a pause between words rather than
-through one. No voice-activity model: plain frame energy, smoothed over a
-short span so a stop consonant inside a word does not look like a pause.
+Used by the chunk planner (``pipeline.chunking``) for a stretch of speech longer than the
+recogniser's chunk limit with no pause in it, and by the realtime path for a phrase
+longer than one model window. The audio is cut into windows of at most
+``window_secs`` and of about equal length; each cut goes to the quietest point near its
+aim, so it falls into a pause between words rather than through one. No voice-activity
+model: plain frame energy, smoothed over a short span so a stop consonant inside a word
+does not look like a pause.
 
 Pure numpy, no model: tested on synthetic audio.
 """

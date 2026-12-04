@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from httpx import AsyncClient
 from sqlalchemy import select, update
 
 from specivo_speech.core.ids import id_time
+from specivo_speech.registry import model_registry as reg
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.tables import files, job_events, jobs, outbox_events, transcripts
@@ -132,13 +134,22 @@ class TestCreateRefused:
         [
             ({"models": {"recognition": "whisper-tiny-unknown"}}, "model_unavailable"),
             ({"models": {"recognition": "gigaam-v4-ctc"}, "language": "th"}, "unsupported_language"),
-            ({"models": {"recognition": "gigaam-v4-ctc"}, "diarization": "required"}, "diarization_unavailable"),
         ],
     )
     async def test_what_cannot_run_is_422(self, client: AsyncClient, options: dict, code: str) -> None:
         file = await upload(client)
         assert error(await transcribe(client, file["id"], **options), 422)["code"] == code
         assert _rows(jobs) == []
+
+    async def test_required_diarization_on_a_model_without_it_is_422(self, client: AsyncClient, monkeypatch) -> None:
+        """Every registered model allows pyannote today; a model that does not is refused."""
+        without = [replace(s, diarization=("none",)) for s in reg.enabled_models(None)]
+        monkeypatch.setattr(reg, "enabled_models", lambda enabled_ids: without)
+        file = await upload(client)
+        found = error(
+            await transcribe(client, file["id"], models={"recognition": "whisper-small"}, diarization="required"), 422
+        )
+        assert found["code"] == "diarization_unavailable" and _rows(jobs) == []
 
     async def test_a_model_that_is_not_enabled(self, client: AsyncClient, test_settings, monkeypatch) -> None:
         monkeypatch.setattr(test_settings, "enabled_models", "whisper-large-v3")

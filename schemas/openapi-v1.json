@@ -4710,6 +4710,7 @@
             "x-known-values": [
               "word_timings_unavailable",
               "diarization_unavailable",
+              "alignment_unavailable",
               "alignment_failed",
               "diarization_failed",
               "punctuation_failed"

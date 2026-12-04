@@ -113,7 +113,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         "GigaAM v4 CTC (Russian)",
         ("ru",),
         "ru",
-        ("none",),
+        ("pyannote", "none"),
         weights="v4_ctc",
         raw_text=True,
         cpu_feasible=True,

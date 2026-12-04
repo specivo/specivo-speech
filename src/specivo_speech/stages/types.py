@@ -161,8 +161,14 @@ class Turn:
 
 @dataclass(frozen=True, slots=True)
 class VadOptions:
+    """``threshold``: the speech probability (0 to 1) a frame needs. Speech shorter than
+    ``min_speech_ms`` is dropped; a pause shorter than ``min_silence_ms`` does not end a
+    region; each region is widened by ``speech_pad_ms`` on both sides (within the audio)."""
+
     min_speech_ms: int = 250
     min_silence_ms: int = 500
+    threshold: float = 0.5
+    speech_pad_ms: int = 400
 
 
 @dataclass(frozen=True, slots=True)

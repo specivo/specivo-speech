@@ -1,24 +1,26 @@
-"""The pipeline's outcome in the shape today's ``transcript.assemble`` reads.
+"""The assembled segments in the shape today's ``transcript.assemble`` reads.
 
-``assemble`` was written for an engine's raw result (seconds, dicts). Until it is
-rewritten on the stage types, this turns the segments back into that shape: times in
-seconds that round back to the same milliseconds, ``words`` None or a list as the stage
-gave them, the speaker label as the recogniser set it, and the language of the first
-chunk that has one (``auto`` when none has).
+``transcript.assemble`` was written for an engine's raw result (seconds, dicts). Until
+it is rewritten on the stage types (the transcript package), this turns the assembled
+segments back into that shape: times in seconds that round back to the same
+milliseconds, ``words`` None or a list as the stages gave them, the speaker as
+``assemble`` set it (``S1``, ``S2``, ...), and the language of the first recognised chunk
+that has one (``auto`` when none has).
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from specivo_speech.pipeline.state import PipelineState
 from specivo_speech.stages.types import RecSegment
 
 
-def engine_raw(state: PipelineState) -> dict[str, Any]:
+def engine_raw(state: PipelineState, segments: Sequence[RecSegment]) -> dict[str, Any]:
     language = next((c.language for c in state.recognized or () if c.language), None)
     return {
-        "result": {"segments": [_segment(s) for s in state.segments or ()]},
+        "result": {"segments": [_segment(s) for s in segments]},
         "detected_language": language or "auto",
     }
 

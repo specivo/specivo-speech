@@ -89,6 +89,7 @@ STAGE_REASONS = ("in_recognition", "not_requested", "not_needed", "unavailable",
 WARNING_CODES = (
     "word_timings_unavailable",
     "diarization_unavailable",
+    "alignment_unavailable",
     "alignment_failed",
     "diarization_failed",
     "punctuation_failed",

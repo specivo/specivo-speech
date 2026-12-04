@@ -10,8 +10,7 @@ import pytest
 import soundfile
 
 from specivo_speech.core.errors import UnsupportedInput
-from specivo_speech.engines import gigaam_engine, recognition_audio
-from specivo_speech.engines.whisperx_script import load_audio_16k
+from specivo_speech.engines import recognition_audio
 
 
 def _write(path: Path, rate: int = 16000, channels: int = 1, fmt: str = "FLAC", subtype: str = "PCM_16") -> Path:
@@ -23,8 +22,9 @@ def _write(path: Path, rate: int = 16000, channels: int = 1, fmt: str = "FLAC", 
 def test_recognition_audio_passes(tmp_path: Path) -> None:
     good = _write(tmp_path / "good.flac")
     recognition_audio.require(good)
-    assert len(load_audio_16k(good, recognition_only=True)) == 1600  # ty: ignore[invalid-argument-type]
-    gigaam_engine._to_wav(good, tmp_path / "out.wav")
+    assert len(recognition_audio.read_pcm(good)) == 1600
+    assert len(recognition_audio.read_pcm(good, 20, 50)) == 480  # 20 to 50 ms
+    assert recognition_audio.duration_ms(good) == 100
 
 
 @pytest.mark.parametrize(
@@ -43,10 +43,7 @@ def test_anything_else_is_refused_before_it_is_decoded(tmp_path: Path, name: str
     with pytest.raises(UnsupportedInput):
         recognition_audio.require(other)
     with pytest.raises(UnsupportedInput):
-        load_audio_16k(other, recognition_only=True)
-    with pytest.raises(UnsupportedInput):
-        gigaam_engine._to_wav(other, tmp_path / "out.wav")
-    assert not (tmp_path / "out.wav").exists()
+        recognition_audio.read_pcm(other)
 
 
 def test_a_file_that_is_no_audio_is_refused(tmp_path: Path) -> None:

@@ -1,17 +1,18 @@
-"""Engine adapter interface: load a model, transcribe, free memory."""
+"""Giving model memory back after an adapter unloads its model."""
 
 from __future__ import annotations
 
 import logging
-from pathlib import Path
+from collections.abc import Generator
+from contextlib import contextmanager
 
-from specivo_speech.registry.model_registry import ModelSpec
+from specivo_speech.stages.errors import ResourceExhausted
 
 log = logging.getLogger("daemon.engines")
 
 
-def _free_memory() -> None:
-    """Best-effort GPU/MPS memory release after unloading a model."""
+def free_device_memory() -> None:
+    """Best-effort GPU/MPS cache release after a model was dropped."""
     try:
         import gc
 
@@ -48,14 +49,19 @@ def trim_process_memory() -> None:
         log.debug("malloc_trim unavailable: %s", exc)
 
 
-class Engine:
-    def load(
-        self, spec: ModelSpec, device: str, compute_type: str, hf_token: str | None, diarize_device: str | None = None
-    ) -> None:
-        raise NotImplementedError
+def is_out_of_memory(exc: BaseException) -> bool:
+    """A library's "out of memory" error (torch and CTranslate2 raise RuntimeError)."""
+    return "out of memory" in str(exc).lower()
 
-    def unload(self) -> None:
-        raise NotImplementedError
 
-    def transcribe(self, filepath: Path, language: str, diarize_method: str) -> dict:
-        raise NotImplementedError
+@contextmanager
+def out_of_memory_as_exhausted(what: str) -> Generator[None]:
+    """Turn a library's out-of-memory error inside the block into ``ResourceExhausted``
+    (retried in place with a smaller batch, or on another device); any other error
+    passes through."""
+    try:
+        yield
+    except RuntimeError as exc:
+        if is_out_of_memory(exc):
+            raise ResourceExhausted(f"out of device memory while {what}") from exc
+        raise

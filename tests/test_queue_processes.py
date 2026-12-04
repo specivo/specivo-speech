@@ -157,9 +157,12 @@ def test_a_killed_worker_does_not_fail_the_job(north: Tenant, daemons: Daemons) 
     assert (job.attempts, job.lease_losses, job.handbacks, job.error) == (0, 1, 0, None)
     assert _kinds(north, job_id) == [
         "claimed",
-        "stage_started",
+        "stage_started",  # vad
+        "stage_finished",
+        "stage_started",  # recognition
         "lease_lost",
         "claimed",
+        "stage_restored",  # vad, from its checkpoint
         "stage_started",
         "stage_finished",
         "succeeded",

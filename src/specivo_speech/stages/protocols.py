@@ -17,9 +17,9 @@ Rules for adapters (see the pipeline design page):
 - never read or write the database, never download anything, never log text;
 - yield, return or raise only the types and errors of ``stages``.
 
-Model memory (``load``, ``unload``) is the ``Loadable`` protocol: in this release the
-model manager still loads whole engines, so a stage adapter is not required to be
-``Loadable`` yet.
+Model memory (``load``, ``unload``) is the ``Loadable`` protocol. Every adapter of
+``engines`` is ``Loadable``; the model host (``engines.host``) loads them, and the model
+pool (budgets, eviction) takes that over later.
 """
 
 from __future__ import annotations
@@ -86,9 +86,11 @@ class Adapter(Protocol):
 
 @runtime_checkable
 class Loadable(Protocol):
-    """An adapter whose model the model pool loads and unloads."""
+    """An adapter whose model the model pool loads and unloads. ``model`` is the
+    recogniser's registry entry; None for a model that has no entry yet (voice activity,
+    alignment, diarization, until the catalogue lists them)."""
 
-    def load(self, model: ModelEntry, device: str, compute_type: str) -> None: ...
+    def load(self, model: ModelEntry | None, device: str, compute_type: str) -> None: ...
 
     def unload(self) -> None: ...
 

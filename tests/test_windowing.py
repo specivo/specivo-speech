@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from specivo_speech.core.settings import RealtimeSettings
-from specivo_speech.realtime import windowing
+from specivo_speech.pipeline import windowing
 from specivo_speech.realtime.service import (
     Recognition,
     RecognizeService,
