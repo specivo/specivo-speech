@@ -296,7 +296,11 @@ def test_a_process_a_tool_leaves_behind_is_killed_and_the_checked_copy_is_stored
     tools = tmp_path / "tools"
     tools.mkdir()
     fake = tools / "ffmpeg"
-    fake.write_text(_FAKE_FFMPEG.format(python=PYTHON, how=how, ffmpeg=real))
+    # The escapee runs inside the runner's real sandbox, which executes only from the system
+    # directories: a Python outside them (uv, pyenv) would never start, leave nothing behind,
+    # and the sweep below would have nothing to kill. The system one, where there is one.
+    escapee_python = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else PYTHON
+    fake.write_text(_FAKE_FFMPEG.format(python=escapee_python, how=how, ffmpeg=real))
     fake.chmod(0o755)
     os.symlink(shutil.which("ffprobe") or "", tools / "ffprobe")
     if shutil.which("ffmpeg", path=str(tools)) != str(fake):
