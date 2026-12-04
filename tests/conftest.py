@@ -254,7 +254,11 @@ def test_settings(tmp_path: Path) -> Settings:
 @pytest_asyncio.fixture
 async def client(north: Tenant, south: Tenant, test_settings: Settings) -> AsyncGenerator[AsyncClient]:
     """HTTP client; ``auth_headers()`` is an admin key of ``north``, ``other_headers()`` of
-    ``south``, ``operator_headers()`` the operator's key."""
+    ``south``, ``operator_headers()`` the operator's key. One live inference worker has
+    ``helpers.TEST_MODELS`` installed (submissions are planned against it)."""
+    from tests import helpers
+
+    helpers.register_inference_worker()
     store_key(north, TEST_API_KEY, ["admin"])
     store_key(south, OTHER_API_KEY, ["admin"])
     store_key(north, OPERATOR_API_KEY, [keys.OPERATOR], name="operator")

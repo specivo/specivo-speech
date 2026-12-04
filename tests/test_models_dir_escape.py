@@ -1,7 +1,8 @@
-"""Nothing escapes the models directory: with HOME and the XDG directories on a read-only
-directory and MODELS_DIR on a writable one, loading each stage adapter (its downloads
-faked at the network step, tests/models_escape_probe.py) writes only under MODELS_DIR,
-and every library cache resolves there."""
+"""Nothing escapes the models directory, and workers never download: with HOME and the
+XDG directories on a read-only directory and MODELS_DIR on a writable one, loading each
+stage adapter from its installed directory (downloads faked at the network step,
+tests/models_escape_probe.py) fetches nothing and writes nothing outside MODELS_DIR, and
+every library cache resolves there."""
 
 from __future__ import annotations
 
@@ -80,30 +81,17 @@ def probe_run(tmp_path_factory):
     return home, models, json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-def test_every_adapter_writes_only_under_models_dir(probe_run):
+def test_no_adapter_downloads_and_nothing_is_written_outside(probe_run):
     home, models, report = probe_run
     assert _files(home) == []
     outcomes = report["outcomes"]
     assert outcomes["silero"] == "loaded"  # the ONNX file in the wheel: no download
-    assert outcomes["punkt"] == "loaded"  # the fake download returns as NLTK's does
-    for name in ("whisper", "gigaam", "punkt", "aligner-en", "aligner-th", "pyannote"):
-        assert report["written"].get(name), f"{name} downloaded nothing: {outcomes[name]}"
-        assert "PermissionError" not in outcomes[name], outcomes[name]
+    assert outcomes["punkt"] == "loaded"  # the install's download, faked, returns as NLTK's does
+    assert set(report["written"]) == {"punkt"}, f"a worker's load downloaded: {report['written']}"
+    for name in ("whisper", "gigaam", "aligner-en", "aligner-th", "pyannote"):
+        assert outcomes[name] != "fetched" and "PermissionError" not in outcomes[name], outcomes[name]
     written = [Path(p) for paths in report["written"].values() for p in paths]
-    assert all(p.is_relative_to(models) for p in written), written
-    assert set(written) == set(_files(models))  # a library may ask for one file twice
-
-
-def test_each_library_writes_into_its_own_cache(probe_run):
-    _, models, report = probe_run
-    first = {name: Path(paths[0]) for name, paths in report["written"].items()}
-    hub = models / "huggingface" / "hub"
-    assert first["whisper"].is_relative_to(hub / "models--Systran--faster-whisper-base")
-    assert first["aligner-th"].is_relative_to(hub)
-    assert first["pyannote"].is_relative_to(hub / "models--pyannote--speaker-diarization-community-1")
-    assert first["aligner-en"].is_relative_to(models / "torch" / "hub" / "checkpoints")
-    assert first["gigaam"] == models / "gigaam" / "v4_ctc.ckpt"
-    assert first["punkt"].is_relative_to(models / "nltk_data" / "tokenizers" / "punkt_tab")
+    assert all(p.is_relative_to(models / "nltk_data" / "tokenizers" / "punkt_tab") for p in written), written
 
 
 def test_every_cache_variable_resolves_under_models_dir(probe_run):

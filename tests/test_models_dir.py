@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -15,17 +16,16 @@ import pytest
 from specivo_speech.cli import main as cli
 from specivo_speech.core import models_dir as md
 from specivo_speech.core.settings import EngineSettings, default_models_dir
-from specivo_speech.registry import model_registry as reg
+from specivo_speech.registry import catalogue
+from specivo_speech.registry.catalogue import ModelEntry
 
 needs_permissions = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores directory permissions"
 )
 
 
-def _spec(model_id: str) -> reg.ModelSpec:
-    spec = reg.get(model_id)
-    assert spec is not None
-    return spec
+def _spec(model_id: str) -> ModelEntry:
+    return catalogue.cached().require(model_id)
 
 
 def _settings(tmp_path: Path, read_only: bool = False, name: str = "models") -> EngineSettings:
@@ -74,7 +74,7 @@ def test_empty_models_dir_means_the_default(environ, monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     environ.setenv("MODELS_DIR", "")
     assert EngineSettings().models_dir == default_models_dir()
-    assert EngineSettings().models_read_only is False
+    assert EngineSettings().models_read_only is True, "workers only read the directory by default"
 
 
 def test_models_dir_expands_the_home_directory(environ, monkeypatch, tmp_path):
@@ -100,7 +100,6 @@ def test_every_cache_variable_points_under_the_directory(tmp_path):
     assert all(Path(v).is_relative_to(tmp_path) for v in env.values())
     assert env["HF_HUB_CACHE"] == str(tmp_path / "huggingface" / "hub")
     assert env["TORCH_HOME"] == str(tmp_path / "torch")
-    assert md.gigaam_dir(tmp_path) == tmp_path / "gigaam"
 
 
 def test_read_only_turns_the_hub_offline(tmp_path):
@@ -153,7 +152,7 @@ def test_unwritable_directory_stops_with_the_fix(environ, tmp_path, locked):
     assert "not writable" in message
     assert "chown -R 10005:10005" in message
     assert "user:" in message
-    assert "fetch-models" in message and "MODELS_READ_ONLY=true" in message
+    assert "models install" in message and "MODELS_READ_ONLY=true" in message
     assert "HF_HOME" not in os.environ  # nothing set before the check passed
 
 
@@ -166,7 +165,7 @@ def test_unwritable_cache_subdirectory_stops_too(environ, tmp_path, locked):
 
 @needs_permissions
 def test_read_only_mode_accepts_a_read_only_directory(environ, tmp_path, locked):
-    (tmp_path / "models" / "gigaam").mkdir(parents=True)
+    (tmp_path / "models" / "whisper-small").mkdir(parents=True)
     locked(tmp_path / "models")
     root = md.prepare(_settings(tmp_path, read_only=True))
     assert root == tmp_path / "models"
@@ -181,12 +180,12 @@ def test_read_only_mode_refuses_an_unreadable_directory(environ, tmp_path, locke
 
 
 def test_read_only_mode_refuses_a_missing_directory(environ, tmp_path):
-    with pytest.raises(md.ModelsDirError, match="does not exist.*fetch-models"):
+    with pytest.raises(md.ModelsDirError, match="does not exist.*models install"):
         md.prepare(_settings(tmp_path, read_only=True))
 
 
 @needs_permissions
-def test_fetch_needs_write_access_even_in_read_only_mode(environ, tmp_path, locked):
+def test_install_needs_write_access_even_in_read_only_mode(environ, tmp_path, locked):
     locked(tmp_path / "models")
     with pytest.raises(md.ModelsDirError, match="not writable"):
         md.prepare(_settings(tmp_path, read_only=True), writable=True)
@@ -194,7 +193,7 @@ def test_fetch_needs_write_access_even_in_read_only_mode(environ, tmp_path, lock
 
 @needs_permissions
 def test_realtime_command_exits_with_the_fix(environ, tmp_path, locked, capsys):
-    locked(tmp_path / "models")
+    locked(tmp_path / "models", 0)  # the worker only reads it: unreadable stops it
     environ.setenv("MODELS_DIR", str(tmp_path / "models"))
     import specivo_speech.realtime.__main__ as realtime_main
 
@@ -215,57 +214,33 @@ def test_loading_turns_a_missing_file_into_not_installed(tmp_path):
     with pytest.raises(md.ModelNotInstalled) as caught, loading:
         raise FileNotFoundError("not in the cache")
     message = str(caught.value)
-    assert "MODELS_READ_ONLY=true" in message
-    assert "specivo-speech fetch-models whisper-base" in message
+    assert "workers never download" in message
+    assert "specivo-speech models install whisper-base" in message
     assert isinstance(caught.value.__cause__, FileNotFoundError)
 
 
-def test_loading_leaves_errors_alone_when_writable(tmp_path):
-    with pytest.raises(FileNotFoundError), md.loading("x", "x", _settings(tmp_path)):
-        raise FileNotFoundError("network")
+def test_loading_turns_a_missing_file_into_not_installed_when_writable_too(tmp_path):
+    with pytest.raises(md.ModelNotInstalled, match="models verify"), md.loading("x", "x", _settings(tmp_path)):
+        raise FileNotFoundError("not there")
 
 
-def test_kinds_fetch_models_cannot_fetch_get_another_hint():
-    assert "MODELS_READ_ONLY=false" in md.fetch_hint(None)
-    assert "does not fetch this kind" in md.fetch_hint(None)
-
-
-def test_gigaam_checkpoint_is_under_models_dir(environ, tmp_path):
-    from specivo_speech.engines.gigaam_asr import checkpoint_dir
-
-    spec = _spec("gigaam-v4-ctc")
-    assert checkpoint_dir(spec, _settings(tmp_path)) == str(tmp_path / "models" / "gigaam")
-
-
-def test_read_only_gigaam_without_its_checkpoint_names_fetch_models(tmp_path):
+def test_a_model_without_a_manifest_is_not_installed(tmp_path):
     from specivo_speech.engines.gigaam_asr import checkpoint_dir
 
     spec = _spec("gigaam-v4-ctc")
     settings = _settings(tmp_path, read_only=True)
-    with pytest.raises(md.ModelNotInstalled, match="fetch-models gigaam-v4-ctc"):
+    with pytest.raises(md.ModelNotInstalled, match="models install gigaam-v4-ctc"):
         checkpoint_dir(spec, settings)
-    (tmp_path / "models" / "gigaam").mkdir(parents=True)
-    (tmp_path / "models" / "gigaam" / "v4_ctc.ckpt").write_bytes(b"weights")
-    assert checkpoint_dir(spec, settings) == str(tmp_path / "models" / "gigaam")
-
-
-class _FakeAlignment(types.ModuleType):
-    DEFAULT_ALIGN_MODELS_TORCH: dict[str, str]
-    DEFAULT_ALIGN_MODELS_HF: dict[str, str]
 
 
 class _FakeWhisperx(types.ModuleType):
     load_align_model: Callable[..., Any]
-    alignment: types.ModuleType
 
 
 @pytest.fixture
 def fake_whisperx(monkeypatch):
     """A stand-in for whisperx's aligner loader: fails like a model missing from the cache."""
     calls: list[dict] = []
-    alignment = _FakeAlignment("whisperx.alignment")
-    alignment.DEFAULT_ALIGN_MODELS_TORCH = {"en": "WAV2VEC2_ASR_BASE_960H"}
-    alignment.DEFAULT_ALIGN_MODELS_HF = {}
     pkg = _FakeWhisperx("whisperx")
 
     def load_align_model(**kwargs):
@@ -273,35 +248,47 @@ def fake_whisperx(monkeypatch):
         raise ValueError("could not be found")
 
     pkg.load_align_model = load_align_model
-    pkg.alignment = alignment
     monkeypatch.setitem(sys.modules, "whisperx", pkg)
-    monkeypatch.setitem(sys.modules, "whisperx.alignment", alignment)
     monkeypatch.setattr(md, "ensure_punkt", lambda settings: "present")  # covered below
     return calls
 
 
-def test_read_only_aligner_missing_from_the_cache_is_not_installed(environ, fake_whisperx, tmp_path):
+def _installed_here(entry: ModelEntry, root: Path) -> None:
+    """A manifest that says ``entry`` is installed (the files are not needed to load a fake)."""
+    from specivo_speech.registry import installed
+
+    target = root / entry.id
+    target.mkdir(parents=True)
+    manifest = {"manifest_version": 1, "id": entry.id, "source_files": installed.pins(entry), "files": []}
+    (target / installed.MANIFEST).write_text(json.dumps(manifest))
+
+
+def test_an_aligner_that_is_not_installed_names_the_install_command(environ, fake_whisperx, tmp_path):
     from specivo_speech.engines import align
 
     environ.setenv("MODELS_DIR", str(tmp_path))
-    environ.setenv("MODELS_READ_ONLY", "true")
-    with pytest.raises(md.ModelNotInstalled, match="aligner airesearch/wav2vec2-large-xlsr-53-th"):
-        align._load_backend("th", "cpu")
-    assert fake_whisperx[0]["model_cache_only"] is True
+    with pytest.raises(md.ModelNotInstalled, match="models install wav2vec2-large-xlsr-53-th"):
+        align._load_backend(_spec("wav2vec2-large-xlsr-53-th"), "th", "cpu")
+    assert fake_whisperx == []
 
 
-def test_writable_aligner_failure_stays_alignment_unavailable(environ, fake_whisperx, tmp_path):
+def test_an_installed_aligner_loads_from_its_directory_only(environ, fake_whisperx, tmp_path):
     from specivo_speech.engines import align
     from specivo_speech.stages.errors import PermanentStageError
 
     environ.setenv("MODELS_DIR", str(tmp_path))
+    hub_model, torch_bundle = _spec("wav2vec2-large-xlsr-53-th"), _spec("wav2vec2-base-960h-en")
+    _installed_here(hub_model, tmp_path)
+    _installed_here(torch_bundle, tmp_path)
     with pytest.raises(PermanentStageError) as caught:
-        align._load_backend("en", "cpu")
+        align._load_backend(hub_model, "th", "cpu")
     assert caught.value.code == "alignment_unavailable"
-    assert fake_whisperx[0]["model_cache_only"] is False
     with pytest.raises(PermanentStageError):
-        align._load_backend("xx", "cpu")  # no model for the language at all
-    assert len(fake_whisperx) == 1
+        align._load_backend(torch_bundle, "en", "cpu")
+    first, second = fake_whisperx
+    assert (first["model_name"], first["model_dir"]) == (str(tmp_path / hub_model.id), None)
+    assert (second["model_name"], second["model_dir"]) == ("WAV2VEC2_ASR_BASE_960H", str(tmp_path / torch_bundle.id))
+    assert first["model_cache_only"] is True and second["model_cache_only"] is True
 
 
 # -- NLTK's sentence splitter ------------------------------------------------
@@ -324,15 +311,15 @@ def nltk_downloads(monkeypatch):
 
 def test_punkt_is_downloaded_under_models_dir_once(nltk_downloads, tmp_path):
     settings = _settings(tmp_path)
-    assert md.ensure_punkt(settings) == "downloaded"
+    assert md.ensure_punkt(settings, download=True) == "downloaded"
     assert nltk_downloads == [("punkt_tab", str(tmp_path / "models" / "nltk_data"))]
     assert md.ensure_punkt(settings) == "present"
     assert len(nltk_downloads) == 1
 
 
-def test_punkt_missing_from_a_read_only_directory_names_fetch_models(nltk_downloads, tmp_path):
-    with pytest.raises(md.ModelNotInstalled, match="punkt_tab.*fetch-models"):
-        md.ensure_punkt(_settings(tmp_path, read_only=True))
+def test_a_worker_never_downloads_punkt(nltk_downloads, tmp_path):
+    with pytest.raises(md.ModelNotInstalled, match="punkt_tab.*models install"):
+        md.ensure_punkt(_settings(tmp_path))
     assert nltk_downloads == []
 
 
@@ -341,4 +328,4 @@ def test_a_failed_punkt_download_is_an_os_error(monkeypatch, tmp_path):
 
     monkeypatch.setattr(nltk, "download", lambda *a, **k: False)
     with pytest.raises(OSError, match="punkt_tab"):
-        md.ensure_punkt(_settings(tmp_path))
+        md.ensure_punkt(_settings(tmp_path), download=True)

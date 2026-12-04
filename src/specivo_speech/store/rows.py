@@ -102,6 +102,7 @@ class JobRow:
     pool: str
     priority: int
     request: dict[str, Any]
+    plan: dict[str, Any] | None
     stages: list[dict[str, Any]] | None
     progress: float | None
     primary_model_id: str | None
@@ -155,7 +156,9 @@ class WorkerRow:
     pool: str | None
     host: str
     version: str
+    devices: list[dict[str, Any]]
     models: list[str]
+    installed: list[str]
     state: str
     current_job_id: uuid.UUID | None
     started_at: datetime

@@ -28,7 +28,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from specivo_speech.registry.model_registry import ModelSpec
+from specivo_speech.registry.catalogue import ModelEntry
 from specivo_speech.stages.types import (
     AdapterInfo,
     AudioRef,
@@ -44,9 +44,7 @@ from specivo_speech.stages.types import (
     VadOptions,
 )
 
-# The catalogue entry a model is loaded from (the code-defined registry until the
-# catalogue exists).
-ModelEntry = ModelSpec
+# ``ModelEntry``: the catalogue entry a model is loaded from (``registry.catalogue``).
 
 
 class StageContext(Protocol):

@@ -1,0 +1,237 @@
+"""``models install`` and ``models verify``: pinned files downloaded (network faked),
+checked by sha256, converted when the catalogue says so, put in place in one move, and
+found again by the workers (``installed.require``)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from specivo_speech.core.models_dir import ModelNotInstalled
+from specivo_speech.registry import catalogue, installed
+from specivo_speech.registry.catalogue import ModelEntry
+from specivo_speech.registry.install import InstallError, InstallOptions, install, verify
+
+REVISION = "0123456789abcdef0123456789abcdef01234567"
+FILES = {"config.json": b'{"tiny": true}', "model.bin": b"tiny weights"}
+
+
+def _pin(path: str, data: bytes, **extra: Any) -> dict[str, Any]:
+    return {"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), **extra}
+
+
+def _entry(files: dict[str, bytes] = FILES, **kw: Any) -> ModelEntry:
+    artifact: dict[str, Any] = {
+        "source": "huggingface",
+        "repo": "example/tiny",
+        "revision": REVISION,
+        "files": [_pin(p, d) for p, d in files.items()],
+    }
+    artifact.update(kw.pop("artifact", {}))
+    values = {
+        "id": "tiny-en",
+        "label": "Tiny",
+        "kind": "recognizer",
+        "adapter": "faster-whisper",
+        "languages": ["en"],
+        "devices": [{"device": "cpu", "compute_types": ["int8"], "memory_mb": 100}],
+        "artifacts": [artifact],
+        **kw,
+    }
+    return ModelEntry.model_validate(values)
+
+
+class Hub:
+    """Serves bytes by URL; records what was asked and with which secret headers."""
+
+    def __init__(self, served: dict[str, bytes]) -> None:
+        self.served = served
+        self.asked: list[tuple[str, dict[str, str]]] = []
+
+    @contextmanager
+    def __call__(self, url: str, secret_headers: dict[str, str]):
+        self.asked.append((url, dict(secret_headers)))
+        if url not in self.served:
+            raise OSError(f"404 {url}")
+        yield io.BytesIO(self.served[url])
+
+
+def _hub(files: dict[str, bytes] = FILES, repo: str = "example/tiny") -> Hub:
+    return Hub({f"https://hub.test/{repo}/resolve/{REVISION}/{p}": d for p, d in files.items()})
+
+
+def _options(hub: Hub, **kw: Any) -> InstallOptions:
+    return InstallOptions(hub_url="https://hub.test", opener=hub, report=lambda _line: None, **kw)
+
+
+def test_install_downloads_checks_and_writes_the_manifest(tmp_path: Path) -> None:
+    entry, hub = _entry(), _hub()
+    assert install(entry, tmp_path, _options(hub)) == "installed"
+    target = tmp_path / "tiny-en"
+    assert (target / "model.bin").read_bytes() == b"tiny weights"
+    manifest = json.loads((target / "installed.json").read_text())
+    assert manifest["revisions"] == [REVISION] and manifest["source_files"] == installed.pins(entry)
+    assert installed.require(entry, tmp_path) == target
+    assert verify(entry, tmp_path) == []
+    assert not (tmp_path / ".staging" / "tiny-en").exists()
+    hub.asked.clear()
+    assert install(entry, tmp_path, _options(hub)) == "present" and hub.asked == []
+
+
+def test_a_download_that_does_not_match_leaves_nothing(tmp_path: Path) -> None:
+    hub = _hub({**FILES, "model.bin": b"tiny weightZ"})
+    with pytest.raises(InstallError, match="the catalogue pins"):
+        install(_entry(), tmp_path, _options(hub))
+    assert not (tmp_path / "tiny-en").exists()
+    assert not list((tmp_path / ".staging").rglob("*.part"))
+    with pytest.raises(ModelNotInstalled, match="models install tiny-en"):
+        installed.require(_entry(), tmp_path)
+
+
+def test_an_interrupted_install_keeps_the_verified_files(tmp_path: Path) -> None:
+    hub = _hub({"config.json": FILES["config.json"]})  # model.bin fails
+    with pytest.raises(InstallError, match="download failed"):
+        install(_entry(), tmp_path, _options(hub))
+    hub = _hub()
+    install(_entry(), tmp_path, _options(hub))
+    assert [url.rsplit("/", 1)[1] for url, _ in hub.asked] == ["model.bin"]
+
+
+def test_verify_finds_a_changed_file_and_force_repairs_it(tmp_path: Path) -> None:
+    entry = _entry()
+    install(entry, tmp_path, _options(_hub()))
+    (tmp_path / "tiny-en" / "model.bin").write_bytes(b"tiny weightZ")  # same size
+    assert verify(entry, tmp_path) == ["model.bin does not match the sha256 in the manifest"]
+    assert install(entry, tmp_path, _options(_hub(), force=True)) == "installed"
+    assert verify(entry, tmp_path) == []
+
+
+def test_a_changed_catalogue_entry_makes_the_install_stale(tmp_path: Path) -> None:
+    install(_entry(), tmp_path, _options(_hub()))
+    newer = _entry({**FILES, "model.bin": b"newer weights"})
+    assert installed.status(newer, tmp_path).state is installed.State.STALE
+    assert "install it again" in verify(newer, tmp_path)[0]
+    assert verify(_entry(id="other-id"), tmp_path)[0].startswith("not installed")
+
+
+def test_a_gated_model_needs_the_terms_and_a_token_sent_only_to_the_hub(tmp_path: Path) -> None:
+    entry = _entry(gated=True, licence={"terms_url": "https://hub.test/example/tiny"})
+    with pytest.raises(InstallError, match="--accept-terms tiny-en"):
+        install(entry, tmp_path, _options(_hub()))
+    with pytest.raises(InstallError, match="set HF_TOKEN"):
+        install(entry, tmp_path, _options(_hub(), accept_terms=frozenset({"tiny-en"})))
+    hub = _hub()
+    install(entry, tmp_path, _options(hub, accept_terms=frozenset({"tiny-en"}), token="hf_test_token"))
+    assert {tuple(h.items()) for _, h in hub.asked} == {(("Authorization", "Bearer hf_test_token"),)}
+    assert "hf_test_token" not in repr(_options(hub, token="hf_test_token"))
+    assert "hf_test_token" not in (tmp_path / "tiny-en" / "installed.json").read_text()
+
+
+def test_a_url_artifact_is_fetched_from_its_urls_without_the_token(tmp_path: Path) -> None:
+    data = b"checkpoint"
+    entry = _entry(
+        artifact={
+            "source": "url",
+            "repo": None,
+            "revision": None,
+            "files": [_pin("v.ckpt", data, url="https://cdn.test/v.ckpt")],
+        }
+    )
+    hub = Hub({"https://cdn.test/v.ckpt": data})
+    install(entry, tmp_path, _options(hub, token="hf_test_token"))
+    assert hub.asked == [("https://cdn.test/v.ckpt", {})]
+
+
+def test_a_conversion_runs_with_the_quantization_of_the_device(tmp_path: Path) -> None:
+    calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def converter(source: Path, target: Path, quantization: str, copy_files: tuple[str, ...]) -> None:
+        assert (source / "model.bin").is_file()
+        target.mkdir(parents=True)
+        (target / "model.bin").write_bytes(b"converted " + quantization.encode())
+        calls.append((quantization, copy_files))
+
+    convert = {"to": "ctranslate2", "quantization": {"cpu": "int8", "cuda": "float16"}, "copy_files": ["config.json"]}
+    entry = _entry(artifact={"convert": convert})
+    install(entry, tmp_path, _options(_hub(), device="cuda", converter=converter))
+    assert calls == [("float16", ("config.json",))]
+    assert (tmp_path / "tiny-en" / "model.bin").read_bytes() == b"converted float16"
+    manifest = json.loads((tmp_path / "tiny-en" / "installed.json").read_text())
+    assert manifest["conversion"] == {"to": "ctranslate2", "quantization": "float16", "device": "cuda"}
+    assert verify(entry, tmp_path) == []
+    with pytest.raises(InstallError, match="no quantization for device mps"):
+        install(entry, tmp_path / "other", _options(_hub(), device="mps", converter=converter))
+
+
+def test_a_failed_conversion_installs_nothing(tmp_path: Path) -> None:
+    def broken(*_: Any) -> None:
+        raise MemoryError("out of memory")
+
+    entry = _entry(artifact={"convert": {"to": "ctranslate2", "quantization": {"cpu": "int8"}}})
+    with pytest.raises(InstallError, match="conversion to CTranslate2 failed"):
+        install(entry, tmp_path, _options(_hub(), converter=broken))
+    assert not (tmp_path / "tiny-en").exists()
+
+
+def test_an_aligner_install_brings_the_sentence_splitter(tmp_path: Path) -> None:
+    fetched: list[int] = []
+    entry = _entry(kind="aligner", adapter="wav2vec2-align", capabilities={})
+    install(entry, tmp_path, _options(_hub(), aligner_support=lambda: fetched.append(1) or "present"))
+    assert fetched == [1]
+
+
+def test_the_voice_activity_model_ships_in_its_package() -> None:
+    silero = catalogue.cached().require("silero-vad-v6")
+    assert installed.bundled(silero)
+    assert install(silero, Path("/nonexistent"), InstallOptions(report=lambda _l: None)) == "bundled"
+    assert verify(silero, Path("/nonexistent")) == []
+
+
+def test_a_tiny_whisper_checkpoint_is_converted_for_real(tmp_path: Path) -> None:
+    """The real CTranslate2 conversion on a randomly initialised Whisper of a few KB."""
+    pytest.importorskip("transformers")
+    ctranslate2 = pytest.importorskip("ctranslate2")
+    from tests.tiny_whisper import write_tiny_whisper
+
+    source = write_tiny_whisper(tmp_path / "hf")
+    files = {p.name: p.read_bytes() for p in sorted(source.iterdir()) if p.is_file()}
+    convert = {"to": "ctranslate2", "quantization": {"cpu": "int8"}, "copy_files": ["tokenizer_config.json"]}
+    entry = _entry(files, artifact={"convert": convert})
+    assert install(entry, tmp_path / "models", _options(_hub(files))) == "installed"
+    target = installed.require(entry, tmp_path / "models")
+    assert {"model.bin", "config.json", "vocabulary.json", "tokenizer_config.json"} <= {
+        p.name for p in target.iterdir()
+    }
+    assert ctranslate2.models.Whisper(str(target), device="cpu").n_mels == 80
+    assert verify(entry, tmp_path / "models") == []
+
+
+# -- the command ---------------------------------------------------------------------
+
+
+def test_the_command_lists_installs_and_verifies(environ, tmp_path: Path, capsys, monkeypatch) -> None:
+    from specivo_speech.cli import models as command
+    from specivo_speech.registry import install as install_module
+
+    environ.setenv("MODELS_DIR", str(tmp_path))
+    assert command.main(["list", "--json", "--kind", "vad"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [(m["id"], m["state"]) for m in listed["models"]] == [("silero-vad-v6", "installed")]
+    assert command.main(["install", "whisper-tiny-unknown"]) == command.EXIT_USAGE
+    assert "unknown model ids" in capsys.readouterr().err
+    assert command.main(["verify"]) == 0
+    assert capsys.readouterr().out == "silero-vad-v6: verified\n", "only the one shipped in its package"
+
+    entry = catalogue.cached().require("whisper-base")
+    files = {f.path: b"x" for f in entry.artifacts[0].files}
+    monkeypatch.setattr(install_module, "urlopen", _hub(files, repo="Systran/faster-whisper-base"))
+    environ.setenv("HF_ENDPOINT", "https://hub.test")
+    assert command.main(["install", "whisper-base", "--device", "cpu"]) == command.EXIT_FAILED
+    assert "whisper-base: FAILED" in capsys.readouterr().err, "the fake bytes do not match the pins"
+    assert not (tmp_path / "whisper-base").exists()

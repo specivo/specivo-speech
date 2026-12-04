@@ -49,7 +49,6 @@ class Daemons:
             "POSTGRES_PASSWORD": "devpassword",
             "POSTGRES_DB": "transcribe",
             "MIGRATE_ON_START": "false",
-            "PRELOAD_MODEL": "false",
             "DEVICE": "cpu",
             "BLOB_LOCAL_DIR": str(self.data / "blobs"),
             "JOB_LEASE_SECS": "4",
@@ -104,7 +103,7 @@ def _submit(tenant: Tenant, data: Path) -> uuid.UUID:
         "transcription": {
             "language": "en",
             "models": {"recognition": "whisper-small"},
-            "word_timings": "preferred",
+            "word_timings": "off",  # recognition is the last stage that runs
             "diarization": {"mode": "off"},
             "retention": {"source": "keep"},
         }
@@ -114,7 +113,11 @@ def _submit(tenant: Tenant, data: Path) -> uuid.UUID:
     helpers.add_recognition_copy(store, tenant.context, file_id)
     with begin() as conn:
         return jobs.create(
-            conn, tenant.context, jobs.NewJob(id=new_id(), request=request, input_file_id=file_id, pool="inference")
+            conn,
+            tenant.context,
+            jobs.NewJob(
+                id=new_id(), request=request, plan=helpers.plan_of(request), input_file_id=file_id, pool="inference"
+            ),
         ).id
 
 
@@ -267,7 +270,7 @@ async def test_a_video_goes_through_a_media_daemon_and_an_inference_daemon(
     assert copy is not None and copy.media is not None and copy.media["audio_streams"][0]["sample_rate"] == 16000
     media_log = (daemons.data / "daemon-0.log").read_text()
     inference_log = (daemons.data / "daemon-1.log").read_text()
-    # the media daemon loads no model; the inference daemon does (the same log line)
-    model_load = re.compile(r"Loading \S+ \(device=|PRELOAD_MODEL=false: the model loads")
+    # the media daemon has no model host; the inference daemon registers what it can load
+    model_load = re.compile(r"Models this worker can load: ")
     assert "prepared" in media_log and model_load.search(media_log) is None
     assert model_load.search(inference_log) is not None

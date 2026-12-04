@@ -1,22 +1,24 @@
 """The models directory: the one place model weights and library caches live.
 
-Every process that loads or fetches models (the batch daemon of the inference pool,
-the realtime worker, ``specivo-speech fetch-models``) calls ``prepare()`` first, before
-any ML library is imported. It
+Every process that loads or installs models (the batch daemon of the inference pool,
+the realtime worker, ``specivo-speech models``) calls ``prepare()`` first, before any ML
+library is imported. It
 
 - points every library cache at ``MODELS_DIR`` by setting the variables the libraries
   read when they are imported (``cache_environment``): Hugging Face (faster-whisper,
   the wav2vec2 aligners of transformers, pyannote), torch hub (the torchaudio
   aligners), NLTK (the sentence splitter WhisperX's alignment uses) and XDG for
-  anything else that follows it. GigaAM ignores the environment; its adapter passes
-  ``gigaam_dir()`` itself;
-- checks that the process may use the directory: writable (models are downloaded on
-  first use), or readable with ``MODELS_READ_ONLY=true``. Otherwise it raises
-  ``ModelsDirError`` with the fix (a container runs as uid 10005).
+  anything else that follows it. The installed models themselves live in
+  ``MODELS_DIR/<id>/`` and are loaded from there by path; the caches only catch what
+  a library would otherwise write elsewhere;
+- checks that the process may use the directory: readable with ``MODELS_READ_ONLY=true``
+  (the default for workers), writable otherwise and always for ``models install``.
+  Otherwise it raises ``ModelsDirError`` with the fix (a container runs as uid 10005).
 
-With ``MODELS_READ_ONLY=true`` nothing is downloaded (``HF_HUB_OFFLINE=1``, local files
-only), and a model that is not in the directory fails to load with ``ModelNotInstalled``,
-whose message says how to fetch it.
+Workers never download a model: models are installed ahead of time into
+``MODELS_DIR/<id>/`` (``registry.install``), and one that is not there fails to load with
+``ModelNotInstalled``, whose message names the install command. With
+``MODELS_READ_ONLY=true`` the hub libraries are also kept offline (``HF_HUB_OFFLINE=1``).
 """
 
 from __future__ import annotations
@@ -36,10 +38,9 @@ log = logging.getLogger("models_dir")
 # Where each library's files go, under MODELS_DIR.
 HUGGINGFACE = "huggingface"
 TORCH = "torch"
-GIGAAM = "gigaam"
 XDG_CACHE = "cache"
 NLTK = "nltk_data"
-CACHE_SUBDIRS = (HUGGINGFACE, TORCH, GIGAAM, XDG_CACHE, NLTK)
+CACHE_SUBDIRS = (HUGGINGFACE, TORCH, XDG_CACHE, NLTK)
 # NLTK's sentence splitter, which WhisperX's alignment loads (and would download into
 # ~/nltk_data at job time when it is missing).
 PUNKT = "punkt_tab"
@@ -73,13 +74,8 @@ class ModelsDirError(ConfigurationError):
 
 
 class ModelNotInstalled(RuntimeError):
-    """A model is not in the read-only models directory. Not a property of the file: the
-    job's retry may find it once the operator has fetched it."""
-
-
-def gigaam_dir(models_dir: Path) -> Path:
-    """GigaAM's download root (the package itself would use ``~/.cache/gigaam``)."""
-    return models_dir / GIGAAM
+    """A model is not installed in the models directory. Not a property of the file: the
+    job's retry may find it once the operator has installed it."""
 
 
 def cache_environment(models_dir: Path, read_only: bool) -> dict[str, str]:
@@ -124,7 +120,7 @@ def apply_environment(models_dir: Path, read_only: bool) -> None:
 def prepare(settings: EngineSettings | None = None, *, writable: bool | None = None) -> Path:
     """Check the models directory and point every library cache at it; returns it.
 
-    ``writable``: True for ``fetch-models`` (always writes), None to follow
+    ``writable``: True for ``models install`` (always writes), None to follow
     ``MODELS_READ_ONLY``. Raises ``ModelsDirError``.
     """
     settings = settings or load_engine_settings()
@@ -166,9 +162,9 @@ def check_access(models_dir: Path, read_only: bool) -> None:
 def _check_readable(models_dir: Path) -> None:
     if not models_dir.is_dir():
         raise ModelsDirError(
-            f"MODELS_DIR {models_dir} does not exist, and MODELS_READ_ONLY=true means nothing is downloaded into "
-            "it. Fetch the models first with `specivo-speech fetch-models` (with write access to the directory), "
-            "or set MODELS_READ_ONLY=false."
+            f"MODELS_DIR {models_dir} does not exist. Install the models first with "
+            "`specivo-speech models install <model id> ...` (with write access to the directory); workers only "
+            "read it (MODELS_READ_ONLY=true)."
         )
     # The directory first: its entries cannot even be listed when it is unreadable.
     if not os.access(models_dir, os.R_OK | os.X_OK):
@@ -195,9 +191,9 @@ def _check_writable(models_dir: Path) -> None:
         os.unlink(probe)
     except OSError as exc:
         raise ModelsDirError(
-            f"MODELS_DIR {models_dir} is not writable by {_who()} ({exc.strerror or exc}); models are downloaded "
-            f"into it on first use. {_fix(models_dir)} For a read-only mount (:ro) fetch the models ahead of time "
-            "with `specivo-speech fetch-models` and set MODELS_READ_ONLY=true."
+            f"MODELS_DIR {models_dir} is not writable by {_who()} ({exc.strerror or exc}). {_fix(models_dir)} "
+            "Workers need only read access: mount it read-only (:ro) with MODELS_READ_ONLY=true (the default), and "
+            "install models with `specivo-speech models install` from a service with write access."
         ) from exc
     locked = [d for d in _cache_subdirs(models_dir) if not os.access(d, os.W_OK | os.X_OK)]
     if locked:
@@ -213,44 +209,34 @@ def _cache_subdirs(models_dir: Path) -> list[Path]:
 # -- a model that is not there -------------------------------------------------
 
 
-def not_installed(what: str, models_dir: Path, fetch_hint: str) -> ModelNotInstalled:
-    return ModelNotInstalled(
-        f"{what} is not in MODELS_DIR {models_dir}, which is read-only (MODELS_READ_ONLY=true), so it is not "
-        f"downloaded. {fetch_hint}"
-    )
+def not_installed(what: str, models_dir: Path, hint: str) -> ModelNotInstalled:
+    return ModelNotInstalled(f"{what} is not installed in MODELS_DIR {models_dir}; workers never download. {hint}")
 
 
-def fetch_hint(model_id: str | None) -> str:
+def install_hint(model_id: str | None) -> str:
     """How to get a model into the directory."""
     if model_id:
-        return (
-            f"Fetch it with `specivo-speech fetch-models {model_id}` (with write access to the directory), "
-            "or set MODELS_READ_ONLY=false to download it on first use."
-        )
-    return (
-        "`specivo-speech fetch-models` does not fetch this kind of model yet: run the worker once with "
-        "MODELS_READ_ONLY=false and write access, so it is downloaded on first use."
-    )
+        return f"Install it with `specivo-speech models install {model_id}` (with write access to the directory)."
+    return "Install it with `specivo-speech models install <model id>` (with write access to the directory)."
 
 
 @contextlib.contextmanager
 def loading(what: str, model_id: str | None = None, settings: EngineSettings | None = None) -> Generator[None]:
-    """Around a library's load: with a read-only directory, a missing file (the library's
-    ``OSError``: not in the cache, offline, cannot write) becomes ``ModelNotInstalled``."""
+    """Around a library's load from the models directory: a missing file (the library's
+    ``OSError``) becomes ``ModelNotInstalled``, naming the install command."""
     settings = settings or load_engine_settings()
     try:
         yield
     except OSError as exc:
-        if not settings.models_read_only:
-            raise
-        raise not_installed(what, settings.models_dir, fetch_hint(model_id)) from exc
+        hint = f"{install_hint(model_id)} `specivo-speech models verify` checks what is there."
+        raise not_installed(what, settings.models_dir, hint) from exc
 
 
-def ensure_punkt(settings: EngineSettings | None = None) -> str:
-    """NLTK's ``punkt_tab`` under ``MODELS_DIR/nltk_data``, downloaded there when it is
-    missing and the directory is writable; ``ModelNotInstalled`` when it is read-only.
-    Returns "present" or "downloaded". (A copy elsewhere on NLTK's path is not used:
-    nothing of the models may live outside the directory.)"""
+def ensure_punkt(settings: EngineSettings | None = None, *, download: bool = False) -> str:
+    """NLTK's ``punkt_tab`` under ``MODELS_DIR/nltk_data``. Missing: downloaded there with
+    ``download`` (``models install`` of an aligner), else ``ModelNotInstalled`` (a worker
+    never downloads). Returns "present" or "downloaded". (A copy elsewhere on NLTK's
+    path is not used: nothing of the models may live outside the directory.)"""
     import nltk
 
     settings = settings or load_engine_settings()
@@ -260,12 +246,11 @@ def ensure_punkt(settings: EngineSettings | None = None) -> str:
         return "present"
     except LookupError:
         pass
-    if settings.models_read_only:
+    if not download:
         raise not_installed(
             f"NLTK's {PUNKT} sentence splitter (used by the aligner)",
             settings.models_dir,
-            "Fetch it with `specivo-speech fetch-models` and a Whisper model id (with write access to the "
-            "directory), or set MODELS_READ_ONLY=false to download it on first use.",
+            "`specivo-speech models install <aligner id>` installs it with the aligner.",
         )
     root.mkdir(parents=True, exist_ok=True)
     if not nltk.download(PUNKT, download_dir=str(root), quiet=True):

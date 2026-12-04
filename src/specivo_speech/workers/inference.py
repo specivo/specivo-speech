@@ -1,22 +1,23 @@
 """The inference worker's part of a transcription: the job's stages through the runner.
 
-``run`` plans the stages for the job's model, gives the runner a journal on the job's
-row and the blob store (``StoreJournal``) and returns what the runner gave. The plan
-(``plan``):
+``run`` turns the job's plan (``pipeline.planner.Plan``, decided at submit and stored on
+the job) into the runner's stages, gives the runner a journal on the job's row and the
+blob store (``StoreJournal``) and returns what the runner gave. The stages
+(``stages``):
 
-- ``vad``: one voice activity pass (``silero-vad``) over the file; the chunk planner
-  then cuts the chunks at its pauses, no longer than the recogniser takes
-  (``pipeline.chunking``), each routed to the requested language;
+- ``vad``: one voice activity pass with the plan's model over the file; the chunk
+  planner then cuts the chunks at its pauses, no longer than the recogniser takes
+  (``pipeline.chunking``), each routed to the plan's language;
 - ``language_id``: ``not_needed`` when the language is given; otherwise the recogniser
   finds it (``ok``, ``in_recognition``) until the detection stage exists;
-- ``recognition``: the job's model over the chunks;
-- ``alignment``: the wav2vec2 aligner, unless the recogniser times words itself
-  (``in_recognition``) or the request turned word timings off;
-- ``diarization``: pyannote when the request wants speakers and the worker has a
-  diarizer (a Hugging Face token), ``unavailable`` otherwise;
+- ``recognition``: the plan's recogniser over the chunks;
+- ``alignment``: the aligner with the plan's model per language, unless the recogniser
+  times words itself (``in_recognition``), the request turned word timings off
+  (``not_requested``) or no aligner was available (``unavailable``);
+- ``diarization``: the plan's diarizer, ``not_requested`` or ``unavailable``;
 - ``punctuation``: done by the recogniser (``in_recognition``) or ``unavailable``.
 
-Alignment and diarization are ``required`` or ``preferred`` as the request says.
+Alignment and diarization are ``required`` or ``preferred`` as the request said.
 
 Checkpoints are blobs under the job's work prefix (``t/<tenant>/work/<job>/<stage>.json``).
 They survive the job's own retries, hand-backs and lease recovery: a later attempt
@@ -41,10 +42,12 @@ from typing import Any, Protocol
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, TenantBlobs
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.engines import align, diarize, recognition_audio, silero
+from specivo_speech.engines import align, recognition_audio
 from specivo_speech.engines.host import Kind
+from specivo_speech.pipeline import planner
 from specivo_speech.pipeline.chunking import ChunkPlanner, ChunkPolicy
 from specivo_speech.pipeline.drivers import Route
+from specivo_speech.pipeline.planner import Plan
 from specivo_speech.pipeline.records import (
     IN_RECOGNITION,
     NOT_NEEDED,
@@ -55,8 +58,6 @@ from specivo_speech.pipeline.records import (
 )
 from specivo_speech.pipeline.runner import NotRun, PlannedStage, Runner, RunResult
 from specivo_speech.pipeline.state import PipelineState
-from specivo_speech.registry.model_registry import ModelSpec
-from specivo_speech.stages.errors import PermanentStageError
 from specivo_speech.stages.types import (
     AudioRef,
     DiarizeOptions,
@@ -77,21 +78,6 @@ log = logging.getLogger("daemon.inference")
 PROGRESS_EVERY_SECS = 2.0
 # Chunks for a recogniser that names no limit.
 DEFAULT_MAX_CHUNK_MS = 30_000
-
-
-@dataclass(frozen=True)
-class Choice:
-    """What the job runs: the model, the language (``auto`` to detect), whether words
-    are wanted and the model times them, whether speakers are separated, and the
-    deployment's voice activity options."""
-
-    spec: ModelSpec
-    language: str
-    word_timings: str  # required, preferred, off
-    word_timings_supported: bool
-    diarization: str  # required, preferred, off
-    diarize: bool
-    vad: VadOptions = field(default_factory=VadOptions)
 
 
 @dataclass
@@ -163,74 +149,73 @@ class ModelHost(Protocol):
 
     def adapter(self, kind: Kind, model_id: str | None = None) -> Any: ...
 
+    def aligner(self, models: Mapping[str, str]) -> Any: ...
+
     def load(self, kind: Kind, model_id: str | None = None) -> None: ...
 
-    def can_diarize(self) -> bool: ...
+
+# How a plan's stage status shows in the stage record when the stage does not run.
+_NOT_RUN: dict[str, NotRun] = {
+    planner.IN_RECOGNITION: NotRun(IN_RECOGNITION, "ok"),
+    planner.UNAVAILABLE: NotRun(UNAVAILABLE),
+    planner.NOT_REQUESTED: NotRun(NOT_REQUESTED),
+}
 
 
-def plan(choice: Choice, host: ModelHost, audio: AudioRef) -> list[PlannedStage]:
+def stages(job_plan: Plan, host: ModelHost, audio: AudioRef, vad: VadOptions) -> list[PlannedStage]:
     """The job's stages: voice activity and the chunk planner, recognition, then
-    alignment, diarization and punctuation as the request and the recogniser need them."""
-    model_id = choice.spec.id
+    alignment, diarization and punctuation as the plan says."""
+    model_id = job_plan.recognizer
     recognizer = host.adapter("recognizer", model_id)
     caps = recognizer.capabilities()
-    language = None if choice.language == "auto" else choice.language
+    language = None if job_plan.language == planner.AUTO else job_plan.language
     chunk_policy = ChunkPolicy(max_chunk_ms=caps.max_chunk_ms or DEFAULT_MAX_CHUNK_MS, language=language)
-    planner = ChunkPlanner(chunk_policy, partial(recognition_audio.read_pcm, audio.path))
+    chunker = ChunkPlanner(chunk_policy, partial(recognition_audio.read_pcm, audio.path))
+    vad_id = job_plan.vad.model or ""
     return [
-        PlannedStage(
-            StageName.VAD,
-            routes=(_route(host, "vad", silero.MODEL_ID),),
-            options=choice.vad,
-            then=planner,
-        ),
+        PlannedStage(StageName.VAD, routes=(_route(host, "vad", vad_id),), options=vad, then=chunker),
         PlannedStage(StageName.LANGUAGE_ID, not_run=NotRun(NOT_NEEDED) if language else NotRun(IN_RECOGNITION, "ok")),
         PlannedStage(
             StageName.RECOGNITION,
-            routes=(_route(host, "recognizer", model_id, model_id=model_id),),
-            options=RecognizeOptions(word_timings=choice.word_timings != "off"),
+            routes=(_route(host, "recognizer", model_id),),
+            options=RecognizeOptions(word_timings=job_plan.alignment.mode != "off"),
         ),
-        _alignment(choice, host, caps.native_word_timings),
-        _diarization(choice, host),
-        PlannedStage(
-            StageName.PUNCTUATION, not_run=NotRun(IN_RECOGNITION, "ok") if caps.punctuates else NotRun(UNAVAILABLE)
-        ),
+        _alignment(job_plan.alignment, host),
+        _diarization(job_plan.diarization, host),
+        _not_run(StageName.PUNCTUATION, job_plan.punctuation),
     ]
 
 
-def _route(host: ModelHost, kind: Kind, record_id: str, model_id: str | None = None) -> Route:
-    """``record_id`` names the model in the stage record; ``model_id`` is what the host loads."""
-    return Route(host.adapter(kind, model_id), model_id=record_id, load=partial(host.load, kind, model_id))
+def _route(host: ModelHost, kind: Kind, model_id: str) -> Route:
+    return Route(host.adapter(kind, model_id), model_id=model_id, load=partial(host.load, kind, model_id))
 
 
-def _alignment(choice: Choice, host: ModelHost, native: bool) -> PlannedStage:
-    if choice.word_timings == "off":
-        return PlannedStage(StageName.ALIGNMENT, not_run=NotRun(NOT_REQUESTED))
-    if native:
-        return PlannedStage(StageName.ALIGNMENT, not_run=NotRun(IN_RECOGNITION, "ok"))
-    return PlannedStage(
-        StageName.ALIGNMENT,
-        routes=(_route(host, "aligner", align.MODEL_ID),),
-        requirement=_requirement(choice.word_timings),
-    )
+def _not_run(stage: StageName, choice: planner.Choice) -> PlannedStage:
+    return PlannedStage(stage, not_run=_NOT_RUN.get(choice.status, NotRun(UNAVAILABLE)))
 
 
-def _diarization(choice: Choice, host: ModelHost) -> PlannedStage:
-    if choice.diarization == "off":
-        return PlannedStage(StageName.DIARIZATION, not_run=NotRun(NOT_REQUESTED))
-    if not choice.diarize:
-        if choice.diarization == "required":
-            raise PermanentStageError("diarization_unavailable", "no diarizer on this worker")
-        return PlannedStage(StageName.DIARIZATION, not_run=NotRun(UNAVAILABLE))
+def _alignment(choice: planner.Choice, host: ModelHost) -> PlannedStage:
+    if choice.status != planner.PLANNED or not choice.models:
+        return _not_run(StageName.ALIGNMENT, choice)
+    models = dict(choice.models)
+    # One model: the record names it; several (the language is detected): the adapter.
+    record_id = next(iter(models.values())) if len(models) == 1 else align.MODEL_ID
+    route = Route(host.aligner(models), model_id=record_id, load=partial(host.load, "aligner"))
+    return PlannedStage(StageName.ALIGNMENT, routes=(route,), requirement=_requirement(choice.mode))
+
+
+def _diarization(choice: planner.Choice, host: ModelHost) -> PlannedStage:
+    if choice.status != planner.PLANNED or not choice.model:
+        return _not_run(StageName.DIARIZATION, choice)
     return PlannedStage(
         StageName.DIARIZATION,
-        routes=(_route(host, "diarizer", diarize.MODEL_ID),),
+        routes=(_route(host, "diarizer", choice.model),),
         options=DiarizeOptions(),
-        requirement=_requirement(choice.diarization),
+        requirement=_requirement(choice.mode),
     )
 
 
-def _requirement(wanted: str) -> Requirement:
+def _requirement(wanted: str | None) -> Requirement:
     return "required" if wanted == "required" else "preferred"
 
 
@@ -244,9 +229,8 @@ class Job:
     stop: StopSignal
 
 
-def run(job: Job, host: ModelHost, choice: Choice, audio: AudioRef, scratch_base: Path | None) -> RunResult:
-    """The job's stages on ``audio``; raises what the runner raises."""
-    stages = plan(choice, host, audio)
+def run(job: Job, planned: list[PlannedStage], audio: AudioRef, scratch_base: Path | None) -> RunResult:
+    """The job's stages (``stages``) on ``audio``; raises what the runner raises."""
     state = PipelineState(audio=audio, chunks=())
     with job_scratch(scratch_base, job.row.id) as scratch:
         runner = Runner(
@@ -256,7 +240,7 @@ def run(job: Job, host: ModelHost, choice: Choice, audio: AudioRef, scratch_base
             scratch_dir=scratch,
             last_attempt=job.row.attempts + 1 >= job.row.max_attempts,
         )
-        return runner.run(stages, state)
+        return runner.run(planned, state)
 
 
 def drop_work(blobs: TenantBlobs, job_id: uuid.UUID) -> None:

@@ -1,12 +1,16 @@
 """The model host: a worker's stage adapters and their models, loaded on demand.
 
-It replaces the model manager, which held one whole engine. It holds:
+It holds, for the jobs this worker runs one at a time:
 
-- one recogniser (a registry model; asking for another unloads the one before);
-- the voice activity model (``silero-vad``, small, kept once loaded);
+- one recogniser (a catalogue model; asking for another unloads the one before);
+- the voice activity model (``silero-vad-v6``, small, kept once loaded);
 - the aligner (one language's model at a time, loaded with the first segments of that
-  language: nothing is preloaded);
-- the diarizer, offered only with a Hugging Face token (``HF_TOKEN``).
+  language; the job's plan says which catalogue entry serves each language);
+- the diarizer.
+
+Every model comes from the catalogue and is loaded from its directory under
+``MODELS_DIR``; one that is not installed fails to load with ``ModelNotInstalled``.
+``loadable()`` lists what this worker can load (it registers that list).
 
 ``adapter(kind, model_id)`` gives the adapter without loading it; ``load(kind,
 model_id)`` loads its model (the runner calls it before a stage is timed). ``release``
@@ -19,10 +23,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from specivo_speech.engines.memory import trim_process_memory
-from specivo_speech.registry import model_registry as reg
+from specivo_speech.registry import installed
+from specivo_speech.registry.catalogue import Catalogue, ModelEntry, UnknownModel
 
 log = logging.getLogger("daemon.model_host")
 
@@ -53,112 +59,115 @@ def _aligner() -> Any:
     return Wav2Vec2Aligner()
 
 
-# The recogniser adapter of each registry engine.
-RECOGNIZERS: dict[str, Callable[[], Any]] = {"whisperx": _whisper, "gigaam": _gigaam}
+def _pyannote() -> Any:
+    from specivo_speech.engines.diarize import PyannoteDiarizer
+
+    return PyannoteDiarizer()
 
 
-def _diarizer_factory(token: str | None) -> Callable[[], Any]:
-    def make() -> Any:
-        from specivo_speech.engines.diarize import PyannoteDiarizer
+# The adapter of each catalogue ``adapter`` name.
+ADAPTERS: dict[str, Callable[[], Any]] = {
+    "silero-vad": _silero,
+    "faster-whisper": _whisper,
+    "gigaam": _gigaam,
+    "wav2vec2-align": _aligner,
+    "pyannote": _pyannote,
+}
+ALIGNER_ADAPTER = "wav2vec2-align"
 
-        return PyannoteDiarizer(token=token)
 
-    return make
+@dataclass
+class _Held:
+    model_id: str | None
+    adapter: Any
+    loaded: bool = False
 
 
 @dataclass
 class ModelHost:
     device: str
     compute_type: str
-    hf_token: str | None = field(default=None, repr=False)
+    catalogue: Catalogue
+    models_dir: Path
     diarize_device: str | None = None
-    recognizers: Mapping[str, Callable[[], Any]] = field(default_factory=lambda: dict(RECOGNIZERS))
-    vad_factory: Callable[[], Any] = _silero
-    aligner_factory: Callable[[], Any] = _aligner
-    diarizer_factory: Callable[[], Any] | None = None
-    _recognizer: Any = None
-    _recognizer_id: str | None = None
-    _others: dict[str, Any] = field(default_factory=dict)
-    _loaded: set[str] = field(default_factory=set)
-
-    def __post_init__(self) -> None:
-        if self.diarizer_factory is None and self.hf_token:
-            self.diarizer_factory = _diarizer_factory(self.hf_token)
+    adapters: Mapping[str, Callable[[], Any]] = field(default_factory=lambda: dict(ADAPTERS))
+    _held: dict[str, _Held] = field(default_factory=dict)
 
     # -- what the daemon asks --------------------------------------------------
 
     def current_id(self) -> str | None:
         """The recogniser model held now."""
-        return self._recognizer_id
+        held = self._held.get("recognizer")
+        return held.model_id if held is not None else None
 
-    def ensure(self, model_id: str) -> reg.ModelSpec:
-        """Load the recogniser of ``model_id`` (a no-op when it is the one held)."""
-        spec = _spec(model_id)
-        self.load("recognizer", model_id)
-        return spec
+    def loaded_ids(self) -> list[str]:
+        """Every model loaded now (the recogniser first)."""
+        order = ("recognizer", "vad", "aligner", "diarizer")
+        return [h.model_id for k in order if (h := self._held.get(k)) and h.loaded and h.model_id]
 
-    def can_diarize(self) -> bool:
-        return self.diarizer_factory is not None
+    def loadable(self) -> list[str]:
+        """The catalogue ids this worker can load: installed, adapter importable, device
+        listed (the recognition device, and the diarization device when it differs)."""
+        devices = dict.fromkeys([self.device, self.diarize_device or self.device])
+        return installed.loadable_ids(self.catalogue, self.models_dir, devices)
 
     def release(self) -> None:
         """Unload every model and give the memory back."""
-        for adapter in [self._recognizer, *self._others.values()]:
-            if adapter is not None:
-                _unload(adapter)
-        self._recognizer, self._recognizer_id = None, None
-        self._others.clear()
-        self._loaded.clear()
+        for held in self._held.values():
+            _unload(held.adapter)
+        self._held.clear()
         trim_process_memory()
 
     # -- what a job's plan asks ------------------------------------------------
 
     def adapter(self, kind: Kind, model_id: str | None = None) -> Any:
-        """The adapter (not loaded yet); for ``recognizer`` the one of ``model_id``."""
-        if kind == "recognizer":
-            return self._recognizer_for(model_id or "")
-        if kind not in self._others:
-            self._others[kind] = self._factory(kind)()
-        return self._others[kind]
+        """The adapter (not loaded yet) of ``model_id``; one per kind is held, so asking
+        for another model of a kind unloads the one before."""
+        if kind == "aligner":
+            return self._hold(kind, None, self._factory(ALIGNER_ADAPTER)).adapter
+        entry = self._entry(kind, model_id)
+        return self._hold(kind, entry.id, self._factory(entry.adapter)).adapter
+
+    def aligner(self, models: Mapping[str, str]) -> Any:
+        """The aligner, told which catalogue model serves each language (the plan's)."""
+        adapter = self.adapter("aligner")
+        adapter.use({language: self._entry("aligner", model_id) for language, model_id in models.items()})
+        return adapter
 
     def load(self, kind: Kind, model_id: str | None = None) -> None:
         adapter = self.adapter(kind, model_id)
-        key = f"recognizer:{model_id}" if kind == "recognizer" else kind
-        if key in self._loaded:
+        held = self._held[kind]
+        if held.loaded:
             return
-        spec = _spec(model_id or "") if kind == "recognizer" else None
+        entry = None if kind == "aligner" else self._entry(kind, model_id)
         device = self.diarize_device or self.device if kind == "diarizer" else self.device
         log.info("Loading %s%s on %s", kind, f" {model_id}" if model_id else "", device)
-        adapter.load(spec, device, self.compute_type)
-        self._loaded.add(key)
+        adapter.load(entry, device, self.compute_type)
+        held.loaded = True
 
-    def _recognizer_for(self, model_id: str) -> Any:
-        if model_id != self._recognizer_id:
-            spec = _spec(model_id)
-            if self._recognizer is not None:
-                _unload(self._recognizer)
-                self._loaded.discard(f"recognizer:{self._recognizer_id}")
-                trim_process_memory()
-            factory = self.recognizers.get(spec.engine)
-            if factory is None:
-                raise reg.ComboError(f"no recogniser adapter for engine '{spec.engine}'")
-            self._recognizer, self._recognizer_id = factory(), model_id
-        return self._recognizer
+    def _hold(self, kind: str, model_id: str | None, factory: Callable[[], Any]) -> _Held:
+        held = self._held.get(kind)
+        if held is not None and held.model_id == model_id:
+            return held
+        if held is not None:
+            _unload(held.adapter)
+            trim_process_memory()
+        self._held[kind] = _Held(model_id, factory())
+        return self._held[kind]
 
-    def _factory(self, kind: Kind) -> Callable[[], Any]:
-        if kind == "vad":
-            return self.vad_factory
-        if kind == "aligner":
-            return self.aligner_factory
-        if kind == "diarizer" and self.diarizer_factory is not None:
-            return self.diarizer_factory
-        raise ValueError(f"no {kind} adapter on this worker")
+    def _entry(self, kind: str, model_id: str | None) -> ModelEntry:
+        entry = self.catalogue.get(model_id or "")
+        if entry is None:
+            raise UnknownModel(f"model '{model_id}' is not in the catalogue")
+        if entry.kind != kind:
+            raise UnknownModel(f"model '{model_id}' is a {entry.kind}, not a {kind}")
+        return entry
 
-
-def _spec(model_id: str) -> reg.ModelSpec:
-    spec = reg.get(model_id)
-    if spec is None:
-        raise reg.ComboError(f"unknown model '{model_id}'")
-    return spec
+    def _factory(self, adapter: str) -> Callable[[], Any]:
+        factory = self.adapters.get(adapter)
+        if factory is None:
+            raise UnknownModel(f"no adapter '{adapter}' on this worker")
+        return factory
 
 
 def _unload(adapter: Any) -> None:

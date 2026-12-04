@@ -21,18 +21,21 @@
 #     S3_BUCKET=speech-blobs
 #     S3_ENDPOINT_URL=https://s3.example.test   (empty for AWS)
 #     S3_ACCESS_KEY_ID=...  S3_SECRET_ACCESS_KEY=...
-# - Models: weights live in one host directory, bind-mounted at /models (MODELS_DIR)
-#   into every service that loads or fetches models: ${MODELS_HOST_DIR:-./models}
-#   (relative paths are relative to this file). The containers run as uid 10005, so the
-#   directory must belong to it, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR
-#   (or give the services `user: "<uid>:<gid>"` of the directory's owner). A process
-#   that cannot write it stops at start with this fix in its message. Fetch ahead of
-#   time with the fetch-models service:
-#     docker compose run --rm fetch-models [MODEL_ID ...]
-#   Read-only: fetch first, then mount with :ro and set MODELS_READ_ONLY=true for the
-#   service; nothing is downloaded then, and a missing model fails with a message that
-#   names fetch-models. Fetching first also keeps two services from downloading the
-#   same file at once on their first start.
+# - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
+#   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
+#   (the default), never download, and load only installed models. Install them first
+#   with the one-off `models` service, the only one with write access:
+#     docker compose run --rm models install MODEL_ID... [--device cpu|cuda]
+#     docker compose run --rm models list | verify
+#   The directory (${MODELS_HOST_DIR:-./models}, relative to this file) must belong to
+#   uid 10005, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR. Gated models
+#   (pyannote-community-1) need their terms accepted on the hub, `--accept-terms ID` and
+#   HF_TOKEN for that one command. A worker registers what it can load; GET
+#   /v1/capabilities shows it, and a request nobody can serve is refused at submit.
+#   Deployment routing rules (ROUTING_RULES, on the api: first match wins), e.g.
+#     ROUTING_RULES: '[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]'
+#   A catalogue overlay (MODELS_OVERLAY_DIR, a directory of *.yaml) changes or adds
+#   entries; mount it into the api, the workers and the models service alike.
 x-common: &common
   image: ${SPECIVO_SPEECH_IMAGE:-specivo/specivo-speech}:${IMAGE_TAG:?set IMAGE_TAG}
   env_file: .env
@@ -72,12 +75,13 @@ services:
     environment:
       REALTIME_PORT: "8000"
       MODELS_DIR: /models   # here, not in .env: environment wins over env_file
+      MODELS_READ_ONLY: "true"
     cpus: 2
     mem_limit: 2g
     memswap_limit: 2g
     cpu_shares: 1024
     volumes:
-      - ${MODELS_HOST_DIR:-./models}:/models
+      - ${MODELS_HOST_DIR:-./models}:/models:ro
     # Audio is decoded here too (ffmpeg on short phrases, under the same Landlock
     # sandbox and limits): a read-only root, and its scratch is a small private /tmp.
     # Landlock does not block UDP, Unix sockets with a path, or netlink: never mount a
@@ -93,7 +97,7 @@ services:
       interval: 15s
       timeout: 5s
       retries: 4
-      start_period: 180s   # the first start may download the 450 MB checkpoint into /models
+      start_period: 60s   # loads the installed checkpoint (models install gigaam-v4-ctc first)
 
   speech-daemon:
     <<: *common
@@ -108,30 +112,31 @@ services:
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in speech-media
       DEVICE: cpu
       COMPUTE_TYPE: int8
-      DEFAULT_MODEL: gigaam-v4-ctc
       MODELS_DIR: /models
+      MODELS_READ_ONLY: "true"
     cpus: 1.5
     mem_limit: 2560m
     memswap_limit: 2560m
     cpu_shares: 256
     volumes:
       - blobs:/data/blobs
-      - ${MODELS_HOST_DIR:-./models}:/models
+      - ${MODELS_HOST_DIR:-./models}:/models:ro
     networks: [db_net]
     depends_on:
       speech-api: {condition: service_healthy}
 
-  fetch-models:
+  models:
     <<: *common
-    # One-off: downloads weights into the models directory (always read-write here),
-    # e.g. `docker compose run --rm fetch-models whisper-base`. Never started by `up`.
+    # One-off: installs models into the models directory (the only service that writes
+    # it), e.g. `docker compose run --rm models install gigaam-v4-ctc silero-vad-v6`.
+    # Never started by `up`.
     profiles: [tools]
     restart: "no"
-    # An entrypoint, so the model ids given to `run` are its arguments.
-    entrypoint: ["specivo-speech", "fetch-models"]
+    # An entrypoint, so the arguments given to `run` are the command's.
+    entrypoint: ["specivo-speech", "models"]
     environment:
       MODELS_DIR: /models
-      DEFAULT_MODEL: gigaam-v4-ctc   # the daemon's, so the defaults are what runs here
+      DEVICE: cpu
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models
     networks: [default]   # the internet; no database needed

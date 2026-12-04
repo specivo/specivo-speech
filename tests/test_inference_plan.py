@@ -1,6 +1,6 @@
-"""The inference worker's plan on stage adapters, run by the stage runner with fake
-adapters: voice activity and chunks, recognition in the requested language, alignment,
-diarization, assemble, and the transcript built from it."""
+"""The inference worker's stages from a job's plan, run by the stage runner with fake
+adapters: voice activity and chunks, recognition in the planned language, alignment with
+the planned aligner, diarization, assemble, and the transcript built from it."""
 
 from __future__ import annotations
 
@@ -13,15 +13,17 @@ import numpy as np
 import pytest
 import soundfile
 
+from specivo_speech.pipeline import planner
 from specivo_speech.pipeline.assemble import assemble
 from specivo_speech.pipeline.runner import Runner
 from specivo_speech.pipeline.state import PipelineState
-from specivo_speech.registry import model_registry as reg
+from specivo_speech.registry import catalogue
 from specivo_speech.stages.errors import PermanentStageError, StageFailed
-from specivo_speech.stages.types import AdapterInfo, AudioRef, StageName, Turn
+from specivo_speech.stages.types import AdapterInfo, AudioRef, StageName, Turn, VadOptions
 from specivo_speech.transcript import build
-from specivo_speech.workers.inference import Choice, plan
+from specivo_speech.workers import inference
 from tests.fake_host import FakeHost
+from tests.helpers import TEST_MODELS
 from tests.test_stage_runner import Journal, Stop
 from tests.transcript_checks import assert_valid
 
@@ -39,9 +41,6 @@ class Host(FakeHost):
         super().__init__(expect_bytes=None, native_words=False, **kw)
         self._adapters["diarizer"] = Diarizer()
 
-    def can_diarize(self) -> bool:
-        return True
-
 
 @pytest.fixture
 def audio(tmp_path: Path) -> AudioRef:
@@ -50,14 +49,20 @@ def audio(tmp_path: Path) -> AudioRef:
     return AudioRef(path=path, duration_ms=1_500)
 
 
-def _choice(model: str = "whisper-small", language: str = "th", **kw: Any) -> Choice:
-    defaults: dict[str, Any] = {
-        "word_timings": "preferred",
-        "word_timings_supported": True,
-        "diarization": "off",
-        "diarize": False,
-    }
-    return Choice(spec=reg.get(model), language=language, **{**defaults, **kw})  # ty: ignore[invalid-argument-type]
+def _plan(
+    model: str = "whisper-small",
+    language: str = "th",
+    installed: tuple[str, ...] = TEST_MODELS,
+    diarization: str = "off",
+    **kw: Any,
+) -> planner.Plan:
+    available = planner.Available.of(catalogue.cached().require(i) for i in installed)
+    wanted = planner.Request(language=language, pins={"recognition": model}, diarization=diarization, **kw)
+    return planner.plan(wanted, available)
+
+
+def plan(job_plan: planner.Plan, host: Any, audio: AudioRef) -> list:
+    return inference.stages(job_plan, host, audio, VadOptions())
 
 
 def _run(stages, audio: AudioRef, tmp_path: Path):
@@ -71,7 +76,7 @@ def _statuses(result) -> dict[str, tuple[str, str | None]]:
 
 def test_the_requested_language_reaches_the_chunks_and_the_aligner_runs(audio: AudioRef, tmp_path: Path) -> None:
     host = Host()
-    result = _run(plan(_choice(), host, audio), audio, tmp_path)
+    result = _run(plan(_plan(), host, audio), audio, tmp_path)
     assert [c.language for c in result.state.chunks] == ["th"]
     assert _statuses(result) == {
         "vad": ("ok", None),
@@ -86,24 +91,31 @@ def test_the_requested_language_reaches_the_chunks_and_the_aligner_runs(audio: A
 
 
 def test_auto_leaves_the_language_to_the_recogniser(audio: AudioRef, tmp_path: Path) -> None:
-    stages = plan(_choice(language="auto"), Host(), audio)
+    stages = plan(_plan(language="auto"), Host(), audio)
     (language_id,) = [s for s in stages if s.stage == StageName.LANGUAGE_ID]
     assert language_id.not_run is not None and language_id.not_run.reason == "in_recognition"
     result = _run(stages, audio, tmp_path)
     assert [c.language for c in result.state.chunks] == [None]
 
 
+def test_the_planned_aligner_is_the_one_of_the_language(audio: AudioRef) -> None:
+    host = Host()
+    (stage,) = [s for s in plan(_plan(), host, audio) if s.stage == StageName.ALIGNMENT]
+    assert host.aligner_models == {"th": "wav2vec2-large-xlsr-53-th"}
+    assert stage.routes[0].model_id == "wav2vec2-large-xlsr-53-th"
+
+
 def test_native_word_times_skip_the_aligner_and_off_skips_it_too(audio: AudioRef) -> None:
-    (native,) = [s for s in plan(_choice(), FakeHost(), audio) if s.stage == StageName.ALIGNMENT]
+    (native,) = [s for s in plan(_plan("gigaam-v4-ctc", "ru"), FakeHost(), audio) if s.stage == StageName.ALIGNMENT]
     assert native.not_run is not None and (native.not_run.status, native.not_run.reason) == ("ok", "in_recognition")
-    (off,) = [s for s in plan(_choice(word_timings="off"), Host(), audio) if s.stage == StageName.ALIGNMENT]
+    (off,) = [s for s in plan(_plan(word_timings="off"), Host(), audio) if s.stage == StageName.ALIGNMENT]
     assert off.not_run is not None and off.not_run.reason == "not_requested"
-    (required,) = [s for s in plan(_choice(word_timings="required"), Host(), audio) if s.stage == StageName.ALIGNMENT]
+    (required,) = [s for s in plan(_plan(word_timings="required"), Host(), audio) if s.stage == StageName.ALIGNMENT]
     assert required.requirement == "required"
 
 
 def test_diarization_turns_become_speakers_in_the_transcript(audio: AudioRef, tmp_path: Path) -> None:
-    choice = _choice(diarization="preferred", diarize=True)
+    choice = _plan(diarization="preferred")
     stages = plan(choice, Host(), audio)
     (diarization,) = [s for s in stages if s.stage == StageName.DIARIZATION]
     assert diarization.requirement == "preferred"
@@ -127,11 +139,19 @@ def test_diarization_turns_become_speakers_in_the_transcript(audio: AudioRef, tm
 
 
 def test_without_a_diarizer_the_stage_is_unavailable(audio: AudioRef) -> None:
-    (stage,) = [s for s in plan(_choice(diarization="preferred"), Host(), audio) if s.stage == StageName.DIARIZATION]
+    without = tuple(m for m in TEST_MODELS if m != "pyannote-community-1")
+    job_plan = _plan(diarization="preferred", installed=without)
+    (stage,) = [s for s in plan(job_plan, Host(), audio) if s.stage == StageName.DIARIZATION]
     assert stage.not_run is not None and stage.not_run.reason == "unavailable"
-    with pytest.raises(PermanentStageError) as raised:
-        plan(_choice(diarization="required"), Host(), audio)
+    with pytest.raises(planner.PlanRefused) as raised:
+        _plan(diarization="required", installed=without)
     assert raised.value.code == "diarization_unavailable"
+
+
+def test_without_an_aligner_for_the_language_alignment_is_unavailable(audio: AudioRef) -> None:
+    without = tuple(m for m in TEST_MODELS if m != "wav2vec2-large-xlsr-53-th")
+    (stage,) = [s for s in plan(_plan(installed=without), Host(), audio) if s.stage == StageName.ALIGNMENT]
+    assert stage.not_run is not None and stage.not_run.reason == "unavailable"
 
 
 def test_a_preferred_alignment_without_a_model_warns_with_its_own_code(audio: AudioRef, tmp_path: Path) -> None:
@@ -141,7 +161,7 @@ def test_a_preferred_alignment_without_a_model_warns_with_its_own_code(audio: Au
         raise PermanentStageError("alignment_unavailable", "no aligner for th")
 
     host._adapters["aligner"].align = unavailable
-    result = _run(plan(_choice(), host, audio), audio, tmp_path)
+    result = _run(plan(_plan(), host, audio), audio, tmp_path)
     assert [w["code"] for w in result.warnings] == ["alignment_unavailable"]
 
 
@@ -153,7 +173,7 @@ def test_a_required_alignment_that_fails_fails_the_job(audio: AudioRef, tmp_path
 
     host._adapters["aligner"].align = broken
     with pytest.raises(StageFailed) as failed:
-        _run(plan(_choice(word_timings="required"), host, audio), audio, tmp_path)
+        _run(plan(_plan(word_timings="required"), host, audio), audio, tmp_path)
     assert failed.value.stage == "alignment"
-    result = _run(plan(_choice(), host, audio), audio, tmp_path)
+    result = _run(plan(_plan(), host, audio), audio, tmp_path)
     assert result.warnings[0]["code"] == "alignment_failed"

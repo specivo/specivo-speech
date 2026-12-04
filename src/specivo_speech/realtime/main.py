@@ -36,9 +36,10 @@ from specivo_speech.realtime.service import (
     DeadlineExceeded,
     Recognition,
     RecognizeService,
+    model_entry,
     recognizer_for,
+    resolve_language,
 )
-from specivo_speech.registry import model_registry as reg
 from specivo_speech.store import engine as store_engine
 
 log = logging.getLogger("realtime")
@@ -212,9 +213,10 @@ def create_app(
             raise RecognizeError(503, "not_ready", "model is loading", {"Retry-After": "5"})
 
         model_id = model or svc.model_ids[0]
-        spec = reg.get(model_id)
-        if spec is None:
-            raise RecognizeError(422, "invalid_params", f"unknown model '{model_id}'")
+        try:
+            spec = model_entry(model_id)
+        except ValueError as exc:
+            raise RecognizeError(422, "invalid_params", str(exc)) from exc
         if model_id not in svc.model_ids:
             raise RecognizeError(
                 409,
@@ -222,8 +224,8 @@ def create_app(
                 f"model '{model_id}' is not pinned on this worker; pinned: {', '.join(svc.model_ids)}",
             )
         try:
-            lang = reg.resolve_language(spec, language)
-        except reg.ComboError as exc:
+            lang = resolve_language(spec, language)
+        except ValueError as exc:
             raise RecognizeError(422, "invalid_params", str(exc)) from exc
 
         body = await _read_audio(request, cfg)

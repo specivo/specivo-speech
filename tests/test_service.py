@@ -1,13 +1,18 @@
-"""Liveness and readiness without a key, models, the operator's status and the OpenAPI document."""
+"""Liveness and readiness without a key, capabilities and models, the operator's status and the OpenAPI document."""
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import delete, update
 
 from specivo_speech.core.ids import new_id
+from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import workers
+from specivo_speech.store.tables import workers as workers_table
 from tests import helpers
 from tests.conftest import auth_headers, operator_headers, other_headers, store_key
 from tests.v1 import create_job
@@ -67,18 +72,57 @@ class TestModels:
     async def test_needs_a_key(self, unauth_client: AsyncClient) -> None:
         assert (await unauth_client.get("/v1/models")).status_code == 401
 
-    async def test_lists_the_registry_as_data(self, client: AsyncClient) -> None:
+    async def test_lists_what_the_running_workers_installed(self, client: AsyncClient) -> None:
         body = (await client.get("/v1/models", headers=auth_headers())).json()
         assert set(body) == {"data"}
-        large = next(m for m in body["data"] if m["id"] == "whisper-large-v3")
-        assert (large["engine"], large["languages"], large["default"]) == ("whisperx", ["multi"], True)
-        assert large["capabilities"]["word_timestamps"] is True
-        assert [m["id"] for m in body["data"] if m["default"]] == ["whisper-large-v3"]
+        assert {m["id"] for m in body["data"]} == set(helpers.TEST_MODELS)
+        thai = next(m for m in body["data"] if m["id"] == "whisper-th-large-v3-combined")
+        assert (thai["kind"], thai["languages"], thai["tier"], thai["pools"]) == (
+            "recognizer",
+            ["th"],
+            "accurate",
+            ["inference"],
+        )
+        assert thai["licence"]["weights"] == "Apache-2.0" and thai["size_bytes"] > 3_000_000_000
+        assert thai["capabilities"]["language_detection"] is False
 
-    async def test_respects_the_enabled_list(self, client: AsyncClient, test_settings, monkeypatch) -> None:
-        monkeypatch.setattr(test_settings, "enabled_models", "whisper-large-v3")
-        body = (await client.get("/v1/models", headers=auth_headers())).json()
-        assert [m["id"] for m in body["data"]] == ["whisper-large-v3"]
+    async def test_a_stopped_or_silent_worker_does_not_count(self, client: AsyncClient) -> None:
+        with guard.unguarded(), begin() as conn:
+            conn.execute(update(workers_table).values(heartbeat_at=datetime.now(UTC) - timedelta(hours=1)))
+        assert (await client.get("/v1/models", headers=auth_headers())).json() == {"data": []}
+
+
+class TestCapabilities:
+    async def test_needs_a_key(self, unauth_client: AsyncClient) -> None:
+        assert (await unauth_client.get("/v1/capabilities")).status_code == 401
+
+    async def test_the_coverage_table_matches_what_runs(self, client: AsyncClient) -> None:
+        body = (await client.get("/v1/capabilities", headers=auth_headers())).json()
+        assert body["pools"] == [{"name": "inference", "available": "now", "workers": 1}]
+        assert {m["id"] for m in body["models"]} == set(helpers.TEST_MODELS)
+        languages = {item["code"]: item for item in body["languages"]}
+        assert languages["th"]["recognizers"] == ["whisper-th-large-v3-combined", "whisper-small", "whisper-large-v3"]
+        assert languages["th"]["aligners"] == ["wav2vec2-large-xlsr-53-th"] and languages["th"]["language_id"]
+        assert languages["ru"]["recognizers"][0] == "gigaam-v4-ctc"
+        assert languages["de"]["aligners"] == [], "a recogniser covers German, no aligner is installed for it"
+        assert body["tiers"] == ["fast", "balanced", "accurate"]
+        assert body["features"]["diarization"] and body["features"]["word_timings"]
+        assert body["transcript_format_versions"] == [1]
+
+    async def test_a_second_worker_adds_its_models_and_pool(self, client: AsyncClient) -> None:
+        helpers.register_inference_worker(["whisper-medium", "silero-vad-v6"], pool="inference-gpu")
+        body = (await client.get("/v1/capabilities", headers=auth_headers())).json()
+        assert {p["name"] for p in body["pools"]} == {"inference", "inference-gpu"}
+        medium = next(m for m in body["models"] if m["id"] == "whisper-medium")
+        silero = next(m for m in body["models"] if m["id"] == "silero-vad-v6")
+        assert medium["pools"] == ["inference-gpu"] and silero["pools"] == ["inference", "inference-gpu"]
+
+    async def test_no_worker_no_models(self, client: AsyncClient) -> None:
+        with guard.unguarded(), begin() as conn:
+            conn.execute(delete(workers_table))
+        body = (await client.get("/v1/capabilities", headers=auth_headers())).json()
+        assert (body["models"], body["languages"], body["pools"]) == ([], [], [])
+        assert body["features"]["diarization"] is False
 
     async def test_query_parameters_are_refused(self, client: AsyncClient) -> None:
         resp = await client.get("/v1/models?limit=5", headers=auth_headers())
@@ -105,7 +149,8 @@ class TestAdminStatus:
         assert resp.status_code == 200
         data = resp.json()
         assert set(data) == {"workers", "jobs", "gpu_info", "disk_usage"}
-        assert data["workers"] == [] and set(data["jobs"].values()) == {0}
+        assert [w["installed"] for w in data["workers"]] == [list(helpers.TEST_MODELS)]
+        assert set(data["jobs"].values()) == {0}
 
     async def test_counts_jobs_of_every_tenant(self, client: AsyncClient) -> None:
         await create_job(client)
@@ -119,8 +164,9 @@ class TestAdminStatus:
         with begin() as conn:
             workers.register(conn, workers.NewWorker(id=worker_id, kind="inference", host="node-1", version="0.1.0"))
             workers.update_state(conn, worker_id, state="idle", models=["gigaam-v4-ctc"])
-        (worker,) = (await client.get(STATUS_URL, headers=operator_headers())).json()["workers"]
-        assert (worker["id"], worker["state"], worker["models"]) == (str(worker_id), "idle", ["gigaam-v4-ctc"])
+        found = (await client.get(STATUS_URL, headers=operator_headers())).json()["workers"]
+        (worker,) = [w for w in found if w["id"] == str(worker_id)]
+        assert (worker["state"], worker["models"], worker["installed"]) == ("idle", ["gigaam-v4-ctc"], [])
 
     async def test_gpu_and_disk_probes_run_off_the_event_loop(self, client: AsyncClient, monkeypatch) -> None:
         import threading

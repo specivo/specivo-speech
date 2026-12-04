@@ -35,6 +35,7 @@ API_ROUTES = API_OPEN | {
     ("GET", "/v1/jobs/{job_id}/events"),
     ("GET", "/v1/jobs/{job_id}/transcript"),
     ("GET", "/v1/transcripts/{transcript_id}"),
+    ("GET", "/v1/capabilities"),
     ("GET", "/v1/models"),
     ("GET", "/v1/admin/status"),
 }

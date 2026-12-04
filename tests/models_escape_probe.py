@@ -1,12 +1,13 @@
 """Run by tests/test_models_dir_escape.py in a fresh interpreter (never imported by pytest).
 
-Prepares the models directory from the environment (``MODELS_DIR``), then loads each
-stage adapter through its real loading code. Only the last step of each library's
-download (the function that would fetch bytes over the network) is replaced by a fake
-that writes a small file where the library asked for it and stops the load; everything
-before it (resolving the cache from the environment, creating directories) is the
-library's own. Prints JSON: where each library's cache resolves, which files the fakes
-wrote, and how each load ended.
+Prepares the models directory from the environment (``MODELS_DIR``), "installs" one
+model per adapter (a manifest and small fake files at the pinned paths, as ``models
+install`` leaves them), installs NLTK's sentence splitter as ``models install`` of an
+aligner does, then loads each stage adapter through its real loading code. The last step
+of each library's download (the function that would fetch bytes over the network) is
+replaced by a fake that writes a small file where the library asked for it and stops the
+load: a worker must never get there. Prints JSON: where each library's cache resolves,
+which files the fakes wrote, and how each load ended.
 """
 
 from __future__ import annotations
@@ -65,6 +66,8 @@ def _patch_downloads() -> None:
         _write(dst)
 
     def gigaam_download_file(url: str, file_path: str, *args: Any, **kwargs: Any) -> str:
+        if Path(file_path).exists():  # as the real one: a file that is there is not fetched
+            return file_path
         _write(file_path)
         return file_path
 
@@ -101,27 +104,62 @@ def _resolved() -> dict[str, str]:
     return {k: str(v) for k, v in out.items()}
 
 
+LOADED = {
+    "whisper": "whisper-base",
+    "gigaam": "gigaam-v4-ctc",
+    "aligner-en": "wav2vec2-base-960h-en",
+    "aligner-th": "wav2vec2-large-xlsr-53-th",
+    "pyannote": "pyannote-community-1",
+}
+
+
+def _fake_install(root: Path) -> None:
+    """Each model of ``LOADED`` as an install leaves it, with fake bytes for the files."""
+    from specivo_speech.registry import catalogue, installed
+
+    cat = catalogue.load()
+    for model_id in LOADED.values():
+        entry = cat.require(model_id)
+        target = root / model_id
+        files = []
+        for pinned in installed.pins(entry):
+            path = target / pinned["path"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fake weights")
+            files.append({"path": pinned["path"], "size": 12, "sha256": "0" * 64})
+        manifest = {"manifest_version": 1, "id": model_id, "source_files": installed.pins(entry), "files": files}
+        (target / installed.MANIFEST).write_text(json.dumps(manifest))
+
+
 def _loads() -> dict[str, Any]:
     from specivo_speech.engines.align import Wav2Vec2Aligner
     from specivo_speech.engines.diarize import PyannoteDiarizer
     from specivo_speech.engines.gigaam_asr import GigaAMRecognizer
     from specivo_speech.engines.silero import SileroVad
     from specivo_speech.engines.whisper import WhisperRecognizer
-    from specivo_speech.registry import model_registry as reg
+    from specivo_speech.registry import catalogue
+
+    cat = catalogue.load()
+
+    def aligner(language: str) -> Any:
+        adapter = Wav2Vec2Aligner()
+        adapter.use({language: cat.require(LOADED[f"aligner-{language}"])})
+        return adapter._for(language)
 
     return {
         "silero": lambda: SileroVad().load(),
-        "whisper": lambda: WhisperRecognizer().load(reg.get("whisper-base"), "cpu", "int8"),
-        "gigaam": lambda: GigaAMRecognizer().load(reg.get("gigaam-v4-ctc"), "cpu"),
-        "punkt": models_dir.ensure_punkt,
-        "aligner-en": lambda: Wav2Vec2Aligner()._for("en"),
-        "aligner-th": lambda: Wav2Vec2Aligner()._for("th"),
-        "pyannote": lambda: PyannoteDiarizer(token="hf_fake").load(),
+        "punkt": lambda: models_dir.ensure_punkt(download=True),  # what `models install` of an aligner does
+        "whisper": lambda: WhisperRecognizer().load(cat.require(LOADED["whisper"]), "cpu", "int8"),
+        "gigaam": lambda: GigaAMRecognizer().load(cat.require(LOADED["gigaam"]), "cpu"),
+        "aligner-en": lambda: aligner("en"),
+        "aligner-th": lambda: aligner("th"),
+        "pyannote": lambda: PyannoteDiarizer().load(cat.require(LOADED["pyannote"]), "cpu"),
     }
 
 
 def main() -> int:
-    root = models_dir.prepare()  # before any ML import, as the processes do
+    root = models_dir.prepare(writable=True)  # before any ML import, as the processes do
+    _fake_install(root)
     _patch_downloads()
     outcomes: dict[str, str] = {}
     for name, load in _loads().items():

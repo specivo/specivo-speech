@@ -6,7 +6,7 @@
     specivo-speech migrate [--status | --to REV]
     specivo-speech tenants create NAME
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize
-    specivo-speech fetch-models [MODEL_ID ...]
+    specivo-speech models list | install MODEL_ID... | verify [MODEL_ID...]
 
 Every subcommand has its own argument parser: ``--help`` prints its usage and exits
 before any process starts or any database connection is made, and an unknown argument
@@ -37,7 +37,7 @@ commands:
   migrate       apply database schema migrations (--status shows the revision)
   tenants       manage tenants
   keys          manage the API keys of tenants
-  fetch-models  download model weights into the models directory (MODELS_DIR)
+  models        list, install and verify models in the models directory (MODELS_DIR)
 
 `specivo-speech COMMAND --help` describes a command.
 """
@@ -179,8 +179,8 @@ def _keys(argv: Sequence[str]) -> int:
     return keys_main(list(argv))
 
 
-def _fetch_models(argv: Sequence[str]) -> int:
-    from specivo_speech.registry.fetch import main
+def _models(argv: Sequence[str]) -> int:
+    from specivo_speech.cli.models import main
 
     return main(list(argv))
 
@@ -192,7 +192,7 @@ COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
     "migrate": _migrate,
     "tenants": _tenants,
     "keys": _keys,
-    "fetch-models": _fetch_models,
+    "models": _models,
 }
 
 

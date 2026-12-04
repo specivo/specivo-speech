@@ -55,6 +55,7 @@ REQUEST_BODY = {
                 "diarization_unavailable",
                 "priority_not_allowed",
             ),
+            503: ("not_ready",),
         },
         create_body=REQUEST_BODY,
         extra_responses={
@@ -70,9 +71,10 @@ async def create_transcription(
 ) -> JSONResponse:
     """JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)
     and the options as a JSON part (`options`) for one-call clients. The request is checked as it will
-    run (the tenant's default language and the default model filled in); everything that can be
-    refused is refused here with 422. Answers 202 with the job, `status: queued`, and its `Location`;
-    follow it there."""
+    run (the tenant's default language filled in, the model of each stage chosen from what the running
+    workers have installed, see `GET /v1/capabilities`); everything that can be refused is refused here
+    with 422 (503 `not_ready` while no inference worker runs). Answers 202 with the job, `status:
+    queued`, and its `Location`; follow it there."""
     idem = IdempotentCreate(principal.tenant, transcriptions.OPERATION, idempotency_key, settings)
     answer = await transcriptions.create(request, principal.tenant, principal.key_id, store, idem)
     return answer.response()

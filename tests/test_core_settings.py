@@ -38,9 +38,10 @@ _DAEMON_VARS = (
     "DEVICE",
     "COMPUTE_TYPE",
     "DIARIZE_DEVICE",
-    "DEFAULT_MODEL",
-    "PRELOAD_MODEL",
     "MODEL_IDLE_UNLOAD_SECS",
+    "MODELS_READ_ONLY",
+    "MODELS_OVERLAY_DIR",
+    "ROUTING_RULES",
     "MIGRATE_ON_START",
     "WORKER_POOLS",
     "JOB_LEASE_SECS",
@@ -109,8 +110,8 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
 def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     s = DaemonSettings()
     assert (s.device, s.compute_type, s.diarize_device) == ("cuda", "float16", None)
-    assert s.default_model is None
-    assert s.preload_model is True
+    assert s.models_read_only is True, "workers only read MODELS_DIR"
+    assert s.models_overlay_dir is None
     assert s.model_idle_unload_secs == 0.0
     assert s.migrate_on_start is True
     assert (s.pools(), s.job_lease_secs, s.job_heartbeat_secs, s.job_sweep_secs) == (("inference", "media"), 90, 30, 15)
@@ -165,8 +166,7 @@ def test_field_names_are_not_accepted_as_arguments(clean_env: pytest.MonkeyPatch
         (RealtimeSettings, "RECOGNIZE_MAX_SECONDS", "max_seconds", 45.0),
         (EngineSettings, "TORCH_NUM_THREADS", "torch_num_threads", None),
         (EngineSettings, "WHISPER_THREADS", "whisper_threads", 8),
-        (DaemonSettings, "DEFAULT_MODEL", "default_model", None),
-        (DaemonSettings, "PRELOAD_MODEL", "preload_model", True),
+        (DaemonSettings, "MODELS_READ_ONLY", "models_read_only", True),
         (DaemonSettings, "JOB_LEASE_SECS", "job_lease_secs", 90),
     ],
 )
@@ -199,10 +199,27 @@ def test_every_class_ignores_empty_variables() -> None:
     ],
 )
 def test_daemon_flags_are_true_unless_0_false_no_off(clean_env, raw: str, expected: bool) -> None:
-    clean_env.setenv("PRELOAD_MODEL", raw)
+    clean_env.setenv("MODELS_READ_ONLY", raw)
     clean_env.setenv("MIGRATE_ON_START", raw)
     s = DaemonSettings()
-    assert (s.preload_model, s.migrate_on_start) == (expected, expected)
+    assert (s.models_read_only, s.migrate_on_start) == (expected, expected)
+
+
+def test_routing_rules_are_yaml(clean_env) -> None:
+    clean_env.setenv("ROUTING_RULES", "[{language: th, tier: accurate, use: whisper-th-large-v3-combined}, {use: x}]")
+    rules = Settings().routing_rules
+    assert rules[0].language == ("th",) and rules[0].tier == "accurate"
+    assert rules[0].use == "whisper-th-large-v3-combined"
+    assert (rules[1].language, rules[1].tier) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "raw", ["{use: x}", "[{language: th}]", "[{use: x, speakers: 2}]", "[{use: x, tier: best}]", "[unclosed"]
+)
+def test_invalid_routing_rules_are_refused(clean_env, raw: str) -> None:
+    clean_env.setenv("ROUTING_RULES", raw)
+    with pytest.raises(ValueError):
+        Settings()
 
 
 # --- database password rule --------------------------------------------------------

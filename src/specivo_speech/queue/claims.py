@@ -43,13 +43,14 @@ LEASE_LOST = "lease_lost"
 CANCELLED = "cancelled"
 
 
-def report_state(worker_id: uuid.UUID, state: str, models: list[str] | None = None) -> None:
-    """The worker's own row: ``state``, no current job, and its models when given."""
+def report_state(
+    worker_id: uuid.UUID, state: str, models: list[str] | None = None, installed: list[str] | None = None
+) -> None:
+    """The worker's own row: ``state``, no current job, and its loaded and installed
+    models when given."""
+    given = {k: v for k, v in (("models", models), ("installed", installed)) if v is not None}
     with begin() as conn:
-        if models is None:
-            workers.update_state(conn, worker_id, state=state, current_job_id=None)
-        else:
-            workers.update_state(conn, worker_id, state=state, current_job_id=None, models=models)
+        workers.update_state(conn, worker_id, state=state, current_job_id=None, **given)
 
 
 def claim(worker_id: uuid.UUID, config: QueueConfig) -> JobRow | None:

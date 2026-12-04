@@ -179,3 +179,57 @@ def make_due(tenant: Any, job_id: uuid.UUID) -> None:
 
     with guard.unguarded(), begin() as conn:
         conn.execute(update(jobs_table).where(jobs_table.c.id == job_id).values(run_after=utcnow()))
+
+
+# The models a test deployment has installed (one live inference worker reports them).
+TEST_MODELS = (
+    "whisper-small",
+    "whisper-large-v3",
+    "whisper-th-large-v3-combined",
+    "gigaam-v4-ctc",
+    "silero-vad-v6",
+    "wav2vec2-base-960h-en",
+    "wav2vec2-large-xlsr-53-th",
+    "pyannote-community-1",
+)
+
+
+def plan_of(request: dict[str, Any], installed: Sequence[str] = TEST_MODELS) -> dict[str, Any]:
+    """The plan the API would store for a job's ``request`` (``{"transcription": ...}``)
+    on a deployment with ``installed``."""
+    from specivo_speech.pipeline import planner
+    from specivo_speech.registry import catalogue
+
+    given = request["transcription"]
+    cat = catalogue.cached()
+    wanted = planner.Request(
+        language=given.get("language") or "auto",
+        tier=given.get("tier") or "balanced",
+        pins=dict(given.get("models") or {}),
+        word_timings=given.get("word_timings") or "preferred",
+        diarization=(given.get("diarization") or {}).get("mode") or "preferred",
+    )
+    return planner.plan(wanted, planner.Available.of(cat.require(i) for i in installed)).to_json()
+
+
+def register_inference_worker(
+    installed: Sequence[str] = TEST_MODELS, pool: str = "inference", state: str = "idle"
+) -> uuid.UUID:
+    """A live inference worker row that has ``installed`` (what the planner routes to)."""
+    from specivo_speech.store.repos import workers
+
+    worker_id = new_id()
+    with begin() as conn:
+        workers.register(
+            conn,
+            workers.NewWorker(
+                id=worker_id,
+                kind="inference",
+                host="node-1",
+                version="0.1.0",
+                pool=pool,
+                state=state,
+                installed=list(installed),
+            ),
+        )
+    return worker_id

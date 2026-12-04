@@ -2,7 +2,7 @@
 
 Only options the service can honour are accepted; unknown fields are refused with
 ``422 invalid_params``, so a client never believes an option took effect when it did
-not. Later releases add fields (``languages``, ``code_switching``, ``tier``, ``hints``,
+not. Later releases add fields (``languages``, ``code_switching``, ``hints``,
 ``processing``, ``fallback``, ``audio``, ``webhook``, ``url``, ``retention.transcript_days``,
 speaker bounds, per-language model pins) without changing these; until then each of them
 is refused like any unknown field.
@@ -57,12 +57,25 @@ class Retention(RequestModel):
 ModelId = Annotated[str, StringConstraints(min_length=1, max_length=100)]
 
 
+_PIN = (
+    "A model id from `GET /v1/capabilities` (`models`). A pinned model that is unknown or not installed on a "
+    "running worker gives 422 `model_unavailable`; one that does not cover the language, 422 "
+    "`unsupported_language`. Never a substitute."
+)
+
+
 class ModelPins(RequestModel):
-    recognition: ModelId | None = Field(
-        default=None,
-        description="A model id from `GET /v1/models`. A pinned model that is unknown, not enabled, or does not "
-        "cover the language gives 422 (`model_unavailable`, `unsupported_language`); never a substitute.",
+    recognition: ModelId | None = Field(default=None, description=f"The recogniser. {_PIN}")
+    alignment: ModelId | None = Field(
+        default=None, description=f"The aligner (used only when the recogniser gives no word timings). {_PIN}"
     )
+    diarization: ModelId | None = Field(default=None, description=f"The speaker separation model. {_PIN}")
+
+
+class Tier(StrEnum):
+    FAST = "fast"
+    BALANCED = "balanced"
+    ACCURATE = "accurate"
 
 
 Language = Annotated[
@@ -80,7 +93,14 @@ class TranscriptionOptions(RequestModel):
     """Options shared by the JSON and the multipart form of the request."""
 
     language: Language | None = None
-    models: ModelPins | None = Field(default=None, description="Pins per stage; without them the default model.")
+    tier: Tier = Field(
+        default=Tier.BALANCED,
+        description="The quality tier the recogniser is chosen by (the deployment's routing rules first, then the "
+        "installed models of this tier, else of the nearest one).",
+    )
+    models: ModelPins | None = Field(
+        default=None, description="Pins per stage; without them the planner chooses (see `GET /v1/capabilities`)."
+    )
     word_timings: WordTimings = WordTimings.PREFERRED
     diarization: DiarizationMode | Diarization = Field(
         default=DiarizationMode.PREFERRED,

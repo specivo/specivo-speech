@@ -9,11 +9,12 @@
 #         the host needs the NVIDIA container toolkit) docker build --target cuda .
 #
 # The process is chosen by the command: `specivo-speech api | realtime | daemon |
-# migrate | keys | fetch-models`. No model weights are downloaded at build time and no
-# token is a build argument. Weights live outside the image and the container, in the
-# models directory MODELS_DIR=/models: a host directory bind-mounted there (compose:
-# MODELS_HOST_DIR), owned by uid 10005. Run `specivo-speech fetch-models` against it,
-# or let the engine download on first load.
+# migrate | keys | models`. No model weights are downloaded at build time and no token
+# is a build argument. Weights live outside the image and the container, in the models
+# directory MODELS_DIR=/models: a host directory bind-mounted there (compose:
+# MODELS_HOST_DIR), owned by uid 10005. Install them with `specivo-speech models install
+# MODEL_ID...` (the only process that writes it); workers read it (MODELS_READ_ONLY=true
+# by default, a :ro mount) and never download.
 
 # Base images pinned by digest (multi-platform index), so a rebuild gets the same
 # bytes. To update: `docker buildx imagetools inspect <image:tag>` and copy the

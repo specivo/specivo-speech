@@ -6,9 +6,10 @@ is none (the copy was deleted meanwhile), or the copy's content is gone, it hand
 job over to the ``media`` pool first (a hand-over like any other, counted against the
 limit). The engines only ever read that audio, never the upload itself.
 
-The job's request (``{"transcription": {...}}``) carries everything decided at
-submission (model, language, word timings, diarization, retention); the worker reads no
-settings and ignores keys it does not know. Only the finishing step writes
+The job's plan (``jobs.plan``, ``pipeline.planner.Plan``) carries every model decided
+at submission, its request (``{"transcription": {...}}``) the options (word timings,
+diarization, retention); the worker reads no routing settings and ignores keys it does
+not know. A job without a plan fails at once (``invalid_request``). Only the finishing step writes
 more than the stage: the job's result first (conditional on the job still being ours),
 then the transcript row, a usage record, an outbox event and a job event, in one
 transaction.
@@ -29,12 +30,11 @@ the job ``succeeded``.
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 import uuid
 from collections.abc import Generator, Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -48,8 +48,9 @@ from specivo_speech.core.ids import id_time, new_id
 from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import recognition_audio
+from specivo_speech.pipeline import planner
 from specivo_speech.pipeline.assemble import assemble as assemble_segments
-from specivo_speech.registry import model_registry as reg
+from specivo_speech.pipeline.planner import Plan
 from specivo_speech.stages.types import AudioRef, StageName, VadOptions
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, outbox, transcripts, usage
@@ -65,27 +66,21 @@ log = logging.getLogger("daemon.job")
 
 TRANSCRIPT_FORMAT_VERSION = v1.VERSION
 
-__all__ = ["LostClaim", "Settings", "plan_for", "process"]
+__all__ = ["LostClaim", "Settings", "process"]
 
 
 @dataclass(frozen=True)
 class Settings:
     """The job's transcription settings as stored at submission; unknown keys ignored."""
 
-    model_id: str | None
-    language: str | None
     word_timings: str
-    diarization: str
     source_retention: str
 
     @classmethod
     def of(cls, job: JobRow) -> Settings:
         given = _mapping(job.request.get("transcription"))
         return cls(
-            model_id=_mapping(given.get("models")).get("recognition") or job.primary_model_id,
-            language=given.get("language"),
             word_timings=given.get("word_timings") or "preferred",
-            diarization=_mapping(given.get("diarization")).get("mode") or "preferred",
             source_retention=_mapping(given.get("retention")).get("source") or "keep",
         )
 
@@ -94,38 +89,20 @@ def _mapping(value: object) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-@dataclass(frozen=True)
-class Plan:
-    model_id: str
-    engine: str
-    language: str
-    diarize_method: str
-    word_timings_supported: bool
-    warnings: list[dict[str, Any]] = field(default_factory=list)
+# A preferred stage the plan could not give a model: the job's warning.
+_UNAVAILABLE_WARNINGS = {
+    "alignment": ("alignment_unavailable", "no aligner is installed for the language; the words have no times"),
+    "diarization": ("diarization_unavailable", "no speaker separation model is installed"),
+}
 
 
-def plan_for(settings: Settings, spec: reg.ModelSpec, can_diarize: bool = True) -> Plan:
-    """What runs: the model's language, pyannote when diarization is wanted, the model
-    allows it and the worker has a diarizer, and a warning for each preferred feature
-    that is missing."""
-    warnings: list[dict[str, Any]] = []
-    wants_speakers = settings.diarization != "off"
-    method = "pyannote" if wants_speakers and can_diarize and "pyannote" in spec.diarization else "none"
-    if wants_speakers and method == "none":
-        message = "no speaker separation is available for this model on this worker"
-        warnings.append({"code": "diarization_unavailable", "stage": "diarization", "message": message})
-    if settings.word_timings != "off" and not spec.word_timestamps:
-        warnings.append(
-            {"code": "word_timings_unavailable", "stage": "alignment", "message": "the model gives no word times"}
-        )
-    return Plan(
-        model_id=spec.id,
-        engine=spec.engine,
-        language=reg.resolve_language(spec, settings.language),
-        diarize_method=method,
-        word_timings_supported=spec.word_timestamps,
-        warnings=warnings,
-    )
+def plan_warnings(job_plan: Plan) -> list[dict[str, Any]]:
+    """A warning for each preferred stage the plan found no model for."""
+    out = []
+    for stage, (code, message) in _UNAVAILABLE_WARNINGS.items():
+        if job_plan.stages()[stage].status == planner.UNAVAILABLE:
+            out.append({"code": code, "stage": stage, "message": message})
+    return out
 
 
 class _CopyLost(Exception):
@@ -272,8 +249,8 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
         "Job %s succeeded in %.1fs (model=%s language=%s)",
         job.id,
         outcome.transcribe_secs,
-        outcome.plan.model_id,
-        outcome.plan.language,
+        outcome.plan.recognizer,
+        outcome.language,
     )
 
 
@@ -305,6 +282,7 @@ def _duration_secs(audio: FileRow) -> float | None:
 @dataclass(frozen=True)
 class _Outcome:
     plan: Plan
+    language: str
     output: build.Output
     transcribe_secs: float
     facts: dict[str, Any]
@@ -316,14 +294,6 @@ class _Audio:
     duration: float | None  # seconds, from its probe
 
 
-def _spec(settings: Settings) -> reg.ModelSpec:
-    model_id = settings.model_id or reg.DEFAULT_MODEL_ID
-    spec = reg.get(model_id)
-    if spec is None:
-        raise reg.ComboError(f"unknown model '{model_id}'")
-    return spec
-
-
 def _audio_ref(audio: _Audio) -> AudioRef:
     """The recognition audio for the stages: its probed duration, else its header's."""
     known = _ms(audio.duration) if audio.duration is not None else recognition_audio.duration_ms(audio.path)
@@ -332,40 +302,32 @@ def _audio_ref(audio: _Audio) -> AudioRef:
 
 def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | None) -> _Outcome:
     """The job's stages through the runner (the model is loaded inside, untimed)."""
-    settings = Settings.of(job.row)
-    spec = _spec(settings)
-    plan = plan_for(settings, spec, manager.can_diarize())
-    choice = inference.Choice(
-        spec=spec,
-        language=plan.language,
-        word_timings=settings.word_timings,
-        word_timings_supported=plan.word_timings_supported,
-        diarization=settings.diarization,
-        diarize=plan.diarize_method == "pyannote",
-        vad=vad_options(),
-    )
-    result = inference.run(job, manager, choice, _audio_ref(audio), scratch)
+    job_plan = Plan.from_json(job.row.plan)
+    planned = inference.stages(job_plan, manager, _audio_ref(audio), vad_options())
+    result = inference.run(job, planned, _audio_ref(audio), scratch)
     record = result.record(StageName.RECOGNITION)
     transcribe_secs = (record.duration_ms or 0) / 1000 if record is not None else 0.0
-    warnings = [*plan.warnings, *result.warnings]
+    warnings = [*plan_warnings(job_plan), *result.warnings]
+    diarized = job_plan.diarization.status == planner.PLANNED
     facts = {
-        "model": plan.model_id,
-        "language": plan.language,
-        "diarize_method": plan.diarize_method,
+        "model": job_plan.recognizer,
+        "language": job_plan.language,
+        "diarize_method": "pyannote" if diarized else "none",
         "duration_secs": audio.duration,
         "transcribe_secs": round(transcribe_secs, 3),
         "device": manager.device,
         "warnings": warnings,
     }
-    plan = dataclasses.replace(plan, warnings=warnings)
     output = build.Output(
-        segments=assemble_segments(result.state, punctuated=spec.punctuation),
+        segments=assemble_segments(result.state, punctuated=job_plan.punctuation.status == planner.IN_RECOGNITION),
         chunks=result.state.chunks,
         recognized=result.state.recognized or (),
         records=result.records,
         warnings=warnings,
     )
-    return _Outcome(plan=plan, output=output, transcribe_secs=transcribe_secs, facts=facts)
+    return _Outcome(
+        plan=job_plan, language=job_plan.language, output=output, transcribe_secs=transcribe_secs, facts=facts
+    )
 
 
 def vad_options() -> VadOptions:

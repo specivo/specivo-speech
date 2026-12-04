@@ -49,6 +49,8 @@ class NewJob:
     id: uuid.UUID
     request: dict[str, Any]
     input_file_id: uuid.UUID | None = None
+    # The models of each stage, decided at submit (pipeline.planner.Plan.to_json()).
+    plan: dict[str, Any] | None = None
     key_id: uuid.UUID | None = None
     type: str = "transcription"
     pool: str = pools.MEDIA
@@ -160,6 +162,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewJob) -> JobRow:
             pool=new.pool,
             priority=new.priority,
             request=new.request,
+            plan=new.plan,
             primary_model_id=new.primary_model_id,
             input_file_id=new.input_file_id,
             max_attempts=new.max_attempts,

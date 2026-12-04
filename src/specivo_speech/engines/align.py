@@ -4,8 +4,11 @@
 The model of a language is loaded on demand, the first time segments of that language
 come, and replaces the model of the language before it: one aligner model is held at a
 time. (There is no preloaded list of languages: each one costs about 1 GB.) Which model
-serves a language is WhisperX's default list, with ``ALIGNMENT_MODELS`` taking
-precedence; a language with no model is ``alignment_unavailable``.
+serves a language is the job's plan: ``use()`` gives the adapter the catalogue entry of
+each language (the planner chose them from the installed aligners); a language without
+one is ``alignment_unavailable``. Every model is loaded from its directory under
+``MODELS_DIR`` (``models install``): a Hugging Face checkpoint by path, a torchaudio
+bundle by name with its weight file in that directory. Nothing is downloaded.
 
 Each segment is aligned on its own, so the segments come back in the same number and
 order: ``words`` filled with the words the aligner could time (a word it could not
@@ -20,8 +23,8 @@ Only each segment's own samples (with ``PAD_MS`` around them) are read from the 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from specivo_speech.core import models_dir
@@ -29,6 +32,8 @@ from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.engines import recognition_audio
 from specivo_speech.engines.memory import free_device_memory, is_out_of_memory
 from specivo_speech.engines.versions import library_version
+from specivo_speech.registry import installed
+from specivo_speech.registry.catalogue import primary
 from specivo_speech.stages.errors import PermanentStageError, ResourceExhausted, StageStopped
 from specivo_speech.stages.protocols import ModelEntry, StageContext
 from specivo_speech.stages.types import AdapterInfo, AudioRef, RecSegment, Word
@@ -38,11 +43,6 @@ log = logging.getLogger("daemon.engines.align")
 MODEL_ID = "wav2vec2-align"
 # Audio read around a segment, so a word at its edge is not cut.
 PAD_MS = 500
-
-# Models that serve a language better than WhisperX's default (or where it has none).
-ALIGNMENT_MODELS: dict[str, str] = {
-    "th": "airesearch/wav2vec2-large-xlsr-53-th",
-}
 
 # A word as the aligner times it: text, start and end in seconds (None: not timed), score.
 TimedWord = tuple[str, float | None, float | None, float | None]
@@ -76,48 +76,35 @@ class _Model:
         return [(str(w.get("word", "")), w.get("start"), w.get("end"), w.get("score")) for w in result["word_segments"]]
 
 
-def model_name(language: str) -> str | None:
-    """The aligner model of ``language``: ours first, then WhisperX's defaults."""
-    from whisperx.alignment import DEFAULT_ALIGN_MODELS_HF, DEFAULT_ALIGN_MODELS_TORCH
-
-    for table in (ALIGNMENT_MODELS, DEFAULT_ALIGN_MODELS_TORCH, DEFAULT_ALIGN_MODELS_HF):
-        if language in table:
-            return table[language]
-    return None
-
-
-def _load_backend(language: str, device: str) -> AlignBackend:
+def _load_backend(model: ModelEntry, language: str, device: str) -> AlignBackend:
     import whisperx
 
-    name = model_name(language)
-    if name is None:
-        raise PermanentStageError("alignment_unavailable", f"no aligner for {language}")
     settings = load_engine_settings()
+    path = installed.require(model, settings.models_dir)
+    bundle = model.options.get("torchaudio_bundle")
+    # A torchaudio bundle by its name, its weight file in the model's directory; a
+    # Hugging Face checkpoint by the directory itself.
+    name, model_dir = (str(bundle), str(path)) if bundle else (str(path), None)
     try:
-        # Hugging Face models go to the hub cache, torchaudio bundles to TORCH_HOME/hub,
-        # both under MODELS_DIR.
-        with models_dir.loading(f"the aligner {name} ({language})", None, settings):
-            # WhisperX's align() splits sentences with NLTK and would download its data
-            # into ~/nltk_data at job time: fetched (or required) under MODELS_DIR here.
+        with models_dir.loading(f"the aligner {model.id} ({language})", model.id, settings):
+            # WhisperX's align() splits sentences with NLTK: its data must be installed.
             models_dir.ensure_punkt(settings)
-            model, metadata = whisperx.load_align_model(
-                language_code=language, device=device, model_name=name, model_cache_only=settings.models_read_only
+            loaded, metadata = whisperx.load_align_model(
+                language_code=language, device=device, model_name=name, model_dir=model_dir, model_cache_only=True
             )
     except ValueError as exc:  # WhisperX could not load the model
-        if settings.models_read_only:  # not in the read-only directory
-            raise models_dir.not_installed(
-                f"the aligner {name} ({language})", settings.models_dir, models_dir.fetch_hint(None)
-            ) from exc
-        raise PermanentStageError("alignment_unavailable", f"the aligner {name} for {language} did not load") from exc
-    return _Model(model, metadata, device)
+        raise PermanentStageError("alignment_unavailable", f"the aligner {model.id} did not load") from exc
+    return _Model(loaded, metadata, device)
 
 
 @dataclass
 class Wav2Vec2Aligner:
-    """``Aligner``. ``backend`` loads one language's model (a fake in tests)."""
+    """``Aligner``. ``backend`` loads one language's model (a fake in tests); ``models``
+    is the catalogue entry of each language (``use``)."""
 
-    backend: Callable[[str, str], AlignBackend] = _load_backend
+    backend: Callable[[ModelEntry, str, str], AlignBackend] = _load_backend
     device: str = "cpu"
+    models: Mapping[str, ModelEntry] = field(default_factory=dict)
     _language: str | None = None
     _model: AlignBackend | None = None
 
@@ -127,6 +114,10 @@ class Wav2Vec2Aligner:
     def load(self, model: ModelEntry | None = None, device: str = "cpu", compute_type: str = "") -> None:
         """Nothing is loaded yet: a language's model loads when its segments come."""
         self.device = device
+
+    def use(self, models: Mapping[str, ModelEntry]) -> None:
+        """The aligner of each language for the next job (its plan's choice)."""
+        self.models = dict(models)
 
     def unload(self) -> None:
         if self._model is not None:
@@ -140,8 +131,11 @@ class Wav2Vec2Aligner:
 
     def _for(self, language: str) -> AlignBackend:
         if self._model is None or self._language != language:
+            entry = self.models.get(language) or self.models.get(primary(language))
+            if entry is None:
+                raise PermanentStageError("alignment_unavailable", f"no aligner installed for {language}")
             self.unload()  # one aligner model at a time
-            self._model = self.backend(language, self.device)
+            self._model = self.backend(entry, language, self.device)
             self._language = language
         return self._model
 
