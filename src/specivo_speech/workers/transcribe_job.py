@@ -13,19 +13,24 @@ more than the stage: the job's result first (conditional on the job still being 
 then the transcript row, a usage record, an outbox event and a job event, in one
 transaction.
 
-The job stops at safe points (``stop.check()``, before the model load and before the
-transcription) when the worker asks it to: its lease was lost, its cancel was requested,
-or the worker is shutting down. A model load or a transcription that has started runs to
-its end. After the transcription the job is finishing: a lost lease or a cancel stops it
+The recognition runs through the stage runner (``workers.inference``): the job's stages
+are recorded on its row, the finished recognition is kept as a checkpoint that a later
+attempt of the same job restores instead of transcribing again, and the engine runs
+whole as the recognition stage (alignment and diarization inside it).
+
+The job stops at safe points (``stop.check()``, before each stage, after the model load
+and between retries) when the worker asks it to: its lease was lost, its cancel was
+requested, or the worker is shutting down. A model load or a transcription that has
+started runs to its end. After the transcription the job is finishing: a lost lease or a cancel stops it
 once more before anything is stored (a shutdown does not); a cancel later than that ends
 the job ``succeeded``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
-import time
 import uuid
 from collections.abc import Generator, Mapping
 from contextlib import ExitStack, contextmanager
@@ -41,7 +46,10 @@ from specivo_speech.core import pools
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import id_time, new_id
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.engines import recognition_audio
+from specivo_speech.pipeline.legacy import engine_raw
 from specivo_speech.registry import model_registry as reg
+from specivo_speech.stages.types import AudioRef, StageName
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, outbox, transcripts, usage
 from specivo_speech.store.repos.transcripts import NewTranscript
@@ -49,7 +57,8 @@ from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.transcript import v1
 from specivo_speech.transcript.assemble import Run, assemble, ms
-from specivo_speech.workers.steps import LostClaim, hand_over, input_file, remove_quietly, set_stage
+from specivo_speech.workers import inference
+from specivo_speech.workers.steps import LostClaim, hand_over, input_file, remove_quietly
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.job")
@@ -234,9 +243,10 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
         audio = file if file.role == "recognition" else files.recognition_copy(conn, tenant, file.id)
     if audio is None:
         _to_media(job, worker_id)
+    running = inference.Job(job, worker_id, blobs, stop)
     try:
         with _source(blobs, audio, stop, copy=audio is not file) as source:
-            outcome = _recognise(job, manager, worker_id, _Audio(source, _duration_secs(audio)), stop)
+            outcome = _recognise(running, manager, _Audio(source, _duration_secs(audio)), store.scratch_dir)
     except _CopyLost:
         _to_media(job, worker_id, lost=audio)
     # Finishing: a shutdown lets it store the result (with a bounded extra grace); a
@@ -254,6 +264,7 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
         else:
             remove_quietly(blobs, transcript.blob_key)
         raise
+    inference.drop_work(blobs, job.id)
     _release_source(blobs, job, file)
     log.info(
         "Job %s succeeded in %.1fs (model=%s language=%s)",
@@ -303,18 +314,37 @@ class _Audio:
     duration: float | None  # seconds, from its probe
 
 
-def _recognise(job: JobRow, manager: Any, worker_id: uuid.UUID, audio: _Audio, stop: StopSignal) -> _Outcome:
-    """Load the model and transcribe the local copy of the recognition audio."""
-    tenant = TenantContext(job.tenant_id)
-    settings = Settings.of(job)
-    stop.check()
-    spec = manager.ensure(settings.model_id or reg.DEFAULT_MODEL_ID)
+def _spec(settings: Settings) -> reg.ModelSpec:
+    model_id = settings.model_id or reg.DEFAULT_MODEL_ID
+    spec = reg.get(model_id)
+    if spec is None:
+        raise reg.ComboError(f"unknown model '{model_id}'")
+    return spec
+
+
+def _audio_ref(audio: _Audio) -> AudioRef:
+    """The recognition audio for the stages: its probed duration, else its header's."""
+    known = ms(audio.duration) if audio.duration is not None else recognition_audio.duration_ms(audio.path)
+    return AudioRef(path=audio.path, duration_ms=known)
+
+
+def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | None) -> _Outcome:
+    """The job's stages through the runner (the model is loaded inside, untimed)."""
+    settings = Settings.of(job.row)
+    spec = _spec(settings)
     plan = plan_for(settings, spec)
-    stop.check()
-    set_stage(tenant, job, worker_id, "transcribing", {"model": plan.model_id, "language": plan.language})
-    started = time.monotonic()
-    raw = manager.transcribe(plan.model_id, audio.path, plan.language, plan.diarize_method)
-    transcribe_secs = time.monotonic() - started
+    choice = inference.Choice(
+        spec=spec,
+        language=plan.language,
+        word_timings=settings.word_timings,
+        word_timings_supported=plan.word_timings_supported,
+        diarization=settings.diarization,
+        diarize=plan.diarize_method == "pyannote",
+    )
+    result = inference.run(job, manager, choice, _audio_ref(audio), scratch)
+    record = result.record(StageName.RECOGNITION)
+    transcribe_secs = (record.duration_ms or 0) / 1000 if record is not None else 0.0
+    warnings = [*plan.warnings, *result.warnings]
     facts = {
         "model": plan.model_id,
         "language": plan.language,
@@ -322,9 +352,10 @@ def _recognise(job: JobRow, manager: Any, worker_id: uuid.UUID, audio: _Audio, s
         "duration_secs": audio.duration,
         "transcribe_secs": round(transcribe_secs, 3),
         "device": manager._device,
-        "warnings": plan.warnings,
+        "warnings": warnings,
     }
-    return _Outcome(plan=plan, raw=raw, transcribe_secs=transcribe_secs, facts=facts)
+    plan = dataclasses.replace(plan, warnings=warnings)
+    return _Outcome(plan=plan, raw=engine_raw(result.state), transcribe_secs=transcribe_secs, facts=facts)
 
 
 def _document(job: JobRow, file: FileRow, manager: Any, outcome: _Outcome) -> dict[str, Any]:

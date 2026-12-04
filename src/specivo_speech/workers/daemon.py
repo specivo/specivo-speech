@@ -45,15 +45,15 @@ from specivo_speech.queue import claims, failures
 from specivo_speech.queue.claims import CANCELLED, LEASE_LOST
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.wakeup import PollingWaiter, Waiter
+from specivo_speech.stages.errors import StageStopped
 from specivo_speech.store.engine import db_unreachable
 from specivo_speech.store.rows import JobRow
-from specivo_speech.workers import media_job, transcribe_job
+from specivo_speech.workers import inference, media_job, transcribe_job
 from specivo_speech.workers.steps import HandedOver, LostClaim
 from specivo_speech.workers.supervisor import (
     Ending,
     Grace,
     JobThread,
-    StopRequested,
     StopSignal,
     supervise,
 )
@@ -170,9 +170,9 @@ class Worker:
             log.info("Job %s handed over to pool %s", job.id, error.pool)
         elif isinstance(error, LostClaim) or stop.reason == LEASE_LOST:
             log.warning("Job %s is no longer ours (lease lost, handed on or deleted); its result is dropped", job.id)
-        elif isinstance(error, StopRequested) and stop.reason == CANCELLED:
+        elif isinstance(error, StageStopped) and stop.reason == CANCELLED:
             self._end_cancelled(job)
-        elif isinstance(error, StopRequested):
+        elif isinstance(error, StageStopped):
             self._hand_back(job)
         elif isinstance(error, MediaRefused):
             # A refused upload is the file's fault, not the service's: no traceback.
@@ -184,7 +184,9 @@ class Worker:
             self._record_or_keep(job, error)
 
     def record_failure(self, job: JobRow, error: BaseException) -> None:
-        failures.record_failure(job, error, self.worker_id, self.config)
+        outcome = failures.record_failure(job, error, self.worker_id, self.config)
+        if outcome is not None and outcome.status != "queued":
+            self._drop_work(job)  # it ended: its checkpoints end with it
 
     def finish_pending(self) -> None:
         """At exit: one more try to record a failure still pending; else hand the job back
@@ -213,9 +215,15 @@ class Worker:
         try:
             if not claims.end_cancelled(job, self.worker_id):
                 log.warning("Job %s is no longer ours; not marking it cancelled", job.id)
+                return
         except Exception as exc:
             # The lease runs out; the sweep ends it ``cancelled`` (cancel_requested is set).
             log.warning("Could not end job %s as cancelled: %s", job.id, str(exc).strip()[:200])
+            return
+        self._drop_work(job)
+
+    def _drop_work(self, job: JobRow) -> None:
+        inference.drop_work(self.blobs.for_tenant(TenantContext(job.tenant_id)), job.id)
 
     def _record_or_keep(self, job: JobRow, error: BaseException) -> None:
         """Record the failure; keep it for later when the database is unreachable; hand

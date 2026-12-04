@@ -53,6 +53,17 @@ def transcript(tenant: TenantContext, transcript_id: uuid.UUID) -> str:
     return f"{tenant_prefix(tenant)}transcripts/{transcript_id}{_TRANSCRIPT_SUFFIX}"
 
 
+def work_prefix(tenant: TenantContext, job_id: uuid.UUID) -> str:
+    """Everything a job keeps between its attempts (stage checkpoints), ending in "/"."""
+    return f"{tenant_prefix(tenant)}work/{job_id}/"
+
+
+def work(tenant: TenantContext, job_id: uuid.UUID, name: str) -> str:
+    """One of the job's work blobs; ``name`` is the service's own (a stage name plus a
+    suffix), never a client's."""
+    return validate(f"{work_prefix(tenant, job_id)}{name}")
+
+
 def validate(key: str) -> str:
     """``key`` when it is a well-formed key; ``InvalidKey`` otherwise."""
     if not key or len(key) > MAX_KEY_LENGTH or not all(_SEGMENT.fullmatch(s) for s in key.split("/")):

@@ -55,12 +55,16 @@ JOB_ERROR_CODES = (
     "invalid_request",
     "transcription_failed",
     "worker_crashed",
+    "unsupported_language",
+    "no_speech",
+    "alignment_unavailable",
+    "diarization_unavailable",
+    "stage_failed",
 )
 # A job's history (store job_events kinds).
 EVENT_KINDS = (
     "created",
     "claimed",
-    "transcribing",
     "succeeded",
     "retry_scheduled",
     "failed",
@@ -72,9 +76,23 @@ EVENT_KINDS = (
     "preparing",
     "prepared",
     "handed_over",
+    "stage_started",
+    "stage_retry",
+    "stage_finished",
+    "stage_restored",
 )
-STAGES = ("preparing", "transcribing")
-WARNING_CODES = ("word_timings_unavailable", "diarization_unavailable")
+# Values of a job's `stage`: the media pool's `preparing`, then the adapter stages.
+PIPELINE_STAGES = ("vad", "language_id", "recognition", "alignment", "diarization", "punctuation")
+STAGES = ("preparing", *PIPELINE_STAGES)
+STAGE_STATUSES = ("pending", "running", "ok", "skipped", "failed")
+STAGE_REASONS = ("in_recognition", "not_requested", "not_needed", "unavailable", "failed")
+WARNING_CODES = (
+    "word_timings_unavailable",
+    "diarization_unavailable",
+    "alignment_failed",
+    "diarization_failed",
+    "punctuation_failed",
+)
 
 
 class ModelSettings(ResponseModel):
@@ -115,7 +133,12 @@ class JobError(ResponseModel):
 
     code: str = open_string(JOB_ERROR_CODES, "Why it failed.", examples=["unsupported_input"])
     message: str
-    stage: str | None = Field(default=None, description="The stage that failed, when known.")
+    stage: str | None = open_string(
+        STAGES,
+        "The stage that failed, when known. Null for a failure outside a stage (a model that could not "
+        "be loaded, storing the result).",
+        default=None,
+    )
     retryable: bool = Field(description="True when `POST /v1/jobs/{id}/retry` may succeed without a change.")
 
 
@@ -125,11 +148,45 @@ class JobWarning(ResponseModel):
     message: str
 
 
+class JobStage(ResponseModel):
+    """One stage of a transcription as the job runs it, in the order they run."""
+
+    stage: str = open_string(PIPELINE_STAGES, "The stage.")
+    status: str = open_string(
+        STAGE_STATUSES, "`pending` (not reached), `running`, `ok`, `skipped` (see `reason`) or `failed`."
+    )
+    reason: str | None = open_string(
+        STAGE_REASONS,
+        "Why it was skipped or failed: `in_recognition` (the recogniser did it), `not_requested`, `not_needed`, "
+        "`unavailable` (no model can), `failed` (a preferred stage that failed; the job went on with a warning).",
+        default=None,
+    )
+    model: str | None = Field(default=None, description="The model that runs it, when the stage has one.")
+    progress: float | None = Field(default=None, ge=0, le=1, description="0 to 1 while it runs; 1 when `ok`.")
+    tries: int = Field(default=0, description="Tries in this attempt (a transient failure is retried in place).")
+    duration_ms: int | None = Field(default=None, description="How long it ran, once it ended.")
+    restored: bool = Field(
+        default=False, description="Its output came from a checkpoint of an earlier attempt of the same job."
+    )
+
+
 class JobResource(ResponseModel):
     id: uuid.UUID
     type: str = open_string(JobType, "`transcription`; later `conversion`, `edit`.")
     status: JobStatus
-    stage: str | None = open_string(STAGES, "The stage running now, or the last one that ran.")
+    stage: str | None = open_string(
+        STAGES,
+        "The stage running now: `preparing` in the media pool, then a pipeline stage. Null while the job is "
+        "queued, between two stages, and after it ended (see `stages` for what ran).",
+    )
+    progress: float | None = Field(
+        default=None, ge=0, le=1, description="Overall progress of the transcription stages, 0 to 1; null before."
+    )
+    stages: list[JobStage] = Field(
+        default_factory=list,
+        description="The transcription stages of the current attempt with their status (empty until the "
+        "inference worker plans them; cleared by a retry).",
+    )
     priority: int
     request: JobRequest
     input_file_id: uuid.UUID | None

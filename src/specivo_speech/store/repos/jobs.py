@@ -60,6 +60,16 @@ class NewJob:
 
 
 @dataclass(frozen=True)
+class StagesUpdate:
+    """What the stage runner writes: every stage record, the stage running now (None
+    between stages) and the overall progress."""
+
+    stages: list[dict[str, Any]]
+    stage: str | None
+    progress: float | None
+
+
+@dataclass(frozen=True)
 class Failure:
     error: dict[str, Any]
     retryable: bool
@@ -296,13 +306,16 @@ def delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> bool:
 @tenant_scoped
 def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow | None:
     """Put a ``failed`` job back in the queue with fresh attempts, lease losses and
-    hand-overs; None when not failed."""
+    hand-overs; None when not failed. Its stage records and progress are cleared: a
+    retried job starts from its first stage (checkpoints end with the job)."""
     stmt = (
         update(jobs)
         .where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id, jobs.c.status == "failed")
         .values(
             status="queued",
             stage=None,
+            stages=None,
+            progress=None,
             attempts=0,
             lease_losses=0,
             handovers=0,
@@ -325,6 +338,29 @@ def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow 
 @tenant_scoped
 def set_stage(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID, stage: str) -> bool:
     stmt = update(jobs).where(*_mine(tenant, job_id, worker_id)).values(stage=stage, updated_at=utcnow())
+    return changed(conn.execute(stmt))
+
+
+@tenant_scoped
+def set_stages(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID, update_: StagesUpdate
+) -> bool:
+    """The job's stage records, the stage running now and the overall progress (the
+    stage runner's journal). False when the job is no longer ours."""
+    stmt = (
+        update(jobs)
+        .where(*_mine(tenant, job_id, worker_id))
+        .values(stages=update_.stages, stage=update_.stage, progress=update_.progress, updated_at=utcnow())
+    )
+    return changed(conn.execute(stmt))
+
+
+@tenant_scoped
+def set_progress(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID, progress: float
+) -> bool:
+    """The overall progress, 0 to 1 (not indexed; written at most every few seconds)."""
+    stmt = update(jobs).where(*_mine(tenant, job_id, worker_id)).values(progress=progress)
     return changed(conn.execute(stmt))
 
 

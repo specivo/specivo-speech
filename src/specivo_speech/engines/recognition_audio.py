@@ -37,3 +37,13 @@ def require(path: Path | str) -> None:
         raise UnsupportedInput("the recognition audio could not be read") from exc
     if (info.format, info.subtype, info.samplerate, info.channels) != (FORMAT, SUBTYPE, SAMPLE_RATE, CHANNELS):
         raise UnsupportedInput("the input is not 16 kHz mono recognition audio (FLAC, 16-bit PCM)")
+
+
+def duration_ms(path: Path | str) -> int:
+    """The recognition audio's duration from its header (no sample decoded);
+    ``UnsupportedInput`` when it is not recognition audio."""
+    import soundfile
+
+    require(path)
+    info = soundfile.info(str(path))
+    return round(info.frames * 1000 / info.samplerate)

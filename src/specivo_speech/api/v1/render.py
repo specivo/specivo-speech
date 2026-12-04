@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+from pydantic import ValidationError
 
 from specivo_speech.api.v1.schemas.files import FileResource, FileStatus, MediaInfo
 from specivo_speech.api.v1.schemas.jobs import (
@@ -11,10 +14,13 @@ from specivo_speech.api.v1.schemas.jobs import (
     JobRequest,
     JobResource,
     JobResult,
+    JobStage,
     JobStatus,
     JobWarning,
 )
 from specivo_speech.store.rows import FileRow, JobEventRow, JobRow
+
+log = logging.getLogger("api.render")
 
 
 def file_resource(row: FileRow) -> FileResource:
@@ -35,12 +41,26 @@ def file_resource(row: FileRow) -> FileResource:
     )
 
 
+def _stages(stored: list[dict[str, Any]] | None) -> list[JobStage]:
+    """The job's stage records; a record that does not read as a stage is left out (and
+    logged) rather than failing the whole response."""
+    shown = []
+    for record in stored or []:
+        try:
+            shown.append(JobStage.model_validate(record))
+        except ValidationError:
+            log.warning("A stage record of a job could not be shown and is left out")
+    return shown
+
+
 def job_resource(row: JobRow) -> JobResource:
     return JobResource(
         id=row.id,
         type=row.type,
         status=JobStatus(row.status),
         stage=row.stage,
+        progress=row.progress,
+        stages=_stages(row.stages),
         priority=row.priority,
         request=JobRequest.model_validate(row.request),
         input_file_id=row.input_file_id,

@@ -33,10 +33,7 @@ from __future__ import annotations
 
 import logging
 import shutil
-import tempfile
 import uuid
-from collections.abc import Generator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,7 +50,7 @@ from specivo_speech.media.runner import ToolFailed, ToolStopped
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events
 from specivo_speech.store.rows import FileRow, JobRow
-from specivo_speech.workers.steps import HandedOver, hand_over, input_file, remove_quietly, set_stage
+from specivo_speech.workers.steps import HandedOver, hand_over, input_file, job_scratch, remove_quietly, set_stage
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.media")
@@ -67,20 +64,6 @@ _SCRATCH_SLACK_BYTES = 64 * 1024 * 1024
 
 class ScratchFull(RuntimeError):
     """Not enough room in the scratch directory for this file now (retried later)."""
-
-
-@contextmanager
-def job_scratch(base: Path | None, job_id: uuid.UUID) -> Generator[Path]:
-    """A directory of the job's own inside the daemon's scratch directory (mode 0700),
-    removed with everything in it on every way out. The base is created when missing
-    (a stale-directory sweep of another daemon may have removed it)."""
-    if base is not None:
-        base.mkdir(parents=True, exist_ok=True, mode=0o700)
-    directory = Path(tempfile.mkdtemp(prefix=f"job-{job_id}-", dir=base))
-    try:
-        yield directory.resolve()
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)
 
 
 def _room_needed(size: int, policy: MediaPolicy) -> int:

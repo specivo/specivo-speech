@@ -102,6 +102,8 @@ class JobRow:
     pool: str
     priority: int
     request: dict[str, Any]
+    stages: list[dict[str, Any]] | None
+    progress: float | None
     primary_model_id: str | None
     input_file_id: uuid.UUID | None
     attempts: int
