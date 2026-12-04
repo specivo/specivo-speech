@@ -323,6 +323,19 @@ def test_a_worker_never_downloads_punkt(nltk_downloads, tmp_path):
     assert nltk_downloads == []
 
 
+@pytest.mark.skipif(os.name != "posix", reason="NLTK checks ownership and modes on POSIX only")
+def test_a_punkt_nltk_refuses_names_the_permission_fix(nltk_downloads, tmp_path):
+    settings = _settings(tmp_path)
+    md.ensure_punkt(settings, download=True)
+    root = tmp_path / "models" / "nltk_data"
+    root.chmod(0o775)  # group-writable: NLTK will not read from it
+    with pytest.raises(md.ModelsDirError, match="chmod -R go-w"):
+        md.ensure_punkt(settings)
+    with pytest.raises(md.ModelsDirError, match="chmod -R go-w"):
+        md.ensure_punkt(settings, download=True)
+    assert len(nltk_downloads) == 1
+
+
 def test_a_failed_punkt_download_is_an_os_error(monkeypatch, tmp_path):
     import nltk
 

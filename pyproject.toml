@@ -44,7 +44,6 @@ server = [
     "alembic==1.18.4",
     "python-multipart==0.0.34",
     "psutil==6.1.1",
-    "httpx==0.28.1",
 ]
 
 # --------------------------------------------------------------------------
@@ -114,6 +113,7 @@ dev = [
     "openapi-spec-validator==0.9.0",
     "schemathesis==4.10.2",
     "jsonschema==4.26.0",        # the transcript documents of the tests against schemas/speech-transcript-1.json
+    "httpx==0.28.1",             # the tests' ASGI client and presigned-URL fetches; the service makes no HTTP calls
 ]
 
 # --------------------------------------------------------------------------
@@ -143,8 +143,12 @@ conflicts = [
 constraint-dependencies = ["sentencepiece>=0.2.1"]
 
 # Mirror upstream whisperx's override: torchcodec has no aarch64-linux wheels.
+# onnx: gigaam pins onnx==1.19.*, which has known HIGH vulnerabilities fixed in 1.21.0.
+# gigaam imports onnx only to export a model to ONNX (`to_onnx`), which this service
+# never calls; inference runs on torch. Drop the override once gigaam allows >=1.21.
 override-dependencies = [
     "torchcodec>=0.6.0,<0.8.0; (sys_platform == 'linux' and platform_machine == 'x86_64') or sys_platform == 'darwin' or sys_platform == 'win32'",
+    "onnx>=1.21.0",
 ]
 
 # PyTorch wheel indexes. `explicit = true`: only packages routed here by
