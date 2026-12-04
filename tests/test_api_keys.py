@@ -41,6 +41,14 @@ def test_scope_implications() -> None:
     assert not keys.has_scope(["batch"], "recognize")
 
 
+def test_admin_does_not_imply_operator_and_scopes_never_grant_it() -> None:
+    assert not keys.has_scope(["admin"], keys.OPERATOR)
+    assert keys.has_scope([keys.OPERATOR], keys.OPERATOR)
+    assert not keys.has_scope([keys.OPERATOR], "read")
+    with pytest.raises(ValueError):
+        keys.parse_scopes("admin,operator")
+
+
 def test_parse_scopes_rejects_unknown_and_empty() -> None:
     assert keys.parse_scopes("read, batch,read") == ["batch", "read"]
     with pytest.raises(ValueError):
@@ -95,9 +103,12 @@ async def test_recognize_key_cannot_use_the_batch_api(unauth_client, north: Tena
     assert (await unauth_client.get("/api/v1/models", headers=_h(key))).status_code == 403
 
 
-async def test_admin_status_needs_admin(unauth_client, north: Tenant) -> None:
-    key = _new_key(north, ["batch"])
-    assert (await unauth_client.get("/api/v1/admin/status", headers=_h(key))).status_code == 403
+async def test_admin_status_needs_the_operator_scope(unauth_client, north: Tenant) -> None:
+    for name, scopes in (("batch", ["batch"]), ("admin", ["admin"])):
+        key = _new_key(north, scopes, name)
+        assert (await unauth_client.get("/api/v1/admin/status", headers=_h(key))).status_code == 403
+    operator = _new_key(north, [keys.OPERATOR], "operator")
+    assert (await unauth_client.get("/api/v1/admin/status", headers=_h(operator))).status_code == 200
 
 
 async def test_revoked_key_stops_working_and_another_key_keeps_the_tenant(unauth_client, north: Tenant) -> None:
@@ -178,6 +189,36 @@ def test_key_commands_create_list_revoke(db, capsys) -> None:
     assert keys_main(["revoke", keys.key_prefix(key)]) == 0
     assert keys_main(["revoke", keys.key_prefix(key)]) == 1  # already revoked
     assert keys_main(["create", "--tenant", "lakeside", "--name", "x", "--scopes", "nope"]) == 1
+
+
+def test_operator_keys_only_through_the_operator_flag(db, capsys) -> None:
+    make_tenant("ops")
+    assert keys_main(["create", "--tenant", "ops", "--name", "a", "--scopes", "operator"]) == 1
+    assert keys_main(["create", "--tenant", "ops", "--name", "a"]) == 1  # neither --scopes nor --operator
+    capsys.readouterr()
+    assert keys_main(["create", "--tenant", "ops", "--name", "status", "--operator"]) == 0
+    key = capsys.readouterr().out.strip()
+    with begin() as conn:
+        row = key_repo.find_by_hash(conn, keys.hash_key(key))
+    assert row is not None and row.scopes == [keys.OPERATOR]
+    assert keys_main(["create", "--tenant", "ops", "--name", "both", "--scopes", "admin", "--operator"]) == 0
+    key = capsys.readouterr().out.strip()
+    with begin() as conn:
+        row = key_repo.find_by_hash(conn, keys.hash_key(key))
+    assert row is not None and row.scopes == ["admin", keys.OPERATOR]
+
+
+def test_revoke_with_a_tenant_refuses_another_tenants_key(db, capsys) -> None:
+    lakeside, hillside = make_tenant("lakeside"), make_tenant("hillside")
+    key = _new_key(lakeside, ["read"])
+    prefix = keys.key_prefix(key)
+    assert keys_main(["revoke", prefix, "--tenant", hillside.name]) == 1
+    assert "belongs to tenant 'lakeside'" in capsys.readouterr().err
+    with begin() as conn:
+        assert key_repo.find_by_hash(conn, keys.hash_key(key)) is not None  # still active
+    assert keys_main(["revoke", prefix, "--tenant", lakeside.name]) == 0
+    with begin() as conn:
+        assert key_repo.find_by_hash(conn, keys.hash_key(key)) is None
 
 
 def test_key_command_needs_an_existing_tenant_unless_asked(db, capsys) -> None:

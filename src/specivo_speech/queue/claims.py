@@ -104,3 +104,26 @@ def is_retryable(exc: BaseException) -> bool:
     from specivo_speech.registry import model_registry as reg
 
     return not isinstance(exc, (PermanentFileError, reg.ComboError))
+
+
+# What a client sees of a failure: a code and a fixed message. The exception's own text
+# (paths, library messages, other details of the host) goes only to the server log.
+GENERIC_FAILURE = ("transcription_failed", "The transcription failed.")
+
+
+def _known_failures() -> list[tuple[type[BaseException], str, str]]:
+    from specivo_speech.core.errors import SourceMissing, UnsupportedInput
+    from specivo_speech.registry import model_registry as reg
+
+    return [
+        (SourceMissing, "source_missing", "The uploaded media is no longer available."),
+        (UnsupportedInput, "unsupported_input", "The uploaded file could not be read as audio or video."),
+        (reg.ComboError, "invalid_request", "The requested model, language or diarization is not supported."),
+    ]
+
+
+def client_error(exc: BaseException) -> dict[str, object]:
+    """The error recorded on a failed job: ``code``, ``message`` and ``retryable``."""
+    found = [(code, message) for cls, code, message in _known_failures() if isinstance(exc, cls)]
+    code, message = found[0] if found else GENERIC_FAILURE
+    return {"code": code, "message": message, "retryable": is_retryable(exc)}

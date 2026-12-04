@@ -1,7 +1,8 @@
-"""Admin endpoints (admin scope).
+"""Operator endpoints (``operator`` scope, never a tenant's ``admin``).
 
 ``GET /admin/status``: the live workers (state, loaded models, current job), job counts
-by status over all tenants, GPU and disk usage.
+by status over all tenants, GPU and disk usage. It shows the whole deployment, so a
+tenant's key, even with ``admin``, gets 403.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from typing import Annotated
 import psutil
 from fastapi import APIRouter, Depends
 
-from specivo_speech.api.auth import Principal, require_admin
+from specivo_speech.api.auth import Principal, require_operator
 from specivo_speech.api.schemas import AdminStatusResponse, DiskUsage, GpuInfo, JobStatusCount, WorkerStatus
 from specivo_speech.core.settings import Settings, get_settings
 from specivo_speech.store.engine import abegin
@@ -60,10 +61,10 @@ def _get_disk_usage(path: str) -> DiskUsage | None:
 
 @router.get("/admin/status", response_model=AdminStatusResponse)
 async def admin_status(
-    _: Annotated[Principal, Depends(require_admin)],
+    _: Annotated[Principal, Depends(require_operator)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AdminStatusResponse:
-    """Live workers, job counts by status, GPU and disk (admin scope)."""
+    """Live workers, job counts by status, GPU and disk (operator scope)."""
     async with abegin() as conn:
         live = await conn.run_sync(workers.list_live, LIVE_WORKER_SECS)
         counts = await conn.run_sync(jobs.count_by_status)

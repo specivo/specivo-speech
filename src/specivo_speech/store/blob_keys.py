@@ -12,9 +12,12 @@ from pathlib import Path
 
 from specivo_speech.core.tenant import TenantContext
 
+_CONTENT = "content"
+
 
 def file_content(tenant: TenantContext, file_id: uuid.UUID) -> str:
-    return f"t/{tenant.tenant_id}/files/{file_id}/content"
+    """A file's content, alone in a directory of its own (``files/<id>/``)."""
+    return f"t/{tenant.tenant_id}/files/{file_id}/{_CONTENT}"
 
 
 def transcript(tenant: TenantContext, transcript_id: uuid.UUID) -> str:
@@ -28,3 +31,18 @@ def local_path(root: str | Path, key: str) -> Path:
     if not target.is_relative_to(base):
         raise ValueError("blob key leaves its directory")
     return target
+
+
+def remove_local(root: str | Path, key: str) -> None:
+    """Delete the blob of ``key`` under ``root``, and the file's own directory once empty.
+
+    Best effort: a missing blob is fine, an error is raised only for the blob itself.
+    Shared directories (``t/<tenant>/transcripts``) are left alone.
+    """
+    path = local_path(root, key)
+    path.unlink(missing_ok=True)
+    if path.name == _CONTENT:
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass  # not empty (a partial upload), or gone already

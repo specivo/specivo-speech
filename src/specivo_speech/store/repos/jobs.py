@@ -17,14 +17,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Connection, case, func, insert, select, update
+from sqlalchemy import Connection, case, exists, func, insert, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import all_rows, changed, one, one_or_none
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
-from specivo_speech.store.tables import jobs
+from specivo_speech.store.tables import jobs, tenants
 from specivo_speech.store.types import utc_after, utcnow
 
 _COLUMNS = tuple(jobs.c[f] for f in JobRow.__dataclass_fields__)
@@ -228,11 +228,13 @@ def claim_next(conn: Connection, *, pool: str, worker_id: uuid.UUID, lease_secs:
     """Take the best queued job of ``pool`` whose time has come, in one statement.
 
     Order: priority (high first), then age (UUID v7 id). ``SKIP LOCKED``: concurrent
-    workers never wait for or take the same row.
+    workers never wait for or take the same row. Only jobs of ``active`` tenants: a
+    suspended tenant's jobs stay queued and run once the tenant is active again.
     """
+    tenant_active = exists().where(tenants.c.id == jobs.c.tenant_id, tenants.c.status == "active")
     candidate = (
         select(jobs.c.id)
-        .where(jobs.c.status == "queued", jobs.c.pool == pool, jobs.c.run_after <= utcnow())
+        .where(jobs.c.status == "queued", jobs.c.pool == pool, jobs.c.run_after <= utcnow(), tenant_active)
         .order_by(jobs.c.priority.desc(), jobs.c.id)
         .limit(1)
         .with_for_update(skip_locked=True)

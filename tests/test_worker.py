@@ -131,6 +131,7 @@ def test_a_job_runs_to_success(north: Tenant, dirs: Dirs) -> None:
         source = files.get(conn, north.context, job.input_file_id)
     assert source is not None and source.status == "deleted"
     assert not any(p.is_file() for p in dirs.uploads.rglob("*"))
+    assert list(dirs.uploads.glob("t/*/files/*")) == []  # nor its files/<id>/ directory
     (row,) = _table(workers_table)
     assert (row["state"], row["current_job_id"], row["models"]) == ("idle", None, ["whisper-small"])
 
@@ -144,9 +145,13 @@ def test_the_source_stays_when_retention_says_keep(north: Tenant, dirs: Dirs) ->
 
 def test_a_failure_is_retried_later(north: Tenant, dirs: Dirs) -> None:
     job_id = _submit(north, dirs)
-    _worker(dirs, FakeManager(fail=RuntimeError("out of memory"))).round(threading.Event())
+    failing = FakeManager(fail=RuntimeError("out of memory while loading /models/secret-weights.bin"))
+    _worker(dirs, failing).round(threading.Event())
     job = _job(north, job_id)
-    assert (job.status, job.attempts, job.error["code"]) == ("queued", 1, "RuntimeError")
+    assert (job.status, job.attempts, job.error["code"]) == ("queued", 1, "transcription_failed")
+    # the client sees a fixed message; the exception's text stays in the server log
+    assert job.error["message"] == claims.GENERIC_FAILURE[1]
+    assert "secret-weights" not in json.dumps(job.error)
     assert _kinds(north, job_id)[-1] == "retry_scheduled"
     assert _table(transcripts) == []
 
@@ -158,7 +163,18 @@ def test_a_missing_source_fails_at_once(north: Tenant, dirs: Dirs) -> None:
             path.unlink()
     _worker(dirs).round(threading.Event())
     job = _job(north, job_id)
-    assert (job.status, job.error["code"], job.error["retryable"]) == ("failed", SourceMissing.__name__, False)
+    assert (job.status, job.error["code"], job.error["retryable"]) == ("failed", "source_missing", False)
+    assert job.error["message"] == "The uploaded media is no longer available."
+
+
+def test_client_errors_have_codes_and_fixed_messages() -> None:
+    from specivo_speech.core.errors import UnsupportedInput
+
+    assert claims.client_error(SourceMissing("/data/t/x/content gone"))["code"] == "source_missing"
+    assert claims.client_error(UnsupportedInput("ffmpeg said /x"))["code"] == "unsupported_input"
+    assert claims.client_error(reg.ComboError("bad"))["code"] == "invalid_request"
+    detail = claims.client_error(MemoryError("CUDA out of memory on host gpu-7"))
+    assert detail == {"code": "transcription_failed", "message": "The transcription failed.", "retryable": True}
 
 
 def test_a_lost_claim_drops_the_result(north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,6 +191,93 @@ def test_a_lost_claim_drops_the_result(north: Tenant, dirs: Dirs, monkeypatch: p
     assert _job(north, job_id).status == "running"
     assert _table(transcripts) == []
     assert not any(p.is_file() for p in dirs.transcripts.rglob("*"))
+
+
+def test_a_job_deleted_while_running_is_a_lost_claim(
+    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The finish updates the job first: no foreign key error, no traceback, nothing written."""
+    job_id = _submit(north, dirs)
+    worker = _worker(dirs)
+    real = transcribe_job._finish
+
+    def delete_then_finish(conn, job, worker_id, transcript, facts):
+        with guard.unguarded(), begin() as other:
+            from sqlalchemy import delete
+
+            from specivo_speech.store.tables import jobs as jobs_table
+
+            other.execute(delete(jobs_table).where(jobs_table.c.id == job.id))
+        real(conn, job, worker_id, transcript, facts)
+
+    monkeypatch.setattr(transcribe_job, "_finish", delete_then_finish)
+    caplog.set_level("INFO")
+    worker.round(threading.Event())
+    assert _job(north, job_id) is None
+    assert _table(transcripts) == _table(usage_records) == _table(outbox_events) == []
+    assert any("no longer ours" in r.getMessage() for r in caplog.records)
+    assert not [r for r in caplog.records if r.levelname == "ERROR" or r.exc_info]
+
+
+def test_a_broken_connection_at_the_finish_keeps_the_transcript(
+    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whether the finish committed is unknown: the transcript blob stays (the row may point to it)."""
+    from sqlalchemy.exc import DBAPIError
+
+    _submit(north, dirs)
+
+    def broken(conn, job, worker_id, transcript, facts):
+        raise DBAPIError("COMMIT", {}, Exception("server closed the connection"), connection_invalidated=True)
+
+    monkeypatch.setattr(transcribe_job, "_finish", broken)
+    worker = _worker(dirs)
+    worker.round(threading.Event())
+    assert len([p for p in dirs.transcripts.rglob("*.json")]) == 1
+
+
+def test_a_failed_finish_removes_the_transcript(north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch) -> None:
+    _submit(north, dirs)
+
+    def refused(conn, job, worker_id, transcript, facts):
+        raise RuntimeError("constraint violated")
+
+    monkeypatch.setattr(transcribe_job, "_finish", refused)
+    _worker(dirs).round(threading.Event())
+    assert list(dirs.transcripts.rglob("*.json")) == []
+
+
+def test_releasing_the_source_never_fails_a_succeeded_job(
+    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    job_id = _submit(north, dirs)
+
+    def broken(*args, **kwargs):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(blob_keys, "remove_local", broken)
+    caplog.set_level("WARNING")
+    _worker(dirs).round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, job.error) == ("succeeded", None)
+    assert any("could not be released" in r.getMessage() for r in caplog.records)
+
+
+def test_the_sweep_writes_events_per_tenant(north: Tenant, south: Tenant, dirs: Dirs) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import update
+
+    from specivo_speech.store.tables import jobs as jobs_table
+
+    ids = {t.name: _submit(t, dirs) for t in (north, south)}
+    gone = _worker(dirs)
+    assert gone.claim() is not None and gone.claim() is not None
+    with guard.unguarded(), begin() as conn:
+        conn.execute(update(jobs_table).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+    _worker(dirs).sweep()
+    assert _kinds(north, ids["north"]) == ["claimed", "recovered"]
+    assert _kinds(south, ids["south"]) == ["claimed", "recovered"]
 
 
 def test_the_sweep_returns_jobs_of_a_stopped_worker(north: Tenant, dirs: Dirs) -> None:

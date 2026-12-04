@@ -37,6 +37,11 @@ V2 = {
 }
 
 
+def _file_dirs(settings) -> list[Path]:
+    """The per-file directories (``t/<tenant>/files/<id>/``) under UPLOADS_DIR."""
+    return list(Path(settings.uploads_dir).glob("t/*/files/*"))
+
+
 def _rows(table, **where):
     stmt = select(table)
     for name, value in where.items():
@@ -102,6 +107,66 @@ class TestUpload:
         assert resp.status_code == 422
         assert _rows(jobs) == []
 
+    async def _refused(self, client: AsyncClient, test_settings, headers=None, **data: str) -> str:
+        resp = await client.post(
+            "/api/v1/files/upload",
+            data=data,
+            files={"file": ("t.mp3", b"x", "audio/mpeg")},
+            headers=headers or auth_headers(),
+        )
+        assert resp.status_code == 422, resp.text
+        assert _rows(jobs) == _rows(files) == []
+        assert _file_dirs(test_settings) == []
+        return resp.json()["detail"]
+
+    async def test_the_tenants_default_language_is_checked_against_the_default_model(
+        self, client: AsyncClient, test_settings, monkeypatch
+    ) -> None:
+        """Tenant "south" defaults to Thai; a Russian-only default model cannot run it."""
+        monkeypatch.setattr(test_settings, "default_model", "gigaam-v4-ctc")
+        detail = await self._refused(client, test_settings, headers=other_headers())
+        assert "only supports language 'ru'" in detail
+        # the caller can still name a language the model supports
+        assert (await upload_file(client, headers=other_headers(), language="ru"))["status"] == "queued"
+
+    async def test_a_diarization_method_without_a_model_is_checked_against_the_default(
+        self, client: AsyncClient, test_settings, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(test_settings, "default_model", "gigaam-v4-ctc")
+        detail = await self._refused(client, test_settings, diarize_method="pyannote")
+        assert "diarization 'pyannote'" in detail
+        monkeypatch.setattr(test_settings, "default_model", None)
+        assert (await upload_file(client, diarize_method="pyannote"))["status"] == "queued"
+
+    async def test_an_unknown_model_is_refused(self, client: AsyncClient, test_settings) -> None:
+        assert "unknown model" in await self._refused(client, test_settings, model="whisper-huge-v9")
+
+    async def test_a_model_that_is_not_enabled_is_refused(
+        self, client: AsyncClient, test_settings, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(test_settings, "enabled_models", "whisper-small")
+        assert "not enabled" in await self._refused(client, test_settings, model="whisper-medium")
+        assert "not enabled" in await self._refused(client, test_settings)  # the default model
+        assert (await upload_file(client, model="whisper-small"))["status"] == "queued"
+
+    async def test_a_broken_connection_at_commit_keeps_the_content(
+        self, client: AsyncClient, test_settings, monkeypatch
+    ) -> None:
+        """Whether the rows committed is unknown: the content stays (a row may point to it)."""
+        from sqlalchemy.exc import DBAPIError
+
+        from specivo_speech.api import legacy_files
+
+        def broken(*args, **kwargs):
+            raise DBAPIError("COMMIT", {}, Exception("server closed the connection"), connection_invalidated=True)
+
+        monkeypatch.setattr(legacy_files, "_submit", broken)
+        with pytest.raises(DBAPIError):
+            await client.post(
+                "/api/v1/files/upload", files={"file": ("t.mp3", b"spoken", "audio/mpeg")}, headers=auth_headers()
+            )
+        assert [p.read_bytes() for p in Path(test_settings.uploads_dir).rglob("content")] == [b"spoken"]
+
     async def test_too_large_leaves_nothing_behind(self, client: AsyncClient, test_settings, monkeypatch) -> None:
         monkeypatch.setattr(test_settings, "max_upload_bytes", 4)
         resp = await client.post(
@@ -110,6 +175,7 @@ class TestUpload:
         assert resp.status_code == 413
         assert _rows(files) == []
         assert not any(p.is_file() for p in Path(test_settings.uploads_dir).rglob("*"))
+        assert _file_dirs(test_settings) == []
 
     async def test_upload_records_a_created_event(self, client: AsyncClient) -> None:
         result = await upload_file(client)
@@ -190,6 +256,7 @@ class TestDelete:
         assert _rows(jobs) == _rows(files) == _rows(transcripts) == _rows(job_events) == []
         root = Path(test_settings.uploads_dir).parent
         assert not any(p.is_file() for p in root.rglob("*"))
+        assert _file_dirs(test_settings) == []  # no empty files/<id>/ left behind
 
     async def test_unknown(self, client: AsyncClient) -> None:
         assert (await client.delete(f"/api/v1/files/{uuid.uuid4()}", headers=auth_headers())).status_code == 404

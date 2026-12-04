@@ -9,13 +9,18 @@ Rules, by the scope of the running repository function (``store.scope``):
 
 - Inside a ``@tenant_scoped`` function (scope = a ``TenantContext``):
   - ``SELECT``, ``UPDATE``, ``DELETE``: every table marked ``tenant_scoped`` in a FROM
-    list or as the target needs a top-level ``AND`` conjunct ``tbl.tenant_id = <bound
-    value>`` whose value is the context's tenant, in the WHERE clause or a JOIN's ON
-    clause. A joined table also passes through ``a.tenant_id = b.tenant_id`` when ``b``
-    passes. Each nested SELECT (subquery) is checked on its own.
+    list, as the target or in the extra FROM tables of an UPDATE or DELETE needs a
+    top-level ``AND`` conjunct ``tbl.tenant_id = <bound value>`` whose value is the
+    context's tenant, in the WHERE clause or a JOIN's ON clause. A joined table also
+    passes through ``a.tenant_id = b.tenant_id`` when ``b`` passes. Each nested SELECT
+    (subquery) is checked on its own. The ``tenants`` table counts too, with its key
+    ``id`` in place of ``tenant_id`` (``info={"tenant_key": "id"}``): a tenant-scoped
+    function reads only its own tenant's row.
   - ``INSERT`` into a tenant table must carry ``tenant_id`` equal to the context's
     tenant (in its values or in every parameter set).
-- Inside any repository function: raw SQL (``text()``, ``exec_driver_sql``) fails.
+- Inside any repository function: raw SQL (``text()``, ``exec_driver_sql``) fails, and
+  so does an ``UPDATE`` of a tenant table that sets ``tenant_id`` (a row never moves to
+  another tenant, also not in a ``@cross_tenant`` function).
 - Inside a ``@cross_tenant`` function: no further checks.
 - Outside any repository function: a statement on a tenant table fails (data access
   goes through repositories), unless the code runs in ``unguarded()`` (test set-up).
@@ -32,8 +37,17 @@ from typing import Any
 
 from sqlalchemy import Delete, Engine, Insert, Select, Update, event
 from sqlalchemy.sql import operators, visitors
-from sqlalchemy.sql.elements import BinaryExpression, BindParameter, BooleanClauseList, ColumnClause, TextClause
-from sqlalchemy.sql.selectable import Alias, FromClause, Join
+from sqlalchemy.sql import util as sql_util
+from sqlalchemy.sql.base import _from_objects
+from sqlalchemy.sql.elements import (
+    BinaryExpression,
+    BindParameter,
+    BooleanClauseList,
+    ClauseElement,
+    ColumnClause,
+    TextClause,
+)
+from sqlalchemy.sql.selectable import Alias, Join
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.scope import CROSS_TENANT, current_scope
@@ -87,12 +101,14 @@ def _before_execute(
         if scope is not None:
             raise TenantGuardError("raw SQL inside a repository function")
         return
+    param_sets = _param_sets(multiparams, params)
     if scope is CROSS_TENANT:
+        _check_no_tenant_move(clauseelement, param_sets)
         return
     tenant = scope if isinstance(scope, TenantContext) else None
     if tenant is None and _unguarded.get():
         return
-    check_statement(clauseelement, tenant, _param_sets(multiparams, params), conn.dialect)
+    check_statement(clauseelement, tenant, param_sets, conn.dialect)
 
 
 def _param_sets(multiparams: Any, params: Any) -> list[Mapping[str, Any]]:
@@ -123,18 +139,67 @@ def check_statement(
     if isinstance(stmt, Insert):
         _check_insert(stmt, tenant, param_sets, dialect)
     if isinstance(stmt, (Update, Delete)):
-        target = stmt.table
-        if isinstance(target, FromClause):
-            _check_froms([target], _conjuncts(stmt.whereclause), tenant, type(stmt).__name__)
+        _check_no_tenant_move(stmt, param_sets)
+        _check_dml(stmt, tenant)
     for element in visitors.iterate(stmt):
         if isinstance(element, Select):
             _check_select(element, tenant)
 
 
+def _check_dml(stmt: Update | Delete, tenant: TenantContext | None) -> None:
+    """The target and the extra FROM tables (``UPDATE .. FROM``, ``DELETE .. USING``)."""
+    leaves: list[Any] = []
+    conjuncts = _conjuncts(stmt.whereclause)
+    for from_ in _dml_froms(stmt):
+        _flatten(from_, leaves, conjuncts)
+    _check_froms(leaves, conjuncts, tenant, type(stmt).__name__)
+
+
+def _dml_froms(stmt: Update | Delete) -> list[Any]:
+    """The target plus every table the WHERE clause or the SET values bring in.
+
+    The same set SQLAlchemy renders as ``UPDATE .. FROM`` / ``DELETE .. USING``
+    (``DMLState._make_extra_froms``).
+    """
+    tables = list(sql_util.tables_from_leftmost(stmt.table))
+    froms: list[Any] = list(tables)
+    seen: set[Any] = set(tables)
+    consider = list(stmt._where_criteria)
+    values = getattr(stmt, "_values", None) or {}
+    consider += [v for v in values.values() if isinstance(v, ClauseElement)]
+    for crit in consider:
+        for item in _from_objects(crit):
+            if not seen.intersection(item._cloned_set):
+                froms.append(item)
+            seen.update(item._cloned_set)
+    return froms
+
+
+def _check_no_tenant_move(stmt: Any, param_sets: list[Mapping[str, Any]]) -> None:
+    """Refuse an UPDATE of a tenant table whose SET list contains ``tenant_id``."""
+    if not isinstance(stmt, Update) or not _is_tenant_table(stmt.table):
+        return
+    keys = list(stmt._values or {}) + [k for k, _ in (stmt._ordered_values or ())]
+    keys += [k for p in param_sets for k in p]
+    if any(getattr(k, "key", k) == "tenant_id" for k in keys):
+        raise TenantGuardError(f"UPDATE of {_name(stmt.table)} sets tenant_id")
+
+
+def _base(from_: Any) -> Any:
+    return from_.element if isinstance(from_, Alias) else from_
+
+
 def _is_tenant_table(from_: Any) -> bool:
-    base = from_.element if isinstance(from_, Alias) else from_
-    info = getattr(base, "info", None)
+    info = getattr(_base(from_), "info", None)
     return bool(info and info.get("tenant_scoped"))
+
+
+def _tenant_key(from_: Any) -> str | None:
+    """The column naming a row's tenant: ``tenant_id``, or ``id`` of ``tenants``."""
+    info = getattr(_base(from_), "info", None) or {}
+    if info.get("tenant_scoped"):
+        return "tenant_id"
+    return info.get("tenant_key")
 
 
 def _name(from_: Any) -> str:
@@ -144,17 +209,18 @@ def _name(from_: Any) -> str:
 def _check_insert(
     stmt: Insert, tenant: TenantContext | None, param_sets: list[Mapping[str, Any]], dialect: Any
 ) -> None:
-    if not _is_tenant_table(stmt.table):
+    key = _tenant_key(stmt.table)
+    if key is None or (tenant is None and not _is_tenant_table(stmt.table)):
         return
     if tenant is None:
         raise TenantGuardError(f"INSERT into {_name(stmt.table)} outside a repository function")
     values: list[Any] = []
     compiled = stmt.compile(dialect=dialect).params
-    if "tenant_id" in compiled and compiled["tenant_id"] is not None:
-        values.append(compiled["tenant_id"])
-    values += [p["tenant_id"] for p in param_sets if "tenant_id" in p]
+    if key in compiled and compiled[key] is not None:
+        values.append(compiled[key])
+    values += [p[key] for p in param_sets if key in p]
     if not values:
-        raise TenantGuardError(f"INSERT into {_name(stmt.table)} without tenant_id")
+        raise TenantGuardError(f"INSERT into {_name(stmt.table)} without {key}")
     if any(v != tenant.tenant_id for v in values):
         raise TenantGuardError(f"INSERT into {_name(stmt.table)} for another tenant")
 
@@ -189,10 +255,10 @@ def _conjuncts(clause: Any) -> list[Any]:
 
 
 def _tenant_column_of(expr: Any, leaves: list[Any]) -> Any:
-    """The leaf whose ``tenant_id`` column ``expr`` is, or None."""
-    if isinstance(expr, ColumnClause) and expr.name == "tenant_id":
+    """The leaf whose tenant column (``_tenant_key``) ``expr`` is, or None."""
+    if isinstance(expr, ColumnClause):
         for leaf in leaves:
-            if expr.table is leaf:
+            if expr.table is leaf and expr.name == _tenant_key(leaf):
                 return leaf
     return None
 
@@ -245,11 +311,15 @@ def _tenant_links(leaves: list[Any], pairs: list[tuple[Any, Any]]) -> list[tuple
 
 
 def _check_froms(leaves: list[Any], conjuncts: list[Any], tenant: TenantContext | None, what: str) -> None:
-    scoped = [leaf for leaf in leaves if _is_tenant_table(leaf)]
+    if tenant is None:
+        # Outside repositories: tenant data is refused; the tenants table is not.
+        outside = [leaf for leaf in leaves if _is_tenant_table(leaf)]
+        if outside:
+            raise TenantGuardError(f"{what} on {_name(outside[0])} outside a repository function")
+        return
+    scoped = [leaf for leaf in leaves if _tenant_key(leaf) is not None]
     if not scoped:
         return
-    if tenant is None:
-        raise TenantGuardError(f"{what} on {_name(scoped[0])} outside a repository function")
     passing = _passing(leaves, conjuncts, tenant.tenant_id)
     for leaf in scoped:
         if id(leaf) not in passing:

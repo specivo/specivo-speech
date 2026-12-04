@@ -125,27 +125,90 @@ def test_without_migrate_on_start_an_old_schema_refuses_to_start(store_engines: 
         reset_schema(store_engines)
 
 
+def _advisory_waiters(conn) -> int:
+    return conn.execute(text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")).scalar_one()
+
+
 def test_concurrent_migrations_wait_for_each_other(store_engines: Engine) -> None:
     """Three processes starting at once: the advisory lock serialises them, all succeed.
 
-    Separate processes, as in a deployment (Alembic's ``context`` is per process).
+    The test holds the lock itself until all three wait on it, so they really start
+    together. Separate processes, as in a deployment (Alembic's ``context`` is per
+    process).
     """
     import os
     import subprocess
     import sys
+    import time
 
+    lock_engine = make_sync_engine(database_settings(), poolclass=NullPool)
+    procs: list[subprocess.Popen] = []
     try:
         migrate.downgrade(store_engines, "base")
-        code = "from specivo_speech.store.migrate import run_migrations; run_migrations()"
-        procs = [
-            subprocess.Popen([sys.executable, "-c", code], env=os.environ.copy(), stderr=subprocess.PIPE, text=True)
-            for _ in range(3)
-        ]
-        results = [(p.wait(timeout=120), p.stderr.read() if p.stderr else "") for p in procs]
+        with guard.unguarded(), lock_engine.connect() as holder:
+            holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": migrate.MIGRATION_LOCK_KEY})
+            holder.commit()
+            code = "from specivo_speech.store.migrate import run_migrations; run_migrations()"
+            procs = [
+                subprocess.Popen([sys.executable, "-c", code], env=os.environ.copy(), stderr=subprocess.PIPE, text=True)
+                for _ in range(3)
+            ]
+            deadline = time.monotonic() + 60
+            with guard.unguarded(), lock_engine.connect() as watcher:
+                while _advisory_waiters(watcher) < 3:
+                    assert time.monotonic() < deadline, "the migrating processes never waited on the lock"
+                    assert all(p.poll() is None for p in procs), "a process ended before taking the lock"
+                    time.sleep(0.1)
+                    watcher.rollback()
+            holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": migrate.MIGRATION_LOCK_KEY})
+            holder.commit()
+        results = [(p.returncode, err) for p in procs for _, err in [p.communicate(timeout=120)]]
         assert [rc for rc, _ in results] == [0, 0, 0], results
         assert migrate.current_revision(store_engines) == "0001_baseline"
     finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        lock_engine.dispose()
         reset_schema(store_engines)
+
+
+def test_a_role_without_ddl_rights_starts_when_migrations_are_off(store_engines: Engine) -> None:
+    """MIGRATE_ON_START=false only reads alembic_version: data rights are enough."""
+    from sqlalchemy.exc import ProgrammingError
+
+    role, password = "speech_dml_only", "dml-only-test-password"
+    admin_sql = [
+        f"DROP ROLE IF EXISTS {role}",
+        f"CREATE ROLE {role} LOGIN PASSWORD '{password}'",
+        f"GRANT USAGE ON SCHEMA public TO {role}",
+        f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role}",
+    ]
+    with guard.unguarded(), store_engines.begin() as conn:
+        for sql in admin_sql:
+            conn.execute(text(sql))
+    from specivo_speech.core.settings import DatabaseSettings
+    from tests.conftest import TEST_PG_HOST, TEST_PG_PORT
+
+    settings = DatabaseSettings(
+        ENVIRONMENT="development",
+        POSTGRES_HOST=TEST_PG_HOST,
+        POSTGRES_PORT=TEST_PG_PORT,
+        POSTGRES_USER=role,
+        POSTGRES_PASSWORD=password,
+        POSTGRES_DB="transcribe",
+    )
+    limited = make_sync_engine(settings, poolclass=NullPool)
+    try:
+        migrate.prepare_schema(False, limited)
+        with guard.unguarded(), limited.begin() as conn, pytest.raises(ProgrammingError):
+            conn.execute(text("CREATE TABLE ddl_probe (x int)"))
+    finally:
+        limited.dispose()
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text(f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {role}"))
+            conn.execute(text(f"REVOKE ALL ON SCHEMA public FROM {role}"))
+            conn.execute(text(f"DROP ROLE {role}"))
 
 
 def test_the_migration_command(store_engines: Engine, capsys, monkeypatch) -> None:

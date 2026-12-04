@@ -7,6 +7,7 @@ found", the same as an unknown id. The ``/v1`` API replaces this module.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,16 +17,18 @@ from fastapi import UploadFile
 from sqlalchemy import Connection
 
 from specivo_speech.api.auth import Principal
-from specivo_speech.api.schemas import FileResponse, FileUploadResponse, JobEventResponse
-from specivo_speech.api.storage import remove_quietly, write_upload
+from specivo_speech.api.schemas import FileResponse, FileUploadResponse, JobError, JobEventResponse
+from specivo_speech.api.storage import write_upload
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.registry import model_registry as reg
 from specivo_speech.store import blob_keys
-from specivo_speech.store.engine import abegin
+from specivo_speech.store.engine import abegin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, tenants, transcripts
 from specivo_speech.store.rows import FileRow, JobRow, TranscriptRow
+
+log = logging.getLogger("api.files")
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,10 @@ class UploadForm:
     model: str | None
     diarize_method: str | None
     recording_datetime: str | None
+
+
+class InvalidRequest(ValueError):
+    """The resolved model, language and diarization cannot run (HTTP 422)."""
 
 
 class NotFailed(Exception):
@@ -59,12 +66,26 @@ def build_request(form: UploadForm, settings: Settings, tenant_language: str | N
     }
 
 
+def validate_request(request: dict[str, Any], settings: Settings) -> None:
+    """Refuse a request the worker could not run: a model that is not enabled, or a
+    (model, language, diarization) combination the model does not support."""
+    model = request["model"]
+    enabled = settings.enabled_model_ids()
+    if enabled is not None and model not in enabled:
+        raise InvalidRequest(f"model '{model}' is not enabled on this server")
+    try:
+        reg.validate_combo(model, request["language"], request["diarize_method"])
+    except reg.ComboError as exc:
+        raise InvalidRequest(str(exc)) from exc
+
+
 def _submit(
     conn: Connection, principal: Principal, form: UploadForm, settings: Settings, new_file: files.NewFile
 ) -> JobRow:
     tenant = principal.tenant
     own = tenants.get_own(conn, tenant)
     request = build_request(form, settings, own.default_language if own else None)
+    validate_request(request, settings)
     files.create(conn, tenant, new_file)
     file_id = new_file.id
     job = jobs.create(
@@ -87,12 +108,19 @@ def _submit(
 async def upload(
     principal: Principal, upload_file: UploadFile, form: UploadForm, settings: Settings
 ) -> FileUploadResponse:
-    """Store the upload (content first, rows second), then queue its transcription."""
+    """Store the upload (content first, rows second), then queue its transcription.
+
+    Raises ``InvalidRequest`` when the resolved request cannot run.
+    """
     tenant = principal.tenant
     file_id = new_id()
     key = blob_keys.file_content(tenant, file_id)
     target = blob_keys.local_path(settings.uploads_dir, key)
-    blob = await write_upload(upload_file, target, settings.max_upload_bytes)
+    try:
+        blob = await write_upload(upload_file, target, settings.max_upload_bytes)
+    except BaseException:
+        _remove_blob(settings.uploads_dir, key)  # the empty files/<id>/ directory
+        raise
     try:
         async with abegin(tenant) as conn:
             job = await conn.run_sync(
@@ -109,8 +137,12 @@ async def upload(
                     client_ref=form.client_ref,
                 ),
             )
-    except BaseException:
-        remove_quietly(target)
+    except BaseException as exc:
+        if commit_outcome_unknown(exc):
+            # The rows may exist: keep the content they would point to.
+            log.warning("Upload %s: the connection broke while committing; content kept", file_id)
+        else:
+            _remove_blob(settings.uploads_dir, key)
         raise
     return FileUploadResponse(
         file_id=job.id,
@@ -119,6 +151,16 @@ async def upload(
         original_name=form.filename,
         file_size_bytes=blob.size,
         client_ref=job.client_ref,
+    )
+
+
+def _error(error: dict[str, Any] | None) -> JobError | None:
+    if not error:
+        return None
+    return JobError(
+        code=str(error.get("code") or "unknown"),
+        message=str(error.get("message") or ""),
+        retryable=error.get("retryable"),
     )
 
 
@@ -140,7 +182,7 @@ def _view(job: JobRow, file: FileRow | None) -> FileResponse:
         client_ref=job.client_ref,
         attempts=job.attempts,
         max_attempts=job.max_attempts,
-        error=job.error,
+        error=_error(job.error),
         transcript_id=uuid.UUID(transcript_id) if transcript_id else None,
         run_after=job.run_after,
         lease_expires_at=job.lease_expires_at,
@@ -228,8 +270,16 @@ async def delete(tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -
     if keys is None:
         return False
     file_key, transcript_key = keys
-    remove_quietly(
-        blob_keys.local_path(settings.uploads_dir, file_key) if file_key else None,
-        blob_keys.local_path(settings.transcripts_dir, transcript_key) if transcript_key else None,
-    )
+    if file_key:
+        _remove_blob(settings.uploads_dir, file_key)
+    if transcript_key:
+        _remove_blob(settings.transcripts_dir, transcript_key)
     return True
+
+
+def _remove_blob(root: str, key: str) -> None:
+    """Best effort: the rows are gone already; a blob left behind is only logged."""
+    try:
+        blob_keys.remove_local(root, key)
+    except OSError as exc:
+        log.warning("Could not remove blob %s: %s", key, exc)

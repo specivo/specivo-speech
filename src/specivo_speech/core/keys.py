@@ -5,12 +5,16 @@ A key is a random 32-byte token, so a fast hash is enough: there is nothing to g
 The plain key is printed once, at creation (``specivo-speech keys create``, see
 ``cli/keys.py``).
 
-Scopes:
+Scopes of a tenant's key (``--scopes``):
 
 ``recognize``  POST /api/v1/recognize only
 ``read``       GET on files, transcripts, events and models
 ``batch``      everything ``read`` allows, plus uploads and changes
-``admin``      everything, including GET /admin/status
+``admin``      everything of its own tenant
+
+``operator`` is the deployment's scope, not a tenant's: GET /admin/status (workers,
+job counts of every tenant, GPU, disk). It is granted only by ``keys create
+--operator``, never by ``--scopes``, and ``admin`` does not imply it.
 """
 
 from __future__ import annotations
@@ -20,9 +24,11 @@ import secrets
 from collections.abc import Iterable
 
 SCOPES: tuple[str, ...] = ("recognize", "batch", "read", "admin")
+OPERATOR = "operator"
 
 # A granted scope also grants the scopes listed here.
 _IMPLIES: dict[str, frozenset[str]] = {
+    OPERATOR: frozenset({OPERATOR}),
     "admin": frozenset(SCOPES),
     "batch": frozenset({"batch", "read"}),
     "read": frozenset({"read"}),

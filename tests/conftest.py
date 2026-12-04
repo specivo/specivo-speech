@@ -68,6 +68,8 @@ TEST_PG_PORT = int(os.environ.get("POSTGRES_PORT", "5455"))
 # The admin key of tenant "north" that ``auth_headers()`` sends (stored by ``client``).
 TEST_API_KEY = keys.KEY_PREFIX + "north-admin-key-for-the-api-tests-0001"
 OTHER_API_KEY = keys.KEY_PREFIX + "south-admin-key-for-the-api-tests-0002"
+# The deployment operator's key (``operator`` scope only), kept in tenant "north".
+OPERATOR_API_KEY = keys.KEY_PREFIX + "operator-key-for-the-api-tests-000003"
 
 
 def database_settings() -> DatabaseSettings:
@@ -181,9 +183,11 @@ def test_settings(tmp_path: Path) -> Settings:
 
 @pytest_asyncio.fixture
 async def client(north: Tenant, south: Tenant, test_settings: Settings) -> AsyncGenerator[AsyncClient]:
-    """HTTP client; ``auth_headers()`` is an admin key of ``north``, ``other_headers()`` of ``south``."""
+    """HTTP client; ``auth_headers()`` is an admin key of ``north``, ``other_headers()`` of
+    ``south``, ``operator_headers()`` the operator's key."""
     store_key(north, TEST_API_KEY, ["admin"])
     store_key(south, OTHER_API_KEY, ["admin"])
+    store_key(north, OPERATOR_API_KEY, [keys.OPERATOR], name="operator")
     app.dependency_overrides[get_settings] = lambda: test_settings
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         yield ac
@@ -205,6 +209,10 @@ def auth_headers() -> dict[str, str]:
 
 def other_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {OTHER_API_KEY}"}
+
+
+def operator_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {OPERATOR_API_KEY}"}
 
 
 async def upload_file(

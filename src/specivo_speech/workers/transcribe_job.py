@@ -2,8 +2,9 @@
 
 The job's request carries everything decided at submission (model, language,
 diarization, retention); the worker reads no settings. Only the finishing step writes
-more than the stage: the transcript row, the job's result, a usage record, an outbox
-event and a job event, in one transaction, conditional on the job still being ours.
+more than the stage: the job's result first (conditional on the job still being ours),
+then the transcript row, a usage record, an outbox event and a job event, in one
+transaction.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.registry import model_registry as reg
 from specivo_speech.store import blob_keys
-from specivo_speech.store.engine import begin
+from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, outbox, transcripts, usage
 from specivo_speech.store.repos.transcripts import NewTranscript
 from specivo_speech.store.repos.usage import Usage
@@ -36,7 +37,7 @@ TRANSCRIPT_FORMAT_VERSION = 1
 
 
 class LostClaim(Exception):
-    """The job was handed to another worker while this one worked on it."""
+    """The job is no longer this worker's: handed to another worker, or deleted."""
 
 
 @dataclass(frozen=True)
@@ -108,12 +109,16 @@ def _write_transcript(
 def _finish(
     conn: Connection, job: JobRow, worker_id: uuid.UUID, transcript: NewTranscript, facts: dict[str, Any]
 ) -> None:
-    """The job's one finishing transaction: transcript row, result, usage, outbox, event."""
+    """The job's one finishing transaction: result, transcript row, usage, outbox, event.
+
+    The job's update comes first: when the job is no longer ours (handed on, or deleted
+    meanwhile) nothing else is written, and no foreign key error hides that.
+    """
     tenant = TenantContext(job.tenant_id)
-    transcripts.create(conn, tenant, transcript)
     result = {"transcript_id": str(transcript.id), **facts}
     if not jobs.succeed(conn, tenant, job.id, worker_id=worker_id, result=result):
         raise LostClaim(str(job.id))
+    transcripts.create(conn, tenant, transcript)
     usage.add(
         conn,
         tenant,
@@ -137,16 +142,20 @@ def _finish(
     job_events.add(conn, tenant, job.id, "succeeded", {"transcript_id": str(transcript.id)})
 
 
-def _release_source(tenant: TenantContext, job: JobRow, file: FileRow, path: Path) -> None:
-    """After success: drop the uploaded content when the request's retention says so."""
+def _release_source(tenant: TenantContext, job: JobRow, file: FileRow, dirs: Dirs) -> None:
+    """After success: drop the uploaded content when the request's retention says so.
+
+    The job has succeeded (committed) already: a failure here is logged, never reported
+    as the job's failure.
+    """
     if (job.request.get("retention") or {}).get("source") != "delete_on_success":
         return
-    with begin(tenant) as conn:
-        files.mark_deleted(conn, tenant, file.id)
     try:
-        path.unlink(missing_ok=True)
-    except OSError as exc:
-        log.warning("Could not delete the source of job %s: %s", job.id, exc)
+        with begin(tenant) as conn:
+            files.mark_deleted(conn, tenant, file.id)
+        blob_keys.remove_local(dirs.uploads, file.blob_key or "")
+    except Exception as exc:
+        log.warning("Job %s succeeded, but its source could not be released: %s", job.id, exc)
 
 
 def process(job: JobRow, manager: Any, worker_id: uuid.UUID, dirs: Dirs) -> None:
@@ -195,8 +204,11 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, dirs: Dirs) -> None
     try:
         with begin(tenant) as conn:
             _finish(conn, job, worker_id, transcript, facts)
-    except BaseException:
-        target.unlink(missing_ok=True)
+    except BaseException as exc:
+        if commit_outcome_unknown(exc):
+            log.warning("Job %s: the connection broke while finishing; transcript %s kept", job.id, target.name)
+        else:
+            target.unlink(missing_ok=True)
         raise
-    _release_source(tenant, job, file, source)
+    _release_source(tenant, job, file, dirs)
     log.info("Job %s succeeded in %.1fs (model=%s language=%s)", job.id, transcribe_secs, plan.model_id, plan.language)

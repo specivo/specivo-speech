@@ -93,13 +93,21 @@ class Worker:
     # -- steps ---------------------------------------------------------------
 
     def sweep(self) -> None:
-        """Return jobs whose lease ran out (their worker stopped) to the queue."""
+        """Return jobs whose lease ran out (their worker stopped) to the queue.
+
+        One cross-tenant statement recovers the jobs; their events are written per
+        tenant, each in its own short transaction opened for that tenant.
+        """
         with begin() as conn:
             recovered = jobs.recover_expired(conn)
-            for r in recovered:
-                job_events.add(
-                    conn, TenantContext(r.tenant_id), r.id, "recovered", {"status": r.status, "attempts": r.attempts}
-                )
+        by_tenant: dict[uuid.UUID, list[jobs.RecoveredJob]] = {}
+        for r in recovered:
+            by_tenant.setdefault(r.tenant_id, []).append(r)
+        for tenant_id, rows in by_tenant.items():
+            tenant = TenantContext(tenant_id)
+            with begin(tenant) as conn:
+                for r in rows:
+                    job_events.add(conn, tenant, r.id, "recovered", {"status": r.status, "attempts": r.attempts})
         for r in recovered:
             log.warning("Recovered job %s (lease ran out): now %s after %d attempts", r.id, r.status, r.attempts)
 
@@ -128,16 +136,17 @@ class Worker:
             with claims.Heartbeat(tenant, job.id, self.worker_id, self.recovery):
                 process(job, self.manager, self.worker_id, self.dirs)
         except LostClaim:
-            log.warning("Job %s was handed to another worker; its result is dropped", job.id)
+            log.warning("Job %s is no longer ours (handed on or deleted); its result is dropped", job.id)
         except Exception as exc:
+            # The full text stays in this log; the job records a code and a fixed message.
             log.exception("Job %s failed: %s", job.id, exc)
             self._record_or_keep(job, exc)
         self._back_to_idle()
 
     def record_failure(self, job: JobRow, error: Exception) -> None:
         tenant = TenantContext(job.tenant_id)
-        retryable = claims.is_retryable(error)
-        details = {"code": type(error).__name__, "message": str(error)[:2000], "retryable": retryable}
+        details = claims.client_error(error)
+        retryable = bool(details["retryable"])
         with begin(tenant) as conn:
             failure = jobs.Failure(error=details, retryable=retryable, backoff=self.recovery.backoff_for)
             outcome = jobs.record_failure(conn, tenant, job.id, worker_id=self.worker_id, failure=failure)

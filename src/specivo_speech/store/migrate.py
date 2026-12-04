@@ -9,7 +9,10 @@ The command ``specivo-speech migrate`` is in ``cli/migrate.py``.
 Processes call ``prepare_schema()`` at start: with ``MIGRATE_ON_START`` (the default) it
 migrates, serialised by an advisory lock (``store/alembic/env.py``), so several processes
 may start at once; without it, it refuses to start unless the database is at the newest
-revision (migration is then a release step).
+revision (migration is then a release step). That check only reads ``alembic_version``,
+so processes that do not migrate need no DDL rights: a multi-tenant deployment runs
+``specivo-speech migrate`` with an owner role and the services with
+``MIGRATE_ON_START=false`` and a role that has only data rights.
 """
 
 from __future__ import annotations
@@ -28,6 +31,9 @@ from sqlalchemy.pool import NullPool
 log = logging.getLogger("migrate")
 
 ALEMBIC_DIR = Path(__file__).parent / "alembic"
+
+# The advisory lock every migrating process takes (``store/alembic/env.py``).
+MIGRATION_LOCK_KEY = 7_211_934_001
 
 
 class MigrationError(RuntimeError):

@@ -62,12 +62,12 @@ test-db-down:  ## Stop and remove the test PostgreSQL
 dev-up:  ## Start the dev stack: PostgreSQL :5454, API :8037 (PROFILES for realtime, daemon)
 	$(DEV_COMPOSE) $(PROFILES) up -d --build
 
-# Prints the key once; the database keeps only its hash. Client names are unique, so each
-# run makes a new client dev-admin-<timestamp>; a NAME=... that exists is refused (add a
-# key to it with `specivo-speech keys add-key --name NAME` instead).
+# Prints the key once; the database keeps only its hash. Key names are unique within a
+# tenant, so each run makes a new key dev-admin-<timestamp>; a NAME=... that exists is
+# refused. The dev key is the tenant's admin and the deployment's operator (/admin/status).
 NAME ?= dev-admin-$(shell date +%Y%m%d%H%M%S)
-dev-key:  ## New admin key of tenant "dev" (created when missing); label dev-admin-<timestamp>, or NAME=...
-	$(DEV_COMPOSE) exec api specivo-speech keys create --tenant dev --create-tenant --name "$(NAME)" --scopes admin
+dev-key:  ## New admin + operator key of tenant "dev" (created when missing); label dev-admin-<timestamp>, or NAME=...
+	$(DEV_COMPOSE) exec api specivo-speech keys create --tenant dev --create-tenant --name "$(NAME)" --scopes admin --operator
 
 dev-down:  ## Stop the dev stack (volumes are kept)
 	$(DEV_COMPOSE) --profile realtime --profile daemon down

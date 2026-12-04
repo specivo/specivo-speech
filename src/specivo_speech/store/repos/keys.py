@@ -116,6 +116,17 @@ def find_by_hash(conn: Connection, key_hash: str) -> KeyRow | None:
 
 
 @cross_tenant
+def owner_of_prefix(conn: Connection, prefix: str) -> str | None:
+    """The tenant name of the active (not revoked) key with this prefix, or None."""
+    stmt = (
+        select(tenants.c.name)
+        .join(api_keys, api_keys.c.tenant_id == tenants.c.id)
+        .where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None))
+    )
+    return conn.execute(stmt).scalar_one_or_none()
+
+
+@cross_tenant
 def revoke_by_prefix(conn: Connection, prefix: str) -> bool:
     stmt = (
         update(api_keys).where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None)).values(revoked_at=utcnow())

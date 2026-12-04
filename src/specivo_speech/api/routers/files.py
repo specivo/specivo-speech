@@ -20,7 +20,6 @@ from specivo_speech.api.auth import Principal, require_read_batch
 from specivo_speech.api.schemas import FileResponse, FileUploadResponse, JobEventResponse
 from specivo_speech.api.storage import TooLarge
 from specivo_speech.core.settings import Settings, get_settings
-from specivo_speech.registry import model_registry as reg
 
 router = APIRouter(prefix="/files", tags=["files"])
 
@@ -30,15 +29,6 @@ AppSettings = Annotated[Settings, Depends(get_settings)]
 
 def _not_found() -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
-
-
-def _validate_model_selection(model: str | None, language: str | None, diarize_method: str | None) -> None:
-    if model is None and diarize_method is None:
-        return
-    try:
-        reg.validate_combo(model or reg.DEFAULT_MODEL_ID, language, diarize_method)
-    except reg.ComboError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 class UploadFields(BaseModel):
@@ -60,9 +50,13 @@ async def upload_file(
     settings: AppSettings,
     fields: Annotated[UploadFields, Form()],
 ) -> FileUploadResponse:
-    """Upload media and queue its transcription. ``queue_name`` is kept as the job's ``client_ref``."""
+    """Upload media and queue its transcription. ``queue_name`` is kept as the job's ``client_ref``.
+
+    The request is checked as it will run (the tenant's default language and the
+    server's default model filled in): 422 when the model is not enabled or does not
+    support the language or diarization.
+    """
     file = fields.file
-    _validate_model_selection(fields.model, fields.language, fields.diarize_method)
     if file.size is not None and file.size > settings.max_upload_bytes:
         raise _too_large(settings)
     form = legacy_files.UploadForm(
@@ -79,6 +73,8 @@ async def upload_file(
         return await legacy_files.upload(principal, file, form, settings)
     except TooLarge as exc:
         raise _too_large(settings) from exc
+    except legacy_files.InvalidRequest as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 def _too_large(settings: Settings) -> HTTPException:

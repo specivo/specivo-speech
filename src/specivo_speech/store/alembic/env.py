@@ -4,7 +4,8 @@ The runner (``store.migrate``) passes an open connection in
 ``config.attributes["connection"]``. On PostgreSQL the whole upgrade runs in one
 transaction that first takes ``pg_advisory_xact_lock``: a second process starting at
 the same time waits, then finds the schema at head and does nothing. The lock goes with
-the transaction, also when the process dies.
+the transaction, also when the process dies, so it works through a transaction pooler
+as well.
 """
 
 from __future__ import annotations
@@ -12,10 +13,8 @@ from __future__ import annotations
 from alembic import context
 from sqlalchemy import text
 
+from specivo_speech.store.migrate import MIGRATION_LOCK_KEY
 from specivo_speech.store.tables import metadata
-
-# Shared by every process that migrates (the key of the earlier SQL runner).
-MIGRATION_LOCK_KEY = 7_211_934_001
 
 
 def run_migrations_online() -> None:

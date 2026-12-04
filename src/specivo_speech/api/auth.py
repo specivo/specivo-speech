@@ -88,4 +88,6 @@ def scoped(read: str, write: str):
 
 require_read_batch = scoped(read="read", write="batch")
 require_admin = scoped(read="admin", write="admin")
+# Deployment-wide views (every tenant's counts, the workers, the host): operator keys only.
+require_operator = scoped(read=keys.OPERATOR, write=keys.OPERATOR)
 require_read = scoped(read="read", write="read")

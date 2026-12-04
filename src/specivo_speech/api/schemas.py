@@ -24,6 +24,14 @@ class FileUploadResponse(BaseModel):
     client_ref: str | None
 
 
+class JobError(BaseModel):
+    """Why a job failed: a stable code and a fixed message (no server details)."""
+
+    code: str
+    message: str
+    retryable: bool | None = None
+
+
 class FileResponse(BaseModel):
     id: uuid.UUID
     input_file_id: uuid.UUID | None
@@ -39,7 +47,7 @@ class FileResponse(BaseModel):
     client_ref: str | None
     attempts: int
     max_attempts: int
-    error: dict[str, Any] | None
+    error: JobError | None
     transcript_id: uuid.UUID | None
     run_after: datetime
     # The claim's lease while running (each heartbeat extends it).

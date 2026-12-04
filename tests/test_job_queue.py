@@ -69,6 +69,19 @@ class TestClaim:
             )
         assert _claim_or_none() is None
 
+    def test_a_suspended_tenants_jobs_wait_and_resume_on_activate(self, north: Tenant, south: Tenant) -> None:
+        from specivo_speech.store.repos import tenants
+
+        waiting, other = _job(north, priority=9), _job(south)
+        with begin() as conn:
+            tenants.set_status(conn, north.id, "suspended")
+        assert helpers.claim().id == other
+        assert _claim_or_none() is None
+        assert _get(north, waiting).status == "queued"
+        with begin() as conn:
+            tenants.set_status(conn, north.id, "active")
+        assert helpers.claim().id == waiting
+
     def test_a_claim_sets_the_lease(self, north: Tenant) -> None:
         _job(north)
         job = helpers.claim()

@@ -39,6 +39,7 @@ from specivo_speech.realtime.service import (
     recognizer_for,
 )
 from specivo_speech.registry import model_registry as reg
+from specivo_speech.store import engine as store_engine
 
 log = logging.getLogger("realtime")
 
@@ -115,12 +116,16 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         keepwarm = None
+        owns_engine = False
         if app.state.service is None:
             api_settings = get_settings()
             api_settings.require_database_password()
             from specivo_speech.store.migrate import prepare_schema
 
             await asyncio.to_thread(prepare_schema, api_settings.migrate_on_start)
+            # Key lookups only: a small pool (the API's default is sized for uploads).
+            store_engine.configure(async_=store_engine.make_async_engine(pool_size=2, max_overflow=4, pool_timeout=10))
+            owns_engine = True
             cfg = app.state.settings
             app.state.service = RecognizeService(
                 recognizer_for(cfg.model, cfg.device), cfg.max_waiting, cfg.wait_secs, cfg.max_seconds, cfg.window_secs
@@ -138,6 +143,8 @@ def create_app(
                 await keepwarm
             except asyncio.CancelledError:
                 pass
+        if owns_engine:
+            await store_engine.dispose_async()
 
     app = FastAPI(
         title="Remote Transcribe API: realtime recognize",

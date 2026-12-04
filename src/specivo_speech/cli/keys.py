@@ -2,12 +2,17 @@
 
     specivo-speech tenants create NAME [--default-language th]
     specivo-speech tenants list
-    specivo-speech tenants suspend NAME      # every key of the tenant stops working
+    specivo-speech tenants suspend NAME      # keys stop working, queued jobs wait
     specivo-speech tenants activate NAME
 
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize [--create-tenant]
+    specivo-speech keys create --tenant ops --name status --operator [--create-tenant]
     specivo-speech keys list [--tenant NAME]
-    specivo-speech keys revoke PREFIX
+    specivo-speech keys revoke PREFIX [--tenant NAME]
+
+``--operator`` makes a key of the deployment's operator (``GET /admin/status``: every
+tenant's job counts, the workers, the host). Give it to whoever runs the service, never
+to a tenant; keep it in a tenant of its own.
 
 A key is printed once, at creation; the database keeps only its hash. Several keys per
 tenant allow rotation: create a new one, move the caller over, revoke the old one.
@@ -34,7 +39,10 @@ def tenants_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--default-language", default=None, help="language code used when a job names none")
     sub.add_parser("list", help="list tenants")
-    for cmd, text in (("suspend", "stop every key of a tenant"), ("activate", "let a suspended tenant's keys work")):
+    for cmd, text in (
+        ("suspend", "stop every key of a tenant; its queued jobs wait (not claimed) until it is activated"),
+        ("activate", "let a suspended tenant's keys work and its queued jobs run"),
+    ):
         p = sub.add_parser(cmd, help=text)
         p.add_argument("name")
     return ap
@@ -46,13 +54,19 @@ def keys_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("create", help="create a key for a tenant (printed once)")
     p.add_argument("--tenant", required=True, help="the tenant's name")
     p.add_argument("--name", required=True, help="a label for the key, unique within the tenant")
-    p.add_argument("--scopes", required=True, help=f"comma list of {', '.join(keygen.SCOPES)}")
+    p.add_argument("--scopes", default=None, help=f"comma list of {', '.join(keygen.SCOPES)}")
+    p.add_argument(
+        "--operator",
+        action="store_true",
+        help="the deployment operator's scope (GET /admin/status over all tenants); never for a tenant's own key",
+    )
     p.add_argument("--expires-in-days", type=int, default=None, help="the key stops working after this many days")
     p.add_argument("--create-tenant", action="store_true", help="create the tenant when it does not exist")
     p = sub.add_parser("list", help="list keys (never the keys themselves)")
     p.add_argument("--tenant", default=None)
     p = sub.add_parser("revoke", help="revoke one key by its prefix")
     p.add_argument("prefix")
+    p.add_argument("--tenant", default=None, help="refuse unless the key belongs to this tenant")
     return ap
 
 
@@ -95,7 +109,11 @@ def _create_key(conn: Any, args: argparse.Namespace) -> int:
     from specivo_speech.core.tenant import TenantContext
     from specivo_speech.store.repos import keys, tenants
 
-    scopes = keygen.parse_scopes(args.scopes)
+    if args.scopes is None and not args.operator:
+        return _fail("give --scopes, --operator or both")
+    scopes = keygen.parse_scopes(args.scopes) if args.scopes is not None else []
+    if args.operator:
+        scopes.append(keygen.OPERATOR)
     tenant = tenants.get_by_name(conn, args.tenant)
     if tenant is None and args.create_tenant:
         tenant = tenants.create(conn, name=args.tenant)
@@ -121,6 +139,19 @@ def _state(revoked: Any, expires: Any) -> str:
     return "active"
 
 
+def _revoke(conn: Any, args: argparse.Namespace) -> int:
+    from specivo_speech.store.repos import keys
+
+    owner = keys.owner_of_prefix(conn, args.prefix)
+    if owner is None:
+        return _fail(f"no active key with prefix {args.prefix!r}")
+    if args.tenant is not None and owner != args.tenant:
+        return _fail(f"key {args.prefix!r} belongs to tenant {owner!r}, not {args.tenant!r}; nothing revoked")
+    keys.revoke_by_prefix(conn, args.prefix)
+    print(f"revoked {args.prefix} of tenant {owner}")
+    return 0
+
+
 def keys_main(argv: list[str] | None = None) -> int:
     args = keys_parser().parse_args(argv)
     from specivo_speech.store.repos import keys
@@ -137,8 +168,6 @@ def keys_main(argv: list[str] | None = None) -> int:
                         f"{_state(k.revoked_at, k.expires_at):8} created={k.created_at:%Y-%m-%d} last_used={used}"
                     )
                 return 0
-            if not keys.revoke_by_prefix(conn, args.prefix):
-                return _fail(f"no active key with prefix {args.prefix!r}")
+            return _revoke(conn, args)
     except ValueError as exc:
         return _fail(str(exc))
-    return 0

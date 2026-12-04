@@ -150,6 +150,70 @@ def test_update_and_delete_need_the_filter(north: Tenant, south: Tenant) -> None
     _refused(north.context, delete(jobs_table).where(jobs_table.c.tenant_id == south.id), "Delete")
 
 
+def test_update_from_and_delete_using_another_table_need_its_filter(north: Tenant) -> None:
+    """The extra FROM tables of UPDATE .. FROM and DELETE .. USING are checked too."""
+    joined = (jobs_table.c.tenant_id == north.id, jobs_table.c.input_file_id == files_table.c.id)
+    _refused(north.context, update(jobs_table).where(*joined).values(priority=1), "Update on files")
+    _refused(north.context, delete(jobs_table).where(*joined), "Delete on files")
+    # a value taken from another table brings that table in as well
+    stmt = update(jobs_table).where(jobs_table.c.tenant_id == north.id).values(client_ref=files_table.c.filename)
+    _refused(north.context, stmt, "Update on files")
+    linked = (*joined, files_table.c.tenant_id == jobs_table.c.tenant_id)
+    with begin() as conn:
+        _run(conn, north.context, update(jobs_table).where(*linked).values(priority=1))
+        _run(conn, north.context, delete(jobs_table).where(*linked))
+
+
+def test_an_update_never_moves_a_row_to_another_tenant(north: Tenant, south: Tenant) -> None:
+    stmt = update(jobs_table).where(jobs_table.c.tenant_id == north.id).values(tenant_id=south.id)
+    _refused(north.context, stmt, "sets tenant_id")
+    _refused(
+        north.context,
+        update(jobs_table).where(jobs_table.c.tenant_id == north.id).values(tenant_id=north.id),
+        "sets tenant_id",
+    )
+
+    @cross_tenant
+    def move(conn: Connection) -> None:
+        conn.execute(update(jobs_table).values(tenant_id=south.id))
+
+    with begin() as conn, pytest.raises(guard.TenantGuardError, match="sets tenant_id"):
+        move(conn)
+
+
+def test_a_tenant_scoped_function_reads_only_its_own_tenant_row(north: Tenant, south: Tenant) -> None:
+    from specivo_speech.store.tables import tenants as tenants_table
+
+    _refused(north.context, select(tenants_table.c.name), "tenants")
+    _refused(north.context, select(tenants_table.c.name).where(tenants_table.c.id == south.id), "tenants")
+    stmt = select(jobs_table.c.id).join(tenants_table, tenants_table.c.id == jobs_table.c.tenant_id)
+    _refused(north.context, stmt.where(jobs_table.c.tenant_id == south.id), "without a filter")
+    with begin() as conn:
+        own = _run(conn, north.context, select(tenants_table.c.name).where(tenants_table.c.id == north.id))
+        assert own.all() == [("north",)]  # ty: ignore[missing-attribute]
+        _run(conn, north.context, stmt.where(jobs_table.c.tenant_id == north.id))
+
+
+def test_a_transaction_opened_for_a_tenant_refuses_another_tenants_call(north: Tenant, south: Tenant) -> None:
+    from specivo_speech.store.scope import TenantMismatch
+
+    with begin(north.context) as conn:
+        jobs.list_recent(conn, north.context)
+        with pytest.raises(TenantMismatch):
+            jobs.list_recent(conn, south.context)
+    with begin() as conn:  # no tenant given: no check
+        jobs.list_recent(conn, south.context)
+
+
+async def test_the_transaction_tenant_reaches_run_sync(north: Tenant, south: Tenant) -> None:
+    from specivo_speech.store.scope import TenantMismatch
+
+    async with abegin(north.context) as conn:
+        await conn.run_sync(jobs.list_recent, north.context)
+        with pytest.raises(TenantMismatch):
+            await conn.run_sync(jobs.list_recent, south.context)
+
+
 def test_insert_must_carry_the_context_tenant(north: Tenant, south: Tenant) -> None:
     row = {"id": new_id(), "name": "x", "prefix": "ssk_xxxxxxxx", "key_hash": "0" * 64, "scopes": []}
     _refused(north.context, insert(api_keys).values(tenant_id=south.id, **row), "another tenant")

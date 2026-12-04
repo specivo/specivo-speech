@@ -111,6 +111,9 @@ tenants = Table(
         postgresql_where=text("status <> 'deleted'"),
         sqlite_where=text("status <> 'deleted'"),
     ),
+    # Not tenant data, but a tenant-scoped function may read only its own row: the
+    # guard treats ``id`` as this table's tenant column.
+    info={"tenant_key": "id"},
 )
 
 api_keys = Table(
