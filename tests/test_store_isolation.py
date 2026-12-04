@@ -40,6 +40,7 @@ from specivo_speech.store.repos import (
     usage,
     workers,
 )
+from specivo_speech.store.repos._rows import identity
 from specivo_speech.store.scope import cross_tenant, scope_of, tenant_scoped
 from specivo_speech.store.tables import TENANT_TABLES, api_keys
 from specivo_speech.store.tables import files as files_table
@@ -228,7 +229,7 @@ async def test_the_transaction_tenant_reaches_run_sync(north: Tenant, south: Ten
 
 
 def test_insert_must_carry_the_context_tenant(north: Tenant, south: Tenant) -> None:
-    row = {"id": new_id(), "name": "x", "prefix": "ssk_xxxxxxxx", "key_hash": "0" * 64, "scopes": []}
+    row = {**identity(new_id()), "name": "x", "prefix": "ssk_xxxxxxxx", "key_hash": "0" * 64, "scopes": []}
     _refused(north.context, insert(api_keys).values(tenant_id=south.id, **row), "another tenant")
     _refused(north.context, insert(api_keys).values(**row), "without tenant_id")
 
@@ -329,7 +330,7 @@ def test_a_job_cannot_point_at_another_tenants_row(north: Tenant, south: Tenant,
     with guard.unguarded(), pytest.raises(IntegrityError, match="fk_jobs_tenant_id"), begin() as conn:
         conn.execute(
             insert(jobs_table).values(
-                id=new_id(), tenant_id=north.id, type="transcription", request={}, **{column: target}
+                **identity(new_id()), tenant_id=north.id, type="transcription", request={}, **{column: target}
             )
         )
 
@@ -337,7 +338,7 @@ def test_a_job_cannot_point_at_another_tenants_row(north: Tenant, south: Tenant,
 def test_a_transcript_cannot_point_at_another_tenants_job(north: Tenant, south: Tenant) -> None:
     with begin() as conn:
         job = _job(conn, south)
-    values = {"id": new_id(), "tenant_id": north.id, "job_id": job.id, "blob_key": "k", "bytes": 1, "sha256": "0"}
+    values = {**identity(new_id()), "tenant_id": north.id, "job_id": job.id, "blob_key": "k", "bytes": 1, "sha256": "0"}
     with guard.unguarded(), pytest.raises(IntegrityError), begin() as conn:
         conn.execute(insert(transcripts_table).values(format_version=1, **values))
 
@@ -360,7 +361,7 @@ def test_a_tenant_with_data_cannot_be_deleted(north: Tenant) -> None:
 def north_data(north: Tenant, test_settings) -> dict[str, Any]:
     with begin() as conn:
         file = _file(conn, north)
-        copy_id = uuid.uuid4()
+        copy_id = new_id()
         files.create_derived(
             conn,
             north.context,

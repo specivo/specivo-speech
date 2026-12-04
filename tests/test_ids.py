@@ -55,3 +55,31 @@ def test_threads_never_make_the_same_id() -> None:
 def test_id_time_refuses_other_versions() -> None:
     with pytest.raises(ValueError):
         ids.id_time(uuid.uuid4())
+
+
+@pytest.mark.parametrize(
+    ("bound", "after", "inside"),
+    [
+        # the id's time is 12:00:00.123; bounds are exclusive
+        ("12:00:00.123000", True, False),
+        ("12:00:00.123000", False, False),
+        ("12:00:00.122999", True, True),
+        ("12:00:00.123500", True, False),
+        ("12:00:00.123500", False, True),
+        ("12:00:00.123001", False, True),
+        ("12:00:00.124000", False, True),
+    ],
+)
+def test_time_bounds_are_exact_below_a_millisecond(bound: str, after: bool, inside: bool) -> None:
+    made = datetime(2026, 6, 1, 12, 0, 0, 123000, tzinfo=UTC)
+    # The least and the greatest value an id of that millisecond can have.
+    for candidate in (ids.time_bound(made, after=False), ids.time_bound(made, after=True)):
+        at = datetime.fromisoformat(f"2026-06-01T{bound}+00:00")
+        limit = ids.time_bound(at, after=after)
+        assert (candidate > limit if after else candidate < limit) is inside
+
+
+def test_time_bounds_take_any_offset() -> None:
+    utc = ids.time_bound(datetime(2026, 6, 1, 12, 0, tzinfo=UTC), after=False)
+    bangkok = ids.time_bound(datetime.fromisoformat("2026-06-01T19:00:00+07:00"), after=False)
+    assert utc == bangkok

@@ -101,7 +101,10 @@ class FileResource(ResponseModel):
     filename: FileName | None
     client_ref: ClientRef | None
     metadata: Metadata | None
-    created_at: datetime
+    created_at: datetime = Field(
+        description="The time inside the file's id (UUID v7, whole milliseconds): when the upload, or the "
+        "conversion that made the file, began."
+    )
     expires_at: datetime | None = Field(
         description="When the content is deleted by retention; null: kept until deleted. This release sets no expiry."
     )

@@ -18,7 +18,7 @@ from sqlalchemy import Connection, insert, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import RowLock, all_rows, changed, locked, one, one_or_none
+from specivo_speech.store.repos._rows import RowLock, all_rows, changed, identity, locked, one, one_or_none
 from specivo_speech.store.rows import BlobRef, FileRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import files
@@ -82,7 +82,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewFile) -> FileRow:
     stmt = (
         insert(files)
         .values(
-            id=new.id,
+            **identity(new.id),
             tenant_id=tenant.tenant_id,
             status="ready",
             role="source",
@@ -104,7 +104,7 @@ def create_derived(conn: Connection, tenant: TenantContext, new: NewDerivedFile)
     stmt = (
         insert(files)
         .values(
-            id=new.id,
+            **identity(new.id),
             tenant_id=tenant.tenant_id,
             status="ready",
             role=new.role,

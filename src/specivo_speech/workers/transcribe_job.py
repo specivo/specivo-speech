@@ -30,7 +30,6 @@ import uuid
 from collections.abc import Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -40,7 +39,7 @@ from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
 from specivo_speech.core import pools
 from specivo_speech.core.errors import SourceMissing
-from specivo_speech.core.ids import new_id
+from specivo_speech.core.ids import id_time, new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.registry import model_registry as reg
 from specivo_speech.store.engine import begin, commit_outcome_unknown
@@ -332,11 +331,12 @@ def _document(job: JobRow, file: FileRow, manager: Any, outcome: _Outcome) -> di
     """The version 1 transcript of this run, validated by its models as it is built."""
     plan, settings = outcome.plan, Settings.of(job)
     duration = outcome.facts["duration_secs"]
+    transcript_id = new_id()
     run = Run(
-        transcript_id=new_id(),
+        transcript_id=transcript_id,
         job_id=job.id,
         file_id=file.id,
-        created_at=datetime.now(UTC),
+        created_at=id_time(transcript_id),
         request=dict(_mapping(job.request.get("transcription"))),
         model_id=plan.model_id,
         engine=plan.engine,

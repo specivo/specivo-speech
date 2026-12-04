@@ -9,7 +9,7 @@ from sqlalchemy import Connection, insert, select, update
 
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, changed, one, one_or_none
+from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none
 from specivo_speech.store.rows import TenantRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import tenants
@@ -20,7 +20,8 @@ _SETTABLE_STATUSES = ("active", "suspended")
 
 @cross_tenant
 def create(conn: Connection, *, name: str, default_language: str | None = None) -> TenantRow:
-    stmt = insert(tenants).values(id=new_id(), name=name, default_language=default_language).returning(*tenants.c)
+    values = {**identity(new_id()), "name": name, "default_language": default_language}
+    stmt = insert(tenants).values(**values).returning(*tenants.c)
     return one(conn, stmt, TenantRow)
 
 
