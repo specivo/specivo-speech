@@ -1,5 +1,10 @@
 # The built-in model catalogue (see registry/catalogue.py). Pins: a hub commit or a URL,
 # every file with its size and sha256, checked by `specivo-speech models install`.
+# Licences: `licence.weights` is the SPDX id of the weights' licence (null: not stated).
+# `licence.use` (commercial, non_commercial, unknown) is derived from it: MIT, Apache-2.0,
+# BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
+# other id is unknown. Shipped entries never set `use`; an overlay may. `models install`
+# installs non_commercial and unknown models only with `--accept-licence <id>`.
 
 models:
   - id: gigaam-v4-ctc
@@ -20,12 +25,14 @@ models:
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2000}
       - {device: cpu, compute_types: [float32], memory_mb: 1900, measured: true}
+    # MIT: the publisher's GitHub repository, whose README names this CDN checkpoint
+    # (v4_ctc), is MIT since 2024-12; its hub card for GigaAM-v4 (another file format)
+    # also states MIT.
     licence:
       code: MIT
-      weights: null
-      attribution: "GigaAM by Salute Developers (code MIT; the weights' licence is not stated)."
-      commercial_use: unknown
-      terms_url: https://github.com/salute-developers/GigaAM
+      weights: MIT
+      attribution: "GigaAM v4 by Salute Developers (MIT)."
+      terms_url: https://github.com/salute-developers/GigaAM/blob/main/LICENSE
     options:
       checkpoint: v4_ctc
     artifacts:

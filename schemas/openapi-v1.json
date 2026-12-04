@@ -3613,7 +3613,7 @@
           "admin"
         ],
         "summary": "Deployment status",
-        "description": "Workers, job counts of every tenant, GPU and disk. The `operator` scope only: a tenant's\n`admin` key gets 403. The shape may change before the first release.",
+        "description": "The release, database and blob store health, the open jobs of every tenant by worker pool\n(depth, running, expired leases), and the live workers with the models each has installed.\nThe `operator` scope only: a tenant's `admin` key gets 403. A blob store that does not answer\nis reported as `unavailable`; a database that does not answer is 503 `not_ready`.",
         "operationId": "admin_status_v1_admin_status_get",
         "responses": {
           "200": {
@@ -3695,7 +3695,7 @@
             }
           },
           "503": {
-            "description": "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`.",
+            "description": "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`. Codes: `not_ready`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3736,39 +3736,44 @@
     "schemas": {
       "AdminStatus": {
         "properties": {
+          "version": {
+            "type": "string",
+            "title": "Version",
+            "description": "The release the answering API process runs (compare `workers[].version` for mixed releases)."
+          },
+          "database": {
+            "$ref": "#/components/schemas/DatabaseHealth"
+          },
+          "blob_store": {
+            "$ref": "#/components/schemas/BlobStoreHealth"
+          },
+          "pools": {
+            "items": {
+              "$ref": "#/components/schemas/PoolStatus"
+            },
+            "type": "array",
+            "title": "Pools",
+            "description": "`media`, then `inference`, then any other pool that has open jobs or live workers, by name."
+          },
           "workers": {
             "items": {
               "$ref": "#/components/schemas/WorkerStatus"
             },
             "type": "array",
-            "title": "Workers"
-          },
-          "jobs": {
-            "$ref": "#/components/schemas/JobStatusCount"
-          },
-          "gpu_info": {
-            "$ref": "#/components/schemas/GpuInfo"
-          },
-          "disk_usage": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DiskUsage"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "title": "Workers",
+            "description": "Oldest first."
           }
         },
         "type": "object",
         "required": [
-          "workers",
-          "jobs",
-          "gpu_info",
-          "disk_usage"
+          "version",
+          "database",
+          "blob_store",
+          "pools",
+          "workers"
         ],
         "title": "AdminStatus",
-        "description": "The deployment: live workers, job counts of every tenant, GPU and disk. This shape is\nnot final before the first release."
+        "description": "The deployment: version, database, blob store, the queue by pool, and the live workers."
       },
       "AudioStreamInfo": {
         "properties": {
@@ -3832,6 +3837,48 @@
         ],
         "title": "AudioStreamInfo"
       },
+      "BlobStoreHealth": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the error's type is in the server log, never here). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "ok",
+              "unavailable"
+            ]
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms",
+            "description": "Time for this API process to get the probe's answer, in milliseconds, including the wait for a connection or an I/O thread; null when `unavailable`."
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "description": "The configured store (`BLOB_STORE`). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "local",
+              "s3"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "latency_ms",
+          "kind"
+        ],
+        "title": "BlobStoreHealth",
+        "description": "The blob store: uploads, transcripts, stage checkpoints. Probed with a lookup of a key no tenant owns."
+      },
       "Capabilities": {
         "properties": {
           "transcript_format_versions": {
@@ -3890,6 +3937,38 @@
         "title": "Capabilities",
         "description": "What this deployment can run now: the models every running inference worker has\ninstalled (any of them may take a job). The planner routes only to these models."
       },
+      "DatabaseHealth": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the error's type is in the server log, never here). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "ok",
+              "unavailable"
+            ]
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms",
+            "description": "Time for this API process to get the probe's answer, in milliseconds, including the wait for a connection or an I/O thread; null when `unavailable`."
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "latency_ms"
+        ],
+        "title": "DatabaseHealth",
+        "description": "The database. The status is read from it, so today a database that does not answer makes the operation\nfail with 503 `not_ready` and a 200 always says `ok`. Should a later release answer without it, it says\n`unavailable` and `pools` and `workers` are empty lists."
+      },
       "DiarizationMode": {
         "type": "string",
         "enum": [
@@ -3910,34 +3989,6 @@
           "mode"
         ],
         "title": "DiarizationSettings"
-      },
-      "DiskUsage": {
-        "properties": {
-          "total_gb": {
-            "type": "number",
-            "title": "Total Gb"
-          },
-          "used_gb": {
-            "type": "number",
-            "title": "Used Gb"
-          },
-          "free_gb": {
-            "type": "number",
-            "title": "Free Gb"
-          },
-          "percent": {
-            "type": "number",
-            "title": "Percent"
-          }
-        },
-        "type": "object",
-        "required": [
-          "total_gb",
-          "used_gb",
-          "free_gb",
-          "percent"
-        ],
-        "title": "DiskUsage"
       },
       "ErrorBody": {
         "properties": {
@@ -4336,30 +4387,6 @@
           "deleted"
         ],
         "title": "FileStatus"
-      },
-      "GpuInfo": {
-        "properties": {
-          "available": {
-            "type": "boolean",
-            "title": "Available"
-          },
-          "info": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Info"
-          }
-        },
-        "type": "object",
-        "required": [
-          "available"
-        ],
-        "title": "GpuInfo"
       },
       "JobError": {
         "properties": {
@@ -4921,37 +4948,6 @@
         ],
         "title": "JobStatus"
       },
-      "JobStatusCount": {
-        "properties": {
-          "queued": {
-            "type": "integer",
-            "title": "Queued",
-            "default": 0
-          },
-          "running": {
-            "type": "integer",
-            "title": "Running",
-            "default": 0
-          },
-          "succeeded": {
-            "type": "integer",
-            "title": "Succeeded",
-            "default": 0
-          },
-          "failed": {
-            "type": "integer",
-            "title": "Failed",
-            "default": 0
-          },
-          "cancelled": {
-            "type": "integer",
-            "title": "Cancelled",
-            "default": 0
-          }
-        },
-        "type": "object",
-        "title": "JobStatusCount"
-      },
       "JobType": {
         "type": "string",
         "enum": [
@@ -5235,13 +5231,13 @@
             "title": "Attribution",
             "description": "The text a deployment shows when it uses the model."
           },
-          "commercial_use": {
+          "use": {
             "type": "string",
-            "title": "Commercial Use",
-            "description": "Whether the weights' licence allows it. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "title": "Use",
+            "description": "The class of the weights' licence: `commercial` (allows commercial use), `non_commercial` (it does not) or `unknown` (no licence stated, or one not classified). `models install` installs `non_commercial` and `unknown` models only with an explicit licence acceptance. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
-              "yes",
-              "no",
+              "commercial",
+              "non_commercial",
               "unknown"
             ]
           },
@@ -5262,7 +5258,7 @@
           "code",
           "weights",
           "attribution",
-          "commercial_use",
+          "use",
           "terms_url"
         ],
         "title": "ModelLicence"
@@ -5475,6 +5471,45 @@
           "workers"
         ],
         "title": "PoolInfo"
+      },
+      "PoolStatus": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "The pool's name: an identifier the deployment chooses (`^[a-z][a-z0-9_]{0,39}$`). The built-in pools `media` and `inference` are always listed."
+          },
+          "queued": {
+            "type": "integer",
+            "title": "Queued",
+            "description": "Jobs waiting in the pool (its depth), including those waiting for a retry's backoff and those of suspended tenants."
+          },
+          "running": {
+            "type": "integer",
+            "title": "Running",
+            "description": "Jobs a worker holds a lease on."
+          },
+          "expired_leases": {
+            "type": "integer",
+            "title": "Expired Leases",
+            "description": "Running jobs whose lease ran out (their worker stopped answering) and that the lease sweep has not put back yet. Above zero for long: no daemon runs the sweep."
+          },
+          "workers": {
+            "type": "integer",
+            "title": "Workers",
+            "description": "The entries of `workers` that claim from the pool, in any state (`starting`, `draining` and `error` included) and of any kind. `GET /v1/capabilities` counts differently: there `pools` lists only the inference workers that can take a job."
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "queued",
+          "running",
+          "expired_leases",
+          "workers"
+        ],
+        "title": "PoolStatus",
+        "description": "One worker pool's open jobs over every tenant."
       },
       "Range": {
         "properties": {
@@ -6384,38 +6419,54 @@
           },
           "kind": {
             "type": "string",
-            "title": "Kind"
+            "title": "Kind",
+            "description": "`inference`: it has a model host (and by default claims `media` jobs too); `media`: ffmpeg only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "inference",
+              "media"
+            ]
           },
-          "pool": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Pool"
+          "pools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Pools",
+            "description": "The pools it claims jobs from."
           },
           "state": {
             "type": "string",
-            "title": "State"
+            "title": "State",
+            "description": "What it reported last. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "starting",
+              "loading",
+              "idle",
+              "busy",
+              "draining",
+              "error"
+            ]
           },
-          "models": {
+          "version": {
+            "type": "string",
+            "title": "Version",
+            "description": "The release it runs."
+          },
+          "installed_models": {
             "items": {
               "type": "string"
             },
             "type": "array",
-            "title": "Models",
-            "description": "Loaded now."
+            "title": "Installed Models",
+            "description": "Catalogue ids it can load (installed in its models directory); see `GET /v1/models`."
           },
-          "installed": {
+          "loaded_models": {
             "items": {
               "type": "string"
             },
             "type": "array",
-            "title": "Installed",
-            "description": "Catalogue ids it can load (installed in its models directory)."
+            "title": "Loaded Models",
+            "description": "Catalogue ids it holds in memory now."
           },
           "current_job_id": {
             "anyOf": [
@@ -6427,7 +6478,8 @@
                 "type": "null"
               }
             ],
-            "title": "Current Job Id"
+            "title": "Current Job Id",
+            "description": "The job it runs now, of any tenant."
           },
           "started_at": {
             "type": "string",
@@ -6437,22 +6489,25 @@
           "heartbeat_at": {
             "type": "string",
             "format": "date-time",
-            "title": "Heartbeat At"
+            "title": "Heartbeat At",
+            "description": "Its last sign of life."
           }
         },
         "type": "object",
         "required": [
           "id",
           "kind",
-          "pool",
+          "pools",
           "state",
-          "models",
-          "installed",
+          "version",
+          "installed_models",
+          "loaded_models",
           "current_job_id",
           "started_at",
           "heartbeat_at"
         ],
-        "title": "WorkerStatus"
+        "title": "WorkerStatus",
+        "description": "A live worker: heard from within the last 300 seconds and not stopped."
       },
       "Diarization": {
         "additionalProperties": false,

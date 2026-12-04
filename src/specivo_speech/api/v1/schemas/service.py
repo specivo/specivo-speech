@@ -1,9 +1,7 @@
-"""Models and the operator's deployment status."""
+"""Capabilities and models."""
 
 from __future__ import annotations
 
-import uuid
-from datetime import datetime
 from typing import Any
 
 from pydantic import Field
@@ -17,7 +15,12 @@ class ModelLicence(ResponseModel):
     code: str | None = Field(description="SPDX id of the model's code licence, when known.")
     weights: str | None = Field(description="SPDX id of the weights' licence, when known.")
     attribution: str | None = Field(description="The text a deployment shows when it uses the model.")
-    commercial_use: str = open_string(("yes", "no", "unknown"), "Whether the weights' licence allows it.")
+    use: str = open_string(
+        ("commercial", "non_commercial", "unknown"),
+        "The class of the weights' licence: `commercial` (allows commercial use), `non_commercial` (it does not) "
+        "or `unknown` (no licence stated, or one not classified). `models install` installs `non_commercial` and "
+        "`unknown` models only with an explicit licence acceptance.",
+    )
     terms_url: str | None
 
 
@@ -97,45 +100,3 @@ class Capabilities(ResponseModel):
     tiers: list[str] = Field(description="The recogniser tiers installed (a request's `tier` picks among them).")
     features: Features
     limits: Limits
-
-
-class GpuInfo(ResponseModel):
-    available: bool
-    info: str | None = None
-
-
-class DiskUsage(ResponseModel):
-    total_gb: float
-    used_gb: float
-    free_gb: float
-    percent: float
-
-
-class JobStatusCount(ResponseModel):
-    queued: int = 0
-    running: int = 0
-    succeeded: int = 0
-    failed: int = 0
-    cancelled: int = 0
-
-
-class WorkerStatus(ResponseModel):
-    id: uuid.UUID
-    kind: str
-    pool: str | None
-    state: str
-    models: list[str] = Field(description="Loaded now.")
-    installed: list[str] = Field(description="Catalogue ids it can load (installed in its models directory).")
-    current_job_id: uuid.UUID | None
-    started_at: datetime
-    heartbeat_at: datetime
-
-
-class AdminStatus(ResponseModel):
-    """The deployment: live workers, job counts of every tenant, GPU and disk. This shape is
-    not final before the first release."""
-
-    workers: list[WorkerStatus]
-    jobs: JobStatusCount
-    gpu_info: GpuInfo
-    disk_usage: DiskUsage | None

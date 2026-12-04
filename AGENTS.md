@@ -144,8 +144,11 @@ Rules:
   a hub commit or URLs with each file's size and sha256. Ids carry the model's version
   (a hub model named after its repository is versioned by its pinned commit); new
   weights mean a new id, never an alias. Pin a new entry from the hub API (commit
-  and sha256s), never invent one. Weights that may not be shipped are never in the
-  repository; `MODELS.md` carries the attributions.
+  and sha256s), never invent one. The licence's `use` class (`commercial`, `non_commercial`,
+  `unknown`) is derived from the weights' SPDX id (`catalogue.licence_use`); `models install`
+  installs `non_commercial` and `unknown` models only with `--accept-licence <id>`, the manifest
+  records it, and a model installed without it is `unaccepted` (not loaded). Weights that
+  may not be shipped are never in the repository; `MODELS.md` carries the attributions.
 - **Routing:** `pipeline/planner.py` decides at submit which model runs each stage
   (pins, language coverage, `ROUTING_RULES`, the built-in order) against the models
   every live inference worker registered as loadable (`workers.installed`; any of them
@@ -167,6 +170,9 @@ Rules:
   `core.models_dir.prepare()` checks the directory and sets the libraries' cache
   variables (`HF_HOME`, `HF_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, `NLTK_DATA`, ...);
   the inference daemon, the realtime worker and `models` call it before any ML import.
+  `prepare()` and the catalogue's overlay loader refuse a directory that anyone but the
+  operator can change (`core/operator_only.py`: owner the service's account or root, no
+  group or other write, no symbolic link out of it, the parents too).
   NLTK's `punkt_tab` is installed with an aligner (`models_dir.ensure_punkt(download=True)`)
   and only looked up by workers. `make dev-up` creates `deploy/local/models` (on Linux
   owned by uid 10005). `tests/test_models_dir_escape.py` checks that loading writes

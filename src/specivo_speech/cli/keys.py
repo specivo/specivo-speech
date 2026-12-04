@@ -12,8 +12,8 @@
     specivo-speech keys revoke PREFIX [--tenant NAME]
 
 ``--operator`` makes a key of the deployment's operator (``GET /v1/admin/status``: every
-tenant's job counts, the workers, the host). Give it to whoever runs the service, never
-to a tenant; keep it in a tenant of its own.
+tenant's open jobs by pool, the live workers, database and blob store health). Give it to
+whoever runs the service, never to a tenant; keep it in a tenant of its own.
 
 A key is printed once, at creation; the database keeps only its hash. Several keys per
 tenant allow rotation: create a new one, move the caller over, revoke the old one.

@@ -198,10 +198,6 @@ class BlobSettings(BaseSettings):
 
         return os.path.join(tempfile.gettempdir(), "specivo-speech-scratch")
 
-    def disk_path(self) -> str:
-        """The directory whose disk usage the operator status shows."""
-        return self.blob_local_dir if self.blob_store == "local" else self.scratch_base()
-
 
 class ProxySettings(BaseSettings):
     """Running behind a reverse proxy: shared by both HTTP servers (API and realtime).

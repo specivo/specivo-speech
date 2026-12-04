@@ -34,6 +34,7 @@ def _entry(files: dict[str, bytes] = FILES, **kw: Any) -> ModelEntry:
         "files": [_pin(p, d) for p, d in files.items()],
     }
     artifact.update(kw.pop("artifact", {}))
+    kw.setdefault("licence", {"weights": "MIT"})
     values = {
         "id": "tiny-en",
         "label": "Tiny",
@@ -121,7 +122,7 @@ def test_a_changed_catalogue_entry_makes_the_install_stale(tmp_path: Path) -> No
 
 
 def test_a_gated_model_needs_the_terms_and_a_token_sent_only_to_the_hub(tmp_path: Path) -> None:
-    entry = _entry(gated=True, licence={"terms_url": "https://hub.test/example/tiny"})
+    entry = _entry(gated=True, licence={"weights": "CC-BY-4.0", "terms_url": "https://hub.test/example/tiny"})
     with pytest.raises(InstallError, match="--accept-terms tiny-en"):
         install(entry, tmp_path, _options(_hub()))
     with pytest.raises(InstallError, match="set HF_TOKEN"):
@@ -295,3 +296,170 @@ def test_a_manifest_path_outside_the_model_directory_is_broken(tmp_path: Path) -
 def test_a_cache_directory_name_is_no_model_id() -> None:
     with pytest.raises(ValueError, match="not a model id"):
         _entry(id="huggingface")
+
+
+# -- licences that need an opt-in ------------------------------------------------------
+
+NON_COMMERCIAL = {"weights": "CC-BY-NC-4.0", "terms_url": "https://hub.test/example/tiny"}
+
+
+@pytest.mark.parametrize(
+    ("licence", "named"),
+    [
+        (NON_COMMERCIAL, "its weights' licence, CC-BY-NC-4.0, does not allow commercial use"),
+        ({"weights": None}, "its weights' licence is not stated"),
+        ({"weights": "LicenseRef-custom"}, "LicenseRef-custom, is not one this catalogue classifies"),
+        ({"weights": "MIT", "use": "non_commercial"}, "(MIT, non-commercial use)"),
+    ],
+)
+def test_a_non_commercial_or_unknown_licence_is_refused_without_the_opt_in(
+    tmp_path: Path, licence: dict[str, Any], named: str
+) -> None:
+    hub = _hub()
+    with pytest.raises(InstallError) as refused:
+        install(_entry(licence=licence), tmp_path, _options(hub, accept_licence=frozenset({"other-model"})))
+    message = str(refused.value)
+    assert named in message and "--accept-licence tiny-en" in message
+    assert ("Read the licence at https://hub.test" in message) == ("terms_url" in licence)
+    assert hub.asked == [] and not (tmp_path / "tiny-en").exists(), "refused before any download"
+
+
+def test_the_opt_in_installs_and_the_manifest_records_it(tmp_path: Path) -> None:
+    entry = _entry(licence=NON_COMMERCIAL)
+    assert install(entry, tmp_path, _options(_hub(), accept_licence=frozenset({"tiny-en"}))) == "installed"
+    manifest = json.loads((tmp_path / "tiny-en" / "installed.json").read_text())
+    assert manifest["licence_accepted"] == {"model": "tiny-en", "weights": "CC-BY-NC-4.0", "use": "non_commercial"}
+    assert manifest["licence"]["use"] == "non_commercial"
+    assert installed.status(entry, tmp_path).ok and verify(entry, tmp_path) == []
+    assert installed.require(entry, tmp_path) == tmp_path / "tiny-en", "loaded like any other model"
+    hub = _hub()
+    assert install(entry, tmp_path, _options(hub)) == "present", "the recorded opt-in holds"
+    assert hub.asked == []
+    with pytest.raises(InstallError, match="--accept-licence tiny-en"):
+        install(entry, tmp_path, _options(_hub(), force=True))  # a reinstall needs it again
+    accepted = frozenset({"tiny-en"})
+    assert install(entry, tmp_path, _options(_hub(), force=True, accept_licence=accepted)) == "installed"
+    assert installed.status(entry, tmp_path).ok
+
+
+def test_a_commercial_licence_records_no_acceptance(tmp_path: Path) -> None:
+    install(_entry(), tmp_path, _options(_hub()))
+    assert json.loads((tmp_path / "tiny-en" / "installed.json").read_text())["licence_accepted"] is None
+
+
+def test_an_install_without_the_acceptance_is_not_loaded_until_it_is_recorded(tmp_path: Path) -> None:
+    """Installed while the entry was commercial (or before the rule); the catalogue now
+    says non-commercial: not loaded, verify fails, the opt-in records it without a download."""
+    install(_entry(), tmp_path, _options(_hub()))
+    now = _entry(licence=NON_COMMERCIAL)
+    found = installed.status(now, tmp_path)
+    assert found.state is installed.State.UNACCEPTED
+    assert "--accept-licence tiny-en tiny-en" in found.detail
+    assert installed.loadable(catalogue.Catalogue({"tiny-en": now}), tmp_path, "cpu") == []
+    with pytest.raises(ModelNotInstalled) as unloaded:
+        installed.require(now, tmp_path)
+    assert "--accept-licence tiny-en tiny-en" in str(unloaded.value)
+    assert "not installed" not in str(unloaded.value) and "Install it with" not in str(unloaded.value)
+    with pytest.raises(InstallError, match="--accept-licence tiny-en"):
+        install(now, tmp_path, _options(_hub()))
+    assert any("needs an opt-in" in p for p in verify(now, tmp_path))
+    hub = _hub()
+    assert install(now, tmp_path, _options(hub, accept_licence=frozenset({"tiny-en"}))) == "accepted"
+    assert hub.asked == [], "nothing downloaded again"
+    assert installed.status(now, tmp_path).ok and verify(now, tmp_path) == []
+    manifest = json.loads((tmp_path / "tiny-en" / "installed.json").read_text())
+    assert manifest["licence"]["weights"] == "CC-BY-NC-4.0" and manifest["licence_accepted"]["model"] == "tiny-en"
+
+
+def test_an_acceptance_is_for_the_licence_it_named(tmp_path: Path) -> None:
+    install(_entry(licence=NON_COMMERCIAL), tmp_path, _options(_hub(), accept_licence=frozenset({"tiny-en"})))
+    relicensed = _entry(licence={"weights": None})
+    assert installed.status(relicensed, tmp_path).state is installed.State.UNACCEPTED
+    commercial_now = _entry(licence={"weights": "Apache-2.0"})
+    assert installed.status(commercial_now, tmp_path).ok
+
+
+def test_the_command_refuses_and_accepts_per_model(environ, tmp_path: Path, capsys, monkeypatch) -> None:
+    from specivo_speech.cli import models as command
+    from specivo_speech.registry import install as install_module
+
+    environ.setenv("MODELS_DIR", str(tmp_path))
+    hub = Hub({})
+    monkeypatch.setattr(install_module, "urlopen", hub)
+    assert command.main(["install", "voxpopuli-base-10k-fr"]) == command.EXIT_FAILED
+    err = capsys.readouterr().err
+    assert "voxpopuli-base-10k-fr: FAILED" in err and "CC-BY-NC-4.0, non-commercial use" in err
+    assert "--accept-licence voxpopuli-base-10k-fr" in err and hub.asked == []
+    hindi = ["install", "wav2vec2-large-xlsr-hindi", "--accept-licence", "voxpopuli-base-10k-fr"]
+    assert command.main(hindi) == command.EXIT_FAILED
+    err = capsys.readouterr().err
+    assert "licence is not stated" in err, "the opt-in is per model"
+    assert "warning: --accept-licence voxpopuli-base-10k-fr: that model is not being installed" in err
+    entry = catalogue.cached().require("voxpopuli-base-10k-fr")
+    hub.served = {f.url or "": b"x" for f in entry.artifacts[0].files}
+    opted_in = ["install", "voxpopuli-base-10k-fr", "--accept-licence", "voxpopuli-base-10k-fr"]
+    assert command.main(opted_in) == command.EXIT_FAILED
+    assert "the catalogue pins" in capsys.readouterr().err
+    assert len(hub.asked) == 1, "with the opt-in it downloads (the fake bytes then fail the sha256)"
+
+
+def test_the_list_shows_the_licence_and_its_class(environ, tmp_path: Path, capsys) -> None:
+    from specivo_speech.cli import models as command
+
+    environ.setenv("MODELS_DIR", str(tmp_path))
+    assert command.main(["list", "--json", "--kind", "aligner"]) == 0
+    rows = {m["id"]: m for m in json.loads(capsys.readouterr().out)["models"]}
+    assert (rows["voxpopuli-base-10k-de"]["licence"], rows["voxpopuli-base-10k-de"]["licence_use"]) == (
+        "CC-BY-NC-4.0",
+        "non_commercial",
+    )
+    assert (rows["wav2vec2-xls-r-300m-hebrew"]["licence"], rows["wav2vec2-xls-r-300m-hebrew"]["licence_use"]) == (
+        None,
+        "unknown",
+    )
+    assert rows["wav2vec2-large-xlsr-53-th"]["licence_use"] == "commercial"
+    assert command.main(["list", "--kind", "aligner"]) == 0
+    table = capsys.readouterr().out
+    vox = next(line for line in table.splitlines() if line.startswith("voxpopuli-base-10k-fr"))
+    assert "CC-BY-NC-4.0" in vox and "non_commercial" in vox
+    assert "not stated" in next(line for line in table.splitlines() if line.startswith("wav2vec2-large-xlsr-hindi"))
+    assert "only with --accept-licence MODEL_ID" in table
+
+
+def test_a_stale_opt_in_model_reinstalls_with_the_opt_in_recorded(tmp_path: Path) -> None:
+    accepted = frozenset({"tiny-en"})
+    install(_entry(licence=NON_COMMERCIAL), tmp_path, _options(_hub(), accept_licence=accepted))
+    newer_files = {**FILES, "model.bin": b"newer weights"}
+    newer = _entry(newer_files, licence=NON_COMMERCIAL)
+    assert installed.status(newer, tmp_path).state is installed.State.STALE
+    with pytest.raises(InstallError, match="--accept-licence tiny-en"):
+        install(newer, tmp_path, _options(_hub(newer_files)))
+    assert install(newer, tmp_path, _options(_hub(newer_files), accept_licence=accepted)) == "installed"
+    manifest = json.loads((tmp_path / "tiny-en" / "installed.json").read_text())
+    assert manifest["licence_accepted"]["model"] == "tiny-en" and installed.status(newer, tmp_path).ok
+
+
+def test_recording_an_acceptance_takes_the_install_lock(tmp_path: Path) -> None:
+    from specivo_speech.registry.install import _exclusive
+
+    install(_entry(), tmp_path, _options(_hub()))
+    now, accepted = _entry(licence=NON_COMMERCIAL), frozenset({"tiny-en"})
+    with _exclusive(tmp_path, "tiny-en"), pytest.raises(InstallError, match="another install of it is running"):
+        install(now, tmp_path, _options(_hub(), accept_licence=accepted))
+    assert installed.status(now, tmp_path).state is installed.State.UNACCEPTED, "nothing written"
+    assert install(now, tmp_path, _options(_hub(), accept_licence=accepted)) == "accepted"
+    assert not list((tmp_path / "tiny-en").glob("*.part"))
+
+
+def test_the_installed_list_shows_unaccepted_models(environ, tmp_path: Path, capsys) -> None:
+    from specivo_speech.cli import models as command
+
+    environ.setenv("MODELS_DIR", str(tmp_path))
+    vox = catalogue.cached().require("voxpopuli-base-10k-fr")
+    target = tmp_path / vox.id
+    target.mkdir()
+    manifest = {"manifest_version": 1, "id": vox.id, "source_files": installed.pins(vox), "files": []}
+    (target / installed.MANIFEST).write_text(json.dumps(manifest))  # installed before the rule
+    assert command.main(["list", "--installed", "--json", "--kind", "aligner"]) == 0
+    rows = json.loads(capsys.readouterr().out)["models"]
+    assert [(r["id"], r["state"]) for r in rows] == [(vox.id, "unaccepted")]

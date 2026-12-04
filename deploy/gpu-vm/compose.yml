@@ -24,12 +24,17 @@
 #   The directory (${MODELS_HOST_DIR:-./models}, relative to this file) must belong to
 #   uid 10005, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR. Gated models
 #   (pyannote-community-1) need their terms accepted on the hub, `--accept-terms ID` and
-#   HF_TOKEN for that one command (`run --rm -e HF_TOKEN models install ...`). A worker registers what it can load; GET
+#   HF_TOKEN for that one command (`run --rm -e HF_TOKEN models install ...`). Models whose
+#   weights' licence is non-commercial or unknown install only with `--accept-licence ID`
+#   (see MODELS.md). A worker registers what it can load; GET
 #   /v1/capabilities shows it, and a request nobody can serve is refused at submit.
 #   Deployment routing rules (ROUTING_RULES, on the api: first match wins), e.g.
 #     ROUTING_RULES: '[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]'
 #   A catalogue overlay (MODELS_OVERLAY_DIR, a directory of *.yaml) changes or adds
 #   entries; mount it into the api, the workers and the models service alike.
+#   Only the operator may be able to change it or the models directory: owned by
+#   10005 or root, no group or other write (sudo chmod -R go-w DIR), else the
+#   services refuse to start and name the paths.
 x-db-env: &db-env
   POSTGRES_USER: ${POSTGRES_USER:-transcribe}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
@@ -67,6 +72,12 @@ services:
       - "${HTTP_PORT:-8000}:8000"
     depends_on:
       postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
   daemon:
     build:

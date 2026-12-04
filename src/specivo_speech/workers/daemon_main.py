@@ -36,11 +36,11 @@ import time
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
-from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from specivo_speech.core import pools
 from specivo_speech.core.ids import new_id
+from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import DaemonSettings, load_daemon_settings
 from specivo_speech.queue.claims import report_state
 from specivo_speech.queue.config import QueueConfig
@@ -84,13 +84,6 @@ def _shutdown_on_signals() -> Generator[None]:
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-
-
-def _version() -> str:
-    try:
-        return version("specivo-speech")
-    except PackageNotFoundError:
-        return "unknown"
 
 
 def wait_for_schema(settings: DaemonSettings, max_wait_secs: float = 60) -> None:
@@ -159,7 +152,7 @@ def _register(config: QueueConfig, settings: DaemonSettings, manager: Any) -> uu
                 id=worker_id,
                 kind=pools.MEDIA if _media_only(config) else pools.INFERENCE,
                 host=socket.gethostname(),
-                version=_version(),
+                version=release_version(),
                 pool=",".join(config.pools),
                 devices=devices if manager is not None else [],
                 installed=installed,

@@ -83,7 +83,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ---------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS runtime
 # upgrade: Debian security fixes published since the base image was built.
-RUN apt-get update && apt-get upgrade -y \
+# pip: the base image's own pip is not used at run time (the venv comes from the build
+# stage, without pip) and vendors msgpack, urllib3 and pkg_resources (setuptools) versions
+# that trail their fixes; it is removed so the image ships no Python packages outside
+# /opt/venv. A new base image without pip makes this step fail: drop it then.
+RUN python -m pip uninstall -y --no-input pip \
+    && apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ffmpeg curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10005 app \
@@ -102,6 +107,12 @@ EXPOSE 8000
 FROM runtime AS api
 COPY --from=build-api /opt/venv /opt/venv
 USER 10005:10005
+# No image-level probe in any target: the process is chosen by the command, and each
+# image runs more than one kind (this one also runs the media daemon, which has no HTTP
+# port), so a fixed probe would mark some of them unhealthy. Each compose service sets
+# the probe of its own process: GET /healthz for the API, /api/v1/recognize/health for
+# the realtime worker, none for the daemons.
+HEALTHCHECK NONE
 CMD ["specivo-speech", "api"]
 
 FROM runtime AS cuda
@@ -109,6 +120,8 @@ COPY --from=build-cuda /opt/venv /opt/venv
 ENV DEVICE=cuda \
     COMPUTE_TYPE=float16
 USER 10005:10005
+# No image-level probe (see the api target).
+HEALTHCHECK NONE
 CMD ["specivo-speech", "daemon"]
 
 # Last, so a plain `docker build .` gives the CPU image.
@@ -117,4 +130,6 @@ COPY --from=build-cpu /opt/venv /opt/venv
 ENV DEVICE=cpu \
     COMPUTE_TYPE=int8
 USER 10005:10005
+# No image-level probe (see the api target).
+HEALTHCHECK NONE
 CMD ["specivo-speech", "api"]

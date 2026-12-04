@@ -12,8 +12,9 @@ from fastapi.responses import PlainTextResponse
 from specivo_speech.api.blobs import close_blob_io
 from specivo_speech.api.upload_limits import UploadLimits
 from specivo_speech.api.v1 import docs, http
-from specivo_speech.api.v1.openapi import ROUTERS, release_version
+from specivo_speech.api.v1.openapi import ROUTERS
 from specivo_speech.api.v1.routers import service
+from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import get_settings
 from specivo_speech.store import engine
 

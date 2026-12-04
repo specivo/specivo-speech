@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +27,7 @@ from specivo_speech.api.v1.routers import files, jobs, service, transcriptions, 
 from specivo_speech.api.v1.schemas.files import FileUploadForm
 from specivo_speech.api.v1.schemas.transcriptions import TranscriptionForm, TranscriptionOptions, TranscriptionRequest
 from specivo_speech.core.checked_in import write_or_check
+from specivo_speech.core.release import release_version
 
 API_MAJOR = 1
 DOCUMENT = Path("schemas/openapi-v1.json")
@@ -77,14 +77,6 @@ ROUTERS: tuple[APIRouter, ...] = (
 )
 
 EXTRA_MODELS = (FileUploadForm, TranscriptionOptions, TranscriptionRequest, TranscriptionForm)
-
-
-def release_version() -> str:
-    """The package's version: the release this document describes."""
-    try:
-        return version("specivo-speech")
-    except PackageNotFoundError:
-        return "0.0.0"
 
 
 _REF = "#/components/schemas/{model}"
