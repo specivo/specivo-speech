@@ -8,6 +8,11 @@ your own hardware.
 service. Interfaces, configuration and the database schema will change without notice
 before the first release. Do not run it in production yet.
 
+## Documentation
+
+https://specivo.io/docs/specivo-speech/: getting started, the integrator and operator guides,
+the architecture, the security model and the API reference. The source is in [docs/](docs/).
+
 ## Models
 
 No weights ship with the service. The model catalogue, how to install models

@@ -1,0 +1,152 @@
+# The queue
+
+Jobs are rows of the `jobs` table in PostgreSQL. There is no message broker: the row already
+has to exist for status, history and results, and the workload is a few claims per second at
+most. This page describes the states, how a worker claims and holds a job, and every way a job
+goes back to the queue.
+
+## States
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued: submit
+    queued --> running: claim, lease starts
+    running --> running: heartbeat extends the lease
+    running --> queued: handed over to the next pool (media to inference)
+    running --> queued: hand-back on SIGTERM, no attempt spent
+    running --> queued: lease expired, lease_losses + 1
+    running --> queued: transient failure, attempts + 1, run_after = backoff
+    running --> succeeded: transcript stored
+    running --> failed: permanent error, attempts exhausted, or MAX_LEASE_LOSSES reached
+    running --> cancelled: cancel seen at the next safe point
+    queued --> cancelled: cancel
+    failed --> queued: POST /v1/jobs/{id}/retry
+    succeeded --> [*]
+    failed --> [*]
+    cancelled --> [*]
+```
+
+`queued`, `running`, `succeeded`, `failed` and `cancelled` are the only statuses; the set is
+closed for all of `/v1`. While a job runs, `stage` says which step it is in (`preparing`, then
+the stage names) and `progress` goes from 0 to 1.
+
+## Claim
+
+A daemon claims from the pools in `WORKER_POOLS`. A claim is one short transaction:
+
+1. Select the best `queued` job of the pool whose `run_after` has passed and whose tenant is
+   active, in the order `priority DESC, run_after, id`, with `FOR UPDATE SKIP LOCKED`. Two
+   workers never get the same row and never wait for each other.
+2. Set `status=running`, `claimed_by=<worker id>` and `lease_expires_at=now + JOB_LEASE_SECS`.
+
+The worker id is a random id per process start, registered in the `workers` table; no host name
+or process id is involved. Ids are UUID v7, so `id` order is age order. A partial index on
+queued jobs (`pool, priority DESC, run_after, id`) lets PostgreSQL read the head of the queue in
+order and stop at the first row it can lock, so a claim stays fast however many jobs wait. A
+worker with several pools looks at each pool's head and claims from the best one first.
+
+A suspended tenant's jobs stay `queued` and are not claimed until the tenant is activated.
+
+## Lease and heartbeat
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `JOB_LEASE_SECS` | 90 | How long a claim holds without a heartbeat |
+| `JOB_HEARTBEAT_SECS` | 30 | How often the worker extends the lease (at most half the lease) |
+| `JOB_SWEEP_SECS` | 15 | How often each daemon looks for expired leases |
+| `MAX_LEASE_LOSSES` | 3 | Lease losses after which a job fails with `worker_crashed` |
+
+The job runs in a thread of its own, watched by a supervisor. The heartbeat runs on its own
+database connection and extends the lease with an update that is conditional on `claimed_by`.
+When the row is no longer the worker's (the lease expired and another worker took it, or the
+job was deleted), the heartbeat stops and the job stops at its next safe point and drops its
+result. The supervisor also treats a lease as lost when no heartbeat succeeded for a whole
+lease, even if a heartbeat hangs.
+
+Every write of a worker (progress, stage records, hand-over, the final result) is conditional
+on `claimed_by`. Exactly-once is not promised: after a lease loss, the old worker may still be
+working until it notices. Its writes then change nothing, because it no longer holds the
+claim, and stage checkpoints go to keys that depend only on the job and the stage, so a stage
+that ran twice leaves one checkpoint.
+
+The heartbeat also brings news back: a cancel requested through the API is seen at the next
+beat, and the job stops at its next safe point and ends `cancelled`.
+
+## Every way back to `queued`
+
+A running job returns to `queued` in exactly four ways, each counted separately:
+
+| Way | Trigger | Counter | Spends an attempt | Limit |
+|---|---|---|---|---|
+| **Hand-over** | A stage finished and the next one belongs to another pool (media to inference) | `handovers + 1` | No | Fails with `handover_limit` past 4 moves |
+| **Hand-back** | The worker got SIGTERM or SIGINT and the job could not finish in time | `handbacks + 1` | No | None: a deploy never fails a job |
+| **Lease recovery** | The lease expired: the worker crashed, was killed for memory, or lost its host or database | `lease_losses + 1` | No | `MAX_LEASE_LOSSES` (3), then `failed` with `worker_crashed` |
+| **Retry after a transient failure** | The job failed with an error that may pass | `attempts + 1`, `run_after` = backoff | Yes | `max_attempts` (`MAX_FILE_RETRIES` + 1, 3 by default), then `failed` |
+
+When `cancel_requested` is set, each of these ends the job `cancelled` instead of queuing it
+again.
+
+### Hand-back on shutdown
+
+On SIGTERM or SIGINT a daemon stops claiming at once. The running job then either:
+
+- stops at its next safe point (before a model load, before recognition), or
+- finishes within `WORKER_SHUTDOWN_GRACE_SECS` (30 s), with `WORKER_FINISH_GRACE_SECS` (10 s)
+  more when it is already storing its result.
+
+Otherwise the job is handed back: in one statement it becomes `queued`, the claim is cleared,
+`handbacks` goes up by one, and `attempts` and `run_after` stay as they were. The job is free
+for another worker at once, and finished stages are restored from their checkpoints, so a
+hand-back repeats at most the stage in progress. A second signal hands back at once. The
+compose examples give the daemon `stop_grace_period: 50s` for this. A model load or an ffprobe
+run that has already started is not interrupted.
+
+### Lease recovery
+
+Every daemon runs a housekeeping thread. Every `JOB_SWEEP_SECS` it finds running jobs whose
+lease has expired (through an index on running jobs; lease and heartbeat columns are never
+indexed, so their updates stay cheap) and recovers each in its own tenant's transaction, with
+the lease checked again under the row lock. Recovery takes at most one lease. A job that loses
+its lease `MAX_LEASE_LOSSES` times without ever failing cleanly most likely kills its worker
+(memory), so it fails with `worker_crashed` instead of taking down the next worker.
+
+### Retries and backoff
+
+A transient failure sets `run_after` to a backoff: `RETRY_BACKOFF_SECS` (60 s), doubling up to
+`RETRY_BACKOFF_MAX_SECS` (30 min), minus a random share of up to `RETRY_BACKOFF_JITTER` (0.2).
+A delayed job is found by polling when its time comes. A permanent error (unreadable media, no
+speech, a language no model covers) fails the job at once. `POST /v1/jobs/{id}/retry` puts a
+failed job back with fresh counters and starts it from the first stage.
+
+A failed job records `error = {code, message, stage, retryable}` with a fixed message per code;
+the exception's own text goes only to the server log.
+
+## Waking workers
+
+Whatever makes a job claimable now (a new job, a hand-over, a hand-back, a recovered lease, a
+retry request, a failure without delay) runs `pg_notify('speech_jobs_<pool>', '')` in the same
+transaction. Each daemon listens on a dedicated connection outside its connection pool and
+claims after every notification and after every reconnect. It also polls every
+`QUEUE_POLL_SECS` (5 s), which finds delayed retries and covers any missed notification. Behind
+a transaction pooler such as PgBouncer in transaction mode, set `QUEUE_LISTEN=false`: the
+daemons then only poll.
+
+## Events
+
+Every transition adds a row to `job_events`, readable as `GET /v1/jobs/{id}/events`: `created`,
+`claimed`, `preparing`, `prepared`, `handed_over`, `stage_started`, `stage_retry`,
+`stage_finished`, `stage_restored`, `retry_scheduled`, `handed_back`, `lease_lost`,
+`cancel_requested`, `cancelled`, `retried`, `succeeded`, `failed`. Events carry ids, codes and
+timings, never content.
+
+## What is not built yet
+
+These are not part of the current release: per-tenant limits on running jobs inside the claim
+(fairness between tenants beyond priorities), a preference for workers that already hold a
+job's model, and separate GPU and CPU pools chosen by the planner. Today there are two pools,
+`media` and `inference`.
+
+## What's next
+
+- [The stage pipeline](pipeline.md): what a running inference job does, and its checkpoints.
+- [Following a job](../integrators/polling.md): the same states seen from the client.

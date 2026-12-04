@@ -1,0 +1,127 @@
+# Model routing
+
+Which model runs each stage of a job is decided once, when the job is submitted, from three
+inputs: the model catalogue, the models the running workers have installed, and the request.
+The decision is stored on the job as its plan, and the worker runs the plan as it is.
+
+```mermaid
+flowchart LR
+  subgraph Catalogue["Catalogue: what exists"]
+    Y["Built-in YAML<br/>registry/models/*.yaml"]
+    O["Deployment overlay<br/>MODELS_OVERLAY_DIR"]
+  end
+  subgraph Installed["Installed: what can load"]
+    MD[("MODELS_DIR<br/>installed.json per model")]
+    W["workers table:<br/>each live inference worker's<br/>loadable models"]
+  end
+  Y --> CAT["Merged catalogue"]
+  O --> CAT
+  MD --> W
+  CAT --> AV["Available =<br/>models every live<br/>inference worker can load"]
+  W --> AV
+  RQ["Request:<br/>language, tier, pins,<br/>word_timings, diarization"] --> PL["Planner<br/>pipeline/planner.py"]
+  AV --> PL
+  RR["ROUTING_RULES"] --> PL
+  PL -- "a model per stage" --> PLAN["jobs.plan<br/>run as stored"]
+  PL -- "cannot run" --> X["422 at submit"]
+  AV --> CAP["GET /v1/capabilities<br/>GET /v1/models"]
+```
+
+## The catalogue
+
+Every model is an entry in the catalogue: YAML files inside the package, one per model family,
+plus an optional overlay directory of the deployment (`MODELS_OVERLAY_DIR`). An entry names:
+
+- its `id`, which carries the model's version: new weights mean a new id, never an alias;
+- its `kind`, the stage it serves: `recognizer`, `aligner`, `diarizer`, `vad`;
+- its `adapter`, and the `languages` it covers, always listed (never a wildcard);
+- its `tier` (`fast`, `balanced`, `accurate`) and capabilities (word timings, punctuation,
+  language detection, window length, use on the realtime path);
+- the devices it runs on, with memory estimates;
+- its licence (code, weights, attribution) and the licence class `use`;
+- its artifacts, pinned to a model hub commit or to URLs, with every file's size and sha256.
+
+The shipped catalogue has seven recognisers (`whisper-base`, `whisper-small`,
+`whisper-medium`, `whisper-large-v3-turbo`, `whisper-large-v3`, `whisper-th-large-v3-combined`
+and `gigaam-v4-ctc`), 41 aligners of one language each, `pyannote-community-1` for diarization
+and `silero-vad-v6`. `specivo-speech models list` shows them, with their licences, and the
+repository's `MODELS.md` has every model's licence and attribution.
+
+The overlay uses the same format. For a shipped id it merges `capabilities`, `licence` and
+`options` key by key and replaces any other key; a new id adds a complete entry. An invalid
+catalogue or overlay, or an id defined twice, stops the process at start. How the overlay is
+protected is on [Models and the overlay](../security/models.md).
+
+## Installed and available
+
+`specivo-speech models install` downloads a model into `MODELS_DIR/<id>/`, checks every file's
+sha256, converts it to CTranslate2 when the catalogue says so, and writes a manifest
+(`installed.json`). Workers never download: they load only installed models, from a read-only
+mount.
+
+Each inference worker registers in the `workers` table the models it can load: installed,
+licence accepted when the licence asks for it, adapter importable, and listed for the device the
+model's kind loads on. It refreshes this on its heartbeat.
+
+**Available means every live inference worker has it.** Any inference worker may claim any
+inference job, so a model that only some workers have is not routed to; the API logs a warning
+that names the workers that lack it. A worker counts as live when it was heard from in the last
+300 seconds. The rule for operators follows: install the same models on every inference worker.
+
+## The planner
+
+`pipeline/planner.py` applies these rules in order:
+
+1. **Pins.** A model pinned in the request (`models.recognition`, `models.alignment`,
+   `models.diarization`) that is unknown or not available is `model_unavailable`; one that does
+   not cover the language is `unsupported_language`. A pinned model is never substituted.
+2. **Language.** Keep the recognisers that list the language. With `language=auto`, keep those
+   that detect the language themselves. None left: `unsupported_language`.
+3. **Deployment rules.** `ROUTING_RULES`, an ordered list on the API, first match wins, for
+   example `[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]`. This is how a
+   deployment prefers its fine-tune. A rule whose model is not available is passed over. A rule
+   that names an unknown model, or a model that is not a recogniser, stops the API at start.
+4. **Built-in order** for what is left: the requested tier (default `balanced`; when no model of
+   that tier is available, the nearest, and the more accurate one wins a tie), then a model of
+   one language before a multilingual one, then the least memory, then the id.
+5. **Aligner** for each language, only when the recogniser gives no word timings itself and
+   `word_timings` is not `off`. With `language=auto`, every language the recogniser may detect
+   gets its aligner; `word_timings=required` with `auto` is refused unless all of them are
+   covered.
+6. **Diarizer:** the pinned one, else the first available. `diarization=required` with none
+   available is `diarization_unavailable`; `preferred` makes the stage `unavailable` and the job
+   ends with a warning.
+7. **Voice activity:** the available `vad` model.
+
+Every choice keeps its reason (`pin`, `deployment[0]`, `tier`, ...) in the plan, which
+`GET /v1/jobs/{id}` shows, and the transcript's `stages` record which model ran.
+
+### Refusals at submit
+
+| Status | Code | When |
+|---|---|---|
+| 422 | `unsupported_language` | No available recogniser covers the language, or a pinned one does not |
+| 422 | `model_unavailable` | A pinned model is unknown or not available on every live worker |
+| 422 | `alignment_unavailable` | `word_timings=required` and no aligner covers the language |
+| 422 | `diarization_unavailable` | `diarization=required` and no diarizer is available |
+| 503 | `not_ready` | No inference worker is live |
+
+## Capabilities
+
+`GET /v1/capabilities` answers from the same snapshot the planner uses: the available models,
+the languages with the recognisers and aligners that cover each, whether diarization is
+available, the pools with their live workers, and the upload limits. A client can see before
+submitting that a language has no aligner on this deployment. `GET /v1/models` lists the
+available models with their full entries, licences included.
+
+## What is not built yet
+
+Not part of the current release: remote engines and the processing policy that would allow
+them, fallbacks to another model after a stage fails, per-chunk routing for files that mix
+languages, and pools per device (for example a GPU pool and a CPU pool chosen by the planner).
+
+## What's next
+
+- [Models](../operators/models.md): installing models and writing routing rules.
+- [Models and the overlay](../security/models.md): why the models directory and the overlay
+  must belong to the operator.
