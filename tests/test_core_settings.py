@@ -14,6 +14,7 @@ from specivo_speech.core.settings import (
     DataDirSettings,
     EngineSettings,
     ProxySettings,
+    QueueSettings,
     RealtimeSettings,
     Settings,
     get_realtime_settings,
@@ -27,6 +28,7 @@ _ALL_CLASSES = (
     Settings,
     RealtimeSettings,
     EngineSettings,
+    QueueSettings,
     DaemonSettings,
 )
 
@@ -38,11 +40,18 @@ _DAEMON_VARS = (
     "PRELOAD_MODEL",
     "MODEL_IDLE_UNLOAD_SECS",
     "MIGRATE_ON_START",
-    "CLAIM_HEARTBEAT_SECS",
-    "STALE_CLAIM_SECS",
+    "WORKER_POOLS",
+    "JOB_LEASE_SECS",
+    "JOB_HEARTBEAT_SECS",
+    "JOB_SWEEP_SECS",
+    "MAX_LEASE_LOSSES",
     "MAX_FILE_RETRIES",
     "RETRY_BACKOFF_SECS",
     "RETRY_BACKOFF_MAX_SECS",
+    "RETRY_BACKOFF_JITTER",
+    "WORKER_SHUTDOWN_GRACE_SECS",
+    "QUEUE_LISTEN",
+    "QUEUE_POLL_SECS",
     "HF_TOKEN",
     "WHISPER_THREADS",
     "TORCH_NUM_THREADS",
@@ -81,8 +90,10 @@ def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     assert s.preload_model is True
     assert s.model_idle_unload_secs == 0.0
     assert s.migrate_on_start is True
-    assert (s.claim_heartbeat_secs, s.stale_claim_secs) == (30, 300)
-    assert (s.max_file_retries, s.retry_backoff_secs, s.retry_backoff_max_secs) == (2, 60, 3600)
+    assert (s.pools(), s.job_lease_secs, s.job_heartbeat_secs, s.job_sweep_secs) == (("inference",), 90, 30, 15)
+    assert (s.max_lease_losses, s.max_file_retries) == (3, 2)
+    assert (s.retry_backoff_secs, s.retry_backoff_max_secs, s.retry_backoff_jitter) == (60, 1800, 0.2)
+    assert (s.worker_shutdown_grace_secs, s.queue_listen, s.queue_poll_secs) == (30, True, 5)
     assert (s.hf_token, s.whisper_threads, s.torch_num_threads, s.gigaam_batch_size) == (None, 8, None, None)
     assert s.environment == "production"
     assert s.postgres_password.get_secret_value() == ""
@@ -133,7 +144,7 @@ def test_field_names_are_not_accepted_as_arguments(clean_env: pytest.MonkeyPatch
         (EngineSettings, "WHISPER_THREADS", "whisper_threads", 8),
         (DaemonSettings, "DEFAULT_MODEL", "default_model", None),
         (DaemonSettings, "PRELOAD_MODEL", "preload_model", True),
-        (DaemonSettings, "STALE_CLAIM_SECS", "stale_claim_secs", 300),
+        (DaemonSettings, "JOB_LEASE_SECS", "job_lease_secs", 90),
     ],
 )
 def test_an_empty_variable_counts_as_unset(clean_env, cls, variable, attribute, default) -> None:
@@ -233,12 +244,12 @@ def test_api_command_refuses_to_start_without_a_password(clean_env, capsys, monk
 
 def test_env_file_is_read_when_given(clean_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
-    env_file.write_text("POSTGRES_PASSWORD=from-file\nDEVICE=cpu\nSTALE_CLAIM_SECS=\nREALTIME_PORT=8200\n")
+    env_file.write_text("POSTGRES_PASSWORD=from-file\nDEVICE=cpu\nJOB_LEASE_SECS=\nREALTIME_PORT=8200\n")
     daemon = DaemonSettings(_env_file=env_file)
-    assert (daemon.postgres_password.get_secret_value(), daemon.device, daemon.stale_claim_secs) == (
+    assert (daemon.postgres_password.get_secret_value(), daemon.device, daemon.job_lease_secs) == (
         "from-file",
         "cpu",
-        300,
+        90,
     )
     assert RealtimeSettings(_env_file=env_file).port == 8200
 
@@ -355,3 +366,32 @@ def test_prefixed_proxy_names_are_not_read(clean_env: pytest.MonkeyPatch, variab
     clean_env.setenv(variable, "0")
     defaults = {"root_path": "", "proxy_headers": True, "forwarded_allow_ips": "127.0.0.1"}
     assert Settings().uvicorn_proxy_options() == defaults
+
+
+# --- the queue -----------------------------------------------------------------------
+
+
+def test_worker_pools_are_a_clean_list(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("WORKER_POOLS", " media, inference ,media")
+    assert DaemonSettings().pools() == ("media", "inference")
+
+
+@pytest.mark.parametrize("pools", [",", "GPU", "media-1", "a" * 41, "inference;drop"])
+def test_bad_pool_names_are_refused(clean_env: pytest.MonkeyPatch, pools: str) -> None:
+    clean_env.setenv("WORKER_POOLS", pools)
+    with pytest.raises(ValueError, match="WORKER_POOLS"):
+        DaemonSettings()
+
+
+def test_the_heartbeat_fits_twice_into_the_lease(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("JOB_LEASE_SECS", "40")
+    clean_env.setenv("JOB_HEARTBEAT_SECS", "21")
+    with pytest.raises(ValueError, match="JOB_HEARTBEAT_SECS"):
+        DaemonSettings()
+    clean_env.setenv("JOB_HEARTBEAT_SECS", "20")
+    assert DaemonSettings().job_heartbeat_secs == 20
+
+
+def test_queue_listen_can_be_turned_off(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("QUEUE_LISTEN", "false")
+    assert DaemonSettings().queue_listen is False

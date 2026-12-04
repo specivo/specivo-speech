@@ -158,7 +158,7 @@ def _upgrade_jobs() -> None:
         sa.Column("type", sa.Text, nullable=False),
         sa.Column("status", sa.Text, nullable=False, server_default=sa.text("'queued'")),
         sa.Column("stage", sa.Text, nullable=True),
-        sa.Column("pool", sa.Text, nullable=False, server_default=sa.text("'default'")),
+        sa.Column("pool", sa.Text, nullable=False, server_default=sa.text("'inference'")),
         sa.Column("priority", sa.SmallInteger, nullable=False, server_default=sa.text("5")),
         sa.Column("request", JSON, nullable=False),
         sa.Column("plan", JSON, nullable=True),
@@ -214,6 +214,8 @@ def _upgrade_jobs() -> None:
             "attempts >= 0 AND max_attempts >= 1 AND attempts <= max_attempts", name=op.f("ck_jobs_attempts")
         ),
         sa.CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name=op.f("ck_jobs_client_ref_length")),
+        sa.CheckConstraint("length(pool) BETWEEN 1 AND 40", name=op.f("ck_jobs_pool_length")),
+        sa.CheckConstraint("handbacks >= 0 AND lease_losses >= 0", name=op.f("ck_jobs_counters")),
         _pk("jobs"),
         _tenant_fk("jobs"),
     )
@@ -224,7 +226,7 @@ def _upgrade_jobs() -> None:
     op.create_index(
         op.f("ix_jobs_claim"),
         "jobs",
-        ["pool", sa.text("priority DESC"), "id"],
+        ["pool", sa.text("priority DESC"), "run_after", "id"],
         postgresql_where=sa.text("status = 'queued'"),
         sqlite_where=sa.text("status = 'queued'"),
     )

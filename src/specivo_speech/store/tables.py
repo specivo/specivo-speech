@@ -191,7 +191,9 @@ jobs = Table(
     Column("type", Text, nullable=False),
     Column("status", Text, nullable=False, server_default=text("'queued'")),
     Column("stage", Text, nullable=True),
-    Column("pool", Text, nullable=False, server_default=text("'default'")),
+    # The worker pool that runs the job (inference, media, ...); workers claim only
+    # their configured pools.
+    Column("pool", Text, nullable=False, server_default=text("'inference'")),
     Column("priority", SmallInteger, nullable=False, server_default=text("5")),
     Column("request", JSONType, nullable=False),
     Column("plan", JSONType, nullable=True),
@@ -239,6 +241,8 @@ jobs = Table(
     CheckConstraint(f"({_in('status', FINISHED_STATUSES)}) = (finished_at IS NOT NULL)", name="finished_at"),
     CheckConstraint("attempts >= 0 AND max_attempts >= 1 AND attempts <= max_attempts", name="attempts"),
     CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name="client_ref_length"),
+    CheckConstraint("length(pool) BETWEEN 1 AND 40", name="pool_length"),
+    CheckConstraint("handbacks >= 0 AND lease_losses >= 0", name="counters"),
     # Running jobs per tenant (the claim's per-tenant limit) and the lease sweep.
     Index(
         "ix_jobs_running",
@@ -261,12 +265,15 @@ jobs = Table(
 JOBS_FILLFACTOR_DDL = "ALTER TABLE jobs SET (fillfactor = 85)"
 event.listen(jobs, "after_create", DDL(JOBS_FILLFACTOR_DDL).execute_if(dialect="postgresql"))
 
-# The claim: WHERE status = 'queued' AND pool = :p AND run_after <= now()
-# ORDER BY priority DESC, id. run_after is a filter, not a key column.
+# The claim: WHERE status = 'queued' AND pool IN (:pools) AND run_after <= now()
+# ORDER BY priority DESC, id. run_after is a key column so that jobs waiting for a
+# retry are skipped inside the index (no heap visit); it costs no HOT update, since
+# run_after only changes together with status.
 Index(
     "ix_jobs_claim",
     jobs.c.pool,
     jobs.c.priority.desc(),
+    jobs.c.run_after,
     jobs.c.id,
     postgresql_where=text("status = 'queued'"),
     sqlite_where=text("status = 'queued'"),

@@ -44,6 +44,9 @@ services:
     build:
       context: ../..
       target: cuda
+    # SIGTERM: the daemon hands its job back within WORKER_SHUTDOWN_GRACE_SECS (30 s by
+    # default); the stop grace period leaves room for that and the shutdown after it.
+    stop_grace_period: 45s
     environment:
       <<: *db-env
       DEVICE: ${DEVICE:-cuda}

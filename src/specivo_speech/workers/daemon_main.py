@@ -1,12 +1,18 @@
 """Daemon entry point: prepare the schema, register, load the model, run the worker loop.
 
-Each start registers a new row in ``workers`` (a fresh id); jobs claimed under an
-earlier id come back to the queue when their lease runs out.
+Each start registers a new row in ``workers`` (a fresh id). Besides the worker loop the
+daemon runs the housekeeping loop that returns jobs with an expired lease to the queue
+(there is no separate housekeeper process yet).
+
+SIGTERM and SIGINT stop claiming and hand the current job back (see ``workers.daemon``).
+If the job had to be left running after the grace period, the process ends with
+``os._exit`` once the worker is marked stopped, so the abandoned thread cannot hold it.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import socket
 import sys
@@ -94,9 +100,11 @@ def main() -> None:
 
 def _run() -> None:
     from specivo_speech.engines.model_manager import ModelManager
-    from specivo_speech.queue.claims import RecoveryConfig
+    from specivo_speech.queue.config import QueueConfig
+    from specivo_speech.queue.recovery import Housekeeper
+    from specivo_speech.queue.wakeup import make_waiter
     from specivo_speech.registry import model_registry as reg
-    from specivo_speech.store.engine import begin, dispose_sync
+    from specivo_speech.store.engine import begin, dispose_sync, sync_engine
     from specivo_speech.store.repos import workers
     from specivo_speech.workers.daemon import Worker
     from specivo_speech.workers.transcribe_job import Dirs
@@ -105,13 +113,18 @@ def _run() -> None:
     settings = load_daemon_settings()
     settings.require_database_password()
     wait_for_schema(settings)
+    config = QueueConfig.from_settings(settings)
 
     worker_id = new_id()
     with begin() as conn:
         workers.register(
             conn,
             workers.NewWorker(
-                id=worker_id, kind="inference", host=socket.gethostname(), version=_version(), pool="default"
+                id=worker_id,
+                kind="inference",
+                host=socket.gethostname(),
+                version=_version(),
+                pool=",".join(config.pools),
             ),
         )
     manager = ModelManager(
@@ -142,18 +155,25 @@ def _run() -> None:
         worker_id=worker_id,
         manager=manager,
         dirs=Dirs(uploads=Path(settings.uploads_dir), transcripts=Path(settings.transcripts_dir)),
-        recovery=RecoveryConfig.from_env(),
+        config=config,
+        waiter=make_waiter(config, sync_engine()),
         idle_unload_secs=settings.model_idle_unload_secs,
     )
+    housekeeper = Housekeeper(config).start()
     try:
         worker.run(shutdown_flag)
     finally:
+        housekeeper.stop()
+        worker.waiter.close()
         try:
             _set_state(worker_id, "stopped", [])
         except Exception as exc:
             log.warning("Could not mark the worker stopped: %s", exc)
         dispose_sync()
     log.info("Daemon stopped")
+    if worker.abandoned:
+        logging.shutdown()
+        os._exit(0)
 
 
 if __name__ == "__main__":

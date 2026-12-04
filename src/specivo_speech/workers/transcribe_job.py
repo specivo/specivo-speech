@@ -5,6 +5,10 @@ diarization, retention); the worker reads no settings. Only the finishing step w
 more than the stage: the job's result first (conditional on the job still being ours),
 then the transcript row, a usage record, an outbox event and a job event, in one
 transaction.
+
+The job stops at safe points (``stop.check()``, before the model load and before the
+transcription) when the worker asks it to: its lease was lost, or the worker is shutting
+down. A transcription that has started runs to its end.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from specivo_speech.store.repos import files, job_events, jobs, outbox, transcri
 from specivo_speech.store.repos.transcripts import NewTranscript
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
+from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.job")
 
@@ -158,16 +163,19 @@ def _release_source(tenant: TenantContext, job: JobRow, file: FileRow, dirs: Dir
         log.warning("Job %s succeeded, but its source could not be released: %s", job.id, exc)
 
 
-def process(job: JobRow, manager: Any, worker_id: uuid.UUID, dirs: Dirs) -> None:
-    """Run a claimed job to success. Raises on failure (the caller records it)."""
+def process(job: JobRow, manager: Any, worker_id: uuid.UUID, dirs: Dirs, stop: StopSignal | None = None) -> None:
+    """Run a claimed job to success. Raises on failure (the caller records it), and
+    ``StopRequested`` when it stopped at a safe point."""
     from specivo_speech.media.probe import duration_seconds
     from specivo_speech.transcript.builder import build_transcript_json
 
+    stop = stop or StopSignal()
     tenant = TenantContext(job.tenant_id)
     with begin(tenant) as conn:
         file = _input(conn, tenant, job)
     source = _source_path(file, dirs)
     request = job.request
+    stop.check()
     spec = manager.ensure(request.get("model") or reg.DEFAULT_MODEL_ID)
     plan = Plan(
         model_id=spec.id,
@@ -175,6 +183,7 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, dirs: Dirs) -> None
         diarize_method=diarize_method_for(request.get("diarize_method"), bool(request.get("no_diarize")), spec),
     )
     duration = duration_seconds(source)
+    stop.check()
     _stage(tenant, job, worker_id, "transcribing", {"model": plan.model_id, "language": plan.language})
     started = time.monotonic()
     raw = manager.transcribe(plan.model_id, source, plan.language, plan.diarize_method)

@@ -1,0 +1,95 @@
+"""Failed jobs: what the client sees, retry or not, and the final ``job.failed`` event.
+
+Permanent errors (unreadable or missing media, an unsupported model combination) fail
+the job at once. Anything else is transient: the job goes back to the queue after a
+backoff with jitter, until ``max_attempts``. A job that fails for good gets a
+``job.failed`` outbox event in the same transaction.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from typing import Any
+
+from sqlalchemy import Connection
+
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.queue.config import QueueConfig
+from specivo_speech.store.engine import begin
+from specivo_speech.store.repos import job_events, jobs, outbox
+from specivo_speech.store.rows import JobRow
+
+log = logging.getLogger("daemon.failures")
+
+# What a client sees of a failure: a code and a fixed message. The exception's own text
+# (paths, library messages, other details of the host) goes only to the server log.
+GENERIC_FAILURE = ("transcription_failed", "The transcription failed.")
+
+# A job whose worker died ``max_lease_losses`` times while running it: most likely the
+# job itself kills its worker (memory), so it is not offered again.
+WORKER_CRASHED = {
+    "code": "worker_crashed",
+    "message": "The job stopped its worker too many times.",
+    "retryable": False,
+}
+
+
+def is_retryable(exc: BaseException) -> bool:
+    from specivo_speech.core.errors import PermanentFileError
+    from specivo_speech.registry import model_registry as reg
+
+    return not isinstance(exc, (PermanentFileError, reg.ComboError))
+
+
+def _known_failures() -> list[tuple[type[BaseException], str, str]]:
+    from specivo_speech.core.errors import SourceMissing, UnsupportedInput
+    from specivo_speech.registry import model_registry as reg
+
+    return [
+        (SourceMissing, "source_missing", "The uploaded media is no longer available."),
+        (UnsupportedInput, "unsupported_input", "The uploaded file could not be read as audio or video."),
+        (reg.ComboError, "invalid_request", "The requested model, language or diarization is not supported."),
+    ]
+
+
+def client_error(exc: BaseException) -> dict[str, object]:
+    """The error recorded on a failed job: ``code``, ``message`` and ``retryable``."""
+    found = [(code, message) for cls, code, message in _known_failures() if isinstance(exc, cls)]
+    code, message = found[0] if found else GENERIC_FAILURE
+    return {"code": code, "message": message, "retryable": is_retryable(exc)}
+
+
+def job_failed(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, error: dict[str, Any]) -> None:
+    """The outbox event of a job that failed for good; call in the failing transaction."""
+    outbox.add(
+        conn,
+        tenant,
+        event_type="job.failed",
+        subject_id=job_id,
+        payload={"job_id": str(job_id), "error": {"code": error.get("code"), "message": error.get("message")}},
+    )
+
+
+def record_failure(
+    job: JobRow, exc: BaseException, worker_id: uuid.UUID, config: QueueConfig
+) -> jobs.FailureOutcome | None:
+    """Record a failed attempt of ``job``; None when the job is no longer ours."""
+    tenant = TenantContext(job.tenant_id)
+    details = client_error(exc)
+    failure = jobs.Failure(error=details, retryable=bool(details["retryable"]), backoff=config.backoff_for)
+    with begin(tenant) as conn:
+        outcome = jobs.record_failure(conn, tenant, job.id, worker_id=worker_id, failure=failure)
+        if outcome is None:
+            return None
+        if outcome.status == "queued":
+            data = {"attempts": outcome.attempts, "delay_secs": outcome.delay_secs, "code": details["code"]}
+            job_events.add(conn, tenant, job.id, "retry_scheduled", data)
+        else:
+            job_events.add(conn, tenant, job.id, "failed", {"attempts": outcome.attempts, "code": details["code"]})
+            job_failed(conn, tenant, job.id, details)
+    if outcome.status == "queued":
+        log.warning("Job %s will be retried in %.0fs (attempt %d failed)", job.id, outcome.delay_secs, outcome.attempts)
+    else:
+        log.warning("Job %s failed for good after %d attempts (%s)", job.id, outcome.attempts, details["code"])
+    return outcome

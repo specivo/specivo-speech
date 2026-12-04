@@ -11,7 +11,8 @@ Self-hosted speech-to-text HTTP service: batch transcription of audio and video 
 
 `src/specivo_speech/`: `api/` (FastAPI app, routers, Pydantic schemas), `core/` (settings,
 key helpers, ids, `TenantContext`, errors), `store/` (tables, engines, repositories,
-tenant guard, Alembic migrations), `queue/` (leases, heartbeats, retry backoff),
+tenant guard, Alembic migrations), `queue/` (claims, leases, heartbeats, hand-back,
+lease recovery, failures and backoff, wake-ups),
 `registry/` (model registry, weight fetch), `engines/` (GigaAM, WhisperX, model manager),
 `media/`, `transcript/`, `realtime/`, `workers/` (batch daemon), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
@@ -46,6 +47,16 @@ Rules:
   them with `store.types.utcnow()` / `utc_after()`. Keep repositories portable to
   SQLite where it costs nothing (no PostgreSQL-only types in the tables). Never index a
   column that changes on every heartbeat (lease, heartbeat, `updated_at`, progress).
+- **Queue:** jobs are rows of `jobs`, claimed with `FOR UPDATE SKIP LOCKED` by the
+  workers of the job's `pool`. Every worker write is conditional on `claimed_by`. Back
+  to `queued` only by: a transient failure (`attempts + 1`, `run_after` = backoff with
+  jitter), a hand-back on SIGTERM (`handbacks + 1`, nothing spent), or lease recovery
+  (`lease_losses + 1`; `worker_crashed` at `MAX_LEASE_LOSSES`). Whatever makes a job
+  claimable now calls `store.notify.wake()` in the same transaction; a final failure
+  writes the `job.failed` outbox event in its transaction. The job runs in a thread
+  watched by `workers/supervisor.py`; it checks `stop.check()` before each slow step.
+  Never index lease or heartbeat columns; sweeps find expired leases through
+  `ix_jobs_running`.
 - **Migrations:** Alembic, revisions in `store/alembic/versions/`, run by `specivo-speech
   migrate` (`--status`, `--to REV`) or at process start (`MIGRATE_ON_START`, advisory
   lock; with it off, start-up refuses an old schema and needs no DDL rights). A

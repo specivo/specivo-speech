@@ -13,6 +13,7 @@ defaults are the ones the processes used before they shared this module.
 - ``EngineSettings``: what the engines read when they load a model.
 - ``DatabaseSettings``: the connection alone, for the migration and key commands.
 - ``JobSettings``: model defaults and retries of jobs (API and daemon).
+- ``QueueSettings``: leases, sweeps, retries, pools, shutdown and wake-ups (daemon).
 - ``DataDirSettings``: the upload and transcript directories (API and daemon).
 - ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
 
@@ -30,10 +31,11 @@ Rules shared by every class:
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from typing import TYPE_CHECKING, Annotated, Any
 
-from pydantic import BeforeValidator, Field, SecretStr, field_validator
+from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 if TYPE_CHECKING:
@@ -265,7 +267,54 @@ def load_engine_settings() -> EngineSettings:
     return EngineSettings()
 
 
-class DaemonSettings(EngineSettings, DataDirSettings, JobSettings, DatabaseSettings):
+# A pool name: also part of the notification channel ``speech_jobs_<pool>``.
+POOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,39}$"
+
+
+class QueueSettings(BaseSettings):
+    """The job queue as a worker sees it (see ``queue.config.QueueConfig``).
+
+    A claimed job holds a lease of ``JOB_LEASE_SECS``, extended every
+    ``JOB_HEARTBEAT_SECS``. A job whose lease ran out (its worker died) goes back to the
+    queue on the next sweep (every ``JOB_SWEEP_SECS``) and counts a lease loss; after
+    ``MAX_LEASE_LOSSES`` it fails. A transient failure waits a backoff with jitter. On
+    SIGTERM a worker hands its job back within ``WORKER_SHUTDOWN_GRACE_SECS``.
+    """
+
+    model_config = _COMMON
+
+    worker_pools: str = Field(default="inference", alias="WORKER_POOLS")
+    job_lease_secs: float = Field(default=90.0, ge=1, alias="JOB_LEASE_SECS")
+    job_heartbeat_secs: float = Field(default=30.0, gt=0, alias="JOB_HEARTBEAT_SECS")
+    job_sweep_secs: float = Field(default=15.0, gt=0, alias="JOB_SWEEP_SECS")
+    max_lease_losses: int = Field(default=3, ge=1, alias="MAX_LEASE_LOSSES")
+    retry_backoff_secs: float = Field(default=60.0, ge=0, alias="RETRY_BACKOFF_SECS")
+    retry_backoff_max_secs: float = Field(default=1800.0, ge=0, alias="RETRY_BACKOFF_MAX_SECS")
+    retry_backoff_jitter: float = Field(default=0.2, ge=0, le=1, alias="RETRY_BACKOFF_JITTER")
+    worker_shutdown_grace_secs: float = Field(default=30.0, ge=0, alias="WORKER_SHUTDOWN_GRACE_SECS")
+    # LISTEN for new jobs on a dedicated connection; off behind a transaction pooler.
+    queue_listen: EnvFlag = Field(default=True, alias="QUEUE_LISTEN")
+    queue_poll_secs: float = Field(default=5.0, gt=0, alias="QUEUE_POLL_SECS")
+
+    @field_validator("worker_pools")
+    @classmethod
+    def _valid_pools(cls, v: str) -> str:
+        names = [name.strip() for name in v.split(",") if name.strip()]
+        if not names or any(re.fullmatch(POOL_NAME_PATTERN, name) is None for name in names):
+            raise ValueError("WORKER_POOLS: one or more comma-separated pool names (a-z, 0-9, _)")
+        return ",".join(dict.fromkeys(names))
+
+    @model_validator(mode="after")
+    def _heartbeat_within_lease(self) -> QueueSettings:
+        if self.job_heartbeat_secs * 2 > self.job_lease_secs:
+            raise ValueError("JOB_HEARTBEAT_SECS must be at most half of JOB_LEASE_SECS")
+        return self
+
+    def pools(self) -> tuple[str, ...]:
+        return tuple(self.worker_pools.split(","))
+
+
+class DaemonSettings(QueueSettings, EngineSettings, DataDirSettings, JobSettings, DatabaseSettings):
     """The batch daemon."""
 
     model_config = _COMMON
@@ -278,13 +327,6 @@ class DaemonSettings(EngineSettings, DataDirSettings, JobSettings, DatabaseSetti
     # Release the model after this many idle seconds; 0 keeps it loaded.
     model_idle_unload_secs: float = Field(default=0.0, alias="MODEL_IDLE_UNLOAD_SECS")
     migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")
-    # Job claims and retries (see queue.claims.RecoveryConfig). A claimed job's lease
-    # runs STALE_CLAIM_SECS from the last heartbeat; a job whose lease ran out is
-    # returned to the queue by the sweep (an interruption costs an attempt).
-    claim_heartbeat_secs: int = Field(default=30, alias="CLAIM_HEARTBEAT_SECS")
-    stale_claim_secs: int = Field(default=300, alias="STALE_CLAIM_SECS")
-    retry_backoff_secs: int = Field(default=60, alias="RETRY_BACKOFF_SECS")
-    retry_backoff_max_secs: int = Field(default=3600, alias="RETRY_BACKOFF_MAX_SECS")
 
 
 def load_daemon_settings() -> DaemonSettings:

@@ -1,26 +1,32 @@
 """Jobs: the queue.
 
-A job is ``queued`` until a worker claims it (``running``, with ``claimed_by`` and a
-lease), then ends ``succeeded``, ``failed`` or ``cancelled``; a failed attempt that may
-be retried goes back to ``queued`` with ``run_after`` in the future. Every update by a
-worker is conditional on ``claimed_by``: a worker that lost its job (its lease ran out
-and the sweep handed the job on) changes nothing.
+A job is ``queued`` until a worker of its ``pool`` claims it (``running``, with
+``claimed_by`` and a lease), then ends ``succeeded``, ``failed`` or ``cancelled``. Ways
+back to ``queued``:
 
-The queue rework replaces the lease rules (hand-back without spending an attempt, lease
-losses, pools, per-tenant limits); the shape of these functions stays.
+- a transient failure: ``attempts + 1``, ``run_after`` set to a backoff;
+- a hand-back (the worker is stopping): ``handbacks + 1``, nothing else spent;
+- an expired lease (the worker died): ``lease_losses + 1``; at the poison limit the
+  job fails instead.
+
+Every update by a worker is conditional on ``claimed_by``: a worker that lost its job
+(its lease ran out and the sweep handed the job on) changes nothing. Whatever makes a
+job claimable now also wakes the pool's workers (``store.notify``), in the same
+transaction.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Connection, case, exists, func, insert, select, update
+from sqlalchemy import Connection, exists, func, insert, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.notify import wake
 from specivo_speech.store.repos._rows import all_rows, changed, one, one_or_none
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
@@ -28,13 +34,6 @@ from specivo_speech.store.tables import jobs, tenants
 from specivo_speech.store.types import utc_after, utcnow
 
 _COLUMNS = tuple(jobs.c[f] for f in JobRow.__dataclass_fields__)
-
-# The error recorded on a job whose worker stopped (lease ran out).
-INTERRUPTED_ERROR = {
-    "code": "interrupted",
-    "message": "the worker processing this job stopped",
-    "retryable": True,
-}
 
 
 @dataclass(frozen=True)
@@ -44,7 +43,7 @@ class NewJob:
     input_file_id: uuid.UUID | None = None
     key_id: uuid.UUID | None = None
     type: str = "transcription"
-    pool: str = "default"
+    pool: str = "inference"
     priority: int = 5
     primary_model_id: str | None = None
     max_attempts: int = 3
@@ -57,21 +56,26 @@ class Failure:
     error: dict[str, Any]
     retryable: bool
     # Seconds before the next attempt, given the number of earlier failed attempts.
-    backoff: Callable[[int], int]
+    backoff: Callable[[int], float]
 
 
 @dataclass(frozen=True)
 class FailureOutcome:
     status: str  # "queued" (retried later) or "failed"
     attempts: int
-    delay_secs: int | None
+    delay_secs: float | None
 
 
 @dataclass(frozen=True)
-class RecoveredJob:
+class ExpiredLease:
     id: uuid.UUID
     tenant_id: uuid.UUID
-    status: str
+
+
+@dataclass(frozen=True)
+class LeaseOutcome:
+    status: str  # "queued" (claimable again) or "failed" (poison limit)
+    lease_losses: int
     attempts: int
 
 
@@ -107,7 +111,9 @@ def create(conn: Connection, tenant: TenantContext, new: NewJob) -> JobRow:
         )
         .returning(*_COLUMNS)
     )
-    return one(conn, stmt, JobRow)
+    job = one(conn, stmt, JobRow)
+    wake(conn, job.pool)
+    return job
 
 
 @tenant_scoped
@@ -132,7 +138,8 @@ def delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> bool:
 
 @tenant_scoped
 def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow | None:
-    """Put a ``failed`` job back in the queue with fresh attempts; None when not failed."""
+    """Put a ``failed`` job back in the queue with fresh attempts and lease losses; None
+    when not failed."""
     stmt = (
         update(jobs)
         .where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id, jobs.c.status == "failed")
@@ -140,6 +147,7 @@ def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow 
             status="queued",
             stage=None,
             attempts=0,
+            lease_losses=0,
             error=None,
             result=None,
             run_after=utcnow(),
@@ -149,7 +157,10 @@ def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow 
         )
         .returning(*_COLUMNS)
     )
-    return one_or_none(conn, stmt, JobRow)
+    job = one_or_none(conn, stmt, JobRow)
+    if job is not None:
+        wake(conn, job.pool)
+    return job
 
 
 @tenant_scoped
@@ -201,11 +212,13 @@ def record_failure(
     or ``failed`` for good (not retryable, or the last attempt). None when the job is no
     longer ours."""
     current = conn.execute(
-        select(jobs.c.attempts, jobs.c.max_attempts).where(*_mine(tenant, job_id, worker_id)).with_for_update()
+        select(jobs.c.attempts, jobs.c.max_attempts, jobs.c.pool)
+        .where(*_mine(tenant, job_id, worker_id))
+        .with_for_update()
     ).first()
     if current is None:
         return None
-    previous, max_attempts = current
+    previous, max_attempts, pool = current
     attempts = previous + 1
     if failure.retryable and attempts < max_attempts:
         delay = failure.backoff(previous)
@@ -220,12 +233,66 @@ def record_failure(
         .values(attempts=attempts, error=failure.error, stage=None, updated_at=utcnow(), **_RELEASED, **values)
     )
     conn.execute(stmt)
+    if outcome.delay_secs == 0:
+        wake(conn, pool)
+    return outcome
+
+
+@tenant_scoped
+def hand_back(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID) -> bool:
+    """The worker is stopping: the job goes back to ``queued``, free for any worker at
+    once. Counts a hand-back; ``attempts`` and ``run_after`` stay as they are. False
+    when the job is no longer ours."""
+    stmt = (
+        update(jobs)
+        .where(*_mine(tenant, job_id, worker_id))
+        .values(status="queued", stage=None, handbacks=jobs.c.handbacks + 1, updated_at=utcnow(), **_RELEASED)
+        .returning(jobs.c.pool)
+    )
+    pool = conn.execute(stmt).scalar_one_or_none()
+    if pool is None:
+        return False
+    wake(conn, pool)
+    return True
+
+
+@tenant_scoped
+def recover_lease(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, max_lease_losses: int, error: dict[str, Any]
+) -> LeaseOutcome | None:
+    """A running job whose lease ran out (its worker died): back to ``queued`` with one
+    more lease loss, or ``failed`` with ``error`` once it reaches ``max_lease_losses``.
+    ``attempts`` stays. None when the lease is not expired (any more)."""
+    expired = (
+        jobs.c.tenant_id == tenant.tenant_id,
+        jobs.c.id == job_id,
+        jobs.c.status == "running",
+        jobs.c.lease_expires_at < utcnow(),
+    )
+    current = conn.execute(
+        select(jobs.c.lease_losses, jobs.c.attempts, jobs.c.pool).where(*expired).with_for_update()
+    ).first()
+    if current is None:
+        return None
+    losses, attempts, pool = current[0] + 1, current[1], current[2]
+    if losses >= max_lease_losses:
+        values: dict[str, Any] = {"status": "failed", "finished_at": utcnow(), "error": error}
+        outcome = LeaseOutcome("failed", losses, attempts)
+    else:
+        values = {"status": "queued"}
+        outcome = LeaseOutcome("queued", losses, attempts)
+    stmt = (
+        update(jobs).where(*expired).values(lease_losses=losses, stage=None, updated_at=utcnow(), **_RELEASED, **values)
+    )
+    conn.execute(stmt)
+    if outcome.status == "queued":
+        wake(conn, pool)
     return outcome
 
 
 @cross_tenant
-def claim_next(conn: Connection, *, pool: str, worker_id: uuid.UUID, lease_secs: float) -> JobRow | None:
-    """Take the best queued job of ``pool`` whose time has come, in one statement.
+def claim_next(conn: Connection, *, pools: Sequence[str], worker_id: uuid.UUID, lease_secs: float) -> JobRow | None:
+    """Take the best queued job of ``pools`` whose time has come, in one statement.
 
     Order: priority (high first), then age (UUID v7 id). ``SKIP LOCKED``: concurrent
     workers never wait for or take the same row. Only jobs of ``active`` tenants: a
@@ -234,7 +301,7 @@ def claim_next(conn: Connection, *, pool: str, worker_id: uuid.UUID, lease_secs:
     tenant_active = exists().where(tenants.c.id == jobs.c.tenant_id, tenants.c.status == "active")
     candidate = (
         select(jobs.c.id)
-        .where(jobs.c.status == "queued", jobs.c.pool == pool, jobs.c.run_after <= utcnow(), tenant_active)
+        .where(jobs.c.status == "queued", jobs.c.pool.in_(pools), jobs.c.run_after <= utcnow(), tenant_active)
         .order_by(jobs.c.priority.desc(), jobs.c.id)
         .limit(1)
         .with_for_update(skip_locked=True)
@@ -256,31 +323,20 @@ def claim_next(conn: Connection, *, pool: str, worker_id: uuid.UUID, lease_secs:
 
 
 @cross_tenant
-def recover_expired(conn: Connection) -> list[RecoveredJob]:
-    """Return running jobs whose lease ran out to the queue (or fail them on their last
-    attempt). An interruption costs an attempt until the queue rework changes the lease rules."""
-    expired = (
-        select(jobs.c.id)
-        .where(jobs.c.status == "running", jobs.c.lease_expires_at < utcnow())
-        .with_for_update(skip_locked=True)
-    )
-    retry = jobs.c.attempts + 1 < jobs.c.max_attempts
+def expired_leases(conn: Connection, limit: int = 100) -> list[ExpiredLease]:
+    """Running jobs of every tenant whose lease ran out (read through ``ix_jobs_running``).
+
+    The sweep then recovers each one for its tenant with ``recover_lease``, which checks
+    the lease again under a row lock: a job whose worker extended the lease meanwhile is
+    left alone.
+    """
     stmt = (
-        update(jobs)
-        .where(jobs.c.id.in_(expired))
-        .values(
-            status=case((retry, "queued"), else_="failed"),
-            finished_at=case((retry, None), else_=utcnow()),
-            run_after=utcnow(),
-            attempts=jobs.c.attempts + 1,
-            error=INTERRUPTED_ERROR,
-            stage=None,
-            updated_at=utcnow(),
-            **_RELEASED,
-        )
-        .returning(jobs.c.id, jobs.c.tenant_id, jobs.c.status, jobs.c.attempts)
+        select(jobs.c.id, jobs.c.tenant_id)
+        .where(jobs.c.status == "running", jobs.c.lease_expires_at < utcnow())
+        .order_by(jobs.c.lease_expires_at)
+        .limit(limit)
     )
-    return all_rows(conn, stmt, RecoveredJob)
+    return all_rows(conn, stmt, ExpiredLease)
 
 
 @cross_tenant

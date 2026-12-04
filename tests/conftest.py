@@ -36,6 +36,7 @@ def _ignore_dotenv() -> None:
         _settings_module.Settings,
         _settings_module.RealtimeSettings,
         _settings_module.EngineSettings,
+        _settings_module.QueueSettings,
         _settings_module.DaemonSettings,
     ):
         cls.model_config["env_file"] = None

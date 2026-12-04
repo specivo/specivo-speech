@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -13,7 +14,8 @@ from sqlalchemy.exc import OperationalError
 
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import new_id
-from specivo_speech.queue import claims
+from specivo_speech.queue import claims, failures, recovery
+from specivo_speech.queue.config import QueueConfig
 from specivo_speech.registry import model_registry as reg
 from specivo_speech.store import blob_keys, guard
 from specivo_speech.store.engine import begin
@@ -27,19 +29,37 @@ from tests.conftest import Tenant
 
 
 class FakeManager:
-    def __init__(self, fail: BaseException | None = None) -> None:
+    """A model manager without a model. ``loading`` / ``transcribing`` are set while those
+    steps run; ``hold_load`` / ``hold_transcribe`` (when given) must be set to let them end."""
+
+    def __init__(
+        self,
+        fail: BaseException | None = None,
+        hold_load: threading.Event | None = None,
+        hold_transcribe: threading.Event | None = None,
+    ) -> None:
         self.fail = fail
         self.loaded: str | None = None
         self._device, self._compute_type = "cpu", "int8"
         self.released = 0
+        self.hold_load, self.hold_transcribe = hold_load, hold_transcribe
+        self.loading, self.transcribing = threading.Event(), threading.Event()
+        self.transcriptions = 0
 
     def ensure(self, model_id: str) -> reg.ModelSpec:
         spec = reg.get(model_id)
         assert spec is not None
+        self.loading.set()
+        if self.hold_load is not None:
+            assert self.hold_load.wait(10)
         self.loaded = model_id
         return spec
 
     def transcribe(self, model_id, filepath, language, diarize_method) -> dict:
+        self.transcriptions += 1
+        self.transcribing.set()
+        if self.hold_transcribe is not None:
+            self.hold_transcribe.wait(10)
         if self.fail is not None:
             raise self.fail
         assert Path(filepath).read_bytes() == b"spoken words"
@@ -75,8 +95,10 @@ def _worker(dirs: Dirs, manager: FakeManager | None = None, **kw) -> Worker:
     worker_id = new_id()
     with begin() as conn:
         workers.register(conn, workers.NewWorker(id=worker_id, kind="inference", host="node-1", version="0.1.0"))
-    config = claims.RecoveryConfig(heartbeat_secs=0.05, stale_secs=30, backoff_secs=60, sweep_every_secs=0)
-    return Worker(worker_id=worker_id, manager=manager or FakeManager(), dirs=dirs, recovery=config, **kw)
+    config = kw.pop("config", None) or QueueConfig(
+        heartbeat_secs=0.05, lease_secs=30, backoff_secs=60, poll_secs=0.01, shutdown_grace_secs=5
+    )
+    return Worker(worker_id=worker_id, manager=manager or FakeManager(), dirs=dirs, config=config, **kw)
 
 
 def _submit(tenant: Tenant, dirs: Dirs, request: dict | None = None, max_attempts: int = 3) -> uuid.UUID:
@@ -150,7 +172,7 @@ def test_a_failure_is_retried_later(north: Tenant, dirs: Dirs) -> None:
     job = _job(north, job_id)
     assert (job.status, job.attempts, job.error["code"]) == ("queued", 1, "transcription_failed")
     # the client sees a fixed message; the exception's text stays in the server log
-    assert job.error["message"] == claims.GENERIC_FAILURE[1]
+    assert job.error["message"] == failures.GENERIC_FAILURE[1]
     assert "secret-weights" not in json.dumps(job.error)
     assert _kinds(north, job_id)[-1] == "retry_scheduled"
     assert _table(transcripts) == []
@@ -170,10 +192,10 @@ def test_a_missing_source_fails_at_once(north: Tenant, dirs: Dirs) -> None:
 def test_client_errors_have_codes_and_fixed_messages() -> None:
     from specivo_speech.core.errors import UnsupportedInput
 
-    assert claims.client_error(SourceMissing("/data/t/x/content gone"))["code"] == "source_missing"
-    assert claims.client_error(UnsupportedInput("ffmpeg said /x"))["code"] == "unsupported_input"
-    assert claims.client_error(reg.ComboError("bad"))["code"] == "invalid_request"
-    detail = claims.client_error(MemoryError("CUDA out of memory on host gpu-7"))
+    assert failures.client_error(SourceMissing("/data/t/x/content gone"))["code"] == "source_missing"
+    assert failures.client_error(UnsupportedInput("ffmpeg said /x"))["code"] == "unsupported_input"
+    assert failures.client_error(reg.ComboError("bad"))["code"] == "invalid_request"
+    detail = failures.client_error(MemoryError("CUDA out of memory on host gpu-7"))
     assert detail == {"code": "transcription_failed", "message": "The transcription failed.", "retryable": True}
 
 
@@ -263,53 +285,120 @@ def test_releasing_the_source_never_fails_a_succeeded_job(
     assert any("could not be released" in r.getMessage() for r in caplog.records)
 
 
-def test_the_sweep_writes_events_per_tenant(north: Tenant, south: Tenant, dirs: Dirs) -> None:
+def _expire_all_leases() -> None:
     from datetime import UTC, datetime, timedelta
 
     from sqlalchemy import update
 
     from specivo_speech.store.tables import jobs as jobs_table
 
+    with guard.unguarded(), begin() as conn:
+        conn.execute(update(jobs_table).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+
+
+def _recover_by_sweep() -> None:
+    """Expire the leases and sweep, again if a running heartbeat extended one in between."""
+    for _ in range(50):
+        _expire_all_leases()
+        if recovery.recover_expired_leases(max_lease_losses=3):
+            return
+    raise AssertionError("no lease recovered")
+
+
+def _give_to_another_worker(job_id: uuid.UUID) -> None:
+    from sqlalchemy import update
+
+    from specivo_speech.store.tables import jobs as jobs_table
+
+    with guard.unguarded(), begin() as conn:
+        conn.execute(update(jobs_table).where(jobs_table.c.id == job_id).values(claimed_by=new_id()))
+
+
+def test_the_sweep_writes_events_per_tenant(north: Tenant, south: Tenant, dirs: Dirs) -> None:
     ids = {t.name: _submit(t, dirs) for t in (north, south)}
     gone = _worker(dirs)
-    assert gone.claim() is not None and gone.claim() is not None
-    with guard.unguarded(), begin() as conn:
-        conn.execute(update(jobs_table).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
-    _worker(dirs).sweep()
-    assert _kinds(north, ids["north"]) == ["claimed", "recovered"]
-    assert _kinds(south, ids["south"]) == ["claimed", "recovered"]
+    assert claims.claim(gone.worker_id, gone.config) is not None
+    assert claims.claim(gone.worker_id, gone.config) is not None
+    _expire_all_leases()
+    assert len(recovery.recover_expired_leases(max_lease_losses=3)) == 2
+    assert _kinds(north, ids["north"]) == ["claimed", "lease_lost"]
+    assert _kinds(south, ids["south"]) == ["claimed", "lease_lost"]
 
 
-def test_the_sweep_returns_jobs_of_a_stopped_worker(north: Tenant, dirs: Dirs) -> None:
-    from datetime import UTC, datetime, timedelta
-
-    from sqlalchemy import update
-
-    from specivo_speech.store.tables import jobs as jobs_table
-
+def test_a_job_of_a_dead_worker_runs_again_and_spends_no_attempt(north: Tenant, dirs: Dirs) -> None:
     job_id = _submit(north, dirs)
     gone = _worker(dirs)
-    assert gone.claim() is not None
-    with guard.unguarded(), begin() as conn:
-        conn.execute(update(jobs_table).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
-    fresh = _worker(dirs)
-    fresh.round(threading.Event())
-    assert _job(north, job_id).status == "succeeded"
-    assert _kinds(north, job_id) == ["claimed", "recovered", "claimed", "transcribing", "succeeded"]
+    assert claims.claim(gone.worker_id, gone.config) is not None
+    _expire_all_leases()
+    recovery.recover_expired_leases(max_lease_losses=3)
+    _worker(dirs).round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, job.attempts, job.lease_losses) == ("succeeded", 0, 1)
+    assert _kinds(north, job_id) == ["claimed", "lease_lost", "claimed", "transcribing", "succeeded"]
+
+
+def test_the_housekeeper_sweeps_in_the_background(north: Tenant, dirs: Dirs) -> None:
+    job_id = _submit(north, dirs)
+    gone = _worker(dirs)
+    assert claims.claim(gone.worker_id, gone.config) is not None
+    _expire_all_leases()
+    keeper = recovery.Housekeeper(QueueConfig(sweep_secs=0.05)).start()
+    try:
+        deadline = time.monotonic() + 5
+        while _job(north, job_id).status != "queued" and time.monotonic() < deadline:
+            time.sleep(0.05)
+    finally:
+        keeper.stop()
+    assert _job(north, job_id).status == "queued" and keeper.sweeps >= 1
 
 
 def test_heartbeat_extends_the_lease_and_notices_a_loss(north: Tenant, dirs: Dirs) -> None:
     _submit(north, dirs)
     worker = _worker(dirs)
-    job = worker.claim()
+    job = claims.claim(worker.worker_id, worker.config)
     assert job is not None
-    beat = claims.Heartbeat(north.context, job.id, worker.worker_id, claims.RecoveryConfig(stale_secs=900))
-    beat.beat()
-    assert (beat.beats, beat.lost) == (1, False)
+    beat = claims.Heartbeat(north.context, job.id, worker.worker_id, QueueConfig(lease_secs=900))
+    assert beat.beat()
+    assert (beat.beats, beat.lost.is_set()) == (1, False)
     assert _job(north, job.id).lease_expires_at > job.lease_expires_at
-    lost = claims.Heartbeat(north.context, job.id, uuid.UUID(int=1), claims.RecoveryConfig())
-    lost.beat()
-    assert lost.lost
+    lost = claims.Heartbeat(north.context, job.id, uuid.UUID(int=1), QueueConfig())
+    assert not lost.beat()
+    assert lost.lost.is_set()
+
+
+def test_the_heartbeat_stops_after_the_lease_is_lost(north: Tenant, dirs: Dirs) -> None:
+    _submit(north, dirs)
+    worker = _worker(dirs)
+    job = claims.claim(worker.worker_id, worker.config)
+    assert job is not None
+    with claims.Heartbeat(north.context, job.id, worker.worker_id, QueueConfig(heartbeat_secs=0.02)) as beat:
+        time.sleep(0.15)
+        assert beat.beats >= 2 and beat.running
+        _give_to_another_worker(job.id)  # as if its lease ran out and another worker took it
+        assert beat.lost.wait(2)
+        time.sleep(0.1)
+        assert not beat.running
+        beats = beat.beats
+        time.sleep(0.1)
+        assert beat.beats == beats
+
+
+def test_without_the_database_for_a_whole_lease_the_lease_is_presumed_lost(
+    north: Tenant, dirs: Dirs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _submit(north, dirs)
+    worker = _worker(dirs)
+    job = claims.claim(worker.worker_id, worker.config)
+    assert job is not None
+    beat = claims.Heartbeat(north.context, job.id, worker.worker_id, QueueConfig(lease_secs=0.2, heartbeat_secs=0.1))
+
+    def down(*args, **kwargs):
+        raise OperationalError("UPDATE", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(jobs, "extend_lease", down)
+    assert beat.beat() is True  # a short outage: keep going
+    time.sleep(0.25)
+    assert beat.beat() is False and beat.lost.is_set()
 
 
 def test_an_unrecorded_failure_is_recorded_when_the_database_is_back(
@@ -329,7 +418,6 @@ def test_an_unrecorded_failure_is_recorded_when_the_database_is_back(
     monkeypatch.setattr(Worker, "record_failure", flaky)
     worker.round(threading.Event())
     assert worker.unrecorded is not None and _job(north, job_id).status == "running"
-    worker.idle_sleep = 0
     worker.round(threading.Event())
     assert worker.unrecorded is None
     assert _job(north, job_id).status in ("queued", "running", "failed")
@@ -339,7 +427,7 @@ def test_an_unrecorded_failure_is_recorded_when_the_database_is_back(
 def test_the_model_is_released_after_idle_time(north: Tenant, dirs: Dirs) -> None:
     manager = FakeManager()
     manager.loaded = "whisper-small"
-    worker = _worker(dirs, manager, idle_unload_secs=0.01, idle_sleep=0)
+    worker = _worker(dirs, manager, idle_unload_secs=0.01)
     worker.last_work = 0
     worker.round(threading.Event())
     assert manager.released == 1
@@ -361,3 +449,133 @@ def test_the_loop_waits_when_the_database_is_unreachable(dirs: Dirs, db, monkeyp
     monkeypatch.setattr(Worker, "round", down)
     worker.run(stop)
     assert attempts["n"] == 3
+
+
+# --- stopping: lease loss, shutdown, hand-back ---------------------------------------
+
+
+def _run_round(worker: Worker, shutdown: threading.Event) -> threading.Thread:
+    thread = threading.Thread(target=worker.round, args=(shutdown,))
+    thread.start()
+    return thread
+
+
+def test_a_lost_lease_stops_the_job_at_its_next_safe_point(north: Tenant, dirs: Dirs) -> None:
+    job_id = _submit(north, dirs)
+    hold = threading.Event()
+    manager = FakeManager(hold_load=hold)
+    worker = _worker(dirs, manager)
+    round_ = _run_round(worker, threading.Event())
+    assert manager.loading.wait(5)
+    _recover_by_sweep()  # handed on while the model loads
+    time.sleep(0.3)  # the heartbeat finds out
+    hold.set()
+    round_.join(5)
+    assert not round_.is_alive()
+    assert manager.transcriptions == 0  # stopped before the transcription
+    job = _job(north, job_id)
+    assert (job.status, job.attempts, job.lease_losses, job.handbacks) == ("queued", 0, 1, 0)
+    assert _table(transcripts) == []
+
+
+def test_a_result_after_a_lost_lease_is_dropped(north: Tenant, dirs: Dirs) -> None:
+    job_id = _submit(north, dirs)
+    hold = threading.Event()
+    manager = FakeManager(hold_transcribe=hold)
+    worker = _worker(dirs, manager)
+    round_ = _run_round(worker, threading.Event())
+    assert manager.transcribing.wait(5)
+    _recover_by_sweep()
+    other = claims.claim(new_id(), worker.config)  # another worker has it now
+    assert other is not None and other.id == job_id
+    hold.set()
+    round_.join(5)
+    assert _job(north, job_id).claimed_by == other.claimed_by
+    assert _table(transcripts) == [] and not any(dirs.transcripts.rglob("*.json"))
+
+
+def test_shutdown_lets_a_job_finish_within_the_grace_period(north: Tenant, dirs: Dirs) -> None:
+    job_id = _submit(north, dirs)
+    hold = threading.Event()
+    manager = FakeManager(hold_transcribe=hold)
+    worker = _worker(dirs, manager)
+    shutdown = threading.Event()
+    round_ = _run_round(worker, shutdown)
+    assert manager.transcribing.wait(5)
+    shutdown.set()
+    time.sleep(0.3)
+    hold.set()  # finishes well within the 5 s grace
+    round_.join(5)
+    job = _job(north, job_id)
+    assert (job.status, job.handbacks, worker.abandoned) == ("succeeded", 0, False)
+
+
+def test_shutdown_hands_back_a_job_that_does_not_finish_in_time(north: Tenant, dirs: Dirs) -> None:
+    job_id = _submit(north, dirs, max_attempts=1)
+    hold = threading.Event()
+    manager = FakeManager(hold_transcribe=hold)
+    config = QueueConfig(heartbeat_secs=0.05, lease_secs=30, poll_secs=0.01, shutdown_grace_secs=0.3)
+    worker = _worker(dirs, manager, config=config)
+    shutdown = threading.Event()
+    round_ = _run_round(worker, shutdown)
+    assert manager.transcribing.wait(5)
+    shutdown.set()
+    round_.join(5)
+    assert not round_.is_alive() and worker.abandoned
+    job = _job(north, job_id)
+    assert (job.status, job.claimed_by, job.attempts, job.handbacks, job.error) == ("queued", None, 0, 1, None)
+    assert _kinds(north, job_id)[-1] == "handed_back"
+    hold.set()  # the abandoned thread ends; its result is dropped (the job is not ours)
+    time.sleep(0.3)
+    assert _job(north, job_id).status == "queued" and _table(transcripts) == []
+
+
+def test_shutdown_during_the_model_load_hands_back_before_transcribing(north: Tenant, dirs: Dirs) -> None:
+    job_id = _submit(north, dirs)
+    hold = threading.Event()
+    manager = FakeManager(hold_load=hold)
+    worker = _worker(dirs, manager)
+    shutdown = threading.Event()
+    round_ = _run_round(worker, shutdown)
+    assert manager.loading.wait(5)
+    shutdown.set()
+    time.sleep(0.3)
+    hold.set()
+    round_.join(5)
+    assert manager.transcriptions == 0 and not worker.abandoned
+    job = _job(north, job_id)
+    assert (job.status, job.attempts, job.handbacks) == ("queued", 0, 1)
+
+
+def test_after_shutdown_nothing_is_claimed(north: Tenant, dirs: Dirs) -> None:
+    job_id = _submit(north, dirs)
+    shutdown = threading.Event()
+    shutdown.set()
+    assert _worker(dirs).round(shutdown) is False
+    assert _job(north, job_id).status == "queued"
+
+
+def test_two_workers_never_run_the_same_job(north: Tenant, south: Tenant, dirs: Dirs) -> None:
+    ids = [
+        _submit(north if i % 2 else south, dirs, {"model": "whisper-small", "retention": {"source": "keep"}})
+        for i in range(8)
+    ]
+    pair = [_worker(dirs), _worker(dirs)]
+    stop = threading.Event()
+
+    def loop(worker: Worker) -> None:
+        while not stop.is_set():
+            worker.round(stop)
+
+    threads = [threading.Thread(target=loop, args=(w,)) for w in pair]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and {(_job(north, i) or _job(south, i)).status for i in ids} != {"succeeded"}:
+        time.sleep(0.05)
+    stop.set()
+    for t in threads:
+        t.join(5)
+    events = {i: _kinds(north, i) or _kinds(south, i) for i in ids}
+    assert all(kinds.count("claimed") == 1 and kinds[-1] == "succeeded" for kinds in events.values())
+    assert len(_table(transcripts)) == 8
