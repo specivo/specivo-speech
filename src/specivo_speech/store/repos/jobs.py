@@ -619,11 +619,26 @@ def expired_leases(conn: Connection, limit: int = 100) -> list[ExpiredLease]:
     return all_rows(conn, stmt, ExpiredLease)
 
 
+@dataclass(frozen=True)
+class PoolLoad:
+    """One pool's open jobs over every tenant (the operator's status)."""
+
+    queued: int = 0
+    running: int = 0
+    expired_leases: int = 0  # running, lease run out, not yet recovered by the sweep
+
+
 @cross_tenant
-def count_by_status(conn: Connection) -> dict[str, int]:
-    """Jobs of all tenants by status (admin status)."""
-    rows = conn.execute(select(jobs.c.status, func.count()).group_by(jobs.c.status)).all()
-    return {status: count for status, count in rows}
+def load_by_pool(conn: Connection) -> dict[str, PoolLoad]:
+    """Queued and running jobs of every tenant by pool. Reads only open jobs, through
+    ``ix_jobs_claim`` (queued) and ``ix_jobs_running`` (running), never finished ones."""
+    queued = select(jobs.c.pool, func.count()).where(jobs.c.status == _QUEUED).group_by(jobs.c.pool)
+    expired = func.count().filter(jobs.c.lease_expires_at < utcnow())
+    running = select(jobs.c.pool, func.count(), expired).where(jobs.c.status == _RUNNING).group_by(jobs.c.pool)
+    load: dict[str, PoolLoad] = {pool: PoolLoad(queued=count) for pool, count in conn.execute(queued)}
+    for pool, count, lost in conn.execute(running):
+        load[pool] = PoolLoad(queued=load.get(pool, PoolLoad()).queued, running=count, expired_leases=lost)
+    return load
 
 
 @tenant_scoped

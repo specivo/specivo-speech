@@ -6,8 +6,9 @@ from fastapi import APIRouter
 
 from specivo_speech.api.blobs import Blobs
 from specivo_speech.api.v1.routers._contract import OPERATOR, READ, route
+from specivo_speech.api.v1.schemas.admin import AdminStatus
 from specivo_speech.api.v1.schemas.health import Liveness, Readiness
-from specivo_speech.api.v1.schemas.service import AdminStatus, Capabilities, ModelList
+from specivo_speech.api.v1.schemas.service import Capabilities, ModelList
 from specivo_speech.api.v1.services import capabilities, status
 from specivo_speech.api.v1.settings import ApiSettings
 from specivo_speech.store.engine import abegin
@@ -68,9 +69,11 @@ async def _snapshot(settings: ApiSettings) -> capabilities.Snapshot:
     response_model=AdminStatus,
     summary="Deployment status",
     tags=["admin"],
-    **route(scope=OPERATOR),
+    **route(scope=OPERATOR, errors={503: ("not_ready",)}),
 )
-async def admin_status(settings: ApiSettings) -> AdminStatus:
-    """Workers, job counts of every tenant, GPU and disk. The `operator` scope only: a tenant's
-    `admin` key gets 403. The shape may change before the first release."""
-    return await status.admin_status(settings)
+async def admin_status(settings: ApiSettings, store: Blobs) -> AdminStatus:
+    """The release, database and blob store health, the open jobs of every tenant by worker pool
+    (depth, running, expired leases), and the live workers with the models each has installed.
+    The `operator` scope only: a tenant's `admin` key gets 403. A blob store that does not answer
+    is reported as `unavailable`; a database that does not answer is 503 `not_ready`."""
+    return await status.admin_status(settings, store)
