@@ -3888,7 +3888,7 @@
           "limits"
         ],
         "title": "Capabilities",
-        "description": "What this deployment can run now: the union of what the running workers have\ninstalled. The planner routes only to these models."
+        "description": "What this deployment can run now: the models every running inference worker has\ninstalled (any of them may take a job). The planner routes only to these models."
       },
       "DiarizationMode": {
         "type": "string",
@@ -5350,7 +5350,7 @@
             },
             "type": "array",
             "title": "Pools",
-            "description": "The pools whose running workers have it installed."
+            "description": "The pools whose running workers all have it installed."
           },
           "devices": {
             "items": {

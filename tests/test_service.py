@@ -109,13 +109,18 @@ class TestCapabilities:
         assert body["features"]["diarization"] and body["features"]["word_timings"]
         assert body["transcript_format_versions"] == [1]
 
-    async def test_a_second_worker_adds_its_models_and_pool(self, client: AsyncClient) -> None:
-        helpers.register_inference_worker(["whisper-medium", "silero-vad-v6"], pool="inference-gpu")
-        body = (await client.get("/v1/capabilities", headers=auth_headers())).json()
-        assert {p["name"] for p in body["pools"]} == {"inference", "inference-gpu"}
-        medium = next(m for m in body["models"] if m["id"] == "whisper-medium")
-        silero = next(m for m in body["models"] if m["id"] == "silero-vad-v6")
-        assert medium["pools"] == ["inference-gpu"] and silero["pools"] == ["inference", "inference-gpu"]
+    async def test_only_the_models_every_inference_worker_has_are_routed_to(
+        self, client: AsyncClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Any inference worker may claim a job: a model only one of them has could fail there.
+        helpers.register_inference_worker(["whisper-small", "whisper-medium", "silero-vad-v6"])
+        helpers.register_inference_worker(["whisper-medium"], pool="other")  # claims no transcription
+        with caplog.at_level("WARNING", logger="api.capabilities"):
+            body = (await client.get("/v1/capabilities", headers=auth_headers())).json()
+        assert {p["name"]: p["workers"] for p in body["pools"]} == {"inference": 2, "other": 1}
+        assert {m["id"] for m in body["models"]} == {"whisper-small", "silero-vad-v6"}
+        assert all(m["pools"] == ["inference"] for m in body["models"])
+        assert "whisper-medium" in caplog.text and "Install these on every inference worker" in caplog.text
 
     async def test_no_worker_no_models(self, client: AsyncClient) -> None:
         with guard.unguarded(), begin() as conn:

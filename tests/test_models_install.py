@@ -235,3 +235,63 @@ def test_the_command_lists_installs_and_verifies(environ, tmp_path: Path, capsys
     assert command.main(["install", "whisper-base", "--device", "cpu"]) == command.EXIT_FAILED
     assert "whisper-base: FAILED" in capsys.readouterr().err, "the fake bytes do not match the pins"
     assert not (tmp_path / "whisper-base").exists()
+
+
+def test_the_conversion_runs_offline_without_the_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    monkeypatch.setenv("HF_TOKEN", "hf_secret")
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    seen: dict[str, str | None] = {}
+
+    def converter(source: Path, target: Path, quantization: str, copy_files: tuple[str, ...]) -> None:
+        seen.update(offline=os.environ.get("HF_HUB_OFFLINE"), token=os.environ.get("HF_TOKEN"))
+        target.mkdir(parents=True)
+        (target / "model.bin").write_bytes(b"converted")
+
+    entry = _entry(artifact={"convert": {"to": "ctranslate2", "quantization": {"cpu": "int8"}}})
+    install(entry, tmp_path, _options(_hub(), converter=converter))
+    assert seen == {"offline": "1", "token": None}
+    assert os.environ["HF_TOKEN"] == "hf_secret" and "HF_HUB_OFFLINE" not in os.environ, "restored after"
+
+
+def test_only_the_pinned_files_are_installed(tmp_path: Path) -> None:
+    stray = tmp_path / ".staging" / "tiny-en" / "files" / "old" / "weights.bin"
+    stray.parent.mkdir(parents=True)
+    stray.write_bytes(b"from an older entry")
+    install(_entry(), tmp_path, _options(_hub()))
+    assert sorted(p.name for p in (tmp_path / "tiny-en").rglob("*")) == ["config.json", "installed.json", "model.bin"]
+
+
+def test_one_install_of_a_model_at_a_time(tmp_path: Path) -> None:
+    from specivo_speech.registry.install import _exclusive
+
+    with _exclusive(tmp_path, "tiny-en"), pytest.raises(InstallError, match="another install of it is running"):
+        install(_entry(), tmp_path, _options(_hub()))
+    assert install(_entry(), tmp_path, _options(_hub())) == "installed", "the lock is released"
+
+
+def test_a_failed_move_puts_the_old_install_back(tmp_path: Path) -> None:
+    from specivo_speech.registry.install import _move_into_place
+
+    install(_entry(), tmp_path, _options(_hub()))
+    staging = tmp_path / ".staging" / "tiny-en"
+    with pytest.raises(FileNotFoundError):
+        _move_into_place(staging / "missing", tmp_path, "tiny-en", staging)
+    assert verify(_entry(), tmp_path) == [], "the previous install is in place again"
+
+
+def test_a_manifest_path_outside_the_model_directory_is_broken(tmp_path: Path) -> None:
+    entry = _entry()
+    install(entry, tmp_path, _options(_hub()))
+    manifest_path = tmp_path / "tiny-en" / "installed.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"][0]["path"] = "../other/model.bin"
+    manifest_path.write_text(json.dumps(manifest))
+    assert installed.status(entry, tmp_path).state == installed.State.BROKEN
+    assert any("outside the model's directory" in p for p in verify(entry, tmp_path))
+
+
+def test_a_cache_directory_name_is_no_model_id() -> None:
+    with pytest.raises(ValueError, match="not a model id"):
+        _entry(id="huggingface")

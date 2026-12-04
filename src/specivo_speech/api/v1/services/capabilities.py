@@ -3,14 +3,17 @@
 The catalogue (built-in plus ``MODELS_OVERLAY_DIR``) says what a model is; the workers
 table says who has it. A worker registers the catalogue ids it can load (installed in
 its ``MODELS_DIR``, adapter importable, device listed) at start and with every idle
-heartbeat. ``snapshot`` joins the two for the live inference workers (seen within
-``LIVE_WORKER_SECS``): the planner routes to exactly these models, and
+heartbeat. ``snapshot`` joins the two for the live workers of the inference pool (seen
+within ``LIVE_WORKER_SECS``). Any of them may claim a job, so a model is available only
+when **every** one of them can load it (the intersection; a worker that lacks a model
+others have is logged). The planner routes to exactly these models, and
 ``GET /v1/capabilities`` and ``GET /v1/models`` show them, so the answer matches what
 runs. Every model is local today, so no tenant or key policy narrows the list yet.
 """
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -36,6 +39,8 @@ from specivo_speech.registry.catalogue import TIERS, ModelEntry
 from specivo_speech.store.repos import workers
 from specivo_speech.transcript import v1 as transcript_v1
 
+log = logging.getLogger("api.capabilities")
+
 # A worker counts as live when it was heard from within this many seconds (an idle
 # worker beats every JOB_HEARTBEAT_SECS, 30 by default).
 LIVE_WORKER_SECS = 300.0
@@ -52,26 +57,39 @@ class Snapshot:
     catalogue: cat.Catalogue = field(default_factory=cat.Catalogue)
 
 
-def _inference_pools(pool: str) -> list[str]:
+def _pools_of(pool: str) -> list[str]:
     return [p for p in pool.split(",") if p and p != pool_names.MEDIA]
+
+
+def _common(lists: list[list[str]]) -> set[str]:
+    """The ids every worker has; a warning names the ones only some have."""
+    if not lists:
+        return set()
+    common = set(lists[0]).intersection(*lists[1:])
+    uneven = set().union(*lists) - common
+    if uneven:
+        log.warning(
+            "Inference workers have different models installed; only the ones every worker has are routed to. "
+            "Install these on every inference worker: %s",
+            ", ".join(sorted(uneven)),
+        )
+    return common
 
 
 def snapshot(conn: Connection, catalogue: cat.Catalogue) -> Snapshot:
     """What runs now (``conn``: any transaction; the workers table has no tenant)."""
-    rows = workers.installed_models(conn, LIVE_WORKER_SECS)
+    rows = [(_pools_of(pool), ids) for pool, ids in workers.installed_models(conn, LIVE_WORKER_SECS)]
+    claimers = [ids for names, ids in rows if pool_names.INFERENCE in names]
+    common = _common(claimers)
     pools: dict[str, int] = defaultdict(int)
-    model_pools: dict[str, set[str]] = defaultdict(set)
-    for pool, ids in rows:
-        names = _inference_pools(pool)
+    for names, _ids in rows:
         for name in names:
             pools[name] += 1
-        for model_id in ids:
-            model_pools[model_id].update(names)
-    entries = [e for e in catalogue if e.id in model_pools]
+    entries = [e for e in catalogue if e.id in common]
     return Snapshot(
-        workers=len(rows),
+        workers=len(claimers),
         pools=dict(pools),
-        model_pools={k: sorted(v) for k, v in model_pools.items()},
+        model_pools={e.id: [pool_names.INFERENCE] for e in entries},
         available=Available.of(entries),
         catalogue=catalogue,
     )
@@ -106,10 +124,10 @@ def _coverage(available: Available) -> list[LanguageCoverage]:
     return [
         LanguageCoverage(
             code=code,
-            recognizers=[e.id for e in recognizers if code in e.languages],
-            aligners=[e.id for e in aligners if code in e.languages],
-            language_id=any(code in e.languages and e.detects_language for e in recognizers),
-            punctuators=[e.id for e in available.of_kind("punctuator") if code in e.languages],
+            recognizers=[e.id for e in recognizers if e.covers(code)],
+            aligners=[e.id for e in aligners if e.covers(code)],
+            language_id=any(e.covers(code) and e.detects_language for e in recognizers),
+            punctuators=[e.id for e in available.of_kind("punctuator") if e.covers(code)],
         )
         for code in codes
     ]

@@ -139,3 +139,37 @@ def test_the_plan_round_trips_through_json() -> None:
         Plan.from_json(None)
     with pytest.raises(InvalidPlan):
         Plan.from_json({"version": 1, "language": "en"})
+
+
+def test_a_pinned_aligner_on_auto_serves_each_of_its_languages() -> None:
+    auto = _plan(language="auto", pins={"alignment": "align-th"}).alignment
+    assert (auto.rule, auto.models) == ("pin", {"th": "align-th"}), "keyed by the language detection may find"
+    refused = _refused(language="auto", pins={"alignment": "align-th"}, word_timings="required")
+    assert (refused.code, refused.details["uncovered"]) == ("alignment_unavailable", ["en", "de"])
+
+
+def test_required_word_timings_on_auto_need_every_language_of_the_recogniser() -> None:
+    refused = _refused(language="auto", word_timings="required")
+    assert (refused.code, refused.details["uncovered"]) == ("alignment_unavailable", ["de"])
+    assert "give `language`" in refused.message
+    covered = Available.of([SMALL, VAD, ALIGN_EN, ALIGN_TH, _entry("align-de", kind="aligner", languages=("de",))])
+    plan = _plan(available=covered, language="auto", word_timings="required")
+    assert plan.alignment.models == {"en": "align-en", "th": "align-th", "de": "align-de"}
+
+
+def test_the_plan_runs_the_language_code_the_recogniser_lists() -> None:
+    plan = _plan(language="th-TH")
+    assert (plan.language, plan.alignment.models) == ("th", {"th": "align-th"})
+    regional = _entry("regional", languages=("en-GB",), tier="accurate")
+    assert _plan(available=Available.of([regional, VAD]), language="en-GB").language == "en-GB"
+
+
+def test_routing_rules_are_checked_against_the_catalogue() -> None:
+    from specivo_speech.core.settings import ConfigurationError
+
+    known = {e.id: e for e in (SMALL, VAD)}
+    planner.check_rules((RoutingRule(language=("th",), use="small"),), known)
+    with pytest.raises(ConfigurationError, match=r"ROUTING_RULES\[0\]: model 'smal' is not in the model catalogue"):
+        planner.check_rules((RoutingRule(use="smal"),), known)
+    with pytest.raises(ConfigurationError, match="is a vad, not a recognizer"):
+        planner.check_rules((RoutingRule(use="vad"),), known)

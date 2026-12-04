@@ -106,10 +106,19 @@ class ModelHost:
         return [h.model_id for k in order if (h := self._held.get(k)) and h.loaded and h.model_id]
 
     def loadable(self) -> list[str]:
-        """The catalogue ids this worker can load: installed, adapter importable, device
-        listed (the recognition device, and the diarization device when it differs)."""
-        devices = dict.fromkeys([self.device, self.diarize_device or self.device])
-        return installed.loadable_ids(self.catalogue, self.models_dir, devices)
+        """The catalogue ids this worker can load: installed, adapter importable, and
+        listed for the device it would load them on (diarizers: the diarization device;
+        everything else: the worker's device)."""
+        diarize = self.diarize_device or self.device
+        found = set(installed.loadable_ids(self.catalogue, self.models_dir, [self.device]))
+        if diarize != self.device:
+            found = {i for i in found if self.catalogue.entries[i].kind != "diarizer"}
+        found |= {
+            i
+            for i in installed.loadable_ids(self.catalogue, self.models_dir, [diarize])
+            if self.catalogue.entries[i].kind == "diarizer"
+        }
+        return [e.id for e in self.catalogue if e.id in found]
 
     def release(self) -> None:
         """Unload every model and give the memory back."""

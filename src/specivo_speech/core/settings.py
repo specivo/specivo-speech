@@ -468,6 +468,18 @@ class EngineSettings(CatalogueSettings):
     def _absolute_models_dir(cls, v: Path) -> Path:
         return v.expanduser().absolute()
 
+    @field_validator("hf_endpoint")
+    @classmethod
+    def _https_hub(cls, v: str) -> str:
+        """The hub token goes to this address: https only (http only to this machine)."""
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(v)
+        local = parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1")
+        if not parts.hostname or not (parts.scheme == "https" or local):
+            raise ValueError("an https URL (http only for localhost)")
+        return v.rstrip("/")
+
     def hf_token_value(self) -> str | None:
         """The Hugging Face token itself, for the library call that needs it."""
         return self.hf_token.get_secret_value() if self.hf_token is not None else None

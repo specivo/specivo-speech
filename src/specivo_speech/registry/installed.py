@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -110,6 +110,15 @@ def bundled(entry: ModelEntry) -> bool:
     return bool(entry.artifacts) and all(a.source == "package" for a in entry.artifacts)
 
 
+def listed_file(base: Path, item: Mapping[str, Any]) -> Path | None:
+    """A manifest file's path inside the model's directory, or None when it would leave it."""
+    path = str(item.get("path", ""))
+    parts = path.split("/")
+    if not path or path.startswith("/") or "\\" in path or any(p in ("", ".", "..") for p in parts):
+        return None
+    return base / path
+
+
 def status(entry: ModelEntry, models_dir: Path) -> Status:
     """The cheap check: manifest against the catalogue, files present with their size."""
     if bundled(entry):
@@ -121,7 +130,9 @@ def status(entry: ModelEntry, models_dir: Path) -> Status:
         return Status(State.STALE, "installed from other pinned files than the catalogue lists; install it again")
     base = model_dir(models_dir, entry.id)
     for f in manifest.get("files") or []:
-        target = base / str(f.get("path", ""))
+        target = listed_file(base, f)
+        if target is None:
+            return Status(State.BROKEN, f"the manifest lists a path outside the model's directory: {f.get('path')}")
         if not target.is_file() or target.stat().st_size != f.get("size"):
             return Status(State.BROKEN, f"{f.get('path')} is missing or has another size")
     return Status(State.INSTALLED)

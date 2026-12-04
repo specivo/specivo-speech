@@ -74,7 +74,7 @@ def installed_models(conn: Connection, max_age_secs: float) -> list[tuple[str, l
     stmt = select(workers.c.pool, workers.c.installed).where(
         workers.c.heartbeat_at > utc_after(-max_age_secs),
         workers.c.state.notin_(("stopped", "error")),
-        workers.c.kind.in_(("inference", "local")),
+        workers.c.kind == "inference",
     )
     return [(row.pool or "", list(row.installed or [])) for row in conn.execute(stmt)]
 

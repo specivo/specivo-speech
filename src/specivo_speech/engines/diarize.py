@@ -24,8 +24,6 @@ from specivo_speech.registry import installed
 from specivo_speech.stages.protocols import ModelEntry, StageContext
 from specivo_speech.stages.types import AdapterInfo, AudioRef, DiarizeOptions, Turn
 
-MODEL_ID = "pyannote-community-1"
-
 # A turn as the pipeline gives it: start and end in seconds, and its own label.
 RawTurn = tuple[float, float, str]
 

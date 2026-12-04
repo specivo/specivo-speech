@@ -3,9 +3,11 @@
 ``install`` downloads every pinned file of an entry (a hub repository at its commit, or
 URLs), checks each file's size and sha256 while it streams, and converts the files when
 the entry says so (a Transformers Whisper checkpoint into CTranslate2's format, quantized
-for the device: ``int8`` on CPU, ``float16`` on CUDA). Then it writes the manifest
-(``installed.json``) and moves the result into place in one rename, so a worker never
-sees half a model. A download that does not match is deleted and the install fails.
+for the device: ``int8`` on CPU, ``float16`` on CUDA; offline, without the token). Then
+it writes the manifest (``installed.json``) and moves the result into place by rename,
+so a worker never sees half a model. A download that does not match is deleted and the
+install fails. One install of a model runs at a time (a lock file in the staging
+directory).
 
 Downloads go to ``MODELS_DIR/.staging/<id>/`` first; a file already there with the right
 checksum (an interrupted install) is not downloaded again.
@@ -22,14 +24,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import urllib.request
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Protocol
+from urllib.parse import quote
 
 from specivo_speech.registry.catalogue import Artifact, ArtifactFile, Conversion, ModelEntry
 from specivo_speech.registry.installed import (
@@ -37,6 +41,7 @@ from specivo_speech.registry.installed import (
     MANIFEST_VERSION,
     State,
     bundled,
+    listed_file,
     manifest_path,
     model_dir,
     package_file,
@@ -113,7 +118,7 @@ def _matches(path: Path, pinned: ArtifactFile) -> bool:
 def _url(artifact: Artifact, pinned: ArtifactFile, hub_url: str) -> str:
     if artifact.source == "url":
         return pinned.url or ""
-    return f"{hub_url.rstrip('/')}/{artifact.repo}/resolve/{artifact.revision}/{pinned.path}"
+    return f"{hub_url.rstrip('/')}/{artifact.repo}/resolve/{artifact.revision}/{quote(pinned.path)}"
 
 
 def download(url: str, target: Path, pinned: ArtifactFile, options: InstallOptions, secret: dict[str, str]) -> None:
@@ -201,11 +206,27 @@ def _converted(entry: ModelEntry, conversion: Conversion, staging: Path, options
     shutil.rmtree(out, ignore_errors=True)
     options.report(f"{entry.id}: converting to CTranslate2 ({quantization}); this takes a while and much memory")
     try:
-        options.converter(staging / "files", out, quantization, conversion.copy_files)
+        with _offline():  # the conversion reads local files only; no hub call, no token
+            options.converter(staging / "files", out, quantization, conversion.copy_files)
     except Exception as exc:
         shutil.rmtree(out, ignore_errors=True)
         raise InstallError(f"{entry.id}: the conversion to CTranslate2 failed: {exc}") from exc
     return out, {"to": conversion.to, "quantization": quantization, "device": options.device}
+
+
+@contextmanager
+def _offline() -> Generator[None]:
+    saved = {name: os.environ.pop(name, None) for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    previous = os.environ.get("HF_HUB_OFFLINE")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = previous
+        os.environ.update({k: v for k, v in saved.items() if v is not None})
 
 
 def _manifest(entry: ModelEntry, files: list[dict], conversion: dict | None) -> dict[str, Any]:
@@ -224,14 +245,49 @@ def _manifest(entry: ModelEntry, files: list[dict], conversion: dict | None) -> 
 
 
 def _move_into_place(content: Path, models_dir: Path, model_id: str, staging: Path) -> None:
+    """A first install is one rename. A reinstall moves the old directory aside first
+    (a worker loading meanwhile sees the model missing: a transient failure) and puts it
+    back when the second rename fails."""
     final = model_dir(models_dir, model_id)
     old = staging.with_name(staging.name + ".old")
     shutil.rmtree(old, ignore_errors=True)
-    if final.exists():
+    had_old = final.exists()
+    if had_old:
         final.replace(old)
-    content.replace(final)
+    try:
+        content.replace(final)
+    except OSError:
+        if had_old:
+            old.replace(final)
+        raise
     shutil.rmtree(old, ignore_errors=True)
     shutil.rmtree(staging, ignore_errors=True)
+
+
+def _only_pinned(entry: ModelEntry, files_dir: Path) -> None:
+    """Remove what is not a pinned file (a ``.part`` of an interrupted download, a file
+    of an older catalogue entry): the manifest lists the model's files only."""
+    wanted = {files_dir / f["path"] for f in pins(entry)}
+    for path in sorted(files_dir.rglob("*"), reverse=True):
+        if path.is_file() and path not in wanted:
+            path.unlink()
+        elif path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+
+
+@contextmanager
+def _exclusive(models_dir: Path, model_id: str) -> Generator[None]:
+    """One install of a model at a time (two would share its staging directory)."""
+    import fcntl
+
+    lock_dir = models_dir / STAGING
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with open(lock_dir / f"{model_id}.lock", "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise InstallError(f"{model_id}: another install of it is running") from None
+        yield
 
 
 def _install_bundled(entry: ModelEntry, options: InstallOptions) -> str:
@@ -252,17 +308,23 @@ def install(entry: ModelEntry, models_dir: Path, options: InstallOptions) -> str
         _support(entry, options)
         return "present"
     _check_terms(entry, options)
+    with _exclusive(models_dir, entry.id):
+        _install_files(entry, models_dir, options)
+    _support(entry, options)
+    return "installed"
+
+
+def _install_files(entry: ModelEntry, models_dir: Path, options: InstallOptions) -> None:
     staging = models_dir / STAGING / entry.id
     files_dir = staging / "files"
     files_dir.mkdir(parents=True, exist_ok=True)
     _fetch(entry, files_dir, options)
+    _only_pinned(entry, files_dir)
     conversion = _conversion(entry)
     content, converted = (files_dir, None) if conversion is None else _converted(entry, conversion, staging, options)
     files = _hashed(content)
     (content / MANIFEST).write_text(json.dumps(_manifest(entry, files, converted), indent=1), encoding="utf-8")
     _move_into_place(content, models_dir, entry.id, staging)
-    _support(entry, options)
-    return "installed"
 
 
 def _support(entry: ModelEntry, options: InstallOptions) -> None:
@@ -289,8 +351,10 @@ def _verify_files(entry: ModelEntry, models_dir: Path, manifest: dict[str, Any])
     base = model_dir(models_dir, entry.id)
     listed = manifest.get("files") or []
     for item in listed:
-        path = base / str(item.get("path", ""))
-        if not path.is_file():
+        path = listed_file(base, item)
+        if path is None:
+            yield f"the manifest lists a path outside the model's directory: {item.get('path')}"
+        elif not path.is_file():
             yield f"{item.get('path')} is missing"
         elif path.stat().st_size != item.get("size") or sha256_file(path) != item.get("sha256"):
             yield f"{item.get('path')} does not match the sha256 in the manifest"

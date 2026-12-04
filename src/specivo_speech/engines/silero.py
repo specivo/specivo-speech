@@ -18,7 +18,6 @@ from specivo_speech.engines.versions import library_version
 from specivo_speech.stages.protocols import ModelEntry, StageContext
 from specivo_speech.stages.types import AdapterInfo, AudioRef, Region, VadOptions
 
-MODEL_ID = "silero-vad-v6"
 # Audio scored at once (a multiple of the model's 32 ms frame).
 BLOCK_SECS = 600
 _SAMPLES_PER_MS = 16

@@ -44,7 +44,7 @@ class ModelResource(ResponseModel):
         "`language_detection`, `max_chunk_ms`, `recognize`, `streaming`, ...; aligner: `word_unit`; diarizer: "
         "`max_speakers`, `overlap`."
     )
-    pools: list[str] = Field(description="The pools whose running workers have it installed.")
+    pools: list[str] = Field(description="The pools whose running workers all have it installed.")
     devices: list[ModelDevice]
     licence: ModelLicence
     gated: bool = Field(description="Its terms had to be accepted on the model hub to install it.")
@@ -87,8 +87,8 @@ class Limits(ResponseModel):
 
 
 class Capabilities(ResponseModel):
-    """What this deployment can run now: the union of what the running workers have
-    installed. The planner routes only to these models."""
+    """What this deployment can run now: the models every running inference worker has
+    installed (any of them may take a job). The planner routes only to these models."""
 
     transcript_format_versions: list[int]
     pools: list[PoolInfo]

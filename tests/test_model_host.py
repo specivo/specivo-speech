@@ -101,16 +101,18 @@ def test_stage_models_load_once_and_release_unloads_all(monkeypatch: pytest.Monk
     assert len(made.items[-1].loads) == 1, "made again after a release"
 
 
-def test_loadable_lists_what_is_installed_for_the_devices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_loadable_checks_each_kind_on_the_device_it_loads_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    by_device = {"cpu": ["whisper-small", "pyannote-community-1"], "mps": ["pyannote-community-1", "whisper-base"]}
     seen: list[Any] = []
 
     def loadable_ids(cat: Any, models_dir: Path, devices: Any) -> list[str]:
         seen.append((models_dir, list(devices)))
-        return ["whisper-small"]
+        return by_device[next(iter(devices))]
 
     monkeypatch.setattr("specivo_speech.registry.installed.loadable_ids", loadable_ids)
-    assert _host(Made(), tmp_path).loadable() == ["whisper-small"]
-    assert seen == [(tmp_path, ["cpu", "mps"])]
+    # recognition on cpu, diarization on mps: whisper-base (mps only) is not loadable here
+    assert sorted(_host(Made(), tmp_path).loadable()) == ["pyannote-community-1", "whisper-small"]
+    assert seen == [(tmp_path, ["cpu"]), (tmp_path, ["mps"])]
 
 
 def test_out_of_memory_is_recognised() -> None:

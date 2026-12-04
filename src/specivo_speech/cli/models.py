@@ -36,7 +36,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="action", required=True, metavar="{list,install,verify}")
     listing = sub.add_parser("list", help="the catalogue and what is installed here")
-    listing.add_argument("--kind", help="only models of this kind (recognizer, aligner, diarizer, vad)")
+    listing.add_argument(
+        "--kind",
+        choices=("recognizer", "aligner", "diarizer", "vad", "language_id", "punctuator"),
+        help="only this kind",
+    )
     listing.add_argument("--installed", action="store_true", help="only installed models")
     listing.add_argument("--json", action="store_true", help="one JSON document instead of a table")
     install = sub.add_parser("install", help="download (and convert) models into MODELS_DIR, checksummed")
@@ -104,7 +108,7 @@ def _install(found: Any, root: Path, args: argparse.Namespace, settings: Any) ->
     for model_id in dict.fromkeys(args.models):
         try:
             print(f"{model_id}: {install(found.require(model_id), root, options)}")
-        except (InstallError, OSError) as exc:
+        except (InstallError, OSError, RuntimeError) as exc:  # RuntimeError: the aligner's NLTK data
             print(f"{model_id}: FAILED: {exc}", file=sys.stderr)
             failures += 1
     return EXIT_FAILED if failures else 0

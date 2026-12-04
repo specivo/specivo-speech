@@ -312,7 +312,7 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
     facts = {
         "model": job_plan.recognizer,
         "language": job_plan.language,
-        "diarize_method": "pyannote" if diarized else "none",
+        "diarize_method": job_plan.diarization.model if diarized else "none",
         "duration_secs": audio.duration,
         "transcribe_secs": round(transcribe_secs, 3),
         "device": manager.device,

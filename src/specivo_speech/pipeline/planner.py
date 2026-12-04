@@ -32,8 +32,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from specivo_speech.core.settings import RoutingRule
-from specivo_speech.registry.catalogue import TIERS, ModelEntry
+from specivo_speech.core.settings import ConfigurationError, RoutingRule
+from specivo_speech.registry.catalogue import TIERS, ModelEntry, primary
 
 PLAN_VERSION = 1
 AUTO = "auto"
@@ -148,7 +148,7 @@ class Plan:
         try:
             stages = {name: Choice.of(data["stages"][name]) for name in _STAGES}
             return cls(language=str(data["language"]), tier=str(data["tier"]), **stages)
-        except (KeyError, TypeError) as exc:
+        except (KeyError, TypeError, AttributeError) as exc:
             raise InvalidPlan(f"the job's plan is incomplete: {exc}") from exc
 
 
@@ -265,10 +265,18 @@ def _recognition(
         raise _unsupported(request.language, available)
     chosen = _by_rule(request, available, rules)
     if chosen is not None:
-        return chosen, request.language
+        return chosen, _listed(available.entries[chosen.model or ""], request.language)
     best = min(candidates, key=_built_in_key(request.tier))
     rule = "tier" if best.tier == request.tier else "tier:nearest"
-    return Choice(PLANNED, model=best.id, rule=rule), request.language
+    return Choice(PLANNED, model=best.id, rule=rule), _listed(best, request.language)
+
+
+def _listed(entry: ModelEntry, language: str) -> str:
+    """The code the model lists for ``language`` (``pt-BR`` runs as ``pt`` on a model
+    that lists ``pt``): the recogniser and the aligner get a code they know."""
+    if language == AUTO or language in entry.languages:
+        return language
+    return primary(language)
 
 
 def _pinned_recognizer(entry: ModelEntry, request: Request, available: Available) -> tuple[Choice, str]:
@@ -277,7 +285,7 @@ def _pinned_recognizer(entry: ModelEntry, request: Request, available: Available
         language = entry.languages[0]  # a model of one language, pinned: its language
     elif not _serves(entry, language):
         raise _unsupported(language, available, entry.id)
-    return Choice(PLANNED, model=entry.id, rule="pin"), language
+    return Choice(PLANNED, model=entry.id, rule="pin"), _listed(entry, language)
 
 
 def _aligners(available: Available, languages: Iterable[str]) -> dict[str, str]:
@@ -301,22 +309,44 @@ def _alignment(
         return Choice(IN_RECOGNITION, mode=mode)
     pinned = _pinned("alignment", "aligner", request, available, known)
     if pinned is not None:
-        if language != AUTO and not pinned.covers(language):
-            raise _unsupported(language, available, pinned.id)
-        return Choice(PLANNED, mode=mode, rule="pin", models={language: pinned.id})
-    wanted = (
-        sorted({lang for e in available.of_kind("aligner") for lang in e.languages}) if language == AUTO else [language]
-    )
+        return _pinned_aligner(pinned, mode, recognizer, language, available)
+    # auto: the language is known only after recognition, so every language the
+    # recogniser may find needs its aligner when word timings are required.
+    wanted = list(recognizer.languages) if language == AUTO else [language]
     models = _aligners(available, wanted)
-    if models:
+    missing = [lang for lang in wanted if lang not in models]
+    if models and not (mode == "required" and missing):
         return Choice(PLANNED, mode=mode, rule="coverage", models=models)
     if mode == "required":
-        raise PlanRefused(
-            ALIGNMENT_UNAVAILABLE,
-            "No installed aligner covers this language, and the recogniser gives no word timings.",
-            {"language": language, "recognizer": recognizer.id},
-        )
+        raise _no_aligner(language, recognizer, missing)
     return Choice(UNAVAILABLE, mode=mode)
+
+
+def _no_aligner(language: str, recognizer: ModelEntry, missing: list[str]) -> PlanRefused:
+    if language == AUTO:
+        message = (
+            "Word timings are required, and not every language the recogniser may detect has an installed "
+            "aligner; give `language`."
+        )
+    else:
+        message = "No installed aligner covers this language, and the recogniser gives no word timings."
+    return PlanRefused(
+        ALIGNMENT_UNAVAILABLE, message, {"language": language, "recognizer": recognizer.id, "uncovered": missing}
+    )
+
+
+def _pinned_aligner(
+    pinned: ModelEntry, mode: str, recognizer: ModelEntry, language: str, available: Available
+) -> Choice:
+    if language != AUTO:
+        if not pinned.covers(language):
+            raise _unsupported(language, available, pinned.id)
+        return Choice(PLANNED, mode=mode, rule="pin", models={language: pinned.id})
+    # auto: the pin serves the detected language when it is one of the aligner's.
+    missing = [lang for lang in recognizer.languages if not pinned.covers(lang)]
+    if mode == "required" and missing:
+        raise _no_aligner(language, recognizer, missing)
+    return Choice(PLANNED, mode=mode, rule="pin", models=dict.fromkeys(pinned.languages, pinned.id))
 
 
 def _diarization(request: Request, available: Available, known: Callable[[str], bool]) -> Choice:
@@ -341,6 +371,16 @@ def _vad(available: Available) -> Choice:
             MODEL_UNAVAILABLE, "No voice activity model is available on any running worker.", {"stage": "vad"}
         )
     return Choice(PLANNED, model=found[0].id, rule="default")
+
+
+def check_rules(rules: Sequence[RoutingRule], known: Mapping[str, ModelEntry]) -> None:
+    """Every rule names a recogniser of the catalogue (``ConfigurationError``
+    otherwise): a typo would be passed over silently on every request."""
+    for i, rule in enumerate(rules):
+        entry = known.get(rule.use)
+        if entry is None or entry.kind != "recognizer":
+            what = "is not in the model catalogue" if entry is None else f"is a {entry.kind}, not a recognizer"
+            raise ConfigurationError(f"ROUTING_RULES[{i}]: model '{rule.use}' {what}")
 
 
 def plan(

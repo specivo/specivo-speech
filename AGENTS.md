@@ -141,13 +141,15 @@ Rules:
   YAML files in `registry/models/`, one per family, plus a deployment overlay in
   `MODELS_OVERLAY_DIR`): its kind (the stage it serves), adapter, languages (listed, never
   a wildcard), tier, capabilities, devices with memory, licence, and artifacts pinned to
-  a hub commit or URLs with each file's size and sha256. Ids carry the model's version;
-  new weights mean a new id, never an alias. Pin a new entry from the hub API (commit
+  a hub commit or URLs with each file's size and sha256. Ids carry the model's version
+  (a hub model named after its repository is versioned by its pinned commit); new
+  weights mean a new id, never an alias. Pin a new entry from the hub API (commit
   and sha256s), never invent one. Weights that may not be shipped are never in the
   repository; `MODELS.md` carries the attributions.
 - **Routing:** `pipeline/planner.py` decides at submit which model runs each stage
-  (pins, language coverage, `ROUTING_RULES`, the built-in order) against what the live
-  inference workers registered as loadable (`workers.installed`); what cannot run is a
+  (pins, language coverage, `ROUTING_RULES`, the built-in order) against the models
+  every live inference worker registered as loadable (`workers.installed`; any of them
+  may claim the job, so a model only some have is not routed to); what cannot run is a
   422 then (`unsupported_language`, `model_unavailable`, `alignment_unavailable`,
   `diarization_unavailable`), never a failure in the queue. The plan is stored on the
   job (`jobs.plan`) and the worker runs it as it is. `GET /v1/capabilities` shows the

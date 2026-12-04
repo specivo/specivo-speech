@@ -4,7 +4,9 @@ Specivo Speech ships no model weights. Its catalogue (`src/specivo_speech/regist
 lists the models it can run, each pinned to a commit of its hub repository (or to fixed URLs) with
 the size and sha256 of every file. An operator installs the ones a deployment needs; the weights are
 downloaded from their publishers then, under the publishers' licences, which this file names. Check
-a model's licence (and `commercial_use`) before you install it.
+a model's licence (and `commercial_use`) before you install it: once installed, a model is
+chosen automatically for the languages it covers (for example the CC-BY-NC-4.0 VoxPopuli aligners
+for French, German, Spanish and Italian).
 
 ## Installing
 
@@ -19,8 +21,9 @@ specivo-speech models verify                       # re-hash what is installed
 In compose: `docker compose run --rm models install ...` (the `models` service, profile `tools`,
 the only one that writes the models directory). Workers mount the directory read-only
 (`MODELS_READ_ONLY=true`, the default), never download, and register the models they can load;
-`GET /v1/capabilities` shows them. A transcription that no installed model can serve is refused
-when it is submitted.
+`GET /v1/capabilities` shows them. Install the same models on every inference worker: any of
+them may take a job, so only the models all of them have are routed to (the API logs the others).
+A transcription that no installed model can serve is refused when it is submitted.
 
 `whisper-th-large-v3-combined` is a Transformers checkpoint: `models install` converts it to
 CTranslate2 (int8 for CPU, float16 for CUDA; give `--device` of the workers that run it). The

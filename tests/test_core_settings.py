@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from specivo_speech.core.settings import (
     BlobSettings,
@@ -336,6 +337,18 @@ def test_secret_values_stay_readable(clean_env: pytest.MonkeyPatch) -> None:
 
 def test_hf_token_unset_is_none(clean_env: pytest.MonkeyPatch) -> None:
     assert EngineSettings().hf_token_value() is None
+
+
+@pytest.mark.parametrize("url", ["http://hub.example.test", "ftp://hub.example.test", "hub.example.test"])
+def test_the_hub_the_token_goes_to_is_https(clean_env: pytest.MonkeyPatch, url: str) -> None:
+    clean_env.setenv("HF_ENDPOINT", url)
+    with pytest.raises(ValidationError, match="an https URL"):
+        EngineSettings()
+
+
+def test_a_local_hub_mirror_may_be_http(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("HF_ENDPOINT", "http://localhost:8080/")
+    assert EngineSettings().hf_endpoint == "http://localhost:8080"
 
 
 # --- connection parameters ---------------------------------------------------------------

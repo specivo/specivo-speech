@@ -28,6 +28,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from specivo_speech.core.models_dir import CACHE_SUBDIRS
 from specivo_speech.core.settings import ConfigurationError
 
 Kind = Literal["recognizer", "aligner", "diarizer", "vad", "language_id", "punctuator"]
@@ -36,6 +37,8 @@ TIERS: tuple[Tier, ...] = ("fast", "balanced", "accurate")
 DeviceName = Literal["cuda", "cpu", "mps"]
 
 ID_PATTERN = r"^[a-z0-9][a-z0-9.-]{1,79}$"
+# Names under MODELS_DIR that are not models (the libraries' caches).
+RESERVED_IDS = frozenset(CACHE_SUBDIRS)
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _REVISION = re.compile(r"^[0-9a-f]{40}$")
 
@@ -184,6 +187,13 @@ class ModelEntry(_Frozen):
     status: Literal["stable", "experimental", "deprecated"] = "stable"
     # Adapter-specific settings (a torchaudio bundle name, a checkpoint name).
     options: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("id")
+    @classmethod
+    def _not_reserved(cls, v: str) -> str:
+        if v in RESERVED_IDS:
+            raise ValueError(f"'{v}' is a directory of MODELS_DIR's caches, not a model id")
+        return v
 
     @model_validator(mode="after")
     def _consistent(self) -> ModelEntry:
