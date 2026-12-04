@@ -481,13 +481,16 @@ def hand_over(
 ) -> HandBack | None:
     """The worker finished its stage; the next one belongs to ``pool``: the job is
     ``queued`` there at once (``cancelled`` instead when a cancel was requested).
-    Counts a hand-over, no attempt and no hand-back. None when the job is no longer ours."""
+    Counts a hand-over, no attempt and no hand-back. None when the job is no longer ours.
+    ``run_after`` becomes now: the job is claimable in the new pool from this moment, so
+    it queues there in hand-over order and affinity's bound counts from here."""
     stmt = (
         update(jobs)
         .where(*_mine(tenant, job_id, worker_id))
         .values(
             pool=pool,
             stage=None,
+            run_after=utcnow(),
             handovers=jobs.c.handovers + 1,
             updated_at=utcnow(),
             **_RELEASED,

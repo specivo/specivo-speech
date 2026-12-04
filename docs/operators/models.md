@@ -153,6 +153,12 @@ deployment that alternates between models does not load and unload one on every 
   memory limit (or of the machine's memory) and 90 % of the card. The daemon logs the budget and
   where it came from at start. The budget counts the catalogue figures, not the process's
   measured memory: leave room for the decode peak (`WHISPER_BATCH_SIZE`) and the process itself.
+- **Set the budgets yourself when processes share memory.** Each daemon derives its default on
+  its own, so two daemons, or a daemon and the realtime worker, on one host or card can together
+  exceed it. The container limit is read from the cgroup root (`/sys/fs/cgroup`); a native
+  service limited by its service manager (a systemd `MemoryMax=`) is not seen, and the default
+  then comes from the machine's memory. One GPU budget covers every CUDA card the daemon uses
+  (`DEVICE` and `DIARIZE_DEVICE`), sized from the first card it reads.
 - **When a model does not fit**, others are unloaded first: models the running job does not use
   before the ones it does, then the one least recently used, weighted by how long it took to load
   (a slow model stays longer).
@@ -160,11 +166,14 @@ deployment that alternates between models does not load and unload one on every 
   registered as loadable, so the planner does not route to them on that worker. A load that
   could not fit even with every other model unloaded unloads nothing.
 - **Aligners.** At most `ALIGNERS_KEPT` (2) aligners stay loaded, one per language. When a job's
-  language is known, its aligner loads before the alignment stage is timed.
+  language is known, its aligner loads before the alignment stage is timed; if that load fails,
+  the stage loads it again, so with `word_timings: preferred` the job still succeeds without word
+  timings and with a warning.
 - **Warm models.** `WARM_MODELS` are loaded at start, before the worker registers, and never
-  unloaded. One that is unknown, not installed or too large stops the daemon with exit code 2.
-- **Idle unload.** `MODEL_IDLE_UNLOAD_SECS` unloads each model (warm ones excepted) not used for
-  that long; `0`, the default, keeps them loaded.
+  unloaded. One that is unknown, cannot load on the worker (not installed, licence not accepted,
+  not listed for its device) or is too large stops the daemon with exit code 2.
+- **Idle unload.** When the worker finds no job, `MODEL_IDLE_UNLOAD_SECS` unloads each model
+  (warm ones excepted) not used for that long; `0`, the default, keeps them loaded.
 - After models are unloaded the worker collects garbage, frees the device caches and, on Linux
   with glibc, returns freed memory to the system (`malloc_trim`).
 

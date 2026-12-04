@@ -33,7 +33,9 @@ to it here. Every model comes from the catalogue and is loaded from its director
 ``MODELS_DIR``; one that is not installed fails to load with ``ModelNotInstalled``.
 
 The pool serves one job at a time (the worker runs one); a lock keeps the worker loop's
-reads (``loaded_ids``, ``unload_idle``) consistent with a job's loads.
+reads (``loaded_ids``, ``unload_idle``) consistent with a job's loads. The lock is held
+across a model load, which can take minutes: today only the job thread calls the pool
+while a job runs; a thread added later (a status reader) must not wait on it.
 """
 
 from __future__ import annotations
@@ -240,8 +242,14 @@ class ModelPool:
     def load_warm(self) -> None:
         """Load and pin ``warm`` (at start). Raises ``ModelDoesNotFit`` when they do not
         fit together, and whatever a load raises (``ModelNotInstalled``, ...)."""
+        loadable = set(self.loadable())
         for model_id in self.warm:
             entry = self.catalogue.require(model_id)
+            if model_id not in loadable and self._fits_ever(entry):
+                raise ModelDoesNotFit(
+                    f"WARM_MODELS: {model_id} cannot load on this worker: not installed, licence not "
+                    f"accepted, or not listed for its device ('specivo-speech models list' shows why)"
+                )
             slot = self._slot(entry.kind, model_id)
             with self._lock:
                 if not self._fits_ever(entry, slot):
@@ -266,14 +274,6 @@ class ModelPool:
             if idle:
                 memory.trim_process_memory()
         return [s.entry.id for s in idle]
-
-    def release(self) -> None:
-        """Unload every model, the warm ones too, and give the memory back."""
-        with self._lock:
-            for slot in self._slots.values():
-                if slot.loaded:
-                    self._unload(slot)
-            memory.trim_process_memory()
 
     def used_mb(self, domain: str = HOST) -> int:
         with self._lock:
@@ -462,7 +462,13 @@ class ModelPool:
     def _load(self, slot: _Slot) -> None:
         log.info("Loading %s %s on %s (%d MB)", slot.kind, slot.entry.id, slot.device, slot.need_mb)
         started = self.clock()
-        slot.adapter.load(slot.entry, slot.device, self.compute_type)
+        try:
+            slot.adapter.load(slot.entry, slot.device, self.compute_type)
+        except BaseException:
+            # A load that failed half way may hold memory the budget does not count.
+            self._unload(slot)
+            memory.trim_process_memory()
+            raise
         slot.load_secs = self.clock() - started
         slot.loaded = True
         self.stats.loads[slot.entry.id] += 1
@@ -487,8 +493,17 @@ class PooledAligner:
         return self.pool.adapter("aligner", next(iter(self.models.values()))).info()
 
     def preload(self) -> None:
-        if len(set(self.models.values())) == 1:
-            self.pool.load("aligner", next(iter(self.models.values())))
+        """Load the one language's aligner before the stage is timed. A failure is only
+        logged: ``align`` loads again inside the stage, where a failed load is the
+        stage's failure (skipped with a warning when alignment is preferred), as it is
+        for a language detected during the job."""
+        if len(set(self.models.values())) != 1:
+            return
+        model_id = next(iter(self.models.values()))
+        try:
+            self.pool.load("aligner", model_id)
+        except Exception as exc:
+            log.warning("Preloading aligner %s failed; the alignment stage tries again: %s", model_id, exc)
 
     def align(
         self, audio: AudioRef, segments: Sequence[RecSegment], language: str, *, ctx: StageContext

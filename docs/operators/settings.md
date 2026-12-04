@@ -144,9 +144,9 @@ default of `--device`. See [Models](models.md).
 | `DIARIZE_DEVICE` | empty | Daemon only. Run diarization on another device. Empty means `DEVICE` |
 | `WORKER_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. Memory in MB the loaded models on the CPU or Apple MPS may take, counted by each model's catalogue `memory_mb`. `0` means 75 % of the container's memory limit, or of the machine's memory when there is none. See [Memory budget and warm models](models.md#memory-budget-and-warm-models) |
 | `WORKER_GPU_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. The same for models on a CUDA card. `0` means 90 % of the card's memory |
-| `WARM_MODELS` | empty | Daemon only. Added in 0.2.0. Catalogue ids, comma-separated, loaded at start and never unloaded. One that is unknown, not installed or larger than the budget stops the daemon at start (exit code 2) |
+| `WARM_MODELS` | empty | Daemon only. Added in 0.2.0. Catalogue ids, comma-separated, loaded at start and never unloaded. One that is unknown, cannot load on this worker or is larger than the budget stops the daemon at start (exit code 2) |
 | `ALIGNERS_KEPT` | `2` | Daemon only. Added in 0.2.0. Aligners (one per language) kept loaded at most, 1 to 16. Loading one more unloads another aligner first |
-| `MODEL_IDLE_UNLOAD_SECS` | `0` | Daemon only. Unload each model not used for this long; warm models stay. `0` keeps them loaded. Changed in 0.2.0: counted per model, no longer from the worker's last job |
+| `MODEL_IDLE_UNLOAD_SECS` | `0` | Daemon only. When the worker finds no job, unload each model not used for this long; warm models stay. `0` keeps them loaded. Changed in 0.2.0: counted per model, no longer from the worker's last job |
 | `WHISPER_THREADS` | `8` | CPU threads of faster-whisper |
 | `WHISPER_BATCH_SIZE` | `16` | Chunks Whisper decodes at once. This is the memory peak: lower it when memory runs out |
 | `TORCH_NUM_THREADS` | empty | Torch threads. Empty or `0` leaves the library's default |

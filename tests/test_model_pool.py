@@ -102,6 +102,10 @@ class Rig:
 def rig(monkeypatch: pytest.MonkeyPatch) -> Rig:
     made = Rig()
     monkeypatch.setattr(memory, "trim_process_memory", lambda: made.trims.append(1))
+    # Every entry counts as installed here; tests of loadable() replace this.
+    monkeypatch.setattr(
+        "specivo_speech.registry.installed.loadable_ids", lambda cat, models_dir, devices: [e.id for e in cat]
+    )
     return made
 
 
@@ -202,6 +206,13 @@ def test_warm_models_are_pinned_and_must_fit(rig: Rig) -> None:
         rig.pool(host_mb=3500, warm=("rec-a", "rec-c")).load_warm()
 
 
+def test_a_warm_model_that_cannot_load_here_stops_the_start(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("specivo_speech.registry.installed.loadable_ids", lambda cat, models_dir, devices: ["vad"])
+    p = rig.pool(host_mb=4000, warm=("vad", "rec-a"))
+    with pytest.raises(ModelDoesNotFit, match="rec-a cannot load on this worker"):
+        p.load_warm()
+
+
 def test_no_budget_means_no_limit(rig: Rig) -> None:
     p = rig.pool(host_mb=None)
     for model_id in ("rec-a", "rec-b", "rec-c"):
@@ -267,7 +278,25 @@ def test_the_job_aligner_preloads_one_language_and_loads_detected_ones_on_demand
         p.aligner({"en": "rec-a"})
 
 
-# -- idle unload, release, domains -------------------------------------------------
+def test_a_failed_preload_fails_inside_the_alignment_stage(rig: Rig) -> None:
+    """Preloading is outside the stage; its failure is retried inside ``align``, where a
+    preferred alignment can be skipped, as for a detected language."""
+    p = rig.pool(host_mb=10_000)
+    adapter = p.adapter("aligner", "align-en")
+
+    def broken(entry: Any, device: str, compute_type: str) -> None:
+        raise PermanentStageError("alignment_unavailable", "no model files")
+
+    adapter.load = broken
+    aligner = p.aligner({"en": "align-en"})
+    aligner.preload()  # logged, not raised
+    audio = AudioRef(path=Path("x.flac"), duration_ms=1000)
+    with pytest.raises(PermanentStageError):
+        aligner.align(audio, [RecSegment(0, 0, 500, "Good morning.", language="en")], "en", ctx=_Ctx())
+    assert p.loaded_ids() == []
+
+
+# -- idle unload, domains ----------------------------------------------------------
 
 
 def test_idle_unload_takes_only_models_unused_that_long(rig: Rig) -> None:
@@ -279,10 +308,28 @@ def test_idle_unload_takes_only_models_unused_that_long(rig: Rig) -> None:
     assert p.unload_idle(0) == []
     assert p.unload_idle(60) == ["rec-a"] and rig.trims == [1]
     assert dict(p.stats.idle_unloads) == {"rec-a": 1}
-    p.release()
-    assert p.loaded_ids() == []
+    rig.tick(100)
+    assert p.unload_idle(60) == ["rec-b"] and p.loaded_ids() == []
     p.load("recognizer", "rec-a")
     assert _loads(p)["rec-a"] == 2, "the same adapter loads again"
+
+
+def test_a_failed_load_leaves_nothing_behind(rig: Rig) -> None:
+    p = rig.pool(host_mb=4000)
+    p.load("recognizer", "rec-a")
+    adapter = p.adapter("recognizer", "rec-b")
+
+    def broken(entry: Any, device: str, compute_type: str) -> None:
+        raise RuntimeError("out of memory half way")
+
+    adapter.load = broken
+    with pytest.raises(RuntimeError):
+        p.load("recognizer", "rec-b")
+    assert p.loaded_ids() == ["rec-a"] and p.used_mb() == 1000
+    assert adapter.unloads == 1 and rig.trims == [1], "the partial load is dropped and memory given back"
+    del adapter.load
+    p.load("recognizer", "rec-b")
+    assert p.loaded_ids() == ["rec-a", "rec-b"], "the next load tries again"
 
 
 def test_a_models_use_counts_until_its_job_ends(rig: Rig) -> None:
@@ -344,6 +391,7 @@ def test_loadable_leaves_out_what_never_fits(rig: Rig, monkeypatch: pytest.Monke
     monkeypatch.setattr("specivo_speech.registry.installed.loadable_ids", loadable_ids)
     p = rig.pool(host_mb=3500, warm=("rec-a",), diarize_device="mps")
     p.load_warm()
+    seen.clear()  # load_warm asked too
     # rec-c (3000) does not fit beside the warm rec-a (1000); rec-b is on mps only; diar on mps
     assert sorted(p.loadable()) == ["diar", "rec-a"]
     assert seen == [["cpu"], ["mps"]]

@@ -25,7 +25,7 @@ side. Every worker write is conditional on ``claimed_by``, which is enough becau
 second thread of this worker can hold a claim; running jobs concurrently would need a
 fencing token per claim first. The claim passes the pool's loaded models (affinity: a
 job whose models are loaded is preferred within its priority, never for longer than
-``CLAIM_AFFINITY_MAX_SKIP_SECS``). Between jobs, models unused for
+``CLAIM_AFFINITY_MAX_SKIP_SECS``). When a claim finds no job, models unused for
 ``MODEL_IDLE_UNLOAD_SECS`` are unloaded.
 
 Without a job the loop waits for a notification or the next poll. When the database is

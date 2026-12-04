@@ -287,7 +287,7 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
     from specivo_speech.workers.daemon import Worker
 
     blobs = open_store(settings, scratch_dir=_scratch_dir(settings, config, worker_id))
-    report_state(worker_id, "idle", [])
+    report_state(worker_id, "idle", manager.loaded_ids() if manager is not None else [])
     worker = Worker(
         worker_id=worker_id,
         manager=manager,

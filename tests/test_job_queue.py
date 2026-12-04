@@ -260,6 +260,21 @@ class TestAffinity:
         _planned(north, "gigaam-v4-ctc", ago=30)
         assert _claim_holding("gigaam-v4-ctc", window=2) == first
 
+    def test_a_handed_over_job_counts_its_wait_from_the_hand_over(self, north: Tenant) -> None:
+        """Submitted long ago, converted just now: claimable in the inference pool from the
+        hand-over, so affinity may still pass it over within the bound."""
+        converted = _planned(north, "whisper-small", ago=300)
+        with guard.unguarded(), begin() as conn:
+            conn.execute(update(jobs_table).where(jobs_table.c.id == converted).values(pool="media"))
+        job = helpers.claim(pools=("media",))
+        with begin() as conn:
+            assert jobs.hand_over(conn, north.context, job.id, worker_id=helpers.WORKER, pool="inference")
+        handed = _get(north, converted)
+        assert handed.run_after > datetime.now(UTC) - timedelta(seconds=5)
+        held = _planned(north, "gigaam-v4-ctc")
+        assert _claim_holding("gigaam-v4-ctc", max_skip=120) == held
+        assert _claim_holding("gigaam-v4-ctc", max_skip=120) == converted
+
     def test_media_jobs_ignore_affinity(self, north: Tenant) -> None:
         media = _job(north, pool="media")
         assert _claim_holding("whisper-small", pools=("media",)) == media

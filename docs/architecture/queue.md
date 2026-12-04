@@ -51,8 +51,10 @@ priority, it claims the one whose plan uses the most of its loaded models (the r
 2, each aligner 1), the oldest of equals; when none scores above the head, it takes the head.
 Priorities are never reordered, and once the head has been claimable for
 `CLAIM_AFFINITY_MAX_SKIP_SECS` (120 s) it is taken as without affinity, so no job waits longer
-than that beyond its turn. If another worker takes the chosen job first, the claim takes the
-pool's best job instead. The `media` pool has no affinity; `0` turns it off.
+than that beyond its turn. A job handed over from another pool counts as claimable from the
+hand-over: the hand-over sets its `run_after` to that moment, so it also queues in the new pool
+in hand-over order. If another worker takes the chosen job first, the claim takes the pool's
+best job instead. The `media` pool has no affinity; `0` turns it off.
 
 A suspended tenant's jobs stay `queued` and are not claimed until the tenant is activated.
 
