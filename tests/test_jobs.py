@@ -580,7 +580,7 @@ class TestTranscript:
         monkeypatch.setattr(test_settings, "transcript_render_max_mb", 1)
         await create_job(client)
         transcript_id = _succeed(test_settings)
-        with begin() as conn:
+        with guard.unguarded(), begin() as conn:
             conn.execute(update(transcripts).values(json_bytes=2 * 1024 * 1024))
         url = f"/v1/transcripts/{transcript_id}"
         found = error(await client.get(f"{url}?format=srt", headers=auth_headers()), 413)
