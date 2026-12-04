@@ -37,6 +37,7 @@ log = logging.getLogger("api.status")
 _PROBE_TENANT = TenantContext(uuid.UUID(int=0))
 _PROBE_KEY = blob_keys.file_content(_PROBE_TENANT, uuid.UUID(int=0))
 _PROBE_TIMEOUT_SECS = 5.0
+_STATUS_QUERY_TIMEOUT_SECS = 30.0
 
 
 class ReadyCache:
@@ -105,10 +106,11 @@ async def _read_database() -> _DatabaseRead:
     """A round trip, then the open jobs by pool and the live workers; 503 ``not_ready``
     when the database fails or takes longer than the probe timeout (no detail why)."""
     try:
-        async with asyncio.timeout(_PROBE_TIMEOUT_SECS):
-            started = time.monotonic()
-            await ping()
-            health = DatabaseHealth(status="ok", latency_ms=_ms_since(started))
+        started = time.monotonic()
+        await asyncio.wait_for(ping(), _PROBE_TIMEOUT_SECS)
+        health = DatabaseHealth(status="ok", latency_ms=_ms_since(started))
+        # Counting a deep backlog reads every queued job's index entry: more time than the probe.
+        async with asyncio.timeout(_STATUS_QUERY_TIMEOUT_SECS):
             async with abegin() as conn:
                 load = await conn.run_sync(jobs.load_by_pool)
                 live = await conn.run_sync(workers.list_live, LIVE_WORKER_SECS)
@@ -129,13 +131,8 @@ async def _blob_store_health(kind: str, store: BlobStore) -> BlobStoreHealth:
     return BlobStoreHealth(kind=kind, status="ok", latency_ms=_ms_since(started))
 
 
-def _pool_names(pool: str | None) -> list[str]:
-    """A worker's pools: stored comma-separated in the order it claims them."""
-    return list(dict.fromkeys(p for p in (pool or "").split(",") if p))
-
-
 def _pools(load: dict[str, jobs.PoolLoad], live: list[WorkerRow]) -> list[PoolStatus]:
-    claimers = Counter(name for w in live for name in _pool_names(w.pool))
+    claimers = Counter(name for w in live for name in w.pools)
     fixed = [pools.MEDIA, pools.INFERENCE]
     names = fixed + sorted((set(load) | set(claimers)) - set(fixed))
     empty = jobs.PoolLoad()
@@ -155,7 +152,7 @@ def _worker(row: WorkerRow) -> WorkerStatus:
     return WorkerStatus(
         id=row.id,
         kind=row.kind,
-        pools=_pool_names(row.pool),
+        pools=row.pools,
         state=row.state,
         version=row.version,
         installed_models=list(row.installed),

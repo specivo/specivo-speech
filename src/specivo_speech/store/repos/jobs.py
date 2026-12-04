@@ -632,13 +632,21 @@ class PoolLoad:
 def load_by_pool(conn: Connection) -> dict[str, PoolLoad]:
     """Queued and running jobs of every tenant by pool. Reads only open jobs, through
     ``ix_jobs_claim`` (queued) and ``ix_jobs_running`` (running), never finished ones."""
-    queued = select(jobs.c.pool, func.count()).where(jobs.c.status == _QUEUED).group_by(jobs.c.pool)
+    # One statement, so one snapshot: a job claimed meanwhile is never counted twice or
+    # not at all. Each branch keeps its own partial index.
     expired = func.count().filter(jobs.c.lease_expires_at < utcnow())
-    running = select(jobs.c.pool, func.count(), expired).where(jobs.c.status == _RUNNING).group_by(jobs.c.pool)
-    load: dict[str, PoolLoad] = {pool: PoolLoad(queued=count) for pool, count in conn.execute(queued)}
-    for pool, count, lost in conn.execute(running):
-        load[pool] = PoolLoad(queued=load.get(pool, PoolLoad()).queued, running=count, expired_leases=lost)
-    return load
+    queued = select(_QUEUED.label("status"), jobs.c.pool, func.count(), literal_column("0"))
+    running = select(_RUNNING.label("status"), jobs.c.pool, func.count(), expired)
+    stmt = union_all(
+        queued.where(jobs.c.status == _QUEUED).group_by(jobs.c.pool),
+        running.where(jobs.c.status == _RUNNING).group_by(jobs.c.pool),
+    )
+    counts: dict[str, dict[str, int]] = {}
+    for status, pool, count, lost in conn.execute(stmt):
+        counts.setdefault(pool, {})[status] = count
+        if status == "running":
+            counts[pool]["expired_leases"] = lost
+    return {pool: PoolLoad(**c) for pool, c in counts.items()}
 
 
 @tenant_scoped

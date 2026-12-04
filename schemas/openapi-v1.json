@@ -3739,7 +3739,7 @@
           "version": {
             "type": "string",
             "title": "Version",
-            "description": "The release the answering API process runs."
+            "description": "The release the answering API process runs (compare `workers[].version` for mixed releases)."
           },
           "database": {
             "$ref": "#/components/schemas/DatabaseHealth"
@@ -3839,19 +3839,10 @@
       },
       "BlobStoreHealth": {
         "properties": {
-          "kind": {
-            "type": "string",
-            "title": "Kind",
-            "description": "The configured store (`BLOB_STORE`). Values are added inside `/v1`; treat an unknown one as unknown.",
-            "x-known-values": [
-              "local",
-              "s3"
-            ]
-          },
           "status": {
             "type": "string",
             "title": "Status",
-            "description": "`ok`: the store answered a lookup within 5 seconds; `unavailable`: it failed or timed out (the reason is in the server log). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the reason is in the server log, never here). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "ok",
               "unavailable"
@@ -3867,16 +3858,26 @@
               }
             ],
             "title": "Latency Ms",
-            "description": "The lookup's time in milliseconds; null when `unavailable`."
+            "description": "Time for this API process to get the probe's answer, in milliseconds, including the wait for a connection or an I/O thread; null when `unavailable`."
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "description": "The configured store (`BLOB_STORE`). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "local",
+              "s3"
+            ]
           }
         },
         "type": "object",
         "required": [
-          "kind",
           "status",
-          "latency_ms"
+          "latency_ms",
+          "kind"
         ],
-        "title": "BlobStoreHealth"
+        "title": "BlobStoreHealth",
+        "description": "The blob store: uploads, transcripts, stage checkpoints. Probed with a lookup of a key no tenant owns."
       },
       "Capabilities": {
         "properties": {
@@ -3941,15 +3942,23 @@
           "status": {
             "type": "string",
             "title": "Status",
-            "description": "`ok`: the database answered. The status is read from the database, so when it does not answer the operation fails with 503 `not_ready` instead. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the reason is in the server log, never here). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
-              "ok"
+              "ok",
+              "unavailable"
             ]
           },
           "latency_ms": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Latency Ms",
-            "description": "One round trip (`SELECT 1`), in milliseconds."
+            "description": "Time for this API process to get the probe's answer, in milliseconds, including the wait for a connection or an I/O thread; null when `unavailable`."
           }
         },
         "type": "object",
@@ -3957,7 +3966,8 @@
           "status",
           "latency_ms"
         ],
-        "title": "DatabaseHealth"
+        "title": "DatabaseHealth",
+        "description": "The database. The status is read from it, so today a database that does not answer makes the operation\nfail with 503 `not_ready` and a 200 always says `ok`. Should a later release answer without it, it says\n`unavailable` and `pools` and `workers` are empty lists."
       },
       "DiarizationMode": {
         "type": "string",
@@ -5467,11 +5477,7 @@
           "name": {
             "type": "string",
             "title": "Name",
-            "description": "The pool. `media` and `inference` are always listed. Values are added inside `/v1`; treat an unknown one as unknown.",
-            "x-known-values": [
-              "media",
-              "inference"
-            ]
+            "description": "The pool's name: an identifier the deployment chooses (`^[a-z][a-z0-9_]{0,39}$`). The built-in pools `media` and `inference` are always listed."
           },
           "queued": {
             "type": "integer",
@@ -5491,7 +5497,7 @@
           "workers": {
             "type": "integer",
             "title": "Workers",
-            "description": "Live workers (listed in `workers`) that claim from the pool."
+            "description": "The entries of `workers` that claim from the pool, in any state (`starting`, `draining` and `error` included) and of any kind. `GET /v1/capabilities` counts differently: there `pools` lists only the inference workers that can take a job."
           }
         },
         "type": "object",
@@ -6414,7 +6420,7 @@
           "kind": {
             "type": "string",
             "title": "Kind",
-            "description": "What it runs: `inference` (models) or `media` (ffmpeg only). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`inference`: it has a model host (and by default claims `media` jobs too); `media`: ffmpeg only. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "inference",
               "media"

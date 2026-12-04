@@ -8,6 +8,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import delete, update
 
+from specivo_speech.api.v1.schemas.admin import WorkerStatus
 from specivo_speech.core.ids import new_id
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
@@ -178,6 +179,7 @@ class TestAdminStatus:
         data = resp.json()
         assert set(data) == {"version", "database", "blob_store", "pools", "workers"}
         assert data["version"] == release_version()
+        assert set(data["database"]) == {"status", "latency_ms"}
         assert data["database"]["status"] == "ok" and data["database"]["latency_ms"] >= 0
         assert (data["blob_store"]["kind"], data["blob_store"]["status"]) == ("local", "ok")
         assert data["pools"] == [
@@ -195,9 +197,11 @@ class TestAdminStatus:
 
     async def test_names_no_host_or_path(self, client: AsyncClient, test_settings) -> None:
         """Workers register their host name; the store has a directory. Neither is shown."""
-        text = (await client.get(STATUS_URL, headers=operator_headers())).text
-        assert "node-1" not in text and str(test_settings.blob_local_dir) not in text
-        assert "host" not in text and "path" not in text
+        resp = await client.get(STATUS_URL, headers=operator_headers())
+        assert "node-1" not in resp.text and str(test_settings.blob_local_dir) not in resp.text
+        data = resp.json()
+        assert set(data["blob_store"]) == {"kind", "status", "latency_ms"}
+        assert all(set(w) == set(WorkerStatus.model_fields) for w in data["workers"])
 
     async def test_counts_open_jobs_of_every_tenant_by_pool(self, client: AsyncClient) -> None:
         await create_job(client)

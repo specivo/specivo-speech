@@ -18,29 +18,42 @@ WORKER_STATES = ("starting", "loading", "idle", "busy", "draining", "error")
 BLOB_STORE_KINDS = ("local", "s3")
 
 
-class DatabaseHealth(ResponseModel):
+HEALTH_STATES = ("ok", "unavailable")
+
+
+class DependencyHealth(ResponseModel):
+    """A service this deployment depends on, as the answering API process sees it."""
+
     status: str = open_string(
-        ("ok",),
-        "`ok`: the database answered. The status is read from the database, so when it does not answer the "
-        "operation fails with 503 `not_ready` instead.",
+        HEALTH_STATES,
+        "`ok`: it answered a probe within 5 seconds; `unavailable`: it failed or timed out (the reason is in "
+        "the server log, never here).",
     )
-    latency_ms: int = Field(description="One round trip (`SELECT 1`), in milliseconds.")
+    latency_ms: int | None = Field(
+        description="Time for this API process to get the probe's answer, in milliseconds, including the wait "
+        "for a connection or an I/O thread; null when `unavailable`."
+    )
 
 
-class BlobStoreHealth(ResponseModel):
+class DatabaseHealth(DependencyHealth):
+    """The database. The status is read from it, so today a database that does not answer makes the operation
+    fail with 503 `not_ready` and a 200 always says `ok`. Should a later release answer without it, it says
+    `unavailable` and `pools` and `workers` are empty lists."""
+
+
+class BlobStoreHealth(DependencyHealth):
+    """The blob store: uploads, transcripts, stage checkpoints. Probed with a lookup of a key no tenant owns."""
+
     kind: str = open_string(BLOB_STORE_KINDS, "The configured store (`BLOB_STORE`).")
-    status: str = open_string(
-        ("ok", "unavailable"),
-        "`ok`: the store answered a lookup within 5 seconds; `unavailable`: it failed or timed out (the reason "
-        "is in the server log).",
-    )
-    latency_ms: int | None = Field(description="The lookup's time in milliseconds; null when `unavailable`.")
 
 
 class PoolStatus(ResponseModel):
     """One worker pool's open jobs over every tenant."""
 
-    name: str = open_string(("media", "inference"), "The pool. `media` and `inference` are always listed.")
+    name: str = Field(
+        description="The pool's name: an identifier the deployment chooses (`^[a-z][a-z0-9_]{0,39}$`). The "
+        "built-in pools `media` and `inference` are always listed."
+    )
     queued: int = Field(
         description="Jobs waiting in the pool (its depth), including those waiting for a retry's backoff and "
         "those of suspended tenants."
@@ -50,14 +63,20 @@ class PoolStatus(ResponseModel):
         description="Running jobs whose lease ran out (their worker stopped answering) and that the lease sweep "
         "has not put back yet. Above zero for long: no daemon runs the sweep."
     )
-    workers: int = Field(description="Live workers (listed in `workers`) that claim from the pool.")
+    workers: int = Field(
+        description="The entries of `workers` that claim from the pool, in any state (`starting`, `draining` and "
+        "`error` included) and of any kind. `GET /v1/capabilities` counts differently: there `pools` lists only "
+        "the inference workers that can take a job."
+    )
 
 
 class WorkerStatus(ResponseModel):
     """A live worker: heard from within the last 300 seconds and not stopped."""
 
     id: uuid.UUID
-    kind: str = open_string(WORKER_KINDS, "What it runs: `inference` (models) or `media` (ffmpeg only).")
+    kind: str = open_string(
+        WORKER_KINDS, "`inference`: it has a model host (and by default claims `media` jobs too); `media`: ffmpeg only."
+    )
     pools: list[str] = Field(description="The pools it claims jobs from.")
     state: str = open_string(WORKER_STATES, "What it reported last.")
     version: str = Field(description="The release it runs.")
@@ -73,7 +92,9 @@ class WorkerStatus(ResponseModel):
 class AdminStatus(ResponseModel):
     """The deployment: version, database, blob store, the queue by pool, and the live workers."""
 
-    version: str = Field(description="The release the answering API process runs.")
+    version: str = Field(
+        description="The release the answering API process runs (compare `workers[].version` for mixed releases)."
+    )
     database: DatabaseHealth
     blob_store: BlobStoreHealth
     pools: list[PoolStatus] = Field(

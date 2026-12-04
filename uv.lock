@@ -2710,7 +2710,6 @@ s3 = [
 server = [
     { name = "alembic" },
     { name = "fastapi" },
-    { name = "psutil" },
     { name = "psycopg", extra = ["binary"] },
     { name = "python-multipart" },
     { name = "sqlalchemy", extra = ["asyncio"] },
@@ -2736,7 +2735,6 @@ requires-dist = [
     { name = "psutil", marker = "extra == 'daemon'", specifier = "==6.1.1" },
     { name = "psutil", marker = "extra == 'daemon-cpu'", specifier = "==6.1.1" },
     { name = "psutil", marker = "extra == 'gigaam'", specifier = "==6.1.1" },
-    { name = "psutil", marker = "extra == 'server'", specifier = "==6.1.1" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'daemon'", specifier = "==3.3.9" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'daemon-cpu'", specifier = "==3.3.9" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'gigaam'", specifier = "==3.3.9" },
