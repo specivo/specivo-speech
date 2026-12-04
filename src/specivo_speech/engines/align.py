@@ -11,7 +11,10 @@ Each segment is aligned on its own, so the segments come back in the same number
 order: ``words`` filled with the words the aligner could time (a word it could not
 time, a number for example, is left out), ``start``/``end`` from the first and last
 timed word, ``word_source`` ``aligned``. A segment the aligner fails on keeps no words;
-when every segment fails, the stage fails.
+when every segment fails, the stage fails. Out of device memory stops the stage at once
+(``ResourceExhausted``): every later segment would fail the same way.
+
+Only each segment's own samples (with ``PAD_MS`` around them) are read from the file.
 """
 
 from __future__ import annotations
@@ -22,15 +25,17 @@ from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 from specivo_speech.engines import recognition_audio
-from specivo_speech.engines.memory import free_device_memory
+from specivo_speech.engines.memory import free_device_memory, is_out_of_memory
 from specivo_speech.engines.versions import library_version
-from specivo_speech.stages.errors import PermanentStageError, StageStopped
+from specivo_speech.stages.errors import PermanentStageError, ResourceExhausted, StageStopped
 from specivo_speech.stages.protocols import ModelEntry, StageContext
 from specivo_speech.stages.types import AdapterInfo, AudioRef, RecSegment, Word
 
 log = logging.getLogger("daemon.engines.align")
 
 MODEL_ID = "wav2vec2-align"
+# Audio read around a segment, so a word at its edge is not cut.
+PAD_MS = 500
 
 # Models that serve a language better than WhisperX's default (or where it has none).
 ALIGNMENT_MODELS: dict[str, str] = {
@@ -120,17 +125,18 @@ class Wav2Vec2Aligner:
         if not segments:
             return []
         model = self._for(language)
-        pcm = recognition_audio.read_pcm(audio.path)
         out: list[RecSegment] = []
         failures = 0
         last_error: Exception | None = None
         for i, segment in enumerate(segments):
             ctx.check()
             try:
-                out.append(_aligned(model, pcm, segment))
+                out.append(_aligned(model, audio, segment))
             except StageStopped:
                 raise
             except Exception as exc:
+                if is_out_of_memory(exc):
+                    raise ResourceExhausted("out of device memory while aligning") from exc
                 failures, last_error = failures + 1, exc
                 out.append(replace(segment, words=(), word_source="aligned"))
             ctx.report((i + 1) / len(segments))
@@ -141,12 +147,20 @@ class Wav2Vec2Aligner:
         return out
 
 
-def _aligned(model: AlignBackend, pcm: Any, segment: RecSegment) -> RecSegment:
+def _aligned(model: AlignBackend, audio: AudioRef, segment: RecSegment) -> RecSegment:
     if not segment.text.strip():
         return segment
-    timed = model.align(pcm, segment.text, segment.start_ms / 1000, segment.end_ms / 1000)
+    from_ms = max(0, segment.start_ms - PAD_MS)
+    to_ms = min(audio.duration_ms, segment.end_ms + PAD_MS) if audio.duration_ms else segment.end_ms + PAD_MS
+    pcm = recognition_audio.read_pcm(audio.path, from_ms, to_ms)
+    timed = model.align(pcm, segment.text, (segment.start_ms - from_ms) / 1000, (segment.end_ms - from_ms) / 1000)
     words = tuple(
-        Word(w=text.strip(), start_ms=_ms(start), end_ms=max(_ms(start), _ms(end)), conf=_conf(score))
+        Word(
+            w=text.strip(),
+            start_ms=from_ms + _ms(start),
+            end_ms=from_ms + max(_ms(start), _ms(end)),
+            conf=_conf(score),
+        )
         for text, start, end, score in timed
         if start is not None and end is not None and text.strip()
     )

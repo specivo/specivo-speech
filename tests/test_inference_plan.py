@@ -18,7 +18,7 @@ from specivo_speech.pipeline.legacy import engine_raw
 from specivo_speech.pipeline.runner import Runner
 from specivo_speech.pipeline.state import PipelineState
 from specivo_speech.registry import model_registry as reg
-from specivo_speech.stages.errors import StageFailed
+from specivo_speech.stages.errors import PermanentStageError, StageFailed
 from specivo_speech.stages.types import AdapterInfo, AudioRef, StageName, Turn
 from specivo_speech.transcript.assemble import Run
 from specivo_speech.transcript.assemble import assemble as transcript
@@ -135,6 +135,20 @@ def test_diarization_turns_become_speakers_in_the_transcript(audio: AudioRef, tm
 def test_without_a_diarizer_the_stage_is_unavailable(audio: AudioRef) -> None:
     (stage,) = [s for s in plan(_choice(diarization="preferred"), Host(), audio) if s.stage == StageName.DIARIZATION]
     assert stage.not_run is not None and stage.not_run.reason == "unavailable"
+    with pytest.raises(PermanentStageError) as raised:
+        plan(_choice(diarization="required"), Host(), audio)
+    assert raised.value.code == "diarization_unavailable"
+
+
+def test_a_preferred_alignment_without_a_model_warns_with_its_own_code(audio: AudioRef, tmp_path: Path) -> None:
+    host = Host()
+
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise PermanentStageError("alignment_unavailable", "no aligner for th")
+
+    host._adapters["aligner"].align = unavailable
+    result = _run(plan(_choice(), host, audio), audio, tmp_path)
+    assert [w["code"] for w in result.warnings] == ["alignment_unavailable"]
 
 
 def test_a_required_alignment_that_fails_fails_the_job(audio: AudioRef, tmp_path: Path) -> None:

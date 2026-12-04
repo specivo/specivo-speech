@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from specivo_speech.engines import recognition_audio
-from specivo_speech.engines.memory import free_device_memory
+from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
 from specivo_speech.engines.versions import library_version
 from specivo_speech.stages.protocols import ModelEntry, StageContext
 from specivo_speech.stages.types import AdapterInfo, AudioRef, DiarizeOptions, Turn
@@ -80,7 +80,13 @@ class PyannoteDiarizer:
             raise RuntimeError("the diarization pipeline is not loaded")
         ctx.check()
         pcm = recognition_audio.read_pcm(audio.path)
-        raw = self._pipeline(pcm, options, ctx.report)
+
+        def progress(fraction: float) -> None:
+            ctx.check()  # a safe point inside the pipeline: its hook passes the stop up
+            ctx.report(fraction)
+
+        with out_of_memory_as_exhausted("separating speakers"):
+            raw = self._pipeline(pcm, options, progress)
         return named_turns(raw, audio.duration_ms)
 
 

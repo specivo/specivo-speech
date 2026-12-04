@@ -3,6 +3,7 @@ forced cuts at the quietest point; and its place in the runner after voice activ
 
 from __future__ import annotations
 
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -110,3 +111,26 @@ def test_the_planner_key_does_not_name_the_reader() -> None:
     a = ChunkPlanner(ChunkPolicy(30_000), _no_read)
     b = ChunkPlanner(ChunkPolicy(30_000), lambda s, e: np.zeros(1))
     assert repr(a) == repr(b)
+
+
+def test_no_chunk_is_longer_than_the_limit_even_when_the_samples_are_short() -> None:
+    """The file holds less audio than the probe said: the rest is cut evenly."""
+    regions = [Region(0, 95_000)]
+    chunks = plan_chunks(regions, 100_000, ChunkPolicy(max_chunk_ms=30_000), lambda s, e: np.zeros(16_000, "float32"))
+    assert all(c.end_ms - c.start_ms <= 30_000 for c in chunks)
+    assert (chunks[0].start_ms, chunks[-1].end_ms) == (0, 95_000)
+    assert [c.forced_cut for c in chunks][:-1] == [True] * (len(chunks) - 1) and not chunks[-1].forced_cut
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_random_regions_give_ordered_chunks_within_the_limit(seed: int) -> None:
+    rng = np.random.default_rng(seed)
+    duration = int(rng.integers(10_000, 400_000))
+    starts = np.sort(rng.integers(0, duration, size=int(rng.integers(1, 30))))
+    regions = [Region(int(s), int(s + rng.integers(100, 90_000))) for s in starts]
+    noise = rng.uniform(-0.5, 0.5, size=duration * 16).astype("float32")
+    chunks = plan_chunks(regions, duration, ChunkPolicy(max_chunk_ms=30_000), lambda s, e: noise[s * 16 : e * 16])
+    assert all(0 < c.end_ms - c.start_ms <= 30_000 for c in chunks)
+    assert all(a.end_ms <= b.start_ms for a, b in itertools.pairwise(chunks))
+    assert [c.index for c in chunks] == list(range(len(chunks)))
+    assert all(0 <= c.start_ms and c.end_ms <= duration for c in chunks)

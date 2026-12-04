@@ -56,6 +56,7 @@ from specivo_speech.pipeline.records import (
 from specivo_speech.pipeline.runner import NotRun, PlannedStage, Runner, RunResult
 from specivo_speech.pipeline.state import PipelineState
 from specivo_speech.registry.model_registry import ModelSpec
+from specivo_speech.stages.errors import PermanentStageError
 from specivo_speech.stages.types import (
     AudioRef,
     DiarizeOptions,
@@ -218,6 +219,8 @@ def _diarization(choice: Choice, host: ModelHost) -> PlannedStage:
     if choice.diarization == "off":
         return PlannedStage(StageName.DIARIZATION, not_run=NotRun(NOT_REQUESTED))
     if not choice.diarize:
+        if choice.diarization == "required":
+            raise PermanentStageError("diarization_unavailable", "no diarizer on this worker")
         return PlannedStage(StageName.DIARIZATION, not_run=NotRun(UNAVAILABLE))
     return PlannedStage(
         StageName.DIARIZATION,

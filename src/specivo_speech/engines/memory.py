@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Generator
+from contextlib import contextmanager
+
+from specivo_speech.stages.errors import ResourceExhausted
 
 log = logging.getLogger("daemon.engines")
 
@@ -47,5 +51,17 @@ def trim_process_memory() -> None:
 
 def is_out_of_memory(exc: BaseException) -> bool:
     """A library's "out of memory" error (torch and CTranslate2 raise RuntimeError)."""
-    text = str(exc).lower()
-    return "out of memory" in text or "cuda error: out of memory" in text
+    return "out of memory" in str(exc).lower()
+
+
+@contextmanager
+def out_of_memory_as_exhausted(what: str) -> Generator[None]:
+    """Turn a library's out-of-memory error inside the block into ``ResourceExhausted``
+    (retried in place with a smaller batch, or on another device); any other error
+    passes through."""
+    try:
+        yield
+    except RuntimeError as exc:
+        if is_out_of_memory(exc):
+            raise ResourceExhausted(f"out of device memory while {what}") from exc
+        raise

@@ -91,10 +91,20 @@ def _split_long(start: int, end: int, policy: ChunkPolicy, read_span: SpanReader
     window_secs = (policy.max_chunk_ms - _CUT_MARGIN_MS) / 1000
     cuts = windowing.cut_points(pcm, window_secs, policy.search_ms / 1000, windowing.SAMPLE_RATE)
     bounds = [start, *(start + c * 1000 // windowing.SAMPLE_RATE for c in cuts), end]
+    # Samples shorter than the probe said leave a stretch uncut: cut it evenly, so no
+    # piece is ever longer than the limit.
+    bounds = [x for a, b in itertools.pairwise(bounds) for x in _even_cuts(a, b, policy.max_chunk_ms)] + [end]
     last = len(bounds) - 2
     for i, (a, b) in enumerate(itertools.pairwise(bounds)):
         if b > a:
             yield _Piece(a, b, forced_cut=i < last)
+
+
+def _even_cuts(start: int, end: int, max_chunk_ms: int) -> list[int]:
+    """``start`` and the inner bounds that cut ``[start, end)`` into equal pieces of at
+    most ``max_chunk_ms``."""
+    parts = max(1, -(-(end - start) // max_chunk_ms))
+    return [start + (end - start) * i // parts for i in range(parts)]
 
 
 def _joined(pieces: Sequence[_Piece], max_chunk_ms: int) -> Iterator[_Piece]:

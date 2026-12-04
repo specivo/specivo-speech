@@ -42,6 +42,7 @@ from specivo_speech.pipeline.retry import RetryPolicy
 from specivo_speech.pipeline.state import PipelineState
 from specivo_speech.stages import codec
 from specivo_speech.stages.errors import (
+    PermanentStageError,
     ResourceExhausted,
     StageFailed,
     StageStopped,
@@ -403,7 +404,10 @@ class Runner:
                 log.warning("Job %s: the failure of stage %s was not recorded: %s", self.job_id, stage, journal_error)
             raise StageFailed(stage, exc) from exc
         log.warning("Job %s: preferred stage %s failed (%s); going on", self.job_id, stage, type(exc).__name__)
-        self._warnings.append({"code": f"{stage}_failed", "stage": stage, "message": f"The {stage} stage failed."})
+        # A permanent failure keeps its own code (``alignment_unavailable``: no model
+        # for the language), so a client can tell it from a crash.
+        code = exc.code if isinstance(exc, PermanentStageError) else f"{stage}_failed"
+        self._warnings.append({"code": code, "stage": stage, "message": f"The {stage} stage failed ({code})."})
         self._set(index, record, event)
 
     def _report(self, index: int, progress: float) -> None:

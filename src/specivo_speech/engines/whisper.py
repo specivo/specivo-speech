@@ -10,11 +10,15 @@ no word times (the aligner does) and punctuated text.
 A chunk routed to a language is decoded in it (the request's language reaches the
 model). Chunks without one get the language Whisper detects once on the first 30 s of
 speech (restricted to ``options.candidates`` when given), as WhisperX did on the first
-30 s of the file.
+30 s of the file; the adapter keeps it for the same audio, so a retry that gets only
+the chunks still missing decodes them in the same language.
+
+Only the samples of the chunks in hand are read from the file, a batch at a time.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -22,10 +26,9 @@ from typing import Any, Protocol
 
 from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.engines import batching, recognition_audio
-from specivo_speech.engines.memory import free_device_memory, is_out_of_memory
+from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
 from specivo_speech.engines.versions import library_version
 from specivo_speech.registry.model_registry import whisper_model_name
-from specivo_speech.stages.errors import ResourceExhausted
 from specivo_speech.stages.protocols import ModelEntry, StageContext
 from specivo_speech.stages.types import (
     AdapterInfo,
@@ -140,6 +143,8 @@ class WhisperRecognizer:
     batch_size: int | None = None
     _model: WhisperBackend | None = None
     _languages: tuple[str, ...] = ()
+    # The language detected for an audio file: (its identity, the language).
+    _detected_for: tuple[tuple[str, int, int], str] | None = None
 
     def info(self) -> AdapterInfo:
         return AdapterInfo(name="faster-whisper", library="faster-whisper", version=library_version("faster-whisper"))
@@ -162,7 +167,7 @@ class WhisperRecognizer:
         self._model = self.backend(model, device, compute_type)
 
     def unload(self) -> None:
-        self._model = None
+        self._model, self._detected_for = None, None
         free_device_memory()
 
     def recognize(
@@ -173,8 +178,7 @@ class WhisperRecognizer:
         if not chunks:
             return
         model = self._model
-        pcm = recognition_audio.read_pcm(audio.path)
-        detected = self._detected(model, pcm, chunks, options) if any(c.language is None for c in chunks) else None
+        detected = self._language_of(model, audio, chunks, options) if any(c.language is None for c in chunks) else None
         groups: dict[str, list[Chunk]] = {}
         for chunk in chunks:
             groups.setdefault(chunk.language or detected or "en", []).append(chunk)
@@ -182,35 +186,47 @@ class WhisperRecognizer:
         for language, own in groups.items():
             for batch in batching.by_length(own, size):
                 ctx.check()
-                texts = _decode(model, [pcm[c.start_ms * 16 : c.end_ms * 16] for c in batch], language)
+                pcms = [recognition_audio.read_pcm(audio.path, c.start_ms, c.end_ms) for c in batch]
+                with out_of_memory_as_exhausted("recognising"):
+                    texts = model.transcribe(pcms, language)
                 for chunk, text in zip(batch, texts, strict=True):
                     yield _chunk_result(chunk, text, language)
 
-    def _detected(self, model: WhisperBackend, pcm: Any, chunks: Sequence[Chunk], options: RecognizeOptions) -> str:
+    def _language_of(
+        self, model: WhisperBackend, audio: AudioRef, chunks: Sequence[Chunk], options: RecognizeOptions
+    ) -> str:
+        """The detected language, once per audio file (the first call's chunks decide)."""
+        identity = _identity(audio)
+        if self._detected_for is None or self._detected_for[0] != identity:
+            self._detected_for = (identity, self._detected(model, audio, chunks, options))
+        return self._detected_for[1]
+
+    def _detected(
+        self, model: WhisperBackend, audio: AudioRef, chunks: Sequence[Chunk], options: RecognizeOptions
+    ) -> str:
         """The language of the first 30 s of speech (the chunks' audio, in time order)."""
         import numpy as np
 
         pieces, total = [], 0
         for chunk in sorted(chunks, key=lambda c: c.start_ms):
-            piece = pcm[chunk.start_ms * 16 : chunk.end_ms * 16]
-            pieces.append(piece[: _WINDOW_SAMPLES - total])
+            end_ms = min(chunk.end_ms, chunk.start_ms + (_WINDOW_SAMPLES - total) // 16)
+            pieces.append(recognition_audio.read_pcm(audio.path, chunk.start_ms, end_ms))
             total += len(pieces[-1])
             if total >= _WINDOW_SAMPLES:
                 break
-        found = model.languages(np.concatenate(pieces) if pieces else pcm[:_WINDOW_SAMPLES])
+        pcm = np.concatenate(pieces) if pieces else recognition_audio.read_pcm(audio.path, 0, MAX_CHUNK_MS)
+        with out_of_memory_as_exhausted("detecting the language"):
+            found = model.languages(pcm)
         allowed = [(code, p) for code, p in found if not options.candidates or code in options.candidates]
         if self._languages:
             allowed = [(code, p) for code, p in allowed if code in self._languages] or [(self._languages[0], 0.0)]
         return allowed[0][0] if allowed else (options.candidates[0] if options.candidates else found[0][0])
 
 
-def _decode(model: WhisperBackend, pcms: list[Any], language: str) -> list[str]:
-    try:
-        return model.transcribe(pcms, language)
-    except RuntimeError as exc:
-        if is_out_of_memory(exc):
-            raise ResourceExhausted("out of device memory while recognising") from exc
-        raise
+def _identity(audio: AudioRef) -> tuple[str, int, int]:
+    """The audio file as it is now: path, size and modification time."""
+    stat = os.stat(audio.path)
+    return (str(audio.path), stat.st_size, stat.st_mtime_ns)
 
 
 def _chunk_result(chunk: Chunk, text: str, language: str) -> RecognizedChunk:

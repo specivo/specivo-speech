@@ -18,7 +18,7 @@ import soundfile
 from specivo_speech.engines import align, diarize, gigaam_asr, silero, whisper
 from specivo_speech.engines.align import TimedWord
 from specivo_speech.registry import model_registry as reg
-from specivo_speech.stages.errors import PermanentStageError, ResourceExhausted
+from specivo_speech.stages.errors import PermanentStageError, ResourceExhausted, StageStopped
 from specivo_speech.stages.types import (
     AudioRef,
     Chunk,
@@ -196,6 +196,23 @@ def test_whisper_subset_stops_and_out_of_memory(tmp_path: Path, ctx: KitContext,
         list(failing.recognize(audio, CHUNKS, RecognizeOptions(), ctx=ctx))
 
 
+def test_whisper_keeps_the_detected_language_for_a_retry_of_the_rest(
+    tmp_path: Path, ctx: KitContext, monkeypatch, caplog
+) -> None:
+    """A retry in place passes only the chunks still missing: they get the first call's language."""
+    fake = FakeWhisper()
+    adapter = _whisper(fake)
+    audio = _audio(tmp_path)
+    chunks = [Chunk(c.index, c.start_ms, c.end_ms) for c in CHUNKS]
+    first = run_recognizer(adapter, audio, chunks[:1], ctx, monkeypatch, caplog)
+    fake.found = [("en", 0.9)]
+    rest = run_recognizer(adapter, audio, chunks[1:], ctx, monkeypatch, caplog)
+    assert {i.language for i in first + rest} == {"th"} and fake.detections == 1
+    (tmp_path / "other").mkdir()
+    other = _audio(tmp_path / "other", seconds=6.0)
+    assert {i.language for i in run_recognizer(adapter, other, chunks[:1], ctx, monkeypatch, caplog)} == {"en"}
+
+
 def test_whisper_capabilities() -> None:
     caps = _whisper(FakeWhisper()).capabilities()
     assert caps.max_chunk_ms == 30_000 and caps.punctuates and not caps.native_word_timings
@@ -250,6 +267,17 @@ def test_gigaam_shifts_words_to_the_timeline_and_splits_sentences(
     check_recognizer_stops(_gigaam(FakeGigaAM()), _audio(tmp_path), chunks, tmp_path)
 
 
+def test_gigaam_out_of_memory_is_resource_exhausted(tmp_path: Path, ctx: KitContext) -> None:
+    fake = FakeGigaAM()
+
+    def overflow(pcms: Sequence[Any], word_timestamps: bool) -> list[gigaam_asr.Heads]:
+        raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+
+    fake.recognize = overflow
+    with pytest.raises(ResourceExhausted):
+        list(_gigaam(fake).recognize(_audio(tmp_path), CHUNKS, RecognizeOptions(), ctx=ctx))
+
+
 def test_gigaam_capabilities_and_the_realtime_call() -> None:
     adapter = _gigaam(FakeGigaAM())
     caps = adapter.capabilities()
@@ -277,8 +305,11 @@ class FakeAlignModel:
 
     def align(self, pcm: Any, text: str, start: float, end: float) -> list[TimedWord]:
         self.calls += 1
+        assert len(pcm) <= (end - start + 2 * align.PAD_MS / 1000) * SR + 1, "only the segment's samples"
         if "explode" in text:
             raise RuntimeError("alignment failed")
+        if "overflow" in text:
+            raise RuntimeError("CUDA error: out of memory")
         tokens = text.split()
         step = (end - start) / len(tokens)
         return [
@@ -337,6 +368,15 @@ def test_aligner_keeps_going_past_a_failed_segment(tmp_path: Path, ctx: KitConte
         adapter.align(_audio(tmp_path), segments[:1], "en", ctx=ctx)
 
 
+def test_aligner_stops_at_once_when_out_of_memory(tmp_path: Path, ctx: KitContext) -> None:
+    loader = AlignLoader()
+    adapter = align.Wav2Vec2Aligner(backend=loader)
+    segments = [RecSegment(0, 500, 4000, "overflow here"), *_segments()[1:]]
+    with pytest.raises(ResourceExhausted):
+        adapter.align(_audio(tmp_path), segments, "en", ctx=ctx)
+    assert adapter._model is not None and adapter._model.calls == 1  # ty: ignore[missing-attribute]
+
+
 # -- pyannote (fake pipeline) ------------------------------------------------------
 
 
@@ -365,3 +405,28 @@ def test_no_adapter_logs_at_import_or_load(caplog) -> None:
     _whisper(FakeWhisper())
     _gigaam(FakeGigaAM())
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_diarizer_stops_inside_the_pipeline_and_maps_out_of_memory(tmp_path: Path) -> None:
+    progressed: list[float] = []
+
+    def pipeline(pcm: Any, options: DiarizeOptions, progress: Any) -> list[diarize.RawTurn]:
+        for step in (0.25, 0.5, 0.75):
+            progress(step)
+            progressed.append(step)
+        return []
+
+    adapter = diarize.PyannoteDiarizer(backend=lambda token, device: pipeline)
+    adapter.load(None, "cpu", "int8")
+    stopping = KitContext(scratch_dir=tmp_path, stop_after=2)
+    with pytest.raises(StageStopped):
+        adapter.diarize(_audio(tmp_path), DiarizeOptions(), ctx=stopping)
+    assert progressed == [0.25], "the stop was seen at the pipeline's next progress report"
+
+    def overflow(pcm: Any, options: DiarizeOptions, progress: Any) -> list[diarize.RawTurn]:
+        raise RuntimeError("MPS backend out of memory")
+
+    adapter = diarize.PyannoteDiarizer(backend=lambda token, device: overflow)
+    adapter.load(None, "cpu", "int8")
+    with pytest.raises(ResourceExhausted):
+        adapter.diarize(_audio(tmp_path), DiarizeOptions(), ctx=KitContext(scratch_dir=tmp_path))

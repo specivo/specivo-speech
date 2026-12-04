@@ -24,7 +24,7 @@ from typing import Any, Protocol
 
 from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.engines import batching, recognition_audio
-from specivo_speech.engines.memory import free_device_memory
+from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
 from specivo_speech.engines.versions import library_version
 from specivo_speech.stages.protocols import ModelEntry, StageContext
 from specivo_speech.stages.types import (
@@ -156,11 +156,12 @@ class GigaAMRecognizer:
     ) -> Iterator[RecognizedChunk]:
         model = self._loaded()
         size = options.batch_size or self.batch_size or DEFAULT_BATCH_SIZE
-        pcm = recognition_audio.read_pcm(audio.path) if chunks else None
         for batch in batching.by_length(chunks, size):
             ctx.check()
-            pieces = [pcm[c.start_ms * 16 : c.end_ms * 16] for c in batch]  # ty: ignore[not-subscriptable]
-            for chunk, heads in zip(batch, model.recognize(pieces, True), strict=True):
+            pieces = [recognition_audio.read_pcm(audio.path, c.start_ms, c.end_ms) for c in batch]
+            with out_of_memory_as_exhausted("recognising"):
+                results = model.recognize(pieces, True)
+            for chunk, heads in zip(batch, results, strict=True):
                 yield _chunk_result(chunk, heads, chunk.language or self._languages[0])
 
     def recognize_heads(self, pcm: Any, word_timestamps: bool = False) -> Heads:
