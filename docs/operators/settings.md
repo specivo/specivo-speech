@@ -155,6 +155,13 @@ default of `--device`. See [Models](models.md).
 | `VAD_MIN_SPEECH_MS` | `250` | Shortest speech kept |
 | `VAD_MIN_SILENCE_MS` | `500` | Shortest pause that ends speech |
 | `VAD_SPEECH_PAD_MS` | `400` | Padding added to both sides of each stretch of speech |
+| `LANGUAGE_UNCERTAIN_SHARE` | `0.6` | Daemon only. Added in 0.2.0. Whole-file detection: a winner under this share warns `language_uncertain` |
+| `LANGUAGE_MIXED_SHARE` | `0.3` | Daemon only. Added in 0.2.0. Whole-file detection: two languages above this share each warn `mixed_language_suspected` |
+| `LANGUAGE_MIN_RUN_MS` | `3000` | Daemon only. Added in 0.2.0. Per-chunk detection: a shorter chunk takes the language of its longer neighbour |
+| `LANGUAGE_MIN_CONFIDENCE` | `0.5` | Daemon only. Added in 0.2.0. Per-chunk detection: a chunk identified with less confidence takes the language of its longer neighbour |
+| `LANGUAGE_ISLAND_MS` | `5000` | Daemon only. Added in 0.2.0. Per-chunk detection: a single chunk between two runs of another language keeps its own only when longer than this ... |
+| `LANGUAGE_ISLAND_CONFIDENCE` | `0.8` | Daemon only. Added in 0.2.0. ... and surer than this |
+| `MAX_LANGUAGES` | `3` | Daemon only. Added in 0.2.0. Most languages one file is routed to (1 to 5); the smallest beyond it are merged into their neighbours with `languages_merged` |
 
 !!! warning "`DEVICE` in `.env.example`"
     `.env.example` sets `DEVICE=cuda`. On a CPU host whose services share one `.env` (the

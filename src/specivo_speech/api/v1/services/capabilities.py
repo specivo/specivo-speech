@@ -35,6 +35,7 @@ from specivo_speech.core import pools as pool_names
 from specivo_speech.core.settings import Settings
 from specivo_speech.pipeline.planner import Available
 from specivo_speech.registry import catalogue as cat
+from specivo_speech.registry import coverage
 from specivo_speech.registry.catalogue import TIERS, ModelEntry
 from specivo_speech.store import rows
 from specivo_speech.store.repos import workers
@@ -120,17 +121,16 @@ def models(snap: Snapshot) -> ModelList:
 
 
 def _coverage(available: Available) -> list[LanguageCoverage]:
-    recognizers, aligners = available.of_kind("recognizer"), available.of_kind("aligner")
-    codes = sorted({lang for e in recognizers for lang in e.languages})
     return [
         LanguageCoverage(
-            code=code,
-            recognizers=[e.id for e in recognizers if e.covers(code)],
-            aligners=[e.id for e in aligners if e.covers(code)],
-            language_id=any(e.covers(code) and e.detects_language for e in recognizers),
-            punctuators=[e.id for e in available.of_kind("punctuator") if e.covers(code)],
+            code=row.code,
+            recognizers=list(row.recognizers),
+            aligners=list(row.aligners),
+            language_id=row.language_id,
+            punctuators=list(row.punctuators),
+            word_unit=row.word_unit,
         )
-        for code in codes
+        for row in coverage.table(available.entries.values())
     ]
 
 
@@ -146,6 +146,7 @@ def capabilities(snap: Snapshot, settings: Settings) -> Capabilities:
         tiers=[t for t in TIERS if any(e.tier == t for e in recognizers)],
         features=Features(
             diarization=bool(available.of_kind("diarizer")),
+            language_detection=any(e.detects_language for e in recognizers),
             word_timings=word_timings,
             url_fetch=False,
             remote_engines=False,

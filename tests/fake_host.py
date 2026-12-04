@@ -145,8 +145,9 @@ class FakeHost:
             assert self.hold_load.wait(10)
         self.loaded = model_id
 
-    def aligner(self, models: Mapping[str, str]) -> Any:
+    def aligner(self, models: Mapping[str, str], *, skip_uncovered: bool = False) -> Any:
         self.aligner_models = dict(models)
+        self.skip_uncovered = skip_uncovered
         return self._adapters["aligner"]
 
     def loadable(self) -> list[str]:

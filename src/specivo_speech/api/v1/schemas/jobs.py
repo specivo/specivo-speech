@@ -94,6 +94,10 @@ WARNING_CODES = (
     "alignment_failed",
     "diarization_failed",
     "punctuation_failed",
+    "language_id_failed",
+    "language_uncertain",
+    "mixed_language_suspected",
+    "languages_merged",
 )
 
 
@@ -101,6 +105,11 @@ class ModelSettings(ResponseModel):
     recognition: str | None = Field(description="The model that runs (or ran) the recognition.")
     alignment: str | None = Field(default=None, description="The pinned aligner, when the request pinned one.")
     diarization: str | None = Field(default=None, description="The pinned diarizer, when the request pinned one.")
+    recognition_by_language: dict[str, str] | None = Field(
+        default=None,
+        description="With detection: the languages routed to a recogniser other than `recognition`, and theirs "
+        "(`recognition` takes every other language and detects the language). Added in 0.2.0.",
+    )
 
 
 class DiarizationSettings(ResponseModel):
@@ -115,6 +124,15 @@ class TranscriptionSettings(ResponseModel):
     """A transcription as it runs: every default filled in at submit."""
 
     language: str = Field(description="`auto` or the language code that runs.")
+    languages: list[str] | None = Field(
+        default=None,
+        description="The candidates detection may answer with, when the request gave them. Added in 0.2.0.",
+    )
+    code_switching: str | None = open_string(
+        ("off", "segments"),
+        "`segments` when each chunk's language is detected and routed on its own; absent for `off`. Added in 0.2.0.",
+        default=None,
+    )
     tier: str | None = open_string(("fast", "balanced", "accurate"), "The requested tier.", default=None)
     models: ModelSettings = Field(description="The resolved model of each stage.")
     word_timings: WordTimings
@@ -151,6 +169,12 @@ class JobWarning(ResponseModel):
     code: str = open_string(WARNING_CODES, "What was not as asked.")
     stage: str | None = None
     message: str
+    language: str | None = Field(default=None, description="The language it concerns. Added in 0.2.0.")
+    languages: list[str] | None = Field(
+        default=None,
+        description="The languages it concerns (`mixed_language_suspected`, `languages_merged`). Added in 0.2.0.",
+    )
+    segments: int | None = Field(default=None, description="How many segments it concerns. Added in 0.2.0.")
 
 
 class JobStage(ResponseModel):
@@ -197,9 +221,12 @@ class JobResource(ResponseModel):
     plan: dict[str, Any] | None = Field(
         default=None,
         description="Transcriptions: the model of each stage as the planner chose it at submit, with the reason "
-        "(`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable` or `not_requested`; `model`, or "
-        "`models` per language for the alignment; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, "
-        "`coverage`, `default`). The shape may grow inside `/v1`.",
+        "(`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable`, `not_requested` or `not_needed`; "
+        "`model`; `models`: for the alignment the aligner of every language, for the recognition only the "
+        "languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, "
+        "`tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: "
+        "the `language_id` stage, and `candidates` and `code_switching` when the request gave them. The shape "
+        "may grow inside `/v1`.",
     )
     input_file_id: uuid.UUID | None
     attempt: int = Field(description="Attempts spent so far (restarts and deploys spend none).")

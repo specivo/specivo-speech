@@ -1,5 +1,10 @@
-"""``faster-whisper``: recognition (and the job's language when none is given) with
-Whisper through CTranslate2, by WhisperX's batched generation.
+"""``faster-whisper``: recognition and language identification with Whisper through
+CTranslate2, by WhisperX's batched generation.
+
+As a ``LanguageIdentifier`` (the ``language_id`` stage) it scores each chunk it is given
+with Whisper's language head (the chunk's first 30 s), restricted to the candidates and
+to the model's own languages, and gives the five best scores renormalised over what is
+allowed.
 
 The adapter takes the core's chunks (at most ``MAX_CHUNK_MS``, cut at pauses), pads each
 to Whisper's 30 s window and decodes them in batches with WhisperX's options (beam 5,
@@ -35,6 +40,8 @@ from specivo_speech.stages.types import (
     AdapterInfo,
     AudioRef,
     Chunk,
+    LanguageScore,
+    LanguageSpan,
     RecognizedChunk,
     RecognizeOptions,
     RecognizerCapabilities,
@@ -47,6 +54,8 @@ _WINDOW_SAMPLES = 30 * 16000
 DEFAULT_BATCH_SIZE = 16
 
 _SPACES = re.compile(r"\s+")
+# Scores a language span keeps (the checkpoint stays small).
+SPAN_SCORES = 5
 
 # WhisperX's decoding options (whisperx.asr.load_model, 3.8.5).
 _OPTIONS: dict[str, Any] = {
@@ -182,6 +191,24 @@ class WhisperRecognizer:
         self._model, self._detected_for = None, None
         free_device_memory()
 
+    def identify(
+        self, audio: AudioRef, chunks: Sequence[Chunk], candidates: Sequence[str] | None, *, ctx: StageContext
+    ) -> list[LanguageSpan]:
+        """The language of each chunk (its first 30 s), one of ``candidates`` when given."""
+        if self._model is None:
+            raise RuntimeError("the Whisper model is not loaded")
+        model, spans = self._model, []
+        for i, chunk in enumerate(chunks):
+            ctx.check()
+            pcm = recognition_audio.read_pcm(
+                audio.path, chunk.start_ms, min(chunk.end_ms, chunk.start_ms + MAX_CHUNK_MS)
+            )
+            with out_of_memory_as_exhausted("identifying the language"):
+                found = model.languages(pcm)
+            spans.append(_span(chunk, found, tuple(candidates or ()), self._languages))
+            ctx.report((i + 1) / len(chunks))
+        return spans
+
     def recognize(
         self, audio: AudioRef, chunks: Sequence[Chunk], options: RecognizeOptions, *, ctx: StageContext
     ) -> Iterator[RecognizedChunk]:
@@ -233,6 +260,32 @@ class WhisperRecognizer:
         if self._languages:
             allowed = [(code, p) for code, p in allowed if code in self._languages] or [(self._languages[0], 0.0)]
         return allowed[0][0] if allowed else (options.candidates[0] if options.candidates else found[0][0])
+
+
+def _span(
+    chunk: Chunk, found: Sequence[tuple[str, float]], candidates: tuple[str, ...], own: tuple[str, ...]
+) -> LanguageSpan:
+    """The chunk's answer: the allowed scores, best first, renormalised over themselves."""
+    kept = [
+        (code, max(p, 0.0)) for code, p in found if (not candidates or code in candidates) and (not own or code in own)
+    ]
+    if not kept:  # nothing allowed was scored: the first allowed language, unsure
+        allowed = candidates or own or tuple(code for code, _ in found[:1])
+        if not allowed:
+            raise RuntimeError("the model scored no language")
+        fallback = allowed[0]
+        kept = [(fallback, 0.0)]
+    kept.sort(key=lambda item: -item[1])
+    total = sum(p for _, p in kept)
+    scores = tuple(LanguageScore(code, round(p / total, 4) if total > 0 else 0.0) for code, p in kept[:SPAN_SCORES])
+    return LanguageSpan(
+        chunk_index=chunk.index,
+        start_ms=chunk.start_ms,
+        end_ms=chunk.end_ms,
+        language=scores[0].language,
+        confidence=scores[0].confidence,
+        scores=scores,
+    )
 
 
 def _identity(audio: AudioRef) -> tuple[str, int, int]:

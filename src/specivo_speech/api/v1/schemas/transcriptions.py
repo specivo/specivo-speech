@@ -2,10 +2,10 @@
 
 Only options the service can honour are accepted; unknown fields are refused with
 ``422 invalid_params``, so a client never believes an option took effect when it did
-not. Later releases add fields (``languages``, ``code_switching``, ``hints``,
-``processing``, ``fallback``, ``audio``, ``webhook``, ``url``, ``retention.transcript_days``,
-speaker bounds, per-language model pins) without changing these; until then each of them
-is refused like any unknown field.
+not. ``languages`` and ``code_switching`` were added in 0.2.0. Later releases add fields
+(``hints``, ``processing``, ``fallback``, ``audio``, ``webhook``, ``url``,
+``retention.transcript_days``, speaker bounds, per-language model pins) without changing
+these; until then each of them is refused like any unknown field.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from typing import Annotated
 
 from pydantic import Field, StringConstraints
 
-from specivo_speech.api.v1.schemas.common import LANGUAGE_PATTERN, ClientRef, Metadata, RequestModel
+from specivo_speech.api.v1.schemas.common import LANGUAGE_PATTERN, ClientRef, LanguageCode, Metadata, RequestModel
 from specivo_speech.api.v1.schemas.files import FileName
 
 
@@ -72,6 +72,30 @@ class ModelPins(RequestModel):
     diarization: ModelId | None = Field(default=None, description=f"The speaker separation model. {_PIN}")
 
 
+class CodeSwitching(StrEnum):
+    OFF = "off"  # one language for the whole file (given or detected)
+    SEGMENTS = "segments"  # detect each chunk and route it to its language's recogniser
+
+
+# The most candidate languages a request may name.
+MAX_CANDIDATES = 5
+
+CODE_SWITCHING_TEXT = (
+    "`off` (default): one language for the whole file, given or detected from three samples of its "
+    "speech. `segments`: the language of every chunk (cut at pauses) is detected and each chunk is "
+    "recognised by the recogniser of its language; every segment carries its language. Switching inside "
+    "a sentence is not split. Needs detection: refused (422 `invalid_params`) with a `language` other "
+    "than `auto`. Added in 0.2.0."
+)
+LANGUAGES_TEXT = (
+    "Candidate languages (1 to 5, compared by their primary subtag): detection may only answer with one "
+    "of them. Implies detection: refused (422 `invalid_params`) with a `language` other than `auto`. "
+    "One candidate runs that language without detection. A candidate no installed recogniser covers is "
+    "422 `unsupported_language`; no installed recogniser that detects among them, 422 "
+    "`language_detection_unavailable`. Added in 0.2.0."
+)
+
+
 class Tier(StrEnum):
     FAST = "fast"
     BALANCED = "balanced"
@@ -83,7 +107,10 @@ Language = Annotated[
     StringConstraints(pattern=f"(^auto$)|({LANGUAGE_PATTERN})"),
     Field(
         description="`auto` (detect) or a language code. Without it the tenant's default language "
-        "applies, else `auto`.",
+        "applies, else `auto`; with `languages` or `code_switching: segments`, `auto`. On a deployment "
+        "where no installed recogniser detects the language, `auto` runs the one language installed, "
+        "or is refused with 422 `unsupported_language` (`details.reason`: `detection_unavailable`; "
+        "`language_detection_unavailable` with `languages` or `code_switching: segments`).",
         examples=["auto", "th"],
     ),
 ]
@@ -93,6 +120,10 @@ class TranscriptionOptions(RequestModel):
     """Options shared by the JSON and the multipart form of the request."""
 
     language: Language | None = None
+    languages: list[LanguageCode] | None = Field(
+        default=None, min_length=1, max_length=MAX_CANDIDATES, description=LANGUAGES_TEXT
+    )
+    code_switching: CodeSwitching = Field(default=CodeSwitching.OFF, description=CODE_SWITCHING_TEXT)
     tier: Tier = Field(
         default=Tier.BALANCED,
         description="The quality tier the recogniser is chosen by (the deployment's routing rules first, then the "

@@ -38,6 +38,9 @@ WARNING_CODES = (
     "diarization_failed",
     "punctuation_failed",
     "language_id_failed",
+    "language_uncertain",
+    "mixed_language_suspected",
+    "languages_merged",
 )
 
 WordTimings = Literal["native", "aligned", "unavailable", "failed", "not_requested"]
@@ -78,6 +81,18 @@ class LanguageShare(BaseModel):
     share: float = Field(ge=0, le=1, description="`speech_ms` over the speech time of all segments with a language.")
 
 
+class DetectedLanguage(BaseModel):
+    model_config = _OPEN
+
+    code: str = Field(description="Language code.")
+    share: float = Field(
+        ge=0,
+        le=1,
+        description="Whole file: its share of the summed confidence of the samples. Per chunk (`code_switching: "
+        "segments`): its share of the identified speech after smoothing.",
+    )
+
+
 class Stage(BaseModel):
     """What one stage of the pipeline did. Engine-neutral: model ids are catalogue ids."""
 
@@ -108,6 +123,10 @@ class Stage(BaseModel):
     word_unit: str | None = Field(default=None, description="Alignment: what a word is (`word`, `character`).")
     skipped_languages: list[str] | None = Field(default=None, description="Languages the stage did not cover.")
     candidates: list[str] | None = Field(default=None, description="Language identification: the allowed answers.")
+    detected: list[DetectedLanguage] | None = Field(
+        default=None,
+        description="Language identification: the languages it found, largest share first. Added in 0.2.0.",
+    )
     duration_ms: int | None = Field(default=None, ge=0, description="How long the stage ran.")
 
 
@@ -172,6 +191,10 @@ class TranscriptWarning(BaseModel):
     stage: str | None = None
     message: str
     language: str | None = None
+    languages: list[str] | None = Field(
+        default=None,
+        description="The languages it concerns (`mixed_language_suspected`, `languages_merged`). Added in 0.2.0.",
+    )
     segments: int | None = Field(default=None, ge=0, description="How many segments it concerns.")
     ranges: list[Range] | None = None
 

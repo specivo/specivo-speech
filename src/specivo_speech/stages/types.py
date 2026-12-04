@@ -179,6 +179,16 @@ class DiarizeOptions:
 
 
 @dataclass(frozen=True, slots=True)
+class LanguageIdOptions:
+    """``candidates``: the only languages an answer (and every score) may name; empty:
+    any the model knows. ``per_chunk``: identify every chunk (a recording that switches
+    language); else up to three samples of the file's speech, and one language wins."""
+
+    candidates: tuple[str, ...] = ()
+    per_chunk: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class RecognizeOptions:
     """``word_timings``: time words natively when the recogniser can (else the aligner
     does). ``hints``: names and terms to recognise as written (only recognisers with the

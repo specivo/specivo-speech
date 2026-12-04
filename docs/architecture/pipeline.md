@@ -11,8 +11,8 @@ resume after the stage that finished instead of starting over.
 |---|---|---|---|---|
 | 1 | `prepare` | Media worker | Core: probe, decode to 16 kHz mono FLAC | Always, once per upload |
 | 2 | `vad` | Inference worker | Adapter: voice activity detection (Silero VAD), then the chunk planner | Always |
-| 3 | `language_id` | Inference worker | Detection inside the recogniser in this release | Skipped when the language is given |
-| 4 | `recognition` | Inference worker | Adapter: Whisper (faster-whisper) or GigaAM | Always |
+| 3 | `language_id` | Inference worker | Adapter: language identification (Whisper's language head), then the language decision | Skipped when the language is given |
+| 4 | `recognition` | Inference worker | Adapter: Whisper (faster-whisper) or GigaAM, one recogniser per language | Always |
 | 5 | `alignment` | Inference worker | Adapter: wav2vec2 forced alignment, one model per language | When the recogniser gives no word timings and `word_timings` is not `off` |
 | 6 | `diarization` | Inference worker | Adapter: pyannote | When asked for |
 | 7 | `punctuation` | Inference worker | Done by the recogniser in this release | Recorded, never run on its own |
@@ -21,7 +21,7 @@ resume after the stage that finished instead of starting over.
 ```mermaid
 flowchart LR
   P["prepare<br/>(media pool)"] --> V["vad<br/>+ chunk planner"]
-  V --> L["language_id<br/>(in recognition)"]
+  V --> L["language_id<br/>+ language decision"]
   L --> R["recognition"]
   R --> AL["alignment"]
   AL --> D["diarization"]
@@ -29,6 +29,7 @@ flowchart LR
   PU --> AS["assemble<br/>transcript"]
   P -. "derived file:<br/>recognition audio" .-> BS[("Blob store")]
   V -. checkpoint .-> BS
+  L -. checkpoint .-> BS
   R -. checkpoint .-> BS
   AL -. checkpoint .-> BS
   D -. checkpoint .-> BS
@@ -45,13 +46,16 @@ The runner (`pipeline/runner.py`) goes through the planned stages in order. For 
 does exactly one of these:
 
 1. **Not run.** The plan says why: `skipped` (`not_requested`, `not_needed`, `unavailable`), or
-   `ok` with reason `in_recognition` when the recogniser did the work itself (Whisper detects
-   the language and punctuates; GigaAM gives word timings).
+   `ok` with reason `in_recognition` when the recogniser did the work itself (Whisper
+   punctuates; GigaAM gives word timings; a job planned before 0.2.0 with `language: auto`
+   detects inside the recogniser).
 2. **Restored.** An earlier attempt of the same job finished this stage, its record carries the
    same key (checkpoint schema, models, adapters, routes, options), and the checkpoint reads
    back. The output is restored, the event is `stage_restored`, and the stage does not run.
 3. **Run.** A safe point (the job stops here if it was cancelled, lost its lease, or the worker
-   is shutting down), then the models are loaded, then the stage runs. A transient error is
+   is shutting down), then the model is loaded, then the stage runs. A recognition with several
+   recognisers (one per language) loads each one when its chunks come, so they take turns in
+   memory. A transient error is
    tried in place up to 3 times in all (2 retries) with backoff and jitter, honouring a `Retry-After`; running
    out of device memory halves the batch first. Recognition retries only the chunks still
    missing. The output is written as a checkpoint, then the stage is recorded `ok`.
@@ -99,7 +103,9 @@ Two request fields decide whether a missing stage fails the job:
 
 A job that finishes with a skipped or failed preferred stage is `succeeded` with a non-empty
 `warnings` list (`alignment_unavailable`, `alignment_failed`, `diarization_unavailable`,
-`diarization_failed`, `word_timings_unavailable`). Nothing is dropped silently. Diarization
+`diarization_failed`, `word_timings_unavailable`). In a job of several languages, a language
+without an aligner leaves only its own segments without word timings, with
+`word_timings_unavailable` naming the language and the number of its segments. Nothing is dropped silently. Diarization
 needs a pyannote model installed on the workers; without one, `required` is refused at submit.
 
 ## Long files: the chunk planner
@@ -117,6 +123,27 @@ core cuts every file the same way, whatever the engine:
    results are put back in time order.
 5. Diarization runs on the whole file, not per chunk, so speakers stay consistent across the
    recording.
+
+With several recognisers in one job (detected languages routed to different models) every chunk
+is cut for the shortest window among them. With `code_switching: segments` pieces of speech are
+joined only up to 10 s, so a change of language falls between two chunks more often.
+
+## Languages
+
+Added in 0.2.0. When the language is not given (`language: auto`, a candidate list `languages`,
+or `code_switching: segments`), the `language_id` stage identifies it after `vad`:
+
+- **Whole file:** the longest chunk of each third of the voiced time is identified; the highest
+  summed confidence wins and every chunk is routed to it.
+- **Per chunk** (`code_switching: segments`): every chunk is identified, then smoothed (short or
+  unsure chunks take their neighbour's language, a lone chunk between two runs of another
+  language needs length and confidence, at most `MAX_LANGUAGES` languages).
+
+The stage's checkpoint is the identifier's raw answers; the decision (`pipeline/languages.py`)
+runs after it, also after a restore, and sets each chunk's language. Recognition then sends each
+chunk to the recogniser the plan routed for its language, one recogniser after the other;
+alignment groups the segments by language and aligns each language with its own model. Details
+for clients: [Languages](../integrators/languages.md).
 
 Chunks never overlap and every cut is in a pause or at an energy minimum, so there is no
 overlap-and-deduplicate stitching at the seams.
@@ -154,8 +181,8 @@ The inference worker reads the prepared FLAC with soundfile after checking its h
 
 ## What is not built yet
 
-Not part of the current release: a separate language identification stage and per-chunk
-routing for files that mix languages, a separate punctuation model, partial transcripts of a
+Not part of the current release: a language identification model of its own (kind
+`language_id`; Whisper's language head serves today), a separate punctuation model, partial transcripts of a
 running job, and remote engines.
 
 ## What's next

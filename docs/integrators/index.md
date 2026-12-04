@@ -52,6 +52,8 @@ main options:
 | Field | Values | Default |
 |---|---|---|
 | `language` | `auto` or a code such as `en`, `th` | The tenant's default language, else `auto` |
+| `languages` | Candidate languages detection may answer with (added in 0.2.0) | None |
+| `code_switching` | `off`, `segments`: detect and route every chunk on its own (added in 0.2.0) | `off` |
 | `tier` | `fast`, `balanced`, `accurate` | `balanced` |
 | `models` | Pins per stage: `recognition`, `alignment`, `diarization` | None: the planner chooses |
 | `word_timings` | `required`, `preferred`, `off` | `preferred` |
@@ -61,7 +63,7 @@ main options:
 | `client_ref`, `metadata` | Your own reference and JSON, returned unchanged | None |
 
 Everything that cannot run on this deployment is refused here with `422` (for example
-`unsupported_language`, `model_unavailable`), so a queued job never fails later for a reason
+`unsupported_language`, `language_detection_unavailable`, `model_unavailable`), so a queued job never fails later for a reason
 known now. Unknown fields are refused too.
 
 **One call instead of two.** Send `multipart/form-data` to `POST /v1/transcriptions` with the
@@ -121,4 +123,5 @@ The complete contract is the [API reference](../api-reference.md), generated fro
 
 - [Authentication](authentication.md)
 - [Following a job](polling.md)
+- [Languages](languages.md): detection, candidate lists, recordings that switch language
 - [Transcript format](transcript-format.md)

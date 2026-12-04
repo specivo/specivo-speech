@@ -1386,7 +1386,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `alignment_unavailable`, `diarization_unavailable`, `invalid_params`, `model_unavailable`, `priority_not_allowed`, `unsupported_language`.",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `alignment_unavailable`, `diarization_unavailable`, `invalid_params`, `language_detection_unavailable`, `model_unavailable`, `priority_not_allowed`, `unsupported_language`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3969,6 +3969,29 @@
         "title": "DatabaseHealth",
         "description": "The database. The status is read from it, so today a database that does not answer makes the operation\nfail with 503 `not_ready` and a 200 always says `ok`. Should a later release answer without it, it says\n`unavailable` and `pools` and `workers` are empty lists."
       },
+      "DetectedLanguage": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code",
+            "description": "Language code."
+          },
+          "share": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Share",
+            "description": "Whole file: its share of the summed confidence of the samples. Per chunk (`code_switching: segments`): its share of the identified speech after smoothing."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "code",
+          "share"
+        ],
+        "title": "DetectedLanguage"
+      },
       "DiarizationMode": {
         "type": "string",
         "enum": [
@@ -4041,6 +4064,7 @@
               "invalid_params",
               "invalid_language",
               "unsupported_language",
+              "language_detection_unavailable",
               "model_unavailable",
               "alignment_unavailable",
               "diarization_unavailable",
@@ -4106,6 +4130,12 @@
             "type": "boolean",
             "title": "Diarization",
             "description": "A speaker separation model is installed."
+          },
+          "language_detection": {
+            "type": "boolean",
+            "title": "Language Detection",
+            "description": "A recogniser that detects the language is installed (`language: auto`, `languages`, `code_switching: segments`). Added in 0.2.0.",
+            "default": false
           },
           "word_timings": {
             "type": "boolean",
@@ -4675,7 +4705,7 @@
               }
             ],
             "title": "Plan",
-            "description": "Transcriptions: the model of each stage as the planner chose it at submit, with the reason (`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable` or `not_requested`; `model`, or `models` per language for the alignment; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, `coverage`, `default`). The shape may grow inside `/v1`."
+            "description": "Transcriptions: the model of each stage as the planner chose it at submit, with the reason (`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable`, `not_requested` or `not_needed`; `model`; `models`: for the alignment the aligner of every language, for the recognition only the languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: the `language_id` stage, and `candidates` and `code_switching` when the request gave them. The shape may grow inside `/v1`."
           },
           "input_file_id": {
             "anyOf": [
@@ -4969,7 +4999,11 @@
               "alignment_unavailable",
               "alignment_failed",
               "diarization_failed",
-              "punctuation_failed"
+              "punctuation_failed",
+              "language_id_failed",
+              "language_uncertain",
+              "mixed_language_suspected",
+              "languages_merged"
             ]
           },
           "stage": {
@@ -4986,6 +5020,45 @@
           "message": {
             "type": "string",
             "title": "Message"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language",
+            "description": "The language it concerns. Added in 0.2.0."
+          },
+          "languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Languages",
+            "description": "The languages it concerns (`mixed_language_suspected`, `languages_merged`). Added in 0.2.0."
+          },
+          "segments": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segments",
+            "description": "How many segments it concerns. Added in 0.2.0."
           }
         },
         "type": "object",
@@ -5020,7 +5093,7 @@
           "language_id": {
             "type": "boolean",
             "title": "Language Id",
-            "description": "An installed recogniser detects the language (`language: auto`)."
+            "description": "An installed recogniser detects the language (`language: auto`, `languages`, `code_switching: segments`)."
           },
           "punctuators": {
             "items": {
@@ -5028,6 +5101,22 @@
             },
             "type": "array",
             "title": "Punctuators"
+          },
+          "word_unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Word Unit",
+            "description": "What a timed word is for the language: the first aligner's unit (`word`, `character`), or `word` with a recogniser that times words itself; null without word timings. Added in 0.2.0.",
+            "x-known-values": [
+              "word",
+              "character"
+            ]
           }
         },
         "type": "object",
@@ -5436,6 +5525,21 @@
             ],
             "title": "Diarization",
             "description": "The pinned diarizer, when the request pinned one."
+          },
+          "recognition_by_language": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recognition By Language",
+            "description": "With detection: the languages routed to a recogniser other than `recognition`, and theirs (`recognition` takes every other language and detects the language). Added in 0.2.0."
           }
         },
         "type": "object",
@@ -6001,6 +6105,21 @@
             "title": "Candidates",
             "description": "Language identification: the allowed answers."
           },
+          "detected": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/DetectedLanguage"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detected",
+            "description": "Language identification: the languages it found, largest share first. Added in 0.2.0."
+          },
           "duration_ms": {
             "anyOf": [
               {
@@ -6246,7 +6365,10 @@
               "alignment_failed",
               "diarization_failed",
               "punctuation_failed",
-              "language_id_failed"
+              "language_id_failed",
+              "language_uncertain",
+              "mixed_language_suspected",
+              "languages_merged"
             ]
           },
           "stage": {
@@ -6274,6 +6396,21 @@
               }
             ],
             "title": "Language"
+          },
+          "languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Languages",
+            "description": "The languages it concerns (`mixed_language_suspected`, `languages_merged`). Added in 0.2.0."
           },
           "segments": {
             "anyOf": [
@@ -6317,6 +6454,37 @@
             "type": "string",
             "title": "Language",
             "description": "`auto` or the language code that runs."
+          },
+          "languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Languages",
+            "description": "The candidates detection may answer with, when the request gave them. Added in 0.2.0."
+          },
+          "code_switching": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code Switching",
+            "description": "`segments` when each chunk's language is detected and routed on its own; absent for `off`. Added in 0.2.0. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "off",
+              "segments"
+            ]
           },
           "tier": {
             "anyOf": [
@@ -6508,6 +6676,14 @@
         ],
         "title": "WorkerStatus",
         "description": "A live worker: heard from within the last 300 seconds and not stopped."
+      },
+      "CodeSwitching": {
+        "enum": [
+          "off",
+          "segments"
+        ],
+        "title": "CodeSwitching",
+        "type": "string"
       },
       "Diarization": {
         "additionalProperties": false,
@@ -6714,7 +6890,7 @@
           "language": {
             "anyOf": [
               {
-                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`.",
+                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`; with `languages` or `code_switching: segments`, `auto`. On a deployment where no installed recogniser detects the language, `auto` runs the one language installed, or is refused with 422 `unsupported_language` (`details.reason`: `detection_unavailable`; `language_detection_unavailable` with `languages` or `code_switching: segments`).",
                 "examples": [
                   "auto",
                   "th"
@@ -6728,6 +6904,34 @@
             ],
             "default": null,
             "title": "Language"
+          },
+          "languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "examples": [
+                    "en",
+                    "th"
+                  ],
+                  "pattern": "^[a-z]{2,3}(-[A-Z]{2})?$",
+                  "type": "string"
+                },
+                "maxItems": 5,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Candidate languages (1 to 5, compared by their primary subtag): detection may only answer with one of them. Implies detection: refused (422 `invalid_params`) with a `language` other than `auto`. One candidate runs that language without detection. A candidate no installed recogniser covers is 422 `unsupported_language`; no installed recogniser that detects among them, 422 `language_detection_unavailable`. Added in 0.2.0.",
+            "title": "Languages"
+          },
+          "code_switching": {
+            "$ref": "#/components/schemas/CodeSwitching",
+            "default": "off",
+            "description": "`off` (default): one language for the whole file, given or detected from three samples of its speech. `segments`: the language of every chunk (cut at pauses) is detected and each chunk is recognised by the recogniser of its language; every segment carries its language. Switching inside a sentence is not split. Needs detection: refused (422 `invalid_params`) with a `language` other than `auto`. Added in 0.2.0."
           },
           "tier": {
             "$ref": "#/components/schemas/Tier",
@@ -6822,7 +7026,7 @@
           "language": {
             "anyOf": [
               {
-                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`.",
+                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`; with `languages` or `code_switching: segments`, `auto`. On a deployment where no installed recogniser detects the language, `auto` runs the one language installed, or is refused with 422 `unsupported_language` (`details.reason`: `detection_unavailable`; `language_detection_unavailable` with `languages` or `code_switching: segments`).",
                 "examples": [
                   "auto",
                   "th"
@@ -6836,6 +7040,34 @@
             ],
             "default": null,
             "title": "Language"
+          },
+          "languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "examples": [
+                    "en",
+                    "th"
+                  ],
+                  "pattern": "^[a-z]{2,3}(-[A-Z]{2})?$",
+                  "type": "string"
+                },
+                "maxItems": 5,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Candidate languages (1 to 5, compared by their primary subtag): detection may only answer with one of them. Implies detection: refused (422 `invalid_params`) with a `language` other than `auto`. One candidate runs that language without detection. A candidate no installed recogniser covers is 422 `unsupported_language`; no installed recogniser that detects among them, 422 `language_detection_unavailable`. Added in 0.2.0.",
+            "title": "Languages"
+          },
+          "code_switching": {
+            "$ref": "#/components/schemas/CodeSwitching",
+            "default": "off",
+            "description": "`off` (default): one language for the whole file, given or detected from three samples of its speech. `segments`: the language of every chunk (cut at pauses) is detected and each chunk is recognised by the recogniser of its language; every segment carries its language. Switching inside a sentence is not split. Needs detection: refused (422 `invalid_params`) with a `language` other than `auto`. Added in 0.2.0."
           },
           "tier": {
             "$ref": "#/components/schemas/Tier",

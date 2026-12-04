@@ -50,6 +50,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import recognition_audio
 from specivo_speech.pipeline import planner
 from specivo_speech.pipeline.assemble import assemble as assemble_segments
+from specivo_speech.pipeline.languages import Detection, DetectionPolicy
 from specivo_speech.pipeline.planner import Plan
 from specivo_speech.stages.types import AudioRef, StageName, VadOptions
 from specivo_speech.store.engine import begin, commit_outcome_unknown
@@ -303,15 +304,24 @@ def _audio_ref(audio: _Audio) -> AudioRef:
 def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | None) -> _Outcome:
     """The job's stages through the runner (the model is loaded inside, untimed)."""
     job_plan = Plan.from_json(job.row.plan)
-    planned = inference.stages(job_plan, manager, _audio_ref(audio), vad_options())
+    planned = inference.stages(job_plan, manager, _audio_ref(audio), vad_options(), detection_policy())
     result = inference.run(job, planned, _audio_ref(audio), scratch)
     record = result.record(StageName.RECOGNITION)
     transcribe_secs = (record.duration_ms or 0) / 1000 if record is not None else 0.0
-    warnings = [*plan_warnings(job_plan), *result.warnings]
+    segments = assemble_segments(result.state, punctuated=job_plan.punctuation.status == planner.IN_RECOGNITION)
+    detection = result.state.detection
+    alignment = result.record(StageName.ALIGNMENT)
+    warnings = [
+        *plan_warnings(job_plan),
+        *(detection.warnings if detection is not None else ()),
+        *result.warnings,
+        *inference.uncovered_alignment(job_plan, alignment is not None and alignment.status == "ok", segments),
+    ]
+    language = (detection.language if detection is not None else None) or job_plan.language
     diarized = job_plan.diarization.status == planner.PLANNED
     facts = {
         "model": job_plan.recognizer,
-        "language": job_plan.language,
+        "language": language,
         "diarize_method": job_plan.diarization.model if diarized else "none",
         "duration_secs": audio.duration,
         "transcribe_secs": round(transcribe_secs, 3),
@@ -319,14 +329,37 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
         "warnings": warnings,
     }
     output = build.Output(
-        segments=assemble_segments(result.state, punctuated=job_plan.punctuation.status == planner.IN_RECOGNITION),
+        segments=segments,
         chunks=result.state.chunks,
         recognized=result.state.recognized or (),
         records=result.records,
         warnings=warnings,
+        stage_fields={"language_id": _language_id_fields(job_plan, detection)},
     )
-    return _Outcome(
-        plan=job_plan, language=job_plan.language, output=output, transcribe_secs=transcribe_secs, facts=facts
+    return _Outcome(plan=job_plan, language=language, output=output, transcribe_secs=transcribe_secs, facts=facts)
+
+
+def _language_id_fields(job_plan: Plan, detection: Detection | None) -> dict[str, Any]:
+    """What the transcript's ``language_id`` stage says besides its record."""
+    fields: dict[str, Any] = {}
+    if job_plan.candidates:
+        fields["candidates"] = list(job_plan.candidates)
+    if detection is not None:
+        fields["detected"] = [{"code": code, "share": share} for code, share in detection.shares]
+    return fields
+
+
+def detection_policy() -> DetectionPolicy:
+    """The deployment's language identification settings (``LANGUAGE_*``)."""
+    engine = load_engine_settings()
+    return DetectionPolicy(
+        uncertain_share=engine.language_uncertain_share,
+        mixed_share=engine.language_mixed_share,
+        min_run_ms=engine.language_min_run_ms,
+        min_confidence=engine.language_min_confidence,
+        island_ms=engine.language_island_ms,
+        island_confidence=engine.language_island_confidence,
+        max_languages=engine.max_languages,
     )
 
 

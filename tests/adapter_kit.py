@@ -8,7 +8,9 @@ every adapter in ``engines``; a third-party adapter can do the same):
 - **time bounds:** every time is a whole millisecond on the audio's timeline, inside the
   audio (a recogniser's segments inside their chunk), start before end, in order;
 - **one answer per input:** a recogniser yields exactly one item per chunk given, also
-  for a subset of chunks; an aligner returns as many segments as it got, in order;
+  for a subset of chunks; a language identifier answers once per chunk, with the
+  chunk's times, within the candidates; an aligner returns as many segments as it got,
+  in order;
 - **stops:** a recogniser that works in batches calls ``ctx.check()`` before each batch,
   and a stop request (``StageStopped``) ends it;
 - **no network:** any connection or name lookup while the stage runs fails the test;
@@ -38,6 +40,7 @@ from specivo_speech.stages.types import (
     AudioRef,
     Chunk,
     DiarizeOptions,
+    LanguageSpan,
     RecognizedChunk,
     RecognizeOptions,
     RecognizerCapabilities,
@@ -187,6 +190,33 @@ def check_recognizer_stops(adapter: object, audio: AudioRef, chunks: Sequence[Ch
     ctx = KitContext(scratch_dir=tmp, stop_after=0)
     with pytest.raises(StageStopped):
         list(adapter.recognize(audio, chunks, RecognizeOptions(), ctx=ctx))  # ty: ignore[missing-attribute]
+
+
+def run_identifier(
+    adapter: object,
+    audio: AudioRef,
+    chunks: Sequence[Chunk],
+    candidates: Sequence[str] | None,
+    ctx: KitContext,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> list[LanguageSpan]:
+    check_adapter(adapter)
+    caplog.set_level(logging.DEBUG)
+    with no_network(monkeypatch):
+        spans = adapter.identify(audio, chunks, candidates, ctx=ctx)  # ty: ignore[missing-attribute]
+    by_index = {c.index: c for c in chunks}
+    assert sorted(s.chunk_index for s in spans) == sorted(by_index), "one span per chunk given"
+    for span in spans:
+        assert isinstance(span, LanguageSpan)
+        chunk = by_index[span.chunk_index]
+        assert (span.start_ms, span.end_ms) == (chunk.start_ms, chunk.end_ms)
+        assert span.confidence is None or 0.0 <= span.confidence <= 1.0
+        named = [span.language, *(s.language for s in span.scores)]
+        assert not candidates or all(code in candidates for code in named), "answers only among the candidates"
+        assert all(0.0 <= s.confidence <= 1.0 for s in span.scores)
+    assert ctx.checks >= 1 or not chunks, "an identifier calls ctx.check() between chunks"
+    return list(spans)
 
 
 def run_aligner(

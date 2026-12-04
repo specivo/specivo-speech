@@ -5,9 +5,11 @@
    cut at the quietest point of its smoothed frame energy near each limit
    (``windowing.cut_points``, the method of the realtime path). Every piece but the last
    ends at such a forced cut.
-3. The pieces are joined, in time order, into chunks no longer than ``max_chunk_ms``. A
-   chunk boundary is always in a pause between two regions, or at a forced cut; a chunk
-   that ends at a forced cut has ``forced_cut`` set.
+3. The pieces are joined, in time order, into chunks no longer than ``max_chunk_ms``
+   (``join_ms`` when set: a recording whose language is detected per chunk is cut finer,
+   so a change of language falls between chunks more often). A chunk boundary is always
+   in a pause between two regions, or at a forced cut; a chunk that ends at a forced cut
+   has ``forced_cut`` set.
 
 Chunks never overlap and their indexes follow time. The silence between two chunks is
 not recognised. Recognisers batch the chunks by length (``engines.batching``); the
@@ -39,11 +41,13 @@ _CUT_MARGIN_MS = 10
 @dataclass(frozen=True)
 class ChunkPolicy:
     """How chunks are cut for one recogniser: its longest chunk, and the language the
-    chunks are routed to (None: the recogniser finds it)."""
+    chunks are routed to (None: detected later). ``join_ms``: pieces are joined only up
+    to this length (None: ``max_chunk_ms``); a longer piece is still one chunk."""
 
     max_chunk_ms: int
     language: str | None = None
     search_ms: int = DEFAULT_SEARCH_MS
+    join_ms: int | None = None
 
     def __post_init__(self) -> None:
         if self.max_chunk_ms < 1000:
@@ -66,7 +70,7 @@ def plan_chunks(
     pieces = [piece for start, end in spans for piece in _split_long(start, end, policy, read_span)]
     return tuple(
         Chunk(index=i, start_ms=p.start_ms, end_ms=p.end_ms, language=policy.language, forced_cut=p.forced_cut)
-        for i, p in enumerate(_joined(pieces, policy.max_chunk_ms))
+        for i, p in enumerate(_joined(pieces, min(policy.join_ms or policy.max_chunk_ms, policy.max_chunk_ms)))
     )
 
 
