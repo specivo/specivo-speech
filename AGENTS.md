@@ -22,6 +22,10 @@ Rules:
   else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
+- **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
+  `admin`) never reach beyond that tenant. Deployment-wide views (`/admin/status`) need
+  the `operator` scope, granted only by `keys create --operator` (never by `--scopes`,
+  never implied by `admin`).
 - **Command:** each `specivo-speech` subcommand has its own argparse parser; `--help`
   must not start a process or connect to the database.
 - **Store:** SQLAlchemy Core, no ORM. `store/tables.py` is the schema; only the
@@ -32,7 +36,11 @@ Rules:
   TenantContext, ...)` and filters every tenant table on `tenant_id`) or `@cross_tenant`
   (deliberate, e.g. authentication and the claim). The tenant guard (`store/guard.py`)
   checks every statement in tests: a tenant table without a `tenant_id = <context
-  tenant>` conjunct, an insert for another tenant, or raw SQL inside a repository fails.
+  tenant>` conjunct (also the extra FROM tables of an UPDATE or DELETE, and `tenants`
+  by its `id`), an insert for another tenant, an UPDATE that sets `tenant_id`, or raw
+  SQL inside a repository fails. `begin(tenant)` / `abegin(tenant)` bind the
+  transaction to one tenant: a `@tenant_scoped` call for another tenant inside it
+  raises, in production too, so a unit of work never mixes tenants.
   References between tenant tables are composite foreign keys `(tenant_id, x_id)`. Ids
   are UUID v7 from `core.ids.new_id()`; timestamps are `UTCDateTime` and SQL compares
   them with `store.types.utcnow()` / `utc_after()`. Keep repositories portable to
@@ -40,7 +48,11 @@ Rules:
   column that changes on every heartbeat (lease, heartbeat, `updated_at`, progress).
 - **Migrations:** Alembic, revisions in `store/alembic/versions/`, run by `specivo-speech
   migrate` (`--status`, `--to REV`) or at process start (`MIGRATE_ON_START`, advisory
-  lock; with it off, start-up refuses an old schema). Until the first release is
+  lock; with it off, start-up refuses an old schema and needs no DDL rights). A
+  multi-tenant deployment migrates as a separate step with the owner role and runs the
+  services with `MIGRATE_ON_START=false` and a role with data rights only. The baseline
+  is self-contained: frozen column types and every constraint named in full (`op.f`),
+  nothing imported from `store.types` or `store.tables`. Until the first release is
   published, the schema is one revision (`0001_baseline`), written by hand and edited in
   place together with `store/tables.py`; `tests/test_store_migrations.py` compares the
   catalog both produce. Recreate dev and test databases after a schema change (`make
@@ -65,7 +77,7 @@ make test-db-up               # test PostgreSQL on localhost:5455 (tmpfs, projec
 make test                     # the whole suite; ARGS="tests/test_x.py" for a part
 make test-db-down
 make dev-up / dev-down        # dev stack (project specivo-speech-dev); PROFILES="--profile realtime --profile daemon"
-make dev-key [NAME=..]        # a new admin key of tenant "dev" (created when missing); keys only via `specivo-speech keys`
+make dev-key [NAME=..]        # a new admin + operator key of tenant "dev" (created when missing); keys only via `specivo-speech keys`
 make complexity               # cognitive complexity of the whole package (complexipy)
 make complexity-diff          # structure check of this change against the base branch
 make trivy-fs                 # Trivy: lockfile, Dockerfile, secrets

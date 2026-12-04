@@ -5,8 +5,9 @@
 #   http://speech-api:8000 and http://speech-realtime:8000.
 # - Configuration: copy .env.example from the repository root to .env next to this file.
 # - PostgreSQL is an existing server, reached through the external network `db_net`;
-#   connection settings come from .env (see .env.example). A direct session connection,
-#   not a transaction pooler: the migration runner's advisory lock needs it.
+#   connection settings come from .env (see .env.example). A direct connection or a
+#   transaction pooler (PgBouncer in transaction mode) both work: the engines turn off
+#   psycopg's prepared statements, and the migration lock is held per transaction.
 # - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
 #   CPU weight, so the host's other services keep priority.
 # - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
