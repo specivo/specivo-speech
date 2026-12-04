@@ -117,12 +117,17 @@ class StoreJournal:
         return blob_keys.work(self._tenant, self.job.id, f"{stage}.json")
 
     def save_checkpoint(self, stage: str, data: bytes) -> None:
+        """Raises on a store error (the runner logs it and goes on)."""
         self.blobs.put_bytes(self._key(stage), data)
 
     def load_checkpoint(self, stage: str) -> bytes | None:
+        """None when there is none or the store cannot give it (the stage runs again)."""
         try:
             return self.blobs.read_bytes(self._key(stage))
         except BlobNotFound:
+            return None
+        except Exception as exc:
+            log.warning("Job %s: checkpoint of stage %s unreadable: %s", self.job.id, stage, str(exc).strip()[:200])
             return None
 
 

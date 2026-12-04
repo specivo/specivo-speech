@@ -17,6 +17,7 @@ from specivo_speech.blob.base import TenantBlobs
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue import claims
+from specivo_speech.stages.errors import StageStopped
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, job_events, jobs
 from specivo_speech.store.rows import FileRow, JobRow
@@ -24,8 +25,10 @@ from specivo_speech.store.rows import FileRow, JobRow
 log = logging.getLogger("daemon.job")
 
 
-class LostClaim(Exception):
-    """The job is no longer this worker's: handed to another worker, or deleted."""
+class LostClaim(StageStopped):
+    """The job is no longer this worker's: handed to another worker, or deleted. A
+    ``StageStopped``, so the stage runner passes it through untouched wherever a
+    journal write notices it (the daemon drops the job's result, records no failure)."""
 
 
 class HandedOver(Exception):  # noqa: N818 (an outcome, not an error)
