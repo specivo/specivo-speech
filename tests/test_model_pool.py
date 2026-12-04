@@ -195,8 +195,9 @@ def test_warm_models_are_pinned_and_must_fit(rig: Rig) -> None:
     assert p.loaded_ids() == ["rec-a", "diar", "vad"] and dict(p.stats.evictions) == {"rec-b": 1}
     with pytest.raises(ModelDoesNotFit):
         p.load("recognizer", "rec-c")
+    assert p.loaded_ids() == ["rec-a", "diar", "vad"], "a model that can never fit unloads nothing"
     rig.tick(100)
-    assert p.unload_idle(10) == ["rec-b"], "warm models stay through idle unload"
+    assert p.unload_idle(10) == ["diar"], "warm models stay through idle unload"
     with pytest.raises(ModelDoesNotFit, match="WARM_MODELS"):
         rig.pool(host_mb=3500, warm=("rec-a", "rec-c")).load_warm()
 

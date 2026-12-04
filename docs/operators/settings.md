@@ -99,6 +99,8 @@ recovery.
 | `WORKER_ROWS_KEEP_DAYS` | `7` | Rows of workers not seen this long are deleted |
 | `QUEUE_LISTEN` | `true` | Wake on PostgreSQL notifications. Set `false` behind a transaction pooler |
 | `QUEUE_POLL_SECS` | `5` | Polling interval, used in any case as a fallback |
+| `CLAIM_AFFINITY_MAX_SKIP_SECS` | `120` | Added in 0.2.0. Affinity: within the best priority, an inference worker takes a job whose models it has loaded before an older one that needs others, but never once the pool's oldest claimable job has waited this long. `0` turns affinity off |
+| `CLAIM_AFFINITY_WINDOW` | `32` | Added in 0.2.0. How many of the best claimable jobs an affinity claim looks at, 1 to 1000 |
 | `RETRY_BACKOFF_SECS` | `60` | Wait before retrying a failed attempt, doubled per earlier failure |
 | `RETRY_BACKOFF_MAX_SECS` | `1800` | Longest wait |
 | `RETRY_BACKOFF_JITTER` | `0.2` | A random share (0 to 1) taken off each wait |
@@ -140,7 +142,11 @@ default of `--device`. See [Models](models.md).
 | `DEVICE` | `cuda` (daemon), `cpu` (realtime) | `cpu`, `cuda` or `mps`. The `cpu` and `cuda` images set it to their own device |
 | `COMPUTE_TYPE` | `float16` (`int8` in the `cpu` image) | Daemon only. Quantization of CTranslate2 models. The realtime worker always uses `int8` |
 | `DIARIZE_DEVICE` | empty | Daemon only. Run diarization on another device. Empty means `DEVICE` |
-| `MODEL_IDLE_UNLOAD_SECS` | `0` | Daemon only. Unload models after this long without work. `0` keeps them loaded |
+| `WORKER_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. Memory in MB the loaded models on the CPU or Apple MPS may take, counted by each model's catalogue `memory_mb`. `0` means 75 % of the container's memory limit, or of the machine's memory when there is none. See [Memory budget and warm models](models.md#memory-budget-and-warm-models) |
+| `WORKER_GPU_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. The same for models on a CUDA card. `0` means 90 % of the card's memory |
+| `WARM_MODELS` | empty | Daemon only. Added in 0.2.0. Catalogue ids, comma-separated, loaded at start and never unloaded. One that is unknown, not installed or larger than the budget stops the daemon at start (exit code 2) |
+| `ALIGNERS_KEPT` | `2` | Daemon only. Added in 0.2.0. Aligners (one per language) kept loaded at most, 1 to 16. Loading one more unloads another aligner first |
+| `MODEL_IDLE_UNLOAD_SECS` | `0` | Daemon only. Unload each model not used for this long; warm models stay. `0` keeps them loaded. Changed in 0.2.0: counted per model, no longer from the worker's last job |
 | `WHISPER_THREADS` | `8` | CPU threads of faster-whisper |
 | `WHISPER_BATCH_SIZE` | `16` | Chunks Whisper decodes at once. This is the memory peak: lower it when memory runs out |
 | `TORCH_NUM_THREADS` | empty | Torch threads. Empty or `0` leaves the library's default |

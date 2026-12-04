@@ -389,7 +389,8 @@ class ModelPool:
     def _make_room(self, slot: _Slot) -> None:
         """Unload models until ``slot`` fits: aligners past ``aligners_kept`` first, then
         whatever the budget needs. Raises ``ModelDoesNotFit`` when unloading every model
-        that may go is not enough."""
+        that may go is not enough; then nothing is unloaded."""
+        self._check_room(slot)
         evicted = False
         if slot.kind == "aligner":
             while self._count_loaded("aligner") >= max(self.aligners_kept, 1):
@@ -410,6 +411,21 @@ class ModelPool:
             evicted = True
         if evicted:
             memory.trim_process_memory()
+
+    def _check_room(self, slot: _Slot) -> None:
+        """Raise ``ModelDoesNotFit`` when ``slot`` would not fit even with every model that
+        may go unloaded, before anything is unloaded for it."""
+        budget = self._budget(slot.domain)
+        if budget is None:
+            return
+        staying = sum(
+            s.need_mb for s in self._slots.values() if s.loaded and s.domain == slot.domain and (s.pinned or s is slot)
+        )
+        if staying + slot.need_mb > budget:
+            raise ModelDoesNotFit(
+                f"{slot.entry.id} needs {slot.need_mb} MB; the {slot.domain} budget is {budget} MB "
+                f"and {staying} MB are held by models that stay"
+            )
 
     def _count_loaded(self, kind: str) -> int:
         return sum(1 for s in self._slots.values() if s.loaded and s.kind == kind)
