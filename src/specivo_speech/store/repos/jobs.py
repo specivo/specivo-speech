@@ -32,6 +32,7 @@ from typing import Any
 from sqlalchemy import Connection, Select, case, func, insert, literal_column, select, update
 from sqlalchemy import delete as sql_delete
 
+from specivo_speech.core import pools
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.notify import wake
 from specivo_speech.store.repos._rows import RowLock, all_rows, changed, locked, one, one_or_none
@@ -50,7 +51,7 @@ class NewJob:
     input_file_id: uuid.UUID | None = None
     key_id: uuid.UUID | None = None
     type: str = "transcription"
-    pool: str = "inference"
+    pool: str = pools.MEDIA
     priority: int = 5
     primary_model_id: str | None = None
     max_attempts: int = 3
@@ -426,11 +427,18 @@ def hand_over(
 ) -> HandBack | None:
     """The worker finished its stage; the next one belongs to ``pool``: the job is
     ``queued`` there at once (``cancelled`` instead when a cancel was requested).
-    Nothing is counted: no attempt, no hand-back. None when the job is no longer ours."""
+    Counts a hand-over, no attempt and no hand-back. None when the job is no longer ours."""
     stmt = (
         update(jobs)
         .where(*_mine(tenant, job_id, worker_id))
-        .values(pool=pool, stage=None, updated_at=utcnow(), **_RELEASED, **_REQUEUE_OR_CANCEL)
+        .values(
+            pool=pool,
+            stage=None,
+            handovers=jobs.c.handovers + 1,
+            updated_at=utcnow(),
+            **_RELEASED,
+            **_REQUEUE_OR_CANCEL,
+        )
         .returning(jobs.c.status, jobs.c.pool)
     )
     row = conn.execute(stmt).first()

@@ -111,6 +111,7 @@ class JobRow:
     lease_expires_at: datetime | None
     handbacks: int
     lease_losses: int
+    handovers: int
     cancel_requested: bool
     result: dict[str, Any] | None
     error: dict[str, Any] | None

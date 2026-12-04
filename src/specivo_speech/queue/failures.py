@@ -47,24 +47,29 @@ def is_retryable(exc: BaseException) -> bool:
 
 
 def _known_failures() -> list[tuple[type[BaseException], str, str]]:
-    from specivo_speech.core.errors import SourceMissing, UnsupportedInput
+    from specivo_speech.core.errors import HandOverLimit, SourceMissing, UnsupportedInput
     from specivo_speech.registry import model_registry as reg
 
     return [
         (SourceMissing, "source_missing", "The uploaded media is no longer available."),
+        (HandOverLimit, "handover_limit", "The job moved between workers too often."),
         (UnsupportedInput, "unsupported_input", "The uploaded file could not be read as audio or video."),
         (reg.ComboError, "invalid_request", "The requested model, language or diarization is not supported."),
     ]
 
 
-def client_error(exc: BaseException) -> dict[str, object]:
-    """The error recorded on a failed job: ``code``, ``message`` and ``retryable``."""
-    from specivo_speech.core.errors import MEDIA_REFUSALS, MediaRefused
+def client_error(exc: BaseException, pool: str | None = None) -> dict[str, object]:
+    """The error recorded on a failed job: ``code``, ``message`` and ``retryable``. An
+    unknown failure in the media pool is ``media_failed``, elsewhere
+    ``transcription_failed``."""
+    from specivo_speech.core import pools
+    from specivo_speech.core.errors import MEDIA_FAILED, MEDIA_REFUSALS, MediaRefused
 
     if isinstance(exc, MediaRefused):
         return {"code": exc.code, "message": MEDIA_REFUSALS[exc.code], "retryable": False}
     found = [(code, message) for cls, code, message in _known_failures() if isinstance(exc, cls)]
-    code, message = found[0] if found else GENERIC_FAILURE
+    generic = MEDIA_FAILED if pool == pools.MEDIA else GENERIC_FAILURE
+    code, message = found[0] if found else generic
     return {"code": code, "message": message, "retryable": is_retryable(exc)}
 
 
@@ -94,7 +99,7 @@ def record_failure(
 ) -> jobs.FailureOutcome | None:
     """Record a failed attempt of ``job``; None when the job is no longer ours."""
     tenant = TenantContext(job.tenant_id)
-    details = client_error(exc)
+    details = client_error(exc, job.pool)
     failure = jobs.Failure(error=details, retryable=bool(details["retryable"]), backoff=config.backoff_for)
     with begin(tenant) as conn:
         outcome = jobs.record_failure(conn, tenant, job.id, worker_id=worker_id, failure=failure)

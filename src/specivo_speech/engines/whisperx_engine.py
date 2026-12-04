@@ -69,4 +69,5 @@ class WhisperXEngine(Engine):
             diarize_pipeline=pipeline,
             language=language,
             device=self._device,
+            recognition_only=True,  # the daemon: prepared audio only, never ffmpeg
         )

@@ -1,9 +1,9 @@
 """The recognition part of a transcription job, for a worker of the ``inference`` pool.
 
 The job reads the ``recognition`` audio a media worker made from its input
-(``workers.media_job``); when there is none (the job was queued here directly, or the
-copy was deleted meanwhile) it hands the job over to the ``media`` pool first. The
-engines only ever read that audio, never the upload itself.
+(``workers.media_job``), or the input itself when that is recognition audio; when there
+is none (the copy was deleted meanwhile) it hands the job over to the ``media`` pool
+first. The engines only ever read that audio, never the upload itself.
 
 The job's request (``{"transcription": {...}}``) carries everything decided at
 submission (model, language, word timings, diarization, retention); the worker reads no
@@ -37,10 +37,10 @@ from sqlalchemy import Connection
 
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
+from specivo_speech.core import pools
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.queue import claims
 from specivo_speech.registry import model_registry as reg
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, outbox, transcripts, usage
@@ -49,13 +49,12 @@ from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.transcript import v1
 from specivo_speech.transcript.assemble import Run, assemble, ms
-from specivo_speech.workers.steps import HandedOver, LostClaim, input_file, remove_quietly, set_stage
+from specivo_speech.workers.steps import LostClaim, hand_over, input_file, remove_quietly, set_stage
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.job")
 
 TRANSCRIPT_FORMAT_VERSION = v1.VERSION
-MEDIA_POOL = "media"
 
 __all__ = ["LostClaim", "Settings", "plan_for", "process"]
 
@@ -190,7 +189,8 @@ def _finish(
 
 def _release_source(blobs: TenantBlobs, job: JobRow, file: FileRow) -> None:
     """After success: drop the uploaded content, and its recognition audio, when the
-    request's retention says so.
+    request's retention says so, and no other queued or running job reads the file (the
+    last of them releases it, when its own retention says so).
 
     The job has succeeded (committed) already: a failure here is logged, never reported
     as the job's failure.
@@ -200,6 +200,11 @@ def _release_source(blobs: TenantBlobs, job: JobRow, file: FileRow) -> None:
     tenant = blobs.tenant
     try:
         with begin(tenant) as conn:
+            # FOR UPDATE: waits for a job being created from the file, so the check sees it.
+            files.get(conn, tenant, file.id, lock="update")
+            if jobs.reads_file(conn, tenant, file.id):
+                log.info("Job %s succeeded; its source stays for the other jobs that read it", job.id)
+                return
             files.mark_deleted(conn, tenant, file.id)
             keys = [file.blob_key or "", *files.delete_copies(conn, tenant, file.id)]
         for key in keys:
@@ -216,7 +221,7 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
     blobs = store.for_tenant(tenant)
     with begin(tenant) as conn:
         file = input_file(conn, tenant, job)
-        audio = files.recognition_copy(conn, tenant, file.id)
+        audio = file if file.role == "recognition" else files.recognition_copy(conn, tenant, file.id)
     if audio is None:
         _to_media(job, worker_id)
     with _source(blobs, audio, stop) as source:
@@ -250,10 +255,9 @@ def _to_media(job: JobRow, worker_id: uuid.UUID) -> NoReturn:
     """No recognition audio: the job goes to the media pool to be prepared first."""
     tenant = TenantContext(job.tenant_id)
     with begin(tenant) as conn:
-        if not claims.hand_over(job, worker_id, MEDIA_POOL, conn):
-            raise LostClaim(str(job.id))
-    log.info("Job %s has no recognition audio yet; handed over to the media pool", job.id)
-    raise HandedOver(MEDIA_POOL)
+        outcome = hand_over(conn, job, worker_id, pools.MEDIA)
+    log.info("Job %s has no recognition audio (any more); it goes back to the media pool", job.id)
+    raise outcome
 
 
 def _duration_secs(audio: FileRow) -> float | None:

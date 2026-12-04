@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import stat
+import time
 import uuid
 from pathlib import Path
+
+import pytest
 
 from specivo_speech.blob import scratch
 from specivo_speech.core.ids import new_id
@@ -34,6 +39,30 @@ def test_directories_of_workers_that_no_longer_run_are_removed(tmp_path: Path) -
     assert other.exists() and upper.exists()
 
 
+def test_a_recent_directory_is_left_alone(tmp_path: Path) -> None:
+    """A worker registered a moment ago may not be in the live list yet."""
+    fresh, old = new_id(), new_id()
+    for worker in (fresh, old):
+        scratch.worker_dir(tmp_path, worker)
+    past = time.time() - 600
+    os.utime(tmp_path / str(old), (past, past))
+    assert scratch.remove_stale(tmp_path, set(), min_age_secs=300) == 1
+    assert (tmp_path / str(fresh)).exists() and not (tmp_path / str(old)).exists()
+
+
+def test_a_directory_removed_meanwhile_is_no_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gone = new_id()
+    scratch.worker_dir(tmp_path, gone)
+    real_rmtree = shutil.rmtree  # the module object is shared: keep the real function
+
+    def raced(target: str, onexc=None) -> None:
+        real_rmtree(target)  # another daemon was first
+        raise FileNotFoundError(target)
+
+    monkeypatch.setattr(scratch.shutil, "rmtree", raced)
+    assert scratch.remove_stale(tmp_path, set()) == 0
+
+
 def test_a_missing_base_is_nothing_to_remove(tmp_path: Path) -> None:
     assert scratch.remove_stale(tmp_path / "missing", set()) == 0
 
@@ -56,6 +85,9 @@ def test_the_daemon_cleans_up_and_uses_its_own_directory(db, tmp_path: Path) -> 
     scratch.worker_dir(tmp_path, unknown)
     me = new_id()
     settings = DaemonSettings(SCRATCH_DIR=str(tmp_path))
+    old = time.time() - 3600  # untouched for longer than a lease
+    for entry in tmp_path.iterdir():
+        os.utime(entry, (old, old))
     mine = _scratch_dir(settings, QueueConfig(), me)
     assert mine == str(tmp_path / str(me))
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted([str(running), str(me)])

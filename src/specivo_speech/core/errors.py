@@ -17,7 +17,11 @@ class SourceMissing(PermanentFileError):
 
 
 class UnsupportedInput(PermanentFileError):
-    """ffmpeg could not read the uploaded file."""
+    """The uploaded file (or its recognition audio) could not be read."""
+
+
+class HandOverLimit(PermanentFileError):
+    """The job moved between worker pools too often (``core.pools.MAX_HANDOVERS``)."""
 
 
 # Why the media worker refused an input or its own output: the job's error code and the
@@ -31,15 +35,20 @@ MEDIA_REFUSALS: dict[str, str] = {
     "file_too_large": "The file is larger than this deployment processes.",
     "media_limit_exceeded": "Reading the file took more time or resources than allowed.",
     "media_check_failed": "The converted audio did not pass its checks (the file may be truncated).",
+    # Not a refusal: the media stage failed (a tool killed twice, or no attempt left).
+    "media_failed": "Preparing the media failed.",
 }
+MEDIA_FAILED = ("media_failed", MEDIA_REFUSALS["media_failed"])
 
 
 class MediaRefused(PermanentFileError):
     """The media worker refused the file: ``code`` is one of ``MEDIA_REFUSALS``."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", *, crashed: bool = False) -> None:
         if code not in MEDIA_REFUSALS:
             raise ValueError(f"unknown media refusal code: {code}")
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code = code
         self.detail = detail
+        # The tool died of a signal on the file (a decoder bug the file may exploit).
+        self.crashed = crashed

@@ -129,7 +129,9 @@ def _submit(tenant: Tenant, blobs: BlobStore, request: dict | None = None, max_a
         job = jobs.create(
             conn,
             tenant.context,
-            jobs.NewJob(id=new_id(), request=request or req, input_file_id=file_id, max_attempts=max_attempts),
+            jobs.NewJob(
+                id=new_id(), request=request or req, input_file_id=file_id, max_attempts=max_attempts, pool="inference"
+            ),
         )
     return job.id
 

@@ -180,6 +180,16 @@ files = Table(
         postgresql_where=text("derived_from_id IS NOT NULL"),
         sqlite_where=text("derived_from_id IS NOT NULL"),
     ),
+    # One live recognition copy per file: two jobs preparing the same file at once
+    # cannot both store one.
+    Index(
+        "uq_files_recognition_copy",
+        "tenant_id",
+        "derived_from_id",
+        unique=True,
+        postgresql_where=text("role = 'recognition' AND status <> 'deleted'"),
+        sqlite_where=text("role = 'recognition' AND status <> 'deleted'"),
+    ),
     # The list filter ?client_ref=, newest first.
     Index(
         "ix_files_tenant_id_client_ref_id",
@@ -203,7 +213,7 @@ jobs = Table(
     Column("stage", Text, nullable=True),
     # The worker pool that runs the job (inference, media, ...); workers claim only
     # their configured pools.
-    Column("pool", Text, nullable=False, server_default=text("'inference'")),
+    Column("pool", Text, nullable=False, server_default=text("'media'")),
     Column("priority", SmallInteger, nullable=False, server_default=text("5")),
     Column("request", JSONType, nullable=False),
     Column("plan", JSONType, nullable=True),
@@ -220,6 +230,8 @@ jobs = Table(
     Column("lease_expires_at", UTCDateTime(), nullable=True),
     Column("handbacks", Integer, nullable=False, server_default=text("0")),
     Column("lease_losses", Integer, nullable=False, server_default=text("0")),
+    # Moves to another pool (prepare in media, then recognition in inference, ...).
+    Column("handovers", Integer, nullable=False, server_default=text("0")),
     Column("cancel_requested", Boolean, nullable=False, server_default=text("false")),
     Column("result", JSONType, nullable=True),
     Column("error", JSONType, nullable=True),
@@ -252,7 +264,7 @@ jobs = Table(
     CheckConstraint("attempts >= 0 AND max_attempts >= 1 AND attempts <= max_attempts", name="attempts"),
     CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name="client_ref_length"),
     CheckConstraint("length(pool) BETWEEN 1 AND 40", name="pool_length"),
-    CheckConstraint("handbacks >= 0 AND lease_losses >= 0", name="counters"),
+    CheckConstraint("handbacks >= 0 AND lease_losses >= 0 AND handovers >= 0", name="counters"),
     # Running jobs per tenant (the claim's per-tenant limit) and the lease sweep.
     Index(
         "ix_jobs_running",

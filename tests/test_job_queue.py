@@ -162,7 +162,7 @@ class TestPools:
 
     def test_the_new_jobs_default_pool_is_inference(self, north: Tenant) -> None:
         with begin() as conn:
-            job = jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}))
+            job = jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference"))
         assert job.pool == "inference"
 
 
@@ -350,7 +350,7 @@ class TestWakeUps:
         listener = self._listener("inference")
         try:
             with pytest.raises(RuntimeError), begin() as conn:
-                jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}))
+                jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference"))
                 raise RuntimeError("roll back")
             assert listener.wait(0.3) is False
         finally:

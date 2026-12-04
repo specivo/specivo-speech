@@ -241,12 +241,14 @@ def _temp_wav(stem: str) -> Path:
     return Path(name)
 
 
-def load_audio_16k(filepath: Path) -> object:
+def load_audio_16k(filepath: Path, recognition_only: bool = False) -> object:
     """16 kHz mono float32 samples of ``filepath``.
 
     The batch daemon's input is the recognition audio the media worker prepared (FLAC,
-    16 kHz, mono), read here with libsndfile. Any other file (the standalone command on
-    a local recording) goes through WhisperX's own loader.
+    16 kHz, mono), read here with libsndfile; with ``recognition_only`` (the daemon)
+    anything else is ``UnsupportedInput``, so the daemon never starts ffmpeg. Without it
+    (the standalone command on a local recording) other files go through WhisperX's
+    own loader, which runs ffmpeg.
     """
     import soundfile as sf
 
@@ -257,6 +259,10 @@ def load_audio_16k(filepath: Path) -> object:
     if info is not None and info.samplerate == 16000 and info.channels == 1:
         audio, _rate = sf.read(str(filepath), dtype="float32")
         return audio
+    if recognition_only:
+        from specivo_speech.core.errors import UnsupportedInput
+
+        raise UnsupportedInput("the input is not 16 kHz mono recognition audio")
     import whisperx
 
     return whisperx.load_audio(str(filepath), sr=16000)
@@ -396,8 +402,10 @@ def transcribe_file_raw(
     diarize_pipeline: object | None,
     language: str,
     device: str = "cpu",
+    recognition_only: bool = False,
 ) -> dict:
     """Run transcription pipeline on a single file, returning raw whisperx data.
+    ``recognition_only``: the file must be 16 kHz mono (``load_audio_16k``).
 
     Returns dict with keys:
         result: whisperx result dict (segments, words, etc.)
@@ -415,7 +423,7 @@ def transcribe_file_raw(
     tmp_wav_path: Path | None = None
     try:
         _print(f"{YELLOW}    [1/4] Loading audio...{NC}")
-        audio = load_audio_16k(filepath)
+        audio = load_audio_16k(filepath, recognition_only)
 
         # Save a temp WAV for diarization (it needs a file path)
         if diarize_pipeline is not None:

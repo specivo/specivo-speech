@@ -4132,6 +4132,8 @@
               "file_too_large",
               "media_limit_exceeded",
               "media_check_failed",
+              "media_failed",
+              "handover_limit",
               "invalid_request",
               "transcription_failed",
               "worker_crashed"
@@ -4195,7 +4197,10 @@
               "lease_lost",
               "retried",
               "cancel_requested",
-              "cancelled"
+              "cancelled",
+              "preparing",
+              "prepared",
+              "handed_over"
             ]
           },
           "data": {

@@ -6,11 +6,25 @@ job's own, probes it, converts it with the ``recognition`` preset and checks the
 output (``media.prepare``), stores the audio as a derived file of the input (role
 ``recognition``, under the tenant's keys) and the probe on the input's row, and hands
 the job over to the ``inference`` pool, all in one transaction. A media worker never
-loads a model; an inference worker never starts ffmpeg.
+loads a model; an inference worker never starts ffmpeg. The tools see only the job's
+scratch directory (``media.launcher``): this worker copies the input in and the
+output out.
 
-A refusal (no audio, a playlist, too long, unreadable, ...) fails the job at once with
-its fixed code and leaves nothing behind. A stop request (lost lease, cancel, shutdown)
-kills the running tool and stops the job at once.
+Outcomes:
+
+- a refusal (no audio, a playlist, too long, unreadable, ...) fails the job at once
+  with its fixed code and leaves nothing behind; a tool that crashed on the file is
+  logged as a warning with the file's checksum (a decoder bug the file may exploit);
+- a tool killed from outside (the out-of-memory killer) is retried once, then the job
+  fails with ``media_failed``;
+- a stop request (lost lease, cancel, shutdown) kills the running tool and stops the
+  job at once;
+- the input already has recognition audio (another job made it, or the input is
+  recognition audio itself): the job is handed over without any work; when another
+  job stored its copy while this one was converting, this job uses that copy and
+  removes its own (one live copy per file: ``uq_files_recognition_copy``);
+- the input was deleted meanwhile: ``source_missing``, and the converted audio is not
+  kept (the input is locked ``FOR SHARE`` while the copy is recorded).
 """
 
 from __future__ import annotations
@@ -21,41 +35,64 @@ import tempfile
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+
+from sqlalchemy.exc import IntegrityError
 
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore, StoredBlob, TenantBlobs
+from specivo_speech.core import pools
 from specivo_speech.core.errors import MediaRefused, SourceMissing
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import Prepared, prepare_recognition
-from specivo_speech.media.runner import ToolStopped
-from specivo_speech.queue import claims
+from specivo_speech.media.presets import RECOGNITION
+from specivo_speech.media.runner import ToolFailed, ToolStopped
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events
 from specivo_speech.store.rows import FileRow, JobRow
-from specivo_speech.workers.steps import HandedOver, LostClaim, input_file, remove_quietly, set_stage
+from specivo_speech.workers.steps import HandedOver, hand_over, input_file, remove_quietly, set_stage
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.media")
 
-MEDIA_POOL = "media"
-INFERENCE_POOL = "inference"
 PREPARING = "preparing"
 
 _COPY_CHUNK = 1024 * 1024
+# Room the scratch directory keeps free besides the input and the output.
+_SCRATCH_SLACK_BYTES = 64 * 1024 * 1024
+
+
+class ScratchFull(RuntimeError):
+    """Not enough room in the scratch directory for this file now (retried later)."""
 
 
 @contextmanager
 def job_scratch(base: Path | None, job_id: uuid.UUID) -> Generator[Path]:
     """A directory of the job's own inside the daemon's scratch directory (mode 0700),
-    removed with everything in it on every way out."""
+    removed with everything in it on every way out. The base is created when missing
+    (a stale-directory sweep of another daemon may have removed it)."""
+    if base is not None:
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory = Path(tempfile.mkdtemp(prefix=f"job-{job_id}-", dir=base))
     try:
         yield directory.resolve()
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+
+
+def _room_needed(size: int, policy: MediaPolicy) -> int:
+    """The input, the largest recognition audio its size can hold, and some slack."""
+    longest = min(policy.max_duration_secs, size / (policy.min_bitrate_kbps * 125))
+    return size + RECOGNITION.max_output_bytes(longest + 1) + _SCRATCH_SLACK_BYTES
+
+
+def _check_room(work: Path, size: int, policy: MediaPolicy) -> None:
+    free = shutil.disk_usage(work).free
+    if free < _room_needed(size, policy):
+        raise ScratchFull(f"scratch has {free} bytes free, the file needs {_room_needed(size, policy)}")
 
 
 def _copy_in(blobs: TenantBlobs, file: FileRow, target: Path, max_bytes: int, stop: StopSignal) -> None:
@@ -73,41 +110,103 @@ def _copy_in(blobs: TenantBlobs, file: FileRow, target: Path, max_bytes: int, st
         raise SourceMissing(f"source content is missing for file {file.id}") from exc
 
 
-def _store(blobs: TenantBlobs, prepared: Prepared) -> tuple[uuid.UUID, str, StoredBlob]:
+@dataclass(frozen=True)
+class _Stored:
+    file_id: uuid.UUID
+    key: str
+    blob: StoredBlob
+
+
+def _store(blobs: TenantBlobs, prepared: Prepared) -> _Stored:
     file_id = new_id()
     key = blob_keys.file_content(blobs.tenant, file_id)
     with prepared.path.open("rb") as content:
         stored = blobs.put(key, content)
-    return file_id, key, stored
+    return _Stored(file_id, key, stored)
 
 
-def _record(
-    job: JobRow, worker_id: uuid.UUID, source: FileRow, prepared: Prepared, stored_as: tuple[uuid.UUID, str, StoredBlob]
-) -> None:
+def _record(job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: _Stored) -> tuple[HandedOver, bool]:
     """One transaction: the probe on the input, the derived file, the event, and the
-    hand-over to the inference pool (rolled back when the job is no longer ours)."""
-    file_id, key, stored = stored_as
+    hand-over to the inference pool; the outcome, and whether an existing copy was used.
+    The input is locked against a delete (``FOR SHARE``) and must still be ``ready``.
+    When another job stored the file's recognition audio meanwhile, that copy is used
+    and ``stored`` is not recorded (the caller removes it). Rolled back when the job is
+    no longer ours; ``IntegrityError`` when another job's copy is not committed yet."""
     tenant = TenantContext(job.tenant_id)
     with begin(tenant) as conn:
+        source = files.get(conn, tenant, job.input_file_id, lock="share") if job.input_file_id else None
+        if source is None or source.status != "ready":
+            raise SourceMissing("the job's input file was deleted while it was prepared")
         files.set_media(conn, tenant, source.id, prepared.source.to_json())
-        files.create_derived(
+        existing = files.recognition_copy(conn, tenant, source.id)
+        if existing is None:
+            files.create_derived(
+                conn,
+                tenant,
+                files.NewDerivedFile(
+                    id=stored.file_id,
+                    derived_from_id=source.id,
+                    role="recognition",
+                    blob_key=stored.key,
+                    size=stored.blob.size,
+                    sha256=stored.blob.sha256,
+                    media=prepared.output.to_json(),
+                    expires_at=source.expires_at,
+                ),
+            )
+        copy_id = stored.file_id if existing is None else existing.id
+        job_events.add(
             conn,
             tenant,
-            files.NewDerivedFile(
-                id=file_id,
-                derived_from_id=source.id,
-                role="recognition",
-                blob_key=key,
-                size=stored.size,
-                sha256=stored.sha256,
-                media=prepared.output.to_json(),
-            ),
+            job.id,
+            "prepared",
+            {"file_id": str(copy_id), "duration_ms": prepared.output.duration_ms},
         )
-        job_events.add(
-            conn, tenant, job.id, "prepared", {"file_id": str(file_id), "duration_ms": prepared.output.duration_ms}
-        )
-        if not claims.hand_over(job, worker_id, INFERENCE_POOL, conn):
-            raise LostClaim(str(job.id))
+        return hand_over(conn, job, worker_id, pools.INFERENCE), existing is not None
+
+
+def _record_once_more(
+    job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: _Stored
+) -> tuple[HandedOver, bool]:
+    """``_record``; when another job's copy was committed while this one waited on the
+    unique index (``IntegrityError``), once more, which then uses that copy."""
+    try:
+        return _record(job, worker_id, prepared, stored)
+    except IntegrityError:
+        return _record(job, worker_id, prepared, stored)
+
+
+def _already_prepared(job: JobRow, worker_id: uuid.UUID, source: FileRow) -> HandedOver | None:
+    """The job's input has recognition audio already: hand the job over as it is."""
+    tenant = TenantContext(job.tenant_id)
+    with begin(tenant) as conn:
+        if source.role != "recognition" and files.recognition_copy(conn, tenant, source.id) is None:
+            return None
+        return hand_over(conn, job, worker_id, pools.INFERENCE)
+
+
+def _prepare(job: JobRow, source: FileRow, work: Path, policy: MediaPolicy, stop: StopSignal) -> Prepared:
+    """Run the tools; a refusal of a crashed tool is logged, a killed one retried once."""
+    try:
+        return prepare_recognition(work / "input", work, policy, stop.is_set)
+    except ToolStopped:
+        stop.check()
+        raise
+    except MediaRefused as exc:
+        if exc.crashed:
+            log.warning(
+                "Job %s (tenant %s): a media tool crashed on file %s (sha256 %s): %s",
+                job.id,
+                job.tenant_id,
+                source.id,
+                source.sha256,
+                exc.detail,
+            )
+        raise
+    except ToolFailed as exc:  # ``signal``: killed from outside
+        if job.attempts >= 1:
+            raise MediaRefused("media_failed", "a tool was killed again") from exc
+        raise
 
 
 def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPolicy, stop: StopSignal) -> None:
@@ -118,24 +217,25 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     blobs = store.for_tenant(tenant)
     with begin(tenant) as conn:
         source = input_file(conn, tenant, job)
+    if (done := _already_prepared(job, worker_id, source)) is not None:
+        raise done
     if (source.bytes or 0) > policy.max_input_bytes:
         raise MediaRefused("file_too_large")
     stop.check()
     set_stage(tenant, job, worker_id, PREPARING, {"file_id": str(source.id)})
     with job_scratch(store.scratch_dir, job.id) as work:
+        _check_room(work, source.bytes or 0, policy)
         _copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
-        try:
-            prepared = prepare_recognition(work / "input", work, policy, stop.is_set)
-        except ToolStopped:
-            stop.check()
-            raise
+        prepared = _prepare(job, source, work, policy, stop)
         stop.check()
-        stored_as = _store(blobs, prepared)
+        stored = _store(blobs, prepared)
         try:
-            _record(job, worker_id, source, prepared, stored_as)
+            outcome, reused = _record_once_more(job, worker_id, prepared, stored)
         except BaseException as exc:
             if not commit_outcome_unknown(exc):
-                remove_quietly(blobs, stored_as[1])
+                remove_quietly(blobs, stored.key)
             raise
+        if reused:
+            remove_quietly(blobs, stored.key)  # another job's copy holds the same audio
     log.info("Job %s prepared (%s ms of audio)", job.id, prepared.output.duration_ms)
-    raise HandedOver(INFERENCE_POOL)
+    raise outcome

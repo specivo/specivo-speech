@@ -276,3 +276,35 @@ def test_long_audio_goes_through_the_length_sorted_path(engine, longform_interna
 
     assert loaded["model"].calls == []
     assert raw["result"]["segments"]
+
+
+def test_the_package_loads_audio_without_ffmpeg(monkeypatch, tmp_path):
+    """Every module of the real package that loads audio gets the soundfile loader: an
+    inference worker never starts ffmpeg."""
+    pytest.importorskip("torch")
+    gigaam = pytest.importorskip("gigaam")
+    import importlib
+
+    import numpy as np
+    import soundfile
+
+    from specivo_speech.core.errors import UnsupportedInput
+
+    for name in ge._LOADER_USERS:
+        module = importlib.import_module(name)
+        if hasattr(module, "load_audio"):
+            monkeypatch.setattr(module, "load_audio", module.load_audio)  # restored afterwards
+    ge._install_loader()
+    for name in ("gigaam.model", "gigaam.vad_utils", "gigaam.utils", "gigaam.preprocess"):
+        assert importlib.import_module(name).load_audio is ge.load_recognition_audio, name
+    assert gigaam.load_audio is ge.load_recognition_audio
+
+    good, bad = tmp_path / "good.flac", tmp_path / "bad.flac"
+    soundfile.write(good, np.zeros(1600, dtype=np.float32), 16000)
+    soundfile.write(bad, np.zeros(4410, dtype=np.float32), 44100)
+    assert tuple(ge.load_recognition_audio(str(good)).shape) == (1600,)
+    with pytest.raises(UnsupportedInput):
+        ge.load_recognition_audio(str(bad))
+    (tmp_path / "junk.flac").write_bytes(b"not audio")
+    with pytest.raises(UnsupportedInput):
+        ge.load_recognition_audio(str(tmp_path / "junk.flac"))

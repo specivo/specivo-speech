@@ -11,6 +11,7 @@ from sqlalchemy import Connection
 from specivo_speech.blob.base import TenantBlobs
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.queue import claims
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, job_events, jobs
 from specivo_speech.store.rows import FileRow, JobRow
@@ -23,11 +24,23 @@ class LostClaim(Exception):
 
 
 class HandedOver(Exception):  # noqa: N818 (an outcome, not an error)
-    """The job's stage is done and the job waits in another pool for its next one."""
+    """The job's stage is done and the job waits in another pool for its next one
+    (``status`` ``queued``), or it ended there because a cancel was requested
+    (``cancelled``)."""
 
-    def __init__(self, pool: str) -> None:
+    def __init__(self, pool: str, status: str = "queued") -> None:
         super().__init__(pool)
         self.pool = pool
+        self.status = status
+
+
+def hand_over(conn: Connection, job: JobRow, worker_id: uuid.UUID, pool: str) -> HandedOver:
+    """Move the job to ``pool`` inside the caller's transaction; the outcome to raise
+    once it is committed. ``LostClaim`` when the job is no longer ours."""
+    status = claims.hand_over(job, worker_id, pool, conn)
+    if status is None:
+        raise LostClaim(str(job.id))
+    return HandedOver(pool, status)
 
 
 def input_file(conn: Connection, tenant: TenantContext, job: JobRow) -> FileRow:

@@ -50,6 +50,8 @@ JOB_ERROR_CODES = (
     "file_too_large",
     "media_limit_exceeded",
     "media_check_failed",
+    "media_failed",
+    "handover_limit",
     "invalid_request",
     "transcription_failed",
     "worker_crashed",
@@ -67,6 +69,9 @@ EVENT_KINDS = (
     "retried",
     "cancel_requested",
     "cancelled",
+    "preparing",
+    "prepared",
+    "handed_over",
 )
 STAGES = ("preparing", "transcribing")
 WARNING_CODES = ("word_timings_unavailable", "diarization_unavailable")

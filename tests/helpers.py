@@ -153,3 +153,15 @@ def move_to_pool(tenant: Any, job_id: uuid.UUID, pool: str) -> None:
 
     with guard.unguarded(), begin() as conn:
         conn.execute(update(jobs_table).where(jobs_table.c.id == job_id).values(pool=pool))
+
+
+def make_due(tenant: Any, job_id: uuid.UUID) -> None:
+    """A queued job waiting for its backoff may be claimed now."""
+    from sqlalchemy import update
+
+    from specivo_speech.store import guard
+    from specivo_speech.store.tables import jobs as jobs_table
+    from specivo_speech.store.types import utcnow
+
+    with guard.unguarded(), begin() as conn:
+        conn.execute(update(jobs_table).where(jobs_table.c.id == job_id).values(run_after=utcnow()))

@@ -42,7 +42,9 @@ def _stored_file(tenant: Tenant, store: BlobStore, with_blob: bool = True) -> tu
 def _job(tenant: Tenant, file_id: uuid.UUID) -> uuid.UUID:
     request = {"model": "whisper-small", "retention": {"source": "keep"}}
     with begin() as conn:
-        return jobs.create(conn, tenant.context, jobs.NewJob(id=new_id(), request=request, input_file_id=file_id)).id
+        return jobs.create(
+            conn, tenant.context, jobs.NewJob(id=new_id(), request=request, input_file_id=file_id, pool="inference")
+        ).id
 
 
 def _orphan(tenant: Tenant, store: BlobStore) -> str:

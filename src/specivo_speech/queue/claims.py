@@ -26,6 +26,8 @@ import uuid
 
 from sqlalchemy import Connection
 
+from specivo_speech.core import pools
+from specivo_speech.core.errors import HandOverLimit
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.failures import job_cancelled
@@ -75,18 +77,21 @@ def hand_back(job: JobRow, worker_id: uuid.UUID) -> bool:
     return outcome is not None
 
 
-def hand_over(job: JobRow, worker_id: uuid.UUID, pool: str, conn: Connection) -> bool:
+def hand_over(job: JobRow, worker_id: uuid.UUID, pool: str, conn: Connection) -> str | None:
     """Queue ``job`` in ``pool`` for its next stage, inside the caller's transaction (the
-    one that records the stage's output); False when the job is no longer ours. A job
-    whose cancel was requested ends ``cancelled`` instead."""
+    one that records the stage's output). Returns the job's new status (``queued``, or
+    ``cancelled`` when a cancel was requested); None when the job is no longer ours.
+    Raises ``HandOverLimit`` for a job that moved ``MAX_HANDOVERS`` times already."""
+    if job.handovers >= pools.MAX_HANDOVERS:
+        raise HandOverLimit(f"job {job.id} moved between pools {job.handovers} times")
     tenant = TenantContext(job.tenant_id)
     outcome = jobs.hand_over(conn, tenant, job.id, worker_id=worker_id, pool=pool)
     if outcome is None:
-        return False
+        return None
     job_events.add(conn, tenant, job.id, "handed_over", {"worker_id": str(worker_id), "pool": pool})
     if outcome.status == "cancelled":
         job_cancelled(conn, tenant, job.id, "hand_over")
-    return True
+    return outcome.status
 
 
 def end_cancelled(job: JobRow, worker_id: uuid.UUID) -> bool:

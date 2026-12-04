@@ -1,8 +1,9 @@
 """Files: media the service holds (uploads, their recognition audio; conversions and edits later).
 
 A derived file (``derived_from_id``) is made from another file of the same tenant: the
-``recognition`` audio of an upload is one. Deleting a file deletes its derived copies
-that hold the same audio (``derived_copies``).
+``recognition`` audio of an upload is one (at most one live copy per file: the unique
+index ``uq_files_recognition_copy``). A copy expires with its source, and deleting a
+file deletes its derived copies that hold the same audio (``derived_copies``).
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Connection, insert, select, update
@@ -70,6 +72,8 @@ class NewDerivedFile:
     size: int
     sha256: str
     media: dict[str, Any] | None = None
+    # A copy expires with its source.
+    expires_at: datetime | None = None
 
 
 @tenant_scoped
@@ -109,6 +113,7 @@ def create_derived(conn: Connection, tenant: TenantContext, new: NewDerivedFile)
             bytes=new.size,
             sha256=new.sha256,
             media=new.media,
+            expires_at=new.expires_at,
         )
         .returning(*_COLUMNS)
     )

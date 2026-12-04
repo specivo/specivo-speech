@@ -12,6 +12,11 @@ The engine maps the result to one segment per sentence of the punctuated
 text: ``start``/``end`` from its first and last word, ``text`` punctuated,
 ``text_raw`` the plain words that fall inside the sentence, ``words`` nested.
 No speaker separation.
+
+The package loads audio files by starting ffmpeg (``gigaam.preprocess.load_audio``).
+An inference worker never starts ffmpeg, so ``load`` replaces that loader, everywhere
+the package uses it, with one that reads the prepared recognition audio (16 kHz mono)
+with soundfile and refuses anything else.
 """
 
 from __future__ import annotations
@@ -76,6 +81,7 @@ class GigaAMEngine(Engine):
         )
         self._device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
         self._model_name = spec.weights or "v4_ctc"
+        _install_loader()
         log.info("Loading GigaAM %s on %s (threads=%d)", self._model_name, self._device, torch.get_num_threads())
         self._model = gigaam.load_model(self._model_name, device=self._device)
 
@@ -288,6 +294,39 @@ def _to_wav(src: Path, dst: Path) -> None:
                     out.write(block)
     except soundfile.LibsndfileError as exc:
         raise UnsupportedInput("the recognition audio could not be read") from exc
+
+
+_LOADER_USERS = ("gigaam", "gigaam.preprocess", "gigaam.model", "gigaam.vad_utils", "gigaam.utils")
+
+
+def load_recognition_audio(audio_path: str, sample_rate: int = SAMPLE_RATE):
+    """The package's ``load_audio`` without ffmpeg: a float32 tensor of 16 kHz mono
+    audio read with soundfile; ``UnsupportedInput`` for anything else."""
+    import soundfile
+    import torch
+
+    from specivo_speech.core.errors import UnsupportedInput
+
+    try:
+        data, rate = soundfile.read(str(audio_path), dtype="float32", always_2d=True)
+    except soundfile.LibsndfileError as exc:
+        raise UnsupportedInput("the recognition audio could not be read") from exc
+    if rate != sample_rate or data.shape[1] != 1:
+        raise UnsupportedInput("the input is not 16 kHz mono recognition audio")
+    return torch.from_numpy(data[:, 0].copy())
+
+
+def _install_loader() -> None:
+    """Point every module of the package that loads audio at ``load_recognition_audio``."""
+    import importlib
+
+    for name in _LOADER_USERS:
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            continue  # not in this version of the package
+        if hasattr(module, "load_audio"):
+            setattr(module, "load_audio", load_recognition_audio)  # noqa: B010
 
 
 def _wav_duration(path: Path) -> float:

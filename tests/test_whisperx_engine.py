@@ -2,6 +2,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 
 def _install_fake_audio_transcribe(monkeypatch, calls):
     fake = types.ModuleType("specivo_speech.engines.whisperx_script")
@@ -16,8 +18,11 @@ def _install_fake_audio_transcribe(monkeypatch, calls):
     def load_diarization_pipeline(hf_token=None, device=None):
         return {"pipeline": True} if hf_token else None
 
-    def transcribe_file_raw(filepath, whisper_model, align_data, diarize_pipeline, language, device="cpu"):
+    def transcribe_file_raw(
+        filepath, whisper_model, align_data, diarize_pipeline, language, device="cpu", recognition_only=False
+    ):
         calls["diarize_pipeline"] = diarize_pipeline
+        calls["recognition_only"] = recognition_only
         calls["language"] = language
         return {
             "result": {"segments": []},
@@ -47,6 +52,7 @@ def test_whisperx_engine_loads_and_transcribes(monkeypatch):
     raw = eng.transcribe(Path("/x.mp3"), language="en", diarize_method="pyannote")
     assert raw["detected_language"] == "en"
     assert calls["diarize_pipeline"] == {"pipeline": True}
+    assert calls["recognition_only"] is True
 
     # none skips diarization
     eng.transcribe(Path("/x.mp3"), language="en", diarize_method="none")
@@ -62,3 +68,16 @@ def test_whisperx_engine_uses_thai_weights(monkeypatch):
     eng = WhisperXEngine()
     eng.load(reg.get("whisper-th-large-v3"), device="cpu", compute_type="int8", hf_token=None)
     assert calls["model_name"] == "biodatlab/whisper-th-large-v3-combined"
+
+
+def test_the_daemon_refuses_audio_that_is_not_recognition_audio(tmp_path) -> None:
+    """No fallback to WhisperX's own loader (it starts ffmpeg) in the daemon."""
+    import soundfile
+
+    from specivo_speech.core.errors import UnsupportedInput
+    from specivo_speech.engines.whisperx_script import load_audio_16k
+
+    stereo = tmp_path / "stereo.wav"
+    soundfile.write(str(stereo), [[0.0, 0.0]] * 4410, 44100)
+    with pytest.raises(UnsupportedInput):
+        load_audio_16k(stereo, recognition_only=True)

@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from specivo_speech.blob.base import BlobStore
+from specivo_speech.core import pools
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
@@ -145,7 +146,7 @@ class Worker:
             self._back_to_idle()
 
     def _process(self, job: JobRow, stop: StopSignal) -> None:
-        if job.pool == media_job.MEDIA_POOL:
+        if job.pool == pools.MEDIA:
             media_job.process(job, self.worker_id, self.blobs, self.media_policy, stop)
         else:
             transcribe_job.process(job, self.manager, self.worker_id, self.blobs, stop)
@@ -153,7 +154,9 @@ class Worker:
     def _conclude(self, job: JobRow, error: BaseException | None, stop: StopSignal) -> None:
         if error is None:
             return
-        if isinstance(error, HandedOver):
+        if isinstance(error, HandedOver) and error.status == "cancelled":
+            log.info("Job %s cancelled at its hand-over to pool %s", job.id, error.pool)
+        elif isinstance(error, HandedOver):
             log.info("Job %s handed over to pool %s", job.id, error.pool)
         elif isinstance(error, LostClaim) or stop.reason == LEASE_LOST:
             log.warning("Job %s is no longer ours (lease lost, handed on or deleted); its result is dropped", job.id)

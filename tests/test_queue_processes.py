@@ -7,6 +7,7 @@ waits) on the test database, with short leases so recovery takes seconds.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -112,7 +113,9 @@ def _submit(tenant: Tenant, data: Path) -> uuid.UUID:
         files.create(conn, tenant.context, files.NewFile(id=file_id, blob_key=key, size=12, sha256="0" * 64))
     helpers.add_recognition_copy(store, tenant.context, file_id)
     with begin() as conn:
-        return jobs.create(conn, tenant.context, jobs.NewJob(id=new_id(), request=request, input_file_id=file_id)).id
+        return jobs.create(
+            conn, tenant.context, jobs.NewJob(id=new_id(), request=request, input_file_id=file_id, pool="inference")
+        ).id
 
 
 def _job(tenant: Tenant, job_id: uuid.UUID) -> JobRow:
@@ -252,4 +255,8 @@ async def test_a_video_goes_through_a_media_daemon_and_an_inference_daemon(
         copy = files.recognition_copy(conn, north.context, uuid.UUID(file["id"]))
     assert copy is not None and copy.media is not None and copy.media["audio_streams"][0]["sample_rate"] == 16000
     media_log = (daemons.data / "daemon-0.log").read_text()
-    assert "prepared" in media_log and "Model" not in media_log  # the media daemon loads no model
+    inference_log = (daemons.data / "daemon-1.log").read_text()
+    # the media daemon loads no model; the inference daemon does (the same log line)
+    model_load = re.compile(r"Loading \S+ \(device=|PRELOAD_MODEL=false: the model loads")
+    assert "prepared" in media_log and model_load.search(media_log) is None
+    assert model_load.search(inference_log) is not None
