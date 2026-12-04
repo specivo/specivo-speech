@@ -124,7 +124,8 @@ services:
     # e.g. `docker compose run --rm fetch-models whisper-base`. Never started by `up`.
     profiles: [tools]
     restart: "no"
-    command: ["specivo-speech", "fetch-models"]
+    # An entrypoint, so the model ids given to `run` are its arguments.
+    entrypoint: ["specivo-speech", "fetch-models"]
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models
     networks: [default]   # the internet; no database needed

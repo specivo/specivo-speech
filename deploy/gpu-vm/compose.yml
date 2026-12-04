@@ -97,7 +97,8 @@ services:
     build:
       context: ../..
       target: cuda
-    command: ["specivo-speech", "fetch-models"]
+    # An entrypoint, so the model ids given to `run` are its arguments.
+    entrypoint: ["specivo-speech", "fetch-models"]
     environment:
       HF_TOKEN: ${HF_TOKEN:-}
       DEFAULT_MODEL: ${DEFAULT_MODEL:-}
