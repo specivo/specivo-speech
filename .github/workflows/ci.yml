@@ -6,6 +6,8 @@ on:
   pull_request:
     branches: [main, "release/**"]
   workflow_dispatch:
+  # Called by release.yml on a release tag, so the release runs the same checks.
+  workflow_call:
 
 permissions:
   contents: read
@@ -81,3 +83,78 @@ jobs:
       # ML libraries are mocked: no model weights are downloaded.
       - name: Run tests
         run: uv run --frozen pytest -q
+
+  # The /v1 API document may only grow between releases: compare it with the one at the
+  # last release tag. No earlier tag (the first release, a fresh fork) skips the check.
+  openapi-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Tags and the history to find the last release tag.
+          fetch-depth: 0
+
+      - name: Find the last release tag
+        id: base
+        run: |
+          # HEAD^ so that a release tag's own commit is compared with the tag before it.
+          tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)"
+          if [ -z "$tag" ] || ! git cat-file -e "$tag:schemas/openapi-v1.json" 2>/dev/null; then
+            echo "No earlier release tag with schemas/openapi-v1.json: breaking-change check skipped."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Comparing with $tag"
+          git show "$tag:schemas/openapi-v1.json" > "$RUNNER_TEMP/openapi-base.json"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install oasdiff
+        if: steps.base.outputs.run == 'true'
+        env:
+          # Keep in step with the local command in docs/development/security-scanning.md.
+          OASDIFF_VERSION: "1.41.0"
+          # SHA-256 of oasdiff_1.41.0_linux_amd64.tar.gz, copied from the release's
+          # checksums.txt. Pinned here, not read from the same release, so a replaced
+          # release cannot pass.
+          OASDIFF_SHA256: "96365453163118e6503eb71742643d9ee67f91aedbaadd1a1ce9c6213e3b71c7"
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/oasdiff"
+          mkdir -p "$dir"
+          base_url="https://github.com/oasdiff/oasdiff/releases/download/v${OASDIFF_VERSION}"
+          curl -fsSL -o "$dir/oasdiff.tar.gz" "$base_url/oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz"
+          echo "${OASDIFF_SHA256}  $dir/oasdiff.tar.gz" | sha256sum -c -
+          tar xzf "$dir/oasdiff.tar.gz" -C "$dir" oasdiff
+          "$dir/oasdiff" --version
+
+      # Inside /v1 only additions are allowed (the API description says so). `breaking`
+      # catches the changes oasdiff rates as errors; it does not count removing an optional
+      # response field (an info entry), so the second step fails on any removal in the diff.
+      - name: Breaking changes in /v1 since the last release
+        if: steps.base.outputs.run == 'true'
+        run: |
+          "$RUNNER_TEMP/oasdiff/oasdiff" breaking \
+            "$RUNNER_TEMP/openapi-base.json" schemas/openapi-v1.json --fail-on ERR
+
+      - name: Removals in /v1 since the last release
+        if: steps.base.outputs.run == 'true'
+        env:
+          BASE_TAG: ${{ steps.base.outputs.tag }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/oasdiff/oasdiff" diff \
+            "$RUNNER_TEMP/openapi-base.json" schemas/openapi-v1.json -f json > "$RUNNER_TEMP/openapi-diff.json"
+          # Scans the paths part only (the wire contract: operations, parameters, responses,
+          # request and response properties, enum values). Entries removed from a "required"
+          # list are compatible and skipped. Parameters are grouped by location in the diff
+          # ({"query": [...]}), hence the inner flattening.
+          removals='def rem: if type == "object" then (to_entries[] | if .key == "required" then empty elif .key == "deleted" then (if (.value | type) == "object" then .value[][] else .value[] end) else (.value | rem) end) else empty end; [.paths | rem]'
+          if [ "$(jq -c "$removals | length" "$RUNNER_TEMP/openapi-diff.json")" != "0" ]; then
+            echo "Removals in /v1 since $BASE_TAG:" >&2
+            jq -r "$removals | .[]" "$RUNNER_TEMP/openapi-diff.json" >&2
+            exit 1
+          fi
+          echo "No removals in /v1 since $BASE_TAG."
