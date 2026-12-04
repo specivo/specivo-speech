@@ -32,6 +32,15 @@ def _settings(tmp_path: Path, read_only: bool = False, name: str = "models") -> 
     return EngineSettings(MODELS_DIR=str(tmp_path / name), MODELS_READ_ONLY=read_only)
 
 
+@pytest.fixture(autouse=True)
+def _umask():
+    """prepare() for writing tightens the process umask: give it back after each test."""
+    previous = os.umask(0o022)
+    os.umask(previous)
+    yield
+    os.umask(previous)
+
+
 @pytest.fixture
 def locked(tmp_path):
     """Directories made read-only (or unreadable) by a test, given back afterwards."""
@@ -177,6 +186,36 @@ def test_read_only_mode_refuses_an_unreadable_directory(environ, tmp_path, locke
     locked(tmp_path / "models", 0)
     with pytest.raises(md.ModelsDirError, match="cannot be read.*chown -R 10005:10005"):
         md.prepare(_settings(tmp_path, read_only=True))
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="owners and modes are POSIX")
+@pytest.mark.parametrize("read_only", [True, False])
+def test_a_models_directory_that_others_can_change_is_refused(environ, tmp_path, read_only):
+    weights = tmp_path / "models" / "whisper-small" / "model.bin"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"x")
+    weights.chmod(0o664)
+    with pytest.raises(md.ModelsDirError, match=r"MODELS_DIR .*model\.bin can be written by its group.*chmod -R go-w"):
+        md.prepare(_settings(tmp_path, read_only=read_only))
+    assert "HF_HOME" not in os.environ  # nothing set before the check passed
+    weights.chmod(0o644)
+    assert md.prepare(_settings(tmp_path, read_only=read_only)) == tmp_path / "models"
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="owners and modes are POSIX")
+def test_install_writes_nothing_that_others_can_change(environ, tmp_path):
+    """A umask of 002 would make the next start refuse what `models install` wrote."""
+    previous = os.umask(0o002)
+    try:
+        root = md.prepare(_settings(tmp_path), writable=True)
+        made = root / "new.bin"
+        made.write_bytes(b"x")
+        (root / "newdir").mkdir()
+        assert stat.S_IMODE(made.stat().st_mode) & 0o022 == 0
+        assert stat.S_IMODE((root / "newdir").stat().st_mode) & 0o022 == 0
+        md.prepare(_settings(tmp_path, read_only=True))
+    finally:
+        os.umask(previous)
 
 
 def test_read_only_mode_refuses_a_missing_directory(environ, tmp_path):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -111,6 +112,27 @@ def test_an_overlay_directory_is_read_and_must_exist(tmp_path: Path) -> None:
     assert catalogue.load(tmp_path).require("whisper-small").tier == "balanced"
     with pytest.raises(CatalogueError, match="not a directory"):
         catalogue.load(tmp_path / "missing")
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="owners and modes are POSIX")
+def test_an_overlay_that_others_can_change_is_refused(tmp_path: Path) -> None:
+    """Its entries choose the weights that are loaded (core.operator_only has the details)."""
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    entry = overlay / "local.yaml"
+    entry.write_text("models:\n  - id: whisper-small\n    tier: balanced\n")
+    entry.chmod(0o664)
+    refused = r"MODELS_OVERLAY_DIR .*local\.yaml can be written by its group.*chmod -R go-w"
+    with pytest.raises(CatalogueError, match=refused):
+        catalogue.load(overlay)
+    entry.chmod(0o644)
+    overlay.chmod(0o777)
+    try:
+        with pytest.raises(CatalogueError, match="can be written by its group and others"):
+            catalogue.load(overlay)
+    finally:
+        overlay.chmod(0o755)
+    assert catalogue.load(overlay).require("whisper-small").tier == "balanced"
 
 
 def test_lookup_and_coverage() -> None:

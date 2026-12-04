@@ -135,6 +135,39 @@ CVE-2026-00000 exp:2027-01-31
 Never widen the gate (`--severity`, `--exit-code`, `--ignore-unfixed`) to get a release
 out. The entries in force, each with its reason, are in `.trivyignore`.
 
+### Model files: the trust model behind the accepted entries
+
+The accepted torch and transformers findings are about crafted model files. They hold
+because every model file the service loads is chosen by the operator: the built-in
+catalogue pins each file by sha256, and only the operator's catalogue overlay
+(`MODELS_OVERLAY_DIR`) can add or change an entry. The service checks this at start
+instead of assuming it (`core/operator_only.py`). It refuses `MODELS_OVERLAY_DIR` and
+`MODELS_DIR` when the directory, anything in it, or a directory on the path to it:
+
+- belongs to an account other than the one the service runs as or root;
+- can be written by its group or by others (a parent with the sticky bit, like `/tmp`,
+  may be);
+- holds a symbolic link whose target is outside the directory (links inside it, such as
+  the Hugging Face cache's, are accepted).
+
+The error names the paths and the fix: `chown -R` to the service's account (uid 10005 in
+the images) or `root:root`, then `chmod -R go-w`. If an entry's reason in `.trivyignore`
+depends on this check, keep the two in step.
+
+What the check cannot see, and the operator must keep in order:
+
+- **Every process of the service's account counts as the operator.** Prefer `root:root`
+  for the overlay and for a models directory the workers only read; keep uid 10005 as
+  the owner only where `models install` writes, and mount the directory read-only
+  (`:ro`) into the API and the workers.
+- **Host paths.** In a container the check sees the mount, not the host directories
+  above it, nor which host account uid 10005 is. Keep the host directory's parents
+  writable only by root and the operator.
+- **Writers that mode bits do not show:** macOS and NFSv4 ACLs, and network mounts
+  (CIFS, NFS) whose `uid=` / `file_mode=` options show owners and modes other than the
+  server's. (A Linux POSIX ACL that grants write shows as the group write bit and is
+  refused.)
+
 ## SBOM of a local image
 
 ```bash
