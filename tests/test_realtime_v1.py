@@ -119,6 +119,24 @@ async def test_busy_and_deadline_are_retryable_v1_errors(db, recognize_key):
     _assert_v1_error(resp, 504, "deadline_exceeded", retryable=True)
 
 
+async def test_a_body_that_arrives_too_slowly_or_too_many_bodies_at_once(db, recognize_key):
+    app, _ = _make(db, deadline_secs=0.3)
+    wav = _wav()
+
+    async def drip():
+        yield wav[:100]
+        await asyncio.sleep(1.0)
+        yield wav[100:]
+
+    async with _client(app) as c:
+        slow = await c.post(URL, content=drip(), headers=_h(recognize_key))
+        app.state.body_slots = asyncio.Semaphore(0)  # every body slot taken
+        full = await c.post(URL, content=wav, headers=_h(recognize_key))
+    _assert_v1_error(slow, 408, "request_timeout", retryable=True)
+    assert slow.headers["Connection"] == "close"
+    _assert_v1_error(full, 503, "busy", retryable=True)
+
+
 async def test_body_errors_use_the_v1_body(db, recognize_key):
     app, _ = _make(db, max_bytes=10_000)
     async with _client(app) as c:
@@ -144,6 +162,9 @@ class FakeBackends:
     whisper_loading: threading.Event = field(default_factory=threading.Event)
     whisper_fails: bool = False
     calls: list[tuple[str, str | None]] = field(default_factory=list)
+    detections: int = 0
+    # set: every detection after the first says English
+    english_after_first: bool = False
 
     def gigaam(self, model: Any, device: str) -> Any:
         backends = self
@@ -166,6 +187,9 @@ class FakeBackends:
 
         class Model:
             def languages(self, pcm):
+                backends.detections += 1
+                if backends.english_after_first and backends.detections > 1:
+                    return [("en", 0.9), ("th", 0.1)]
                 return [("th", 0.9), ("en", 0.1)]
 
             def transcribe(self, pcms, language):
@@ -247,7 +271,8 @@ async def test_a_pinned_model_that_fails_to_load_keeps_the_worker_not_ready(db, 
         status = await c.get("/api/v1/recognize/status", headers=_h(recognize_key))
     _assert_v1_error(resp, 503, "not_ready", retryable=True)
     assert "private path" not in resp.text
-    assert status.json()["status"] == "not_ready" and "RuntimeError" in status.json()["load_error"]
+    assert status.json()["status"] == "not_ready" and status.json()["load_error"] is None  # operator only
+    assert "RuntimeError" in (models.load_error or "")
 
 
 async def test_pinned_models_that_do_not_fit_the_budget_stop_the_load(db, backends):
@@ -338,12 +363,15 @@ def test_a_long_phrase_keeps_the_language_detected_in_its_first_window(backends)
     models = pinned_mod.build(settings)
     models.load_and_warm_up()
     backends.calls.clear()
+    backends.detections = 0
+    backends.english_after_first = True
     service = models.services["whisper-base"]
     rng = np.random.default_rng(5)
     pcm = (0.1 * rng.standard_normal(16000 * 40)).astype(np.float32)
     result = service.recognize_windows(pcm, False)
     assert result.language == "th"
     assert [language for _, language in backends.calls] == ["th", "th"]
+    assert backends.detections == 1
 
 
 # --- usage records ------------------------------------------------------------------
@@ -434,3 +462,20 @@ async def test_keep_warm_rounds_of_pinned_models_are_staggered():
             await task
     assert first == (1, 0)  # the second model waits interval / 2
     assert second[1] == 1
+
+
+async def test_silence_without_a_language_on_a_detecting_model_is_und(db, recognize_key, backends):
+    backends.whisper_gate.set()
+    app, models = _pinned_app()
+    await asyncio.to_thread(models.load_and_warm_up)
+    async with _client(app) as c:
+        resp = await c.post(f"{URL}?model=whisper-base", content=_wav(amplitude=0.0), headers=_h(recognize_key))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["no_speech"] is True and resp.json()["language"] == "und"
+
+
+async def test_keep_warm_decodes_of_pinned_models_never_overlap():
+    models, giga, whisper = _two_fake_models()
+    assert giga.keep_warm_decode_lock is whisper.keep_warm_decode_lock
+    async with giga.keep_warm_decode_lock:  # another model's keep-warm is decoding
+        assert await whisper._keep_warm_decode(asyncio.Semaphore(2)) == "skipped"

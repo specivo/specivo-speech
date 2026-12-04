@@ -81,3 +81,15 @@ async def test_health_and_status(db, north: Tenant):
     body = status.json()
     assert body["status"] == "ready" and body["models"] == ["gigaam-v4-ctc"]
     assert body["waiting"] == 0 and body["load_error"] is None and isinstance(body["idle_secs"], int)
+
+
+async def test_status_shows_worker_internals_only_to_an_operator(db, north: Tenant):
+    key = create_key(north, "phone", ["recognize"])
+    operator = create_key(north, "ops", ["recognize", "operator"])
+    app, service = _make(db, ready=False)
+    service.load_error = "RuntimeError: weights missing at a private path"
+    async with _client(app) as c:
+        tenant_view = (await c.get(f"{LEGACY_URL}/status", headers=_h(key))).json()
+        operator_view = (await c.get(f"{LEGACY_URL}/status", headers=_h(operator))).json()
+    assert tenant_view["load_error"] is None and tenant_view["idle_secs"] == 0
+    assert operator_view["load_error"] == "RuntimeError: weights missing at a private path"

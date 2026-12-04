@@ -12,12 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine, Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
 
 from specivo_speech.core.settings import RealtimeSettings, load_engine_settings
 from specivo_speech.realtime import routing
-from specivo_speech.realtime.service import RecognizeService, known_model, model_entry
+from specivo_speech.realtime.service import RecognizeService, known_model, model_entry, recognize_capable
 from specivo_speech.registry.catalogue import ModelEntry
 
 log = logging.getLogger("realtime.pinned")
@@ -37,6 +36,7 @@ class PinnedModels:
         self.services = {e.id: s for e, s in zip(entries, services, strict=True)}
         for service in services:
             service.peers = [s for s in services if s is not service]
+            service.keep_warm_decode_lock = services[0].keep_warm_decode_lock
         self.device = device
         self._prepare = prepare
         self._load_error: str | None = None
@@ -79,8 +79,10 @@ class PinnedModels:
             try:
                 self._prepare()
             except Exception as exc:
-                self._load_error = f"{type(exc).__name__}: {exc}"
-                log.exception("Pinned models failed to load")
+                # the pool names the daemon's setting; on this worker it is REALTIME_MODELS
+                message = str(exc).replace("WARM_MODELS:", "REALTIME_MODELS:")
+                self._load_error = f"{type(exc).__name__}: {message}"
+                log.error("Pinned models failed to load: %s", self._load_error, exc_info=exc)
                 return
         for service in self.services.values():
             service.load_and_warm_up()
@@ -94,26 +96,31 @@ class PinnedModels:
         cancel the future to stop them all."""
         step = interval_secs / len(self.services)
         return asyncio.gather(
-            *(_after(i * step, s.keep_warm(interval_secs, decode_slots)) for i, s in enumerate(self.services.values()))
+            *(_after(i * step, s, interval_secs, decode_slots) for i, s in enumerate(self.services.values()))
         )
 
     # -- requests -------------------------------------------------------------
 
-    def route(self, model: str | None, language: str | None) -> tuple[RecognizeService, ModelEntry, str | None]:
-        """The service, catalogue entry and language of a request (``ApiError`` when refused)."""
-        chosen = routing.choose(self.entries, model, language, known_model)
+    def route(
+        self, model: str | None, language: str | None, *, legacy: bool = False
+    ) -> tuple[RecognizeService, ModelEntry, str | None]:
+        """The service, catalogue entry and language of a request (``ApiError`` when refused).
+
+        A catalogue model this worker could pin but does not is 409 ``model_not_loaded``;
+        on the 0.1.0 route any catalogue model is, as in 0.1.0."""
+        chosen = routing.choose(self.entries, model, language, known_model if legacy else recognize_capable)
         entry = next(e for e in self.entries if e.id == chosen.model_id)
         return self.services[chosen.model_id], entry, chosen.language
 
 
-async def _after(delay_secs: float, task: Coroutine[Any, Any, None]) -> None:
+async def _after(
+    delay_secs: float, service: RecognizeService, interval_secs: float, decode_slots: asyncio.Semaphore | None
+) -> None:
+    """``service.keep_warm`` after ``delay_secs`` (created only then: nothing left un-awaited
+    when the worker stops first)."""
     if delay_secs > 0:
-        try:
-            await asyncio.sleep(delay_secs)
-        except asyncio.CancelledError:
-            task.close()
-            raise
-    await task
+        await asyncio.sleep(delay_secs)
+    await service.keep_warm(interval_secs, decode_slots)
 
 
 def build(cfg: RealtimeSettings) -> PinnedModels:

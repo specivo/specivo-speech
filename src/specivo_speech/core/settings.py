@@ -392,7 +392,8 @@ class RealtimeSettings(ProxySettings, SandboxSettings):
     compute_type: str = Field(default="int8", alias="REALTIME_COMPUTE_TYPE")
     # Memory in MB the pinned models may take together, by their catalogue memory_mb: on
     # the CPU (0: no check; the container's limit is the operator's sizing) and on a CUDA
-    # card (0: 90 % of the card). Pinned models that do not fit stop the start.
+    # card (0: 90 % of the card). Pinned models that do not fit keep the worker not ready
+    # (/readyz 503; the log says why).
     memory_budget_mb: int = Field(default=0, ge=0, alias="REALTIME_MEMORY_BUDGET_MB")
     gpu_memory_budget_mb: int = Field(default=0, ge=0, alias="REALTIME_GPU_MEMORY_BUDGET_MB")
     max_seconds: float = Field(default=45.0, alias="RECOGNIZE_MAX_SECONDS")

@@ -5,7 +5,8 @@
   on this path): 422 ``model_unavailable``. The answer lists the pinned models, never the
   value sent.
 - No ``model``: the first pinned model that covers ``language``; without a language the
-  first pinned model (the worker's default).
+  first pinned model (the worker's default); with ``auto`` the first pinned model that
+  detects the language, else the first.
 - The language: as given when the model covers it (else 422 ``unsupported_language``
   with ``details.supported``); without one (or ``auto``) the model detects it, or uses
   its only language; a model of several languages that does not detect asks for one
@@ -31,9 +32,10 @@ class Route:
 def choose(
     pinned: Sequence[ModelEntry], model: str | None, language: str | None, known: Callable[[str], bool]
 ) -> Route:
-    wanted = None if language in (None, "", "auto") else language
-    entry = _named(pinned, model, known) if model else _covering(pinned, wanted)
-    return Route(entry.id, _language(entry, wanted))
+    auto = language == "auto"
+    wanted = None if language in (None, "") or auto else language
+    entry = _named(pinned, model, known) if model else _covering(pinned, wanted, auto)
+    return Route(entry.id, _language(entry, wanted, auto))
 
 
 def _named(pinned: Sequence[ModelEntry], model_id: str, known: Callable[[str], bool]) -> ModelEntry:
@@ -46,9 +48,10 @@ def _named(pinned: Sequence[ModelEntry], model_id: str, known: Callable[[str], b
     raise ApiError(422, ErrorCode.MODEL_UNAVAILABLE, "No such model for recognize.", details=details)
 
 
-def _covering(pinned: Sequence[ModelEntry], language: str | None) -> ModelEntry:
+def _covering(pinned: Sequence[ModelEntry], language: str | None, auto: bool) -> ModelEntry:
     if language is None:
-        return pinned[0]
+        detecting = [e for e in pinned if e.detects_language] if auto else []
+        return (detecting or pinned)[0]
     for entry in pinned:
         if entry.covers(language):
             return entry
@@ -58,7 +61,7 @@ def _covering(pinned: Sequence[ModelEntry], language: str | None) -> ModelEntry:
     )
 
 
-def _language(entry: ModelEntry, wanted: str | None) -> str | None:
+def _language(entry: ModelEntry, wanted: str | None, auto: bool) -> str | None:
     if wanted is not None:
         if entry.covers(wanted):
             return wanted
@@ -77,7 +80,7 @@ def _language(entry: ModelEntry, wanted: str | None) -> str | None:
             FieldError(
                 location="query",
                 field="language",
-                code=FieldCode.MISSING,
+                code=FieldCode.INVALID_VALUE if auto else FieldCode.MISSING,
                 message="This model needs a language: one of the languages it covers.",
             )
         ]

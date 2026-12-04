@@ -84,6 +84,10 @@ Realtime recognition (added in 0.2.0):
   first. New settings: `REALTIME_MEMORY_BUDGET_MB`, `REALTIME_GPU_MEMORY_BUDGET_MB`,
   `REALTIME_COMPUTE_TYPE` ([Settings](operators/settings.md#realtime-worker)); the defaults need
   no action.
+- **Behind a proxy:** give the realtime worker the same `FORWARDED_ALLOW_IPS` as the API (the
+  proxy's address), or keys with `allowed_cidrs` are checked against the proxy's address.
+- **Legacy status:** `GET /api/v1/recognize/status` shows `waiting`, `idle_secs` and
+  `load_error` only to a key with the `operator` scope.
 - **Usage records:** each answered recognize call now writes one row to `usage_records` (`kind`
   `recognize`); the table exists since 0.1.0, so there is no migration. The realtime worker's
   database role needs `INSERT` on `usage_records`, which the data-rights role of

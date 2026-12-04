@@ -23,7 +23,10 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" \
 ```
 
 The realtime worker serves this route, not the API process. Behind one reverse proxy, route
-`/v1/recognize` to the realtime worker and the rest of `/v1` to the API.
+`/v1/recognize` to the realtime worker and the rest of `/v1` to the API. The worker checks
+a key's networks (`allowed_cidrs`, `local_only`) against the client address, so give it the
+same `FORWARDED_ALLOW_IPS` as the API (the proxy's address) and have the proxy overwrite
+`X-Forwarded-For`; otherwise every request seems to come from the proxy.
 
 - The key needs the `recognize` scope (or `admin`). The checks run as on every `/v1` route: the
   key (401 `unauthorized`), its networks (403 `address_not_allowed`), its rate limits (403
@@ -46,11 +49,11 @@ Unknown query parameters are refused (`422 invalid_params`, listed in `error.fie
 
 A worker pins one or more models (`REALTIME_MODELS`; *added in 0.2.0*). For each request:
 
-1. With `model`: that model. A model the catalogue knows but this worker does not pin answers
+1. With `model`: that model. A model allowed on this path that this worker does not pin answers
    `409 model_not_loaded`, and `details.pinned` lists the pinned ones. An unknown model, or one
    not allowed on this path, answers `422 model_unavailable`.
-2. Without `model`: the first pinned model that covers `language`; without a language, the first
-   pinned model.
+2. Without `model`: the first pinned model that covers `language`; with `language=auto`, the
+   first pinned model that detects the language; without a language, the first pinned model.
 3. A language the chosen model does not cover (or no pinned model covers) answers
    `422 unsupported_language` with `details.supported`.
 
@@ -74,7 +77,8 @@ Models allowed on this path have the capability `recognize` in the catalogue: `g
 }
 ```
 
-- `language`: as requested, the model's only language, or the one it detected.
+- `language`: as requested, the model's only language, or the one it detected; `und` for silence
+  sent to a model that detects the language without a `language`.
 - `text_raw` is `null` with `text=punctuated`, and when the model has no plain form (Whisper).
 - `words` is `null` without `words=true`, and when the model gives no word times (Whisper). With
   them each word is `{"w", "start_ms", "end_ms", "conf"}` (`conf` is `null` for now).
@@ -89,8 +93,14 @@ Audio quieter than the silence threshold answers at once with `no_speech: true` 
 | Audio length | `RECOGNIZE_MAX_SECONDS` | 45 s |
 | Answer within | `RECOGNIZE_DEADLINE_SECONDS`, `RECOGNIZE_LONG_DEADLINE_SECONDS` above one model window | 8 s, 20 s |
 | Waiting requests | `RECOGNIZE_MAX_WAITING`, for at most `RECOGNIZE_WAIT_SECONDS` | 2, 2 s |
+| Body arrives within | The deadline above | 8 s |
+| Bodies read at once | Fixed | 16; then `503 busy` |
 
-One recognition runs at a time per pinned model; two pinned models recognise in parallel.
+One recognition runs at a time per pinned model; two pinned models recognise in parallel and
+share the worker's CPUs, so size the worker for all of them (CPUs, and memory: the catalogue's
+`memory_mb` of every pinned model together). The waiting room is shared by every tenant; there
+is no per-tenant share in this release, so one busy client can fill it (`503 busy` for the
+others).
 Errors have the `/v1` body ([Errors](errors.md)):
 `{"error": {"code", "message", "retryable", "details", "fields"}, "request_id"}`.
 
@@ -98,6 +108,7 @@ Errors have the `/v1` body ([Errors](errors.md)):
 |---|---|---|
 | 400 | `bad_audio` | The body could not be decoded as audio |
 | 401 | `unauthorized` | No key, or not a usable one |
+| 408 | `request_timeout` | The body did not arrive within the deadline (retryable); the connection is closed |
 | 403 | `address_not_allowed`, `forbidden`, `insufficient_scope` | The key's networks, its rate limits, or the `recognize` scope |
 | 409 | `model_not_loaded` | A known model that this worker does not pin |
 | 413 | `too_large` | Body or audio above the limits |
@@ -132,7 +143,7 @@ in a later minor release:
 |---|---|
 | `POST /api/v1/recognize` | `POST /v1/recognize` |
 | `GET /api/v1/recognize/health` | `GET /readyz` |
-| `GET /api/v1/recognize/status` (scope `recognize`) | No successor yet; operators read the worker's log |
+| `GET /api/v1/recognize/status` (scope `recognize`) | No successor yet; operators read the worker's log. Since 0.2.0 only a key with the `operator` scope sees `waiting`, `idle_secs` and `load_error` (others get `0`, `0`, `null`): they are the worker's, shared by every tenant |
 
 Their answers carry `Deprecation` (RFC 9745) and, where there is one, `Link: <successor>;
 rel="successor-version"`. They keep the 0.1.0 body `{"error": {"code", "message"},

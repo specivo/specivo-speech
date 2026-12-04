@@ -58,6 +58,15 @@ def known_model(model_id: str) -> bool:
     return catalogue.cached(load_engine_settings().models_overlay_dir).get(model_id) is not None
 
 
+def recognize_capable(model_id: str) -> bool:
+    """The catalogue has ``model_id`` and allows it on the synchronous path."""
+    try:
+        model_entry(model_id)
+    except ValueError:
+        return False
+    return True
+
+
 def model_entry(model_id: str) -> ModelEntry:
     """The catalogue entry of ``model_id`` (with the deployment's overlay); ValueError
     when it is unknown or not allowed on the synchronous path (capability ``recognize``)."""
@@ -216,6 +225,9 @@ class RecognizeService:
         # The other pinned models' services: a keep-warm round waits while any of them
         # recognises, so it never competes with a request for the CPU.
         self.peers: list[RecognizeService] = []
+        # Shared by the pinned models: one keep-warm decode at a time (the decode path
+        # does not depend on the model), so keep-warm never holds more than one slot.
+        self.keep_warm_decode_lock = asyncio.Lock()
         self._ready = threading.Event()
         self.load_error: str | None = None
         # time.monotonic() when the model last finished a recognition of any kind
@@ -316,12 +328,17 @@ class RecognizeService:
 
         Same function, whitelists and limits as a request; the result is discarded and
         nothing touches the disk. Skipped when every decode slot is taken (requests are
-        decoding, so it is warm anyway); a failure is logged and the round goes on.
+        decoding, so it is warm anyway) or another pinned model's keep-warm is decoding; a
+        failure is logged and the round goes on.
         """
+        if (decode_slots is not None and decode_slots.locked()) or self.keep_warm_decode_lock.locked():
+            return "skipped"
+        async with self.keep_warm_decode_lock:
+            return await self._keep_warm_decode_now(decode_slots)
+
+    async def _keep_warm_decode_now(self, decode_slots: asyncio.Semaphore | None) -> str:
         from specivo_speech.realtime import audio
 
-        if decode_slots is not None and decode_slots.locked():
-            return "skipped"
         t0 = time.monotonic()
         try:
             if decode_slots is None:

@@ -35,10 +35,11 @@ class RecognizeQuery(RequestModel):
 
     model: Annotated[str, StringConstraints(pattern=ID_PATTERN)] | None = Field(
         default=None,
-        description="A model this worker pins. A known model it does not pin: 409 `model_not_loaded` "
-        "(`details.pinned` lists the pinned ones); an unknown one, or one not allowed on this path: 422 "
-        "`model_unavailable`. Without it the pinned model that covers `language` serves the request, or "
-        "the first pinned model when there is no `language`.",
+        description="A model this worker pins. A model allowed on this path that it does not pin: 409 "
+        "`model_not_loaded` (`details.pinned` lists the pinned ones); an unknown one, or one not allowed on "
+        "this path: 422 `model_unavailable`. Without it the pinned model that covers `language` serves the "
+        "request; with `language=auto` the first pinned model that detects the language; without a "
+        "`language` the first pinned model.",
     )
     language: Annotated[str, StringConstraints(pattern=f"(^auto$)|({LANGUAGE_PATTERN})")] | None = Field(
         default=None,
@@ -81,7 +82,10 @@ class RecognizeResult(ResponseModel):
 
     request_id: str = Field(description="The same value as the `X-Request-Id` response header.")
     model: str = Field(description="The pinned model that recognised the audio.")
-    language: str = Field(description="The language recognised: as requested, the model's one, or detected.")
+    language: str = Field(
+        description="The language recognised: as requested, the model's one, or detected; `und` when a "
+        "model that detects the language got audio below the silence threshold (nothing to detect)."
+    )
     audio: RecognizedAudio
     no_speech: bool = Field(description="True when nothing was recognised (or the audio was below the silence level).")
     text: str | None = Field(description="Punctuated text; null with `text=raw`.")

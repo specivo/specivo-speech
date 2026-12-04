@@ -97,6 +97,7 @@ def create_app(
     app.state.models = models if models is not None else (PinnedModels.of(service) if service else None)
     app.state.settings = settings or get_realtime_settings()
     app.state.decode_slots = asyncio.Semaphore(flow.MAX_PARALLEL_DECODES)
+    app.state.body_slots = asyncio.Semaphore(flow.MAX_PARALLEL_BODIES)
     http.install(app)
 
     app.add_api_route("/healthz", healthz, methods=["GET"], response_model=Liveness, **route(scope=None))
@@ -118,14 +119,16 @@ async def _start(app: FastAPI) -> bool:
     whether this app configured the engine (and disposes of it)."""
     if app.state.models is not None:
         return False
+    models = build(app.state.settings)  # a bad REALTIME_MODELS stops the start before any database work
     api_settings = get_settings()
     api_settings.require_database_password()
     from specivo_speech.store.migrate import prepare_schema
 
     await asyncio.to_thread(prepare_schema, api_settings.migrate_on_start)
-    # Key lookups and usage records only: a small pool (the API's default is sized for uploads).
-    store_engine.configure(async_=store_engine.make_async_engine(pool_size=2, max_overflow=4, pool_timeout=10))
-    app.state.models = build(app.state.settings)
+    # Key lookups and usage records only: a small pool (the API's default is sized for
+    # uploads), and a short wait for a connection, well inside a request's deadline.
+    store_engine.configure(async_=store_engine.make_async_engine(pool_size=2, max_overflow=4, pool_timeout=3))
+    app.state.models = models
     app.state.loader = asyncio.create_task(asyncio.to_thread(app.state.models.load_and_warm_up))
     return True
 
@@ -197,17 +200,24 @@ async def legacy_health(request: Request) -> JSONResponse:
 
 
 async def legacy_status(request: Request) -> dict[str, Any]:
-    """Models, waiting requests, idle time and load error; scope ``recognize``. Deprecated in 0.2.0."""
+    """Models and readiness; scope ``recognize``. Deprecated in 0.2.0.
+
+    The waiting requests, idle time and load error are the worker's, shared by every
+    tenant: only a key with the ``operator`` scope sees them; any other key gets 0, 0 and
+    null (the fields stay, as in 0.1.0)."""
     models: PinnedModels | None = request.app.state.models
     if models is None:
         return {"status": "not_ready", "models": [], "waiting": 0, "idle_secs": 0, "load_error": None}
-    return {
+    body: dict[str, Any] = {
         "status": "ready" if models.ready else "not_ready",
         "models": models.ids,
-        "waiting": models.waiting,
-        "idle_secs": int(models.idle_secs),
-        "load_error": models.load_error,
+        "waiting": 0,
+        "idle_secs": 0,
+        "load_error": None,
     }
+    if request.state.principal.allows("operator"):
+        body.update(waiting=models.waiting, idle_secs=int(models.idle_secs), load_error=models.load_error)
+    return body
 
 
 app = create_app()

@@ -158,6 +158,21 @@ async def test_multipart_file_field(db_session, recognize_key):
     assert resp.status_code == 200, resp.text
 
 
+async def test_multipart_bodies_that_cost_more_than_their_size_are_refused(db_session, recognize_key):
+    app, _ = _make(db_session)
+    ctype = "multipart/form-data; boundary=XX"
+    many_parts = b"--XX\r\nA: b\r\n\r\nx\r\n" * 20000 + b"--XX--\r\n"
+    no_file = b'--XX\r\nContent-Disposition: form-data; name="other"\r\n\r\nabc\r\n--XX--\r\n'
+    async with _client(app) as c:
+        t0 = time.monotonic()
+        _assert_error(await c.post(URL, content=many_parts, headers=_h(recognize_key, ctype)), 400, "bad_audio")
+        assert time.monotonic() - t0 < 1.0
+        _assert_error(await c.post(URL, content=no_file, headers=_h(recognize_key, ctype)), 400, "bad_audio")
+        _assert_error(
+            await c.post(URL, content=b"x", headers=_h(recognize_key, "multipart/form-data")), 400, "bad_audio"
+        )
+
+
 async def test_request_id_is_echoed(db_session, recognize_key):
     app, _ = _make(db_session)
     async with _client(app) as c:
@@ -268,9 +283,15 @@ async def test_model_and_language_checks(db_session, recognize_key):
     app, _ = _make(db_session)
     async with _client(app) as c:
         _assert_error(
-            await c.post(f"{URL}?model=whisper-large-v3", content=_wav(), headers=_h(recognize_key)),
+            await c.post(f"{URL}?model=whisper-small", content=_wav(), headers=_h(recognize_key)),
             409,
             "model_not_loaded",
+        )
+        # a catalogue model that can never be pinned here (no capability `recognize`)
+        _assert_error(
+            await c.post(f"{URL}?model=whisper-large-v3", content=_wav(), headers=_h(recognize_key)),
+            422,
+            "model_unavailable",
         )
         _assert_error(
             await c.post(f"{URL}?model=nope", content=_wav(), headers=_h(recognize_key)), 422, "model_unavailable"
@@ -541,7 +562,7 @@ async def test_keep_warm_disabled_with_zero(db_session):
     try:
         svc_mod.RecognizeService.keep_warm = lambda self, i, *a: started.append(i) or asyncio.sleep(0)
         async with app.router.lifespan_context(app):
-            pass
+            await asyncio.sleep(0.05)  # the keep-warm task gets to start
     finally:
         svc_mod.RecognizeService.keep_warm = monkey
     assert started == []
@@ -550,7 +571,7 @@ async def test_keep_warm_disabled_with_zero(db_session):
     try:
         svc_mod.RecognizeService.keep_warm = lambda self, i, *a: started.append(i) or asyncio.sleep(0)
         async with app.router.lifespan_context(app):
-            pass
+            await asyncio.sleep(0.05)  # the keep-warm task gets to start
     finally:
         svc_mod.RecognizeService.keep_warm = monkey
     assert started == [30]

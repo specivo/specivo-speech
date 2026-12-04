@@ -3761,10 +3761,10 @@
                   "type": "null"
                 }
               ],
-              "description": "A model this worker pins. A known model it does not pin: 409 `model_not_loaded` (`details.pinned` lists the pinned ones); an unknown one, or one not allowed on this path: 422 `model_unavailable`. Without it the pinned model that covers `language` serves the request, or the first pinned model when there is no `language`.",
+              "description": "A model this worker pins. A model allowed on this path that it does not pin: 409 `model_not_loaded` (`details.pinned` lists the pinned ones); an unknown one, or one not allowed on this path: 422 `model_unavailable`. Without it the pinned model that covers `language` serves the request; with `language=auto` the first pinned model that detects the language; without a `language` the first pinned model.",
               "title": "Model"
             },
-            "description": "A model this worker pins. A known model it does not pin: 409 `model_not_loaded` (`details.pinned` lists the pinned ones); an unknown one, or one not allowed on this path: 422 `model_unavailable`. Without it the pinned model that covers `language` serves the request, or the first pinned model when there is no `language`."
+            "description": "A model this worker pins. A model allowed on this path that it does not pin: 409 `model_not_loaded` (`details.pinned` lists the pinned ones); an unknown one, or one not allowed on this path: 422 `model_unavailable`. Without it the pinned model that covers `language` serves the request; with `language=auto` the first pinned model that detects the language; without a `language` the first pinned model."
           },
           {
             "name": "language",
@@ -3873,6 +3873,21 @@
           },
           "403": {
             "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "408": {
+            "description": "An upload arrived too slowly (`request_timeout`): below the deployment's minimum rate after a grace period. The connection is closed; retry, faster or from closer. Codes: `request_timeout`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6036,7 +6051,7 @@
           "language": {
             "type": "string",
             "title": "Language",
-            "description": "The language recognised: as requested, the model's one, or detected."
+            "description": "The language recognised: as requested, the model's one, or detected; `und` when a model that detects the language got audio below the silence threshold (nothing to detect)."
           },
           "audio": {
             "$ref": "#/components/schemas/RecognizedAudio"

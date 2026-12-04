@@ -29,6 +29,8 @@ log = logging.getLogger("realtime")
 
 # Decoding runs before the model gate; this bounds how many ffmpeg processes run at once.
 MAX_PARALLEL_DECODES = 2
+# Request bodies read at once (each up to RECOGNIZE_MAX_BYTES in memory); beyond: busy.
+MAX_PARALLEL_BODIES = 16
 # Decode this much past the limit, so "too long" can be told from "exactly at the limit".
 _DECODE_MARGIN_SECS = 1.0
 # The language of a detecting model's answer when it never ran (silence).
@@ -81,7 +83,7 @@ async def run(request: Request, params: Params, *, legacy: bool = False) -> Answ
 
     if models is None or not models.ready:
         raise retry_later(503, ErrorCode.NOT_READY, "The models are loading.", 5)
-    service, entry, language = models.route(params.model, params.language)
+    service, entry, language = models.route(params.model, params.language, legacy=legacy)
 
     decoded = await _decode(request, cfg, clock)
     request.state.audio_ms = decoded.duration_ms
@@ -117,8 +119,28 @@ async def run(request: Request, params: Params, *, legacy: bool = False) -> Answ
     return Answer(body, usage)
 
 
+async def _read_body(request: Request, cfg: RealtimeSettings, clock: _Clock) -> bytes:
+    """The body, read within the request's deadline and only while fewer than
+    ``MAX_PARALLEL_BODIES`` bodies are being read: memory stays bounded."""
+    bodies: asyncio.Semaphore = request.app.state.body_slots
+    if bodies.locked():
+        raise _busy()
+    async with bodies:
+        try:
+            async with asyncio.timeout(max(0.1, clock.deadline - clock.loop.time())):
+                return await read_audio(request, cfg)
+        except TimeoutError:
+            raise ApiError(
+                408,
+                ErrorCode.REQUEST_TIMEOUT,
+                "The body did not arrive within the deadline.",
+                retryable=True,
+                headers={"Connection": "close"},
+            ) from None
+
+
 async def _decode(request: Request, cfg: RealtimeSettings, clock: _Clock) -> audio.DecodedAudio:
-    body = await read_audio(request, cfg)
+    body = await _read_body(request, cfg, clock)
     t_decode = time.monotonic()
     slots: asyncio.Semaphore = request.app.state.decode_slots
     if slots.locked():

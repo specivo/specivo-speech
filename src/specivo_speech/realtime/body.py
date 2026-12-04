@@ -1,24 +1,26 @@
 """The audio of a recognize request, read into memory with a size cap.
 
-Multipart bodies are parsed in memory too, because the framework's own form parser
-spools uploads over 1 MB to a temporary file, and this worker writes no file.
+Multipart bodies are parsed in memory too, with the streaming parser underneath the
+framework's form parser (which itself spools uploads over 1 MB to a temporary file, and
+this worker writes no file).
 """
 
 from __future__ import annotations
 
-import asyncio
-from email.parser import BytesParser
-from email.policy import HTTP
+from typing import TYPE_CHECKING
 
 from fastapi import Request
+from python_multipart.exceptions import MultipartParseError
+from python_multipart.multipart import MultipartParser, parse_options_header
 
 from specivo_speech.api.v1.errors import ApiError, ErrorCode
 from specivo_speech.api.v1.schemas.recognize import AUDIO_TYPES
 from specivo_speech.core.settings import RealtimeSettings
 
+if TYPE_CHECKING:
+    from python_multipart.multipart import MultipartCallbacks
+
 _MULTIPART_OVERHEAD = 64 * 1024
-# A larger multipart body is parsed in a thread, not on the event loop (2 MB takes ~30 ms).
-_PARSE_INLINE_BYTES = 256 * 1024
 _AUDIO_TYPES = frozenset(AUDIO_TYPES)
 
 
@@ -49,10 +51,7 @@ async def read_audio(request: Request, cfg: RealtimeSettings) -> bytes:
     media = content_type.split(";", 1)[0].strip().lower()
     if media == "multipart/form-data":
         raw = await _read_capped(request, cfg.max_bytes + _MULTIPART_OVERHEAD)
-        if len(raw) > _PARSE_INLINE_BYTES:
-            data = await asyncio.to_thread(_multipart_file, content_type, raw)
-        else:
-            data = _multipart_file(content_type, raw)
+        data = _multipart_file(content_type, raw)
     elif media in _AUDIO_TYPES:
         data = await _read_capped(request, cfg.max_bytes)
     else:
@@ -68,15 +67,85 @@ async def read_audio(request: Request, cfg: RealtimeSettings) -> bytes:
     return data
 
 
+_MAX_PARTS = 8
+
+
 def _multipart_file(content_type: str, body: bytes) -> bytes:
-    """The ``file`` part of a multipart body, parsed in memory."""
-    message = BytesParser(policy=HTTP).parsebytes(
-        b"Content-Type: " + content_type.encode("latin-1") + b"\r\n\r\n" + body
-    )
-    if not message.is_multipart():
+    """The ``file`` part of a multipart body, parsed in memory by a streaming parser.
+
+    At most ``_MAX_PARTS`` parts, each with few and short headers, and nested multipart is
+    never descended into: a crafted body costs about as much as a plain one of its size.
+    """
+    _, options = parse_options_header(content_type)
+    boundary = options.get(b"boundary")
+    if not boundary:
         raise bad_audio("Malformed multipart body.")
-    for part in message.iter_parts():
-        if part.get_param("name", header="content-disposition") == "file":
-            payload = part.get_payload(decode=True)
-            return payload if isinstance(payload, bytes) else b""
-    raise bad_audio("The multipart body has no 'file' part.")
+    state = _Parts()
+    try:
+        MultipartParser(boundary, state.callbacks()).write(body)
+    except _TooManyParts:
+        raise bad_audio(f"The multipart body has more than {_MAX_PARTS} parts.") from None
+    except MultipartParseError:
+        raise bad_audio("Malformed multipart body.") from None
+    if state.file is None:
+        raise bad_audio("The multipart body has no 'file' part.")
+    return bytes(state.file)
+
+
+class _TooManyParts(Exception):
+    pass
+
+
+class _Parts:
+    """Callbacks of the streaming parser: keep the data of the first part named ``file``."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.file: bytearray | None = None
+        self._field = b""
+        self._value = b""
+        self._disposition = b""
+        self._current: bytearray | None = None
+
+    def callbacks(self) -> MultipartCallbacks:
+        return {
+            "on_part_begin": self._begin,
+            "on_header_field": self._header_field,
+            "on_header_value": self._header_value,
+            "on_header_end": self._header_end,
+            "on_headers_finished": self._headers_finished,
+            "on_part_data": self._data,
+            "on_part_end": self._end,
+        }
+
+    def _begin(self) -> None:
+        self.count += 1
+        if self.count > _MAX_PARTS:
+            raise _TooManyParts
+        self._disposition = b""
+        self._current = None
+
+    def _header_field(self, data: bytes, start: int, end: int) -> None:
+        self._field += data[start:end]
+
+    def _header_value(self, data: bytes, start: int, end: int) -> None:
+        self._value += data[start:end]
+
+    def _header_end(self) -> None:
+        if self._field.lower() == b"content-disposition":
+            self._disposition = self._value
+        self._field = self._value = b""
+
+    def _headers_finished(self) -> None:
+        _, params = parse_options_header(self._disposition)
+        if self.file is None and params.get(b"name") == b"file":
+            self._current = bytearray()
+
+    def _data(self, data: bytes, start: int, end: int) -> None:
+        if self._current is not None:
+            self._current += data[start:end]
+
+    def _end(self) -> None:
+        if self._current is not None and self.file is None:
+            self.file = self._current
+        self._current = None

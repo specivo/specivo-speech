@@ -86,6 +86,9 @@ services:
       # oversubscribes them). Pinning more than gigaam-v4-ctc also needs a larger
       # mem_limit: the catalogue's memory_mb of every pinned model together.
       WHISPER_THREADS: "2"
+      # Pinned models that do not fit this (MB, catalogue memory_mb) keep the worker not
+      # ready with a clear log line, instead of being killed at mem_limit.
+      REALTIME_MEMORY_BUDGET_MB: "2000"
     cpus: 2
     mem_limit: 2g
     memswap_limit: 2g

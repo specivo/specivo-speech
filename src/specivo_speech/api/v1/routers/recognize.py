@@ -38,6 +38,7 @@ its pinned models loaded; a deployment's reverse proxy routes `/v1/recognize` to
 
 ERRORS: dict[int, tuple[str, ...]] = {
     400: (ErrorCode.BAD_AUDIO,),
+    408: (ErrorCode.REQUEST_TIMEOUT,),
     409: (ErrorCode.MODEL_NOT_LOADED,),
     413: (ErrorCode.TOO_LARGE,),
     415: (ErrorCode.UNSUPPORTED_MEDIA_TYPE,),
