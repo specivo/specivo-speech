@@ -19,6 +19,15 @@ stays open while a model loads or transcribes). The job runs in a thread of its 
   and leaves it (``abandoned``; the process then exits). ``hurry`` (a second signal)
   hands it back at once.
 
+One job at a time is deliberate: throughput comes from batching chunks inside a job, and
+the model pool keeps several models loaded between jobs rather than running jobs side by
+side. Every worker write is conditional on ``claimed_by``, which is enough because no
+second thread of this worker can hold a claim; running jobs concurrently would need a
+fencing token per claim first. The claim passes the pool's loaded models (affinity: a
+job whose models are loaded is preferred within its priority, never for longer than
+``CLAIM_AFFINITY_MAX_SKIP_SECS``). Between jobs, models unused for
+``MODEL_IDLE_UNLOAD_SECS`` are unloaded.
+
 Without a job the loop waits for a notification or the next poll. When the database is
 unreachable it waits and retries with a growing delay; a failure that could not be
 recorded is kept and recorded once the database is back, so the job does not stay
@@ -66,6 +75,7 @@ _MAX_RECONNECT_DELAY = 30.0
 @dataclass
 class Worker:
     worker_id: uuid.UUID
+    # The model pool (``engines.pool.ModelPool``); None on a media-only worker.
     manager: Any
     blobs: BlobStore
     config: QueueConfig = field(default_factory=QueueConfig)
@@ -75,7 +85,6 @@ class Worker:
     reconnect_delay: float = 2.0
     # A failure that could not be written yet: (job, error).
     unrecorded: tuple[JobRow, BaseException] | None = None
-    last_work: float = field(default_factory=time.monotonic)
     last_beat: float = 0.0
     # Set by a second stop signal: hand the job back now.
     hurry: threading.Event = field(default_factory=threading.Event)
@@ -110,13 +119,12 @@ class Worker:
             self._record_or_keep(job, error)
         if shutdown.is_set():
             return False
-        job = claims.claim(self.worker_id, self.config)
+        job = claims.claim(self.worker_id, self.config, held=self._models())
         if job is None:
             self.idle()
             self.waiter.wait(self.config.poll_secs, shutdown)
             return False
         self.work_on(job, shutdown)
-        self.last_work = time.monotonic()
         return True
 
     # -- steps ---------------------------------------------------------------
@@ -239,6 +247,8 @@ class Worker:
             self._hand_back(job)
 
     def _back_to_idle(self) -> None:
+        if self.manager is not None:
+            self.manager.job_done()
         try:
             claims.report_state(self.worker_id, "idle", self._models())
             self.last_beat = time.monotonic()
@@ -259,13 +269,8 @@ class Worker:
             return None
 
     def _maybe_unload(self) -> None:
-        """Release the resident model after ``idle_unload_secs`` without work (0: never)."""
-        if self.manager is None or self.idle_unload_secs <= 0 or self.manager.current_id() is None:
+        """Unload the models not used for ``idle_unload_secs`` (0: never; warm models stay)."""
+        if self.manager is None or self.idle_unload_secs <= 0:
             return
-        idle_for = time.monotonic() - self.last_work
-        if idle_for < self.idle_unload_secs:
-            return
-        model_id = self.manager.current_id()
-        self.manager.release()
-        self.last_beat = 0.0  # report the change with the next beat
-        log.info("Model %s unloaded after %.0fs without work", model_id, idle_for)
+        if self.manager.unload_idle(self.idle_unload_secs):
+            self.last_beat = 0.0  # report the change with the next beat

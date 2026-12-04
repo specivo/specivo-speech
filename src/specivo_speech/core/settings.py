@@ -525,6 +525,11 @@ class QueueSettings(BaseSettings):
     # LISTEN for new jobs on a dedicated connection; off behind a transaction pooler.
     queue_listen: EnvFlag = Field(default=True, alias="QUEUE_LISTEN")
     queue_poll_secs: float = Field(default=5.0, gt=0, alias="QUEUE_POLL_SECS")
+    # Affinity: an inference worker prefers, within the best priority, a job whose models
+    # it holds, but never skips a job that has been claimable this long (0: no affinity).
+    claim_affinity_max_skip_secs: float = Field(default=120.0, ge=0, alias="CLAIM_AFFINITY_MAX_SKIP_SECS")
+    # How many of the best claimable jobs a claim looks at for one whose models are held.
+    claim_affinity_window: int = Field(default=32, ge=1, le=1000, alias="CLAIM_AFFINITY_WINDOW")
 
     @field_validator("worker_pools")
     @classmethod
@@ -578,9 +583,26 @@ class DaemonSettings(QueueSettings, MediaSettings, EngineSettings, BlobSettings,
     device: str = Field(default="cuda", alias="DEVICE")
     compute_type: str = Field(default="float16", alias="COMPUTE_TYPE")
     diarize_device: str | None = Field(default=None, alias="DIARIZE_DEVICE")
-    # Release the model after this many idle seconds; 0 keeps it loaded.
-    model_idle_unload_secs: float = Field(default=0.0, alias="MODEL_IDLE_UNLOAD_SECS")
+    # The model pool (engines.pool). Memory in MB the loaded models may take, by their
+    # catalogue memory_mb: on the CPU and Apple MPS (0: 75 % of the container's memory
+    # limit, else of the machine's memory), and on a CUDA card (0: 90 % of the card).
+    worker_memory_budget_mb: int = Field(default=0, ge=0, alias="WORKER_MEMORY_BUDGET_MB")
+    worker_gpu_memory_budget_mb: int = Field(default=0, ge=0, alias="WORKER_GPU_MEMORY_BUDGET_MB")
+    # Catalogue ids loaded at start and never unloaded (comma-separated).
+    warm_models: str = Field(default="", alias="WARM_MODELS")
+    # Aligners (one per language) kept loaded at most; one more unloads the least valuable.
+    aligners_kept: int = Field(default=2, ge=1, le=16, alias="ALIGNERS_KEPT")
+    # Unload a model (warm ones excepted) not used for this many seconds; 0 keeps it.
+    model_idle_unload_secs: float = Field(default=0.0, ge=0, alias="MODEL_IDLE_UNLOAD_SECS")
     migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")
+
+    @field_validator("warm_models")
+    @classmethod
+    def _warm_list(cls, v: str) -> str:
+        return ",".join(dict.fromkeys(name.strip() for name in v.split(",") if name.strip()))
+
+    def warm_model_ids(self) -> tuple[str, ...]:
+        return tuple(self.warm_models.split(",")) if self.warm_models else ()
 
 
 def load_daemon_settings() -> DaemonSettings:

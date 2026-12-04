@@ -76,7 +76,7 @@ def test_adapter_modules_import_no_ml_library() -> None:
     """An adapter imports its library in ``load``, never at module import."""
     code = (
         "import sys\n"
-        "import specivo_speech.engines.host, specivo_speech.engines.silero, specivo_speech.engines.whisper\n"
+        "import specivo_speech.engines.pool, specivo_speech.engines.silero, specivo_speech.engines.whisper\n"
         "import specivo_speech.engines.gigaam_asr, specivo_speech.engines.align, specivo_speech.engines.diarize\n"
         "import specivo_speech.workers.inference\n"
         "heavy = {'torch', 'whisperx', 'faster_whisper', 'gigaam', 'pyannote', 'onnxruntime', 'ctranslate2'}\n"
@@ -327,11 +327,14 @@ class AlignLoader:
         return FakeAlignModel(language)
 
 
-def _aligner(loader: AlignLoader) -> align.Wav2Vec2Aligner:
-    """The aligner with the plan's models for English and Thai."""
+EN_ALIGNER = catalogue.cached().require("wav2vec2-base-960h-en")
+TH_ALIGNER = catalogue.cached().require("wav2vec2-large-xlsr-53-th")
+
+
+def _aligner(loader: AlignLoader, entry: Any = EN_ALIGNER) -> align.Wav2Vec2Aligner:
+    """The aligner of one catalogue entry, loaded."""
     adapter = align.Wav2Vec2Aligner(backend=loader)
-    cat = catalogue.cached()
-    adapter.use({"en": cat.require("wav2vec2-base-960h-en"), "th": cat.require("wav2vec2-large-xlsr-53-th")})
+    adapter.load(entry, "cpu", "int8")
     return adapter
 
 
@@ -342,23 +345,26 @@ def _segments(language: str = "en") -> list[RecSegment]:
     ]
 
 
-def test_aligner_times_words_and_loads_a_language_on_demand(
-    tmp_path: Path, ctx: KitContext, monkeypatch, caplog
-) -> None:
+def test_aligner_times_words_with_its_entry(tmp_path: Path, ctx: KitContext, monkeypatch, caplog) -> None:
     loader = AlignLoader()
-    adapter = _aligner(loader)
-    adapter.load(None, "cpu", "int8")
-    assert loader.loaded == [], "nothing is preloaded"
+    adapter = align.Wav2Vec2Aligner(backend=loader)
+    with pytest.raises(RuntimeError, match="not loaded"):
+        adapter.align(_audio(tmp_path), _segments(), "en", ctx=ctx)
+    adapter.load(EN_ALIGNER, "cpu", "int8")
+    adapter.load(EN_ALIGNER, "cpu", "int8")
+    assert loader.loaded == ["en"] and adapter.language == "en", "loaded once"
     audio = _audio(tmp_path)
     out = run_aligner(adapter, audio, _segments(), "en", ctx, monkeypatch, caplog)
     assert [w.w for w in _timed(out[0])] == ["Good", "morning", "to", "you"], "an untimed word is left out"
     assert out[0].start_ms == 500 and out[0].end_ms == _timed(out[0])[-1].end_ms
-    run_aligner(adapter, audio, _segments("th"), "th", ctx, monkeypatch, caplog)
-    run_aligner(adapter, audio, _segments("th"), "th", ctx, monkeypatch, caplog)
-    assert loader.loaded == ["en", "th"] and adapter.language == "th", "one model at a time, on demand"
+    run_aligner(adapter, audio, _segments(), "en-US", ctx, monkeypatch, caplog)
+    adapter.load(TH_ALIGNER, "cpu", "int8")
+    assert loader.loaded == ["en", "th"] and adapter.language == "th", "another entry replaces the model"
+    adapter.unload()
+    assert adapter.language is None
 
 
-def test_aligner_without_a_model_for_the_language(tmp_path: Path, ctx: KitContext) -> None:
+def test_aligner_refuses_a_language_its_entry_does_not_cover(tmp_path: Path, ctx: KitContext) -> None:
     adapter = _aligner(AlignLoader())
     with pytest.raises(PermanentStageError) as raised:
         adapter.align(_audio(tmp_path), _segments("de"), "de", ctx=ctx)

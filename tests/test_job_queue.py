@@ -166,6 +166,124 @@ class TestPools:
         assert job.pool == "inference"
 
 
+def _planned(
+    tenant: Tenant, recognizer: str, aligner: str | None = None, priority: int = 5, ago: float = 0.0
+) -> uuid.UUID:
+    """An inference job whose plan uses ``recognizer`` (and ``aligner`` for English),
+    claimable since ``ago`` seconds."""
+    alignment = {"status": "planned", "models": {"en": aligner}} if aligner else {"status": "not_requested"}
+    plan = {"version": 1, "stages": {"recognition": {"status": "planned", "model": recognizer}, "alignment": alignment}}
+    with begin() as conn:
+        job_id = jobs.create(
+            conn,
+            tenant.context,
+            jobs.NewJob(
+                id=new_id(), request={}, plan=plan, pool="inference", priority=priority, primary_model_id=recognizer
+            ),
+        ).id
+    if ago:
+        with guard.unguarded(), begin() as conn:
+            conn.execute(
+                update(jobs_table)
+                .where(jobs_table.c.id == job_id)
+                .values(run_after=datetime.now(UTC) - timedelta(seconds=ago))
+            )
+    return job_id
+
+
+def _claim_holding(*held: str, max_skip: float = 120, window: int = 32, pools: tuple[str, ...] = ("inference",)):
+    affinity = jobs.Affinity(frozenset(held), max_skip, window)
+    with begin() as conn:
+        job = jobs.claim_next(conn, pools=pools, worker_id=helpers.WORKER, lease_secs=300, affinity=affinity)
+    return job.id if job is not None else None
+
+
+class TestAffinity:
+    def test_a_job_whose_model_is_held_goes_first_within_its_priority(self, north: Tenant) -> None:
+        other = _planned(north, "whisper-small", ago=30)
+        held = _planned(north, "gigaam-v4-ctc", ago=20)
+        assert _claim_holding("gigaam-v4-ctc") == held
+        assert _claim_holding("gigaam-v4-ctc") == other, "then the rest in order"
+
+    def test_without_held_models_the_order_is_unchanged(self, north: Tenant) -> None:
+        first, second = _planned(north, "whisper-small", ago=30), _planned(north, "gigaam-v4-ctc", ago=20)
+        assert [_claim_holding(), _claim_holding()] == [first, second]
+        first, second = _planned(north, "whisper-small", ago=30), _planned(north, "gigaam-v4-ctc", ago=20)
+        assert [_claim_holding("gigaam-v4-ctc", max_skip=0)] == [first], "0 turns affinity off"
+        assert _claim_holding() == second
+
+    def test_priority_wins_over_affinity(self, north: Tenant) -> None:
+        urgent = _planned(north, "whisper-small", priority=8, ago=1)
+        _planned(north, "gigaam-v4-ctc", priority=5, ago=60)
+        assert _claim_holding("gigaam-v4-ctc") == urgent
+
+    def test_the_recogniser_counts_more_than_an_aligner_and_ties_keep_the_order(self, north: Tenant) -> None:
+        head = _planned(north, "whisper-base", ago=50)
+        aligner_only = _planned(north, "whisper-base", "wav2vec2-base-960h-en", ago=40)
+        recogniser = _planned(north, "whisper-small", ago=30)
+        both = _planned(north, "whisper-small", "wav2vec2-base-960h-en", ago=20)
+        later_both = _planned(north, "whisper-small", "wav2vec2-base-960h-en", ago=10)
+        held = ("whisper-small", "wav2vec2-base-960h-en")
+        assert [_claim_holding(*held) for _ in range(3)] == [both, later_both, recogniser]
+        assert [_claim_holding(*held) for _ in range(2)] == [aligner_only, head]
+
+    def test_a_job_claimable_for_the_bound_is_never_skipped(self, north: Tenant) -> None:
+        overdue = _planned(north, "whisper-small", ago=200)
+        held = _planned(north, "gigaam-v4-ctc", ago=10)
+        assert _claim_holding("gigaam-v4-ctc", max_skip=120) == overdue
+        assert _claim_holding("gigaam-v4-ctc", max_skip=120) == held
+
+    def test_no_job_starves_under_a_stream_of_affine_jobs(self, north: Tenant) -> None:
+        """New jobs for the held model keep coming; the other job waits at most the bound."""
+        starving = _planned(north, "whisper-small", ago=0)
+        taken: list[uuid.UUID] = []
+        for step in range(12):
+            age = (step + 1) * 15  # the starving job has waited this long when the step claims
+            with guard.unguarded(), begin() as conn:
+                conn.execute(
+                    update(jobs_table)
+                    .where(jobs_table.c.id == starving)
+                    .values(run_after=datetime.now(UTC) - timedelta(seconds=age))
+                )
+            _planned(north, "gigaam-v4-ctc", ago=1)
+            job = _claim_holding("gigaam-v4-ctc", max_skip=120)
+            assert job is not None
+            taken.append(job)
+            if job == starving:
+                assert age >= 120, "taken only once it reached the bound"
+                break
+        assert starving in taken and len(taken) == 8, "skipped while under 120 s, taken at 120 s"
+
+    def test_affinity_looks_only_at_the_window(self, north: Tenant) -> None:
+        first = _planned(north, "whisper-small", ago=50)
+        _planned(north, "whisper-small", ago=40)
+        _planned(north, "gigaam-v4-ctc", ago=30)
+        assert _claim_holding("gigaam-v4-ctc", window=2) == first
+
+    def test_media_jobs_ignore_affinity(self, north: Tenant) -> None:
+        media = _job(north, pool="media")
+        assert _claim_holding("whisper-small", pools=("media",)) == media
+
+    def test_a_job_taken_meanwhile_falls_back_to_the_best(self, north: Tenant, monkeypatch: pytest.MonkeyPatch) -> None:
+        head = _planned(north, "whisper-small", ago=30)
+        affine = _planned(north, "gigaam-v4-ctc", ago=20)
+        real = jobs._affine_choice
+
+        def taken_meanwhile(conn, pool, affinity):
+            chosen = real(conn, pool, affinity)
+            assert chosen == affine
+            with guard.unguarded():
+                conn.execute(
+                    update(jobs_table)
+                    .where(jobs_table.c.id == affine)
+                    .values(run_after=datetime.now(UTC) + timedelta(hours=1))
+                )
+            return chosen
+
+        monkeypatch.setattr(jobs, "_affine_choice", taken_meanwhile)
+        assert _claim_holding("gigaam-v4-ctc") == head
+
+
 class TestLease:
     def test_the_owner_extends_it_others_do_not(self, north: Tenant) -> None:
         _job(north)

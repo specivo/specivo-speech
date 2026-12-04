@@ -1,14 +1,12 @@
 """``wav2vec2-align``: word times by forced alignment with a wav2vec2 model per language
 (WhisperX's alignment).
 
-The model of a language is loaded on demand, the first time segments of that language
-come, and replaces the model of the language before it: one aligner model is held at a
-time. (There is no preloaded list of languages: each one costs about 1 GB.) Which model
-serves a language is the job's plan: ``use()`` gives the adapter the catalogue entry of
-each language (the planner chose them from the installed aligners); a language without
-one is ``alignment_unavailable``. Every model is loaded from its directory under
-``MODELS_DIR`` (``models install``): a Hugging Face checkpoint by path, a torchaudio
-bundle by name with its weight file in that directory. Nothing is downloaded.
+One adapter holds one catalogue entry, the aligner of one language: ``load`` loads it,
+``unload`` drops it. Which aligners stay loaded, and how many languages at a time, is the
+model pool's (``engines.pool``): it makes one adapter per entry and routes each language
+to its own (``engines.pool.PooledAligner``). Every model is loaded from its directory
+under ``MODELS_DIR`` (``models install``): a Hugging Face checkpoint by path, a
+torchaudio bundle by name with its weight file in that directory. Nothing is downloaded.
 
 Each segment is aligned on its own, so the segments come back in the same number and
 order: ``words`` filled with the words the aligner could time (a word it could not
@@ -23,8 +21,8 @@ Only each segment's own samples (with ``PAD_MS`` around them) are read from the 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 from specivo_speech.core import models_dir
@@ -99,44 +97,41 @@ def _load_backend(model: ModelEntry, language: str, device: str) -> AlignBackend
 
 @dataclass
 class Wav2Vec2Aligner:
-    """``Aligner``. ``backend`` loads one language's model (a fake in tests); ``models``
-    is the catalogue entry of each language (``use``)."""
+    """``Aligner`` of one catalogue entry (one language). ``backend`` loads its model (a
+    fake in tests)."""
 
     backend: Callable[[ModelEntry, str, str], AlignBackend] = _load_backend
     device: str = "cpu"
-    models: Mapping[str, ModelEntry] = field(default_factory=dict)
-    _language: str | None = None
+    entry: ModelEntry | None = None
     _model: AlignBackend | None = None
 
     def info(self) -> AdapterInfo:
         return AdapterInfo(name="wav2vec2-align", library="whisperx", version=library_version("whisperx"))
 
     def load(self, model: ModelEntry | None = None, device: str = "cpu", compute_type: str = "") -> None:
-        """Nothing is loaded yet: a language's model loads when its segments come."""
-        self.device = device
-
-    def use(self, models: Mapping[str, ModelEntry]) -> None:
-        """The aligner of each language for the next job (its plan's choice)."""
-        self.models = dict(models)
+        if model is None:
+            raise ValueError("an aligner loads a catalogue entry")
+        if self._model is not None and self.entry is not None and self.entry.id == model.id:
+            return
+        self.unload()
+        self.entry, self.device = model, device
+        self._model = self.backend(model, model.languages[0], device)
 
     def unload(self) -> None:
         if self._model is not None:
-            self._model, self._language = None, None
+            self._model = None
             free_device_memory()
 
     @property
     def language(self) -> str | None:
-        """The language whose model is loaded now."""
-        return self._language
+        """The language of the entry loaded now."""
+        return self.entry.languages[0] if self._model is not None and self.entry is not None else None
 
-    def _for(self, language: str) -> AlignBackend:
-        if self._model is None or self._language != language:
-            entry = self.models.get(language) or self.models.get(primary(language))
-            if entry is None:
-                raise PermanentStageError("alignment_unavailable", f"no aligner installed for {language}")
-            self.unload()  # one aligner model at a time
-            self._model = self.backend(entry, language, self.device)
-            self._language = language
+    def _loaded(self, language: str) -> AlignBackend:
+        if self._model is None or self.entry is None:
+            raise RuntimeError("the aligner is not loaded")
+        if language not in self.entry.languages and primary(language) not in self.entry.languages:
+            raise PermanentStageError("alignment_unavailable", f"the aligner {self.entry.id} does not cover {language}")
         return self._model
 
     def align(
@@ -144,7 +139,7 @@ class Wav2Vec2Aligner:
     ) -> list[RecSegment]:
         if not segments:
             return []
-        model = self._for(language)
+        model = self._loaded(language)
         out: list[RecSegment] = []
         failures = 0
         last_error: Exception | None = None

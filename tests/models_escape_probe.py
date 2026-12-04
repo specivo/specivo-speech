@@ -143,8 +143,8 @@ def _loads() -> dict[str, Any]:
 
     def aligner(language: str) -> Any:
         adapter = Wav2Vec2Aligner()
-        adapter.use({language: cat.require(LOADED[f"aligner-{language}"])})
-        return adapter._for(language)
+        adapter.load(cat.require(LOADED[f"aligner-{language}"]), "cpu")
+        return adapter
 
     return {
         "silero": lambda: SileroVad().load(),

@@ -18,8 +18,8 @@ Rules for adapters (see the pipeline design page):
 - yield, return or raise only the types and errors of ``stages``.
 
 Model memory (``load``, ``unload``) is the ``Loadable`` protocol. Every adapter of
-``engines`` is ``Loadable``; the model host (``engines.host``) loads them, and the model
-pool (budgets, eviction) takes that over later.
+``engines`` is ``Loadable``; the model pool (``engines.pool``) loads and unloads them
+within the worker's memory budget.
 """
 
 from __future__ import annotations

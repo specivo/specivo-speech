@@ -177,3 +177,76 @@ def test_a_required_alignment_that_fails_fails_the_job(audio: AudioRef, tmp_path
     assert failed.value.stage == "alignment"
     result = _run(plan(_plan(), host, audio), audio, tmp_path)
     assert result.warnings[0]["code"] == "alignment_failed"
+
+
+# -- the stages through the real model pool ------------------------------------------
+
+
+class _Loaded:
+    """A fake adapter with load and unload, timed on the runner's records."""
+
+    def __init__(self, inner: Any, events: list[str], name: str) -> None:
+        self._inner, self._events, self._name = inner, events, name
+
+    def load(self, entry: Any, device: str, compute_type: str) -> None:
+        self._events.append(f"load {entry.id}")
+
+    def unload(self) -> None:
+        self._events.append(f"unload {self._name}")
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+
+def _real_pool(events: list[str], budget_mb: int | None = None) -> Any:
+    from specivo_speech.engines.pool import Budget, ModelPool
+
+    fake = Host()
+    inner = {
+        "silero-vad": "vad",
+        "faster-whisper": "recognizer",
+        "gigaam": "recognizer",
+        "wav2vec2-align": "aligner",
+        "pyannote": "diarizer",
+    }
+    return ModelPool(
+        device="cpu",
+        compute_type="int8",
+        catalogue=catalogue.cached(),
+        models_dir=Path("/nonexistent"),
+        budget=Budget(budget_mb),
+        adapters={name: (lambda n=name, k=kind: _Loaded(fake._adapters[k], events, n)) for name, kind in inner.items()},
+    )
+
+
+def test_through_the_pool_models_stay_loaded_for_the_next_job(audio: AudioRef, tmp_path: Path) -> None:
+    events: list[str] = []
+    pool = _real_pool(events)
+    for _ in range(2):
+        result = _run(plan(_plan(language="en"), pool, audio), audio, tmp_path)
+        assert _statuses(result)["alignment"] == ("ok", None)
+    assert events == ["load silero-vad-v6", "load whisper-small", "load wav2vec2-base-960h-en"]
+    assert dict(pool.stats.loads) == {"silero-vad-v6": 1, "whisper-small": 1, "wav2vec2-base-960h-en": 1}
+    assert set(pool._job) == set(_plan(language="en").models()), "the pool knows the job's models"
+
+
+def test_through_the_pool_the_aligner_loads_before_its_stage_is_timed(audio: AudioRef, tmp_path: Path) -> None:
+    events: list[str] = []
+    pool = _real_pool(events)
+    stages = plan(_plan(language="en"), pool, audio)
+    (alignment,) = [s for s in stages if s.stage == StageName.ALIGNMENT]
+    assert alignment.routes[0].load is not None
+    alignment.routes[0].load()
+    assert events[-1] == "load wav2vec2-base-960h-en", "the route's untimed load loads the language's aligner"
+
+
+def test_through_a_pool_that_fits_one_model_the_stages_take_turns(audio: AudioRef, tmp_path: Path) -> None:
+    events: list[str] = []
+    pool = _real_pool(events, budget_mb=7600)  # whisper-small (7500 on cpu) + the vad, nothing more
+    result = _run(plan(_plan(language="en"), pool, audio), audio, tmp_path)
+    assert _statuses(result)["alignment"] == ("ok", None)
+    assert events[:2] == ["load silero-vad-v6", "load whisper-small"]
+    assert "unload faster-whisper" in events[2:-1] and events[-1] == "load wav2vec2-base-960h-en", (
+        "the recogniser makes room for the aligner after recognition"
+    )
+    assert pool.used_mb() <= 7600

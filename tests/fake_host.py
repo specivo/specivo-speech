@@ -1,4 +1,4 @@
-"""A model host with fake stage adapters (no model, no ML library), for worker tests.
+"""A model pool with fake stage adapters (no model, no ML library), for worker tests.
 
 The voice activity adapter finds speech over the whole file; the recogniser gives
 "Good morning." for each chunk (and times its words itself unless ``native_words`` is
@@ -71,6 +71,9 @@ class FakeRecognizer:
 
 
 class FakeAligner:
+    def preload(self) -> None:
+        pass
+
     def info(self) -> AdapterInfo:
         return AdapterInfo(name="fake-aligner", library="fake")
 
@@ -116,12 +119,20 @@ class FakeHost:
         self.native_words = native_words
         self.installed = list(installed)
         self.aligner_models: dict[str, str] | None = None
+        self.expected: list[str] = []
+        self.warm: tuple[str, ...] = ()
         self._adapters: dict[str, Any] = {
             "vad": FakeVad(),
             "recognizer": FakeRecognizer(self),
             "aligner": FakeAligner(),
             "diarizer": FakeDiarizer(),
         }
+
+    def expect(self, model_ids: Any) -> None:
+        self.expected = list(model_ids)
+
+    def job_done(self) -> None:
+        self.expected = []
 
     def adapter(self, kind: str, model_id: str | None = None) -> Any:
         return self._adapters[kind]
@@ -141,12 +152,13 @@ class FakeHost:
     def loadable(self) -> list[str]:
         return list(self.installed)
 
-    def current_id(self) -> str | None:
-        return self.loaded
-
     def loaded_ids(self) -> list[str]:
         return [self.loaded] if self.loaded else []
 
-    def release(self) -> None:
-        self.loaded = None
+    def unload_idle(self, idle_secs: float) -> list[str]:
+        """Everything counts as idle here."""
+        if not self.loaded or idle_secs <= 0:
+            return []
+        gone, self.loaded = [self.loaded], None
         self.released += 1
+        return gone

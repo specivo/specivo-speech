@@ -1,0 +1,487 @@
+"""The model pool: a worker's stage adapters and their models, kept within a memory budget.
+
+The pool holds every kind of model a job's plan names (recognisers, one aligner per
+language, the diarizer, the voice activity model), one adapter per catalogue entry, and
+keeps them loaded after the job, so the next job that needs the same model does not load
+it again. What stays loaded is decided by:
+
+- **The budget.** Each model counts its catalogue ``memory_mb`` for the device it loads on
+  (the deployment overlay corrects an estimate). Models on the CPU or Apple's MPS count
+  against the host budget (``WORKER_MEMORY_BUDGET_MB``; by default ``HOST_SHARE`` of the
+  container's memory limit, or of the machine's memory); models on a CUDA card against
+  the GPU budget (``WORKER_GPU_MEMORY_BUDGET_MB``; by default ``GPU_SHARE`` of the card).
+  A model that does not fit makes room first: loaded models are unloaded until it does.
+- **Eviction order.** The models the running job does not use go first; among the rest,
+  the one with the least credit. A model's credit is set at every use to the pool's
+  inflation value plus its load cost (the seconds its last load took; an estimate from
+  its size before it has loaded once). Unloading a model raises the inflation value to
+  its credit. This is GreedyDual: least recently used, weighted by what a reload costs,
+  so a model that is slow to load stays longer than one that is quick.
+- **Aligners.** At most ``aligners_kept`` aligners (languages) stay loaded; loading one
+  more unloads the least valuable other aligner first.
+- **Warm models** (``WARM_MODELS``) are loaded at start and never unloaded.
+- **Idle unload.** ``unload_idle`` unloads every model (warm ones excepted) not used for
+  ``MODEL_IDLE_UNLOAD_SECS``.
+
+After unloading, the memory is given back: each adapter drops its model and frees the
+device caches, then the pool collects garbage and, on Linux with glibc, calls
+``malloc_trim`` (``engines.memory``).
+
+A model that can never fit (its need above the budget left beside the warm models) is
+not in ``loadable()``, so the worker does not register it and the planner does not route
+to it here. Every model comes from the catalogue and is loaded from its directory under
+``MODELS_DIR``; one that is not installed fails to load with ``ModelNotInstalled``.
+
+The pool serves one job at a time (the worker runs one); a lock keeps the worker loop's
+reads (``loaded_ids``, ``unload_idle``) consistent with a job's loads.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from specivo_speech.engines import memory
+from specivo_speech.registry import installed
+from specivo_speech.registry.catalogue import Catalogue, ModelEntry, UnknownModel, primary
+from specivo_speech.stages.errors import PermanentStageError
+from specivo_speech.stages.protocols import StageContext
+from specivo_speech.stages.types import AdapterInfo, AudioRef, RecSegment
+
+log = logging.getLogger("daemon.model_pool")
+
+Kind = Literal["vad", "recognizer", "aligner", "diarizer"]
+
+# Share of the container's (or machine's) memory the host budget takes by default; the
+# rest is the process itself, the libraries and the operating system.
+HOST_SHARE = 0.75
+# Share of a CUDA card's memory the GPU budget takes by default.
+GPU_SHARE = 0.9
+# Load cost of a model that has not loaded yet: its memory at this many MB per second.
+ESTIMATED_LOAD_MB_PER_SEC = 500.0
+# Memory domains: what a model's memory counts against.
+HOST, GPU = "host", "gpu"
+# The order ``loaded_ids`` lists kinds in (the recogniser first: the worker's main model).
+_KIND_ORDER = ("recognizer", "aligner", "diarizer", "vad")
+
+
+def _silero() -> Any:
+    from specivo_speech.engines.silero import SileroVad
+
+    return SileroVad()
+
+
+def _whisper() -> Any:
+    from specivo_speech.engines.whisper import WhisperRecognizer
+
+    return WhisperRecognizer()
+
+
+def _gigaam() -> Any:
+    from specivo_speech.engines.gigaam_asr import GigaAMRecognizer
+
+    return GigaAMRecognizer()
+
+
+def _aligner() -> Any:
+    from specivo_speech.engines.align import Wav2Vec2Aligner
+
+    return Wav2Vec2Aligner()
+
+
+def _pyannote() -> Any:
+    from specivo_speech.engines.diarize import PyannoteDiarizer
+
+    return PyannoteDiarizer()
+
+
+# The adapter of each catalogue ``adapter`` name.
+ADAPTERS: dict[str, Callable[[], Any]] = {
+    "silero-vad": _silero,
+    "faster-whisper": _whisper,
+    "gigaam": _gigaam,
+    "wav2vec2-align": _aligner,
+    "pyannote": _pyannote,
+}
+
+
+class ModelDoesNotFit(RuntimeError):
+    """A model needs more memory than the budget leaves beside the warm models."""
+
+
+def domain_of(device: str) -> str:
+    """What a model on ``device`` counts against: a CUDA card, or the host's memory
+    (the CPU, and Apple's MPS, which shares it)."""
+    return GPU if device.startswith("cuda") else HOST
+
+
+def need_mb(entry: ModelEntry, device: str) -> int:
+    """The catalogue's memory for ``device`` (``cuda:1`` reads ``cuda``); the least it
+    lists when the device is not listed."""
+    listed = entry.device(device.split(":", 1)[0])
+    return listed.memory_mb if listed is not None else entry.cost()
+
+
+@dataclass(frozen=True)
+class Budget:
+    """Memory in MB the pool may fill. ``host_mb`` None: no limit. ``gpu_mb`` None:
+    ``GPU_SHARE`` of the card, read at the first model on it (no limit when unknown).
+    ``source`` says where the host figure came from (for the start-up log)."""
+
+    host_mb: int | None = None
+    gpu_mb: int | None = None
+    source: str = "no limit"
+
+    @classmethod
+    def from_settings(
+        cls,
+        host_mb: int,
+        gpu_mb: int,
+        limit: Callable[[], memory.MemoryLimit | None] = memory.memory_limit,
+    ) -> Budget:
+        """``host_mb`` / ``gpu_mb`` as configured; 0 derives them."""
+        gpu = gpu_mb if gpu_mb > 0 else None
+        if host_mb > 0:
+            return cls(host_mb, gpu, "WORKER_MEMORY_BUDGET_MB")
+        found = limit()
+        if found is None:
+            return cls(None, gpu, "no limit (the memory size is unknown)")
+        where = "the container's limit" if found.source == "cgroup" else "the machine's memory"
+        return cls(int(found.mb * HOST_SHARE), gpu, f"{HOST_SHARE:.0%} of {where} ({found.mb} MB)")
+
+
+@dataclass
+class _Slot:
+    """One catalogue entry's adapter and its place in the pool."""
+
+    entry: ModelEntry
+    adapter: Any
+    device: str
+    need_mb: int
+    domain: str
+    loaded: bool = False
+    pinned: bool = False
+    credit: float = 0.0
+    last_used: float = 0.0
+    load_secs: float | None = None
+
+    @property
+    def kind(self) -> str:
+        return self.entry.kind
+
+    def cost(self) -> float:
+        """Seconds a reload costs: the last load's, else an estimate from the size."""
+        if self.load_secs is not None:
+            return max(self.load_secs, 0.01)
+        return self.need_mb / ESTIMATED_LOAD_MB_PER_SEC
+
+
+@dataclass
+class PoolStats:
+    """Counts per model id since the start: loads, and unloads by reason."""
+
+    loads: Counter[str] = field(default_factory=Counter)
+    evictions: Counter[str] = field(default_factory=Counter)
+    idle_unloads: Counter[str] = field(default_factory=Counter)
+
+
+@dataclass
+class ModelPool:
+    device: str
+    compute_type: str
+    catalogue: Catalogue
+    models_dir: Path
+    diarize_device: str | None = None
+    budget: Budget = field(default_factory=Budget)
+    warm: Sequence[str] = ()
+    aligners_kept: int = 2
+    adapters: Mapping[str, Callable[[], Any]] = field(default_factory=lambda: dict(ADAPTERS))
+    clock: Callable[[], float] = time.monotonic
+    gpu_probe: Callable[[str], int | None] = memory.gpu_memory_mb
+    stats: PoolStats = field(default_factory=PoolStats)
+    _slots: dict[str, _Slot] = field(default_factory=dict)
+    _job: frozenset[str] = frozenset()
+    _inflation: float = 0.0
+    _gpu_mb: int | None = None
+    _gpu_known: bool = False
+    _lock: threading.RLock = field(default_factory=threading.RLock)
+
+    # -- what the worker asks --------------------------------------------------
+
+    def loaded_ids(self) -> list[str]:
+        """Every model loaded now, the recognisers first (the worker's row, and the
+        affinity of its claims)."""
+        with self._lock:
+            loaded = [s for s in self._slots.values() if s.loaded]
+        return [s.entry.id for s in sorted(loaded, key=lambda s: (_KIND_ORDER.index(s.kind), s.entry.id))]
+
+    def loadable(self) -> list[str]:
+        """The catalogue ids this worker can load: installed, adapter importable, listed
+        for the device it would load them on (diarizers: the diarization device;
+        everything else: the worker's device), and small enough for the budget left
+        beside the warm models."""
+        diarize = self.diarize_device or self.device
+        found = set(installed.loadable_ids(self.catalogue, self.models_dir, [self.device]))
+        if diarize != self.device:
+            found = {i for i in found if self.catalogue.entries[i].kind != "diarizer"}
+        found |= {
+            i
+            for i in installed.loadable_ids(self.catalogue, self.models_dir, [diarize])
+            if self.catalogue.entries[i].kind == "diarizer"
+        }
+        return [e.id for e in self.catalogue if e.id in found and self._fits_ever(e)]
+
+    def load_warm(self) -> None:
+        """Load and pin ``warm`` (at start). Raises ``ModelDoesNotFit`` when they do not
+        fit together, and whatever a load raises (``ModelNotInstalled``, ...)."""
+        for model_id in self.warm:
+            entry = self.catalogue.require(model_id)
+            slot = self._slot(entry.kind, model_id)
+            with self._lock:
+                if not self._fits_ever(entry, slot):
+                    raise ModelDoesNotFit(
+                        f"WARM_MODELS: {model_id} needs {slot.need_mb} MB; "
+                        f"the {slot.domain} budget leaves {self._room_beside_pinned(slot.domain)} MB"
+                    )
+                slot.pinned = True
+            self._ensure(slot)
+
+    def unload_idle(self, idle_secs: float) -> list[str]:
+        """Unload the models (warm ones excepted) not used for ``idle_secs`` (0: none)."""
+        if idle_secs <= 0:
+            return []
+        now = self.clock()
+        with self._lock:
+            idle = [s for s in self._slots.values() if s.loaded and not s.pinned and now - s.last_used >= idle_secs]
+            for slot in idle:
+                self._unload(slot)
+                self.stats.idle_unloads[slot.entry.id] += 1
+                log.info("Model %s unloaded after %.0fs without use; %s", slot.entry.id, now - slot.last_used, self)
+            if idle:
+                memory.trim_process_memory()
+        return [s.entry.id for s in idle]
+
+    def release(self) -> None:
+        """Unload every model, the warm ones too, and give the memory back."""
+        with self._lock:
+            for slot in self._slots.values():
+                if slot.loaded:
+                    self._unload(slot)
+            memory.trim_process_memory()
+
+    def used_mb(self, domain: str = HOST) -> int:
+        with self._lock:
+            return sum(s.need_mb for s in self._slots.values() if s.loaded and s.domain == domain)
+
+    def __str__(self) -> str:
+        """Memory in use per budget, for the log: ``host 2550/12288 MB (3 models)``."""
+        parts = []
+        for domain in (HOST, GPU):
+            slots = [s for s in self._slots.values() if s.loaded and s.domain == domain]
+            if not slots and domain == GPU:
+                continue
+            limit = self._budget(domain) if domain == HOST or self._gpu_known else None
+            parts.append(
+                f"{domain} {sum(s.need_mb for s in slots)}/{limit if limit is not None else '-'} MB "
+                f"({len(slots)} model{'s' if len(slots) != 1 else ''})"
+            )
+        return ", ".join(parts)
+
+    # -- what a job's plan asks ------------------------------------------------
+
+    def expect(self, model_ids: Iterable[str]) -> None:
+        """The models the job about to run uses: unloaded last while it runs."""
+        with self._lock:
+            self._job = frozenset(model_ids)
+
+    def job_done(self) -> None:
+        """The job ended: its loaded models count as used now (a model used early in a
+        long job is not idle at its end), and none is preferred any more."""
+        with self._lock:
+            now = self.clock()
+            for slot in self._slots.values():
+                if slot.loaded and slot.entry.id in self._job:
+                    slot.last_used = now
+            self._job = frozenset()
+
+    def adapter(self, kind: Kind, model_id: str | None = None) -> Any:
+        """The adapter of ``model_id`` (made, not loaded)."""
+        return self._slot(kind, model_id).adapter
+
+    def aligner(self, models: Mapping[str, str]) -> PooledAligner:
+        """The aligner of a job: the plan's model per language, each one loaded through
+        the pool when its language comes."""
+        for model_id in models.values():
+            self._entry("aligner", model_id)
+        return PooledAligner(self, dict(models))
+
+    def load(self, kind: Kind, model_id: str | None = None) -> None:
+        """Make ``model_id`` loaded (room is made first) and count it as used now."""
+        self._ensure(self._slot(kind, model_id))
+
+    # -- inside ----------------------------------------------------------------
+
+    def _ensure(self, slot: _Slot) -> None:
+        with self._lock:
+            if not slot.loaded:
+                self._make_room(slot)
+                self._load(slot)
+            self._use(slot)
+
+    def _slot(self, kind: Kind | str, model_id: str | None) -> _Slot:
+        entry = self._entry(kind, model_id)
+        with self._lock:
+            slot = self._slots.get(entry.id)
+            if slot is None:
+                device = self._device_for(entry.kind)
+                factory = self.adapters.get(entry.adapter)
+                if factory is None:
+                    raise UnknownModel(f"no adapter '{entry.adapter}' on this worker")
+                slot = _Slot(entry, factory(), device, need_mb(entry, device), domain_of(device))
+                self._slots[entry.id] = slot
+            return slot
+
+    def _entry(self, kind: str, model_id: str | None) -> ModelEntry:
+        entry = self.catalogue.get(model_id or "")
+        if entry is None:
+            raise UnknownModel(f"model '{model_id}' is not in the catalogue")
+        if entry.kind != kind:
+            raise UnknownModel(f"model '{model_id}' is a {entry.kind}, not a {kind}")
+        return entry
+
+    def _device_for(self, kind: str) -> str:
+        return (self.diarize_device or self.device) if kind == "diarizer" else self.device
+
+    def _budget(self, domain: str) -> int | None:
+        if domain == HOST:
+            return self.budget.host_mb
+        if not self._gpu_known:
+            self._gpu_known = True
+            if self.budget.gpu_mb is not None:
+                self._gpu_mb = self.budget.gpu_mb
+            else:
+                card = self.gpu_probe(self.device if self.device.startswith("cuda") else self.diarize_device or "cuda")
+                self._gpu_mb = int(card * GPU_SHARE) if card is not None else None
+                log.info(
+                    "GPU memory budget: %s",
+                    f"{self._gpu_mb} MB ({GPU_SHARE:.0%} of {card} MB)" if card else "no limit (card size unknown)",
+                )
+        return self._gpu_mb
+
+    def _room_beside_pinned(self, domain: str, but: _Slot | None = None) -> int | None:
+        budget = self._budget(domain)
+        if budget is None:
+            return None
+        pinned = sum(s.need_mb for s in self._slots.values() if s.pinned and s.domain == domain and s is not but)
+        return budget - pinned
+
+    def _fits_ever(self, entry: ModelEntry, slot: _Slot | None = None) -> bool:
+        device = self._device_for(entry.kind)
+        room = self._room_beside_pinned(domain_of(device), but=slot or self._slots.get(entry.id))
+        return room is None or need_mb(entry, device) <= room
+
+    def _make_room(self, slot: _Slot) -> None:
+        """Unload models until ``slot`` fits: aligners past ``aligners_kept`` first, then
+        whatever the budget needs. Raises ``ModelDoesNotFit`` when unloading every model
+        that may go is not enough."""
+        evicted = False
+        if slot.kind == "aligner":
+            while self._count_loaded("aligner") >= max(self.aligners_kept, 1):
+                victim = self._victim(slot, kind="aligner")
+                if victim is None:
+                    break
+                self._evict(victim, slot, "aligners kept")
+                evicted = True
+        budget = self._budget(slot.domain)
+        while budget is not None and self.used_mb(slot.domain) + slot.need_mb > budget:
+            victim = self._victim(slot, domain=slot.domain)
+            if victim is None:
+                raise ModelDoesNotFit(
+                    f"{slot.entry.id} needs {slot.need_mb} MB; the {slot.domain} budget is {budget} MB "
+                    f"and {self.used_mb(slot.domain)} MB are held by models that stay"
+                )
+            self._evict(victim, slot, "memory budget")
+            evicted = True
+        if evicted:
+            memory.trim_process_memory()
+
+    def _count_loaded(self, kind: str) -> int:
+        return sum(1 for s in self._slots.values() if s.loaded and s.kind == kind)
+
+    def _victim(self, wanted: _Slot, *, kind: str | None = None, domain: str | None = None) -> _Slot | None:
+        """The model to unload for ``wanted``: one the job does not use before one it
+        does, then the least credit, then the least recently used."""
+        candidates = [
+            s
+            for s in self._slots.values()
+            if s.loaded
+            and not s.pinned
+            and s is not wanted
+            and (kind is None or s.kind == kind)
+            and (domain is None or s.domain == domain)
+        ]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda s: (s.entry.id in self._job, s.credit, s.last_used))
+
+    def _evict(self, victim: _Slot, wanted: _Slot, why: str) -> None:
+        self._inflation = max(self._inflation, victim.credit)
+        self._unload(victim)
+        self.stats.evictions[victim.entry.id] += 1
+        log.info("Model %s unloaded to make room for %s (%s); %s", victim.entry.id, wanted.entry.id, why, self)
+
+    def _unload(self, slot: _Slot) -> None:
+        try:
+            slot.adapter.unload()
+        except Exception as exc:
+            log.warning("Unloading %s failed: %s", slot.entry.id, exc)
+        slot.loaded = False
+
+    def _load(self, slot: _Slot) -> None:
+        log.info("Loading %s %s on %s (%d MB)", slot.kind, slot.entry.id, slot.device, slot.need_mb)
+        started = self.clock()
+        slot.adapter.load(slot.entry, slot.device, self.compute_type)
+        slot.load_secs = self.clock() - started
+        slot.loaded = True
+        self.stats.loads[slot.entry.id] += 1
+        log.info("Model %s loaded in %.1fs; %s", slot.entry.id, slot.load_secs, self)
+
+    def _use(self, slot: _Slot) -> None:
+        slot.credit = self._inflation + slot.cost()
+        slot.last_used = self.clock()
+
+
+@dataclass
+class PooledAligner:
+    """``Aligner`` of one job: each language's segments go to the plan's aligner for that
+    language, loaded through the pool (so it counts in the budget and may stay loaded
+    for the next job). ``preload`` loads it before the stage is timed when the job has
+    one language; with several (a detected language), each loads when its segments come."""
+
+    pool: ModelPool
+    models: dict[str, str]
+
+    def info(self) -> AdapterInfo:
+        return self.pool.adapter("aligner", next(iter(self.models.values()))).info()
+
+    def preload(self) -> None:
+        if len(set(self.models.values())) == 1:
+            self.pool.load("aligner", next(iter(self.models.values())))
+
+    def align(
+        self, audio: AudioRef, segments: Sequence[RecSegment], language: str, *, ctx: StageContext
+    ) -> list[RecSegment]:
+        if not segments:
+            return []
+        model_id = self.models.get(language) or self.models.get(primary(language))
+        if model_id is None:
+            raise PermanentStageError("alignment_unavailable", f"no aligner installed for {language}")
+        ctx.check()
+        self.pool.load("aligner", model_id)
+        return self.pool.adapter("aligner", model_id).align(audio, segments, language, ctx=ctx)

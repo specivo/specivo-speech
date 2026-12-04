@@ -1,4 +1,4 @@
-"""The batch worker on the store, with a fake model host (no model, no GPU)."""
+"""The batch worker on the store, with a fake model pool (no model, no GPU)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -460,11 +461,19 @@ def test_an_unrecorded_failure_is_recorded_when_the_database_is_back(
     assert "retry_scheduled" in _kinds(north, job_id)
 
 
-def test_the_model_is_released_after_idle_time(north: Tenant, blobs: BlobStore) -> None:
+def test_the_claim_carries_the_loaded_models(blobs: BlobStore, monkeypatch: pytest.MonkeyPatch, db) -> None:
+    manager = FakeHost()
+    manager.loaded = "gigaam-v4-ctc"
+    seen: list[Any] = []
+    monkeypatch.setattr("specivo_speech.queue.claims.claim", lambda wid, config, held=(): seen.append(held))
+    _worker(blobs, manager).round(threading.Event())
+    assert seen == [["gigaam-v4-ctc"]]
+
+
+def test_idle_models_are_unloaded_between_jobs(north: Tenant, blobs: BlobStore) -> None:
     manager = FakeHost()
     manager.loaded = "whisper-small"
     worker = _worker(blobs, manager, idle_unload_secs=0.01)
-    worker.last_work = 0
     worker.round(threading.Event())
     assert manager.released == 1
     (row,) = _table(workers_table)

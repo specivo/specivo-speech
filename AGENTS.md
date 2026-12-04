@@ -21,8 +21,8 @@ runner: plans, stage records, retries in place, checkpoints through a journal; t
 planner, `pipeline/planner.py`, which picks each stage's model at submit; the chunk
 planner after voice activity; `assemble`, chunk results into one timeline), `engines/`
 (one stage adapter per module: `silero` voice activity, `whisper` and `gigaam_asr`
-recognition, `align`, `diarize`; `host.py` makes and loads them by catalogue entry, one
-model per kind at a time),
+recognition, `align`, `diarize`; `pool.py`, the model pool, makes and loads them by
+catalogue entry and keeps them loaded within the worker's memory budget),
 `media/`, `transcript/`, `realtime/`, `workers/` (batch daemon; `workers/inference.py`
 runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
