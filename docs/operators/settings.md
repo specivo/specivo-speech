@@ -6,18 +6,14 @@ the process cannot accept (a bad pool name, a heartbeat longer than half the lea
 below its minimum) stops the process at start with a message naming the variable.
 
 `.env.example` in the repository lists the settings with comments. This page lists them by
-group, with their defaults and the processes that read them:
-
-| Column | Process |
-|---|---|
-| API | `specivo-speech api` |
-| Daemon | `specivo-speech daemon` (inference and media workers) |
-| Realtime | `specivo-speech realtime` |
-| Commands | `migrate`, `tenants`, `keys`, `models` |
+group, with their defaults. Each section names the processes that read it: the API
+(`specivo-speech api`), the daemons (`specivo-speech daemon`, inference and media workers), the
+realtime worker (`specivo-speech realtime`) and the commands (`migrate`, `tenants`, `keys`,
+`models`).
 
 ## Database
 
-Read by every process.
+Read by every process and command except `models`.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -130,8 +126,9 @@ Read by daemons with the `media` pool. `MEDIA_SANDBOX` is also read by the realt
 
 ## Models and engines
 
-Read by the inference daemons and the realtime worker. `MODELS_DIR` and the hub settings are also
-read by `models`. See [Models](models.md).
+Read by the inference daemons and the realtime worker, except the rows marked "daemon only".
+`MODELS_DIR`, `DEVICE` and the hub settings are also read by `models`, where `DEVICE` is the
+default of `--device`. See [Models](models.md).
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -141,9 +138,9 @@ read by `models`. See [Models](models.md).
 | `HF_TOKEN` | empty | Model hub token. Only for `models install` of a gated model; give it to that one command, never to the services |
 | `HF_ENDPOINT` | `https://huggingface.co` | Hub `models install` downloads from (a mirror with the same layout). Must be `https`, except for localhost |
 | `DEVICE` | `cuda` (daemon), `cpu` (realtime) | `cpu`, `cuda` or `mps`. The `cpu` and `cuda` images set it to their own device |
-| `COMPUTE_TYPE` | `float16` (`int8` in the `cpu` image) | Quantization of CTranslate2 models |
-| `DIARIZE_DEVICE` | empty | Run diarization on another device. Empty means `DEVICE` |
-| `MODEL_IDLE_UNLOAD_SECS` | `0` | Unload models after this long without work. `0` keeps them loaded |
+| `COMPUTE_TYPE` | `float16` (`int8` in the `cpu` image) | Daemon only. Quantization of CTranslate2 models. The realtime worker always uses `int8` |
+| `DIARIZE_DEVICE` | empty | Daemon only. Run diarization on another device. Empty means `DEVICE` |
+| `MODEL_IDLE_UNLOAD_SECS` | `0` | Daemon only. Unload models after this long without work. `0` keeps them loaded |
 | `WHISPER_THREADS` | `8` | CPU threads of faster-whisper |
 | `WHISPER_BATCH_SIZE` | `16` | Chunks Whisper decodes at once. This is the memory peak: lower it when memory runs out |
 | `TORCH_NUM_THREADS` | empty | Torch threads. Empty or `0` leaves the library's default |
@@ -177,7 +174,7 @@ turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 | `RECOGNIZE_DEADLINE_SECONDS` | `8` | Deadline for audio up to one window (504 `deadline_exceeded` after it) |
 | `RECOGNIZE_LONG_DEADLINE_SECONDS` | `20` | Deadline for longer audio |
 | `RECOGNIZE_SILENCE_DBFS` | `-55` | Level below which audio counts as silence |
-| `RECOGNIZE_KEEPWARM_SECS` | `60` | Seconds without a request before a short throw-away recognition keeps the model resident |
+| `RECOGNIZE_KEEPWARM_SECS` | `60` | Seconds without a request before a short throw-away recognition keeps the model resident. `0` turns it off |
 
 ## Removed settings
 

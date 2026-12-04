@@ -27,8 +27,10 @@ docker build --target cpu --build-arg CPU_ENGINE_EXTRA=daemon-cpu \
       --exit-code 1 specivo/specivo-speech:0.1.0-cpu
     ```
 
-    Or build and scan one target as the release does: `make trivy-image TARGET=cpu`. Every
-    accepted finding is listed in `.trivyignore` with its reason and an expiry date.
+    `make trivy-image TARGET=api` (or `cpu`, or `cuda`) builds one target and runs the same
+    gate; note that its `cpu` build is the default GigaAM-only image, so scan a `daemon-cpu`
+    build with the command above. Every accepted finding is listed in `.trivyignore` with its
+    reason and an expiry date.
 - **Rebuild for security fixes.** The images run `apt-get upgrade` at build time. Rebuild
   without the cache (`docker build --no-cache ...`) to pick up Debian's fixes, ffmpeg's included.
 
@@ -98,7 +100,8 @@ code-bearing files the workers load. Only the operator may be able to change the
 
 - every file and directory in them, and every directory above them, belongs to the service's
   account (uid 10005 in the images) or root;
-- nothing is writable by group or others;
+- nothing is writable by group or others, except a directory above them with the sticky bit,
+  such as `/tmp`;
 - no symbolic link inside leads out of the directory.
 
 The processes check this at start and refuse to start otherwise, naming the paths. Fix it with:
@@ -139,7 +142,7 @@ bits or owners a network mount fakes; keep those in order yourself. See
 - Give each daemon a stop grace period above `WORKER_SHUTDOWN_GRACE_SECS` plus
   `WORKER_FINISH_GRACE_SECS` plus about 10 s (50 s in the compose examples), so a deploy hands
   jobs back instead of killing them.
-- Keep the per-service health checks of the compose examples: `GET /healthz` on the API,
+- Give each HTTP service its own health check: `GET /healthz` on the API,
   `GET /api/v1/recognize/health` on the realtime worker. The images declare none.
 - Keep at least one daemon running at all times: lease recovery and the blob sweep run in the
   daemons.

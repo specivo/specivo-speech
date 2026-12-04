@@ -11,7 +11,7 @@ S3-compatible bucket, chosen with `BLOB_STORE`. The settings are listed on
 |---|---|---|
 | Where | `BLOB_LOCAL_DIR` (`/data/blobs` in the images) | `S3_BUCKET` on AWS or any S3-compatible server |
 | Hosts | One: the API and every daemon mount the same directory | Any number |
-| Scratch copies | The inference workers read blobs in place | The inference workers copy a blob into `SCRATCH_DIR` to work on it |
+| Scratch copies | The media worker copies the upload into `SCRATCH_DIR`; the inference workers read blobs in place | Both copy the blob they work on into `SCRATCH_DIR` |
 | Encryption at rest | An encrypted volume | The store's server-side encryption |
 
 Use S3 as soon as daemons run on more than one host. The compose examples use a named volume
@@ -85,7 +85,8 @@ It also logs, at WARNING, rows whose blob is missing, for example
 `The blob of file <id> (tenant <id>) is missing`. It changes no row. A job whose input is
 missing fails with `source_missing`.
 
-Keys under `t/` that do not fit the layout are logged once per process and kept.
+Keys under `t/` that do not fit the layout are kept: the first is logged at WARNING, later ones
+at DEBUG.
 
 A run is bounded: at most `BLOB_SWEEP_BATCH` items of each kind and `BLOB_SWEEP_MAX_SECS`. The
 next run continues where it stopped. The first store error ends a run. A run that did something
@@ -98,8 +99,10 @@ The minimum is 3600 s; a lower value stops the processes at start.
 
 ## Scratch space
 
-With S3, each daemon copies the blob it works on into `<SCRATCH_DIR>/<worker id>/` and deletes
-the copy when the step ends, on errors too. When `SCRATCH_DIR` is empty, the base is
+Each daemon works in `<SCRATCH_DIR>/<worker id>/`. The media worker always copies the upload
+there, with either store, and writes the converted audio next to it. With S3, the inference
+workers copy the recognition audio there too; with `local` they read it in place. Every copy is
+deleted when its step ends, on errors too. When `SCRATCH_DIR` is empty, the base is
 `specivo-speech-scratch` in the system's temporary directory.
 
 - Size it for the largest upload, per running job. The media worker also needs room for the

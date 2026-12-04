@@ -15,7 +15,7 @@ deployment needs and how to get the software onto it. How to lay the processes o
 | Blob store | A directory shared by every process (one host), or an S3-compatible bucket |
 | GPU (optional) | An NVIDIA GPU with the NVIDIA container toolkit, for the `cuda` image |
 | Disk | The images (the `cpu` and `cuda` images carry torch and are several GB), the models you install (see [Models](models.md)), and room for uploads and transcripts |
-| Memory | Depends on the models. The catalogue lists each model's minimum (`specivo-speech models list`); whisper-small needs about 2 GB, whisper-large-v3 about 10 GB |
+| Memory | Depends on the models: see the "Memory (estimate)" column of [`MODELS.md`](https://github.com/specivo/specivo-speech/blob/main/MODELS.md), or `memory_mb` in `GET /v1/capabilities`. whisper-small needs about 2 GB of GPU memory, or about 7.5 GB on a CPU; whisper-large-v3 about 10 GB |
 
 ### Kernel
 
@@ -44,20 +44,21 @@ docker build --target cuda -t specivo/specivo-speech:0.1.0-cuda .   # GPU hosts 
 |---|---|---|
 | `api` | The API, ffmpeg, the S3 client | The API and media workers |
 | `cpu` | The API, ffmpeg, the S3 client and CPU engines | Any process: API, realtime worker, CPU inference daemon, media worker, `models` |
-| `cuda` | The batch engines on CUDA (Whisper, aligners, pyannote), ffmpeg | Inference daemons on a GPU. No GigaAM, no HTTP server |
+| `cuda` | The batch engines on CUDA (Whisper, aligners, pyannote), ffmpeg, the S3 client | Inference daemons on a GPU, and `models`. No GigaAM, no HTTP server |
 
 The `cpu` target takes a build argument, `CPU_ENGINE_EXTRA`:
 
-- `gigaam` (the default) carries only GigaAM. That is enough for the realtime worker and
-  Russian recognition. Whisper, the aligners, diarization and voice activity detection never
-  load on it, and jobs that need them are refused at submit.
+- `gigaam` (the default) carries only GigaAM. That is enough for the realtime worker only. A
+  batch daemon on it can run no job: voice activity detection, which every batch job needs,
+  comes with `daemon-cpu`, and so do Whisper, the aligners and diarization. While every
+  inference worker lacks it, jobs are refused at submit with `422 model_unavailable`.
 - `daemon-cpu` carries WhisperX, faster-whisper, pyannote, Silero and GigaAM on CPU torch.
   Build with it whenever the image runs an inference daemon or the `models` service.
 
 Every image runs as uid and gid 10005, listens on port 8000 and declares no Docker health check,
-because each image runs more than one kind of process. The compose examples set a probe per
-service instead: `GET /healthz` for the API and `GET /api/v1/recognize/health` for the realtime
-worker. No model weights or tokens are in any image.
+because each image runs more than one kind of process. Set a probe per service instead, as
+the compose examples do: `GET /healthz` for the API (every example) and
+`GET /api/v1/recognize/health` for the realtime worker (the `cpu-server` example). No model weights or tokens are in any image.
 
 Before you run what you built, scan it as the release does; see
 [Production checklist](production.md#build-from-a-tag-and-scan-what-you-build).
@@ -85,7 +86,9 @@ uv run specivo-speech --help
 
 Each process reads its settings from the environment and from a `.env` file in its working
 directory. Copy `.env.example` to `.env` and set at least `POSTGRES_PASSWORD`,
-`POSTGRES_HOST` and `BLOB_LOCAL_DIR` (or the S3 settings), then run each process:
+`POSTGRES_HOST` and `BLOB_LOCAL_DIR` (or the S3 settings). On a host without a GPU also set
+`DEVICE=cpu` and `COMPUTE_TYPE=int8`: the daemon's defaults are `cuda` and `float16`. Then run
+each process:
 
 ```sh
 uv run specivo-speech migrate
@@ -114,8 +117,10 @@ Every process is one command, `specivo-speech` (or `python -m specivo_speech`):
 
 The proxy flags are `--root-path`, `--proxy-headers` / `--no-proxy-headers` and
 `--forwarded-allow-ips`. `specivo-speech COMMAND --help` prints a command's usage without
-starting anything or connecting to the database. An unknown argument or a configuration error
-exits with code 2.
+starting anything or connecting to the database. A usage error exits with code 2, and so does a
+configuration error the service checks itself (the database password, the models directory, the
+overlay or the catalogue). Other start-up failures, such as a setting with an invalid value or a
+missing media sandbox, exit with code 1.
 
 ## What's next
 

@@ -12,11 +12,11 @@ diagrams, is on the architecture page [Deployment profiles](../architecture/depl
 
 ## Images
 
-No images are published yet. Build them from a release tag as shown on
+No images are published. Build them from a release tag as shown on
 [Installation](installation.md#building-the-images). Build the `cpu` image with
 `--build-arg CPU_ENGINE_EXTRA=daemon-cpu` whenever it runs an inference daemon or the `models`
-service, as in `cpu-server`: without it the image carries only GigaAM, and Whisper, the
-aligners, diarization and voice activity detection never load on it. The `local` example
+service, as in `cpu-server`: without it the image carries only GigaAM, enough for the realtime
+worker but not for batch jobs, which all need voice activity detection. The `local` example
 already builds it that way.
 
 The `local` and `gpu-vm` examples build the images themselves (`docker compose build`). The

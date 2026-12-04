@@ -94,9 +94,9 @@ Put TLS in front of the API and the realtime worker. Then:
 older release than the API show it in `workers[].version`.
 
 The images declare no Docker health check, because each image runs more than one kind of
-process. Set the probe per service, as the compose examples do: `curl -fsS
-http://127.0.0.1:8000/healthz` for the API and `/api/v1/recognize/health` for the realtime
-worker. The daemons have no HTTP port and no probe.
+process. Set the probe per service: `curl -fsS http://127.0.0.1:8000/healthz` for the API (as
+every compose example does) and `/api/v1/recognize/health` for the realtime worker (as the
+`cpu-server` example does). The daemons have no HTTP port and no probe.
 
 ## Logs
 

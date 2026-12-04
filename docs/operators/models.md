@@ -82,8 +82,8 @@ image built without `CPU_ENGINE_EXTRA=daemon-cpu`).
 |---|---|---|
 | `installed` | Ready to load | |
 | `missing` | Not installed | `models install MODEL_ID` |
-| `stale` | Installed from other pinned files: the catalogue entry changed since | `models install --force MODEL_ID` |
-| `broken` | A file is missing or has another size | `models install --force MODEL_ID` |
+| `stale` | Installed from other pinned files: the catalogue entry changed since | `models install MODEL_ID` |
+| `broken` | A file is missing or has another size | `models install MODEL_ID` |
 | `unaccepted` | The licence needs an opt-in that the install did not record | `models install --accept-licence MODEL_ID MODEL_ID`, or delete `MODELS_DIR/<id>/` |
 
 `--installed` lists every model with files in the directory, in any state but `missing`. A model
