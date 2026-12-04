@@ -228,6 +228,7 @@ def _delete(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> list
         raise not_found("file")
     if row.status == FileStatus.DELETED:
         return []
+    files.derived_copies(conn, tenant, file_id, lock="update")  # a job being created from a copy
     if jobs.reads_file(conn, tenant, file_id):
         raise ApiError(409, ErrorCode.FILE_IN_USE, "A queued or running job reads this file; cancel it first.")
     files.mark_deleted(conn, tenant, file_id)

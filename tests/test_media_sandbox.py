@@ -316,6 +316,29 @@ def test_a_process_a_tool_leaves_behind_is_killed_and_the_checked_copy_is_stored
     assert "Killed 1 processes a media tool left running" in done.stderr, done.stderr
 
 
+_ZOMBIES = """
+import os, time
+from pathlib import Path
+from specivo_speech.media import runner, sandbox
+
+sandbox.harden_process()
+pid = os.fork()  # a child of the daemon's own session that is no tool (a library's)
+if pid == 0:
+    os._exit(0)
+time.sleep(0.3)
+state = lambda: Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[0]
+before = state()
+swept = runner.sweep_orphans()
+print(before, os.path.exists(f"/proc/{pid}"), swept)
+"""
+
+
+def test_the_sweep_reaps_zombies_of_the_daemons_own_session() -> None:
+    done = subprocess.run([sys.executable, "-c", _ZOMBIES], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["Z", "False", "0"]  # reaped, not counted as left behind
+
+
 # -- the launcher's own checks -------------------------------------------------------------------
 
 

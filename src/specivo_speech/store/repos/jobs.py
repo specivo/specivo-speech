@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Connection, Select, case, func, insert, literal_column, or_, select, update
+from sqlalchemy import Connection, Select, case, func, insert, literal_column, select, union_all, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core import pools
@@ -220,10 +220,14 @@ def reads_file(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> b
         mine, recognition, files.c.derived_from_id == file_id, files.c.status != "deleted"
     )
     parent = select(files.c.derived_from_id).where(mine, recognition, files.c.id == file_id)
+    # The ids first, then one lookup: an IN list of values (``= ANY`` to PostgreSQL) is
+    # an index condition on ix_jobs_tenant_id_input_file_id; an IN subquery was planned
+    # as a scan of all the tenant's jobs, joined afterwards.
+    ids = [file_id, *conn.execute(union_all(copies, parent)).scalars()]
     stmt = select(jobs.c.id).where(
         jobs.c.tenant_id == tenant.tenant_id,
+        jobs.c.input_file_id.in_(ids),
         jobs.c.status.in_([_QUEUED, _RUNNING]),
-        or_(jobs.c.input_file_id == file_id, jobs.c.input_file_id.in_(copies), jobs.c.input_file_id.in_(parent)),
     )
     return conn.execute(stmt.limit(1)).first() is not None
 

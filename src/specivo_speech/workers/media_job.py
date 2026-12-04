@@ -200,12 +200,17 @@ def _prepare(job: JobRow, source: FileRow, work: Path, policy: MediaPolicy, stop
 
 
 def _killed_last_time(job: JobRow) -> bool:
-    """The job's last failed attempt was a tool killed from outside (``ToolKilled``)."""
+    """The job's last failed attempt was a tool killed from outside (``ToolKilled``),
+    since the last retry request (``retried``: the job starts over)."""
     tenant = TenantContext(job.tenant_id)
     with begin(tenant) as conn:
         events = job_events.list_for_job(conn, tenant, job.id)
-    failed = [e for e in events if e.kind == "retry_scheduled"]  # newest first
-    return bool(failed) and (failed[0].data or {}).get("cause") == "tool_killed"
+    for event in events:  # newest first
+        if event.kind == "retried":
+            return False
+        if event.kind == "retry_scheduled":
+            return (event.data or {}).get("cause") == "tool_killed"
+    return False
 
 
 def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPolicy, stop: StopSignal) -> None:

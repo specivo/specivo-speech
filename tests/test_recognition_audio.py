@@ -54,3 +54,16 @@ def test_a_file_that_is_no_audio_is_refused(tmp_path: Path) -> None:
     junk.write_bytes(b"fLaC" + b"\0" * 100)
     with pytest.raises(UnsupportedInput, match="could not be read"):
         recognition_audio.require(junk)
+
+
+def test_a_file_without_the_flac_magic_never_reaches_libsndfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wav = _write(tmp_path / "pcm.flac", fmt="WAV")  # 16 kHz mono PCM, named .flac
+
+    def no_parser(*args, **kwargs):
+        raise AssertionError("libsndfile must not parse it")
+
+    monkeypatch.setattr(soundfile, "info", no_parser)
+    with pytest.raises(UnsupportedInput):
+        recognition_audio.require(wav)

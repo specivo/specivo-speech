@@ -718,3 +718,54 @@ def test_the_job_heartbeat_calls_its_hook(north: Tenant) -> None:
 
     beat = claims.Heartbeat(north.context, job_id, helpers.WORKER, config, on_beat=broken)
     assert beat.beat() and calls == [1]  # its error is logged, the beat goes on
+
+
+async def test_after_a_retry_request_a_kill_gets_its_retry_again(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Killed twice: failed. Retried through the API, the job starts over: the next kill
+    is retried again, not taken for a second kill in a row."""
+    import signal
+
+    from specivo_speech.media import runner
+
+    real = runner._Run._judge
+
+    def killed_outside(self, killed, result):
+        if killed is None:
+            result = runner.ToolResult(-signal.SIGKILL, b"", "", result.seconds, cpu_secs=0.01)
+        return real(self, killed, result)
+
+    monkeypatch.setattr(runner._Run, "_judge", killed_outside)
+    store = helpers.store_of(test_settings)
+    _, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "t.wav")
+    for _ in range(2):
+        assert _worker(store, ("media",)).round(threading.Event())
+        helpers.make_due(north, uuid.UUID(job_id))
+    assert _job(north, job_id).status == "failed"
+    resp = await client.post(f"/v1/jobs/{job_id}/retry", headers=auth_headers())
+    assert resp.status_code == 200, resp.text
+    assert _worker(store, ("media",)).round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, job.attempts, job.error["code"]) == ("queued", 1, "media_failed")
+
+
+async def test_missing_content_raised_by_an_engine_is_not_taken_for_a_lost_copy(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    """Only the copy-out of the recognition audio means its content is gone."""
+    from specivo_speech.blob.base import BlobNotFound
+
+    class Failing(RecognitionOnlyManager):
+        def transcribe(self, model_id, filepath, language, diarize_method) -> dict:
+            raise BlobNotFound("something inside the engine")
+
+    store = helpers.store_of(test_settings)
+    file_id, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "t.wav")
+    assert _worker(store, ("media",)).round(threading.Event())
+    assert _worker(store, ("inference",), Failing()).round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, job.pool, job.handovers) == ("queued", "inference", 1)
+    assert job.error["code"] == "transcription_failed"
+    with begin() as conn:
+        assert files.recognition_copy(conn, north.context, uuid.UUID(file_id)) is not None

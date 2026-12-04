@@ -28,7 +28,7 @@ import logging
 import time
 import uuid
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -130,13 +130,14 @@ def _source(blobs: TenantBlobs, file: FileRow, stop: StopSignal, *, copy: bool) 
     own file on a local store). A stop request ends the copy between chunks. Missing
     content: ``_CopyLost`` for a copy made from the input, ``SourceMissing`` for the
     input itself."""
-    try:
-        with blobs.materialise(file.blob_key or "", stop.check) as path:
-            yield path
-    except BlobNotFound as exc:
-        if copy:
-            raise _CopyLost(str(file.id)) from exc
-        raise SourceMissing(f"source content is missing for file {file.id}") from exc
+    with ExitStack() as stack:
+        try:  # only the copy-out: nothing the engines raise is taken for missing content
+            path = stack.enter_context(blobs.materialise(file.blob_key or "", stop.check))
+        except BlobNotFound as exc:
+            if copy:
+                raise _CopyLost(str(file.id)) from exc
+            raise SourceMissing(f"source content is missing for file {file.id}") from exc
+        yield path
 
 
 def _write_transcript(job: JobRow, blobs: TenantBlobs, document: dict[str, Any]) -> NewTranscript:
@@ -211,6 +212,7 @@ def _release_source(blobs: TenantBlobs, job: JobRow, file: FileRow) -> None:
         with begin(tenant) as conn:
             # FOR UPDATE: waits for a job being created from the file, so the check sees it.
             files.get(conn, tenant, file.id, lock="update")
+            files.derived_copies(conn, tenant, file.id, lock="update")  # and from one of its copies
             if jobs.reads_file(conn, tenant, file.id):
                 log.info("Job %s succeeded; its source stays for the other jobs that read it", job.id)
                 return

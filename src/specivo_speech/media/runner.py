@@ -248,6 +248,26 @@ def _session(pid: int) -> int | None:
     return _field(pid, 3)
 
 
+def _zombie(pid: int) -> bool:
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return text[text.rindex(")") + 2 :].split()[0] == "Z"
+
+
+def _reap_own_zombies(own: int) -> None:
+    """Reap ended children in this process's own session that are not running tools
+    (something a library started, an orphan reparented here): a subreaper collects
+    every orphan, and nobody else waits for these. Live children are left alone."""
+    with _running_lock:
+        tools = {proc.pid for proc in _running}
+        zombies = [pid for pid in _children() if pid not in tools and _session(pid) == own and _zombie(pid)]
+    for pid in zombies:
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+
 def sweep_orphans() -> int:
     """Kill and reap every child of this process that a tool left behind; how many.
 
@@ -256,10 +276,13 @@ def sweep_orphans() -> int:
     (``setsid``, out of reach of the group kill and of ``PR_SET_PDEATHSIG``), becomes
     their child. Every child in another session than this process's own that is not a
     running tool is such a leftover. Repeated until none is left: a killed one's own
-    children come next. Linux only (nothing elsewhere)."""
+    children come next. Ended children of this process's own session that are not
+    tools are reaped too, so a daemon that also runs a model collects no zombies.
+    Linux only (nothing elsewhere)."""
     if not _LINUX:
         return 0
     own = os.getsid(0)
+    _reap_own_zombies(own)
     swept = 0
     for _ in range(_SWEEP_ROUNDS):
         with _running_lock:

@@ -149,16 +149,18 @@ def recognition_copy(conn: Connection, tenant: TenantContext, file_id: uuid.UUID
 
 
 @tenant_scoped
-def derived_copies(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> list[FileRow]:
+def derived_copies(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, lock: RowLock = None) -> list[FileRow]:
     """The file's copies that hold its own audio (``SAME_AUDIO_ROLES``) and are not
-    deleted yet: they go when the file goes."""
+    deleted yet: they go when the file goes. ``lock="update"`` waits for a job being
+    created from a copy (it holds the copy ``FOR SHARE``), so a check after it sees
+    that job."""
     stmt = select(*_COLUMNS).where(
         files.c.tenant_id == tenant.tenant_id,
         files.c.derived_from_id == file_id,
         files.c.role.in_(SAME_AUDIO_ROLES),
         files.c.status != "deleted",
     )
-    return all_rows(conn, stmt, FileRow)
+    return all_rows(conn, locked(stmt.order_by(files.c.id), lock), FileRow)
 
 
 @tenant_scoped
