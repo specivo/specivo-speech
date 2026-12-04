@@ -1,0 +1,45 @@
+"""Schemathesis against the running app: generated requests for every ``/v1`` operation,
+answers checked against the document (status codes, headers, content types, bodies) and
+never a 5xx."""
+
+from __future__ import annotations
+
+import pytest
+import schemathesis
+from hypothesis import HealthCheck, settings
+from schemathesis.checks import not_a_server_error
+from schemathesis.specs.openapi.checks import (
+    content_type_conformance,
+    response_headers_conformance,
+    response_schema_conformance,
+    status_code_conformance,
+)
+
+from specivo_speech.api.main import app
+from specivo_speech.core.settings import get_settings
+from tests.conftest import TEST_API_KEY, Tenant, get_test_settings, store_key
+
+schema = schemathesis.openapi.from_asgi("/v1/openapi.json", app)
+
+CHECKS = [
+    not_a_server_error,
+    status_code_conformance,
+    content_type_conformance,
+    response_headers_conformance,
+    response_schema_conformance,
+]
+
+
+@pytest.fixture
+def keyed(north: Tenant, tmp_path):
+    store_key(north, TEST_API_KEY, ["admin", "operator"])
+    app.dependency_overrides[get_settings] = lambda: get_test_settings(tmp_path)
+    yield
+    app.dependency_overrides.clear()
+
+
+@pytest.mark.contract
+@schema.parametrize()
+@settings(max_examples=30, deadline=None, suppress_health_check=list(HealthCheck))
+def test_every_operation_answers_as_documented(case, keyed) -> None:
+    case.call_and_validate(headers={"Authorization": f"Bearer {TEST_API_KEY}"}, checks=CHECKS)

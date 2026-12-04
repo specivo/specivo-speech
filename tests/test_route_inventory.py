@@ -1,6 +1,6 @@
-"""The exact routes of each app, and a scoped key check on every route but health.
+"""The exact routes of each app, and a scoped key check on every route but the open ones.
 
-A removed router that comes back, or a new route without a key check, fails here: add
+A removed route that comes back, or a new route without a key check, fails here: add
 the route to the expected set on purpose, with its key check.
 """
 
@@ -14,19 +14,30 @@ from specivo_speech.api.auth import KEY_CHECKS
 from specivo_speech.api.main import app as api_app
 from specivo_speech.realtime.main import create_app
 
-API_ROUTES = {
+API_OPEN = {
     ("GET", "/robots.txt"),
-    ("GET", "/api/v1/health"),
-    ("POST", "/api/v1/files/upload"),
-    ("GET", "/api/v1/files/{file_id}"),
-    ("DELETE", "/api/v1/files/{file_id}"),
-    ("POST", "/api/v1/files/{file_id}/retry"),
-    ("GET", "/api/v1/files/{file_id}/transcript"),
-    ("GET", "/api/v1/files/{file_id}/logs"),
-    ("GET", "/api/v1/admin/status"),
-    ("GET", "/api/v1/models"),
+    ("GET", "/healthz"),
+    ("GET", "/readyz"),
+    ("GET", "/v1/openapi.json"),
 }
-API_OPEN = {("GET", "/robots.txt"), ("GET", "/api/v1/health")}
+API_ROUTES = API_OPEN | {
+    ("POST", "/v1/files"),
+    ("GET", "/v1/files"),
+    ("GET", "/v1/files/{file_id}"),
+    ("DELETE", "/v1/files/{file_id}"),
+    ("GET", "/v1/files/{file_id}/content"),
+    ("POST", "/v1/transcriptions"),
+    ("GET", "/v1/jobs"),
+    ("GET", "/v1/jobs/{job_id}"),
+    ("DELETE", "/v1/jobs/{job_id}"),
+    ("POST", "/v1/jobs/{job_id}/cancel"),
+    ("POST", "/v1/jobs/{job_id}/retry"),
+    ("GET", "/v1/jobs/{job_id}/events"),
+    ("GET", "/v1/jobs/{job_id}/transcript"),
+    ("GET", "/v1/transcripts/{transcript_id}"),
+    ("GET", "/v1/models"),
+    ("GET", "/v1/admin/status"),
+}
 
 REALTIME_ROUTES = {
     ("GET", "/api/v1/recognize/health"),
@@ -63,3 +74,14 @@ def test_api_routes_and_their_key_checks():
 
 def test_realtime_routes_and_their_key_checks():
     _check(create_app(service=None), REALTIME_ROUTES, REALTIME_OPEN)
+
+
+def test_every_v1_route_refuses_unknown_query_parameters():
+    """A query model (``extra="forbid"``) or the ``no_query`` check, never neither."""
+    from specivo_speech.api.v1.routers._contract import no_query
+
+    for (method, path), route in _routes(api_app).items():
+        if not path.startswith("/v1/") or path == "/v1/openapi.json":
+            continue
+        checked = any(d.call is no_query for d in route.dependant.dependencies)
+        assert checked != bool(route.dependant.query_params), (method, path)

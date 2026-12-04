@@ -13,9 +13,9 @@ from __future__ import annotations
 import asyncio
 import functools
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Annotated
+from typing import Annotated, BinaryIO
 
 from fastapi import Depends
 
@@ -54,3 +54,13 @@ def close_blob_io() -> None:
         executor, _executor = _executor, None
     if executor is not None:
         executor.shutdown(wait=False, cancel_futures=True)
+
+
+async def chunks(stream: BinaryIO, size: int = 1024 * 1024) -> AsyncIterator[bytes]:
+    """A stored blob's bytes for a streaming response, read in the blob I/O threads;
+    closes the stream at the end (also when the client goes away)."""
+    try:
+        while chunk := await blob_io(stream.read, size):
+            yield chunk
+    finally:
+        await blob_io(stream.close)

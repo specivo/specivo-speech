@@ -10,7 +10,8 @@ import pytest
 
 from specivo_speech.api.upload_limits import MULTIPART_OVERHEAD, UploadLimits
 
-PATH = "/api/v1/files/upload"
+PATH = "/v1/files"
+MULTIPART = (b"content-type", b"multipart/form-data; boundary=x")
 
 
 class _App:
@@ -34,8 +35,10 @@ class _App:
         await send({"type": "http.response.body", "body": b"ok"})
 
 
-def _scope(path: str = PATH, length: int | None = None, method: str = "POST") -> dict[str, Any]:
-    headers = [] if length is None else [(b"content-length", str(length).encode())]
+def _scope(
+    path: str = PATH, length: int | None = None, method: str = "POST", content_type: tuple = MULTIPART
+) -> dict[str, Any]:
+    headers = [content_type] if length is None else [content_type, (b"content-length", str(length).encode())]
     return {"type": "http", "method": method, "path": path, "headers": headers}
 
 
@@ -71,6 +74,19 @@ async def test_a_declared_length_over_the_limit_is_refused_unread() -> None:
     assert app.called == 0
 
 
+async def test_answers_carry_the_error_envelope() -> None:
+    import json
+
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    await _limits(_App())(_scope(length=10 + MULTIPART_OVERHEAD + 1), _chunks(1, 5), send)
+    body = json.loads(b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body"))
+    assert body["error"]["code"] == "too_large"
+
+
 async def test_a_chunked_body_is_cut_off_at_the_limit() -> None:
     app = _App()
     chunk = MULTIPART_OVERHEAD // 4
@@ -86,7 +102,8 @@ async def test_a_body_within_the_limit_passes() -> None:
 
 
 async def test_other_requests_are_not_limited() -> None:
-    for scope in (_scope(path="/api/v1/files/x/retry"), _scope(method="GET")):
+    json_body = (b"content-type", b"application/json")
+    for scope in (_scope(path="/v1/jobs/x/retry"), _scope(method="GET"), _scope(content_type=json_body)):
         app = _App()
         status, _ = await _call(_limits(app, max_body=0), scope, _chunks(3, MULTIPART_OVERHEAD))
         assert status == 201

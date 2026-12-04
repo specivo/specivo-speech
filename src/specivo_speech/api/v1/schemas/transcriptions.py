@@ -4,7 +4,8 @@ Only options the service can honour are accepted; unknown fields are refused wit
 ``422 invalid_params``, so a client never believes an option took effect when it did
 not. Later releases add fields (``languages``, ``code_switching``, ``tier``, ``hints``,
 ``processing``, ``fallback``, ``audio``, ``webhook``, ``url``, ``retention.transcript_days``,
-speaker bounds, per-language model pins) without changing these.
+speaker bounds, per-language model pins) without changing these; until then each of them
+is refused like any unknown field.
 """
 
 from __future__ import annotations
@@ -13,9 +14,9 @@ import uuid
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import Field, StringConstraints
 
-from specivo_speech.api.v1.schemas.common import LANGUAGE_PATTERN, ClientRef, Metadata
+from specivo_speech.api.v1.schemas.common import LANGUAGE_PATTERN, ClientRef, Metadata, RequestModel
 
 
 class WordTimings(StrEnum):
@@ -30,10 +31,8 @@ class DiarizationMode(StrEnum):
     OFF = "off"
 
 
-class Diarization(BaseModel):
+class Diarization(RequestModel):
     """The object form of `diarization`; speaker bounds and `channels` mode come later."""
-
-    model_config = ConfigDict(extra="forbid")
 
     mode: DiarizationMode
 
@@ -43,20 +42,22 @@ class SourceRetention(StrEnum):
     DELETE_ON_SUCCESS = "delete_on_success"
 
 
-class Retention(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    source: SourceRetention = Field(
-        default=SourceRetention.KEEP,
-        description="`delete_on_success`: delete the input file's content as soon as this job succeeded "
-        "(its row stays as `deleted`). `keep`: the file stays until it is deleted.",
-    )
+RETENTION_SOURCE_TEXT = (
+    "`keep` (default): this job does not delete the file; the file's own expiry applies. "
+    "`delete_on_success`: delete the input file's content as soon as this job succeeded "
+    "(its row stays as `deleted`)."
+)
 
 
-class ModelPins(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class Retention(RequestModel):
+    source: SourceRetention = Field(default=SourceRetention.KEEP, description=RETENTION_SOURCE_TEXT)
 
-    recognition: Annotated[str, StringConstraints(min_length=1, max_length=100)] | None = Field(
+
+ModelId = Annotated[str, StringConstraints(min_length=1, max_length=100)]
+
+
+class ModelPins(RequestModel):
+    recognition: ModelId | None = Field(
         default=None,
         description="A model id from `GET /v1/models`. A pinned model that is unknown, not enabled, or does not "
         "cover the language gives 422 (`model_unavailable`, `unsupported_language`); never a substitute.",
@@ -74,10 +75,8 @@ Language = Annotated[
 ]
 
 
-class TranscriptionOptions(BaseModel):
+class TranscriptionOptions(RequestModel):
     """Options shared by the JSON and the multipart form of the request."""
-
-    model_config = ConfigDict(extra="forbid")
 
     language: Language | None = None
     models: ModelPins | None = Field(default=None, description="Pins per stage; without them the default model.")
@@ -98,15 +97,14 @@ class TranscriptionRequest(TranscriptionOptions):
     file_id: uuid.UUID = Field(description="A `ready` file of the caller's tenant (else 404, or 409 `file_not_ready`).")
 
 
-class TranscriptionForm(BaseModel):
+class TranscriptionForm(RequestModel):
     """`multipart/form-data` body: upload and transcribe in one call.
 
     The upload becomes a file resource (`input_file_id` on the job) exactly as with
     `POST /v1/files`. Options travel as one JSON text part, `options`, with the fields
-    of the JSON form except `file_id`.
+    of the JSON form except `file_id`. An error inside it names the field as
+    `location: form`, `field: options.<path>`.
     """
-
-    model_config = ConfigDict(extra="forbid")
 
     file: bytes = Field(json_schema_extra={"format": "binary"}, description="The media.")
     filename: Annotated[str, StringConstraints(min_length=1, max_length=255)] | None = Field(

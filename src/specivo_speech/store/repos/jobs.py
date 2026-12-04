@@ -9,6 +9,11 @@ back to ``queued``:
 - an expired lease (the worker died): ``lease_losses + 1``; at the poison limit the
   job fails instead.
 
+A cancel of a ``queued`` job ends it at once. A ``running`` job gets
+``cancel_requested``: its worker stops at the next safe point and ends it
+``cancelled``, and every way back to ``queued`` above ends it ``cancelled`` instead. A
+job already storing its result may still end ``succeeded`` with ``cancel_requested``.
+
 Every update by a worker is conditional on ``claimed_by``: a worker that lost its job
 (its lease ran out and the sweep handed the job on) changes nothing. Whatever makes a
 job claimable now also wakes the pool's workers (``store.notify``), in the same
@@ -22,7 +27,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Connection, Select, func, insert, literal_column, select, update
+from sqlalchemy import Connection, Select, case, func, insert, literal_column, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
@@ -61,9 +66,35 @@ class Failure:
 
 @dataclass(frozen=True)
 class FailureOutcome:
-    status: str  # "queued" (retried later) or "failed"
+    status: str  # "queued" (retried later), "failed", or "cancelled" (a cancel was requested)
     attempts: int
     delay_secs: float | None
+
+
+@dataclass(frozen=True)
+class HandBack:
+    status: str  # "queued", or "cancelled" when a cancel was requested
+    pool: str
+
+
+@dataclass(frozen=True)
+class ScannedJob:
+    """What a list scan reads of each job: enough to filter, not the whole row."""
+
+    id: uuid.UUID
+    type: str
+    status: str
+
+
+@dataclass(frozen=True)
+class Beat:
+    """A heartbeat's answer: still ours, and whether a cancel was requested."""
+
+    ours: bool
+    cancel_requested: bool = False
+
+    def __bool__(self) -> bool:
+        return self.ours
 
 
 @dataclass(frozen=True)
@@ -74,7 +105,7 @@ class ExpiredLease:
 
 @dataclass(frozen=True)
 class LeaseOutcome:
-    status: str  # "queued" (claimable again) or "failed" (poison limit)
+    status: str  # "queued" (claimable again), "failed" (poison limit) or "cancelled" (requested)
     lease_losses: int
     attempts: int
 
@@ -89,6 +120,12 @@ def _mine(tenant: TenantContext, job_id: uuid.UUID, worker_id: uuid.UUID) -> tup
 
 
 _RELEASED = {"claimed_by": None, "lease_expires_at": None}
+
+# A way back to ``queued`` that ends the job instead when a cancel was requested.
+_REQUEUE_OR_CANCEL = {
+    "status": case((jobs.c.cancel_requested, "cancelled"), else_="queued"),
+    "finished_at": case((jobs.c.cancel_requested, utcnow()), else_=None),
+}
 
 # Status values the partial indexes are defined on (ix_jobs_claim: queued,
 # ix_jobs_running: running), rendered as literals in the statements that should use
@@ -130,6 +167,94 @@ def get(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow | 
 
 
 @tenant_scoped
+def get_many(conn: Connection, tenant: TenantContext, job_ids: Sequence[uuid.UUID]) -> list[JobRow]:
+    """These jobs, newest first."""
+    if not job_ids:
+        return []
+    stmt = (
+        select(*_COLUMNS)
+        .where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id.in_(list(job_ids)))
+        .order_by(jobs.c.id.desc())
+    )
+    return all_rows(conn, stmt, JobRow)
+
+
+@dataclass(frozen=True)
+class ScanBounds:
+    """The id range and the indexed filters of a list scan."""
+
+    before: uuid.UUID | None = None  # exclusive upper bound (the cursor, or created_before)
+    after: uuid.UUID | None = None  # exclusive lower bound (created_after)
+    client_ref: str | None = None
+    open_only: bool = False  # status queued or running: reads ix_jobs_tenant_id_id_open
+
+
+@tenant_scoped
+def scan(conn: Connection, tenant: TenantContext, bounds: ScanBounds, budget: int) -> list[ScannedJob]:
+    """Up to ``budget`` jobs, newest first, inside ``bounds``; the caller filters the rest
+    (so a filtered list reads a bounded number of rows per page)."""
+    stmt = select(jobs.c.id, jobs.c.type, jobs.c.status).where(jobs.c.tenant_id == tenant.tenant_id)
+    if bounds.before is not None:
+        stmt = stmt.where(jobs.c.id < bounds.before)
+    if bounds.after is not None:
+        stmt = stmt.where(jobs.c.id > bounds.after)
+    if bounds.client_ref is not None:
+        stmt = stmt.where(jobs.c.client_ref == bounds.client_ref)
+    if bounds.open_only:
+        stmt = stmt.where(jobs.c.status.in_([_QUEUED, _RUNNING]))
+    return all_rows(conn, stmt.order_by(jobs.c.id.desc()).limit(budget), ScannedJob)
+
+
+@tenant_scoped
+def reads_file(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> bool:
+    """A queued or running job uses the file as its input."""
+    stmt = select(jobs.c.id).where(
+        jobs.c.tenant_id == tenant.tenant_id,
+        jobs.c.input_file_id == file_id,
+        jobs.c.status.in_([_QUEUED, _RUNNING]),
+    )
+    return conn.execute(stmt.limit(1)).first() is not None
+
+
+@tenant_scoped
+def cancel(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> tuple[str, JobRow] | None:
+    """Cancel a job. Returns what happened and the job after it, or None when unknown:
+
+    - ``cancelled``: it was queued and is cancelled now;
+    - ``requested``: it is running; ``cancel_requested`` is set (also when it was already);
+    - ``already``: it was cancelled before;
+    - ``finished``: it succeeded or failed; nothing changed.
+    """
+    mine = (jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id)
+    status = conn.execute(select(jobs.c.status).where(*mine).with_for_update()).scalar_one_or_none()
+    if status is None:
+        return None
+    if status == "queued":
+        values: dict[str, Any] = {"status": "cancelled", "stage": None, "finished_at": utcnow()}
+        outcome = "cancelled"
+    elif status == "running":
+        values = {"cancel_requested": True}
+        outcome = "requested"
+    else:
+        job = get(conn, tenant, job_id)
+        assert job is not None
+        return ("already" if status == "cancelled" else "finished"), job
+    job = one(conn, update(jobs).where(*mine).values(updated_at=utcnow(), **values).returning(*_COLUMNS), JobRow)
+    return outcome, job
+
+
+@tenant_scoped
+def end_cancelled(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID) -> bool:
+    """The worker stopped a job whose cancel was requested: ``cancelled``. False when not ours."""
+    stmt = (
+        update(jobs)
+        .where(*_mine(tenant, job_id, worker_id), jobs.c.cancel_requested)
+        .values(status="cancelled", stage=None, finished_at=utcnow(), updated_at=utcnow(), **_RELEASED)
+    )
+    return changed(conn.execute(stmt))
+
+
+@tenant_scoped
 def list_recent(conn: Connection, tenant: TenantContext, limit: int = 50) -> list[JobRow]:
     """The tenant's jobs, newest first (UUID v7 ids sort by creation)."""
     stmt = select(*_COLUMNS).where(jobs.c.tenant_id == tenant.tenant_id).order_by(jobs.c.id.desc()).limit(limit)
@@ -155,6 +280,7 @@ def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow 
             stage=None,
             attempts=0,
             lease_losses=0,
+            cancel_requested=False,
             error=None,
             result=None,
             run_after=utcnow(),
@@ -179,10 +305,24 @@ def set_stage(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, wor
 @tenant_scoped
 def extend_lease(
     conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID, lease_secs: float
-) -> bool:
-    """The heartbeat: push the lease forward. False when the job is no longer ours."""
-    stmt = update(jobs).where(*_mine(tenant, job_id, worker_id)).values(lease_expires_at=utc_after(lease_secs))
-    return changed(conn.execute(stmt))
+) -> Beat:
+    """The heartbeat: push the lease forward, and learn whether a cancel was requested.
+    ``ours`` is False when the job is no longer ours."""
+    stmt = (
+        update(jobs)
+        .where(*_mine(tenant, job_id, worker_id))
+        .values(lease_expires_at=utc_after(lease_secs))
+        .returning(jobs.c.cancel_requested)
+    )
+    requested = conn.execute(stmt).scalar_one_or_none()
+    return Beat(ours=requested is not None, cancel_requested=bool(requested))
+
+
+@tenant_scoped
+def set_warnings(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, warnings: list[dict[str, Any]]) -> None:
+    """What did not run as asked (a preferred feature the model lacks); with the result."""
+    stmt = update(jobs).where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id).values(warnings=warnings)
+    conn.execute(stmt)
 
 
 @tenant_scoped
@@ -219,25 +359,30 @@ def record_failure(
     or ``failed`` for good (not retryable, or the last attempt). None when the job is no
     longer ours."""
     current = conn.execute(
-        select(jobs.c.attempts, jobs.c.max_attempts, jobs.c.pool)
+        select(jobs.c.attempts, jobs.c.max_attempts, jobs.c.pool, jobs.c.cancel_requested)
         .where(*_mine(tenant, job_id, worker_id))
         .with_for_update()
     ).first()
     if current is None:
         return None
-    previous, max_attempts, pool = current
+    previous, max_attempts, pool, cancel_requested = current
     attempts = previous + 1
-    if failure.retryable and attempts < max_attempts:
+    values: dict[str, Any]
+    if failure.retryable and attempts < max_attempts and cancel_requested:
+        # It would go back to the queue, but its cancel was requested: it ends here.
+        values = {"status": "cancelled", "finished_at": utcnow(), "error": None}
+        outcome = FailureOutcome("cancelled", attempts, None)
+    elif failure.retryable and attempts < max_attempts:
         delay = failure.backoff(previous)
-        values: dict[str, Any] = {"status": "queued", "run_after": utc_after(delay), "finished_at": None}
+        values = {"status": "queued", "run_after": utc_after(delay), "finished_at": None, "error": failure.error}
         outcome = FailureOutcome("queued", attempts, delay)
     else:
-        values = {"status": "failed", "finished_at": utcnow()}
+        values = {"status": "failed", "finished_at": utcnow(), "error": failure.error}
         outcome = FailureOutcome("failed", attempts, None)
     stmt = (
         update(jobs)
         .where(*_mine(tenant, job_id, worker_id))
-        .values(attempts=attempts, error=failure.error, stage=None, updated_at=utcnow(), **_RELEASED, **values)
+        .values(attempts=attempts, stage=None, updated_at=utcnow(), **_RELEASED, **values)
     )
     conn.execute(stmt)
     if outcome.delay_secs == 0:
@@ -246,21 +391,22 @@ def record_failure(
 
 
 @tenant_scoped
-def hand_back(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID) -> bool:
+def hand_back(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID) -> HandBack | None:
     """The worker is stopping: the job goes back to ``queued``, free for any worker at
-    once. Counts a hand-back; ``attempts`` and ``run_after`` stay as they are. False
-    when the job is no longer ours."""
+    once (``cancelled`` instead when a cancel was requested). Counts a hand-back;
+    ``attempts`` and ``run_after`` stay as they are. None when the job is no longer ours."""
     stmt = (
         update(jobs)
         .where(*_mine(tenant, job_id, worker_id))
-        .values(status="queued", stage=None, handbacks=jobs.c.handbacks + 1, updated_at=utcnow(), **_RELEASED)
-        .returning(jobs.c.pool)
+        .values(stage=None, handbacks=jobs.c.handbacks + 1, updated_at=utcnow(), **_RELEASED, **_REQUEUE_OR_CANCEL)
+        .returning(jobs.c.status, jobs.c.pool)
     )
-    pool = conn.execute(stmt).scalar_one_or_none()
-    if pool is None:
-        return False
-    wake(conn, pool)
-    return True
+    row = conn.execute(stmt).first()
+    if row is None:
+        return None
+    if row.status == "queued":
+        wake(conn, row.pool)
+    return HandBack(status=row.status, pool=row.pool)
 
 
 @tenant_scoped
@@ -278,13 +424,18 @@ def recover_lease(
         jobs.c.lease_expires_at < utcnow(),
     )
     current = conn.execute(
-        select(jobs.c.lease_losses, jobs.c.attempts, jobs.c.pool).where(*expired).with_for_update(skip_locked=True)
+        select(jobs.c.lease_losses, jobs.c.attempts, jobs.c.pool, jobs.c.cancel_requested)
+        .where(*expired)
+        .with_for_update(skip_locked=True)
     ).first()
     if current is None:
         return None
     losses, attempts, pool = current[0] + 1, current[1], current[2]
-    if losses >= max_lease_losses:
-        values: dict[str, Any] = {"status": "failed", "finished_at": utcnow(), "error": error}
+    if current[3]:
+        values: dict[str, Any] = {"status": "cancelled", "finished_at": utcnow()}
+        outcome = LeaseOutcome("cancelled", losses, attempts)
+    elif losses >= max_lease_losses:
+        values = {"status": "failed", "finished_at": utcnow(), "error": error}
         outcome = LeaseOutcome("failed", losses, attempts)
     else:
         values = {"status": "queued"}

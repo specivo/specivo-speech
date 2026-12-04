@@ -6,41 +6,34 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Query, status
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
-from specivo_speech.api.v1.routers._contract import (
-    BATCH,
-    READ,
-    not_built,
-    route,
-)
-from specivo_speech.api.v1.routers.transcripts import TRANSCRIPT_200, TranscriptOptions
-from specivo_speech.api.v1.schemas.common import ListQuery
-from specivo_speech.api.v1.schemas.jobs import JobEventList, JobList, JobListQuery, JobResource
+from specivo_speech.api.blobs import Blobs
+from specivo_speech.api.v1.routers._contract import BATCH, READ, route
+from specivo_speech.api.v1.routers.transcripts import TRANSCRIPT_200, TRANSCRIPT_422, TranscriptOptions, send
+from specivo_speech.api.v1.schemas.jobs import JobEventList, JobEventQuery, JobList, JobListQuery, JobResource
+from specivo_speech.api.v1.security import Reader, Writer
+from specivo_speech.api.v1.services import jobs, transcripts
+from specivo_speech.api.v1.settings import ApiSettings
 from specivo_speech.transcript.v1 import Transcript
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
+_LOCATION = {"Location": {"description": "The job: `/v1/jobs/{id}`.", "schema": {"type": "string"}}}
 
-@router.get(
-    "",
-    response_model=JobList,
-    summary="List jobs",
-    **route(scope=READ, errors={400: (), 422: ()}),
-)
-async def list_jobs(query: Annotated[JobListQuery, Query()]) -> JobList:
-    """The tenant's jobs, newest first (ids are UUID v7, so id order is creation order)."""
-    raise not_built()
+
+@router.get("", response_model=JobList, summary="List jobs", **route(scope=READ, errors={400: (), 422: ()}, query=True))
+async def list_jobs(principal: Reader, settings: ApiSettings, query: Annotated[JobListQuery, Query()]) -> JobList:
+    """The tenant's jobs, newest first by id (UUID v7: approximately creation order). With `type`
+    or `status` a page may be short, even empty, while `next_cursor` is set."""
+    return await jobs.list_jobs(principal.tenant, query, settings)
 
 
 @router.get(
-    "/{job_id}",
-    response_model=JobResource,
-    summary="Get a job",
-    **route(scope=READ, errors={404: (), 422: ()}),
+    "/{job_id}", response_model=JobResource, summary="Get a job", **route(scope=READ, errors={404: (), 422: ()})
 )
-async def get_job(job_id: uuid.UUID) -> JobResource:
-    raise not_built()
+async def get_job(principal: Reader, job_id: uuid.UUID) -> JobResource:
+    return await jobs.get(principal.tenant, job_id)
 
 
 @router.post(
@@ -51,31 +44,37 @@ async def get_job(job_id: uuid.UUID) -> JobResource:
         scope=BATCH,
         errors={404: (), 409: ("job_not_cancellable",), 422: ()},
         extra_responses={
+            200: {"description": "The job, `cancelled`.", "headers": _LOCATION},
             202: {
-                "description": "The job is running: `cancel_requested` is set and the worker stops at its next "
-                "safe point, then the job is `cancelled`.",
+                "description": "The job is running: `cancel_requested` is set; the worker stops at its next "
+                "safe point and the job ends `cancelled` (a job already storing its result may still end "
+                "`succeeded`).",
                 "model": JobResource,
-            }
+                "headers": _LOCATION,
+            },
         },
     ),
 )
-async def cancel_job(job_id: uuid.UUID) -> JobResource:
+async def cancel_job(principal: Writer, job_id: uuid.UUID) -> JSONResponse:
     """A queued job is `cancelled` at once (200); a cancelled one answers 200 again. A running job
-    answers 202 and stops at the worker's next safe point. A finished job: 409 `job_not_cancellable`.
-    The input file is kept."""
-    raise not_built()
+    answers 202. A finished job: 409 `job_not_cancellable`. The input file is kept."""
+    return (await jobs.cancel(principal.tenant, job_id)).response()
 
 
 @router.post(
     "/{job_id}/retry",
     response_model=JobResource,
     summary="Retry a failed job",
-    **route(scope=BATCH, errors={404: (), 409: ("job_not_retryable",), 422: ()}),
+    **route(
+        scope=BATCH,
+        errors={404: (), 409: ("job_not_retryable",), 422: ()},
+        extra_responses={200: {"description": "The job, `queued` again.", "headers": _LOCATION}},
+    ),
 )
-async def retry_job(job_id: uuid.UUID) -> JobResource:
+async def retry_job(principal: Writer, job_id: uuid.UUID) -> JSONResponse:
     """Back to `queued` with the same request and fresh attempts. Only a `failed` job whose input
     file still exists; else 409 `job_not_retryable`."""
-    raise not_built()
+    return (await jobs.retry(principal.tenant, job_id)).response()
 
 
 @router.delete(
@@ -85,21 +84,25 @@ async def retry_job(job_id: uuid.UUID) -> JobResource:
     summary="Delete a job",
     **route(scope=BATCH, errors={404: (), 409: ("job_active",), 422: ()}),
 )
-async def delete_job(job_id: uuid.UUID) -> Response:
+async def delete_job(principal: Writer, store: Blobs, job_id: uuid.UUID) -> Response:
     """Delete the job, its events and its transcript. The input file is a resource of its own and
     stays. A queued or running job: 409 `job_active` (cancel it first)."""
-    raise not_built()
+    await jobs.delete(principal.tenant, job_id, store)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get(
     "/{job_id}/events",
     response_model=JobEventList,
     summary="A job's history",
-    **route(scope=READ, errors={400: (), 404: (), 422: ()}),
+    **route(scope=READ, errors={400: (), 404: (), 422: ()}, query=True),
 )
-async def list_job_events(job_id: uuid.UUID, query: Annotated[ListQuery, Query()]) -> JobEventList:
-    """Oldest first (a history reads forward). No content: ids, codes, counts, durations."""
-    raise not_built()
+async def list_job_events(
+    principal: Reader, job_id: uuid.UUID, query: Annotated[JobEventQuery, Query()]
+) -> JobEventList:
+    """Oldest first (a history reads forward). `after_id` reads on from the last event you have.
+    No content: ids, codes, counts, durations."""
+    return await jobs.events(principal.tenant, job_id, query)
 
 
 @router.get(
@@ -108,11 +111,15 @@ async def list_job_events(job_id: uuid.UUID, query: Annotated[ListQuery, Query()
     summary="The transcript of a job",
     **route(
         scope=READ,
-        errors={404: (), 409: ("transcript_not_ready",), 422: ("invalid_params", "format_unavailable")},
+        errors={404: (), 409: ("transcript_not_ready", "transcript_unavailable"), 422: TRANSCRIPT_422},
+        query=True,
         extra_responses={200: TRANSCRIPT_200},
     ),
 )
-async def get_job_transcript(job_id: uuid.UUID, options: TranscriptOptions) -> Response:
+async def get_job_transcript(
+    principal: Reader, store: Blobs, job_id: uuid.UUID, options: TranscriptOptions
+) -> Response:
     """The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the
-    job is queued or running (retryable) and when it failed or was cancelled (not retryable)."""
-    raise not_built()
+    job is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it
+    failed or was cancelled."""
+    return send(await transcripts.of_job(principal.tenant, job_id, options, store))

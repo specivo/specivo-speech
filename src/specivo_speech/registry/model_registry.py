@@ -13,7 +13,7 @@ DIARIZATION_METHODS: tuple[str, ...] = ("pyannote", "none")
 DEFAULT_MODEL_ID: str = "whisper-large-v3"
 
 
-# Capability flags, returned by GET /api/v1/models so clients choose by ability
+# Capability flags, returned by GET /v1/models so clients choose by ability
 # and deployments by cost. Speaker separation is the `diarization` tuple.
 CAPABILITY_FLAGS: tuple[str, ...] = (
     "word_timestamps",  # words carry start/end times

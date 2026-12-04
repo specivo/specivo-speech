@@ -315,7 +315,11 @@ def test_presigned_reads(blob_store: BlobStore) -> None:
         assert url is None
         return
     assert url is not None
-    assert httpx.get(url).content == b"spoken words"
+    answer = httpx.get(url)
+    assert answer.content == b"spoken words"
+    # Always a download: never rendered by a browser that opens the link.
+    assert answer.headers["content-type"] == "application/octet-stream"
+    assert answer.headers["content-disposition"] == 'attachment; filename="download"'
 
 
 def test_presigned_reads_last_at_most_15_minutes(blob_store: BlobStore) -> None:

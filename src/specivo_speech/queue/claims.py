@@ -9,7 +9,9 @@ stops the job and drops its result. A worker without a successful beat for a who
 lease (the database unreachable, or a beat hanging) presumes the lease lost as well.
 
 A worker that is told to stop hands its job back (``hand_back``): ``queued`` again at
-once, no attempt spent.
+once, no attempt spent; ``cancelled`` instead when a cancel was requested. A beat also
+reports a requested cancel (``cancel_requested``): the worker then stops the job at its
+next safe point and ends it with ``end_cancelled``.
 """
 
 from __future__ import annotations
@@ -21,11 +23,16 @@ import uuid
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
+from specivo_speech.queue.failures import job_cancelled
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import job_events, jobs, workers
 from specivo_speech.store.rows import JobRow
 
 log = logging.getLogger("daemon.claims")
+
+# Why a job must stop (the supervisor's stop reasons; see workers.supervisor).
+LEASE_LOST = "lease_lost"
+CANCELLED = "cancelled"
 
 
 def report_state(worker_id: uuid.UUID, state: str, models: list[str] | None = None) -> None:
@@ -49,14 +56,30 @@ def claim(worker_id: uuid.UUID, config: QueueConfig) -> JobRow | None:
 
 
 def hand_back(job: JobRow, worker_id: uuid.UUID) -> bool:
-    """Return ``job`` to the queue without spending an attempt; False when not ours."""
+    """Return ``job`` to the queue without spending an attempt (or end it ``cancelled``
+    when a cancel was requested); False when not ours."""
     tenant = TenantContext(job.tenant_id)
     with begin(tenant) as conn:
-        ours = jobs.hand_back(conn, tenant, job.id, worker_id=worker_id)
-        if ours:
+        outcome = jobs.hand_back(conn, tenant, job.id, worker_id=worker_id)
+        if outcome is not None:
             job_events.add(conn, tenant, job.id, "handed_back", {"worker_id": str(worker_id)})
+            if outcome.status == "cancelled":
+                job_cancelled(conn, tenant, job.id, "hand_back")
+    if outcome is not None:
+        log.info("Job %s handed back (now %s)", job.id, outcome.status)
+    return outcome is not None
+
+
+def end_cancelled(job: JobRow, worker_id: uuid.UUID) -> bool:
+    """The job stopped at a safe point because its cancel was requested: ``cancelled``.
+    False when it is no longer ours."""
+    tenant = TenantContext(job.tenant_id)
+    with begin(tenant) as conn:
+        ours = jobs.end_cancelled(conn, tenant, job.id, worker_id=worker_id)
+        if ours:
+            job_cancelled(conn, tenant, job.id, "worker")
     if ours:
-        log.info("Job %s handed back to the queue", job.id)
+        log.info("Job %s cancelled", job.id)
     return ours
 
 
@@ -79,10 +102,19 @@ class Heartbeat:
         self._last_ok = time.monotonic()
         self.beats = 0
         self.lost = threading.Event()
+        self.cancel_requested = threading.Event()
 
     def is_lost(self) -> bool:
         """Lost, or no successful beat for a whole lease (also while a beat hangs)."""
         return self.lost.is_set() or time.monotonic() - self._last_ok > self._config.lease_secs
+
+    def stop_reason(self) -> str | None:
+        """Why the job must stop now: ``lease_lost``, ``cancelled``, or None."""
+        if self.is_lost():
+            return LEASE_LOST
+        if self.cancel_requested.is_set():
+            return CANCELLED
+        return None
 
     def __enter__(self) -> Heartbeat:
         self._thread.start()
@@ -120,10 +152,13 @@ class Heartbeat:
         """One beat; False once the job is lost (the caller stops beating)."""
         try:
             with begin(self._tenant) as conn:
-                ours = jobs.extend_lease(
+                answer = jobs.extend_lease(
                     conn, self._tenant, self._job_id, worker_id=self._worker_id, lease_secs=self._config.lease_secs
                 )
                 workers.heartbeat(conn, self._worker_id)
+            ours = answer.ours
+            if answer.cancel_requested:
+                self.cancel_requested.set()
         except Exception as exc:
             log.warning("Heartbeat for job %s failed: %s", self._job_id, str(exc).strip()[:200])
             if time.monotonic() - self._last_ok < self._config.lease_secs:

@@ -10,7 +10,7 @@
     specivo-speech keys list [--tenant NAME]
     specivo-speech keys revoke PREFIX [--tenant NAME]
 
-``--operator`` makes a key of the deployment's operator (``GET /admin/status``: every
+``--operator`` makes a key of the deployment's operator (``GET /v1/admin/status``: every
 tenant's job counts, the workers, the host). Give it to whoever runs the service, never
 to a tenant; keep it in a tenant of its own.
 
@@ -58,7 +58,7 @@ def keys_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--operator",
         action="store_true",
-        help="the deployment operator's scope (GET /admin/status over all tenants); never for a tenant's own key",
+        help="the deployment operator's scope (GET /v1/admin/status over all tenants); never for a tenant's own key",
     )
     p.add_argument("--expires-in-days", type=int, default=None, help="the key stops working after this many days")
     p.add_argument("--create-tenant", action="store_true", help="create the tenant when it does not exist")

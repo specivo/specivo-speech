@@ -91,56 +91,54 @@ def test_key_names_are_unique_within_a_tenant(north: Tenant, south: Tenant) -> N
 
 async def test_read_key_can_read_but_not_upload(unauth_client, north: Tenant) -> None:
     key = _new_key(north, ["read"])
-    assert (await unauth_client.get("/api/v1/models", headers=_h(key))).status_code == 200
-    resp = await unauth_client.post(
-        "/api/v1/files/upload", files={"file": ("a.mp3", b"x", "audio/mpeg")}, headers=_h(key)
-    )
+    assert (await unauth_client.get("/v1/models", headers=_h(key))).status_code == 200
+    resp = await unauth_client.post("/v1/files", files={"file": ("a.mp3", b"x", "audio/mpeg")}, headers=_h(key))
     assert resp.status_code == 403
 
 
 async def test_recognize_key_cannot_use_the_batch_api(unauth_client, north: Tenant) -> None:
     key = _new_key(north, ["recognize"])
-    assert (await unauth_client.get("/api/v1/models", headers=_h(key))).status_code == 403
+    assert (await unauth_client.get("/v1/models", headers=_h(key))).status_code == 403
 
 
 async def test_admin_status_needs_the_operator_scope(unauth_client, north: Tenant) -> None:
     for name, scopes in (("batch", ["batch"]), ("admin", ["admin"])):
         key = _new_key(north, scopes, name)
-        assert (await unauth_client.get("/api/v1/admin/status", headers=_h(key))).status_code == 403
+        assert (await unauth_client.get("/v1/admin/status", headers=_h(key))).status_code == 403
     operator = _new_key(north, [keys.OPERATOR], "operator")
-    assert (await unauth_client.get("/api/v1/admin/status", headers=_h(operator))).status_code == 200
+    assert (await unauth_client.get("/v1/admin/status", headers=_h(operator))).status_code == 200
 
 
 async def test_revoked_key_stops_working_and_another_key_keeps_the_tenant(unauth_client, north: Tenant) -> None:
     old, new = _new_key(north, ["read"], "old"), _new_key(north, ["read"], "new")
     with begin() as conn:
         assert key_repo.revoke_by_prefix(conn, keys.key_prefix(old))
-    assert (await unauth_client.get("/api/v1/models", headers=_h(old))).status_code == 401
-    assert (await unauth_client.get("/api/v1/models", headers=_h(new))).status_code == 200
+    assert (await unauth_client.get("/v1/models", headers=_h(old))).status_code == 401
+    assert (await unauth_client.get("/v1/models", headers=_h(new))).status_code == 200
 
 
 async def test_expired_key_is_refused(unauth_client, north: Tenant) -> None:
     key = _new_key(north, ["read"], expires_at=datetime.now(UTC) - timedelta(seconds=1))
-    assert (await unauth_client.get("/api/v1/models", headers=_h(key))).status_code == 401
+    assert (await unauth_client.get("/v1/models", headers=_h(key))).status_code == 401
 
 
 async def test_a_suspended_tenants_keys_are_refused(unauth_client, north: Tenant) -> None:
     key = _new_key(north, ["read"])
     with begin() as conn:
         tenant_repo.set_status(conn, north.id, "suspended")
-    assert (await unauth_client.get("/api/v1/models", headers=_h(key))).status_code == 401
+    assert (await unauth_client.get("/v1/models", headers=_h(key))).status_code == 401
     with begin() as conn:
         tenant_repo.set_status(conn, north.id, "active")
-    assert (await unauth_client.get("/api/v1/models", headers=_h(key))).status_code == 200
+    assert (await unauth_client.get("/v1/models", headers=_h(key))).status_code == 200
 
 
 async def test_unknown_key_is_refused(unauth_client) -> None:
-    assert (await unauth_client.get("/api/v1/models", headers=_h(keys.generate_key()))).status_code == 401
+    assert (await unauth_client.get("/v1/models", headers=_h(keys.generate_key()))).status_code == 401
 
 
 async def test_last_used_is_recorded(unauth_client, north: Tenant) -> None:
     key = _new_key(north, ["read"])
-    await unauth_client.get("/api/v1/models", headers=_h(key))
+    await unauth_client.get("/v1/models", headers=_h(key))
     with guard.unguarded(), begin() as conn:
         assert conn.execute(select(api_keys.c.last_used_at)).scalar_one() is not None
 
@@ -151,7 +149,7 @@ async def test_only_stored_keys_are_accepted(unauth_client, monkeypatch, environ
     monkeypatch.setenv("API_KEY", "dev-api-key")
     app.dependency_overrides[get_settings] = lambda: get_test_settings().model_copy(update={"environment": environment})
     for token in ("dev-api-key", "test-api-key", keys.KEY_PREFIX):
-        assert (await unauth_client.get("/api/v1/models", headers=_h(token))).status_code == 401, token
+        assert (await unauth_client.get("/v1/models", headers=_h(token))).status_code == 401, token
 
 
 def test_api_key_is_not_a_setting() -> None:

@@ -1,4 +1,4 @@
-"""Run one job in a thread of its own and watch it: lease loss, shutdown, grace period.
+"""Run one job in a thread of its own and watch it: lease loss, cancel, shutdown, grace.
 
 The job runs in a ``JobThread``; the worker's main thread supervises it. A stop request
 (``StopSignal``) is seen by the job at its next safe point (``StopSignal.check()``
@@ -19,7 +19,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-LEASE_LOST = "lease_lost"
+from specivo_speech.queue.claims import CANCELLED, LEASE_LOST
+
 SHUTDOWN = "shutdown"
 
 # How often the supervisor looks at the job, the lease and the shutdown flag.
@@ -31,8 +32,8 @@ class StopRequested(Exception):
 
 
 class StopSignal:
-    """A stop request with its first reason (``LEASE_LOST`` or ``SHUTDOWN``), and the
-    job's report that it is finishing."""
+    """A stop request with its first reason (``LEASE_LOST``, ``CANCELLED`` or
+    ``SHUTDOWN``), and the job's report that it is finishing."""
 
     def __init__(self) -> None:
         self._event = threading.Event()
@@ -54,11 +55,13 @@ class StopSignal:
         if self._event.is_set():
             raise StopRequested(self.reason or "")
 
-    def check_lease(self) -> None:
-        """A safe point while finishing: stop only when the lease is lost (a shutdown
-        lets a finishing job store its result)."""
-        if self.reason == LEASE_LOST:
-            raise StopRequested(LEASE_LOST)
+    def check_finishing(self) -> None:
+        """The safe point after the transcription, before anything is stored: a lost lease
+        or a requested cancel stops the job here; a shutdown lets it store its result. A
+        cancel that comes after this point is too late: the job ends ``succeeded`` with
+        ``cancel_requested`` set."""
+        if self.reason in (LEASE_LOST, CANCELLED):
+            raise StopRequested(self.reason)
 
 
 class JobThread:
@@ -100,20 +103,21 @@ class Grace:
 
 def supervise(
     job: JobThread,
-    lost: Callable[[], bool],
+    stop_reason: Callable[[], str | None],
     shutdown: threading.Event,
     grace: Grace,
     hurry: threading.Event | None = None,
 ) -> Ending:
-    """Wait for ``job``; ask it to stop on a lost lease (``lost()``) or a shutdown; give
-    up after the grace period (longer for a job that is finishing), or at once on
-    ``hurry``."""
+    """Wait for ``job``; ask it to stop when ``stop_reason()`` names a reason (a lost
+    lease, a requested cancel) or on a shutdown; give up after the grace period (longer
+    for a job that is finishing), or at once on ``hurry``."""
     hurry = hurry or threading.Event()
     deadline: float | None = None
     extended = False
     while not job.join(_TICK_SECS):
-        if lost():
-            job.stop.request(LEASE_LOST)
+        reason = stop_reason()
+        if reason is not None:
+            job.stop.request(reason)
         if not shutdown.is_set():
             continue
         if deadline is None:

@@ -2,8 +2,9 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Specivo Speech API",
-    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it (`GET /v1/jobs/{id}`), read the transcript.\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`).\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code`. Every response carries `X-Request-Id` (sent by the client, 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, or generated).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id.\n- **Compatibility:** inside `/v1` fields, values of open lists (error codes, warning codes,\n  event kinds) and endpoints are only added. Request bodies refuse unknown fields.\n",
-    "version": "1"
+    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`).\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401), its networks (403 `address_not_allowed`), its limits (403 `forbidden`: this release\n  refuses a key that carries rate limits), the scope (403 `insufficient_scope`).\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention.\n",
+    "version": "0.1.0",
+    "x-api-major": 1
   },
   "paths": {
     "/healthz": {
@@ -68,6 +69,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ]
       }
@@ -134,6 +138,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ]
       }
@@ -144,8 +151,15 @@
           "files"
         ],
         "summary": "Upload a file",
-        "description": "Store media for later jobs. `multipart/form-data` with a `file` part; the body streams to\nstorage and the size limit applies while it streams (413 `too_large`). Answers 201 with the file,\n`status: ready`. An idempotent replay compares the fields and the content's size and SHA-256.",
+        "description": "Store media for later jobs. `multipart/form-data` with a `file` part; the size limit applies\nwhile the body arrives (413 `too_large`). Answers 201 with the file, `status: ready`, and its\n`Location`. An idempotent replay compares the fields and the content's size and SHA-256.",
         "operationId": "create_file_v1_files_post",
+        "security": [
+          {
+            "bearerAuth": [
+              "batch"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -163,18 +177,21 @@
                   "type": "null"
                 }
               ],
-              "description": "Makes a retry of this create safe for 24 hours. Same key, same route and the same request: the first response again (header `Idempotency-Replayed: true`). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`. Printable ASCII, 1 to 200 characters; keys are per tenant and route.",
+              "description": "Makes a retry of this create safe for 24 hours. Same key, same operation and the same request: the first response's status with the resource as it is now (header `Idempotency-Replayed: true`; a file deleted since shows `deleted`, a deleted job answers 404). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`, before the body is read. Only a 2xx is remembered: after an error the key is free again. Printable ASCII, 1 to 200 characters; keys are per tenant and operation.",
               "title": "Idempotency-Key"
             },
-            "description": "Makes a retry of this create safe for 24 hours. Same key, same route and the same request: the first response again (header `Idempotency-Replayed: true`). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`. Printable ASCII, 1 to 200 characters; keys are per tenant and route."
+            "description": "Makes a retry of this create safe for 24 hours. Same key, same operation and the same request: the first response's status with the resource as it is now (header `Idempotency-Replayed: true`; a file deleted since shows `deleted`, a deleted job answers 404). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`, before the body is read. Only a 2xx is remembered: after an error the key is free again. Printable ASCII, 1 to 200 characters; keys are per tenant and operation."
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
           "201": {
-            "description": "Successful Response",
+            "description": "The file, `status: ready`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -183,6 +200,12 @@
               }
             },
             "headers": {
+              "Location": {
+                "description": "The file: `/v1/files/{id}`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
               },
@@ -222,7 +245,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -367,22 +390,22 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": [
-              "batch"
-            ]
-          }
-        ]
+        }
       },
       "get": {
         "tags": [
           "files"
         ],
         "summary": "List files",
-        "description": "The tenant's files, newest first.",
+        "description": "The tenant's files, newest first. A page may be short, even empty, while `next_cursor` is set.",
         "operationId": "list_files_v1_files_get",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "limit",
@@ -472,6 +495,9 @@
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
@@ -521,7 +547,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -602,14 +628,7 @@
             }
           }
         },
-        "x-required-scope": "read",
-        "security": [
-          {
-            "bearerAuth": [
-              "read"
-            ]
-          }
-        ]
+        "x-required-scope": "read"
       }
     },
     "/v1/files/{file_id}": {
@@ -619,6 +638,13 @@
         ],
         "summary": "Get a file",
         "operationId": "get_file_v1_files__file_id__get",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "file_id",
@@ -632,6 +658,9 @@
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
@@ -666,7 +695,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -762,22 +791,22 @@
             }
           }
         },
-        "x-required-scope": "read",
-        "security": [
-          {
-            "bearerAuth": [
-              "read"
-            ]
-          }
-        ]
+        "x-required-scope": "read"
       },
       "delete": {
         "tags": [
           "files"
         ],
         "summary": "Delete a file",
-        "description": "Delete the content now; the row stays as `deleted` while jobs refer to it. 409 `file_in_use`\nwhile a queued or running job reads it. Deleting a deleted file answers 204 again.",
+        "description": "Delete the content now; the row stays as `deleted`. 409 `file_in_use` while a queued or\nrunning job reads it. Deleting a deleted file answers 204 again.",
         "operationId": "delete_file_v1_files__file_id__delete",
+        "security": [
+          {
+            "bearerAuth": [
+              "batch"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "file_id",
@@ -791,6 +820,9 @@
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
@@ -818,7 +850,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -859,6 +891,9 @@
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
               }
             }
           },
@@ -929,14 +964,7 @@
             }
           }
         },
-        "x-required-scope": "batch",
-        "security": [
-          {
-            "bearerAuth": [
-              "batch"
-            ]
-          }
-        ]
+        "x-required-scope": "batch"
       }
     },
     "/v1/files/{file_id}/content": {
@@ -945,8 +973,15 @@
           "files"
         ],
         "summary": "Download a file's content",
-        "description": "409 `file_not_ready` when the file is `pending`, `failed` or `deleted`.",
+        "description": "409 `file_not_ready` while the file is `pending` (retryable); `file_failed` and `file_deleted`\nare final. Without an S3 store, `redirect=true` streams like `false`.",
         "operationId": "get_file_content_v1_files__file_id__content_get",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "file_id",
@@ -972,11 +1007,14 @@
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
           "200": {
-            "description": "The bytes, `Content-Type: application/octet-stream` (the probed media type once files are probed), `Content-Disposition: attachment` with a generated name, `nosniff`.",
+            "description": "The bytes, `Content-Type: application/octet-stream`, `Content-Disposition: attachment` with a generated name, `X-Content-Type-Options: nosniff`.",
             "content": {
               "application/octet-stream": {
                 "schema": {
@@ -1007,7 +1045,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1037,7 +1075,7 @@
             }
           },
           "409": {
-            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `file_not_ready`.",
+            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `file_deleted`, `file_failed`, `file_not_ready`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1048,6 +1086,9 @@
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
               }
             }
           },
@@ -1118,7 +1159,7 @@
             }
           },
           "302": {
-            "description": "With `redirect=true` on an S3 store: `Location` is a presigned URL valid for at most 15 minutes.",
+            "description": "With `redirect=true` on an S3 store: `Location` is a presigned URL valid for at most 15 minutes; it downloads as an attachment typed `application/octet-stream`.",
             "headers": {
               "Location": {
                 "schema": {
@@ -1132,14 +1173,7 @@
             }
           }
         },
-        "x-required-scope": "read",
-        "security": [
-          {
-            "bearerAuth": [
-              "read"
-            ]
-          }
-        ]
+        "x-required-scope": "read"
       }
     },
     "/v1/transcriptions": {
@@ -1148,8 +1182,15 @@
           "transcriptions"
         ],
         "summary": "Create a transcription job",
-        "description": "JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)\nand the options as a JSON part (`options`) for one-call clients. The request is checked as it will\nrun (the tenant's default language and the default model filled in); everything that can be\nrefused is refused here with 422. Answers 202 with the job, `status: queued`.",
+        "description": "JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)\nand the options as a JSON part (`options`) for one-call clients. The request is checked as it will\nrun (the tenant's default language and the default model filled in); everything that can be\nrefused is refused here with 422. Answers 202 with the job, `status: queued`, and its `Location`;\nfollow it there.",
         "operationId": "create_transcription_v1_transcriptions_post",
+        "security": [
+          {
+            "bearerAuth": [
+              "batch"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -1167,18 +1208,21 @@
                   "type": "null"
                 }
               ],
-              "description": "Makes a retry of this create safe for 24 hours. Same key, same route and the same request: the first response again (header `Idempotency-Replayed: true`). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`. Printable ASCII, 1 to 200 characters; keys are per tenant and route.",
+              "description": "Makes a retry of this create safe for 24 hours. Same key, same operation and the same request: the first response's status with the resource as it is now (header `Idempotency-Replayed: true`; a file deleted since shows `deleted`, a deleted job answers 404). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`, before the body is read. Only a 2xx is remembered: after an error the key is free again. Printable ASCII, 1 to 200 characters; keys are per tenant and operation.",
               "title": "Idempotency-Key"
             },
-            "description": "Makes a retry of this create safe for 24 hours. Same key, same route and the same request: the first response again (header `Idempotency-Replayed: true`). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`. Printable ASCII, 1 to 200 characters; keys are per tenant and route."
+            "description": "Makes a retry of this create safe for 24 hours. Same key, same operation and the same request: the first response's status with the resource as it is now (header `Idempotency-Replayed: true`; a file deleted since shows `deleted`, a deleted job answers 404). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`, before the body is read. Only a 2xx is remembered: after an error the key is free again. Printable ASCII, 1 to 200 characters; keys are per tenant and operation."
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
           "202": {
-            "description": "Successful Response",
+            "description": "The job, `status: queued`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1187,6 +1231,12 @@
               }
             },
             "headers": {
+              "Location": {
+                "description": "The job: `/v1/jobs/{id}`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
               },
@@ -1226,7 +1276,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1256,7 +1306,7 @@
             }
           },
           "409": {
-            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `file_not_ready`, `idempotency_key_in_progress`, `idempotency_key_reused`.",
+            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `file_deleted`, `file_failed`, `file_not_ready`, `idempotency_key_in_progress`, `idempotency_key_reused`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1304,7 +1354,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `alignment_unavailable`, `diarization_unavailable`, `invalid_language`, `invalid_params`, `model_unavailable`, `unsupported_language`.",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `alignment_unavailable`, `diarization_unavailable`, `invalid_params`, `model_unavailable`, `unsupported_language`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1391,14 +1441,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "bearerAuth": [
-              "batch"
-            ]
-          }
-        ]
+        }
       }
     },
     "/v1/jobs": {
@@ -1407,8 +1450,15 @@
           "jobs"
         ],
         "summary": "List jobs",
-        "description": "The tenant's jobs, newest first (ids are UUID v7, so id order is creation order).",
+        "description": "The tenant's jobs, newest first by id (UUID v7: approximately creation order). With `type`\nor `status` a page may be short, even empty, while `next_cursor` is set.",
         "operationId": "list_jobs_v1_jobs_get",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "limit",
@@ -1508,10 +1558,10 @@
                   "type": "null"
                 }
               ],
-              "description": "RFC 3339; exclusive.",
+              "description": "RFC 3339, exclusive. Compared with the time inside the job's id (UUID v7, millisecond precision), which is its creation time to within clock skew between API processes.",
               "title": "Created After"
             },
-            "description": "RFC 3339; exclusive."
+            "description": "RFC 3339, exclusive. Compared with the time inside the job's id (UUID v7, millisecond precision), which is its creation time to within clock skew between API processes."
           },
           {
             "name": "created_before",
@@ -1527,13 +1577,16 @@
                   "type": "null"
                 }
               ],
-              "description": "RFC 3339; exclusive.",
+              "description": "RFC 3339, exclusive; compared like `created_after`.",
               "title": "Created Before"
             },
-            "description": "RFC 3339; exclusive."
+            "description": "RFC 3339, exclusive; compared like `created_after`."
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
@@ -1583,7 +1636,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1664,14 +1717,7 @@
             }
           }
         },
-        "x-required-scope": "read",
-        "security": [
-          {
-            "bearerAuth": [
-              "read"
-            ]
-          }
-        ]
+        "x-required-scope": "read"
       }
     },
     "/v1/jobs/{job_id}": {
@@ -1681,6 +1727,13 @@
         ],
         "summary": "Get a job",
         "operationId": "get_job_v1_jobs__job_id__get",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "job_id",
@@ -1694,6 +1747,9 @@
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
@@ -1728,7 +1784,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1824,14 +1880,7 @@
             }
           }
         },
-        "x-required-scope": "read",
-        "security": [
-          {
-            "bearerAuth": [
-              "read"
-            ]
-          }
-        ]
+        "x-required-scope": "read"
       },
       "delete": {
         "tags": [
@@ -1840,6 +1889,13 @@
         "summary": "Delete a job",
         "description": "Delete the job, its events and its transcript. The input file is a resource of its own and\nstays. A queued or running job: 409 `job_active` (cancel it first).",
         "operationId": "delete_job_v1_jobs__job_id__delete",
+        "security": [
+          {
+            "bearerAuth": [
+              "batch"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "job_id",
@@ -1853,6 +1909,9 @@
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
@@ -1880,7 +1939,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1921,6 +1980,9 @@
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
               }
             }
           },
@@ -1991,14 +2053,7 @@
             }
           }
         },
-        "x-required-scope": "batch",
-        "security": [
-          {
-            "bearerAuth": [
-              "batch"
-            ]
-          }
-        ]
+        "x-required-scope": "batch"
       }
     },
     "/v1/jobs/{job_id}/cancel": {
@@ -2007,8 +2062,15 @@
           "jobs"
         ],
         "summary": "Cancel a job",
-        "description": "A queued job is `cancelled` at once (200); a cancelled one answers 200 again. A running job\nanswers 202 and stops at the worker's next safe point. A finished job: 409 `job_not_cancellable`.\nThe input file is kept.",
+        "description": "A queued job is `cancelled` at once (200); a cancelled one answers 200 again. A running job\nanswers 202. A finished job: 409 `job_not_cancellable`. The input file is kept.",
         "operationId": "cancel_job_v1_jobs__job_id__cancel_post",
+        "security": [
+          {
+            "bearerAuth": [
+              "batch"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "job_id",
@@ -2022,11 +2084,14 @@
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
+            "description": "The job, `cancelled`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2035,6 +2100,12 @@
               }
             },
             "headers": {
+              "Location": {
+                "description": "The job: `/v1/jobs/{id}`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
               }
@@ -2056,7 +2127,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2097,6 +2168,9 @@
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
               }
             }
           },
@@ -2167,29 +2241,28 @@
             }
           },
           "202": {
-            "description": "The job is running: `cancel_requested` is set and the worker stops at its next safe point, then the job is `cancelled`.",
+            "description": "The job is running: `cancel_requested` is set; the worker stops at its next safe point and the job ends `cancelled` (a job already storing its result may still end `succeeded`).",
+            "headers": {
+              "Location": {
+                "description": "The job: `/v1/jobs/{id}`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/JobResource"
                 }
               }
-            },
-            "headers": {
-              "X-Request-Id": {
-                "$ref": "#/components/headers/XRequestId"
-              }
             }
           }
         },
-        "x-required-scope": "batch",
-        "security": [
-          {
-            "bearerAuth": [
-              "batch"
-            ]
-          }
-        ]
+        "x-required-scope": "batch"
       }
     },
     "/v1/jobs/{job_id}/retry": {
@@ -2200,6 +2273,13 @@
         "summary": "Retry a failed job",
         "description": "Back to `queued` with the same request and fresh attempts. Only a `failed` job whose input\nfile still exists; else 409 `job_not_retryable`.",
         "operationId": "retry_job_v1_jobs__job_id__retry_post",
+        "security": [
+          {
+            "bearerAuth": [
+              "batch"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "job_id",
@@ -2213,11 +2293,14 @@
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
+            "description": "The job, `queued` again.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2226,6 +2309,12 @@
               }
             },
             "headers": {
+              "Location": {
+                "description": "The job: `/v1/jobs/{id}`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
               }
@@ -2247,7 +2336,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2288,6 +2377,9 @@
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
               }
             }
           },
@@ -2358,14 +2450,7 @@
             }
           }
         },
-        "x-required-scope": "batch",
-        "security": [
-          {
-            "bearerAuth": [
-              "batch"
-            ]
-          }
-        ]
+        "x-required-scope": "batch"
       }
     },
     "/v1/jobs/{job_id}/events": {
@@ -2374,8 +2459,15 @@
           "jobs"
         ],
         "summary": "A job's history",
-        "description": "Oldest first (a history reads forward). No content: ids, codes, counts, durations.",
+        "description": "Oldest first (a history reads forward). `after_id` reads on from the last event you have.\nNo content: ids, codes, counts, durations.",
         "operationId": "list_job_events_v1_jobs__job_id__events_get",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "job_id",
@@ -2421,7 +2513,29 @@
             "description": "`next_cursor` of the previous page. Opaque; valid only with the same filters (else 400 `bad_request`)."
           },
           {
+            "name": "after_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only events after this id (the last `id` you have). Used without `cursor`.",
+              "title": "After Id"
+            },
+            "description": "Only events after this id (the last `id` you have). Used without `cursor`."
+          },
+          {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
@@ -2471,7 +2585,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2567,14 +2681,7 @@
             }
           }
         },
-        "x-required-scope": "read",
-        "security": [
-          {
-            "bearerAuth": [
-              "read"
-            ]
-          }
-        ]
+        "x-required-scope": "read"
       }
     },
     "/v1/jobs/{job_id}/transcript": {
@@ -2583,8 +2690,15 @@
           "jobs"
         ],
         "summary": "The transcript of a job",
-        "description": "The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the\njob is queued or running (retryable) and when it failed or was cancelled (not retryable).",
+        "description": "The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the\njob is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it\nfailed or was cancelled.",
         "operationId": "get_job_transcript_v1_jobs__job_id__transcript_get",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "job_id",
@@ -2602,10 +2716,10 @@
             "required": false,
             "schema": {
               "$ref": "#/components/schemas/TranscriptFormat",
-              "description": "`json` is the canonical document.",
+              "description": "`json` is the canonical document. This release serves `json` only; the exports answer 422 `format_unavailable`.",
               "default": "json"
             },
-            "description": "`json` is the canonical document."
+            "description": "`json` is the canonical document. This release serves `json` only; the exports answer 422 `format_unavailable`."
           },
           {
             "name": "words",
@@ -2613,11 +2727,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "JSON: false drops every `words` list.",
+              "description": "JSON: false sets every segment's `words` to null.",
               "default": true,
               "title": "Words"
             },
-            "description": "JSON: false drops every `words` list."
+            "description": "JSON: false sets every segment's `words` to null."
           },
           {
             "name": "from_ms",
@@ -2633,10 +2747,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Only segments that intersect [from_ms, to_ms).",
+              "description": "Only segments that intersect [from_ms, to_ms). `stats`, `speakers` and `languages` still describe the whole transcript.",
               "title": "From Ms"
             },
-            "description": "Only segments that intersect [from_ms, to_ms)."
+            "description": "Only segments that intersect [from_ms, to_ms). `stats`, `speakers` and `languages` still describe the whole transcript."
           },
           {
             "name": "to_ms",
@@ -2715,11 +2829,14 @@
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
           "200": {
-            "description": "The transcript. `json`: the canonical document (format version 1). The exports: `text/vtt`, `application/x-subrip`, `text/plain`, UTF-8.",
+            "description": "The transcript: the canonical document (format version 1), `application/json`. The exports (`text/vtt`, `application/x-subrip`, `text/plain`, UTF-8) are not served by this release.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2764,7 +2881,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2794,7 +2911,7 @@
             }
           },
           "409": {
-            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `transcript_not_ready`.",
+            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `transcript_not_ready`, `transcript_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2805,6 +2922,9 @@
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
               }
             }
           },
@@ -2875,14 +2995,7 @@
             }
           }
         },
-        "x-required-scope": "read",
-        "security": [
-          {
-            "bearerAuth": [
-              "read"
-            ]
-          }
-        ]
+        "x-required-scope": "read"
       }
     },
     "/v1/transcripts/{transcript_id}": {
@@ -2891,7 +3004,15 @@
           "transcripts"
         ],
         "summary": "Get a transcript",
+        "description": "This release serves `format=json` (the default); `vtt`, `srt` and `txt` answer 422\n`format_unavailable`.",
         "operationId": "get_transcript_v1_transcripts__transcript_id__get",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
         "parameters": [
           {
             "name": "transcript_id",
@@ -2909,10 +3030,10 @@
             "required": false,
             "schema": {
               "$ref": "#/components/schemas/TranscriptFormat",
-              "description": "`json` is the canonical document.",
+              "description": "`json` is the canonical document. This release serves `json` only; the exports answer 422 `format_unavailable`.",
               "default": "json"
             },
-            "description": "`json` is the canonical document."
+            "description": "`json` is the canonical document. This release serves `json` only; the exports answer 422 `format_unavailable`."
           },
           {
             "name": "words",
@@ -2920,11 +3041,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "JSON: false drops every `words` list.",
+              "description": "JSON: false sets every segment's `words` to null.",
               "default": true,
               "title": "Words"
             },
-            "description": "JSON: false drops every `words` list."
+            "description": "JSON: false sets every segment's `words` to null."
           },
           {
             "name": "from_ms",
@@ -2940,10 +3061,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Only segments that intersect [from_ms, to_ms).",
+              "description": "Only segments that intersect [from_ms, to_ms). `stats`, `speakers` and `languages` still describe the whole transcript.",
               "title": "From Ms"
             },
-            "description": "Only segments that intersect [from_ms, to_ms)."
+            "description": "Only segments that intersect [from_ms, to_ms). `stats`, `speakers` and `languages` still describe the whole transcript."
           },
           {
             "name": "to_ms",
@@ -3022,11 +3143,14 @@
           },
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ],
         "responses": {
           "200": {
-            "description": "The transcript. `json`: the canonical document (format version 1). The exports: `text/vtt`, `application/x-subrip`, `text/plain`, UTF-8.",
+            "description": "The transcript: the canonical document (format version 1), `application/json`. The exports (`text/vtt`, `application/x-subrip`, `text/plain`, UTF-8) are not served by this release.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3071,7 +3195,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3167,14 +3291,7 @@
             }
           }
         },
-        "x-required-scope": "read",
-        "security": [
-          {
-            "bearerAuth": [
-              "read"
-            ]
-          }
-        ]
+        "x-required-scope": "read"
       }
     },
     "/v1/models": {
@@ -3183,7 +3300,7 @@
           "models"
         ],
         "summary": "List models",
-        "description": "The models this deployment enables; the default is `default_model`.",
+        "description": "The models this deployment enables (`ENABLED_MODELS`, every model when unset); `default`\nmarks the one a transcription runs when none is pinned.",
         "operationId": "list_models_v1_models_get",
         "responses": {
           "200": {
@@ -3191,7 +3308,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ModelsListResponse"
+                  "$ref": "#/components/schemas/ModelList"
                 }
               }
             },
@@ -3217,7 +3334,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3283,7 +3400,6 @@
             }
           }
         },
-        "x-required-scope": "read",
         "security": [
           {
             "bearerAuth": [
@@ -3291,9 +3407,13 @@
             ]
           }
         ],
+        "x-required-scope": "read",
         "parameters": [
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ]
       }
@@ -3304,7 +3424,7 @@
           "admin"
         ],
         "summary": "Deployment status",
-        "description": "Workers, job counts of every tenant, GPU and disk. The `operator` scope only: a tenant's\n`admin` key gets 403.",
+        "description": "Workers, job counts of every tenant, GPU and disk. The `operator` scope only: a tenant's\n`admin` key gets 403. The shape may change before the first release.",
         "operationId": "admin_status_v1_admin_status_get",
         "responses": {
           "200": {
@@ -3312,7 +3432,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AdminStatusResponse"
+                  "$ref": "#/components/schemas/AdminStatus"
                 }
               }
             },
@@ -3338,7 +3458,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3404,7 +3524,6 @@
             }
           }
         },
-        "x-required-scope": "operator",
         "security": [
           {
             "bearerAuth": [
@@ -3412,9 +3531,13 @@
             ]
           }
         ],
+        "x-required-scope": "operator",
         "parameters": [
           {
             "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
           }
         ]
       }
@@ -3422,7 +3545,7 @@
   },
   "components": {
     "schemas": {
-      "AdminStatusResponse": {
+      "AdminStatus": {
         "properties": {
           "workers": {
             "items": {
@@ -3455,21 +3578,8 @@
           "gpu_info",
           "disk_usage"
         ],
-        "title": "AdminStatusResponse"
-      },
-      "Diarization": {
-        "properties": {
-          "mode": {
-            "$ref": "#/components/schemas/DiarizationMode"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "mode"
-        ],
-        "title": "Diarization",
-        "description": "The object form of `diarization`; speaker bounds and `channels` mode come later."
+        "title": "AdminStatus",
+        "description": "The deployment: live workers, job counts of every tenant, GPU and disk. This shape is\nnot final before the first release."
       },
       "DiarizationMode": {
         "type": "string",
@@ -3479,6 +3589,18 @@
           "off"
         ],
         "title": "DiarizationMode"
+      },
+      "DiarizationSettings": {
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/DiarizationMode"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "title": "DiarizationSettings"
       },
       "DiskUsage": {
         "properties": {
@@ -3519,7 +3641,6 @@
             "description": "The same value as the `X-Request-Id` response header."
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "error",
@@ -3533,9 +3654,42 @@
           "code": {
             "type": "string",
             "title": "Code",
-            "description": "Stable error code; clients switch on it. Treat an unknown code by its HTTP status.",
-            "examples": [
-              "invalid_params"
+            "description": "Stable error code; clients switch on it, an unknown one by its HTTP status. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "bad_request",
+              "unauthorized",
+              "forbidden",
+              "insufficient_scope",
+              "address_not_allowed",
+              "not_found",
+              "method_not_allowed",
+              "idempotency_key_reused",
+              "idempotency_key_in_progress",
+              "job_not_cancellable",
+              "job_not_retryable",
+              "job_active",
+              "file_in_use",
+              "file_not_ready",
+              "file_deleted",
+              "file_failed",
+              "transcript_not_ready",
+              "transcript_unavailable",
+              "transcript_expired",
+              "too_large",
+              "unsupported_media_type",
+              "invalid_params",
+              "invalid_language",
+              "unsupported_language",
+              "model_unavailable",
+              "alignment_unavailable",
+              "diarization_unavailable",
+              "format_unavailable",
+              "rate_limited",
+              "quota_exceeded",
+              "queue_full",
+              "internal_error",
+              "not_ready",
+              "busy"
             ]
           },
           "message": {
@@ -3558,7 +3712,7 @@
               }
             ],
             "title": "Details",
-            "description": "Code-specific facts, e.g. `{\"supported\": [\"en\", \"th\"]}` for `unsupported_language`."
+            "description": "Code-specific facts, e.g. `{\"required_scope\": \"batch\"}` for `insufficient_scope`."
           },
           "fields": {
             "anyOf": [
@@ -3576,7 +3730,6 @@
             "description": "Invalid fields, for `invalid_params` and other 422 codes."
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "code",
@@ -3595,12 +3748,22 @@
           "field": {
             "type": "string",
             "title": "Field",
-            "description": "Dotted path inside the location, e.g. `diarization.mode` or `Idempotency-Key`; list positions are numbers (`languages.1`)."
+            "description": "Dotted path inside the location, e.g. `diarization.mode`, `options.diarization.mode` (inside a multipart JSON part) or `Idempotency-Key`; list positions are numbers (`languages.1`)."
           },
           "code": {
             "type": "string",
             "title": "Code",
-            "description": "Why it is invalid, e.g. `missing`, `extra_forbidden`, `string_too_long`."
+            "description": "Why it is invalid. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "missing",
+              "unknown_field",
+              "invalid_type",
+              "invalid_value",
+              "too_short",
+              "too_long",
+              "out_of_range",
+              "invalid_json"
+            ]
           },
           "message": {
             "type": "string",
@@ -3608,7 +3771,6 @@
             "description": "For people; may change."
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "location",
@@ -3638,10 +3800,9 @@
               }
             ],
             "title": "Next Cursor",
-            "description": "Pass as `cursor` (with the same filters) for the next page; null on the last page."
+            "description": "Pass as `cursor` (with the same filters) for the next page; null only on the last page. A page may be short, even empty, while this is set."
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "data",
@@ -3662,7 +3823,14 @@
             "description": "`ready` after an upload. `deleted`: the content is gone (deleted by the client, by `retention.source = delete_on_success` of a job, or by expiry); the row stays while jobs refer to it."
           },
           "role": {
-            "$ref": "#/components/schemas/FileRole"
+            "type": "string",
+            "title": "Role",
+            "description": "`source` (an upload); later `converted`, `edited`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "source",
+              "converted",
+              "edited"
+            ]
           },
           "bytes": {
             "anyOf": [
@@ -3733,6 +3901,19 @@
             "format": "date-time",
             "title": "Created At"
           },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At",
+            "description": "When the content is deleted by retention; null: kept until deleted. This release sets no expiry."
+          },
           "deleted_at": {
             "anyOf": [
               {
@@ -3746,7 +3927,6 @@
             "title": "Deleted At"
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -3758,6 +3938,7 @@
           "client_ref",
           "metadata",
           "created_at",
+          "expires_at",
           "deleted_at"
         ],
         "title": "FileResource"
@@ -3810,9 +3991,16 @@
           "code": {
             "type": "string",
             "title": "Code",
-            "description": "`source_missing`, `unsupported_input`, `invalid_request`, `transcription_failed`, `worker_crashed`; more are added. Treat an unknown code as a failure without a retry hint.",
+            "description": "Why it failed. Values are added inside `/v1`; treat an unknown one as unknown.",
             "examples": [
               "unsupported_input"
+            ],
+            "x-known-values": [
+              "source_missing",
+              "unsupported_input",
+              "invalid_request",
+              "transcription_failed",
+              "worker_crashed"
             ]
           },
           "message": {
@@ -3837,7 +4025,6 @@
             "description": "True when `POST /v1/jobs/{id}/retry` may succeed without a change."
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "code",
@@ -3852,7 +4039,7 @@
           "id": {
             "type": "integer",
             "title": "Id",
-            "description": "Increasing within the job."
+            "description": "Increasing within the job; pass the last one as `after_id`."
           },
           "at": {
             "type": "string",
@@ -3862,7 +4049,20 @@
           "kind": {
             "type": "string",
             "title": "Kind",
-            "description": "`created`, `claimed`, `transcribing`, `succeeded`, `retry_scheduled`, `failed`, `handed_back`, `lease_lost`, `retried`, `cancel_requested`, `cancelled`; more are added."
+            "description": "What happened. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "created",
+              "claimed",
+              "transcribing",
+              "succeeded",
+              "retry_scheduled",
+              "failed",
+              "handed_back",
+              "lease_lost",
+              "retried",
+              "cancel_requested",
+              "cancelled"
+            ]
           },
           "data": {
             "anyOf": [
@@ -3876,7 +4076,6 @@
             "title": "Data"
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -3906,10 +4105,9 @@
               }
             ],
             "title": "Next Cursor",
-            "description": "Pass as `cursor` (with the same filters) for the next page; null on the last page."
+            "description": "Pass as `cursor` (with the same filters) for the next page; null only on the last page. A page may be short, even empty, while this is set."
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "data",
@@ -3937,10 +4135,9 @@
               }
             ],
             "title": "Next Cursor",
-            "description": "Pass as `cursor` (with the same filters) for the next page; null on the last page."
+            "description": "Pass as `cursor` (with the same filters) for the next page; null only on the last page. A page may be short, even empty, while this is set."
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "data",
@@ -3948,6 +4145,23 @@
         ],
         "title": "JobList",
         "description": "A page of jobs."
+      },
+      "JobRequest": {
+        "properties": {
+          "transcription": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TranscriptionSettings"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "title": "JobRequest",
+        "description": "The job's request, one member per job type (the member of the job's `type` is set).\nConversions and edits add `conversion` and `edit` beside it."
       },
       "JobResource": {
         "properties": {
@@ -3957,7 +4171,14 @@
             "title": "Id"
           },
           "type": {
-            "$ref": "#/components/schemas/JobType"
+            "type": "string",
+            "title": "Type",
+            "description": "`transcription`; later `conversion`, `edit`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "transcription",
+              "conversion",
+              "edit"
+            ]
           },
           "status": {
             "$ref": "#/components/schemas/JobStatus"
@@ -3972,14 +4193,17 @@
               }
             ],
             "title": "Stage",
-            "description": "The stage running now, or the last one that ran."
+            "description": "The stage running now, or the last one that ran. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "transcribing"
+            ]
           },
           "priority": {
             "type": "integer",
             "title": "Priority"
           },
           "request": {
-            "$ref": "#/components/schemas/TranscriptionSettings"
+            "$ref": "#/components/schemas/JobRequest"
           },
           "input_file_id": {
             "anyOf": [
@@ -4005,7 +4229,7 @@
           "cancel_requested": {
             "type": "boolean",
             "title": "Cancel Requested",
-            "description": "A cancel was asked for and the worker has not stopped yet."
+            "description": "A cancel was asked for while the job ran. The worker stops at its next safe point and the job ends `cancelled`; a job already storing its result may still end `succeeded` with this set."
           },
           "created_at": {
             "type": "string",
@@ -4092,7 +4316,6 @@
             "title": "Metadata"
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "id",
@@ -4132,7 +4355,6 @@
             "description": "Transcriptions: the transcript."
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "title": "JobResult"
       },
@@ -4192,14 +4414,28 @@
           "code": {
             "type": "string",
             "title": "Code",
-            "description": "A documented code, e.g. `word_timings_unavailable`, `diarization_skipped`."
+            "description": "What was not as asked. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "word_timings_unavailable",
+              "diarization_unavailable"
+            ]
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
           },
           "message": {
             "type": "string",
             "title": "Message"
           }
         },
-        "additionalProperties": true,
         "type": "object",
         "required": [
           "code",
@@ -4243,15 +4479,32 @@
             "default": "ok"
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "title": "Liveness"
       },
-      "ModelInfo": {
+      "ModelList": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ModelResource"
+            },
+            "type": "array",
+            "title": "Data"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "ModelList",
+        "description": "The models this deployment enables."
+      },
+      "ModelResource": {
         "properties": {
           "id": {
             "type": "string",
-            "title": "Id"
+            "title": "Id",
+            "description": "Pin it as `models.recognition`."
           },
           "label": {
             "type": "string",
@@ -4266,7 +4519,8 @@
               "type": "string"
             },
             "type": "array",
-            "title": "Languages"
+            "title": "Languages",
+            "description": "`multi` (any language) or the language codes it covers."
           },
           "default_language": {
             "anyOf": [
@@ -4279,23 +4533,23 @@
             ],
             "title": "Default Language"
           },
-          "diarization_methods": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Diarization Methods"
+          "default": {
+            "type": "boolean",
+            "title": "Default",
+            "description": "The model a transcription runs when none is pinned."
           },
           "available": {
             "type": "boolean",
-            "title": "Available"
+            "title": "Available",
+            "description": "False when its engine package is not installed."
           },
           "capabilities": {
             "additionalProperties": {
               "type": "boolean"
             },
             "type": "object",
-            "title": "Capabilities"
+            "title": "Capabilities",
+            "description": "`word_timestamps`, `diarization`, `punctuation`, `raw_text`, `longform`, `streaming`, `cpu_feasible`, `recognize`; more are added."
           }
         },
         "type": "object",
@@ -4305,60 +4559,32 @@
           "engine",
           "languages",
           "default_language",
-          "diarization_methods",
-          "available"
+          "default",
+          "available",
+          "capabilities"
         ],
-        "title": "ModelInfo"
+        "title": "ModelResource"
       },
-      "ModelPins": {
+      "ModelSettings": {
         "properties": {
           "recognition": {
             "anyOf": [
               {
-                "type": "string",
-                "maxLength": 100,
-                "minLength": 1
+                "type": "string"
               },
               {
                 "type": "null"
               }
             ],
             "title": "Recognition",
-            "description": "A model id from `GET /v1/models`. A pinned model that is unknown, not enabled, or does not cover the language gives 422 (`model_unavailable`, `unsupported_language`); never a substitute."
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "title": "ModelPins"
-      },
-      "ModelsListResponse": {
-        "properties": {
-          "models": {
-            "items": {
-              "$ref": "#/components/schemas/ModelInfo"
-            },
-            "type": "array",
-            "title": "Models"
-          },
-          "diarization_methods": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Diarization Methods"
-          },
-          "default_model": {
-            "type": "string",
-            "title": "Default Model"
+            "description": "The model that runs (or ran) the recognition."
           }
         },
         "type": "object",
         "required": [
-          "models",
-          "diarization_methods",
-          "default_model"
+          "recognition"
         ],
-        "title": "ModelsListResponse"
+        "title": "ModelSettings"
       },
       "Range": {
         "properties": {
@@ -4390,22 +4616,22 @@
             "default": "ready"
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "title": "Readiness",
         "description": "Ready: the database and the blob store answer. A failing check gives 503 `not_ready`\nwith no detail of which one; operators read `GET /v1/admin/status` and the logs."
       },
-      "Retention": {
+      "RetentionSettings": {
         "properties": {
           "source": {
             "$ref": "#/components/schemas/SourceRetention",
-            "description": "`delete_on_success`: delete the input file's content as soon as this job succeeded (its row stays as `deleted`). `keep`: the file stays until it is deleted.",
-            "default": "keep"
+            "description": "`keep` (default): this job does not delete the file; the file's own expiry applies. `delete_on_success`: delete the input file's content as soon as this job succeeded (its row stays as `deleted`)."
           }
         },
-        "additionalProperties": false,
         "type": "object",
-        "title": "Retention"
+        "required": [
+          "source"
+        ],
+        "title": "RetentionSettings"
       },
       "Segment": {
         "properties": {
@@ -4970,20 +5196,19 @@
             "description": "`auto` or the language code that runs."
           },
           "models": {
-            "$ref": "#/components/schemas/ModelPins",
+            "$ref": "#/components/schemas/ModelSettings",
             "description": "The resolved model of each stage."
           },
           "word_timings": {
             "$ref": "#/components/schemas/WordTimings"
           },
           "diarization": {
-            "$ref": "#/components/schemas/Diarization"
+            "$ref": "#/components/schemas/DiarizationSettings"
           },
           "retention": {
-            "$ref": "#/components/schemas/Retention"
+            "$ref": "#/components/schemas/RetentionSettings"
           }
         },
-        "additionalProperties": false,
         "type": "object",
         "required": [
           "language",
@@ -4993,7 +5218,7 @@
           "retention"
         ],
         "title": "TranscriptionSettings",
-        "description": "The request as it runs: every default filled in at submit."
+        "description": "A transcription as it runs: every default filled in at submit."
       },
       "Word": {
         "properties": {
@@ -5113,12 +5338,26 @@
         ],
         "title": "WorkerStatus"
       },
+      "Diarization": {
+        "additionalProperties": false,
+        "description": "The object form of `diarization`; speaker bounds and `channels` mode come later.",
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/DiarizationMode"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "title": "Diarization",
+        "type": "object"
+      },
       "FileUploadForm": {
         "additionalProperties": false,
         "description": "The `multipart/form-data` body of `POST /v1/files`.",
         "properties": {
           "file": {
-            "description": "The media. Streamed to storage; the size limit applies while it streams.",
+            "description": "The media. The size limit applies while it is received (413 `too_large`).",
             "format": "binary",
             "title": "File",
             "type": "string"
@@ -5162,8 +5401,9 @@
                 "type": "null"
               }
             ],
+            "contentMediaType": "application/json",
             "default": null,
-            "description": "A JSON object as text (multipart has no JSON parts); the same limits as `metadata` on the file resource.",
+            "description": "A JSON object as text (multipart has no JSON parts); the same limits as `metadata` on the file resource. Errors name the field inside it: `location: form`, `field: metadata.<key>`.",
             "title": "Metadata"
           }
         },
@@ -5173,9 +5413,43 @@
         "title": "FileUploadForm",
         "type": "object"
       },
+      "ModelPins": {
+        "additionalProperties": false,
+        "properties": {
+          "recognition": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A model id from `GET /v1/models`. A pinned model that is unknown, not enabled, or does not cover the language gives 422 (`model_unavailable`, `unsupported_language`); never a substitute.",
+            "title": "Recognition"
+          }
+        },
+        "title": "ModelPins",
+        "type": "object"
+      },
+      "Retention": {
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/SourceRetention",
+            "default": "keep",
+            "description": "`keep` (default): this job does not delete the file; the file's own expiry applies. `delete_on_success`: delete the input file's content as soon as this job succeeded (its row stays as `deleted`)."
+          }
+        },
+        "title": "Retention",
+        "type": "object"
+      },
       "TranscriptionForm": {
         "additionalProperties": false,
-        "description": "`multipart/form-data` body: upload and transcribe in one call.\n\nThe upload becomes a file resource (`input_file_id` on the job) exactly as with\n`POST /v1/files`. Options travel as one JSON text part, `options`, with the fields\nof the JSON form except `file_id`.",
+        "description": "`multipart/form-data` body: upload and transcribe in one call.\n\nThe upload becomes a file resource (`input_file_id` on the job) exactly as with\n`POST /v1/files`. Options travel as one JSON text part, `options`, with the fields\nof the JSON form except `file_id`. An error inside it names the field as\n`location: form`, `field: options.<path>`.",
         "properties": {
           "file": {
             "description": "The media.",
@@ -5456,8 +5730,14 @@
           "minimum": 0
         }
       },
+      "Allow": {
+        "description": "The methods the path takes.",
+        "schema": {
+          "type": "string"
+        }
+      },
       "IdempotencyReplayed": {
-        "description": "`true` when this is the stored answer of an earlier request with the same key.",
+        "description": "`true`: the answer of an earlier request with the same key (its status, the resource as it is now).",
         "schema": {
           "type": "string",
           "enum": [
@@ -5477,6 +5757,16 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9._:-]+$"
+        }
+      },
+      "Traceparent": {
+        "name": "traceparent",
+        "in": "header",
+        "required": false,
+        "description": "W3C Trace Context: the request joins your trace when tracing is enabled.",
+        "schema": {
+          "type": "string",
+          "maxLength": 55
         }
       }
     }

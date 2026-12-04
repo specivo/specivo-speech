@@ -1,31 +1,39 @@
-"""Model and diarization resolution: at submission (API) and in the worker."""
+"""What the worker runs: the job's stored settings against the model's abilities."""
 
 from __future__ import annotations
 
 from specivo_speech.registry import model_registry as reg
-from specivo_speech.workers.transcribe_job import diarize_method_for
+from specivo_speech.workers.transcribe_job import Settings, plan_for
 
 
-def test_resolve_model_precedence():
-    # the requested model wins
-    assert reg.resolve_model_id("gigaam-v4-ctc", "medium", "whisper-large-v3") == "gigaam-v4-ctc"
-    # then the quality alias
-    assert reg.resolve_model_id(None, "medium", "whisper-large-v3") == "whisper-medium"
-    # then the configured default, then the registry's
-    assert reg.resolve_model_id(None, None, "whisper-small") == "whisper-small"
-    assert reg.resolve_model_id(None, None, None) == reg.DEFAULT_MODEL_ID
+def _settings(**given: str) -> Settings:
+    values = {
+        "model_id": "whisper-large-v3",
+        "language": "auto",
+        "word_timings": "preferred",
+        "diarization": "preferred",
+        "source_retention": "keep",
+    }
+    return Settings(**{**values, **given})
 
 
-def test_resolve_diarize_method_precedence():
-    whisper = reg.get("whisper-large-v3")
-    gigaam = reg.get("gigaam-v4-ctc")
-    assert whisper is not None and gigaam is not None
-    # explicit method wins
-    assert diarize_method_for("none", False, whisper) == "none"
-    assert diarize_method_for("pyannote", True, whisper) == "pyannote"
-    # derived from no_diarize
-    assert diarize_method_for(None, True, whisper) == "none"
-    # default pyannote for whisper
-    assert diarize_method_for(None, False, whisper) == "pyannote"
-    # forced none when the model cannot diarize
-    assert diarize_method_for("pyannote", False, gigaam) == "none"
+def _spec(model_id: str) -> reg.ModelSpec:
+    spec = reg.get(model_id)
+    assert spec is not None
+    return spec
+
+
+def test_a_model_that_can_diarize_runs_pyannote_when_wanted() -> None:
+    assert plan_for(_settings(), _spec("whisper-large-v3")).diarize_method == "pyannote"
+    assert plan_for(_settings(diarization="off"), _spec("whisper-large-v3")).diarize_method == "none"
+
+
+def test_a_preferred_feature_the_model_lacks_is_a_warning_not_a_failure() -> None:
+    plan = plan_for(_settings(model_id="gigaam-v4-ctc", language="ru"), _spec("gigaam-v4-ctc"))
+    assert plan.diarize_method == "none"
+    assert [w["code"] for w in plan.warnings] == ["diarization_unavailable"]
+
+
+def test_the_models_own_language_runs() -> None:
+    assert plan_for(_settings(language="auto"), _spec("whisper-th-large-v3")).language == "th"
+    assert plan_for(_settings(language="en"), _spec("whisper-small")).language == "en"

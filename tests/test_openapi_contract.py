@@ -72,6 +72,97 @@ def test_creates_take_an_idempotency_key(doc):
             assert "Idempotency-Key" in names
 
 
+def _refs(node, found: set[str]) -> None:
+    if isinstance(node, dict):
+        ref = node.get("$ref", "")
+        if ref.startswith("#/components/schemas/"):
+            found.add(ref.rsplit("/", 1)[-1])
+        for value in node.values():
+            _refs(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _refs(value, found)
+
+
+def _reachable(doc: dict, roots: set[str]) -> set[str]:
+    seen: set[str] = set()
+    todo = set(roots)
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        found: set[str] = set()
+        _refs(doc["components"]["schemas"][name], found)
+        todo |= found - seen
+    return seen
+
+
+def _response_schemas(doc: dict) -> set[str]:
+    roots: set[str] = set()
+    for _, _, operation in _operations(doc):
+        _refs(operation["responses"], roots)
+    return _reachable(doc, roots)
+
+
+def test_no_response_schema_is_closed(doc):
+    """Responses gain fields inside /v1: a client must never be told to refuse unknown ones."""
+    schemas = doc["components"]["schemas"]
+    closed = {name for name in _response_schemas(doc) if schemas[name].get("additionalProperties") is False}
+    assert closed == set()
+
+
+def test_request_schemas_are_closed(doc):
+    schemas = doc["components"]["schemas"]
+    for name in ("TranscriptionRequest", "TranscriptionOptions", "Diarization", "Retention", "ModelPins"):
+        assert schemas[name]["additionalProperties"] is False, name
+
+
+# The enum policy (see the document's description): closed enums in responses are only
+# these; everything else a response names is an open string with ``x-known-values``.
+CLOSED_IN_RESPONSES = {"JobStatus", "FileStatus", "WordTimings", "DiarizationMode", "SourceRetention"}
+OPEN_FIELDS = {
+    ("JobResource", "type"),
+    ("JobResource", "stage"),
+    ("FileResource", "role"),
+    ("ErrorDetail", "code"),
+    ("FieldError", "code"),
+    ("JobError", "code"),
+    ("JobWarning", "code"),
+    ("JobEvent", "kind"),
+}
+
+
+def test_the_enum_policy(doc):
+    schemas = doc["components"]["schemas"]
+    in_responses = {name for name in _response_schemas(doc) if "enum" in schemas[name]}
+    assert in_responses <= CLOSED_IN_RESPONSES, in_responses - CLOSED_IN_RESPONSES
+    for model, field in OPEN_FIELDS:
+        prop = schemas[model]["properties"][field]
+        types = [p.get("type") for p in prop["anyOf"]] if "anyOf" in prop else [prop.get("type")]
+        assert "string" in types and "enum" not in json.dumps(prop), (model, field)
+        assert prop["x-known-values"], (model, field)
+    assert "worker_crashed" in schemas["JobError"]["properties"]["code"]["x-known-values"]
+    assert "enum policy" in doc["info"]["description"].lower()
+
+
+def test_the_api_major_and_the_release(doc):
+    from specivo_speech.api.v1.openapi import release_version
+
+    assert doc["info"]["x-api-major"] == 1
+    assert doc["info"]["version"] == release_version()
+
+
+def test_every_409_carries_retry_after_and_creates_a_location(doc):
+    for method, path, operation in _operations(doc):
+        if "409" in operation["responses"]:
+            assert "Retry-After" in operation["responses"]["409"]["headers"], (method, path)
+    for method, path in (("post", "/v1/files"), ("post", "/v1/transcriptions")):
+        responses = doc["paths"][path][method]["responses"]
+        success = responses["201" if path == "/v1/files" else "202"]
+        assert "Location" in success["headers"], path
+
+
 def test_a_transcription_request_refuses_unknown_fields():
     file_id = "0193b2f0-5b11-7aa0-8f3e-1c9d4b7a6e52"
     TranscriptionRequest.model_validate({"file_id": file_id, "language": "th", "diarization": {"mode": "off"}})
@@ -79,6 +170,8 @@ def test_a_transcription_request_refuses_unknown_fields():
         TranscriptionRequest.model_validate({"file_id": file_id, "hints": ["release train"]})
     with pytest.raises(ValidationError):
         TranscriptionRequest.model_validate({"file_id": file_id, "language": "English"})
+    with pytest.raises(ValidationError):
+        TranscriptionRequest.model_validate({"file_id": file_id, "retention": {"transcript_days": 3}})
 
 
 SAMPLE_TRANSCRIPT = {

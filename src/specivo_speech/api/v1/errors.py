@@ -4,7 +4,7 @@
 {"error": {"code": "invalid_params", "message": "The request has invalid fields.",
            "retryable": false, "details": null,
            "fields": [{"location": "body", "field": "diarization.mode",
-                       "code": "literal_error", "message": "Input should be ..."}]},
+                       "code": "invalid_value", "message": "Input should be 'required', 'preferred' or 'off'"}]},
  "request_id": "0193b2f1-02aa-7e0f-b1c4-77d2a9f0c3e8"}
 ```
 
@@ -16,10 +16,13 @@ hold hints, metadata or file names, which never appear in errors or logs.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypedDict, Unpack
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
+
+from specivo_speech.api.v1.schemas.common import ResponseModel, open_string
 
 
 class ErrorCode(StrEnum):
@@ -31,6 +34,8 @@ class ErrorCode(StrEnum):
     UNAUTHORIZED = "unauthorized"
     # 403
     FORBIDDEN = "forbidden"
+    INSUFFICIENT_SCOPE = "insufficient_scope"
+    ADDRESS_NOT_ALLOWED = "address_not_allowed"
     # 404
     NOT_FOUND = "not_found"
     # 405
@@ -43,7 +48,12 @@ class ErrorCode(StrEnum):
     JOB_ACTIVE = "job_active"
     FILE_IN_USE = "file_in_use"
     FILE_NOT_READY = "file_not_ready"
+    FILE_DELETED = "file_deleted"
+    FILE_FAILED = "file_failed"
     TRANSCRIPT_NOT_READY = "transcript_not_ready"
+    TRANSCRIPT_UNAVAILABLE = "transcript_unavailable"
+    # 410 (retention sets it; reserved now)
+    TRANSCRIPT_EXPIRED = "transcript_expired"
     # 413
     TOO_LARGE = "too_large"
     # 415
@@ -67,27 +77,33 @@ class ErrorCode(StrEnum):
     BUSY = "busy"
 
 
-class FieldError(BaseModel):
-    """One invalid input field. Never carries the submitted value."""
+class FieldCode(StrEnum):
+    """Why a field is invalid: a short fixed list (Pydantic's own types are mapped onto it)."""
 
-    model_config = ConfigDict(extra="forbid")
+    MISSING = "missing"
+    UNKNOWN_FIELD = "unknown_field"
+    INVALID_TYPE = "invalid_type"
+    INVALID_VALUE = "invalid_value"
+    TOO_SHORT = "too_short"
+    TOO_LONG = "too_long"
+    OUT_OF_RANGE = "out_of_range"
+    INVALID_JSON = "invalid_json"
+
+
+class FieldError(ResponseModel):
+    """One invalid input field. Never carries the submitted value."""
 
     location: str = Field(description="Where the field is: `body`, `form`, `query`, `path` or `header`.")
     field: str = Field(
-        description="Dotted path inside the location, e.g. `diarization.mode` or `Idempotency-Key`; "
-        "list positions are numbers (`languages.1`)."
+        description="Dotted path inside the location, e.g. `diarization.mode`, `options.diarization.mode` "
+        "(inside a multipart JSON part) or `Idempotency-Key`; list positions are numbers (`languages.1`)."
     )
-    code: str = Field(description="Why it is invalid, e.g. `missing`, `extra_forbidden`, `string_too_long`.")
+    code: str = open_string(FieldCode, "Why it is invalid.")
     message: str = Field(description="For people; may change.")
 
 
-class ErrorDetail(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    code: str = Field(
-        description="Stable error code; clients switch on it. Treat an unknown code by its HTTP status.",
-        examples=["invalid_params"],
-    )
+class ErrorDetail(ResponseModel):
+    code: str = open_string(ErrorCode, "Stable error code; clients switch on it, an unknown one by its HTTP status.")
     message: str = Field(description="For people; may change. Never contains audio, transcript text or request values.")
     retryable: bool = Field(
         description="True when the same request may succeed later without a change "
@@ -95,17 +111,15 @@ class ErrorDetail(BaseModel):
     )
     details: dict[str, Any] | None = Field(
         default=None,
-        description='Code-specific facts, e.g. `{"supported": ["en", "th"]}` for `unsupported_language`.',
+        description='Code-specific facts, e.g. `{"required_scope": "batch"}` for `insufficient_scope`.',
     )
     fields: list[FieldError] | None = Field(
         default=None, description="Invalid fields, for `invalid_params` and other 422 codes."
     )
 
 
-class ErrorBody(BaseModel):
+class ErrorBody(ResponseModel):
     """The body of every error response."""
-
-    model_config = ConfigDict(extra="forbid")
 
     error: ErrorDetail
     request_id: str = Field(description="The same value as the `X-Request-Id` response header.")
@@ -115,9 +129,12 @@ class ErrorBody(BaseModel):
 STATUS_DESCRIPTIONS: dict[int, str] = {
     400: "Malformed request (`bad_request`): unparsable JSON or multipart, a bad cursor.",
     401: "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
-    403: "The key lacks the route's scope, or the client address is outside the key's networks (`forbidden`).",
+    403: "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address "
+    "is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
     404: "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+    405: "The path exists, the method does not (`method_not_allowed`); `Allow` lists the methods.",
     409: "A conflict with the state of a resource or of an idempotency key.",
+    410: "Gone for good (`transcript_expired`: deleted by retention).",
     413: "Body or file above the deployment's limit (`too_large`).",
     415: "Content type not accepted by this route (`unsupported_media_type`).",
     422: "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
@@ -126,8 +143,155 @@ STATUS_DESCRIPTIONS: dict[int, str] = {
     503: "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`.",
 }
 
-# Statuses whose answers carry Retry-After.
+# Statuses whose answers always carry Retry-After.
 RETRY_AFTER_STATUSES = frozenset({429, 503})
 
 # Every authenticated route can answer these.
 COMMON_STATUSES = (401, 403, 429, 500, 503)
+
+# Seconds a client waits before trying again, where the server cannot know better.
+RETRY_AFTER_SECS = 5
+
+
+class ErrorExtras(TypedDict, total=False):
+    details: Mapping[str, Any]
+    fields: Iterable[FieldError]
+    headers: Mapping[str, str]
+
+
+class ApiError(Exception):
+    """An error answer of ``/v1``; the exception handler renders it as ``ErrorBody``."""
+
+    def __init__(
+        self, status: int, code: ErrorCode, message: str, *, retryable: bool = False, **extras: Unpack[ErrorExtras]
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+        details, fields = extras.get("details"), extras.get("fields")
+        self.details = dict(details) if details is not None else None
+        self.fields = list(fields) if fields is not None else None
+        self.headers = dict(extras.get("headers") or {})
+
+    def body(self, request_id: str) -> ErrorBody:
+        return ErrorBody(
+            error=ErrorDetail(
+                code=self.code,
+                message=self.message,
+                retryable=self.retryable,
+                details=self.details,
+                fields=self.fields,
+            ),
+            request_id=request_id,
+        )
+
+
+def not_found(what: str = "resource") -> ApiError:
+    return ApiError(404, ErrorCode.NOT_FOUND, f"No such {what}.")
+
+
+def invalid_params(fields: Iterable[FieldError]) -> ApiError:
+    return ApiError(422, ErrorCode.INVALID_PARAMS, "The request has invalid fields.", fields=fields)
+
+
+def bad_request(message: str) -> ApiError:
+    return ApiError(400, ErrorCode.BAD_REQUEST, message)
+
+
+def retry_later(status: int, code: ErrorCode, message: str, secs: int = RETRY_AFTER_SECS) -> ApiError:
+    return ApiError(status, code, message, retryable=True, headers={"Retry-After": str(secs)})
+
+
+# Pydantic's error types onto our field codes; anything not listed is `invalid_value`.
+_PYDANTIC_CODES: dict[str, FieldCode] = {
+    "missing": FieldCode.MISSING,
+    "extra_forbidden": FieldCode.UNKNOWN_FIELD,
+    "json_invalid": FieldCode.INVALID_JSON,
+    "json_type": FieldCode.INVALID_JSON,
+    "string_too_short": FieldCode.TOO_SHORT,
+    "too_short": FieldCode.TOO_SHORT,
+    "bytes_too_short": FieldCode.TOO_SHORT,
+    "string_too_long": FieldCode.TOO_LONG,
+    "too_long": FieldCode.TOO_LONG,
+    "bytes_too_long": FieldCode.TOO_LONG,
+    "greater_than": FieldCode.OUT_OF_RANGE,
+    "greater_than_equal": FieldCode.OUT_OF_RANGE,
+    "less_than": FieldCode.OUT_OF_RANGE,
+    "less_than_equal": FieldCode.OUT_OF_RANGE,
+    "multiple_of": FieldCode.OUT_OF_RANGE,
+    "uuid_parsing": FieldCode.INVALID_VALUE,
+}
+_TYPE_ERRORS = (
+    "_type",
+    "_parsing",
+    "model_attributes_type",
+    "dict_type",
+    "list_type",
+    "is_instance_of",
+)
+
+
+def field_code(pydantic_type: str) -> FieldCode:
+    if pydantic_type in _PYDANTIC_CODES:
+        return _PYDANTIC_CODES[pydantic_type]
+    if pydantic_type.endswith(_TYPE_ERRORS) and pydantic_type not in ("enum", "literal_error"):
+        return FieldCode.INVALID_TYPE
+    return FieldCode.INVALID_VALUE
+
+
+def field_errors(
+    errors: Iterable[Mapping[str, Any]], *, location: str | None = None, prefix: str | None = None
+) -> list[FieldError]:
+    """Pydantic's (or FastAPI's) errors as ``FieldError`` items, without the input values.
+
+    ``loc`` starts with the location (``body``, ``query``, ``path``, ``header``) for
+    FastAPI's errors; for a model validated by hand pass ``location`` (and ``prefix``,
+    the form part the JSON came from).
+    """
+    found = []
+    for error in errors:
+        loc = [str(p) for p in error.get("loc", ()) if not _union_tag(p)]
+        where = location
+        if where is None:
+            where, loc = (loc[0], loc[1:]) if loc else ("body", [])
+        if prefix:
+            loc = [prefix, *loc]
+        found.append(
+            FieldError(
+                location=where,
+                field=".".join(loc),
+                code=field_code(str(error.get("type", ""))),
+                message=_message(error),
+            )
+        )
+    return _deepest(found)
+
+
+def _union_tag(part: object) -> bool:
+    """A union member's tag in a ``loc`` (``Diarization``, ``str-enum[DiarizationMode]``): our
+    field names are snake_case, so a class name or a bracketed type is never a field."""
+    if not isinstance(part, str):
+        return False
+    return "[" in part or "-" in part or (part[:1].isupper() and part.isidentifier())
+
+
+def _deepest(found: list[FieldError]) -> list[FieldError]:
+    """One error per field; a union that failed in every member reports the deepest path
+    (``diarization.mode``, not ``diarization`` as well)."""
+    out: list[FieldError] = []
+    for item in found:
+        if any(o.location == item.location and o.field == item.field and o.code == item.code for o in out):
+            continue
+        if any(o.location == item.location and o.field.startswith(item.field + ".") for o in found):
+            continue
+        out.append(item)
+    return out
+
+
+def _message(error: Mapping[str, Any]) -> str:
+    """Pydantic's message, which names the constraint, never the input value."""
+    message = str(error.get("msg", "Invalid value"))
+    # A custom validator's ValueError is prefixed "Value error, ".
+    return message.removeprefix("Value error, ")

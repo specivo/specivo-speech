@@ -61,3 +61,15 @@ def id_time(value: uuid.UUID) -> datetime:
     if value.version != 7:
         raise ValueError(f"not a version 7 UUID: {value}")
     return datetime.fromtimestamp((value.int >> 80) / 1000, tz=UTC)
+
+
+def time_bound(at: datetime, *, after: bool) -> uuid.UUID:
+    """A bound for comparing ids with a time (millisecond precision).
+
+    ``after=True``: the greatest value of ``at``'s millisecond, so ``id > bound`` means
+    "made after ``at``". ``after=False``: the least value, so ``id < bound`` means "made
+    before ``at``". Not an id itself, only a value to compare ids with.
+    """
+    ms = max(0, min(_MS_MASK, int(at.timestamp() * 1000)))
+    low = ms << 80
+    return uuid.UUID(int=low | ((1 << 80) - 1) if after else low)

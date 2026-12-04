@@ -7,13 +7,20 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
-from specivo_speech.api.v1.schemas.common import ClientRef, ListQuery, Metadata, Page
+from specivo_speech.api.v1.schemas.common import (
+    ClientRef,
+    ListQuery,
+    Metadata,
+    Page,
+    ResponseModel,
+    open_string,
+)
 from specivo_speech.api.v1.schemas.transcriptions import (
-    Diarization,
-    ModelPins,
-    Retention,
+    RETENTION_SOURCE_TEXT,
+    DiarizationMode,
+    SourceRetention,
     WordTimings,
 )
 
@@ -32,59 +39,88 @@ class JobStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
-class TranscriptionSettings(BaseModel):
-    """The request as it runs: every default filled in at submit."""
+# What a client sees of a failed job (queue.failures, queue.recovery).
+JOB_ERROR_CODES = ("source_missing", "unsupported_input", "invalid_request", "transcription_failed", "worker_crashed")
+# A job's history (store job_events kinds).
+EVENT_KINDS = (
+    "created",
+    "claimed",
+    "transcribing",
+    "succeeded",
+    "retry_scheduled",
+    "failed",
+    "handed_back",
+    "lease_lost",
+    "retried",
+    "cancel_requested",
+    "cancelled",
+)
+STAGES = ("transcribing",)
+WARNING_CODES = ("word_timings_unavailable", "diarization_unavailable")
 
-    model_config = ConfigDict(extra="forbid")
+
+class ModelSettings(ResponseModel):
+    recognition: str | None = Field(description="The model that runs (or ran) the recognition.")
+
+
+class DiarizationSettings(ResponseModel):
+    mode: DiarizationMode
+
+
+class RetentionSettings(ResponseModel):
+    source: SourceRetention = Field(description=RETENTION_SOURCE_TEXT)
+
+
+class TranscriptionSettings(ResponseModel):
+    """A transcription as it runs: every default filled in at submit."""
 
     language: str = Field(description="`auto` or the language code that runs.")
-    models: ModelPins = Field(description="The resolved model of each stage.")
+    models: ModelSettings = Field(description="The resolved model of each stage.")
     word_timings: WordTimings
-    diarization: Diarization
-    retention: Retention
+    diarization: DiarizationSettings
+    retention: RetentionSettings
 
 
-class JobResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class JobRequest(ResponseModel):
+    """The job's request, one member per job type (the member of the job's `type` is set).
+    Conversions and edits add `conversion` and `edit` beside it."""
 
+    transcription: TranscriptionSettings | None = None
+
+
+class JobResult(ResponseModel):
     transcript_id: uuid.UUID | None = Field(default=None, description="Transcriptions: the transcript.")
 
 
-class JobError(BaseModel):
+class JobError(ResponseModel):
     """Why a job failed. The message is fixed per code; server details stay in the server log."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    code: str = Field(
-        description="`source_missing`, `unsupported_input`, `invalid_request`, `transcription_failed`, "
-        "`worker_crashed`; more are added. Treat an unknown code as a failure without a retry hint.",
-        examples=["unsupported_input"],
-    )
+    code: str = open_string(JOB_ERROR_CODES, "Why it failed.", examples=["unsupported_input"])
     message: str
     stage: str | None = Field(default=None, description="The stage that failed, when known.")
     retryable: bool = Field(description="True when `POST /v1/jobs/{id}/retry` may succeed without a change.")
 
 
-class JobWarning(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    code: str = Field(description="A documented code, e.g. `word_timings_unavailable`, `diarization_skipped`.")
+class JobWarning(ResponseModel):
+    code: str = open_string(WARNING_CODES, "What was not as asked.")
+    stage: str | None = None
     message: str
 
 
-class JobResource(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class JobResource(ResponseModel):
     id: uuid.UUID
-    type: JobType
+    type: str = open_string(JobType, "`transcription`; later `conversion`, `edit`.")
     status: JobStatus
-    stage: str | None = Field(description="The stage running now, or the last one that ran.")
+    stage: str | None = open_string(STAGES, "The stage running now, or the last one that ran.")
     priority: int
-    request: TranscriptionSettings
+    request: JobRequest
     input_file_id: uuid.UUID | None
     attempt: int = Field(description="Attempts spent so far (restarts and deploys spend none).")
     max_attempts: int
-    cancel_requested: bool = Field(description="A cancel was asked for and the worker has not stopped yet.")
+    cancel_requested: bool = Field(
+        description="A cancel was asked for while the job ran. The worker stops at its next safe point and the "
+        "job ends `cancelled`; a job already storing its result may still end `succeeded` with this set."
+    )
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
@@ -95,17 +131,12 @@ class JobResource(BaseModel):
     metadata: Metadata | None
 
 
-class JobEvent(BaseModel):
+class JobEvent(ResponseModel):
     """One step of a job's history. Never content: ids, codes, counts, durations."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    id: int = Field(description="Increasing within the job.")
+    id: int = Field(description="Increasing within the job; pass the last one as `after_id`.")
     at: datetime
-    kind: str = Field(
-        description="`created`, `claimed`, `transcribing`, `succeeded`, `retry_scheduled`, `failed`, "
-        "`handed_back`, `lease_lost`, `retried`, `cancel_requested`, `cancelled`; more are added.",
-    )
+    kind: str = open_string(EVENT_KINDS, "What happened.")
     data: dict[str, Any] | None
 
 
@@ -123,5 +154,19 @@ class JobListQuery(ListQuery):
     type: JobType | None = None
     status: JobStatus | None = None
     client_ref: ClientRef | None = None
-    created_after: datetime | None = Field(default=None, description="RFC 3339; exclusive.")
-    created_before: datetime | None = Field(default=None, description="RFC 3339; exclusive.")
+    created_after: datetime | None = Field(
+        default=None,
+        description="RFC 3339, exclusive. Compared with the time inside the job's id (UUID v7, millisecond "
+        "precision), which is its creation time to within clock skew between API processes.",
+    )
+    created_before: datetime | None = Field(
+        default=None, description="RFC 3339, exclusive; compared like `created_after`."
+    )
+
+
+class JobEventQuery(ListQuery):
+    """Paging of a job's history: `after_id` reads on from an event already seen."""
+
+    after_id: int | None = Field(
+        default=None, ge=0, description="Only events after this id (the last `id` you have). Used without `cursor`."
+    )

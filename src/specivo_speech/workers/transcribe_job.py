@@ -1,15 +1,18 @@
 """One transcription job, start to finish, for the batch daemon.
 
-The job's request carries everything decided at submission (model, language,
-diarization, retention); the worker reads no settings. Only the finishing step writes
+The job's request (``{"transcription": {...}}``) carries everything decided at
+submission (model, language, word timings, diarization, retention); the worker reads no
+settings and ignores keys it does not know. Only the finishing step writes
 more than the stage: the job's result first (conditional on the job still being ours),
 then the transcript row, a usage record, an outbox event and a job event, in one
 transaction.
 
 The job stops at safe points (``stop.check()``, before the model load and before the
-transcription) when the worker asks it to: its lease was lost, or the worker is shutting
-down. A model load or a transcription that has started runs to its end. After the
-transcription the job is finishing: only a lost lease stops it then.
+transcription) when the worker asks it to: its lease was lost, its cancel was requested,
+or the worker is shutting down. A model load or a transcription that has started runs to
+its end. After the transcription the job is finishing: a lost lease or a cancel stops it
+once more before anything is stored (a shutdown does not); a cancel later than that ends
+the job ``succeeded``.
 """
 
 from __future__ import annotations
@@ -18,9 +21,10 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,11 +41,13 @@ from specivo_speech.store.repos import files, job_events, jobs, outbox, transcri
 from specivo_speech.store.repos.transcripts import NewTranscript
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
+from specivo_speech.transcript import v1
+from specivo_speech.transcript.assemble import Run, assemble, ms
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.job")
 
-TRANSCRIPT_FORMAT_VERSION = 1
+TRANSCRIPT_FORMAT_VERSION = v1.VERSION
 
 
 class LostClaim(Exception):
@@ -49,16 +55,62 @@ class LostClaim(Exception):
 
 
 @dataclass(frozen=True)
+class Settings:
+    """The job's transcription settings as stored at submission; unknown keys ignored."""
+
+    model_id: str | None
+    language: str | None
+    word_timings: str
+    diarization: str
+    source_retention: str
+
+    @classmethod
+    def of(cls, job: JobRow) -> Settings:
+        given = _mapping(job.request.get("transcription"))
+        return cls(
+            model_id=_mapping(given.get("models")).get("recognition") or job.primary_model_id,
+            language=given.get("language"),
+            word_timings=given.get("word_timings") or "preferred",
+            diarization=_mapping(given.get("diarization")).get("mode") or "preferred",
+            source_retention=_mapping(given.get("retention")).get("source") or "keep",
+        )
+
+
+def _mapping(value: object) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+@dataclass(frozen=True)
 class Plan:
     model_id: str
+    engine: str
     language: str
     diarize_method: str
+    word_timings_supported: bool
+    warnings: list[dict[str, Any]] = field(default_factory=list)
 
 
-def diarize_method_for(requested: str | None, no_diarize: bool, spec: reg.ModelSpec) -> str:
-    """The requested method, else derived from ``no_diarize``; 'none' when the model can't."""
-    method = requested or ("none" if no_diarize else "pyannote")
-    return method if method in spec.diarization else "none"
+def plan_for(settings: Settings, spec: reg.ModelSpec) -> Plan:
+    """What runs: the model's language, pyannote when diarization is wanted and the model
+    can, and a warning for each preferred feature the model lacks."""
+    warnings: list[dict[str, Any]] = []
+    wants_speakers = settings.diarization != "off"
+    method = "pyannote" if wants_speakers and "pyannote" in spec.diarization else "none"
+    if wants_speakers and method == "none":
+        message = "the model cannot tell speakers apart"
+        warnings.append({"code": "diarization_unavailable", "stage": "diarization", "message": message})
+    if settings.word_timings != "off" and not spec.word_timestamps:
+        warnings.append(
+            {"code": "word_timings_unavailable", "stage": "alignment", "message": "the model gives no word times"}
+        )
+    return Plan(
+        model_id=spec.id,
+        engine=spec.engine,
+        language=reg.resolve_language(spec, settings.language),
+        diarize_method=method,
+        word_timings_supported=spec.word_timestamps,
+        warnings=warnings,
+    )
 
 
 def _input(conn: Connection, tenant: TenantContext, job: JobRow) -> FileRow:
@@ -87,13 +139,11 @@ def _stage(tenant: TenantContext, job: JobRow, worker_id: uuid.UUID, stage: str,
         job_events.add(conn, tenant, job.id, stage, data)
 
 
-def _write_transcript(
-    job: JobRow, blobs: TenantBlobs, document: dict[str, Any], facts: dict[str, Any]
-) -> NewTranscript:
+def _write_transcript(job: JobRow, blobs: TenantBlobs, document: dict[str, Any]) -> NewTranscript:
     """Store the document as a blob (atomically); the row is written later."""
-    transcript_id = new_id()
+    transcript_id = uuid.UUID(document["id"])
     key = blob_keys.transcript(blobs.tenant, transcript_id)
-    content = json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8")
+    content = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     stored = blobs.put_bytes(key, content)
     return NewTranscript(
         id=transcript_id,
@@ -102,9 +152,9 @@ def _write_transcript(
         size=stored.size,
         sha256=stored.sha256,
         format_version=TRANSCRIPT_FORMAT_VERSION,
-        languages=[facts["language"]],
-        duration_ms=int((facts["duration_secs"] or 0) * 1000),
-        segment_count=len(document.get("segments") or []),
+        languages=[lang["code"] for lang in document["languages"]],
+        duration_ms=document["source"]["duration_ms"],
+        segment_count=document["stats"]["segment_count"],
     )
 
 
@@ -117,9 +167,11 @@ def _finish(
     meanwhile) nothing else is written, and no foreign key error hides that.
     """
     tenant = TenantContext(job.tenant_id)
-    result = {"transcript_id": str(transcript.id), **facts}
+    result = {"transcript_id": str(transcript.id), **{k: v for k, v in facts.items() if k != "warnings"}}
     if not jobs.succeed(conn, tenant, job.id, worker_id=worker_id, result=result):
         raise LostClaim(str(job.id))
+    if facts.get("warnings"):
+        jobs.set_warnings(conn, tenant, job.id, facts["warnings"])
     transcripts.create(conn, tenant, transcript)
     usage.add(
         conn,
@@ -150,7 +202,7 @@ def _release_source(blobs: TenantBlobs, job: JobRow, file: FileRow) -> None:
     The job has succeeded (committed) already: a failure here is logged, never reported
     as the job's failure.
     """
-    if (job.request.get("retention") or {}).get("source") != "delete_on_success":
+    if Settings.of(job).source_retention != "delete_on_success":
         return
     tenant = blobs.tenant
     try:
@@ -172,11 +224,11 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
     with _source(blobs, file, stop) as source:
         outcome = _recognise(job, manager, worker_id, source, stop)
     # Finishing: a shutdown lets it store the result (with a bounded extra grace); a
-    # lost lease stops it here, before anything is written.
+    # lost lease or a cancel stops it here, before anything is written.
     stop.finishing.set()
-    stop.check_lease()
+    stop.check_finishing()
     document = _document(job, file, manager, outcome)
-    transcript = _write_transcript(job, blobs, document, outcome.facts)
+    transcript = _write_transcript(job, blobs, document)
     try:
         with begin(tenant) as conn:
             _finish(conn, job, worker_id, transcript, outcome.facts)
@@ -209,14 +261,10 @@ def _recognise(job: JobRow, manager: Any, worker_id: uuid.UUID, source: Path, st
     from specivo_speech.media.probe import duration_seconds
 
     tenant = TenantContext(job.tenant_id)
-    request = job.request
+    settings = Settings.of(job)
     stop.check()
-    spec = manager.ensure(request.get("model") or reg.DEFAULT_MODEL_ID)
-    plan = Plan(
-        model_id=spec.id,
-        language=reg.resolve_language(spec, request.get("language")),
-        diarize_method=diarize_method_for(request.get("diarize_method"), bool(request.get("no_diarize")), spec),
-    )
+    spec = manager.ensure(settings.model_id or reg.DEFAULT_MODEL_ID)
+    plan = plan_for(settings, spec)
     duration = duration_seconds(source)
     stop.check()
     _stage(tenant, job, worker_id, "transcribing", {"model": plan.model_id, "language": plan.language})
@@ -230,27 +278,35 @@ def _recognise(job: JobRow, manager: Any, worker_id: uuid.UUID, source: Path, st
         "duration_secs": duration,
         "transcribe_secs": round(transcribe_secs, 3),
         "device": manager._device,
+        "warnings": plan.warnings,
     }
     return _Outcome(plan=plan, raw=raw, transcribe_secs=transcribe_secs, facts=facts)
 
 
 def _document(job: JobRow, file: FileRow, manager: Any, outcome: _Outcome) -> dict[str, Any]:
-    from specivo_speech.transcript.builder import build_transcript_json
-
-    plan = outcome.plan
-    return build_transcript_json(
-        raw=outcome.raw,
-        file_id=str(job.id),
-        original_name=file.filename or "",
-        language=plan.language,
-        no_diarize=plan.diarize_method == "none",
-        device=manager._device,
-        transcribe_secs=outcome.transcribe_secs,
-        recording_datetime=job.request.get("recording_datetime"),
-        compute_type=manager._compute_type,
+    """The version 1 transcript of this run, validated by its models as it is built."""
+    plan, settings = outcome.plan, Settings.of(job)
+    duration = outcome.facts["duration_secs"]
+    run = Run(
+        transcript_id=new_id(),
+        job_id=job.id,
+        file_id=file.id,
+        created_at=datetime.now(UTC),
+        request=dict(_mapping(job.request.get("transcription"))),
         model_id=plan.model_id,
+        engine=plan.engine,
+        device=manager._device,
+        duration_ms=ms(duration) if duration is not None else None,
+        transcribe_ms=ms(outcome.transcribe_secs),
+        word_timings=settings.word_timings,
+        word_timings_supported=plan.word_timings_supported,
+        diarization=settings.diarization,
         diarize_method=plan.diarize_method,
+        client_ref=job.client_ref,
+        metadata=job.metadata,
+        warnings=plan.warnings,
     )
+    return assemble(outcome.raw, run)
 
 
 def _remove_quietly(blobs: TenantBlobs, key: str) -> None:

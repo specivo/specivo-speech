@@ -25,9 +25,17 @@ Rules:
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
-  `admin`) never reach beyond that tenant. Deployment-wide views (`/admin/status`) need
+  `admin`) never reach beyond that tenant. Deployment-wide views (`/v1/admin/status`) need
   the `operator` scope, granted only by `keys create --operator` (never by `--scopes`,
   never implied by `admin`).
+- **API:** the HTTP API is `/v1` (`api/v1/`), its contract the checked-in
+  `schemas/openapi-v1.json` (`make openapi`; a test fails when it is stale). Routes
+  declare scope, errors and query handling through `routers/_contract.route()`; logic
+  lives in `api/v1/services/`. Requests refuse unknown fields and query parameters
+  (`RequestModel`); responses are open (`ResponseModel`), and enumerations that grow are
+  strings with `x-known-values` (the enum policy in the document's description). Every
+  error is the one `ErrorBody`, raised as `ApiError`. Creates take an `Idempotency-Key`
+  (`api/v1/idempotency.py`). Only fields, endpoints and values are added inside `/v1`.
 - **Command:** each `specivo-speech` subcommand has its own argparse parser; `--help`
   must not start a process or connect to the database.
 - **Store:** SQLAlchemy Core, no ORM. `store/tables.py` is the schema; only the
@@ -52,7 +60,10 @@ Rules:
   workers of the job's `pool`. Every worker write is conditional on `claimed_by`. Back
   to `queued` only by: a transient failure (`attempts + 1`, `run_after` = backoff with
   jitter), a hand-back on SIGTERM (`handbacks + 1`, nothing spent), or lease recovery
-  (`lease_losses + 1`; `worker_crashed` at `MAX_LEASE_LOSSES`). Whatever makes a job
+  (`lease_losses + 1`; `worker_crashed` at `MAX_LEASE_LOSSES`). A job whose
+  `cancel_requested` is set ends `cancelled` instead on each of these (a retry clears
+  the flag); a running one learns of it from its heartbeat and stops at its next
+  `stop.check()`. Whatever makes a job
   claimable now calls `store.notify.wake()` in the same transaction; a final failure
   writes the `job.failed` outbox event in its transaction. The job runs in a thread
   watched by `workers/supervisor.py`; it checks `stop.check()` before each slow step.

@@ -215,24 +215,6 @@ def operator_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {OPERATOR_API_KEY}"}
 
 
-async def upload_file(
-    client: AsyncClient,
-    queue_name: str | None = None,
-    filename: str = "test.mp3",
-    content: bytes = b"fake audio data",
-    headers: dict[str, str] | None = None,
-    **form_fields: str,
-) -> dict:
-    """Upload a file and return the response JSON (``file_id`` is the job's id)."""
-    data = {**form_fields}
-    if queue_name is not None:
-        data["queue_name"] = queue_name
-    files = {"file": (filename, content, "audio/mpeg")}
-    resp = await client.post("/api/v1/files/upload", data=data, files=files, headers=headers or auth_headers())
-    assert resp.status_code == 201, resp.text
-    return resp.json()
-
-
 # --- blob stores ----------------------------------------------------------------------------
 
 # The S3-compatible test server of deploy/test/compose.yml (service test-s3).

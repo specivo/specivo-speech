@@ -259,6 +259,24 @@ class Settings(ProxySettings, BlobSettings, JobSettings, DatabaseSettings):
     # deployment runs `specivo-speech migrate` as a separate step: the process then
     # refuses to start while the database is not at the current schema.
     migrate_on_start: bool = Field(default=True, alias="MIGRATE_ON_START")
+    # /v1/openapi.json without a key (there is no HTML API browser).
+    api_docs_enabled: bool = Field(default=True, alias="API_DOCS_ENABLED")
+    # How long an Idempotency-Key is remembered (24 hours), and the lock of a request
+    # still running: taken for IDEMPOTENCY_LOCK_SECS, renewed every
+    # IDEMPOTENCY_LOCK_RENEW_SECS while the request (an upload) runs. A lock that ran
+    # out (its request died) may be taken over by a retry.
+    idempotency_ttl_secs: int = Field(default=86400, ge=60, le=7 * 86400, alias="IDEMPOTENCY_TTL_SECS")
+    idempotency_lock_secs: int = Field(default=90, ge=10, le=3600, alias="IDEMPOTENCY_LOCK_SECS")
+    idempotency_lock_renew_secs: int = Field(default=30, ge=1, le=1800, alias="IDEMPOTENCY_LOCK_RENEW_SECS")
+    # Rows a filtered list reads at most per page; a page may come back short (even
+    # empty) with a next_cursor when its filters match few of them.
+    list_scan_budget: int = Field(default=1000, ge=200, le=100_000, alias="LIST_SCAN_BUDGET")
+
+    @model_validator(mode="after")
+    def _lock_renewed_in_time(self) -> Settings:
+        if self.idempotency_lock_renew_secs * 2 > self.idempotency_lock_secs:
+            raise ValueError("IDEMPOTENCY_LOCK_RENEW_SECS must be at most half of IDEMPOTENCY_LOCK_SECS")
+        return self
 
 
 @lru_cache

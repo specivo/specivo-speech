@@ -97,7 +97,15 @@ def _submit(tenant: Tenant, data: Path) -> uuid.UUID:
     file_id = new_id()
     key = blob_keys.file_content(tenant.context, file_id)
     LocalBlobStore(data / "blobs").put_bytes(key, b"spoken words")
-    request = {"model": "whisper-small", "language": "en", "no_diarize": True, "retention": {"source": "keep"}}
+    request = {
+        "transcription": {
+            "language": "en",
+            "models": {"recognition": "whisper-small"},
+            "word_timings": "preferred",
+            "diarization": {"mode": "off"},
+            "retention": {"source": "keep"},
+        }
+    }
     with begin() as conn:
         files.create(conn, tenant.context, files.NewFile(id=file_id, blob_key=key, size=12, sha256="0" * 64))
         return jobs.create(conn, tenant.context, jobs.NewJob(id=new_id(), request=request, input_file_id=file_id)).id

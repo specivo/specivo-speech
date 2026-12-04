@@ -1,11 +1,51 @@
-"""Types shared by the ``/v1`` schemas: references, metadata, pages."""
+"""Types shared by the ``/v1`` schemas: the two model bases, references, metadata, pages.
+
+- **Requests** (``RequestModel``) refuse unknown fields: a client never believes an
+  option took effect when this release does not know it.
+- **Responses** (``ResponseModel``) are open: no ``additionalProperties: false``, so a
+  client generated from this document keeps working when ``/v1`` adds a field.
+- **Enumerations in responses** are closed only where a new value would change what a
+  client must do (``JobStatus``, ``FileStatus``, ``word_timings``, a stage's ``status``,
+  ``DiarizationMode``, ``SourceRetention``). Lists that grow (job types, file roles,
+  error, warning and event codes, stage names, flags) are plain strings with their
+  current values in ``x-known-values``; a client treats an unknown value as "unknown".
+"""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
+from enum import StrEnum
 from typing import Annotated, Any
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+
+
+class RequestModel(BaseModel):
+    """A request body or query: unknown fields are refused (422 ``invalid_params``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ResponseModel(BaseModel):
+    """A response: open to fields added inside ``/v1``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+
+def known_values(values: Iterable[str] | type[StrEnum]) -> dict[str, Any]:
+    """``json_schema_extra`` of an open string: the values this release knows."""
+    return {"x-known-values": [str(v) for v in values]}
+
+
+def open_string(values: Iterable[str] | type[StrEnum], description: str, **kwargs: Any) -> Any:
+    """A response field that is a string from a list that grows."""
+    return Field(
+        description=description + " Values are added inside `/v1`; treat an unknown one as unknown.",
+        json_schema_extra=known_values(values),
+        **kwargs,
+    )
+
 
 # Limits of the opaque consumer fields. The service never reads them; they are
 # returned exactly as submitted and never logged.
@@ -48,21 +88,23 @@ LANGUAGE_PATTERN = r"^[a-z]{2,3}(-[A-Z]{2})?$"
 LanguageCode = Annotated[str, StringConstraints(pattern=LANGUAGE_PATTERN), Field(examples=["en", "th"])]
 
 
-class Page[T](BaseModel):
-    """One page of a list, newest first unless the route says otherwise."""
+class Page[T](ResponseModel):
+    """One page of a list, newest first unless the route says otherwise.
 
-    model_config = ConfigDict(extra="forbid")
+    A page may hold fewer than `limit` items, even none, while `next_cursor` is not null
+    (a filtered list reads a bounded number of rows per page). Keep following
+    `next_cursor` until it is null.
+    """
 
     data: list[T]
     next_cursor: str | None = Field(
-        description="Pass as `cursor` (with the same filters) for the next page; null on the last page."
+        description="Pass as `cursor` (with the same filters) for the next page; null only on the last page. "
+        "A page may be short, even empty, while this is set."
     )
 
 
-class ListQuery(BaseModel):
-    """Paging of every list: `limit` and an opaque `cursor`."""
-
-    model_config = ConfigDict(extra="forbid")
+class ListQuery(RequestModel):
+    """Paging of every list: `limit` and an opaque `cursor`. Unknown query parameters are refused."""
 
     limit: int = Field(default=PAGE_LIMIT_DEFAULT, ge=1, le=PAGE_LIMIT_MAX, description="Page size, at most 200.")
     cursor: str | None = Field(

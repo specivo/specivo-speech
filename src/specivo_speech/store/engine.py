@@ -23,7 +23,7 @@ from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
-from sqlalchemy import Connection, Engine, create_engine
+from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
@@ -164,3 +164,9 @@ def commit_outcome_unknown(exc: BaseException) -> bool:
     of deleting it: an orphaned blob is harmless, a row without its blob is not.
     """
     return isinstance(exc, DBAPIError) and exc.connection_invalidated
+
+
+async def ping() -> None:
+    """One round trip to the database (readiness); raises when it does not answer."""
+    async with async_engine().connect() as conn:
+        await conn.execute(text("SELECT 1"))

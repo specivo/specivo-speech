@@ -69,7 +69,7 @@ dev-up:  ## Start the dev stack: PostgreSQL :5454, API :8037 (PROFILES for realt
 
 # Prints the key once; the database keeps only its hash. Key names are unique within a
 # tenant, so each run makes a new key dev-admin-<timestamp>; a NAME=... that exists is
-# refused. The dev key is the tenant's admin and the deployment's operator (/admin/status).
+# refused. The dev key is the tenant's admin and the deployment's operator (/v1/admin/status).
 NAME ?= dev-admin-$(shell date +%Y%m%d%H%M%S)
 dev-key:  ## New admin + operator key of tenant "dev" (created when missing); label dev-admin-<timestamp>, or NAME=...
 	$(DEV_COMPOSE) exec api specivo-speech keys create --tenant dev --create-tenant --name "$(NAME)" --scopes admin --operator
