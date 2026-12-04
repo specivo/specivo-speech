@@ -52,7 +52,7 @@ sequenceDiagram
 ## Step by step
 
 **1. Upload.** `POST /v1/files` streams the body into the blob store. Limits apply before
-and while the body is read: `Content-Length` above `MAX_UPLOAD_BYTES` (2 GB by default) is a
+and while the body is read: `Content-Length` above `MAX_UPLOAD_BYTES` (2 GB by default) plus 1 MiB for the form is a
 413 before a byte is read, at most `MAX_CONCURRENT_UPLOADS` uploads run at once per process and
 `MAX_CONCURRENT_UPLOADS_PER_TENANT` per tenant (503 `busy` above that), and a body that arrives
 slower than `UPLOAD_MIN_BYTES_PER_SEC` after a grace period is cut off with 408. The blob is
@@ -91,7 +91,7 @@ their checkpoints instead of running them again. See [The stage pipeline](pipeli
 [transcript document](../integrators/transcript-format.md), stores it as zstd-compressed
 canonical JSON at `t/<tenant>/transcripts/<id>.json.zst`, and in one transaction inserts the
 transcript row, marks the job `succeeded`, adds the `succeeded` event and writes the
-`job.succeeded` outbox event. The checkpoints are deleted. When the upload asked for
+`job.succeeded` outbox event. The checkpoints are deleted. When the job's request asked for
 `retention.source=delete_on_success`, the source file and its recognition copy are deleted
 after the job succeeded.
 
@@ -105,7 +105,7 @@ exports are rendered on request in a bounded thread pool and cached. See
 
 | What happens | Where it is handled | Result |
 |---|---|---|
-| A stage hits a transient error (out of memory, a timeout) | The stage runner, in place | Retried up to 3 times with backoff; out of memory halves the batch |
+| A stage hits a transient error (out of memory, a timeout) | The stage runner, in place | Up to 3 tries in all (2 retries) with backoff; out of memory halves the batch |
 | The job fails with a transient error | The queue | Back to `queued` with `attempts + 1` and a backoff (60 s doubling, at most 30 min), up to `max_attempts` |
 | The file is unreadable, has no audio, or is too long | The media worker | `failed` at once with a permanent code (`unsupported_input`, `no_audio_stream`, `duration_too_long`, ...) |
 | The worker gets SIGTERM (a deploy, a restart) | The worker | The job is handed back: `queued` again, no attempt spent |

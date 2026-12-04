@@ -10,7 +10,7 @@ routing and the deployment profiles.
 
 | Command | Process | Talks to | Carries |
 |---|---|---|---|
-| `specivo-speech api` | The HTTP API (`/v1`) | PostgreSQL, blob store | No ML libraries, no ffmpeg |
+| `specivo-speech api` | The HTTP API (`/v1`) | PostgreSQL, blob store | Runs no model, ffmpeg or ffprobe |
 | `specivo-speech daemon` | Batch worker: claims jobs of its pools (`WORKER_POOLS`) | PostgreSQL, blob store, models directory (read only) | ffmpeg for the `media` pool, the engines for the `inference` pool |
 | `specivo-speech realtime` | Synchronous recognition of short audio (`POST /api/v1/recognize`) with one pinned model | PostgreSQL (key lookup only), models directory (read only) | One engine, ffmpeg for decoding through pipes |
 | `specivo-speech migrate` | Applies the database schema (Alembic) | PostgreSQL | |

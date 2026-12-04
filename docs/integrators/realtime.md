@@ -11,6 +11,7 @@ recognised and dropped. No audio and no text is written to disk, to the database
 ## Request
 
 ```sh
+export REALTIME_URL=http://localhost:8038   # the realtime worker of the local stack
 curl -s -H "Authorization: Bearer $SPEECH_KEY" \
   -H "Content-Type: audio/wav" \
   --data-binary @phrase.wav \
@@ -68,6 +69,7 @@ One recognition runs at a time per model. Errors have the body
 | 415 | `unsupported_media_type` | Not an audio content type or multipart |
 | 422 | `invalid_params` | For example a language the model does not cover |
 | 503 | `not_ready`, `busy` | The model is still loading, or the recogniser is busy: retry after `Retry-After` |
+| 500 | `internal` | An unexpected error; the `X-Request-Id` finds it in the logs |
 | 504 | `deadline_exceeded` | No result within the deadline |
 
 `GET /api/v1/recognize/health` answers `{"status": "ok"}` once the model is warm (no key

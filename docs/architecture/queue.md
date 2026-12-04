@@ -98,8 +98,8 @@ Otherwise the job is handed back: in one statement it becomes `queued`, the clai
 `handbacks` goes up by one, and `attempts` and `run_after` stay as they were. The job is free
 for another worker at once, and finished stages are restored from their checkpoints, so a
 hand-back repeats at most the stage in progress. A second signal hands back at once. The
-compose examples give the daemon `stop_grace_period: 50s` for this. A model load or an ffprobe
-run that has already started is not interrupted.
+compose examples give the daemon `stop_grace_period: 50s` for this. A model load or a transcription
+step that has already started is left to finish; a running ffmpeg or ffprobe is killed.
 
 ### Lease recovery
 

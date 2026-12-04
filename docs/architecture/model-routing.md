@@ -65,7 +65,7 @@ model's kind loads on. It refreshes this on its heartbeat.
 
 **Available means every live inference worker has it.** Any inference worker may claim any
 inference job, so a model that only some workers have is not routed to; the API logs a warning
-that names the workers that lack it. A worker counts as live when it was heard from in the last
+that names the models only some workers have. A worker counts as live when it was heard from in the last
 300 seconds. The rule for operators follows: install the same models on every inference worker.
 
 ## The planner

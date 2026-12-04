@@ -1,6 +1,6 @@
 # Authentication
 
-Every `/v1` call except the health probes and `/v1/openapi.json` needs an API key, sent as a
+Every `/v1` call except `/v1/openapi.json` needs an API key, sent as a
 bearer token:
 
 ```http

@@ -19,9 +19,18 @@ git clone https://github.com/specivo/specivo-speech.git
 cd specivo-speech
 git checkout v0.1.0
 docker build --target api  -t specivo/specivo-speech:0.1.0-api  .
-docker build --target cpu  -t specivo/specivo-speech:0.1.0-cpu  .
+docker build --target cpu --build-arg CPU_ENGINE_EXTRA=daemon-cpu \
+  -t specivo/specivo-speech:0.1.0-cpu .
 docker build --target cuda -t specivo/specivo-speech:0.1.0-cuda .   # GPU only
 ```
+
+Without the build argument the `cpu` image carries only GigaAM: enough for the realtime worker
+and Russian recognition, but Whisper, the aligners, diarization and voice activity detection
+never load on it, and jobs that need them are refused at submit. Build it with
+`CPU_ENGINE_EXTRA=daemon-cpu` whenever it runs an inference daemon or the `models` service, as
+in `cpu-server`. The `local` example already does. The `cuda` image carries the batch engines
+for the GPU (Whisper, aligners, pyannote) but no GigaAM and no HTTP server, so it runs only
+inference daemons.
 
 The `local` and `gpu-vm` examples build the images themselves (`docker compose build`). The
 `cpu-server` example uses one image for every service, `${SPECIVO_SPEECH_IMAGE}:${IMAGE_TAG}`
@@ -30,8 +39,17 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
 
 ## Every profile
 
-1. **Configuration.** Copy `.env.example` from the repository root to `.env` next to the compose
-   file and set at least `POSTGRES_PASSWORD`.
+1. **Configuration.** How settings reach the processes differs by example:
+    - `cpu-server` passes a `.env` file next to the compose file into every container
+      (`env_file`). Copy `.env.example` from the repository root to it, set at least
+      `POSTGRES_PASSWORD`, and set `DEVICE=cpu`: `.env.example` sets `DEVICE=cuda`, and the
+      realtime worker would otherwise try to load its model on a GPU.
+    - `gpu-vm` reads `.env` only to fill the `${...}` values in the compose file
+      (`POSTGRES_PASSWORD`, `HF_TOKEN`, `ROUTING_RULES`, `MAX_UPLOAD_BYTES`, `MODELS_HOST_DIR`,
+      `DEVICE`, `COMPUTE_TYPE`). Any other setting, such as `S3_*` or `MAX_FILE_RETRIES`, goes
+      into the `environment:` of each service that needs it.
+    - `local` needs no `.env`: it runs with `ENVIRONMENT=development` and the development
+      password.
 2. **Models directory.** Create the host directory (`MODELS_HOST_DIR`, `./models` next to the
    compose file by default), owned by uid 10005 or root and not writable by group or others:
 
@@ -46,6 +64,9 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
     docker compose run --rm models install whisper-small wav2vec2-base-960h-en
     docker compose run --rm models verify
     ```
+
+    In `cpu-server` also install the realtime worker's model, `gigaam-v4-ctc` by default
+    (`REALTIME_MODEL`); its health check fails until it is there.
 
 4. **Start** the stack: `docker compose up -d`. The API migrates the database at start.
 5. **Make keys** (see [Tenants and keys](tenants-and-keys.md); the service is `speech-api` in the

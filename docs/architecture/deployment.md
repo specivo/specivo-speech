@@ -6,8 +6,8 @@ all running as the non-root user with uid 10005:
 | Target | Carries | Used for |
 |---|---|---|
 | `api` | The server and ffmpeg, no ML libraries | The API and the media worker |
-| `cpu` | The server, ffmpeg and the CPU engines | The realtime worker, CPU inference daemons, `models install` |
-| `cuda` | The server, ffmpeg and the CUDA engines | GPU inference daemons |
+| `cpu` | The server, ffmpeg and GigaAM; with `--build-arg CPU_ENGINE_EXTRA=daemon-cpu` also Whisper, the aligners and pyannote | The realtime worker, CPU inference daemons, `models install` |
+| `cuda` | ffmpeg and the batch engines with CUDA torch (Whisper, aligners, pyannote); no GigaAM, no HTTP server | GPU inference daemons |
 
 No image carries model weights. Models live in one host directory, mounted at `/models`
 (read only for the workers), and are installed with `specivo-speech models install`.
@@ -66,7 +66,8 @@ flowchart LR
   capabilities, `no-new-privileges`, and the batch daemon at a low CPU weight, so realtime
   requests and the host's other services keep their latency while a long file runs.
 - **Models.** The one-off `models` service is the only one that mounts the models directory
-  writable and the only one with internet access.
+  writable and the only one meant to reach the internet. Keep `db_net` and `speech_net`
+  without an outside route if the other services should stay offline.
 - **Blobs** are a named volume shared by the API and both daemons, or S3-compatible storage.
 - **PostgreSQL** is an existing server. A direct connection and a transaction pooler both work;
   behind a transaction pooler set `QUEUE_LISTEN=false`.

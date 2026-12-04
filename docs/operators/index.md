@@ -17,15 +17,16 @@ on [Security model](../security/index.md#what-the-operator-must-provide).
 | Blob store | A directory every process mounts (one host), or an S3-compatible bucket | |
 
 One daemon with the default `WORKER_POOLS=inference,media` runs both pools; the examples split
-them so that ffmpeg never runs next to the models. Every process is the same command from the
-same images (`docker build --target api|cpu|cuda`); see
-[Deployment profiles](deployment-profiles.md).
+them so that ffmpeg never runs next to the models. Every process is the same command, run from
+one of three images (`docker build --target api|cpu|cuda`); which image carries what is in
+[Deployment profiles](deployment-profiles.md#images).
 
 ## Configuration
 
-Every setting comes from the environment or a `.env` file. `.env.example` in the repository
-lists them all with their defaults and explanations; copy it to `.env` and fill in at least
-`POSTGRES_PASSWORD`. The processes refuse to start without a database password, and the
+Every setting comes from the process environment. `.env.example` in the repository lists them
+all with their defaults and explanations. Whether a `.env` file reaches the containers depends
+on the compose example (see [Deployment profiles](deployment-profiles.md#every-profile)); set at
+least `POSTGRES_PASSWORD`. The processes refuse to start without a database password, and the
 development password is accepted only with `ENVIRONMENT=development`.
 
 | Group | Main settings |

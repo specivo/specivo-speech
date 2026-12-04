@@ -167,7 +167,7 @@ Query parameters of `GET /v1/jobs/{id}/transcript` and `GET /v1/transcripts/{id}
 | `speakers` | Exports: show speaker labels. Default: when the transcript has speakers |
 | `timestamps` | Text export: `false` drops the times |
 | `max_cue_ms` | Subtitles: longest cue, 1000 to 60000, default 7000 |
-| `max_line_chars` | Subtitles: longest line, 20 to 200, default 84; a longer cue is broken into two lines |
+| `max_line_chars` | Subtitles: longest cue in characters, 20 to 200, default 84; a cue longer than half of it is shown on two lines |
 
 The full JSON document is streamed as stored, with `Content-Length`. Views and exports are
 rendered on request: a transcript above `TRANSCRIPT_RENDER_MAX_MB` (64 MB of JSON by default)

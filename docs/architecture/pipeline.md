@@ -52,7 +52,7 @@ does exactly one of these:
    back. The output is restored, the event is `stage_restored`, and the stage does not run.
 3. **Run.** A safe point (the job stops here if it was cancelled, lost its lease, or the worker
    is shutting down), then the models are loaded, then the stage runs. A transient error is
-   retried in place up to 3 times with backoff and jitter, honouring a `Retry-After`; running
+   tried in place up to 3 times in all (2 retries) with backoff and jitter, honouring a `Retry-After`; running
    out of device memory halves the batch first. Recognition retries only the chunks still
    missing. The output is written as a checkpoint, then the stage is recorded `ok`.
 4. **Failed.** The stage is recorded `failed`. A `required` stage fails the job with its code. A

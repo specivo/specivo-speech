@@ -63,8 +63,8 @@ flowchart LR
   failed job records `{code, message, retryable}` with a fixed message per code; the
   exception's own text goes only to the server log. The access log of the API is off unless
   `--access-log` is given, and drops query strings.
-- **Every answer** carries `X-Content-Type-Options: nosniff`, `X-Robots-Tag` and
-  `X-Request-Id`; `/v1` answers carry `Cache-Control: no-store`.
+- **Every API answer** carries `X-Content-Type-Options: nosniff`, `X-Robots-Tag` and
+  `X-Request-Id`; `/v1` answers carry `Cache-Control: no-store`. The realtime worker sets `X-Request-Id`.
 - **No host control.** No process of the service needs rights over its host. The compose
   examples run every container as a non-root user with no capabilities and
   `no-new-privileges`.
