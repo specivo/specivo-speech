@@ -3,7 +3,7 @@
 Every key is made of ids the service generated, under the tenant's prefix::
 
     t/<tenant_id>/files/<file_id>/content          media: sources (later conversions, edits)
-    t/<tenant_id>/transcripts/<transcript_id>.json transcripts
+    t/<tenant_id>/transcripts/<transcript_id>.json.zst transcripts (zstd JSON)
     t/<tenant_id>/work/<job_id>/<name>             a job's scratch output, gone with the job
 
 No client file name, no extension from the client. Everything of one tenant is under
@@ -23,7 +23,7 @@ from specivo_speech.core.tenant import TenantContext
 
 ROOT = "t/"
 _CONTENT = "content"
-_TRANSCRIPT_SUFFIX = ".json"
+_TRANSCRIPT_SUFFIX = ".json.zst"
 # One key segment: starts with a letter or digit (so never "." or ".."), then letters,
 # digits, ".", "_" and "-".
 _SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")

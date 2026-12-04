@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -13,6 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile
 
 from specivo_speech.api.blobs import blob_io
+from specivo_speech.api.tenant_slots import TenantSlots
 from specivo_speech.api.upload_limits import MULTIPART_OVERHEAD, busy
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, not_found
 from specivo_speech.api.v1.idempotency import PENDING_HASH, IdempotentCreate, Superseded, in_progress, judge
@@ -114,30 +114,8 @@ def upload_body_limit(settings: Settings) -> int:
     return settings.max_upload_bytes + MULTIPART_OVERHEAD
 
 
-class _TenantUploads:
-    """Uploads in progress per tenant in this process (the event loop is the only writer)."""
-
-    def __init__(self) -> None:
-        self.active: dict[uuid.UUID, int] = {}
-
-    @contextlib.asynccontextmanager
-    async def slot(self, tenant: TenantContext, settings: Settings) -> AsyncGenerator[None]:
-        """One of the tenant's ``MAX_CONCURRENT_UPLOADS_PER_TENANT`` slots, else 503 ``busy``."""
-        count = self.active.get(tenant.tenant_id, 0)
-        if count >= settings.tenant_upload_slots():
-            raise busy()
-        self.active[tenant.tenant_id] = count + 1
-        try:
-            yield
-        finally:
-            left = self.active[tenant.tenant_id] - 1
-            if left:
-                self.active[tenant.tenant_id] = left
-            else:
-                del self.active[tenant.tenant_id]
-
-
-TENANT_UPLOADS = _TenantUploads()
+# Uploads in progress per tenant (``MAX_CONCURRENT_UPLOADS_PER_TENANT``); one more is 503 ``busy``.
+TENANT_UPLOADS = TenantSlots(busy)
 
 
 class MultipartCreate(Protocol):
@@ -155,7 +133,7 @@ class MultipartCreate(Protocol):
 async def create_from_upload(idem: IdempotentCreate, work: MultipartCreate) -> Answer:
     """A create from a multipart body: within the tenant's upload slots, the body read once
     and freed after."""
-    async with TENANT_UPLOADS.slot(work.tenant, idem.settings):
+    async with TENANT_UPLOADS.slot(work.tenant, idem.settings.tenant_upload_slots()):
         try:
             return await idempotent(idem, known_hash=None, fingerprint_body=work.fingerprint_body, create=work.create)
         finally:

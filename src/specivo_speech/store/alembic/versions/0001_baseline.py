@@ -310,6 +310,7 @@ def _upgrade_job_children() -> None:
         sa.Column("blob_key", sa.Text, nullable=False),
         sa.Column("bytes", BIGINT, nullable=False),
         sa.Column("sha256", sa.Text, nullable=False),
+        sa.Column("json_bytes", BIGINT, nullable=False),
         sa.Column("format_version", sa.SmallInteger, nullable=False),
         sa.Column("languages", JSON, nullable=True),
         sa.Column("duration_ms", BIGINT, nullable=True),

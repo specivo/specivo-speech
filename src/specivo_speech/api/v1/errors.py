@@ -150,7 +150,7 @@ STATUS_DESCRIPTIONS: dict[int, str] = {
     "period. The connection is closed; retry, faster or from closer.",
     409: "A conflict with the state of a resource or of an idempotency key.",
     410: "Gone for good (`transcript_expired`: deleted by retention).",
-    413: "Body or file above the deployment's limit (`too_large`).",
+    413: "Body, file or transcript to render above the deployment's limit (`too_large`).",
     415: "Content type not accepted by this route (`unsupported_media_type`).",
     422: "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
     429: "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",

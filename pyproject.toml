@@ -18,6 +18,7 @@ classifiers = [
 dependencies = [
     "pydantic==2.10.4",
     "pydantic-settings==2.7.1",
+    "zstandard==0.25.0",        # transcripts are stored as zstd-compressed JSON
 ]
 
 [project.urls]
@@ -111,6 +112,7 @@ dev = [
     "complexipy>=9",
     "openapi-spec-validator==0.9.0",
     "schemathesis==4.10.2",
+    "jsonschema==4.26.0",        # the transcript documents of the tests against schemas/speech-transcript-1.json
 ]
 
 # --------------------------------------------------------------------------

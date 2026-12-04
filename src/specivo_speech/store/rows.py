@@ -141,8 +141,9 @@ class TranscriptRow:
     tenant_id: uuid.UUID
     job_id: uuid.UUID
     blob_key: str
-    bytes: int
-    sha256: str
+    bytes: int  # stored (compressed) size
+    sha256: str  # of the stored bytes
+    json_bytes: int  # size of the JSON document
     format_version: int
     created_at: datetime
 

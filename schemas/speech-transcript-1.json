@@ -1,0 +1,854 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "LanguageShare": {
+      "additionalProperties": true,
+      "properties": {
+        "code": {
+          "description": "Language code, as on the segments.",
+          "title": "Code",
+          "type": "string"
+        },
+        "speech_ms": {
+          "description": "Speech time of the segments in this language.",
+          "minimum": 0,
+          "title": "Speech Ms",
+          "type": "integer"
+        },
+        "share": {
+          "description": "`speech_ms` over the speech time of all segments with a language.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Share",
+          "type": "number"
+        }
+      },
+      "required": [
+        "code",
+        "speech_ms",
+        "share"
+      ],
+      "title": "LanguageShare",
+      "type": "object"
+    },
+    "Range": {
+      "additionalProperties": true,
+      "properties": {
+        "start_ms": {
+          "minimum": 0,
+          "title": "Start Ms",
+          "type": "integer"
+        },
+        "end_ms": {
+          "minimum": 0,
+          "title": "End Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start_ms",
+        "end_ms"
+      ],
+      "title": "Range",
+      "type": "object"
+    },
+    "Segment": {
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "description": "Position from 0, in time order.",
+          "minimum": 0,
+          "title": "Id",
+          "type": "integer"
+        },
+        "start_ms": {
+          "minimum": 0,
+          "title": "Start Ms",
+          "type": "integer"
+        },
+        "end_ms": {
+          "description": "Above `start_ms`.",
+          "minimum": 1,
+          "title": "End Ms",
+          "type": "integer"
+        },
+        "speaker": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "An id from `speakers`, or null without diarization.",
+          "title": "Speaker"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The language the segment was routed to and recognised as.",
+          "title": "Language"
+        },
+        "text": {
+          "description": "Display text, NFC, single spaces.",
+          "title": "Text",
+          "type": "string"
+        },
+        "text_raw": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The recogniser's plain form, or null.",
+          "title": "Text Raw"
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Comparable only within one recogniser.",
+          "title": "Confidence"
+        },
+        "words": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Word"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Null when unknown; never an empty list standing in for unknown.",
+          "title": "Words"
+        },
+        "word_timings": {
+          "description": "`native` (from the recogniser), `aligned` (from an aligner), `unavailable` (no model), `failed` (the aligner gave none for this segment), `not_requested`.",
+          "enum": [
+            "native",
+            "aligned",
+            "unavailable",
+            "failed",
+            "not_requested"
+          ],
+          "title": "Word Timings",
+          "type": "string"
+        },
+        "flags": {
+          "description": "`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), `low_confidence`.",
+          "items": {
+            "type": "string",
+            "x-known-values": [
+              "forced_cut",
+              "overlap",
+              "low_confidence"
+            ]
+          },
+          "title": "Flags",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "start_ms",
+        "end_ms",
+        "speaker",
+        "language",
+        "text",
+        "text_raw",
+        "confidence",
+        "words",
+        "word_timings"
+      ],
+      "title": "Segment",
+      "type": "object"
+    },
+    "Source": {
+      "additionalProperties": true,
+      "properties": {
+        "file_id": {
+          "description": "The file the job transcribed.",
+          "format": "uuid",
+          "title": "File Id",
+          "type": "string"
+        },
+        "duration_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The media's duration, when known.",
+          "title": "Duration Ms"
+        },
+        "channels": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Audio channels of the source, when known.",
+          "title": "Channels"
+        },
+        "timeline": {
+          "$ref": "#/$defs/Timeline"
+        }
+      },
+      "required": [
+        "file_id",
+        "duration_ms",
+        "timeline"
+      ],
+      "title": "Source",
+      "type": "object"
+    },
+    "Speaker": {
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "description": "`S1`, `S2`, ... in order of first speech; valid inside this transcript only.",
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "description": "A generic `Speaker N`; the service knows no names.",
+          "title": "Label",
+          "type": "string"
+        },
+        "speech_ms": {
+          "minimum": 0,
+          "title": "Speech Ms",
+          "type": "integer"
+        },
+        "segment_count": {
+          "minimum": 0,
+          "title": "Segment Count",
+          "type": "integer"
+        },
+        "sample_ranges": {
+          "description": "Up to three stretches (at most 10 s each) where only this speaker talks, longest first.",
+          "items": {
+            "$ref": "#/$defs/Range"
+          },
+          "title": "Sample Ranges",
+          "type": "array"
+        },
+        "channel": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With channel diarization: the source channel.",
+          "title": "Channel"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "speech_ms",
+        "segment_count"
+      ],
+      "title": "Speaker",
+      "type": "object"
+    },
+    "Stage": {
+      "additionalProperties": true,
+      "description": "What one stage of the pipeline did. Engine-neutral: model ids are catalogue ids.",
+      "properties": {
+        "stage": {
+          "description": "The stage.",
+          "title": "Stage",
+          "type": "string",
+          "x-known-values": [
+            "prepare",
+            "vad",
+            "language_id",
+            "recognition",
+            "alignment",
+            "diarization",
+            "punctuation"
+          ]
+        },
+        "status": {
+          "description": "`partial`: it ran, but not for every segment (see `reason`).",
+          "enum": [
+            "ok",
+            "partial",
+            "skipped",
+            "failed"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "For `skipped`, `partial`, `failed`: `not_requested`, `not_needed` (nothing to do, e.g. the language was given), `native` (the recogniser did it), `no_model`, `failed`, `no_turn` (diarization: some segments overlap no speaker turn), or an error code.",
+          "title": "Reason",
+          "x-known-values": [
+            "not_requested",
+            "not_needed",
+            "native",
+            "no_model",
+            "failed",
+            "no_turn",
+            "not_finished"
+          ]
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The catalogue id of the model that ran.",
+          "title": "Model"
+        },
+        "models": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Language to model id, when per language.",
+          "title": "Models"
+        },
+        "library": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The adapter's library and its version.",
+          "title": "Library"
+        },
+        "location": {
+          "anyOf": [
+            {
+              "enum": [
+                "local",
+                "remote"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "`remote`: audio left the deployment (see `vendor`, `region`).",
+          "title": "Location"
+        },
+        "vendor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Vendor"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Region"
+        },
+        "device": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "`cuda`, `cpu`, `mps`; absent for remote.",
+          "title": "Device"
+        },
+        "fallback_from": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The model that failed before this one.",
+          "title": "Fallback From"
+        },
+        "confidence_kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What segment `confidence` means for this recogniser (recognition only).",
+          "title": "Confidence Kind"
+        },
+        "word_unit": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alignment: what a word is (`word`, `character`).",
+          "title": "Word Unit"
+        },
+        "skipped_languages": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Languages the stage did not cover.",
+          "title": "Skipped Languages"
+        },
+        "candidates": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Language identification: the allowed answers.",
+          "title": "Candidates"
+        },
+        "duration_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "How long the stage ran.",
+          "title": "Duration Ms"
+        }
+      },
+      "required": [
+        "stage",
+        "status"
+      ],
+      "title": "Stage",
+      "type": "object"
+    },
+    "Stats": {
+      "additionalProperties": true,
+      "properties": {
+        "segment_count": {
+          "minimum": 0,
+          "title": "Segment Count",
+          "type": "integer"
+        },
+        "word_count": {
+          "description": "Whitespace-separated tokens of the segments' text.",
+          "minimum": 0,
+          "title": "Word Count",
+          "type": "integer"
+        },
+        "speech_ms": {
+          "description": "The sum of the segments' durations.",
+          "minimum": 0,
+          "title": "Speech Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "segment_count",
+        "word_count",
+        "speech_ms"
+      ],
+      "title": "Stats",
+      "type": "object"
+    },
+    "Timeline": {
+      "additionalProperties": true,
+      "description": "On which file's timeline the times are.",
+      "properties": {
+        "file_id": {
+          "description": "The file whose playback matches the times.",
+          "format": "uuid",
+          "title": "File Id",
+          "type": "string"
+        },
+        "edit_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The edit that made that file, after a re-time.",
+          "title": "Edit Id"
+        },
+        "derived_from": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The transcript this one was re-timed from.",
+          "title": "Derived From"
+        }
+      },
+      "required": [
+        "file_id"
+      ],
+      "title": "Timeline",
+      "type": "object"
+    },
+    "TranscriptWarning": {
+      "additionalProperties": true,
+      "properties": {
+        "code": {
+          "description": "Stable code; switch on it, never on `message`.",
+          "title": "Code",
+          "type": "string",
+          "x-known-values": [
+            "word_timings_unavailable",
+            "diarization_unavailable",
+            "alignment_unavailable",
+            "alignment_failed",
+            "diarization_failed",
+            "punctuation_failed",
+            "language_id_failed"
+          ]
+        },
+        "stage": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stage"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Language"
+        },
+        "segments": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "How many segments it concerns.",
+          "title": "Segments"
+        },
+        "ranges": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Range"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ranges"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "title": "TranscriptWarning",
+      "type": "object"
+    },
+    "Word": {
+      "additionalProperties": true,
+      "properties": {
+        "w": {
+          "description": "The word as it appears in the segment's `text`, with attached punctuation.",
+          "title": "W",
+          "type": "string"
+        },
+        "start_ms": {
+          "minimum": 0,
+          "title": "Start Ms",
+          "type": "integer"
+        },
+        "end_ms": {
+          "minimum": 0,
+          "title": "End Ms",
+          "type": "integer"
+        },
+        "conf": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Conf"
+        }
+      },
+      "required": [
+        "w",
+        "start_ms",
+        "end_ms",
+        "conf"
+      ],
+      "title": "Word",
+      "type": "object"
+    }
+  },
+  "additionalProperties": true,
+  "description": "A transcript of Specivo Speech, format version 1 (`\"format\": \"speech-transcript\"`, `\"version\": 1`). Times are integer milliseconds from the start of the media named by `source.timeline.file_id`.\n\nCompatibility: inside version 1 fields are only added. Ignore fields you do not know; treat unknown values of `warnings[].code`, `segments[].flags`, `stages[].stage` and `stages[].reason` (listed in `x-known-values`) as unknown, not fatal. A change that removes or redefines a field makes version 2.\n\nRules beyond this schema: `segments[].id` is the position from 0; segments are sorted by `start_ms`; `end_ms > start_ms`; `speaker` is null or an id of `speakers`; `words` is null or a non-empty list, sorted, each word inside its segment; `stats.segment_count` is the number of segments.",
+  "properties": {
+    "format": {
+      "const": "speech-transcript",
+      "default": "speech-transcript",
+      "title": "Format",
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "id": {
+      "format": "uuid",
+      "title": "Id",
+      "type": "string"
+    },
+    "job_id": {
+      "format": "uuid",
+      "title": "Job Id",
+      "type": "string"
+    },
+    "created_at": {
+      "format": "date-time",
+      "title": "Created At",
+      "type": "string"
+    },
+    "complete": {
+      "description": "False for a partial transcript of a running or failed job.",
+      "title": "Complete",
+      "type": "boolean"
+    },
+    "client_ref": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "As submitted; the service never reads it.",
+      "title": "Client Ref"
+    },
+    "metadata": {
+      "anyOf": [
+        {
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "As submitted; the service never reads it.",
+      "title": "Metadata"
+    },
+    "source": {
+      "$ref": "#/$defs/Source"
+    },
+    "request": {
+      "description": "The effective options after defaults.",
+      "title": "Request",
+      "type": "object"
+    },
+    "languages": {
+      "description": "By speech time, largest first.",
+      "items": {
+        "$ref": "#/$defs/LanguageShare"
+      },
+      "title": "Languages",
+      "type": "array"
+    },
+    "stages": {
+      "items": {
+        "$ref": "#/$defs/Stage"
+      },
+      "title": "Stages",
+      "type": "array"
+    },
+    "speakers": {
+      "items": {
+        "$ref": "#/$defs/Speaker"
+      },
+      "title": "Speakers",
+      "type": "array"
+    },
+    "segments": {
+      "items": {
+        "$ref": "#/$defs/Segment"
+      },
+      "title": "Segments",
+      "type": "array"
+    },
+    "warnings": {
+      "items": {
+        "$ref": "#/$defs/TranscriptWarning"
+      },
+      "title": "Warnings",
+      "type": "array"
+    },
+    "stats": {
+      "$ref": "#/$defs/Stats"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "id",
+    "job_id",
+    "created_at",
+    "complete",
+    "client_ref",
+    "metadata",
+    "source",
+    "request",
+    "languages",
+    "stages",
+    "speakers",
+    "segments",
+    "warnings",
+    "stats"
+  ],
+  "title": "SpeechTranscriptV1",
+  "type": "object"
+}

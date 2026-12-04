@@ -14,7 +14,7 @@ plus the clock skew between hosts and store) are orphans. They come from:
 What counts as wanted, per key kind (``blob.keys.parse``):
 
 - ``files/<id>/content``: the file row exists, names this key, and is not ``deleted``;
-- ``transcripts/<id>.json``: the transcript row exists and names this key;
+- ``transcripts/<id>.json.zst``: the transcript row exists and names this key;
 - ``work/<job_id>/...`` (stage checkpoints): the job is still queued or running. The
   worker removes them itself when the job ends; a job that failed for good starts from
   its first stage when retried, so its checkpoints are not kept.

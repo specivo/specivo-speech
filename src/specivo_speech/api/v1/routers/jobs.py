@@ -10,7 +10,13 @@ from fastapi.responses import JSONResponse, Response
 
 from specivo_speech.api.blobs import Blobs
 from specivo_speech.api.v1.routers._contract import BATCH, READ, route
-from specivo_speech.api.v1.routers.transcripts import TRANSCRIPT_200, TRANSCRIPT_422, TranscriptOptions, send
+from specivo_speech.api.v1.routers.transcripts import (
+    TRANSCRIPT_200,
+    TRANSCRIPT_422,
+    TRANSCRIPT_RENDER_ERRORS,
+    TranscriptOptions,
+    send,
+)
 from specivo_speech.api.v1.schemas.jobs import JobEventList, JobEventQuery, JobList, JobListQuery, JobResource
 from specivo_speech.api.v1.security import Reader, Writer
 from specivo_speech.api.v1.services import jobs, transcripts
@@ -111,15 +117,21 @@ async def list_job_events(
     summary="The transcript of a job",
     **route(
         scope=READ,
-        errors={404: (), 409: ("transcript_not_ready", "transcript_unavailable"), 422: TRANSCRIPT_422},
+        errors={
+            404: (),
+            409: ("transcript_not_ready", "transcript_unavailable"),
+            422: TRANSCRIPT_422,
+            **TRANSCRIPT_RENDER_ERRORS,
+        },
         query=True,
         extra_responses={200: TRANSCRIPT_200},
     ),
 )
 async def get_job_transcript(
-    principal: Reader, store: Blobs, job_id: uuid.UUID, options: TranscriptOptions
+    principal: Reader, store: Blobs, settings: ApiSettings, job_id: uuid.UUID, options: TranscriptOptions
 ) -> Response:
     """The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the
     job is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it
     failed or was cancelled."""
-    return send(await transcripts.of_job(principal.tenant, job_id, options, store))
+    reading = transcripts.Reading(principal.tenant, store, settings)
+    return send(await transcripts.of_job(reading, job_id, options))

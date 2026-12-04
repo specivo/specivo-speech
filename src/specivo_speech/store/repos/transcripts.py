@@ -24,6 +24,7 @@ class NewTranscript:
     blob_key: str
     size: int
     sha256: str
+    json_bytes: int
     format_version: int
     languages: list[str] | None = None
     duration_ms: int | None = None
@@ -41,6 +42,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewTranscript) -> Trans
             blob_key=new.blob_key,
             bytes=new.size,
             sha256=new.sha256,
+            json_bytes=new.json_bytes,
             format_version=new.format_version,
             languages=new.languages,
             duration_ms=new.duration_ms,

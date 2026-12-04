@@ -122,6 +122,21 @@ def _no_dotenv() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _stored_transcripts_are_valid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every transcript a test stores passes the JSON Schema and the model's rules."""
+    from specivo_speech.transcript import storage
+    from tests.transcript_checks import assert_valid
+
+    encode = storage.encode
+
+    def checked(document: dict) -> storage.Encoded:
+        assert_valid(document)
+        return encode(document)
+
+    monkeypatch.setattr(storage, "encode", checked)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_readiness() -> None:
     """``/readyz`` reuses its result for two seconds: every test probes afresh."""
     from specivo_speech.api.v1.services.status import READY

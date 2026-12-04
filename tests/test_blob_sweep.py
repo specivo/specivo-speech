@@ -66,7 +66,7 @@ def test_orphans_go_and_wanted_blobs_stay(north: Tenant, blob_store: BlobStore) 
         files.mark_deleted(conn, north.context, released)
     # A transcript whose row went with its job (ON DELETE CASCADE).
     finished = _job(north, kept_file)
-    helpers.succeed(helpers.claim(), blob_store, {"segments": []})
+    helpers.succeed(helpers.claim(), blob_store, ())
     (transcript_key,) = {k for k in _keys(blob_store) if "/transcripts/" in k}
     with begin() as conn:
         jobs.delete(conn, north.context, finished)
@@ -111,7 +111,7 @@ def test_rows_without_a_blob_are_reported_not_changed(
 def test_a_missing_transcript_blob_is_reported(north: Tenant, blob_store: BlobStore) -> None:
     file_id, _ = _stored_file(north, blob_store)
     _job(north, file_id)
-    transcript_id = helpers.succeed(helpers.claim(), blob_store, {"segments": []})
+    transcript_id = helpers.succeed(helpers.claim(), blob_store, ())
     for key in [k for k in _keys(blob_store) if "/transcripts/" in k]:
         blob_store.delete(key)
     assert _sweeper(blob_store).run_once().missing == [("transcript", transcript_id)]

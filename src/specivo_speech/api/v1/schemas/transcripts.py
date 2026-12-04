@@ -22,8 +22,9 @@ class TranscriptQuery(RequestModel):
 
     format: TranscriptFormat = Field(
         default=TranscriptFormat.JSON,
-        description="`json` is the canonical document. This release serves `json` only; the exports answer "
-        "422 `format_unavailable`.",
+        description="`json` is the canonical document (format version 1). `vtt` (WebVTT), `srt` (SubRip) and "
+        "`txt` (plain text) are exports derived on request; they carry no language, confidence, words, stages "
+        "or warnings.",
     )
     words: bool = Field(
         default=True,
@@ -33,11 +34,31 @@ class TranscriptQuery(RequestModel):
     from_ms: int | None = Field(
         default=None,
         ge=0,
-        description="Only segments that intersect [from_ms, to_ms). `stats`, `speakers` and `languages` "
-        "still describe the whole transcript.",
+        description="Only segments that intersect [from_ms, to_ms), in JSON and in the exports. A ranged JSON "
+        "view is not a standalone document: segment `id`s stay those of the whole transcript, and `stats`, "
+        "`speakers` and `languages` still describe the whole transcript.",
     )
     to_ms: int | None = Field(default=None, ge=1)
-    speakers: bool | None = Field(default=None, description="Exports: speaker labels; default true when diarized.")
-    timestamps: bool = Field(default=True, description="`txt`: `[00:00:15]` before each turn.")
-    max_cue_ms: int = Field(default=7000, ge=1000, le=60000, description="`vtt`, `srt`: longest cue.")
-    max_line_chars: int = Field(default=84, ge=20, le=200, description="`vtt`, `srt`: characters per cue (two lines).")
+    speakers: bool | None = Field(
+        default=None,
+        description="Exports: speaker labels (`Speaker 1`); default: shown when the transcript has speakers. "
+        "`vtt`: a voice span `<v Speaker 1>` on every cue; `srt`: a `Speaker 1: ` prefix on every cue; `txt`: "
+        "one paragraph per speaker turn, `Speaker 1: text`.",
+    )
+    timestamps: bool = Field(
+        default=True,
+        description="`txt`: `[hh:mm:ss]` before each paragraph (on a line of its own when it has no speaker).",
+    )
+    max_cue_ms: int = Field(
+        default=7000,
+        ge=1000,
+        le=60000,
+        description="`vtt`, `srt`: a segment longer than this is split into several cues (between words when "
+        "it has word timings, else in proportion to its text).",
+    )
+    max_line_chars: int = Field(
+        default=84,
+        ge=20,
+        le=200,
+        description="`vtt`, `srt`: the most characters of a cue; a cue over half of it is shown on two lines.",
+    )

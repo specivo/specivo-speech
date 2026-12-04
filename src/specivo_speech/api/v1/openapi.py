@@ -27,6 +27,7 @@ from specivo_speech.api.v1.errors import RETRY_AFTER_STATUSES, ErrorBody
 from specivo_speech.api.v1.routers import files, jobs, service, transcriptions, transcripts
 from specivo_speech.api.v1.schemas.files import FileUploadForm
 from specivo_speech.api.v1.schemas.transcriptions import TranscriptionForm, TranscriptionOptions, TranscriptionRequest
+from specivo_speech.core.checked_in import write_or_check
 
 API_MAJOR = 1
 DOCUMENT = Path("schemas/openapi-v1.json")
@@ -212,16 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="fail when the checked-in document is out of date")
     parser.add_argument("--output", type=Path, default=DOCUMENT)
     args = parser.parse_args(argv)
-    text = render(build())
-    if args.check:
-        current = args.output.read_text(encoding="utf-8") if args.output.exists() else ""
-        if current != text:
-            print(f"{args.output} is out of date: run `make openapi`", file=sys.stderr)
-            return 1
-        return 0
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(text, encoding="utf-8")
-    return 0
+    return write_or_check(args.output, render(build()), check=args.check, target="openapi")
 
 
 if __name__ == "__main__":
