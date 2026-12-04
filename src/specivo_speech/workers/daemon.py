@@ -35,6 +35,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from specivo_speech.blob import scratch
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import pools
 from specivo_speech.core.errors import MediaRefused
@@ -125,14 +126,23 @@ class Worker:
         now = time.monotonic()
         if now - self.last_beat >= self.config.heartbeat_secs:
             claims.report_state(self.worker_id, "idle", self._models())
+            self._touch_scratch()
             self.last_beat = now
+
+    def _touch_scratch(self) -> None:
+        """The scratch directory is alive with its worker (``blob.scratch.touch``)."""
+        if self.blobs.scratch_dir is not None:
+            scratch.touch(self.blobs.scratch_dir)
 
     def work_on(self, job: JobRow, shutdown: threading.Event | None = None) -> None:
         log.info("Processing job %s (tenant %s, pool %s)", job.id, job.tenant_id, job.pool)
         shutdown = shutdown or threading.Event()
         thread = JobThread(lambda stop: self._process(job, stop), f"job-{job.id}")
         grace = Grace(self.config.shutdown_grace_secs, self.config.finish_grace_secs)
-        with claims.Heartbeat(TenantContext(job.tenant_id), job.id, self.worker_id, self.config) as beat:
+        heartbeat = claims.Heartbeat(
+            TenantContext(job.tenant_id), job.id, self.worker_id, self.config, on_beat=self._touch_scratch
+        )
+        with heartbeat as beat:
             thread.start()
             ending = supervise(thread, beat.stop_reason, shutdown, grace, self.hurry)
         if ending is Ending.ABANDONED:

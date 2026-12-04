@@ -220,7 +220,10 @@ def test_a_missing_source_fails_at_once_on_either_store(north: Tenant, blob_stor
     job_id = _submit(north, blob_store)
     for key in _keys(blob_store, "files"):
         blob_store.delete(key)
-    _worker(blob_store).round(threading.Event())
+    worker = _worker(blob_store)
+    worker.round(threading.Event())  # the copy's content is gone: back to the media pool
+    assert (_job(north, job_id).status, _job(north, job_id).pool) == ("queued", "media")
+    worker.round(threading.Event())  # and the upload's too
     assert _job(north, job_id).error["code"] == "source_missing"
 
 
@@ -228,7 +231,9 @@ def test_a_missing_source_fails_at_once(north: Tenant, blobs: BlobStore) -> None
     job_id = _submit(north, blobs)
     for key in _keys(blobs, "files"):
         blobs.delete(key)
-    _worker(blobs).round(threading.Event())
+    worker = _worker(blobs)
+    for _ in range(2):  # inference hands it to media (copy gone), media finds no upload
+        worker.round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.error["code"], job.error["retryable"]) == ("failed", "source_missing", False)
     assert job.error["message"] == "The uploaded media is no longer available."

@@ -13,3 +13,7 @@ INFERENCE = "inference"
 # A job that moved between pools this often fails (``handover_limit``) instead of
 # moving again: two workers handing it to each other forever is a bug, not progress.
 MAX_HANDOVERS = 4
+
+# The pools a worker claims from unless ``WORKER_POOLS`` says otherwise: both, so one
+# daemon runs a job from upload to transcript.
+DEFAULT_WORKER_POOLS = (INFERENCE, MEDIA)

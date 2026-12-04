@@ -41,6 +41,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
+
 if TYPE_CHECKING:
     from sqlalchemy import URL
 
@@ -403,7 +405,7 @@ class QueueSettings(BaseSettings):
 
     # inference: transcription (loads models); media: ffmpeg work (probe, prepare). A
     # daemon with both runs every job alone; production splits them (compose files).
-    worker_pools: str = Field(default="inference,media", alias="WORKER_POOLS")
+    worker_pools: str = Field(default=",".join(DEFAULT_WORKER_POOLS), alias="WORKER_POOLS")
     job_lease_secs: float = Field(default=90.0, ge=1, alias="JOB_LEASE_SECS")
     job_heartbeat_secs: float = Field(default=30.0, gt=0, alias="JOB_HEARTBEAT_SECS")
     job_sweep_secs: float = Field(default=15.0, gt=0, alias="JOB_SWEEP_SECS")

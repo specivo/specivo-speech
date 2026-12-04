@@ -2,8 +2,9 @@
 
 The job reads the ``recognition`` audio a media worker made from its input
 (``workers.media_job``), or the input itself when that is recognition audio; when there
-is none (the copy was deleted meanwhile) it hands the job over to the ``media`` pool
-first. The engines only ever read that audio, never the upload itself.
+is none (the copy was deleted meanwhile), or the copy's content is gone, it hands the
+job over to the ``media`` pool first (a hand-over like any other, counted against the
+limit). The engines only ever read that audio, never the upload itself.
 
 The job's request (``{"transcription": {...}}``) carries everything decided at
 submission (model, language, word timings, diarization, retention); the worker reads no
@@ -118,15 +119,23 @@ def plan_for(settings: Settings, spec: reg.ModelSpec) -> Plan:
     )
 
 
+class _CopyLost(Exception):
+    """The content of the input's recognition copy is gone (the input is still there)."""
+
+
 @contextmanager
-def _source(blobs: TenantBlobs, file: FileRow, stop: StopSignal) -> Generator[Path]:
+def _source(blobs: TenantBlobs, file: FileRow, stop: StopSignal, *, copy: bool) -> Generator[Path]:
     """The recognition audio as a local file for the engines (a copy from object
     storage in the daemon's scratch directory, removed when the block ends; the blob's
-    own file on a local store). A stop request ends the copy between chunks."""
+    own file on a local store). A stop request ends the copy between chunks. Missing
+    content: ``_CopyLost`` for a copy made from the input, ``SourceMissing`` for the
+    input itself."""
     try:
         with blobs.materialise(file.blob_key or "", stop.check) as path:
             yield path
     except BlobNotFound as exc:
+        if copy:
+            raise _CopyLost(str(file.id)) from exc
         raise SourceMissing(f"source content is missing for file {file.id}") from exc
 
 
@@ -224,8 +233,11 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
         audio = file if file.role == "recognition" else files.recognition_copy(conn, tenant, file.id)
     if audio is None:
         _to_media(job, worker_id)
-    with _source(blobs, audio, stop) as source:
-        outcome = _recognise(job, manager, worker_id, _Audio(source, _duration_secs(audio)), stop)
+    try:
+        with _source(blobs, audio, stop, copy=audio is not file) as source:
+            outcome = _recognise(job, manager, worker_id, _Audio(source, _duration_secs(audio)), stop)
+    except _CopyLost:
+        _to_media(job, worker_id, lost=audio)
     # Finishing: a shutdown lets it store the result (with a bounded extra grace); a
     # lost lease or a cancel stops it here, before anything is written.
     stop.finishing.set()
@@ -251,12 +263,22 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
     )
 
 
-def _to_media(job: JobRow, worker_id: uuid.UUID) -> NoReturn:
-    """No recognition audio: the job goes to the media pool to be prepared first."""
+def _to_media(job: JobRow, worker_id: uuid.UUID, lost: FileRow | None = None) -> NoReturn:
+    """No recognition audio: the job goes to the media pool to be prepared first (a
+    hand-over, counted against ``MAX_HANDOVERS``). ``lost``: a copy whose content is
+    gone; it is marked deleted in the same transaction, so the media worker makes a
+    new one."""
     tenant = TenantContext(job.tenant_id)
     with begin(tenant) as conn:
+        if lost is not None:
+            files.mark_deleted(conn, tenant, lost.id)
         outcome = hand_over(conn, job, worker_id, pools.MEDIA)
-    log.info("Job %s has no recognition audio (any more); it goes back to the media pool", job.id)
+    if lost is not None:
+        log.warning(
+            "Job %s: the content of recognition audio %s is gone; it goes back to the media pool", job.id, lost.id
+        )
+    else:
+        log.info("Job %s has no recognition audio (any more); it goes back to the media pool", job.id)
     raise outcome
 
 

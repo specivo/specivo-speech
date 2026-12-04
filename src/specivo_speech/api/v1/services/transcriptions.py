@@ -55,7 +55,7 @@ from specivo_speech.registry import model_registry as reg
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import files, job_events, jobs, tenants
 from specivo_speech.store.repos.idempotency import Created
-from specivo_speech.store.rows import JobRow, TenantRow
+from specivo_speech.store.rows import FileRow, JobRow, TenantRow
 
 OPERATION = "transcriptions.create"
 FORM_PARTS = ("filename", "options")
@@ -143,15 +143,14 @@ class _Submit:
     idem: IdempotentCreate
     request_hash: str
 
-    def __call__(self, conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> JobRow:
+    def __call__(self, conn: Connection, tenant: TenantContext, file: FileRow) -> JobRow:
+        """``file``: the input's row as the caller read it (locked, or just created)."""
         own = tenants.get_own(conn, tenant)
         job_plan = plan(self.options, self.settings, own)
+        file_id = file.id
         # The media pool prepares the recognition audio first, unless it exists (a copy
         # made for an earlier job, or the file is recognition audio itself).
-        file = files.get(conn, tenant, file_id)
-        prepared = (file is not None and file.role == "recognition") or (
-            files.recognition_copy(conn, tenant, file_id) is not None
-        )
+        prepared = file.role == "recognition" or files.recognition_copy(conn, tenant, file_id) is not None
         job = jobs.create(
             conn,
             tenant,
@@ -183,7 +182,7 @@ def _answer(job: JobRow) -> Answer:
 def _for_file(conn: Connection, tenant: TenantContext, body: TranscriptionRequest, submit: _Submit) -> JobRow:
     # FOR SHARE: a delete of the file waits until the job is in (and then refuses).
     file = readable(files.get(conn, tenant, body.file_id, lock="share"))
-    return submit(conn, tenant, file.id)
+    return submit(conn, tenant, file)
 
 
 async def _from_json(request: Request, tenant: TenantContext, key_id: uuid.UUID, idem: IdempotentCreate) -> Answer:
@@ -257,8 +256,8 @@ class _Multipart:
 def _upload_and_submit(
     conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, submit: _Submit
 ) -> JobRow:
-    files.create(conn, tenant, new_file(stored, fields))
-    return submit(conn, tenant, stored.file_id)
+    file = files.create(conn, tenant, new_file(stored, fields))
+    return submit(conn, tenant, file)
 
 
 async def create(

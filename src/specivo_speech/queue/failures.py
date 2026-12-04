@@ -15,6 +15,7 @@ from typing import Any
 
 from sqlalchemy import Connection
 
+from specivo_speech.core.errors import ToolKilled
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.store.engine import begin
@@ -107,6 +108,8 @@ def record_failure(
             return None
         if outcome.status == "queued":
             data = {"attempts": outcome.attempts, "delay_secs": outcome.delay_secs, "code": details["code"]}
+            if isinstance(exc, ToolKilled):
+                data["cause"] = "tool_killed"
             job_events.add(conn, tenant, job.id, "retry_scheduled", data)
         elif outcome.status == "cancelled":
             job_cancelled(conn, tenant, job.id, "retry")

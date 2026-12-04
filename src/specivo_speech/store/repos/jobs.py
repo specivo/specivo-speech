@@ -29,7 +29,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Connection, Select, case, func, insert, literal_column, select, update
+from sqlalchemy import Connection, Select, case, func, insert, literal_column, or_, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core import pools
@@ -38,7 +38,7 @@ from specivo_speech.store.notify import wake
 from specivo_speech.store.repos._rows import RowLock, all_rows, changed, locked, one, one_or_none
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
-from specivo_speech.store.tables import jobs, tenants
+from specivo_speech.store.tables import files, jobs, tenants
 from specivo_speech.store.types import utc_after, utcnow
 
 _COLUMNS = tuple(jobs.c[f] for f in JobRow.__dataclass_fields__)
@@ -210,11 +210,20 @@ def scan(conn: Connection, tenant: TenantContext, bounds: ScanBounds, budget: in
 
 @tenant_scoped
 def reads_file(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> bool:
-    """A queued or running job uses the file as its input."""
+    """A queued or running job reads the file: its input is the file, a live
+    recognition copy of the file, or, when the file is such a copy, the file it was
+    made from (a job of the source reads the copy; a job of the copy keeps its source,
+    which goes with the copy)."""
+    mine = files.c.tenant_id == tenant.tenant_id
+    recognition = files.c.role == "recognition"
+    copies = select(files.c.id).where(
+        mine, recognition, files.c.derived_from_id == file_id, files.c.status != "deleted"
+    )
+    parent = select(files.c.derived_from_id).where(mine, recognition, files.c.id == file_id)
     stmt = select(jobs.c.id).where(
         jobs.c.tenant_id == tenant.tenant_id,
-        jobs.c.input_file_id == file_id,
         jobs.c.status.in_([_QUEUED, _RUNNING]),
+        or_(jobs.c.input_file_id == file_id, jobs.c.input_file_id.in_(copies), jobs.c.input_file_id.in_(parent)),
     )
     return conn.execute(stmt.limit(1)).first() is not None
 
@@ -282,8 +291,8 @@ def delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> bool:
 
 @tenant_scoped
 def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow | None:
-    """Put a ``failed`` job back in the queue with fresh attempts and lease losses; None
-    when not failed."""
+    """Put a ``failed`` job back in the queue with fresh attempts, lease losses and
+    hand-overs; None when not failed."""
     stmt = (
         update(jobs)
         .where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id, jobs.c.status == "failed")
@@ -292,6 +301,7 @@ def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow 
             stage=None,
             attempts=0,
             lease_losses=0,
+            handovers=0,
             cancel_requested=False,
             error=None,
             result=None,

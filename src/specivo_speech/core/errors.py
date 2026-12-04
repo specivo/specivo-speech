@@ -20,6 +20,12 @@ class UnsupportedInput(PermanentFileError):
     """The uploaded file (or its recognition audio) could not be read."""
 
 
+class ToolKilled(RuntimeError):
+    """A media tool was killed from outside (the kernel's out-of-memory killer, an
+    operator): worth one more attempt. Its ``retry_scheduled`` event says so
+    (``cause: tool_killed``), so a second kill in a row fails the job."""
+
+
 class HandOverLimit(PermanentFileError):
     """The job moved between worker pools too often (``core.pools.MAX_HANDOVERS``)."""
 

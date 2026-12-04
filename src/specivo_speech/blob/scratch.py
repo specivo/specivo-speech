@@ -32,6 +32,17 @@ def worker_dir(base: str | Path, worker_id: uuid.UUID) -> Path:
     return directory
 
 
+def touch(directory: str | Path) -> None:
+    """Mark a live worker's directory as changed now (every heartbeat): a long job that
+    writes nothing new there is never taken for a stale directory by another daemon.
+    A directory removed meanwhile is created again (mode 0700)."""
+    path = Path(directory)
+    try:
+        os.utime(path)
+    except FileNotFoundError:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
 def remove_stale(base: str | Path, live: Collection[uuid.UUID], min_age_secs: float = 0) -> int:
     """Remove the scratch directories under ``base`` whose worker is not in ``live`` and
     that did not change for ``min_age_secs``; returns how many. Errors are logged,

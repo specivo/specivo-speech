@@ -23,6 +23,7 @@ import logging
 import threading
 import time
 import uuid
+from collections.abc import Callable
 
 from sqlalchemy import Connection
 
@@ -116,8 +117,18 @@ class Heartbeat:
     extending the lease; it only keeps the worker's row alive until it is stopped.
     """
 
-    def __init__(self, tenant: TenantContext, job_id: uuid.UUID, worker_id: uuid.UUID, config: QueueConfig) -> None:
+    def __init__(
+        self,
+        tenant: TenantContext,
+        job_id: uuid.UUID,
+        worker_id: uuid.UUID,
+        config: QueueConfig,
+        on_beat: Callable[[], None] | None = None,
+    ) -> None:
         self._tenant = tenant
+        # Called after every beat of the worker's row (the worker marks its scratch
+        # directory alive); its errors are logged, never raised.
+        self._on_beat = on_beat
         self._job_id = job_id
         self._worker_id = worker_id
         self._config = config
@@ -171,6 +182,15 @@ class Heartbeat:
                 workers.heartbeat(conn, self._worker_id)
         except Exception as exc:
             log.warning("Worker heartbeat failed: %s", str(exc).strip()[:200])
+        self._call_on_beat()
+
+    def _call_on_beat(self) -> None:
+        if self._on_beat is None:
+            return
+        try:
+            self._on_beat()
+        except Exception as exc:
+            log.warning("Heartbeat hook failed: %s", str(exc).strip()[:200])
 
     def beat(self) -> bool:
         """One beat; False once the job is lost (the caller stops beating)."""
@@ -192,6 +212,7 @@ class Heartbeat:
         else:
             self.beats += 1
             self._last_ok = time.monotonic()
+            self._call_on_beat()
             if ours:
                 return True
             log.warning("Job %s is no longer ours (its lease ran out and it was handed on)", self._job_id)

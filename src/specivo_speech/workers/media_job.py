@@ -15,8 +15,10 @@ Outcomes:
 - a refusal (no audio, a playlist, too long, unreadable, ...) fails the job at once
   with its fixed code and leaves nothing behind; a tool that crashed on the file is
   logged as a warning with the file's checksum (a decoder bug the file may exploit);
-- a tool killed from outside (the out-of-memory killer) is retried once, then the job
-  fails with ``media_failed``;
+- a tool killed from outside (the out-of-memory killer) is retried once (its
+  ``retry_scheduled`` event says ``cause: tool_killed``); killed again on the next
+  attempt, the job fails with ``media_failed``. A kill after another kind of failure
+  gets its own retry;
 - a stop request (lost lease, cancel, shutdown) kills the running tool and stops the
   job at once;
 - the input already has recognition audio (another job made it, or the input is
@@ -24,7 +26,7 @@ Outcomes:
   job stored its copy while this one was converting, this job uses that copy and
   removes its own (one live copy per file: ``uq_files_recognition_copy``);
 - the input was deleted meanwhile: ``source_missing``, and the converted audio is not
-  kept (the input is locked ``FOR SHARE`` while the copy is recorded).
+  kept (the input is locked ``FOR UPDATE`` while the copy is recorded).
 """
 
 from __future__ import annotations
@@ -38,12 +40,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy.exc import IntegrityError
-
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore, StoredBlob, TenantBlobs
 from specivo_speech.core import pools
-from specivo_speech.core.errors import MediaRefused, SourceMissing
+from specivo_speech.core.errors import MediaRefused, SourceMissing, ToolKilled
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
@@ -128,13 +128,14 @@ def _store(blobs: TenantBlobs, prepared: Prepared) -> _Stored:
 def _record(job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: _Stored) -> tuple[HandedOver, bool]:
     """One transaction: the probe on the input, the derived file, the event, and the
     hand-over to the inference pool; the outcome, and whether an existing copy was used.
-    The input is locked against a delete (``FOR SHARE``) and must still be ``ready``.
-    When another job stored the file's recognition audio meanwhile, that copy is used
-    and ``stored`` is not recorded (the caller removes it). Rolled back when the job is
-    no longer ours; ``IntegrityError`` when another job's copy is not committed yet."""
+    The input is locked (``FOR UPDATE``: against a delete, and against another job of
+    the same file recording at the same time, which waits here and then sees this
+    copy) and must still be ``ready``. When another job stored the file's recognition
+    audio meanwhile, that copy is used and ``stored`` is not recorded (the caller
+    removes it). Rolled back when the job is no longer ours."""
     tenant = TenantContext(job.tenant_id)
     with begin(tenant) as conn:
-        source = files.get(conn, tenant, job.input_file_id, lock="share") if job.input_file_id else None
+        source = files.get(conn, tenant, job.input_file_id, lock="update") if job.input_file_id else None
         if source is None or source.status != "ready":
             raise SourceMissing("the job's input file was deleted while it was prepared")
         files.set_media(conn, tenant, source.id, prepared.source.to_json())
@@ -165,17 +166,6 @@ def _record(job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: _Stor
         return hand_over(conn, job, worker_id, pools.INFERENCE), existing is not None
 
 
-def _record_once_more(
-    job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: _Stored
-) -> tuple[HandedOver, bool]:
-    """``_record``; when another job's copy was committed while this one waited on the
-    unique index (``IntegrityError``), once more, which then uses that copy."""
-    try:
-        return _record(job, worker_id, prepared, stored)
-    except IntegrityError:
-        return _record(job, worker_id, prepared, stored)
-
-
 def _already_prepared(job: JobRow, worker_id: uuid.UUID, source: FileRow) -> HandedOver | None:
     """The job's input has recognition audio already: hand the job over as it is."""
     tenant = TenantContext(job.tenant_id)
@@ -204,9 +194,18 @@ def _prepare(job: JobRow, source: FileRow, work: Path, policy: MediaPolicy, stop
             )
         raise
     except ToolFailed as exc:  # ``signal``: killed from outside
-        if job.attempts >= 1:
+        if _killed_last_time(job):
             raise MediaRefused("media_failed", "a tool was killed again") from exc
-        raise
+        raise ToolKilled("a media tool was killed from outside") from exc
+
+
+def _killed_last_time(job: JobRow) -> bool:
+    """The job's last failed attempt was a tool killed from outside (``ToolKilled``)."""
+    tenant = TenantContext(job.tenant_id)
+    with begin(tenant) as conn:
+        events = job_events.list_for_job(conn, tenant, job.id)
+    failed = [e for e in events if e.kind == "retry_scheduled"]  # newest first
+    return bool(failed) and (failed[0].data or {}).get("cause") == "tool_killed"
 
 
 def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPolicy, stop: StopSignal) -> None:
@@ -230,7 +229,7 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
         stop.check()
         stored = _store(blobs, prepared)
         try:
-            outcome, reused = _record_once_more(job, worker_id, prepared, stored)
+            outcome, reused = _record(job, worker_id, prepared, stored)
         except BaseException as exc:
             if not commit_outcome_unknown(exc):
                 remove_quietly(blobs, stored.key)

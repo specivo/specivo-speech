@@ -6,13 +6,14 @@ import random
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from specivo_speech.core import pools as pools_
 from specivo_speech.core.settings import QueueSettings
 
 
 @dataclass(frozen=True)
 class QueueConfig:
     # The pools this worker claims from.
-    pools: tuple[str, ...] = ("inference",)
+    pools: tuple[str, ...] = pools_.DEFAULT_WORKER_POOLS
     # How long a claimed job stays ours without a heartbeat, and how often we beat.
     lease_secs: float = 90
     heartbeat_secs: float = 30

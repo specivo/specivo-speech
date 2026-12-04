@@ -427,8 +427,294 @@ async def test_a_tool_killed_from_outside_is_retried_once_then_media_failed(
         "media_failed",
         True,
     )
+    with begin() as conn:
+        retries = [e for e in job_events.list_for_job(conn, north.context, job.id) if e.kind == "retry_scheduled"]
+    assert [e.data["cause"] for e in retries if e.data] == ["tool_killed"]
     helpers.make_due(north, job.id)
     assert _worker(store, ("media",)).round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.attempts) == ("failed", 2)
     assert job.error == {"code": "media_failed", "message": MEDIA_REFUSALS["media_failed"], "retryable": False}
+
+
+async def test_a_kill_after_another_kind_of_failure_gets_its_own_retry(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Attempt 1 fails otherwise (the blob store), attempt 2 is killed: retried, since
+    the failure before it was not a kill; attempt 3 is killed again: media_failed."""
+    import signal
+
+    from specivo_speech.media import runner
+    from specivo_speech.workers import media_job
+
+    real_judge, real_copy = runner._Run._judge, media_job._copy_in
+    failures_left = [1]
+
+    def flaky_copy(*args, **kwargs):
+        if failures_left:
+            failures_left.pop()
+            raise OSError("the blob store did not answer")
+        return real_copy(*args, **kwargs)
+
+    def killed_outside(self, killed, result):
+        if killed is None:
+            result = runner.ToolResult(-signal.SIGKILL, b"", "", result.seconds, cpu_secs=0.01)
+        return real_judge(self, killed, result)
+
+    monkeypatch.setattr(media_job, "_copy_in", flaky_copy)
+    monkeypatch.setattr(runner._Run, "_judge", killed_outside)
+    store = helpers.store_of(test_settings)
+    _, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "t.wav")
+    statuses = []
+    for _ in range(3):
+        assert _worker(store, ("media",)).round(threading.Event())
+        job = _job(north, job_id)
+        statuses.append((job.status, job.attempts))
+        helpers.make_due(north, job.id)
+    assert statuses == [("queued", 1), ("queued", 2), ("failed", 3)]
+    with begin() as conn:
+        retries = [e for e in job_events.list_for_job(conn, north.context, job.id) if e.kind == "retry_scheduled"]
+    assert [(e.data or {}).get("cause") for e in reversed(retries)] == [None, "tool_killed"]
+    assert _job(north, job_id).error["code"] == "media_failed"
+
+
+# -- two jobs of one file finish at the same time -------------------------------------------
+
+
+async def test_two_jobs_recording_their_copies_at_once_share_one(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first job holds the source (FOR UPDATE) while it inserts its copy; the second
+    waits for it, then sees that copy and uses it: no unique index violation, no deadlock."""
+    from specivo_speech.workers import media_job
+
+    store = helpers.store_of(test_settings)
+    content = media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes()
+    file_id, first = await _submit(client, content, "t.wav")
+    second = (await transcribe(client, file_id, language="en")).json()["id"]
+    monkeypatch.setattr(media_job, "_already_prepared", lambda *a: None)  # both run the tools
+
+    inserted, release, second_records = threading.Event(), threading.Event(), threading.Event()
+    real_create, real_record = files.create_derived, media_job._record
+
+    def create_and_hold(*args, **kwargs):
+        row = real_create(*args, **kwargs)
+        if not inserted.is_set():
+            inserted.set()
+            assert release.wait(30)
+        return row
+
+    def record(job, *args, **kwargs):
+        if inserted.is_set():
+            second_records.set()
+        return real_record(job, *args, **kwargs)
+
+    monkeypatch.setattr(files, "create_derived", create_and_hold)
+    monkeypatch.setattr(media_job, "_record", record)
+    errors: list[BaseException] = []
+
+    def round_of(worker: Worker) -> None:
+        try:
+            assert worker.round(threading.Event())
+        except BaseException as exc:
+            errors.append(exc)
+
+    one = threading.Thread(target=round_of, args=(_worker(store, ("media",)),))
+    one.start()
+    assert inserted.wait(30)
+    two = threading.Thread(target=round_of, args=(_worker(store, ("media",)),))
+    two.start()
+    assert second_records.wait(30)
+    two.join(0.5)
+    assert two.is_alive(), "the second job waits for the first one's lock"
+    release.set()
+    one.join(30)
+    two.join(30)
+    assert errors == []
+    assert {_job(north, first).pool, _job(north, second).pool} == {"inference"}
+    assert {_job(north, first).status, _job(north, second).status} == {"queued"}
+    with begin() as conn:
+        assert len(files.derived_copies(conn, north.context, uuid.UUID(file_id))) == 1
+    assert len([i for i in store.list(f"t/{north.id}/") if "/files/" in i.key]) == 2  # upload + one copy
+
+
+# -- a job of the copy and a job of its source keep each other's files -------------------------------
+
+
+def _file_with_copy(store: BlobStore, tenant: Tenant) -> tuple[uuid.UUID, uuid.UUID]:
+    with begin() as conn:
+        source = files.create(
+            conn, tenant.context, files.NewFile(id=new_id(), blob_key=f"t/{tenant.id}/x", size=1, sha256="0" * 64)
+        )
+    return source.id, helpers.add_recognition_copy(store, tenant.context, source.id)
+
+
+def _queued_job(tenant: Tenant, input_file_id: uuid.UUID) -> uuid.UUID:
+    job_id = new_id()
+    with begin() as conn:
+        jobs.create(conn, tenant.context, jobs.NewJob(id=job_id, request={}, input_file_id=input_file_id))
+    return job_id
+
+
+@pytest.mark.parametrize("reader", ["source", "copy"])
+def test_a_job_of_a_file_or_of_its_copy_reads_both(north: Tenant, test_settings, reader: str) -> None:
+    store = helpers.store_of(test_settings)
+    source, copy = _file_with_copy(store, north)
+    with begin() as conn:
+        assert not jobs.reads_file(conn, north.context, source)
+        assert not jobs.reads_file(conn, north.context, copy)
+    _queued_job(north, source if reader == "source" else copy)
+    with begin() as conn:
+        assert jobs.reads_file(conn, north.context, source)
+        assert jobs.reads_file(conn, north.context, copy)
+        files.mark_deleted(conn, north.context, copy)
+    with begin() as conn:  # a deleted copy no longer keeps its source for a job of the copy
+        assert jobs.reads_file(conn, north.context, source) == (reader == "source")
+        assert jobs.reads_file(conn, north.context, copy)
+
+
+async def test_a_source_whose_copy_a_job_reads_cannot_be_deleted(
+    client: AsyncClient, north: Tenant, test_settings
+) -> None:
+    store = helpers.store_of(test_settings)
+    source, copy = _file_with_copy(store, north)
+    _queued_job(north, copy)
+    resp = await client.delete(f"/v1/files/{source}", headers=auth_headers())
+    assert resp.status_code == 409 and resp.json()["error"]["code"] == "file_in_use"
+
+
+async def test_a_job_of_the_copy_keeps_the_source_another_job_released(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    """Job A reads the upload (delete_on_success), job B its recognition copy: A's
+    success leaves both for B; B's success, with its own delete_on_success, then
+    releases the copy and, through it, the source."""
+    store = helpers.store_of(test_settings)
+    file_id, first = await _submit(
+        client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "t.wav", "delete_on_success"
+    )
+    assert _worker(store, ("media",)).round(threading.Event())
+    with begin() as conn:
+        copy = files.recognition_copy(conn, north.context, uuid.UUID(file_id))
+    assert copy is not None
+    resp = await transcribe(client, str(copy.id), language="en", retention={"source": "delete_on_success"})
+    second = resp.json()["id"]
+    inference = _worker(store, ("inference",), RecognitionOnlyManager())
+    assert inference.round(threading.Event())
+    assert _job(north, first).status == "succeeded"
+    with begin() as conn:
+        kept = [files.get(conn, north.context, i) for i in (uuid.UUID(file_id), copy.id)]
+    assert [f.status for f in kept if f is not None] == ["ready", "ready"]
+    assert inference.round(threading.Event())
+    assert _job(north, second).status == "succeeded"
+    with begin() as conn:
+        released = files.get(conn, north.context, copy.id)
+    assert released is not None and released.status == "deleted"
+
+
+# -- the copy's content is gone ----------------------------------------------------------------------
+
+
+def _drop_copy_content(store: BlobStore, tenant: Tenant, file_id: str) -> uuid.UUID:
+    with begin() as conn:
+        copy = files.recognition_copy(conn, tenant.context, uuid.UUID(file_id))
+    assert copy is not None and copy.blob_key
+    store.for_tenant(tenant.context).delete(copy.blob_key)
+    return copy.id
+
+
+async def test_a_copy_without_content_sends_the_job_back_to_the_media_pool(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    store = helpers.store_of(test_settings)
+    file_id, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "t.wav")
+    assert _worker(store, ("media",)).round(threading.Event())
+    lost = _drop_copy_content(store, north, file_id)
+    inference = _worker(store, ("inference",), RecognitionOnlyManager())
+    assert inference.round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, job.pool, job.handovers, job.attempts) == ("queued", "media", 2, 0)
+    with begin() as conn:
+        gone = files.get(conn, north.context, lost)
+    assert gone is not None and gone.status == "deleted"
+    assert _worker(store, ("media",)).round(threading.Event())  # a new copy
+    assert inference.round(threading.Event())
+    assert _job(north, job_id).status == "succeeded"
+
+
+async def test_a_job_moved_round_the_pools_until_the_limit_fails_with_handover_limit(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    """End to end: every copy loses its content before the inference worker reads it;
+    the job goes round media -> inference -> media until the hand-over limit."""
+    from specivo_speech.core import pools
+
+    store = helpers.store_of(test_settings)
+    file_id, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "t.wav")
+    media, inference = _worker(store, ("media",)), _worker(store, ("inference",), RecognitionOnlyManager())
+    for _ in range(pools.MAX_HANDOVERS // 2):
+        assert media.round(threading.Event())
+        _drop_copy_content(store, north, file_id)
+        assert inference.round(threading.Event())
+    assert _job(north, job_id).handovers == pools.MAX_HANDOVERS
+    assert media.round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, job.error["code"], job.handovers) == ("failed", "handover_limit", pools.MAX_HANDOVERS)
+
+
+# -- scratch room, heartbeats --------------------------------------------------------------------
+
+
+async def test_a_full_scratch_directory_retries_the_job_later(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil as real_shutil
+
+    from specivo_speech.workers import media_job
+
+    store = helpers.store_of(test_settings)
+    _, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "t.wav")
+    full = real_shutil.disk_usage(tmp_path)._replace(free=1024)
+    monkeypatch.setattr(media_job.shutil, "disk_usage", lambda _path: full)
+    scratch = tmp_path / "scratch"
+    store.scratch_dir = scratch
+    assert _worker(store, ("media",)).round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, job.pool, job.attempts, job.error["retryable"]) == ("queued", "media", 1, True)
+    assert list(scratch.iterdir()) == [], "nothing copied in"
+
+
+def test_every_heartbeat_marks_the_scratch_directory_alive(test_settings, tmp_path: Path) -> None:
+    import os
+
+    store = helpers.store_of(test_settings)
+    store.scratch_dir = tmp_path / "worker"
+    store.scratch_dir.mkdir()
+    os.utime(store.scratch_dir, (1, 1))
+    worker = _worker(store, ("media",))
+    worker.last_beat = 0
+    worker.idle()
+    assert store.scratch_dir.stat().st_mtime > 1
+    os.utime(store.scratch_dir, (1, 1))
+    worker._touch_scratch()
+    assert store.scratch_dir.stat().st_mtime > 1
+
+
+def test_the_job_heartbeat_calls_its_hook(north: Tenant) -> None:
+    from specivo_speech.queue import claims
+
+    with begin() as conn:
+        file = files.create(
+            conn, north.context, files.NewFile(id=new_id(), blob_key=f"t/{north.id}/x", size=1, sha256="0" * 64)
+        )
+    job_id = _queued_job(north, file.id)
+    helpers.claim(pools=("media",))
+    calls: list[int] = []
+    config = QueueConfig(pools=("media",), heartbeat_secs=30, lease_secs=60)
+
+    def broken() -> None:
+        calls.append(1)
+        raise OSError("disk gone")
+
+    beat = claims.Heartbeat(north.context, job_id, helpers.WORKER, config, on_beat=broken)
+    assert beat.beat() and calls == [1]  # its error is logged, the beat goes on
