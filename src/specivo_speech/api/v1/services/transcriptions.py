@@ -1,5 +1,9 @@
 """``POST /v1/transcriptions``: check the request as it will run, then queue the job.
 
+The job starts in the ``media`` pool, which prepares the recognition audio and hands
+it over to the ``inference`` pool; when the file already has recognition audio (an
+earlier transcription made it), it starts in the ``inference`` pool.
+
 Every default is filled in here (the tenant's language, the deployment's default
 model) and stored in the job's request; the worker reads no settings. Whatever can be
 refused is refused now with 422: a model that is not enabled, a language the model
@@ -54,6 +58,9 @@ from specivo_speech.store.repos.idempotency import Created
 from specivo_speech.store.rows import JobRow, TenantRow
 
 OPERATION = "transcriptions.create"
+# A job is queued in the media pool (prepare) or, with recognition audio ready, the inference pool.
+MEDIA_POOL = "media"
+INFERENCE_POOL = "inference"
 FORM_PARTS = ("filename", "options")
 OPTIONS = TypeAdapter(TranscriptionOptions)
 ACCEPTED = (forms.JSON, forms.MULTIPART)
@@ -142,6 +149,8 @@ class _Submit:
     def __call__(self, conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> JobRow:
         own = tenants.get_own(conn, tenant)
         job_plan = plan(self.options, self.settings, own)
+        # The media pool prepares the recognition audio first, unless it exists.
+        prepared = files.recognition_copy(conn, tenant, file_id) is not None
         job = jobs.create(
             conn,
             tenant,
@@ -150,6 +159,7 @@ class _Submit:
                 request=job_plan.request,
                 input_file_id=file_id,
                 key_id=self.key_id,
+                pool=INFERENCE_POOL if prepared else MEDIA_POOL,
                 priority=self.options.priority,
                 primary_model_id=job_plan.model_id,
                 max_attempts=self.settings.max_file_retries + 1,

@@ -19,7 +19,6 @@ from __future__ import annotations
 import bisect
 import logging
 import re
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -269,34 +268,26 @@ def words_to_sentences(words: list[_W] | None, raw_words: list[_W] | None = None
 # ---------------------------------------------------------------------------
 
 
-def _to_wav(src: Path, dst: Path) -> None:
-    """Decode any ffmpeg-readable input to 16 kHz mono 16-bit WAV."""
-    cmd = [
-        "ffmpeg",
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        str(src),
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        str(SAMPLE_RATE),
-        "-c:a",
-        "pcm_s16le",
-        str(dst),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode > 0:
-        # ffmpeg ran and refused the input: another attempt gives the same answer.
-        from specivo_speech.core.errors import UnsupportedInput
+# Frames per block while the recognition audio is copied into a WAV.
+_BLOCK_FRAMES = 1 << 20
 
-        raise UnsupportedInput(f"ffmpeg could not decode {src.name}: {proc.stderr.strip()[-500:]}")
-    if proc.returncode < 0:
-        # killed by a signal (for example the OOM killer): worth another attempt
-        raise RuntimeError(f"ffmpeg was stopped by signal {-proc.returncode} on {src.name}")
+
+def _to_wav(src: Path, dst: Path) -> None:
+    """Copy the recognition audio (16 kHz mono, prepared by the media worker) into a
+    16-bit WAV for the package. No ffmpeg: an inference worker never starts one."""
+    import soundfile
+
+    from specivo_speech.core.errors import UnsupportedInput
+
+    try:
+        with soundfile.SoundFile(str(src)) as audio:
+            if audio.samplerate != SAMPLE_RATE or audio.channels != 1:
+                raise UnsupportedInput("the input is not 16 kHz mono recognition audio")
+            with soundfile.SoundFile(str(dst), "w", SAMPLE_RATE, 1, subtype="PCM_16", format="WAV") as out:
+                for block in audio.blocks(blocksize=_BLOCK_FRAMES, dtype="int16"):
+                    out.write(block)
+    except soundfile.LibsndfileError as exc:
+        raise UnsupportedInput("the recognition audio could not be read") from exc
 
 
 def _wav_duration(path: Path) -> float:

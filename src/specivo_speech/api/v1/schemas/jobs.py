@@ -40,7 +40,20 @@ class JobStatus(StrEnum):
 
 
 # What a client sees of a failed job (queue.failures, queue.recovery).
-JOB_ERROR_CODES = ("source_missing", "unsupported_input", "invalid_request", "transcription_failed", "worker_crashed")
+JOB_ERROR_CODES = (
+    "source_missing",
+    "unsupported_input",
+    "format_not_allowed",
+    "no_audio_stream",
+    "too_many_streams",
+    "duration_too_long",
+    "file_too_large",
+    "media_limit_exceeded",
+    "media_check_failed",
+    "invalid_request",
+    "transcription_failed",
+    "worker_crashed",
+)
 # A job's history (store job_events kinds).
 EVENT_KINDS = (
     "created",
@@ -55,7 +68,7 @@ EVENT_KINDS = (
     "cancel_requested",
     "cancelled",
 )
-STAGES = ("transcribing",)
+STAGES = ("preparing", "transcribing")
 WARNING_CODES = ("word_timings_unavailable", "diarization_unavailable")
 
 

@@ -1,5 +1,11 @@
 """Worker loop of the batch daemon: claim, process, record, one job at a time.
 
+What a claimed job runs depends on the pool it was claimed from: ``media`` runs the
+``prepare`` stage (``workers.media_job``: ffmpeg, no model), any other pool the
+recognition (``workers.transcribe_job``: the model, no ffmpeg). A stage that ends with
+the job handed over to another pool (``HandedOver``) is neither a success nor a failure
+of the job here.
+
 Every database step is its own short transaction on the shared engine (no transaction
 stays open while a model loads or transcribes). The job runs in a thread of its own
 (``workers.supervisor``) while the loop watches its lease and the shutdown flag:
@@ -30,13 +36,17 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from specivo_speech.blob.base import BlobStore
+from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.queue import claims, failures
 from specivo_speech.queue.claims import CANCELLED, LEASE_LOST
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.wakeup import PollingWaiter, Waiter
 from specivo_speech.store.engine import db_unreachable
 from specivo_speech.store.rows import JobRow
+from specivo_speech.workers import media_job, transcribe_job
+from specivo_speech.workers.steps import HandedOver, LostClaim
 from specivo_speech.workers.supervisor import (
     Ending,
     Grace,
@@ -45,7 +55,6 @@ from specivo_speech.workers.supervisor import (
     StopSignal,
     supervise,
 )
-from specivo_speech.workers.transcribe_job import LostClaim, process
 
 log = logging.getLogger("daemon.worker")
 
@@ -59,6 +68,7 @@ class Worker:
     blobs: BlobStore
     config: QueueConfig = field(default_factory=QueueConfig)
     waiter: Waiter = field(default_factory=PollingWaiter)
+    media_policy: MediaPolicy = field(default_factory=MediaPolicy)
     idle_unload_secs: float = 0
     reconnect_delay: float = 2.0
     # A failure that could not be written yet: (job, error).
@@ -119,7 +129,7 @@ class Worker:
     def work_on(self, job: JobRow, shutdown: threading.Event | None = None) -> None:
         log.info("Processing job %s (tenant %s, pool %s)", job.id, job.tenant_id, job.pool)
         shutdown = shutdown or threading.Event()
-        thread = JobThread(lambda stop: process(job, self.manager, self.worker_id, self.blobs, stop), f"job-{job.id}")
+        thread = JobThread(lambda stop: self._process(job, stop), f"job-{job.id}")
         grace = Grace(self.config.shutdown_grace_secs, self.config.finish_grace_secs)
         with claims.Heartbeat(TenantContext(job.tenant_id), job.id, self.worker_id, self.config) as beat:
             thread.start()
@@ -134,15 +144,27 @@ class Worker:
         finally:
             self._back_to_idle()
 
+    def _process(self, job: JobRow, stop: StopSignal) -> None:
+        if job.pool == media_job.MEDIA_POOL:
+            media_job.process(job, self.worker_id, self.blobs, self.media_policy, stop)
+        else:
+            transcribe_job.process(job, self.manager, self.worker_id, self.blobs, stop)
+
     def _conclude(self, job: JobRow, error: BaseException | None, stop: StopSignal) -> None:
         if error is None:
             return
-        if isinstance(error, LostClaim) or stop.reason == LEASE_LOST:
+        if isinstance(error, HandedOver):
+            log.info("Job %s handed over to pool %s", job.id, error.pool)
+        elif isinstance(error, LostClaim) or stop.reason == LEASE_LOST:
             log.warning("Job %s is no longer ours (lease lost, handed on or deleted); its result is dropped", job.id)
         elif isinstance(error, StopRequested) and stop.reason == CANCELLED:
             self._end_cancelled(job)
         elif isinstance(error, StopRequested):
             self._hand_back(job)
+        elif isinstance(error, MediaRefused):
+            # A refused upload is the file's fault, not the service's: no traceback.
+            log.info("Job %s refused its input: %s", job.id, error)
+            self._record_or_keep(job, error)
         else:
             # The full text stays in this log; the job records a code and a fixed message.
             log.error("Job %s failed: %s", job.id, error, exc_info=error)
@@ -203,12 +225,14 @@ class Worker:
             log.warning("Could not reset the worker state: %s", exc)
 
     def _models(self) -> list[str]:
+        if self.manager is None:
+            return []
         current = self.manager.current_id()
         return [current] if current else []
 
     def _maybe_unload(self) -> None:
         """Release the resident model after ``idle_unload_secs`` without work (0: never)."""
-        if self.idle_unload_secs <= 0 or self.manager.current_id() is None:
+        if self.manager is None or self.idle_unload_secs <= 0 or self.manager.current_id() is None:
             return
         idle_for = time.monotonic() - self.last_work
         if idle_for < self.idle_unload_secs:

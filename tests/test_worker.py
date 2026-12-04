@@ -28,6 +28,7 @@ from specivo_speech.store.tables import workers as workers_table
 from specivo_speech.transcript.v1 import Transcript
 from specivo_speech.workers import transcribe_job
 from specivo_speech.workers.daemon import Worker
+from tests import helpers
 from tests.conftest import Tenant
 
 
@@ -82,13 +83,6 @@ class FakeManager:
         self.released += 1
 
 
-@pytest.fixture(autouse=True)
-def _no_ffprobe(monkeypatch: pytest.MonkeyPatch) -> None:
-    from specivo_speech.media import probe
-
-    monkeypatch.setattr(probe, "duration_seconds", lambda path: 1.5)
-
-
 @pytest.fixture
 def blobs(tmp_path: Path) -> BlobStore:
     return LocalBlobStore(tmp_path / "blobs")
@@ -130,6 +124,8 @@ def _submit(tenant: Tenant, blobs: BlobStore, request: dict | None = None, max_a
     req = _request()
     with begin() as conn:
         files.create(conn, tenant.context, files.NewFile(id=file_id, blob_key=key, size=12, sha256="0" * 64))
+    helpers.add_recognition_copy(blobs, tenant.context, file_id)
+    with begin() as conn:
         job = jobs.create(
             conn,
             tenant.context,
@@ -190,7 +186,7 @@ def test_the_source_stays_when_retention_says_keep(north: Tenant, blobs: BlobSto
     job_id = _submit(north, blobs, _request(retention="keep"))
     _worker(blobs).round(threading.Event())
     assert _job(north, job_id).status == "succeeded"
-    assert len(_keys(blobs, "files")) == 1
+    assert len(_keys(blobs, "files")) == 2  # the source and its recognition audio
 
 
 def test_a_failure_is_retried_later(north: Tenant, blobs: BlobStore) -> None:
@@ -822,7 +818,7 @@ def test_a_cancel_stops_a_running_job_at_its_next_safe_point(north: Tenant, blob
     assert _kinds(north, job_id)[-1] == "cancelled"
     assert [e["type"] for e in _table(outbox_events)] == ["job.cancelled"]
     assert _table(transcripts) == []
-    assert len(_keys(blobs, "files")) == 1  # the input file is kept
+    assert len(_keys(blobs, "files")) == 2  # the input file and its recognition audio are kept
 
 
 def test_a_cancel_that_comes_while_the_result_is_stored_lets_the_job_succeed(

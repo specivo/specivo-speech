@@ -12,6 +12,9 @@ A worker that is told to stop hands its job back (``hand_back``): ``queued`` aga
 once, no attempt spent; ``cancelled`` instead when a cancel was requested. A beat also
 reports a requested cancel (``cancel_requested``): the worker then stops the job at its
 next safe point and ends it with ``end_cancelled``.
+
+A job whose next stage runs in another pool is handed over (``hand_over``): queued in
+that pool, in the transaction that records the finished stage.
 """
 
 from __future__ import annotations
@@ -20,6 +23,8 @@ import logging
 import threading
 import time
 import uuid
+
+from sqlalchemy import Connection
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
@@ -68,6 +73,20 @@ def hand_back(job: JobRow, worker_id: uuid.UUID) -> bool:
     if outcome is not None:
         log.info("Job %s handed back (now %s)", job.id, outcome.status)
     return outcome is not None
+
+
+def hand_over(job: JobRow, worker_id: uuid.UUID, pool: str, conn: Connection) -> bool:
+    """Queue ``job`` in ``pool`` for its next stage, inside the caller's transaction (the
+    one that records the stage's output); False when the job is no longer ours. A job
+    whose cancel was requested ends ``cancelled`` instead."""
+    tenant = TenantContext(job.tenant_id)
+    outcome = jobs.hand_over(conn, tenant, job.id, worker_id=worker_id, pool=pool)
+    if outcome is None:
+        return False
+    job_events.add(conn, tenant, job.id, "handed_over", {"worker_id": str(worker_id), "pool": pool})
+    if outcome.status == "cancelled":
+        job_cancelled(conn, tenant, job.id, "hand_over")
+    return True
 
 
 def end_cancelled(job: JobRow, worker_id: uuid.UUID) -> bool:

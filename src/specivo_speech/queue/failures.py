@@ -1,9 +1,10 @@
 """Failed jobs: what the client sees, retry or not, and the final ``job.failed`` event.
 
-Permanent errors (unreadable or missing media, an unsupported model combination) fail
-the job at once. Anything else is transient: the job goes back to the queue after a
-backoff with jitter, until ``max_attempts``. A job that fails for good gets a
-``job.failed`` outbox event in the same transaction.
+Permanent errors (unreadable or missing media, a file the media worker refuses with its
+own code, an unsupported model combination) fail the job at once. Anything else is
+transient: the job goes back to the queue after a backoff with jitter, until
+``max_attempts``. A job that fails for good gets a ``job.failed`` outbox event in the
+same transaction.
 """
 
 from __future__ import annotations
@@ -58,6 +59,10 @@ def _known_failures() -> list[tuple[type[BaseException], str, str]]:
 
 def client_error(exc: BaseException) -> dict[str, object]:
     """The error recorded on a failed job: ``code``, ``message`` and ``retryable``."""
+    from specivo_speech.core.errors import MEDIA_REFUSALS, MediaRefused
+
+    if isinstance(exc, MediaRefused):
+        return {"code": exc.code, "message": MEDIA_REFUSALS[exc.code], "retryable": False}
     found = [(code, message) for cls, code, message in _known_failures() if isinstance(exc, cls)]
     code, message = found[0] if found else GENERIC_FAILURE
     return {"code": code, "message": message, "retryable": is_retryable(exc)}

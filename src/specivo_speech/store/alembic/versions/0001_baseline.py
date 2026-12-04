@@ -134,7 +134,7 @@ def _upgrade_files() -> None:
             name=op.f("fk_files_tenant_id_derived_from_id_files"),
         ),
         sa.CheckConstraint("status IN ('pending', 'ready', 'failed', 'deleted')", name=op.f("ck_files_status")),
-        sa.CheckConstraint("role IN ('source', 'converted', 'edited')", name=op.f("ck_files_role")),
+        sa.CheckConstraint("role IN ('source', 'recognition', 'converted', 'edited')", name=op.f("ck_files_role")),
         sa.CheckConstraint("status <> 'ready' OR blob_key IS NOT NULL", name=op.f("ck_files_ready_has_blob")),
         sa.CheckConstraint("(status = 'deleted') = (deleted_at IS NOT NULL)", name=op.f("ck_files_deleted_at")),
         sa.CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name=op.f("ck_files_client_ref_length")),

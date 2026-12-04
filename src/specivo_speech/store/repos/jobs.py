@@ -7,7 +7,9 @@ back to ``queued``:
 - a transient failure: ``attempts + 1``, ``run_after`` set to a backoff;
 - a hand-back (the worker is stopping): ``handbacks + 1``, nothing else spent;
 - an expired lease (the worker died): ``lease_losses + 1``; at the poison limit the
-  job fails instead.
+  job fails instead;
+- a hand-over: the worker finished a stage whose successor runs in another pool
+  (``pool`` changes; nothing is counted).
 
 A cancel of a ``queued`` job ends it at once. A ``running`` job gets
 ``cancel_requested``: its worker stops at the next safe point and ends it
@@ -408,6 +410,27 @@ def hand_back(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, wor
         update(jobs)
         .where(*_mine(tenant, job_id, worker_id))
         .values(stage=None, handbacks=jobs.c.handbacks + 1, updated_at=utcnow(), **_RELEASED, **_REQUEUE_OR_CANCEL)
+        .returning(jobs.c.status, jobs.c.pool)
+    )
+    row = conn.execute(stmt).first()
+    if row is None:
+        return None
+    if row.status == "queued":
+        wake(conn, row.pool)
+    return HandBack(status=row.status, pool=row.pool)
+
+
+@tenant_scoped
+def hand_over(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID, pool: str
+) -> HandBack | None:
+    """The worker finished its stage; the next one belongs to ``pool``: the job is
+    ``queued`` there at once (``cancelled`` instead when a cancel was requested).
+    Nothing is counted: no attempt, no hand-back. None when the job is no longer ours."""
+    stmt = (
+        update(jobs)
+        .where(*_mine(tenant, job_id, worker_id))
+        .values(pool=pool, stage=None, updated_at=utcnow(), **_RELEASED, **_REQUEUE_OR_CANCEL)
         .returning(jobs.c.status, jobs.c.pool)
     )
     row = conn.execute(stmt).first()

@@ -27,7 +27,9 @@ FACTS = {
 }
 
 
-def claim(worker_id: uuid.UUID = WORKER, lease_secs: float = 300, pools: tuple[str, ...] = ("inference",)) -> JobRow:
+def claim(
+    worker_id: uuid.UUID = WORKER, lease_secs: float = 300, pools: tuple[str, ...] = ("inference", "media")
+) -> JobRow:
     with begin() as conn:
         job = jobs.claim_next(conn, pools=pools, worker_id=worker_id, lease_secs=lease_secs)
     assert job is not None, "nothing to claim"
@@ -54,6 +56,40 @@ RAW: dict[str, Any] = {
     "model_name": "large-v3",
     "duration_secs": 12.5,
 }
+
+
+def add_recognition_copy(
+    store: BlobStore, tenant: TenantContext, file_id: uuid.UUID, content: bytes = b"spoken words"
+) -> uuid.UUID:
+    """A ``recognition`` copy of the file, as the media worker would leave it (with a
+    probe of 1.5 s), so a job of the file goes straight to recognition."""
+    from specivo_speech.blob import keys as blob_keys
+    from specivo_speech.store.repos import files
+
+    copy_id = new_id()
+    key = blob_keys.file_content(tenant, copy_id)
+    stored = store.for_tenant(tenant).put_bytes(key, content)
+    with begin(tenant) as conn:
+        files.create_derived(
+            conn,
+            tenant,
+            files.NewDerivedFile(
+                id=copy_id,
+                derived_from_id=file_id,
+                role="recognition",
+                blob_key=key,
+                size=stored.size,
+                sha256=stored.sha256,
+                media={
+                    "container": "flac",
+                    "duration_ms": 1500,
+                    "stream_count": 1,
+                    "has_video": False,
+                    "audio_streams": [],
+                },
+            ),
+        )
+    return copy_id
 
 
 def document(job: JobRow, raw: dict[str, Any] | None = None, **run: Any) -> dict[str, Any]:
@@ -106,3 +142,14 @@ def store_of(settings: Any) -> BlobStore:
 
 def other_id() -> uuid.UUID:
     return new_id()
+
+
+def move_to_pool(tenant: Any, job_id: uuid.UUID, pool: str) -> None:
+    """Put a queued job into another pool (a state the workers reach in a race)."""
+    from sqlalchemy import update
+
+    from specivo_speech.store import guard
+    from specivo_speech.store.tables import jobs as jobs_table
+
+    with guard.unguarded(), begin() as conn:
+        conn.execute(update(jobs_table).where(jobs_table.c.id == job_id).values(pool=pool))

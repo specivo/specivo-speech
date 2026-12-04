@@ -218,28 +218,30 @@ async def _stream(blobs: TenantBlobs, key: str) -> AsyncIterator[bytes]:
 # -- delete ------------------------------------------------------------------------
 
 
-def _delete(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> str | None:
-    """Mark the file deleted; the blob key to remove (None when nothing is left to remove)."""
+def _delete(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> list[str]:
+    """Mark the file and its copies of the same audio (the recognition audio) deleted;
+    the blob keys to remove."""
     # FOR UPDATE: waits for a job being created from the file (it holds FOR SHARE), so the
     # job check below sees that job.
     row = files.get(conn, tenant, file_id, lock="update")
     if row is None:
         raise not_found("file")
     if row.status == FileStatus.DELETED:
-        return None
+        return []
     if jobs.reads_file(conn, tenant, file_id):
         raise ApiError(409, ErrorCode.FILE_IN_USE, "A queued or running job reads this file; cancel it first.")
     files.mark_deleted(conn, tenant, file_id)
-    return row.blob_key
+    copies = files.delete_copies(conn, tenant, file_id)
+    return [key for key in (row.blob_key, *copies) if key]
 
 
 async def delete(tenant: TenantContext, file_id: uuid.UUID, store: BlobStore) -> None:
     async with abegin(tenant) as conn:
-        key = await conn.run_sync(_delete, tenant, file_id)
-    if not key:
-        return
-    try:
-        await blob_io(store.for_tenant(tenant).delete, key)
-    except Exception as exc:
-        # The row says deleted already; a blob left behind is an orphan for the sweep.
-        log.warning("Could not remove the content of file %s: %s", file_id, str(exc).strip()[:200])
+        keys = await conn.run_sync(_delete, tenant, file_id)
+    blobs = store.for_tenant(tenant)
+    for key in keys:
+        try:
+            await blob_io(blobs.delete, key)
+        except Exception as exc:
+            # The row says deleted already; a blob left behind is an orphan for the sweep.
+            log.warning("Could not remove the content of file %s: %s", file_id, str(exc).strip()[:200])

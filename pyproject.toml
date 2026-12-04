@@ -307,6 +307,23 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "media (the ffmpeg runner) imports only core"
+type = "forbidden"
+source_modules = ["specivo_speech.media"]
+forbidden_modules = [
+    "specivo_speech.api",
+    "specivo_speech.blob",
+    "specivo_speech.store",
+    "specivo_speech.queue",
+    "specivo_speech.registry",
+    "specivo_speech.engines",
+    "specivo_speech.transcript",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+]
+
+[[tool.importlinter.contracts]]
 name = "core imports nothing else of the package"
 type = "forbidden"
 source_modules = ["specivo_speech.core"]

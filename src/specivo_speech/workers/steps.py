@@ -1,0 +1,54 @@
+"""Steps every kind of job shares: its input file, its stage, its outcomes."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from typing import Any
+
+from sqlalchemy import Connection
+
+from specivo_speech.blob.base import TenantBlobs
+from specivo_speech.core.errors import SourceMissing
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.engine import begin
+from specivo_speech.store.repos import files, job_events, jobs
+from specivo_speech.store.rows import FileRow, JobRow
+
+log = logging.getLogger("daemon.job")
+
+
+class LostClaim(Exception):
+    """The job is no longer this worker's: handed to another worker, or deleted."""
+
+
+class HandedOver(Exception):  # noqa: N818 (an outcome, not an error)
+    """The job's stage is done and the job waits in another pool for its next one."""
+
+    def __init__(self, pool: str) -> None:
+        super().__init__(pool)
+        self.pool = pool
+
+
+def input_file(conn: Connection, tenant: TenantContext, job: JobRow) -> FileRow:
+    """The job's input, when its content is still there; ``SourceMissing`` otherwise."""
+    file = files.get(conn, tenant, job.input_file_id) if job.input_file_id else None
+    if file is None or file.status != "ready" or not file.blob_key:
+        raise SourceMissing("the job's input file is gone")
+    return file
+
+
+def set_stage(tenant: TenantContext, job: JobRow, worker_id: uuid.UUID, stage: str, data: dict[str, Any]) -> None:
+    """Record the stage the job enters (and its event); ``LostClaim`` when not ours."""
+    with begin(tenant) as conn:
+        if not jobs.set_stage(conn, tenant, job.id, worker_id=worker_id, stage=stage):
+            raise LostClaim(str(job.id))
+        job_events.add(conn, tenant, job.id, stage, data)
+
+
+def remove_quietly(blobs: TenantBlobs, key: str) -> None:
+    """Best effort: a blob left behind is an orphan the blob sweep removes."""
+    try:
+        blobs.delete(key)
+    except Exception as exc:
+        log.warning("Could not remove blob of tenant %s: %s", blobs.tenant.tenant_id, str(exc).strip()[:200])

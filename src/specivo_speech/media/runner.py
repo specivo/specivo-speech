@@ -1,0 +1,380 @@
+"""The one place that starts ffmpeg and ffprobe: ``run_media_tool``.
+
+Every uploaded file is untrusted, and demuxers and decoders are the largest attack
+surface of the service. A test fails when any other module of the package starts a
+process (``tests/test_media_runner.py``). Rules:
+
+- **No shell.** An argument list is passed to ``exec``. Templates are fixed in code;
+  request values reach them only as validated numbers.
+- **Paths:** the input and the output are the placeholders ``INPUT`` and ``OUTPUT``,
+  filled in here with files inside the run's working directory (the job's scratch
+  directory), checked after resolving links. No other argument may be an absolute path.
+  ``-y`` (overwrite) is added only for an output inside that directory. In memory,
+  ``PIPE_IN`` and ``PIPE_OUT`` read standard input and write standard output.
+- **Input guard:** the protocol, container and decoder lists (``formats.InputGuard``)
+  go right before ``-i``; a template without exactly one ``-i`` is refused.
+- **Flags:** ``-nostdin`` (files), ``-hide_banner``, ``-nostats``, ``-loglevel error``.
+- **Limits:** wall clock (the process group is killed), CPU time (``RLIMIT_CPU``),
+  address space (``RLIMIT_AS``, Linux; macOS ignores it), output file size
+  (``RLIMIT_FSIZE``, and a cap on standard output), no core dumps; standard error is
+  kept up to ``stderr_bytes`` and the rest discarded. The limits are set by a small
+  launcher (``python -I -S -c``) that then ``exec``s the tool, because setting them in
+  the child of a threaded process (``preexec_fn``) can deadlock. On Linux the launcher
+  also asks for SIGKILL when the spawning thread dies (``PR_SET_PDEATHSIG``).
+- **Stop:** ``stop()`` is polled while the tool runs: a lost lease, a cancel or a
+  shutdown kills the process group (``ToolStopped``). ``kill_all()`` kills every tool
+  still running (the daemon calls it before it exits).
+- **Environment:** only ``PATH`` (the tool's directory), ``TMPDIR`` (the working
+  directory) and ``LC_ALL=C``; the working directory is the run's directory.
+"""
+
+from __future__ import annotations
+
+import enum
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO
+
+from specivo_speech.media.formats import InputGuard
+
+log = logging.getLogger("media.runner")
+
+_TICK_SECS = 0.05
+_STREAM_CHUNK = 64 * 1024
+
+
+class Tool(enum.StrEnum):
+    FFMPEG = "ffmpeg"
+    FFPROBE = "ffprobe"
+
+
+class _Slot(enum.Enum):
+    INPUT = "input"
+    OUTPUT = "output"
+    PIPE_IN = "pipe:0"
+    PIPE_OUT = "pipe:1"
+
+
+INPUT = _Slot.INPUT
+OUTPUT = _Slot.OUTPUT
+PIPE_IN = _Slot.PIPE_IN
+PIPE_OUT = _Slot.PIPE_OUT
+
+Arg = str | _Slot
+
+
+@dataclass(frozen=True)
+class ToolLimits:
+    wall_secs: float
+    cpu_secs: int
+    # 0: no address-space limit (the container's memory limit applies).
+    memory_bytes: int
+    # The largest output file, and the most a tool may write to standard output.
+    output_bytes: int
+    stderr_bytes: int = 16 * 1024
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    returncode: int
+    stdout: bytes
+    # The beginning of standard error. It can quote the file's metadata: log it at
+    # debug level only, never show it to a client.
+    stderr: str
+    seconds: float
+
+
+class ToolFailed(Exception):
+    """The tool did not finish cleanly. ``reason``: ``exit`` (it refused the input),
+    ``timeout``, ``cpu``, ``output`` (a size limit), or ``signal`` (killed otherwise,
+    e.g. by the kernel's out-of-memory killer: worth another attempt)."""
+
+    def __init__(self, reason: str, result: ToolResult) -> None:
+        super().__init__(f"{reason} (exit {result.returncode})")
+        self.reason = reason
+        self.result = result
+
+
+class ToolStopped(Exception):
+    """The run was stopped from outside (lease lost, cancel, shutdown)."""
+
+
+class UnsafeInvocation(ValueError):
+    """A template or a path that breaks the runner's rules (a bug, never input)."""
+
+
+# Sets the limits in a fresh, single-threaded interpreter and replaces itself with the
+# tool: argv = [address space, cpu seconds, file size, program, *args]; -1 leaves one alone.
+_LAUNCHER = """\
+import os, resource as r, sys
+a = sys.argv
+if sys.platform.startswith("linux"):
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(1, 9)
+    except Exception:
+        pass
+cpu = int(a[2])
+for res, soft, hard in ((r.RLIMIT_AS, int(a[1]), int(a[1])), (r.RLIMIT_CPU, cpu, cpu + 1 if cpu >= 0 else -1),
+                        (r.RLIMIT_FSIZE, int(a[3]), int(a[3])), (r.RLIMIT_CORE, 0, 0)):
+    if soft >= 0:
+        try:
+            r.setrlimit(res, (soft, hard))
+        except (ValueError, OSError):
+            pass
+os.execv(a[4], a[4:])
+"""
+
+_running: set[subprocess.Popen] = set()
+_running_lock = threading.Lock()
+
+
+def kill_all() -> int:
+    """Kill every tool still running (process groups); returns how many."""
+    with _running_lock:
+        procs = list(_running)
+    for proc in procs:
+        _kill(proc)
+    return len(procs)
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _inside(workdir: Path, candidate: Path, *, must_exist: bool) -> Path:
+    resolved = candidate.resolve()
+    if resolved.parent != workdir and workdir not in resolved.parents:
+        raise UnsafeInvocation("a tool path outside the working directory")
+    if must_exist and (candidate.is_symlink() or not resolved.is_file()):
+        raise UnsafeInvocation("the tool input is not a regular file")
+    if not must_exist and resolved.exists() and (candidate.is_symlink() or not resolved.is_file()):
+        raise UnsafeInvocation("the tool output is not a regular file")
+    return resolved
+
+
+@dataclass(frozen=True)
+class _Paths:
+    workdir: Path
+    input_path: Path | None
+    output_path: Path | None
+
+
+def _fill(args: Sequence[Arg], paths: _Paths, guard: InputGuard) -> list[str]:
+    """The argument list with the guard before ``-i`` and the slots filled in."""
+    if sum(1 for a in args if a == "-i") != 1:
+        raise UnsafeInvocation("a tool template needs exactly one -i")
+    out: list[str] = []
+    for arg in args:
+        if arg == "-i":
+            out += guard.options()
+        if isinstance(arg, _Slot):
+            out.append(_slot(arg, paths))
+            continue
+        if arg.startswith("/") or "://" in arg:
+            raise UnsafeInvocation("paths and URLs enter a template only as INPUT or OUTPUT")
+        out.append(arg)
+    return out
+
+
+def _slot(slot: _Slot, paths: _Paths) -> str:
+    if slot is INPUT:
+        if paths.input_path is None:
+            raise UnsafeInvocation("INPUT without an input path")
+        return str(_inside(paths.workdir, paths.input_path, must_exist=True))
+    if slot is OUTPUT:
+        if paths.output_path is None:
+            raise UnsafeInvocation("OUTPUT without an output path")
+        return str(_inside(paths.workdir, paths.output_path, must_exist=False))
+    return slot.value
+
+
+def _common_flags(program: Tool, args: Sequence[Arg]) -> list[str]:
+    flags = ["-hide_banner", "-loglevel", "error"]
+    if program is Tool.FFMPEG:
+        flags += ["-nostats"]
+        if PIPE_IN not in args:
+            flags.insert(0, "-nostdin")
+        if OUTPUT in args:
+            flags.append("-y")  # the output is a file of our own in the working directory
+    return flags
+
+
+def _executable(program: Tool) -> str:
+    found = shutil.which(program.value)
+    if found is None:
+        raise FileNotFoundError(f"{program.value} is not installed")
+    return found
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """What runs: the tool, its template, the input guard, and the limits."""
+
+    program: Tool
+    args: Sequence[Arg]
+    guard: InputGuard
+    limits: ToolLimits
+
+
+@dataclass(frozen=True)
+class ToolIO:
+    """Where it runs and what it reads and writes: files inside ``workdir`` for
+    ``INPUT`` and ``OUTPUT``, or bytes on standard input for ``PIPE_IN``."""
+
+    workdir: Path
+    input_path: Path | None = None
+    output_path: Path | None = None
+    stdin: bytes | None = None
+
+
+def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None = None) -> ToolResult:
+    """Run ``call`` under the rules of the module docstring.
+
+    Returns the result of a clean exit (code 0); raises ``ToolFailed`` otherwise,
+    ``ToolStopped`` when ``stop()`` turned true, ``UnsafeInvocation`` for a template or
+    path that breaks the rules.
+    """
+    if not isinstance(call.program, Tool):
+        raise UnsafeInvocation("only ffmpeg and ffprobe are run")
+    base = io.workdir.resolve()
+    if not base.is_dir():
+        raise UnsafeInvocation("the working directory does not exist")
+    if (io.stdin is None) == (PIPE_IN in call.args):
+        raise UnsafeInvocation("standard input is given exactly when the template reads PIPE_IN")
+    paths = _Paths(base, io.input_path, io.output_path)
+    argv = [_executable(call.program), *_common_flags(call.program, call.args), *_fill(call.args, paths, call.guard)]
+    return _Run(argv, base, call.limits, io.stdin, stop or (lambda: False)).run()
+
+
+class _Run:
+    """One process: its pipes, its watch loop and its result."""
+
+    def __init__(
+        self, argv: list[str], workdir: Path, limits: ToolLimits, stdin: bytes | None, stop: Callable[[], bool]
+    ) -> None:
+        self.argv, self.workdir, self.limits, self.stdin, self.stop = argv, workdir, limits, stdin, stop
+        self.stdout = bytearray()
+        self.stderr = bytearray()
+        self.output_exceeded = threading.Event()
+
+    def _launcher(self) -> list[str]:
+        memory = self.limits.memory_bytes if self.limits.memory_bytes > 0 else -1
+        size = max(self.limits.output_bytes, 1)
+        return [sys.executable, "-I", "-S", "-c", _LAUNCHER, str(memory), str(self.limits.cpu_secs), str(size)]
+
+    def run(self) -> ToolResult:
+        env = {"PATH": os.path.dirname(self.argv[0]), "TMPDIR": str(self.workdir), "LC_ALL": "C"}
+        started = time.monotonic()
+        proc = subprocess.Popen(
+            [*self._launcher(), *self.argv],
+            stdin=subprocess.PIPE if self.stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=self.workdir,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        with _running_lock:
+            _running.add(proc)
+        threads = self._pumps(proc)
+        try:
+            reason = self._watch(proc, started)
+            if reason is None and self.output_exceeded.is_set():
+                reason = "output"  # it exited on the closed pipe before the watch saw the flag
+        finally:
+            _kill(proc)  # the group: nothing of it outlives the run
+            proc.wait()
+            for thread in threads:
+                thread.join(5)
+            with _running_lock:
+                _running.discard(proc)
+        result = ToolResult(
+            returncode=proc.returncode,
+            stdout=bytes(self.stdout),
+            stderr=self.stderr.decode("utf-8", "replace"),
+            seconds=round(time.monotonic() - started, 3),
+        )
+        return self._judge(reason, result)
+
+    def _watch(self, proc: subprocess.Popen, started: float) -> str | None:
+        """Wait for the exit; the reason it was killed, or None."""
+        deadline = started + self.limits.wall_secs
+        while True:
+            try:
+                proc.wait(_TICK_SECS)
+                return None
+            except subprocess.TimeoutExpired:
+                pass
+            if self.stop():
+                return "stopped"
+            if self.output_exceeded.is_set():
+                return "output"
+            if time.monotonic() > deadline:
+                return "timeout"
+
+    def _judge(self, killed: str | None, result: ToolResult) -> ToolResult:
+        if killed == "stopped":
+            raise ToolStopped()
+        if killed is not None:
+            raise ToolFailed(killed, result)
+        code = result.returncode
+        if code == 0:
+            return result
+        if code > 0:
+            raise ToolFailed("exit", result)
+        sig = -code
+        if sig == signal.SIGXCPU:
+            raise ToolFailed("cpu", result)
+        if sig == signal.SIGXFSZ:
+            raise ToolFailed("output", result)
+        raise ToolFailed("signal", result)
+
+    def _pumps(self, proc: subprocess.Popen) -> list[threading.Thread]:
+        assert proc.stdout is not None and proc.stderr is not None
+        threads = [
+            threading.Thread(target=self._read_stdout, args=(proc.stdout,), daemon=True),
+            threading.Thread(target=self._read_stderr, args=(proc.stderr,), daemon=True),
+        ]
+        if self.stdin is not None:
+            assert proc.stdin is not None
+            threads.append(threading.Thread(target=self._write_stdin, args=(proc.stdin, self.stdin), daemon=True))
+        for thread in threads:
+            thread.start()
+        return threads
+
+    def _read_stdout(self, stream: IO[bytes]) -> None:
+        with stream:
+            while chunk := stream.read(_STREAM_CHUNK):
+                if len(self.stdout) + len(chunk) > self.limits.output_bytes:
+                    self.output_exceeded.set()
+                    return
+                self.stdout += chunk
+
+    def _read_stderr(self, stream: IO[bytes]) -> None:
+        with stream:
+            while chunk := stream.read(_STREAM_CHUNK):
+                room = self.limits.stderr_bytes - len(self.stderr)
+                if room > 0:
+                    self.stderr += chunk[:room]  # the rest is read and dropped
+
+    @staticmethod
+    def _write_stdin(stream: IO[bytes], data: bytes) -> None:
+        try:
+            with stream:
+                stream.write(data)
+        except (BrokenPipeError, ValueError, OSError):
+            pass  # the tool stopped reading: its exit status tells why

@@ -84,6 +84,11 @@ class FileRow:
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    # The probe of the content (container, streams, duration); null until probed.
+    media: dict[str, Any] | None = None
+    # The file this one was made from (the recognition audio of an upload, later
+    # conversions and edits).
+    derived_from_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)

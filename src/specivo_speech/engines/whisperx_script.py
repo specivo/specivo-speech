@@ -63,7 +63,6 @@ import json
 import os
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -202,29 +201,15 @@ def _remove_lockfile() -> None:
 
 
 def get_duration_seconds(filepath: Path) -> float:
-    """Get media duration in seconds via ffprobe."""
+    """Media duration in seconds from the file's header (libsndfile); 0.0 when it
+    cannot be read. No ffprobe: only the media worker starts the ffmpeg tools."""
     try:
-        result = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                str(filepath),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        val = result.stdout.strip()
-        if val and val != "N/A":
-            return float(val)
-    except (subprocess.TimeoutExpired, ValueError):
-        pass
-    return 0.0
+        import soundfile
+
+        info = soundfile.info(str(filepath))
+        return info.frames / float(info.samplerate)
+    except Exception:
+        return 0.0
 
 
 def format_duration(seconds: float) -> str:
@@ -249,11 +234,6 @@ def get_free_gb(path: Path) -> float:
     return usage.free / (1024**3)
 
 
-def is_video_file(filepath: Path) -> bool:
-    """Check if file is a video format requiring audio extraction."""
-    return filepath.suffix.lower() in VIDEO_EXTENSIONS
-
-
 def _temp_wav(stem: str) -> Path:
     """A new, empty temporary WAV file, created atomically. The caller removes it."""
     fd, name = tempfile.mkstemp(suffix=".wav", prefix=f"atx_{stem}_")
@@ -261,34 +241,25 @@ def _temp_wav(stem: str) -> Path:
     return Path(name)
 
 
-def extract_audio_from_video(video_path: Path, output_wav: Path) -> bool:
-    """Extract audio from video file to 16kHz mono WAV via ffmpeg."""
+def load_audio_16k(filepath: Path) -> object:
+    """16 kHz mono float32 samples of ``filepath``.
+
+    The batch daemon's input is the recognition audio the media worker prepared (FLAC,
+    16 kHz, mono), read here with libsndfile. Any other file (the standalone command on
+    a local recording) goes through WhisperX's own loader.
+    """
+    import soundfile as sf
+
     try:
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-i",
-                str(video_path),
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                str(output_wav),
-                "-y",
-                "-loglevel",
-                "error",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=600,
-            check=True,
-        )
-        return True
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        _print(f"{RED}    Audio extraction failed: {e}{NC}")
-        return False
+        info = sf.info(str(filepath))
+    except Exception:
+        info = None
+    if info is not None and info.samplerate == 16000 and info.channels == 1:
+        audio, _rate = sf.read(str(filepath), dtype="float32")
+        return audio
+    import whisperx
+
+    return whisperx.load_audio(str(filepath), sr=16000)
 
 
 def log_memory_usage() -> str:
@@ -443,25 +414,13 @@ def transcribe_file_raw(
     # --- Step 1: Load audio ---
     tmp_wav_path: Path | None = None
     try:
-        if is_video_file(filepath):
-            _print(f"{YELLOW}    [1/4] Extracting audio from video...{NC}")
-            tmp_wav_path = _temp_wav(stem)
-            if not extract_audio_from_video(filepath, tmp_wav_path):
-                raise RuntimeError("Audio extraction from video failed")
-            audio_path = tmp_wav_path
-        else:
-            audio_path = filepath
-
-        _print(f"{YELLOW}    [{'2' if is_video_file(filepath) else '1'}/4] Loading audio...{NC}")
-        audio = whisperx.load_audio(str(audio_path), sr=16000)
+        _print(f"{YELLOW}    [1/4] Loading audio...{NC}")
+        audio = load_audio_16k(filepath)
 
         # Save a temp WAV for diarization (it needs a file path)
-        if diarize_pipeline is not None and tmp_wav_path is None:
+        if diarize_pipeline is not None:
             tmp_wav_path = _temp_wav(stem)
             sf.write(str(tmp_wav_path), audio, 16000)
-        elif diarize_pipeline is not None and tmp_wav_path is not None:
-            # Video case: tmp_wav_path already exists from extraction
-            pass
 
         # --- Step 2: Transcribe ---
         step = 2
@@ -521,7 +480,7 @@ def transcribe_file_raw(
         # --- Step 4: Diarize ---
         step = 4
         if diarize_pipeline is not None:
-            wav_for_diarize = str(tmp_wav_path) if tmp_wav_path else str(audio_path)
+            wav_for_diarize = str(tmp_wav_path)
             _print(f"{YELLOW}    [{step}/4] Diarizing speakers...{NC}")
             t0 = time.monotonic()
             try:
@@ -534,7 +493,7 @@ def transcribe_file_raw(
         else:
             _print(f"{YELLOW}    [{step}/4] Diarization skipped{NC}")
 
-        duration_secs = get_duration_seconds(filepath)
+        duration_secs = len(audio) / 16000.0  # ty: ignore[invalid-argument-type]
         return {
             "result": result,
             "detected_language": effective_lang if effective_lang != "auto" else "auto",

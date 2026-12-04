@@ -169,7 +169,7 @@ files = Table(
         name="fk_files_tenant_id_derived_from_id_files",
     ),
     CheckConstraint(_in("status", ("pending", "ready", "failed", "deleted")), name="status"),
-    CheckConstraint(_in("role", ("source", "converted", "edited")), name="role"),
+    CheckConstraint(_in("role", ("source", "recognition", "converted", "edited")), name="role"),
     CheckConstraint("status <> 'ready' OR blob_key IS NOT NULL", name="ready_has_blob"),
     CheckConstraint("(status = 'deleted') = (deleted_at IS NOT NULL)", name="deleted_at"),
     CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name="client_ref_length"),

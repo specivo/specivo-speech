@@ -13,6 +13,7 @@ from specivo_speech.core.settings import (
     DaemonSettings,
     DatabaseSettings,
     EngineSettings,
+    MediaSettings,
     ProxySettings,
     QueueSettings,
     RealtimeSettings,
@@ -29,6 +30,7 @@ _ALL_CLASSES = (
     RealtimeSettings,
     EngineSettings,
     QueueSettings,
+    MediaSettings,
     DaemonSettings,
 )
 
@@ -111,7 +113,7 @@ def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     assert s.preload_model is True
     assert s.model_idle_unload_secs == 0.0
     assert s.migrate_on_start is True
-    assert (s.pools(), s.job_lease_secs, s.job_heartbeat_secs, s.job_sweep_secs) == (("inference",), 90, 30, 15)
+    assert (s.pools(), s.job_lease_secs, s.job_heartbeat_secs, s.job_sweep_secs) == (("inference", "media"), 90, 30, 15)
     assert (s.max_lease_losses, s.max_file_retries) == (3, 2)
     assert (s.retry_backoff_secs, s.retry_backoff_max_secs, s.retry_backoff_jitter) == (60, 1800, 0.2)
     assert (s.worker_shutdown_grace_secs, s.queue_listen, s.queue_poll_secs) == (30, True, 5)
@@ -476,3 +478,12 @@ def test_the_heartbeat_fits_twice_into_the_lease(clean_env: pytest.MonkeyPatch) 
 def test_queue_listen_can_be_turned_off(clean_env: pytest.MonkeyPatch) -> None:
     clean_env.setenv("QUEUE_LISTEN", "false")
     assert DaemonSettings().queue_listen is False
+
+
+def test_media_limits_have_safe_defaults_and_bounds(clean_env: pytest.MonkeyPatch) -> None:
+    s = DaemonSettings()
+    assert (s.media_max_duration_secs, s.media_max_streams, s.media_probe_timeout_secs) == (21600, 16, 30)
+    assert (s.media_tool_memory_mb, s.media_threads) == (1024, 2)
+    clean_env.setenv("MEDIA_MAX_STREAMS", "0")
+    with pytest.raises(ValueError, match="MEDIA_MAX_STREAMS"):
+        DaemonSettings()
