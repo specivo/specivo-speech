@@ -52,7 +52,7 @@ main options:
 | Field | Values | Default |
 |---|---|---|
 | `language` | `auto` or a code such as `en`, `th` | The tenant's default language, else `auto` |
-| `languages` | Candidate languages detection may answer with (added in 0.2.0) | None |
+| `language_candidates` | Candidate languages detection may answer with (added in 0.2.0) | None |
 | `code_switching` | `off`, `segments`: detect and route every chunk on its own (added in 0.2.0) | `off` |
 | `tier` | `fast`, `balanced`, `accurate` | `balanced` |
 | `models` | Pins per stage: `recognition`, `alignment`, `diarization` | None: the planner chooses |

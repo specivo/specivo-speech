@@ -12,7 +12,7 @@ Rules, in order (the models and routing design page, section 4):
 2. Pins: a pinned model that is unknown or not available is ``model_unavailable``; one
    that does not cover the language is ``unsupported_language``. Never a substitute.
 3. Language: recognisers that list the language. For ``auto`` (or a candidate list,
-   ``languages``) the language is detected first (the ``language_id`` stage): the
+   ``language_candidates``) the language is detected first (the ``language_id`` stage): the
    detector is a recogniser that detects the language (and covers every candidate),
    chosen by the rules below, and every language it may answer with is routed on its own
    by the same rules (``recognition.models``: the languages whose recogniser is another
@@ -275,7 +275,7 @@ def _unsupported(language: str, available: Available, model: str | None = None) 
 def _no_detection(request: Request, available: Available) -> PlanRefused:
     """Detection is needed and nothing installed detects. A plain ``auto`` keeps the
     answer it had before detection options existed (``unsupported_language``, with
-    ``reason``); ``languages`` or ``code_switching`` get ``language_detection_unavailable``."""
+    ``reason``); ``language_candidates`` or ``code_switching`` get ``language_detection_unavailable``."""
     if not request.candidates and request.code_switching == "off":
         details = {"language": AUTO, "supported": available.languages(), "reason": "detection_unavailable"}
         return PlanRefused(UNSUPPORTED_LANGUAGE, "No installed model detects the language; give `language`.", details)
@@ -470,7 +470,7 @@ def _no_aligner(routing: _Routing, missing: list[str]) -> PlanRefused:
     if routing.language == AUTO:
         message = (
             "Word timings are required, and not every language detection may find has an installed "
-            "aligner; give `language` or `languages`."
+            "aligner; give `language` or `language_candidates`."
         )
     else:
         message = "No installed aligner covers this language, and the recogniser gives no word timings."
