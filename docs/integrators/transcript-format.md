@@ -102,7 +102,7 @@ A short English meeting with two speakers, recognised by `whisper-small`, aligne
 | `complete` | `true` for a finished transcript |
 | `client_ref`, `metadata` | As submitted with the job; the service never reads them |
 | `source` | The file the job transcribed: `file_id`, `duration_ms`, `channels`, and `timeline`, the file whose playback the times refer to |
-| `request` | The effective options after defaults: language, tier, pins, `word_timings`, `diarization`, retention |
+| `request` | The effective options after defaults: language, tier, pins, `word_timings`, `diarization`, retention; with detection also `languages` (the candidates), `code_switching` and `models.recognition_by_language` (added in 0.2.0) |
 | `languages[]` | Each language with its speech time and share, largest first |
 | `stages[]` | What ran: one record per stage (see below) |
 | `speakers[]` | `S1`, `S2`, ... in order of first speech, with a generic `label` ("Speaker 1"), speech time, segment count and a sample range to play |
@@ -117,7 +117,7 @@ A short English meeting with two speakers, recognised by `whisper-small`, aligne
 | `id` | The segment's position from 0 |
 | `start_ms`, `end_ms` | Integer milliseconds from the start of the timeline's file; `end_ms > start_ms` |
 | `speaker` | An id from `speakers`, or `null` without diarization |
-| `language` | The language the segment was recognised as |
+| `language` | The language the segment was routed to and recognised as. With `code_switching: segments` it is detected per chunk, so segments of one transcript may differ ([Languages](languages.md)) |
 | `text` | Display text: punctuated where the recogniser punctuates, Unicode NFC, single spaces |
 | `text_raw` | The recogniser's plain form (no punctuation or casing) when it has one, else `null` |
 | `confidence` | 0 to 1, comparable only within one recogniser, or `null` |
@@ -132,12 +132,14 @@ the text is punctuated.
 
 Each record has `stage` (`vad`, `language_id`, `recognition`, `alignment`, `diarization`,
 `punctuation`), `status` and, when it ran, `model`, `library` (with its version), `location`,
-`device` and `duration_ms`.
+`device` and `duration_ms`. Added in 0.2.0: `language_id` has `candidates` (when the request
+gave them) and `detected`, the languages found with their `share`, largest first; `alignment`
+has `skipped_languages` when some languages had no aligner.
 
 | `status` | `reason` | Meaning |
 |---|---|---|
 | `ok` | | It ran |
-| `partial` | `failed`, `no_turn` | It ran but not for every segment: alignment failed on some, or some segments fell into no speaker turn |
+| `partial` | `failed`, `no_turn`, `no_model` | It ran but not for every segment: alignment failed on some, some segments fell into no speaker turn, or some languages had no aligner (`skipped_languages`) |
 | `skipped` | `native` | The recogniser did this itself (Whisper punctuates; GigaAM gives word times) |
 | `skipped` | `not_needed`, `not_requested`, `no_model` | Not needed (the language was given), not asked for, or no model on this deployment |
 | `failed` | `failed`, `not_finished` | It failed, and the job went on because the stage was preferred |

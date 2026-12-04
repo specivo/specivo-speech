@@ -15,7 +15,10 @@ punctuation left them; the chunks; the diarization's turns):
 4. **Length.** A segment longer than ``MAX_SEGMENT_MS`` is split between words.
 
 Texts are split where the words are found in the text, so spacing and punctuation stay
-as the recogniser wrote them. ``text_raw`` follows a split only when it has as many
+as the recogniser wrote them. Two parts of a sentence are joined with a space, except in
+languages written without spaces between sentences (``NO_SPACE_LANGUAGES``: Chinese,
+Cantonese, Japanese). Thai, Lao, Khmer and Burmese put a space between phrases, so they
+are joined with one. ``text_raw`` follows a split only when it has as many
 words as ``text``; otherwise the parts have none (it is never derived from ``text``).
 """
 
@@ -34,6 +37,9 @@ from specivo_speech.stages.types import Chunk, RecSegment, Turn, Word
 MAX_SEGMENT_MS = 30_000
 # Segments further apart than this are never joined into one sentence.
 MERGE_GAP_MS = 3_000
+
+# Languages whose text has no spaces between words or sentences.
+NO_SPACE_LANGUAGES = frozenset({"zh", "yue", "ja"})
 
 _SENTENCE_END = re.compile(r"[.!?…。！？]+[»\"”’)\]]*$")
 
@@ -162,13 +168,19 @@ def _joinable(a: RecSegment, b: RecSegment) -> bool:
     )
 
 
+def _separator(language: str | None) -> str:
+    """What goes between two joined texts of ``language``."""
+    return "" if language is not None and language.split("-")[0].lower() in NO_SPACE_LANGUAGES else " "
+
+
 def _join(a: RecSegment, b: RecSegment) -> RecSegment:
-    raw = f"{a.text_raw} {b.text_raw}".strip() if a.text_raw is not None and b.text_raw is not None else None
+    gap = _separator(a.language)
+    raw = f"{a.text_raw}{gap}{b.text_raw}".strip() if a.text_raw is not None and b.text_raw is not None else None
     words = (*a.words, *b.words) if a.words is not None and b.words is not None else None
     return replace(
         a,
         end_ms=max(a.end_ms, b.end_ms),
-        text=f"{a.text} {b.text}".strip(),
+        text=f"{a.text}{gap}{b.text}".strip(),
         text_raw=raw,
         words=words,
         confidence=None,

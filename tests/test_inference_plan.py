@@ -90,8 +90,20 @@ def test_the_requested_language_reaches_the_chunks_and_the_aligner_runs(audio: A
     assert [w.w for w in segment.words or ()] == ["Good", "morning."]
 
 
-def test_auto_leaves_the_language_to_the_recogniser(audio: AudioRef, tmp_path: Path) -> None:
+def test_auto_detects_in_a_stage_of_its_own(audio: AudioRef) -> None:
     stages = plan(_plan(language="auto"), Host(), audio)
+    (language_id,) = [s for s in stages if s.stage == StageName.LANGUAGE_ID]
+    assert language_id.not_run is None and language_id.routes[0].model_id == "whisper-small"
+    assert language_id.then is not None, "the decision routes each chunk to its language"
+
+
+def test_a_plan_made_before_the_detection_stage_leaves_the_language_to_the_recogniser(
+    audio: AudioRef, tmp_path: Path
+) -> None:
+    stored = _plan(language="auto").to_json()
+    del stored["stages"]["language_id"]
+    old = planner.Plan.from_json(stored)
+    stages = plan(old, Host(), audio)
     (language_id,) = [s for s in stages if s.stage == StageName.LANGUAGE_ID]
     assert language_id.not_run is not None and language_id.not_run.reason == "in_recognition"
     result = _run(stages, audio, tmp_path)

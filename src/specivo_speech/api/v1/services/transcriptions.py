@@ -32,6 +32,7 @@ from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.common import RequestModel
 from specivo_speech.api.v1.schemas.files import FileName
 from specivo_speech.api.v1.schemas.transcriptions import (
+    CodeSwitching,
     DiarizationMode,
     SourceRetention,
     TranscriptionOptions,
@@ -94,6 +95,24 @@ def _check_priority(options: TranscriptionOptions, own: TenantRow | None) -> Non
         raise ApiError(422, ErrorCode.PRIORITY_NOT_ALLOWED, message, details={"max_priority": allowed})
 
 
+def _detects(options: TranscriptionOptions) -> bool:
+    """The request asks for detection: candidates, or a language per chunk."""
+    return bool(options.languages) or options.code_switching == CodeSwitching.SEGMENTS
+
+
+def _language(options: TranscriptionOptions, own: TenantRow | None) -> str:
+    """The language the request runs in: its own, else ``auto`` when it asks for
+    detection, else the tenant's default, else ``auto``. A fixed language with
+    detection options is refused."""
+    if _detects(options):
+        if options.language not in (None, planner.AUTO):
+            field = "languages" if options.languages else "code_switching"
+            message = f"`{field}` needs detection: leave `language` out or set it to `auto`."
+            raise ApiError(422, ErrorCode.INVALID_PARAMS, message, details={"field": field})
+        return planner.AUTO
+    return options.language or (own.default_language if own else None) or planner.AUTO
+
+
 def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | None, snap: Snapshot) -> Plan:
     """The job's request and plan with every default resolved, or the 422 (503 while no
     inference worker runs) that refuses it. ``own``: the caller's tenant (its default
@@ -103,25 +122,34 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
         raise retry_later(503, ErrorCode.NOT_READY, "No inference worker is running; retry later.")
     mode = options.diarization if isinstance(options.diarization, DiarizationMode) else options.diarization.mode
     wanted = planner.Request(
-        language=options.language or (own.default_language if own else None) or planner.AUTO,
+        language=_language(options, own),
         tier=str(options.tier),
         pins=_pins(options),
         word_timings=str(options.word_timings),
         diarization=str(mode),
+        candidates=tuple(options.languages or ()),
+        code_switching=str(options.code_switching),
     )
     try:
         decided = planner.plan(wanted, snap.available, settings.routing_rules, known=snap.catalogue.__contains__)
     except planner.PlanRefused as exc:
         raise _refused(exc) from None
     retention = options.retention.source if options.retention else SourceRetention.KEEP
+    models: dict[str, Any] = {k: v for k, v in (("recognition", decided.recognizer), *_pins(options).items()) if v}
+    if decided.recognition.models:
+        models["recognition_by_language"] = dict(decided.recognition.models)
     settings_of_job = {
         "language": decided.language,
         "tier": str(options.tier),
-        "models": {k: v for k, v in (("recognition", decided.recognizer), *_pins(options).items()) if v},
+        "models": models,
         "word_timings": str(options.word_timings),
         "diarization": {"mode": str(mode)},
         "retention": {"source": str(retention)},
     }
+    if decided.candidates:
+        settings_of_job["languages"] = list(decided.candidates)
+    if decided.code_switching != "off":
+        settings_of_job["code_switching"] = decided.code_switching
     return Plan(request={"transcription": settings_of_job}, plan=decided.to_json(), model_id=decided.recognizer)
 
 

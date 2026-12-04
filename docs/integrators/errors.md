@@ -42,7 +42,7 @@ Every error of `/v1` has the same body:
 | 409 | `idempotency_key_reused`, `idempotency_key_in_progress`, `job_not_cancellable`, `job_not_retryable`, `job_active`, `file_in_use`, `file_not_ready`, `file_deleted`, `file_failed`, `transcript_not_ready`, `transcript_unavailable` | Only with `Retry-After` |
 | 413 | `too_large`: body, file or transcript rendering above the deployment's limit | No |
 | 415 | `unsupported_media_type` | No |
-| 422 | `invalid_params` (with `fields`), `unsupported_language`, `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed` | No |
+| 422 | `invalid_params` (with `fields`), `unsupported_language`, `language_detection_unavailable` (added in 0.2.0), `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed` | No |
 | 429 | `rate_limited`, `quota_exceeded`, `queue_full` (reserved; not raised in this release) | Yes, after `Retry-After` |
 | 500 | `internal_error` | Yes |
 | 503 | `not_ready` (no inference worker, the database unavailable), `busy` (too many uploads or renderings at once) | Yes, after `Retry-After` |
@@ -80,9 +80,12 @@ New codes may appear; treat an unknown code by `retryable`.
 ## Warnings
 
 A job that succeeded can still carry `warnings[]` (on the job and in the transcript): a
-preferred stage that could not run or failed. Codes: `word_timings_unavailable`,
-`alignment_unavailable`, `alignment_failed`, `diarization_unavailable`, `diarization_failed`,
-`punctuation_failed`.
+preferred stage that could not run or failed, or what detection was unsure of. Codes:
+`word_timings_unavailable` (with `language` and `segments`: a language of the job has no
+aligner), `alignment_unavailable`, `alignment_failed`, `diarization_unavailable`,
+`diarization_failed`, `punctuation_failed`, and added in 0.2.0 `language_id_failed`,
+`language_uncertain`, `mixed_language_suspected` and `languages_merged` (with `languages`). See
+[Languages](languages.md).
 
 ## What's next
 

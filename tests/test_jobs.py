@@ -65,7 +65,15 @@ class TestCreateFromAFile:
             "transcription": {
                 "language": "auto",
                 "tier": "balanced",
-                "models": {"recognition": "whisper-large-v3", "alignment": None, "diarization": None},
+                "languages": None,
+                "code_switching": None,
+                "models": {
+                    "recognition": "whisper-large-v3",
+                    "alignment": None,
+                    "diarization": None,
+                    # detected: each language that has a recogniser of its own goes to it
+                    "recognition_by_language": {"ru": "gigaam-v4-ctc", "th": "whisper-th-large-v3-combined"},
+                },
                 "word_timings": "preferred",
                 "diarization": {"mode": "preferred"},
                 "retention": {"source": "keep"},

@@ -458,6 +458,21 @@ class EngineSettings(CatalogueSettings):
     vad_min_speech_ms: int = Field(default=250, ge=0, le=10_000, alias="VAD_MIN_SPEECH_MS")
     vad_min_silence_ms: int = Field(default=500, ge=0, le=10_000, alias="VAD_MIN_SILENCE_MS")
     vad_speech_pad_ms: int = Field(default=400, ge=0, le=2_000, alias="VAD_SPEECH_PAD_MS")
+    # Language identification (pipeline.languages): starting values, to be tuned.
+    # Whole file: a winner under this share warns language_uncertain; two languages
+    # above LANGUAGE_MIXED_SHARE each warn mixed_language_suspected.
+    language_uncertain_share: float = Field(default=0.6, ge=0.0, le=1.0, alias="LANGUAGE_UNCERTAIN_SHARE")
+    language_mixed_share: float = Field(default=0.3, ge=0.0, le=1.0, alias="LANGUAGE_MIXED_SHARE")
+    # Per chunk: a chunk shorter than this, or less sure than LANGUAGE_MIN_CONFIDENCE,
+    # takes the language of its longer neighbour.
+    language_min_run_ms: int = Field(default=3000, ge=0, le=60_000, alias="LANGUAGE_MIN_RUN_MS")
+    language_min_confidence: float = Field(default=0.5, ge=0.0, le=1.0, alias="LANGUAGE_MIN_CONFIDENCE")
+    # A single chunk between two runs of another language keeps its own only when longer
+    # and surer than these.
+    language_island_ms: int = Field(default=5000, ge=0, le=60_000, alias="LANGUAGE_ISLAND_MS")
+    language_island_confidence: float = Field(default=0.8, ge=0.0, le=1.0, alias="LANGUAGE_ISLAND_CONFIDENCE")
+    # The most languages one file is routed to; the smallest beyond it are merged.
+    max_languages: int = Field(default=3, ge=1, le=5, alias="MAX_LANGUAGES")
 
     @field_validator("models_dir", mode="after")
     @classmethod

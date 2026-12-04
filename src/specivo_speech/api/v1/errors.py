@@ -64,6 +64,7 @@ class ErrorCode(StrEnum):
     INVALID_PARAMS = "invalid_params"
     INVALID_LANGUAGE = "invalid_language"
     UNSUPPORTED_LANGUAGE = "unsupported_language"
+    LANGUAGE_DETECTION_UNAVAILABLE = "language_detection_unavailable"
     MODEL_UNAVAILABLE = "model_unavailable"
     ALIGNMENT_UNAVAILABLE = "alignment_unavailable"
     DIARIZATION_UNAVAILABLE = "diarization_unavailable"

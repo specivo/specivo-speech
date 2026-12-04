@@ -76,8 +76,15 @@ that names the models only some workers have. A worker counts as live when it wa
 1. **Pins.** A model pinned in the request (`models.recognition`, `models.alignment`,
    `models.diarization`) that is unknown or not available is `model_unavailable`; one that does
    not cover the language is `unsupported_language`. A pinned model is never substituted.
-2. **Language.** Keep the recognisers that list the language. With `language=auto`, keep those
-   that detect the language themselves. None left: `unsupported_language`.
+2. **Language.** Keep the recognisers that list the language. When the language is detected
+   (`language=auto`, `languages`, `code_switching=segments`; added in 0.2.0), the detector is a
+   recogniser that detects the language and covers every candidate, chosen by the rules below;
+   then each language it may answer with (the candidates, or all of its languages) is routed on
+   its own by the same rules, and the languages whose recogniser is another model are listed in
+   the plan's `stages.recognition.models`. One candidate is that language, without detection.
+   None that covers the language: `unsupported_language`; none that detects:
+   `language_detection_unavailable`, except that `auto` on a deployment with one installed
+   language runs that language.
 3. **Deployment rules.** `ROUTING_RULES`, an ordered list on the API, first match wins, for
    example `[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]`. This is how a
    deployment prefers its fine-tune. A rule whose model is not available is passed over. A rule
@@ -85,10 +92,11 @@ that names the models only some workers have. A worker counts as live when it wa
 4. **Built-in order** for what is left: the requested tier (default `balanced`; when no model of
    that tier is available, the nearest, and the more accurate one wins a tie), then a model of
    one language before a multilingual one, then the least memory, then the id.
-5. **Aligner** for each language, only when the recogniser gives no word timings itself and
-   `word_timings` is not `off`. With `language=auto`, every language the recogniser may detect
-   gets its aligner; `word_timings=required` with `auto` is refused unless all of them are
-   covered.
+5. **Aligner** for each language the job may run in, only for the languages whose recogniser
+   gives no word timings itself, and only when `word_timings` is not `off`. With detection, every
+   language it may find gets its aligner; `word_timings=required` is refused unless all of them
+   are covered. With `preferred`, a language without an aligner keeps its segments without word
+   timings (`word_timings_unavailable`).
 6. **Diarizer:** the pinned one, else the first available. `diarization=required` with none
    available is `diarization_unavailable`; `preferred` makes the stage `unavailable` and the job
    ends with a warning.
@@ -101,7 +109,8 @@ Every choice keeps its reason (`pin`, `deployment[0]`, `tier`, ...) in the plan,
 
 | Status | Code | When |
 |---|---|---|
-| 422 | `unsupported_language` | No available recogniser covers the language, or a pinned one does not |
+| 422 | `unsupported_language` | No available recogniser covers the language or a candidate, or a pinned one does not |
+| 422 | `language_detection_unavailable` | Detection is needed and no available recogniser detects the language (among the candidates). Added in 0.2.0 |
 | 422 | `model_unavailable` | A pinned model is unknown or not available on every live worker |
 | 422 | `alignment_unavailable` | `word_timings=required` and no aligner covers the language |
 | 422 | `diarization_unavailable` | `diarization=required` and no diarizer is available |
@@ -110,7 +119,9 @@ Every choice keeps its reason (`pin`, `deployment[0]`, `tier`, ...) in the plan,
 ## Capabilities
 
 `GET /v1/capabilities` answers from the same snapshot the planner uses: the available models,
-the languages with the recognisers and aligners that cover each, whether diarization is
+the languages with the recognisers and aligners that cover each, whether detection can answer
+with each, and its `word_unit` (the coverage table, `registry/coverage.py`; the same table for
+the built-in catalogue is [Language coverage](../operators/language-coverage.md)), whether diarization is
 available, the pools with their live workers, and the upload limits. A client can see before
 submitting that a language has no aligner on this deployment. `GET /v1/models` lists the
 available models with their full entries, licences included.
@@ -118,8 +129,8 @@ available models with their full entries, licences included.
 ## What is not built yet
 
 Not part of the current release: remote engines and the processing policy that would allow
-them, fallbacks to another model after a stage fails, per-chunk routing for files that mix
-languages, and pools per device (for example a GPU pool and a CPU pool chosen by the planner).
+them, fallbacks to another model after a stage fails, per-language pins
+(`models.recognition` as a map), and pools per device (for example a GPU pool and a CPU pool chosen by the planner).
 
 ## What's next
 

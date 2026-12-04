@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from specivo_speech.stages.types import (
     AudioRef,
@@ -16,11 +16,15 @@ from specivo_speech.stages.types import (
     Turn,
 )
 
+if TYPE_CHECKING:
+    from specivo_speech.pipeline.languages import Detection
+
 
 @dataclass(frozen=True)
 class PipelineState:
     """``segments`` is the current text: the recognition's segments in time order, then
-    as the alignment and the punctuation left them. None: the stage has not given it."""
+    as the alignment and the punctuation left them. None: the stage has not given it.
+    ``detection``: what the language identification decided (the chunks carry it)."""
 
     audio: AudioRef
     chunks: tuple[Chunk, ...]
@@ -29,6 +33,7 @@ class PipelineState:
     recognized: tuple[RecognizedChunk, ...] | None = None
     segments: tuple[RecSegment, ...] | None = None
     turns: tuple[Turn, ...] | None = None
+    detection: Detection | None = None
 
     def with_output(self, stage: StageName, output: Any) -> PipelineState:
         """The state after ``stage`` gave ``output`` (a tuple of its output type)."""

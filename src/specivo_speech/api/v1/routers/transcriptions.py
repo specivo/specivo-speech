@@ -50,6 +50,7 @@ REQUEST_BODY = {
             422: (
                 "invalid_params",
                 "unsupported_language",
+                "language_detection_unavailable",
                 "model_unavailable",
                 "alignment_unavailable",
                 "diarization_unavailable",

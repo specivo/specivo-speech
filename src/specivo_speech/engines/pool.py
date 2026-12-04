@@ -318,12 +318,14 @@ class ModelPool:
         """The adapter of ``model_id`` (made, not loaded)."""
         return self._slot(kind, model_id).adapter
 
-    def aligner(self, models: Mapping[str, str]) -> PooledAligner:
+    def aligner(self, models: Mapping[str, str], *, skip_uncovered: bool = False) -> PooledAligner:
         """The aligner of a job: the plan's model per language, each one loaded through
-        the pool when its language comes."""
+        the pool when its language comes. ``skip_uncovered``: segments of a language
+        without a model keep no words (word timings ``preferred``); else they fail the
+        stage with ``alignment_unavailable``."""
         for model_id in models.values():
             self._entry("aligner", model_id)
-        return PooledAligner(self, dict(models))
+        return PooledAligner(self, dict(models), skip_uncovered=skip_uncovered)
 
     def load(self, kind: Kind, model_id: str | None = None) -> None:
         """Make ``model_id`` loaded (room is made first) and count it as used now."""
@@ -494,10 +496,15 @@ class PooledAligner:
     """``Aligner`` of one job: each language's segments go to the plan's aligner for that
     language, loaded through the pool (so it counts in the budget and may stay loaded
     for the next job). ``preload`` loads it before the stage is timed when the job has
-    one language; with several (a detected language), each loads when its segments come."""
+    one language; with several (a detected language), each loads when its segments come.
+
+    Segments timed by their recogniser (``word_source`` ``native``) are passed through.
+    A language without a model: its segments are passed through with ``skip_uncovered``
+    (word timings preferred), else ``alignment_unavailable``."""
 
     pool: ModelPool
     models: dict[str, str]
+    skip_uncovered: bool = False
 
     def info(self) -> AdapterInfo:
         return self.pool.adapter("aligner", next(iter(self.models.values()))).info()
@@ -518,10 +525,12 @@ class PooledAligner:
     def align(
         self, audio: AudioRef, segments: Sequence[RecSegment], language: str, *, ctx: StageContext
     ) -> list[RecSegment]:
-        if not segments:
-            return []
+        if not segments or all(s.word_source == "native" for s in segments):
+            return list(segments)
         model_id = self.models.get(language) or self.models.get(primary(language))
         if model_id is None:
+            if self.skip_uncovered:
+                return list(segments)
             raise PermanentStageError("alignment_unavailable", f"no aligner installed for {language}")
         ctx.check()
         self.pool.load("aligner", model_id)

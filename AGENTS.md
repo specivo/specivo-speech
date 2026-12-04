@@ -19,7 +19,8 @@ deployment overlay; what is installed; `models install` and `verify`), `stages/`
 protocols, their shared types and errors, the checkpoint codec), `pipeline/` (the stage
 runner: plans, stage records, retries in place, checkpoints through a journal; the
 planner, `pipeline/planner.py`, which picks each stage's model at submit; the chunk
-planner after voice activity; `assemble`, chunk results into one timeline), `engines/`
+planner after voice activity; `languages`, the language decision after identification;
+`assemble`, chunk results into one timeline), `engines/`
 (one stage adapter per module: `silero` voice activity, `whisper` and `gigaam_asr`
 recognition, `align`, `diarize`; `pool.py`, the model pool, makes and loads them by
 catalogue entry and keeps them loaded within the worker's memory budget),
@@ -153,8 +154,12 @@ Rules:
   (pins, language coverage, `ROUTING_RULES`, the built-in order) against the models
   every live inference worker registered as loadable (`workers.installed`; any of them
   may claim the job, so a model only some have is not routed to); what cannot run is a
-  422 then (`unsupported_language`, `model_unavailable`, `alignment_unavailable`,
-  `diarization_unavailable`), never a failure in the queue. The plan is stored on the
+  422 then (`unsupported_language`, `language_detection_unavailable`, `model_unavailable`,
+  `alignment_unavailable`, `diarization_unavailable`), never a failure in the queue. A
+  detected language is routed on its own: the plan holds the detector (`language_id`) and a
+  recogniser per language (`recognition.models`). The coverage table is
+  `registry/coverage.py` (capabilities and the generated `docs/operators/language-coverage.md`,
+  `make coverage-doc`). The plan is stored on the
   job (`jobs.plan`) and the worker runs it as it is. `GET /v1/capabilities` shows the
   same snapshot (`api/v1/services/capabilities.py`).
 - **Models directory:** every model weight and library cache lives in one directory,

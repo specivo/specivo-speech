@@ -180,7 +180,23 @@ deployment that alternates between models does not load and unload one on every 
 A worker also prefers jobs whose models it has loaded: see
 [the queue](../architecture/queue.md#claim) (`CLAIM_AFFINITY_MAX_SKIP_SECS`).
 
+A job whose language is detected may need several recognisers (each detected language is routed
+to its own, for example Thai to `whisper-th-large-v3-combined` when it is installed). They load
+one after the other through the same budget, so a worker whose budget fits one recogniser still
+runs the job, unloading the first to load the second.
+
+## Languages
+
+Added in 0.2.0. Which languages a deployment covers follows from the models installed: each
+language needs a recogniser; word timings need an aligner for it (or a recogniser that times
+words itself); detection needs a recogniser that detects the language (Whisper). The table for
+the whole built-in catalogue is [Language coverage](language-coverage.md) (generated from the
+catalogue, `make coverage-doc`); what this deployment covers is `languages` in
+`GET /v1/capabilities`. The thresholds of detection are the `LANGUAGE_*` settings
+([Settings](settings.md)).
+
 ## What's next
 
 - [Model routing](../architecture/model-routing.md): how the planner chooses.
+- [Language coverage](language-coverage.md): which stage covers which language.
 - [Models and the overlay](../security/models.md): the security model behind these rules.

@@ -208,6 +208,8 @@ def plan_of(request: dict[str, Any], installed: Sequence[str] = TEST_MODELS) -> 
         pins=dict(given.get("models") or {}),
         word_timings=given.get("word_timings") or "preferred",
         diarization=(given.get("diarization") or {}).get("mode") or "preferred",
+        candidates=tuple(given.get("languages") or ()),
+        code_switching=given.get("code_switching") or "off",
     )
     return planner.plan(wanted, planner.Available.of(cat.require(i) for i in installed)).to_json()
 

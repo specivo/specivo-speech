@@ -35,6 +35,22 @@ that names both revisions and the command to run.
 - **Deployment can still change.** Settings, the compose examples and the images may still
   change between releases. Each change an operator must act on is listed here.
 
+## Upgrading to 0.2.0
+
+Languages (added in 0.2.0):
+
+- **`language: auto` detects in a stage of its own** and then routes the detected language to its
+  own recogniser, so an `auto` job may now run a model of one language (a Thai or Russian model
+  when it is installed) where 0.1.0 ran the multilingual model. Pin `models.recognition` to keep
+  one model. Jobs queued before the upgrade run as planned then (detection inside the
+  recogniser).
+- **`language: auto` without a recogniser that detects the language** now runs the one installed
+  language, or is refused with `422 language_detection_unavailable` (was `unsupported_language`).
+- **New settings** with defaults that need no action: `LANGUAGE_UNCERTAIN_SHARE`,
+  `LANGUAGE_MIXED_SHARE`, `LANGUAGE_MIN_RUN_MS`, `LANGUAGE_MIN_CONFIDENCE`, `LANGUAGE_ISLAND_MS`,
+  `LANGUAGE_ISLAND_CONFIDENCE`, `MAX_LANGUAGES` ([Settings](operators/settings.md)).
+- No schema change and no data to convert.
+
 ## Upgrading to 0.1.0
 
 0.1.0 is the first release. There is nothing to upgrade from: install it fresh.
