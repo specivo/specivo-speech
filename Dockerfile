@@ -110,4 +110,4 @@ COPY --from=build-cpu /opt/venv /opt/venv
 ENV DEVICE=cpu \
     COMPUTE_TYPE=int8
 USER 10005:10005
-CMD ["specivo-speech", "api", "--no-access-log"]
+CMD ["specivo-speech", "api"]

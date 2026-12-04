@@ -37,7 +37,7 @@ x-common: &common
 services:
   speech-api:
     <<: *common
-    command: ["specivo-speech", "api", "--no-access-log"]
+    command: ["specivo-speech", "api"]
     environment:
       MIGRATE_ON_START: "true"
     cpus: 0.5

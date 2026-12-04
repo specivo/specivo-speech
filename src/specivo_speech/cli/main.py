@@ -86,7 +86,12 @@ def api_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default="0.0.0.0", help="address to listen on (default: %(default)s)")
     parser.add_argument("--port", type=int, default=8000, help="port to listen on (default: %(default)s)")
     parser.add_argument("--reload", action="store_true", help="reload on code changes (development)")
-    parser.add_argument("--no-access-log", action="store_true", help="do not log each request")
+    parser.add_argument(
+        "--access-log",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="log each request (method, path without the query string, status); default: off",
+    )
     _add_proxy_flags(parser)
     return parser
 
@@ -104,7 +109,7 @@ def api_options(args: argparse.Namespace, settings: ProxySettings) -> dict[str, 
         "host": args.host,
         "port": args.port,
         "reload": args.reload,
-        "access_log": not args.no_access_log,
+        "access_log": args.access_log,
         **settings.uvicorn_proxy_options(**proxy_overrides(args)),
     }
 
@@ -117,8 +122,27 @@ def _api(argv: Sequence[str]) -> int:
 
     settings = get_settings()
     settings.require_database_password()
+    if args.access_log:
+        install_access_log_filter()
     uvicorn.run("specivo_speech.api.main:app", **api_options(args, settings))
     return 0
+
+
+class _NoQueryString:
+    """A filter of uvicorn's access log: the path without its query string (list filters
+    such as ``client_ref`` are the client's data)."""
+
+    def filter(self, record: Any) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            record.args = (*args[:2], args[2].split("?", 1)[0], *args[3:])
+        return True
+
+
+def install_access_log_filter() -> None:
+    import logging
+
+    logging.getLogger("uvicorn.access").addFilter(_NoQueryString())
 
 
 def _daemon(argv: Sequence[str]) -> int:
