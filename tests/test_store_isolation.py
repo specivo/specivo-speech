@@ -18,6 +18,7 @@ import asyncio
 import inspect
 import uuid
 from types import ModuleType
+from typing import Any
 
 import pytest
 from sqlalchemy import Connection, Engine, delete, insert, select, text, update
@@ -335,14 +336,14 @@ def test_a_tenant_with_data_cannot_be_deleted(north: Tenant) -> None:
 
 
 @pytest.fixture
-def north_data(north: Tenant, test_settings) -> dict[str, uuid.UUID]:
+def north_data(north: Tenant, test_settings) -> dict[str, Any]:
     with begin() as conn:
         file = _file(conn, north)
         key, _ = keys.create(conn, north.context, name="k", scopes=["batch"])
         job = _job(conn, north, file.id, key.id)
         job_events.add(conn, north.context, job.id, "created")
     claimed = helpers.claim()
-    transcript_id = helpers.succeed(claimed, helpers.dirs_of(test_settings), {"segments": []})
+    transcript_id = helpers.succeed(claimed, helpers.store_of(test_settings), {"segments": []})
     with begin() as conn:
         _job(conn, north)
     running = helpers.claim()
@@ -357,7 +358,16 @@ def north_data(north: Tenant, test_settings) -> dict[str, uuid.UUID]:
         "transcript": transcript_id,
         "running": running.id,
         "failed": failed.id,
+        "file_key": file.blob_key,
+        "transcript_key": _transcript_key(north, transcript_id),
     }
+
+
+def _transcript_key(tenant: Tenant, transcript_id: uuid.UUID) -> str:
+    with begin() as conn:
+        row = transcripts.get(conn, tenant.context, transcript_id)
+    assert row is not None
+    return row.blob_key
 
 
 def _all_jobs(tenant: Tenant):
@@ -370,6 +380,8 @@ MATRIX = {
     "files.get": (lambda c, t, d: files.get(c, t, d["file"]), None),
     "files.mark_deleted": (lambda c, t, d: files.mark_deleted(c, t, d["file"]), False),
     "files.delete": (lambda c, t, d: files.delete(c, t, d["file"]), False),
+    "files.live_blob_keys": (lambda c, t, d: files.live_blob_keys(c, t, [d["file"]]), set()),
+    "files.is_stored": (lambda c, t, d: files.is_stored(c, t, d["file"], d["file_key"]), False),
     "jobs.get": (lambda c, t, d: jobs.get(c, t, d["job"]), None),
     "jobs.list_recent": (lambda c, t, d: jobs.list_recent(c, t), []),
     "jobs.delete": (lambda c, t, d: jobs.delete(c, t, d["job"]), False),
@@ -393,6 +405,12 @@ MATRIX = {
     ),
     "job_events.list_for_job": (lambda c, t, d: job_events.list_for_job(c, t, d["job"]), []),
     "transcripts.get": (lambda c, t, d: transcripts.get(c, t, d["transcript"]), None),
+    "transcripts.blob_keys": (lambda c, t, d: transcripts.blob_keys(c, t, [d["transcript"]]), set()),
+    "transcripts.is_stored": (
+        lambda c, t, d: transcripts.is_stored(c, t, d["transcript"], d["transcript_key"]),
+        False,
+    ),
+    "jobs.unfinished_ids": (lambda c, t, d: jobs.unfinished_ids(c, t, [d["running"], d["failed"]]), set()),
     "keys.list_for_tenant": (lambda c, t, d: keys.list_for_tenant(c, t), []),
     "tenants.get_own": (lambda c, t, d: tenants.get_own(c, t).name, "south"),  # ty: ignore[missing-union-attribute]
 }
@@ -437,6 +455,9 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
         assert job is not None and job.status == "succeeded"
         assert jobs.get(conn, north.context, north_data["failed"]) is not None
         assert transcripts.get(conn, north.context, north_data["transcript"]) is not None
+        assert files.is_stored(conn, north.context, north_data["file"], north_data["file_key"])
+        assert transcripts.blob_keys(conn, north.context, [north_data["transcript"]]) == {north_data["transcript_key"]}
+        assert jobs.unfinished_ids(conn, north.context, [north_data["running"]]) == {north_data["running"]}
         assert len(job_events.list_for_job(conn, north.context, north_data["job"])) >= 2
         running = jobs.get(conn, north.context, north_data["running"])
         assert running is not None and (running.status, running.stage) == ("running", None)

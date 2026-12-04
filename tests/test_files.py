@@ -38,8 +38,13 @@ V2 = {
 
 
 def _file_dirs(settings) -> list[Path]:
-    """The per-file directories (``t/<tenant>/files/<id>/``) under UPLOADS_DIR."""
-    return list(Path(settings.uploads_dir).glob("t/*/files/*"))
+    """The per-file directories (``t/<tenant>/files/<id>/``) of the local blob store."""
+    return list(Path(settings.blob_local_dir).glob("t/*/files/*"))
+
+
+def _blob_files(settings) -> list[Path]:
+    """Every file under the local blob store's directory (incomplete writes included)."""
+    return [p for p in Path(settings.blob_local_dir).rglob("*") if p.is_file()]
 
 
 def _rows(table, **where):
@@ -67,7 +72,7 @@ class TestUpload:
         assert file_row["status"] == "ready"
         assert file_row["sha256"] == hashlib.sha256(b"spoken words").hexdigest()
         assert file_row["blob_key"] == f"t/{file_row['tenant_id']}/files/{file_row['id']}/content"
-        assert (Path(test_settings.uploads_dir) / file_row["blob_key"]).read_bytes() == b"spoken words"
+        assert helpers.store_of(test_settings).read_bytes(file_row["blob_key"]) == b"spoken words"
 
     async def test_defaults_are_resolved_at_submission(self, client: AsyncClient) -> None:
         body = await _get(client, (await upload_file(client))["file_id"])
@@ -165,7 +170,7 @@ class TestUpload:
             await client.post(
                 "/api/v1/files/upload", files={"file": ("t.mp3", b"spoken", "audio/mpeg")}, headers=auth_headers()
             )
-        assert [p.read_bytes() for p in Path(test_settings.uploads_dir).rglob("content")] == [b"spoken"]
+        assert [p.read_bytes() for p in _blob_files(test_settings)] == [b"spoken"]
 
     async def test_too_large_leaves_nothing_behind(self, client: AsyncClient, test_settings, monkeypatch) -> None:
         monkeypatch.setattr(test_settings, "max_upload_bytes", 4)
@@ -174,7 +179,7 @@ class TestUpload:
         )
         assert resp.status_code == 413
         assert _rows(files) == []
-        assert not any(p.is_file() for p in Path(test_settings.uploads_dir).rglob("*"))
+        assert _blob_files(test_settings) == []
         assert _file_dirs(test_settings) == []
 
     async def test_upload_records_a_created_event(self, client: AsyncClient) -> None:
@@ -212,7 +217,7 @@ class TestTranscript:
 
     async def _done(self, client: AsyncClient, test_settings) -> str:
         result = await upload_file(client)
-        helpers.succeed(helpers.claim(), helpers.dirs_of(test_settings), V2)
+        helpers.succeed(helpers.claim(), helpers.store_of(test_settings), V2)
         return result["file_id"]
 
     async def test_served_as_stored(self, client: AsyncClient, test_settings) -> None:
@@ -249,13 +254,12 @@ class TestTranscript:
 class TestDelete:
     async def test_delete_removes_rows_and_blobs(self, client: AsyncClient, test_settings) -> None:
         job_id = (await upload_file(client))["file_id"]
-        helpers.succeed(helpers.claim(), helpers.dirs_of(test_settings), V2)
+        helpers.succeed(helpers.claim(), helpers.store_of(test_settings), V2)
         resp = await client.delete(f"/api/v1/files/{job_id}", headers=auth_headers())
         assert resp.status_code == 204
         assert (await client.get(f"/api/v1/files/{job_id}", headers=auth_headers())).status_code == 404
         assert _rows(jobs) == _rows(files) == _rows(transcripts) == _rows(job_events) == []
-        root = Path(test_settings.uploads_dir).parent
-        assert not any(p.is_file() for p in root.rglob("*"))
+        assert _blob_files(test_settings) == []
         assert _file_dirs(test_settings) == []  # no empty files/<id>/ left behind
 
     async def test_unknown(self, client: AsyncClient) -> None:
@@ -289,3 +293,106 @@ class TestRetry:
             f"/api/v1/files/{job_id}/retry", headers={"Authorization": "Bearer ssk_north-read-only-key-000000000001"}
         )
         assert resp.status_code == 403
+
+
+class TestBlobStore:
+    """The routes reach the blob store only from worker threads, on either store."""
+
+    async def test_a_missing_transcript_blob_is_404(self, client: AsyncClient, test_settings) -> None:
+        job_id = (await upload_file(client))["file_id"]
+        helpers.succeed(helpers.claim(), helpers.store_of(test_settings), V2)
+        (row,) = _rows(transcripts)
+        helpers.store_of(test_settings).delete(row["blob_key"])
+        for query in ("", "?format=md", "?words=false"):
+            resp = await client.get(f"/api/v1/files/{job_id}/transcript{query}", headers=auth_headers())
+            assert (resp.status_code, resp.json()["detail"]) == (404, "Transcript file missing")
+
+    async def test_a_failed_blob_delete_still_deletes_the_job(
+        self, client: AsyncClient, test_settings, monkeypatch, caplog
+    ) -> None:
+        from specivo_speech.blob.local import LocalBlobStore
+
+        job_id = (await upload_file(client))["file_id"]
+
+        def broken(self, key):
+            raise OSError("read-only file system")
+
+        monkeypatch.setattr(LocalBlobStore, "_delete", broken)
+        caplog.set_level("WARNING")
+        assert (await client.delete(f"/api/v1/files/{job_id}", headers=auth_headers())).status_code == 204
+        assert _rows(jobs) == _rows(files) == []
+        assert any("Could not remove a blob" in r.getMessage() for r in caplog.records)
+
+    async def test_blob_calls_run_off_the_event_loop(self, client: AsyncClient, test_settings) -> None:
+        import asyncio
+
+        from specivo_speech.api.blobs import get_blob_store
+        from specivo_speech.api.main import app
+        from specivo_speech.blob.local import LocalBlobStore
+
+        calls: list[str] = []
+
+        class OffLoopStore(LocalBlobStore):
+            def _check(self, name: str) -> None:
+                with pytest.raises(RuntimeError):
+                    asyncio.get_running_loop()  # a worker thread has no running loop
+                calls.append(name)
+
+            def _put(self, key, source):
+                self._check("put")
+                return super()._put(key, source)
+
+            def _open(self, key):
+                self._check("open")
+                return super()._open(key)
+
+            def _delete(self, key):
+                self._check("delete")
+                super()._delete(key)
+
+        store = OffLoopStore(test_settings.blob_local_dir)
+        app.dependency_overrides[get_blob_store] = lambda: store
+        job_id = (await upload_file(client))["file_id"]
+        await asyncio.to_thread(helpers.succeed, helpers.claim(), store, V2)  # the worker's part
+        for query in ("", "?format=md", "?words=false"):
+            resp = await client.get(f"/api/v1/files/{job_id}/transcript{query}", headers=auth_headers())
+            assert resp.status_code == 200
+        assert (await client.delete(f"/api/v1/files/{job_id}", headers=auth_headers())).status_code == 204
+        assert calls.count("put") == 2 and calls.count("open") >= 3 and calls.count("delete") == 2
+
+
+@pytest.mark.s3
+class TestOnS3:
+    async def test_upload_transcribe_fetch_delete(self, client: AsyncClient, s3_client, tmp_path) -> None:
+        from specivo_speech.api.blobs import get_blob_store
+        from specivo_speech.api.main import app
+        from tests.conftest import make_s3_store
+
+        store = make_s3_store(s3_client, scratch_dir=tmp_path)
+        app.dependency_overrides[get_blob_store] = lambda: store
+        result = await upload_file(client, content=b"spoken words")
+        (file_row,) = _rows(files)
+        assert store.read_bytes(file_row["blob_key"]) == b"spoken words"
+        helpers.succeed(helpers.claim(), store, V2)
+        resp = await client.get(f"/api/v1/files/{result['file_id']}/transcript", headers=auth_headers())
+        assert resp.json()["segments"][0]["text"] == "Good evening."
+        md = await client.get(f"/api/v1/files/{result['file_id']}/transcript?format=md", headers=auth_headers())
+        assert "Good evening." in md.text
+        assert (await client.delete(f"/api/v1/files/{result['file_id']}", headers=auth_headers())).status_code == 204
+        assert list(store.list("")) == []
+
+    async def test_too_large_leaves_nothing_in_the_bucket(
+        self, client: AsyncClient, s3_client, test_settings, tmp_path, monkeypatch
+    ) -> None:
+        from specivo_speech.api.blobs import get_blob_store
+        from specivo_speech.api.main import app
+        from tests.conftest import make_s3_store
+
+        store = make_s3_store(s3_client, scratch_dir=tmp_path)
+        app.dependency_overrides[get_blob_store] = lambda: store
+        monkeypatch.setattr(test_settings, "max_upload_bytes", 4)
+        resp = await client.post(
+            "/api/v1/files/upload", files={"file": ("t.mp3", b"too long", "audio/mpeg")}, headers=auth_headers()
+        )
+        assert resp.status_code == 413
+        assert list(store.list("")) == []

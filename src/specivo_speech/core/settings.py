@@ -14,7 +14,7 @@ defaults are the ones the processes used before they shared this module.
 - ``DatabaseSettings``: the connection alone, for the migration and key commands.
 - ``JobSettings``: model defaults and retries of jobs (API and daemon).
 - ``QueueSettings``: leases, sweeps, retries, pools, shutdown and wake-ups (daemon).
-- ``DataDirSettings``: the upload and transcript directories (API and daemon).
+- ``BlobSettings``: the blob store (local directory or S3) and its sweep (API and daemon).
 - ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
 
 Rules shared by every class:
@@ -24,7 +24,7 @@ Rules shared by every class:
 - An empty variable counts as unset: the default applies.
 - Outside ``ENVIRONMENT=development`` a process refuses to start without a real
   database password (``DatabaseSettings.require_database_password``).
-- Secrets (``POSTGRES_PASSWORD``, ``HF_TOKEN``) are ``SecretStr``: ``repr()`` and
+- Secrets (``POSTGRES_PASSWORD``, ``HF_TOKEN``, the S3 keys) are ``SecretStr``: ``repr()`` and
   ``str()`` of a settings object never show them, and no field shows a connection
   string. Code that needs the value calls ``get_secret_value()``.
 """
@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -124,13 +124,66 @@ class DatabaseSettings(BaseSettings):
             )
 
 
-class DataDirSettings(BaseSettings):
-    """Where uploads and transcripts live: the API writes uploads, the daemon both."""
+class BlobSettings(BaseSettings):
+    """Where blobs live (uploads, transcripts): the API and the daemon share one store.
+
+    ``BLOB_STORE=local`` keeps them under ``BLOB_LOCAL_DIR`` (one host, or a volume all
+    processes mount); ``s3`` in an S3-compatible bucket (required when workers run on
+    several hosts). The orphan sweep runs in the daemon's housekeeping loop.
+    """
 
     model_config = _COMMON
 
-    uploads_dir: str = Field(default="/data/uploads", alias="UPLOADS_DIR")
-    transcripts_dir: str = Field(default="/data/transcripts", alias="TRANSCRIPTS_DIR")
+    blob_store: Literal["local", "s3"] = Field(default="local", alias="BLOB_STORE")
+    blob_local_dir: str = Field(default="/data/blobs", alias="BLOB_LOCAL_DIR")
+    # Local copies of blobs for tools that need a file (ffmpeg, the engines); empty: the
+    # system's temporary directory.
+    scratch_dir: str | None = Field(default=None, alias="SCRATCH_DIR")
+
+    s3_bucket: str | None = Field(default=None, alias="S3_BUCKET")
+    # Empty: AWS. Any S3-compatible server otherwise, e.g. https://s3.example.test.
+    s3_endpoint_url: str | None = Field(default=None, alias="S3_ENDPOINT_URL")
+    s3_region: str = Field(default="us-east-1", alias="S3_REGION")
+    s3_addressing_style: Literal["path", "virtual"] = Field(default="path", alias="S3_ADDRESSING_STYLE")
+    # Empty: boto3's own credential chain (environment, shared files, instance role).
+    s3_access_key_id: SecretStr | None = Field(default=None, alias="S3_ACCESS_KEY_ID")
+    s3_secret_access_key: SecretStr | None = Field(default=None, alias="S3_SECRET_ACCESS_KEY")
+    # Put every key under this prefix (sharing a bucket), e.g. "speech/".
+    s3_key_prefix: str = Field(default="", alias="S3_KEY_PREFIX")
+    # Uploads longer than one part go up as a multipart upload of parts this size.
+    s3_part_size_mb: int = Field(default=16, ge=5, le=512, alias="S3_PART_SIZE_MB")
+    # A CA bundle file for an endpoint whose certificate a private authority signed.
+    s3_ca_bundle: str | None = Field(default=None, alias="S3_CA_BUNDLE")
+
+    # The orphan sweep (daemon): every BLOB_SWEEP_SECS (0: off), at most
+    # BLOB_SWEEP_BATCH blobs and rows per run; a blob without a row is deleted once it
+    # is older than BLOB_ORPHAN_GRACE_SECS (in-flight uploads are younger).
+    blob_sweep_secs: float = Field(default=3600.0, ge=0, alias="BLOB_SWEEP_SECS")
+    blob_orphan_grace_secs: float = Field(default=86400.0, ge=60, alias="BLOB_ORPHAN_GRACE_SECS")
+    blob_sweep_batch: int = Field(default=1000, ge=1, le=100_000, alias="BLOB_SWEEP_BATCH")
+
+    @field_validator("s3_key_prefix")
+    @classmethod
+    def _prefix_shape(cls, v: str) -> str:
+        if v and (v.startswith("/") or not v.endswith("/") or "//" in v or ".." in v.split("/")):
+            raise ValueError("S3_KEY_PREFIX: empty, or segments ending with '/', e.g. 'speech/'")
+        return v
+
+    @model_validator(mode="after")
+    def _s3_needs_a_bucket(self) -> BlobSettings:
+        if self.blob_store == "s3" and not self.s3_bucket:
+            raise ValueError("BLOB_STORE=s3 needs S3_BUCKET")
+        if (self.s3_access_key_id is None) != (self.s3_secret_access_key is None):
+            raise ValueError("set both S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY, or neither")
+        return self
+
+    def disk_path(self) -> str:
+        """The directory whose disk usage the operator status shows."""
+        if self.blob_store == "local":
+            return self.blob_local_dir
+        import tempfile
+
+        return self.scratch_dir or tempfile.gettempdir()
 
 
 class ProxySettings(BaseSettings):
@@ -183,7 +236,7 @@ class JobSettings(BaseSettings):
         return ids or None
 
 
-class Settings(ProxySettings, DataDirSettings, JobSettings, DatabaseSettings):
+class Settings(ProxySettings, BlobSettings, JobSettings, DatabaseSettings):
     """The API process."""
 
     model_config = _COMMON
@@ -319,7 +372,7 @@ class QueueSettings(BaseSettings):
         return tuple(self.worker_pools.split(","))
 
 
-class DaemonSettings(QueueSettings, EngineSettings, DataDirSettings, JobSettings, DatabaseSettings):
+class DaemonSettings(QueueSettings, EngineSettings, BlobSettings, JobSettings, DatabaseSettings):
     """The batch daemon."""
 
     model_config = _COMMON

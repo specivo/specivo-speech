@@ -2,7 +2,7 @@
 
 Each start registers a new row in ``workers`` (a fresh id). Besides the worker loop the
 daemon runs the housekeeping loop that returns jobs with an expired lease to the queue
-(there is no separate housekeeper process yet).
+and runs the blob sweep (there is no separate housekeeper process yet).
 
 SIGTERM and SIGINT stop claiming and hand the current job back (see ``workers.daemon``);
 a second one hands it back without waiting for the grace period. A signal during the
@@ -25,7 +25,6 @@ import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
 from typing import Any
 
 from specivo_speech.core.ids import new_id
@@ -191,25 +190,48 @@ def _mark_stopped(worker_id: uuid.UUID) -> None:
         log.warning("Could not mark the worker stopped: %s", exc)
 
 
+# The first blob sweep waits this long after the start: a daemon in a restart loop does not sweep each time.
+_FIRST_BLOB_SWEEP_SECS = 60.0
+
+
+def _housekeeping_tasks(settings: DaemonSettings, blobs: Any) -> list[Any]:
+    """The blob sweep, unless ``BLOB_SWEEP_SECS`` is 0."""
+    from specivo_speech.blob.sweep import BlobSweeper
+    from specivo_speech.queue.recovery import Periodic
+
+    if settings.blob_sweep_secs <= 0:
+        return []
+    sweeper = BlobSweeper(blobs, grace_secs=settings.blob_orphan_grace_secs, batch=settings.blob_sweep_batch)
+    return [
+        Periodic(
+            "blob sweep",
+            settings.blob_sweep_secs,
+            sweeper.run_once,
+            first_after_secs=min(_FIRST_BLOB_SWEEP_SECS, settings.blob_sweep_secs),
+        )
+    ]
+
+
 def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, manager: Any) -> None:
+    from specivo_speech.blob.factory import open_store
     from specivo_speech.queue.recovery import Housekeeper
     from specivo_speech.queue.wakeup import make_waiter
     from specivo_speech.store.engine import dispose_sync, sync_engine
     from specivo_speech.workers.daemon import Worker
-    from specivo_speech.workers.transcribe_job import Dirs
 
+    blobs = open_store(settings)
     loaded = manager.current_id()
     report_state(worker_id, "idle", [loaded] if loaded else [])
     worker = Worker(
         worker_id=worker_id,
         manager=manager,
-        dirs=Dirs(uploads=Path(settings.uploads_dir), transcripts=Path(settings.transcripts_dir)),
+        blobs=blobs,
         config=config,
         waiter=make_waiter(config, sync_engine()),
         idle_unload_secs=settings.model_idle_unload_secs,
         hurry=hurry_flag,
     )
-    housekeeper = Housekeeper(config).start()
+    housekeeper = Housekeeper(config, _housekeeping_tasks(settings, blobs)).start()
     try:
         worker.run(shutdown_flag)
     finally:

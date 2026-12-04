@@ -1,6 +1,5 @@
 import asyncio
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
@@ -20,10 +19,6 @@ async def lifespan(app: FastAPI):
     from specivo_speech.store.migrate import prepare_schema
 
     await asyncio.to_thread(prepare_schema, settings.migrate_on_start)
-
-    # Ensure the upload and transcript directories exist
-    Path(settings.uploads_dir).mkdir(parents=True, exist_ok=True)
-    Path(settings.transcripts_dir).mkdir(parents=True, exist_ok=True)
 
     yield
     await engine.dispose_async()

@@ -380,3 +380,17 @@ def count_by_status(conn: Connection) -> dict[str, int]:
     """Jobs of all tenants by status (admin status)."""
     rows = conn.execute(select(jobs.c.status, func.count()).group_by(jobs.c.status)).all()
     return {status: count for status, count in rows}
+
+
+@tenant_scoped
+def unfinished_ids(conn: Connection, tenant: TenantContext, job_ids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+    """Those of these jobs that are still queued or running (their work files are
+    kept by the blob sweep)."""
+    if not job_ids:
+        return set()
+    stmt = select(jobs.c.id).where(
+        jobs.c.tenant_id == tenant.tenant_id,
+        jobs.c.id.in_(list(job_ids)),
+        jobs.c.status.in_(("queued", "running")),
+    )
+    return {uuid.UUID(str(job_id)) for job_id in conn.execute(stmt).scalars()}

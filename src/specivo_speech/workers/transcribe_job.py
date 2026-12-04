@@ -14,22 +14,24 @@ transcription the job is finishing: only a lost lease stops it then.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import time
 import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Connection
 
+from specivo_speech.blob import keys as blob_keys
+from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.registry import model_registry as reg
-from specivo_speech.store import blob_keys
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, outbox, transcripts, usage
 from specivo_speech.store.repos.transcripts import NewTranscript
@@ -44,12 +46,6 @@ TRANSCRIPT_FORMAT_VERSION = 1
 
 class LostClaim(Exception):
     """The job is no longer this worker's: handed to another worker, or deleted."""
-
-
-@dataclass(frozen=True)
-class Dirs:
-    uploads: Path
-    transcripts: Path
 
 
 @dataclass(frozen=True)
@@ -72,11 +68,15 @@ def _input(conn: Connection, tenant: TenantContext, job: JobRow) -> FileRow:
     return file
 
 
-def _source_path(file: FileRow, dirs: Dirs) -> Path:
-    path = blob_keys.local_path(dirs.uploads, file.blob_key or "")
-    if not path.exists():
-        raise SourceMissing(f"source content is missing for file {file.id}")
-    return path
+@contextmanager
+def _source(blobs: TenantBlobs, file: FileRow) -> Generator[Path]:
+    """The input as a local file for ffprobe and the engines (a copy from object
+    storage, removed when the block ends; the blob's own file on a local store)."""
+    try:
+        with blobs.materialise(file.blob_key or "") as path:
+            yield path
+    except BlobNotFound as exc:
+        raise SourceMissing(f"source content is missing for file {file.id}") from exc
 
 
 def _stage(tenant: TenantContext, job: JobRow, worker_id: uuid.UUID, stage: str, data: dict[str, Any]) -> None:
@@ -87,29 +87,24 @@ def _stage(tenant: TenantContext, job: JobRow, worker_id: uuid.UUID, stage: str,
 
 
 def _write_transcript(
-    job: JobRow, dirs: Dirs, document: dict[str, Any], facts: dict[str, Any]
-) -> tuple[NewTranscript, Path]:
-    """Store the document as a blob (via a temporary name); the row is written later."""
+    job: JobRow, blobs: TenantBlobs, document: dict[str, Any], facts: dict[str, Any]
+) -> NewTranscript:
+    """Store the document as a blob (atomically); the row is written later."""
     transcript_id = new_id()
-    key = blob_keys.transcript(TenantContext(job.tenant_id), transcript_id)
-    target = blob_keys.local_path(dirs.transcripts, key)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    key = blob_keys.transcript(blobs.tenant, transcript_id)
     content = json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8")
-    partial = target.with_name(target.name + ".part")
-    partial.write_bytes(content)
-    partial.replace(target)
-    new = NewTranscript(
+    stored = blobs.put_bytes(key, content)
+    return NewTranscript(
         id=transcript_id,
         job_id=job.id,
         blob_key=key,
-        size=len(content),
-        sha256=hashlib.sha256(content).hexdigest(),
+        size=stored.size,
+        sha256=stored.sha256,
         format_version=TRANSCRIPT_FORMAT_VERSION,
         languages=[facts["language"]],
         duration_ms=int((facts["duration_secs"] or 0) * 1000),
         segment_count=len(document.get("segments") or []),
     )
-    return new, target
 
 
 def _finish(
@@ -148,7 +143,7 @@ def _finish(
     job_events.add(conn, tenant, job.id, "succeeded", {"transcript_id": str(transcript.id)})
 
 
-def _release_source(tenant: TenantContext, job: JobRow, file: FileRow, dirs: Dirs) -> None:
+def _release_source(blobs: TenantBlobs, job: JobRow, file: FileRow) -> None:
     """After success: drop the uploaded content when the request's retention says so.
 
     The job has succeeded (committed) already: a failure here is logged, never reported
@@ -156,25 +151,63 @@ def _release_source(tenant: TenantContext, job: JobRow, file: FileRow, dirs: Dir
     """
     if (job.request.get("retention") or {}).get("source") != "delete_on_success":
         return
+    tenant = blobs.tenant
     try:
         with begin(tenant) as conn:
             files.mark_deleted(conn, tenant, file.id)
-        blob_keys.remove_local(dirs.uploads, file.blob_key or "")
+        blobs.delete(file.blob_key or "")
     except Exception as exc:
         log.warning("Job %s succeeded, but its source could not be released: %s", job.id, exc)
 
 
-def process(job: JobRow, manager: Any, worker_id: uuid.UUID, dirs: Dirs, stop: StopSignal | None = None) -> None:
+def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, stop: StopSignal | None = None) -> None:
     """Run a claimed job to success. Raises on failure (the caller records it), and
     ``StopRequested`` when it stopped at a safe point."""
-    from specivo_speech.media.probe import duration_seconds
-    from specivo_speech.transcript.builder import build_transcript_json
-
     stop = stop or StopSignal()
     tenant = TenantContext(job.tenant_id)
+    blobs = store.for_tenant(tenant)
     with begin(tenant) as conn:
         file = _input(conn, tenant, job)
-    source = _source_path(file, dirs)
+    with _source(blobs, file) as source:
+        outcome = _recognise(job, manager, worker_id, source, stop)
+    # Finishing: a shutdown lets it store the result (with a bounded extra grace); a
+    # lost lease stops it here, before anything is written.
+    stop.finishing.set()
+    stop.check_lease()
+    document = _document(job, file, manager, outcome)
+    transcript = _write_transcript(job, blobs, document, outcome.facts)
+    try:
+        with begin(tenant) as conn:
+            _finish(conn, job, worker_id, transcript, outcome.facts)
+    except BaseException as exc:
+        if commit_outcome_unknown(exc):
+            log.warning("Job %s: the connection broke while finishing; transcript %s kept", job.id, transcript.id)
+        else:
+            _remove_quietly(blobs, transcript.blob_key)
+        raise
+    _release_source(blobs, job, file)
+    log.info(
+        "Job %s succeeded in %.1fs (model=%s language=%s)",
+        job.id,
+        outcome.transcribe_secs,
+        outcome.plan.model_id,
+        outcome.plan.language,
+    )
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    plan: Plan
+    raw: Any
+    transcribe_secs: float
+    facts: dict[str, Any]
+
+
+def _recognise(job: JobRow, manager: Any, worker_id: uuid.UUID, source: Path, stop: StopSignal) -> _Outcome:
+    """Load the model, probe and transcribe the local copy of the input."""
+    from specivo_speech.media.probe import duration_seconds
+
+    tenant = TenantContext(job.tenant_id)
     request = job.request
     stop.check()
     spec = manager.ensure(request.get("model") or reg.DEFAULT_MODEL_ID)
@@ -189,23 +222,6 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, dirs: Dirs, stop: S
     started = time.monotonic()
     raw = manager.transcribe(plan.model_id, source, plan.language, plan.diarize_method)
     transcribe_secs = time.monotonic() - started
-    # Finishing: a shutdown lets it store the result (with a bounded extra grace); a
-    # lost lease stops it here, before anything is written.
-    stop.finishing.set()
-    stop.check_lease()
-    document = build_transcript_json(
-        raw=raw,
-        file_id=str(job.id),
-        original_name=file.filename or "",
-        language=plan.language,
-        no_diarize=plan.diarize_method == "none",
-        device=manager._device,
-        transcribe_secs=transcribe_secs,
-        recording_datetime=request.get("recording_datetime"),
-        compute_type=manager._compute_type,
-        model_id=plan.model_id,
-        diarize_method=plan.diarize_method,
-    )
     facts = {
         "model": plan.model_id,
         "language": plan.language,
@@ -214,15 +230,31 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, dirs: Dirs, stop: S
         "transcribe_secs": round(transcribe_secs, 3),
         "device": manager._device,
     }
-    transcript, target = _write_transcript(job, dirs, document, facts)
+    return _Outcome(plan=plan, raw=raw, transcribe_secs=transcribe_secs, facts=facts)
+
+
+def _document(job: JobRow, file: FileRow, manager: Any, outcome: _Outcome) -> dict[str, Any]:
+    from specivo_speech.transcript.builder import build_transcript_json
+
+    plan = outcome.plan
+    return build_transcript_json(
+        raw=outcome.raw,
+        file_id=str(job.id),
+        original_name=file.filename or "",
+        language=plan.language,
+        no_diarize=plan.diarize_method == "none",
+        device=manager._device,
+        transcribe_secs=outcome.transcribe_secs,
+        recording_datetime=job.request.get("recording_datetime"),
+        compute_type=manager._compute_type,
+        model_id=plan.model_id,
+        diarize_method=plan.diarize_method,
+    )
+
+
+def _remove_quietly(blobs: TenantBlobs, key: str) -> None:
+    """Best effort: a blob left behind is an orphan the blob sweep removes."""
     try:
-        with begin(tenant) as conn:
-            _finish(conn, job, worker_id, transcript, facts)
-    except BaseException as exc:
-        if commit_outcome_unknown(exc):
-            log.warning("Job %s: the connection broke while finishing; transcript %s kept", job.id, target.name)
-        else:
-            target.unlink(missing_ok=True)
-        raise
-    _release_source(tenant, job, file, dirs)
-    log.info("Job %s succeeded in %.1fs (model=%s language=%s)", job.id, transcribe_secs, plan.model_id, plan.language)
+        blobs.delete(key)
+    except Exception as exc:
+        log.warning("Could not remove blob of tenant %s: %s", blobs.tenant.tenant_id, str(exc).strip()[:200])

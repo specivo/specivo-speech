@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import uuid
-from pathlib import Path
 from typing import Any
 
+from specivo_speech.blob.base import BlobStore
+from specivo_speech.blob.factory import open_store
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import jobs
 from specivo_speech.store.rows import JobRow
-from specivo_speech.workers.transcribe_job import Dirs, _finish, _write_transcript
+from specivo_speech.workers.transcribe_job import _finish, _write_transcript
 
 WORKER = uuid.UUID("01900000-0000-7000-8000-000000000001")
 
@@ -32,9 +33,9 @@ def claim(worker_id: uuid.UUID = WORKER, lease_secs: float = 300, pools: tuple[s
     return job
 
 
-def succeed(job: JobRow, dirs: Dirs, document: dict[str, Any], worker_id: uuid.UUID = WORKER) -> uuid.UUID:
+def succeed(job: JobRow, store: BlobStore, document: dict[str, Any], worker_id: uuid.UUID = WORKER) -> uuid.UUID:
     """Finish a claimed job as the worker does; returns the transcript's id."""
-    transcript, _ = _write_transcript(job, dirs, document, FACTS)
+    transcript = _write_transcript(job, store.for_tenant(TenantContext(job.tenant_id)), document, FACTS)
     with begin(TenantContext(job.tenant_id)) as conn:
         _finish(conn, job, worker_id, transcript, FACTS)
     return transcript.id
@@ -47,8 +48,9 @@ def fail(job: JobRow, worker_id: uuid.UUID = WORKER, retryable: bool = False) ->
         return jobs.record_failure(conn, tenant, job.id, worker_id=worker_id, failure=failure)
 
 
-def dirs_of(settings: Any) -> Dirs:
-    return Dirs(uploads=Path(settings.uploads_dir), transcripts=Path(settings.transcripts_dir))
+def store_of(settings: Any) -> BlobStore:
+    """The blob store of these settings (the API's)."""
+    return open_store(settings)
 
 
 def other_id() -> uuid.UUID:

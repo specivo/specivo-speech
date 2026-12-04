@@ -13,6 +13,13 @@
 # - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
 #   CPU weight, so the host's other services keep priority.
 # - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
+# - Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API and the
+#   daemon (BLOB_STORE=local). For S3-compatible object storage instead, set in .env
+#   (see .env.example) and drop the `blobs` mounts:
+#     BLOB_STORE=s3
+#     S3_BUCKET=speech-blobs
+#     S3_ENDPOINT_URL=https://s3.example.test   (empty for AWS)
+#     S3_ACCESS_KEY_ID=...  S3_SECRET_ACCESS_KEY=...
 x-common: &common
   image: ${SPECIVO_SPEECH_IMAGE:-specivo/specivo-speech}:${IMAGE_TAG:?set IMAGE_TAG}
   env_file: .env
@@ -37,8 +44,7 @@ services:
     mem_limit: 512m
     memswap_limit: 512m
     volumes:
-      - uploads:/data/uploads
-      - transcripts:/data/transcripts
+      - blobs:/data/blobs
     networks: [db_net, speech_net]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/health"]
@@ -86,16 +92,14 @@ services:
     memswap_limit: 2560m
     cpu_shares: 256
     volumes:
-      - uploads:/data/uploads
-      - transcripts:/data/transcripts
+      - blobs:/data/blobs
       - gigaam:/home/app/.cache/gigaam
     networks: [db_net]
     depends_on:
       speech-api: {condition: service_healthy}
 
 volumes:
-  uploads:
-  transcripts:
+  blobs:
   gigaam:
 
 networks:

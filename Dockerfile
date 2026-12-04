@@ -42,11 +42,11 @@ FROM build-base AS build-api
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra server
+    uv sync --frozen --no-install-project --extra server --extra s3
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra server
+    uv sync --frozen --no-editable --extra server --extra s3
 
 FROM build-base AS build-cpu
 # The engine extra of the CPU image: gigaam (small) or daemon-cpu (WhisperX, pyannote,
@@ -55,21 +55,21 @@ ARG CPU_ENGINE_EXTRA=gigaam
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra server --extra "${CPU_ENGINE_EXTRA}"
+    uv sync --frozen --no-install-project --extra server --extra s3 --extra "${CPU_ENGINE_EXTRA}"
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra server --extra "${CPU_ENGINE_EXTRA}"
+    uv sync --frozen --no-editable --extra server --extra s3 --extra "${CPU_ENGINE_EXTRA}"
 
 FROM build-base AS build-cuda
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra daemon
+    uv sync --frozen --no-install-project --extra daemon --extra s3
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra daemon
+    uv sync --frozen --no-editable --extra daemon --extra s3
 
 # ---------------------------------------------------------------------------
 # Runtime base: ffmpeg, curl for health checks, a non-root user, data directories.
@@ -82,14 +82,13 @@ RUN apt-get update && apt-get upgrade -y \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10005 app \
     && useradd -u 10005 -g 10005 -d /home/app -m app \
-    && mkdir -p /data/uploads /data/transcripts \
+    && mkdir -p /data/blobs \
         /home/app/.cache/gigaam /home/app/.cache/huggingface \
     && chown -R 10005:10005 /data /home/app
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     HOME=/home/app \
-    UPLOADS_DIR=/data/uploads \
-    TRANSCRIPTS_DIR=/data/transcripts
+    BLOB_LOCAL_DIR=/data/blobs
 WORKDIR /home/app
 EXPOSE 8000
 

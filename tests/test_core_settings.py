@@ -8,10 +8,10 @@ from pathlib import Path
 import pytest
 
 from specivo_speech.core.settings import (
+    BlobSettings,
     ConfigurationError,
     DaemonSettings,
     DatabaseSettings,
-    DataDirSettings,
     EngineSettings,
     ProxySettings,
     QueueSettings,
@@ -23,7 +23,7 @@ from specivo_speech.core.settings import (
 
 _ALL_CLASSES = (
     DatabaseSettings,
-    DataDirSettings,
+    BlobSettings,
     ProxySettings,
     Settings,
     RealtimeSettings,
@@ -58,7 +58,25 @@ _DAEMON_VARS = (
     "GIGAAM_BATCH_SIZE",
 )
 
-_DIR_VARS = ("UPLOADS_DIR", "TRANSCRIPTS_DIR", "UPLOAD_DIR", "TRANSCRIPT_DIR")
+_DIR_VARS = (
+    "BLOB_STORE",
+    "BLOB_LOCAL_DIR",
+    "SCRATCH_DIR",
+    "S3_BUCKET",
+    "S3_ENDPOINT_URL",
+    "S3_REGION",
+    "S3_ADDRESSING_STYLE",
+    "S3_ACCESS_KEY_ID",
+    "S3_SECRET_ACCESS_KEY",
+    "S3_KEY_PREFIX",
+    "S3_PART_SIZE_MB",
+    "S3_CA_BUNDLE",
+    "BLOB_SWEEP_SECS",
+    "BLOB_ORPHAN_GRACE_SECS",
+    "BLOB_SWEEP_BATCH",
+    "UPLOADS_DIR",
+    "TRANSCRIPTS_DIR",
+)
 _PROXY_VARS = ("ROOT_PATH", "PROXY_HEADERS", "FORWARDED_ALLOW_IPS")
 
 
@@ -323,21 +341,60 @@ def test_psycopg_params_are_gone() -> None:
     assert not hasattr(DatabaseSettings, "psycopg_params")
 
 
-# --- data directories ---------------------------------------------------------------------
+# --- blob store ----------------------------------------------------------------------------
 
 
-def test_api_and_daemon_read_the_same_directory_variables(clean_env: pytest.MonkeyPatch) -> None:
-    assert (Settings().uploads_dir, Settings().transcripts_dir) == ("/data/uploads", "/data/transcripts")
-    clean_env.setenv("UPLOADS_DIR", "/srv/speech/uploads")
-    clean_env.setenv("TRANSCRIPTS_DIR", "/srv/speech/transcripts")
+def test_api_and_daemon_read_the_same_blob_variables(clean_env: pytest.MonkeyPatch) -> None:
     for settings in (Settings(), DaemonSettings()):
-        assert (settings.uploads_dir, settings.transcripts_dir) == ("/srv/speech/uploads", "/srv/speech/transcripts")
+        assert (settings.blob_store, settings.blob_local_dir) == ("local", "/data/blobs")
+        assert (settings.blob_sweep_secs, settings.blob_orphan_grace_secs, settings.blob_sweep_batch) == (
+            3600,
+            86400,
+            1000,
+        )
+    clean_env.setenv("BLOB_LOCAL_DIR", "/srv/speech/blobs")
+    for settings in (Settings(), DaemonSettings()):
+        assert settings.blob_local_dir == settings.disk_path() == "/srv/speech/blobs"
 
 
-def test_the_old_api_directory_names_are_not_read(clean_env: pytest.MonkeyPatch) -> None:
-    clean_env.setenv("UPLOAD_DIR", "/srv/old/uploads")
-    clean_env.setenv("TRANSCRIPT_DIR", "/srv/old/transcripts")
-    assert (Settings().uploads_dir, Settings().transcripts_dir) == ("/data/uploads", "/data/transcripts")
+def test_the_old_directory_variables_are_not_read(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("UPLOADS_DIR", "/srv/old/uploads")
+    clean_env.setenv("TRANSCRIPTS_DIR", "/srv/old/transcripts")
+    assert Settings().blob_local_dir == "/data/blobs"
+    assert not hasattr(Settings(), "uploads_dir")
+
+
+def test_s3_settings(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("BLOB_STORE", "s3")
+    clean_env.setenv("S3_BUCKET", "speech-blobs")
+    clean_env.setenv("S3_ENDPOINT_URL", "https://s3.example.test")
+    clean_env.setenv("S3_ACCESS_KEY_ID", "example-key-id")
+    clean_env.setenv("S3_SECRET_ACCESS_KEY", "example-secret-value")
+    clean_env.setenv("S3_KEY_PREFIX", "speech/")
+    settings = BlobSettings()
+    assert settings.s3_addressing_style == "path" and settings.s3_part_size_mb == 16
+    assert settings.s3_secret_access_key is not None
+    assert settings.s3_secret_access_key.get_secret_value() == "example-secret-value"
+    assert "example-secret-value" not in repr(settings) and "example-key-id" not in repr(settings)
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        ({"BLOB_STORE": "s3"}, "S3_BUCKET"),
+        ({"BLOB_STORE": "s3", "S3_BUCKET": "b", "S3_ACCESS_KEY_ID": "k"}, "S3_SECRET_ACCESS_KEY"),
+        ({"S3_KEY_PREFIX": "speech"}, "S3_KEY_PREFIX"),
+        ({"S3_KEY_PREFIX": "../speech/"}, "S3_KEY_PREFIX"),
+        ({"S3_PART_SIZE_MB": "4"}, "S3_PART_SIZE_MB"),
+        ({"BLOB_STORE": "nfs"}, "BLOB_STORE"),
+        ({"BLOB_ORPHAN_GRACE_SECS": "10"}, "BLOB_ORPHAN_GRACE_SECS"),
+    ],
+)
+def test_bad_blob_settings_are_refused(clean_env: pytest.MonkeyPatch, env: dict[str, str], message: str) -> None:
+    for name, value in env.items():
+        clean_env.setenv(name, value)
+    with pytest.raises(ValueError, match=message):
+        BlobSettings()
 
 
 # --- reverse proxy -------------------------------------------------------------------------
