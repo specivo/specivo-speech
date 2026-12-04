@@ -27,6 +27,7 @@ from specivo_speech.core.settings import EngineSettings, load_engine_settings
 from specivo_speech.engines import batching, recognition_audio
 from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
 from specivo_speech.engines.versions import library_version
+from specivo_speech.registry import installed
 from specivo_speech.stages.protocols import ModelEntry, StageContext
 from specivo_speech.stages.types import (
     AdapterInfo,
@@ -99,18 +100,16 @@ class _Model:
         return out
 
 
+def checkpoint_name(model: ModelEntry) -> str:
+    """The package's model name, which is also the checkpoint's file name (``<name>.ckpt``)."""
+    return str(model.options.get("checkpoint", "v4_ctc"))
+
+
 def checkpoint_dir(model: ModelEntry, settings: EngineSettings) -> str:
-    """Where GigaAM's checkpoint is (``MODELS_DIR/gigaam``, not the package's
-    ``~/.cache/gigaam``). With a read-only directory a missing checkpoint fails here,
-    before the package would try to download it. Only the checkpoint is checked: enough
-    for ``v4_ctc``; GigaAM models with tokenizer files (``*_rnnt``, ``*e2e*``) need
-    those too (here and in ``fetch-models``) before they are registered."""
-    root = models_dir.gigaam_dir(settings.models_dir)
-    name = model.weights or "v4_ctc"
-    if settings.models_read_only and not (root / f"{name}.ckpt").is_file():
-        hint = models_dir.fetch_hint(model.id)
-        raise models_dir.not_installed(f"GigaAM checkpoint {name}.ckpt", settings.models_dir, hint)
-    return str(root)
+    """Where GigaAM's checkpoint is: ``MODELS_DIR/<id>/``, installed by ``models install``
+    (not the package's ``~/.cache/gigaam``). A model that is not installed fails here,
+    before the package would try to download it."""
+    return str(installed.require(model, settings.models_dir))
 
 
 def _load_backend(model: ModelEntry, device: str) -> GigaAMBackend:
@@ -125,7 +124,7 @@ def _load_backend(model: ModelEntry, device: str) -> GigaAMBackend:
         torch.set_num_threads(threads)
     torch_device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
     with models_dir.loading(f"GigaAM model {model.id}", model.id, settings):
-        loaded = gigaam.load_model(model.weights or "v4_ctc", device=torch_device, download_root=root)
+        loaded = gigaam.load_model(checkpoint_name(model), device=torch_device, download_root=root)
     return _Model(loaded, torch_device)
 
 
@@ -153,7 +152,7 @@ class GigaAMRecognizer:
 
     def load(self, model: ModelEntry | None, device: str = "cpu", compute_type: str = "") -> None:
         if model is None:
-            raise ValueError("a GigaAM recogniser loads a registry entry")
+            raise ValueError("a GigaAM recogniser loads a catalogue entry")
         if self.batch_size is None:
             configured = load_engine_settings().gigaam_batch_size
             self.batch_size = configured if configured is not None else DEFAULT_BATCH_SIZE

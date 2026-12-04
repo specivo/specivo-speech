@@ -53,6 +53,7 @@ JOB_ERROR_CODES = (
     "media_failed",
     "handover_limit",
     "invalid_request",
+    "model_not_installed",
     "transcription_failed",
     "worker_crashed",
     "unsupported_language",
@@ -98,6 +99,8 @@ WARNING_CODES = (
 
 class ModelSettings(ResponseModel):
     recognition: str | None = Field(description="The model that runs (or ran) the recognition.")
+    alignment: str | None = Field(default=None, description="The pinned aligner, when the request pinned one.")
+    diarization: str | None = Field(default=None, description="The pinned diarizer, when the request pinned one.")
 
 
 class DiarizationSettings(ResponseModel):
@@ -112,6 +115,7 @@ class TranscriptionSettings(ResponseModel):
     """A transcription as it runs: every default filled in at submit."""
 
     language: str = Field(description="`auto` or the language code that runs.")
+    tier: str | None = open_string(("fast", "balanced", "accurate"), "The requested tier.", default=None)
     models: ModelSettings = Field(description="The resolved model of each stage.")
     word_timings: WordTimings
     diarization: DiarizationSettings
@@ -190,6 +194,13 @@ class JobResource(ResponseModel):
     )
     priority: int
     request: JobRequest
+    plan: dict[str, Any] | None = Field(
+        default=None,
+        description="Transcriptions: the model of each stage as the planner chose it at submit, with the reason "
+        "(`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable` or `not_requested`; `model`, or "
+        "`models` per language for the alignment; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, "
+        "`coverage`, `default`). The shape may grow inside `/v1`.",
+    )
     input_file_id: uuid.UUID | None
     attempt: int = Field(description="Attempts spent so far (restarts and deploys spend none).")
     max_attempts: int

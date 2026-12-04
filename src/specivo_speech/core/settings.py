@@ -13,7 +13,8 @@ defaults are the ones the processes used before they shared this module.
 - ``EngineSettings``: what the engines read when they load a model, and where the models
   live (``MODELS_DIR``, ``MODELS_READ_ONLY``; see ``core.models_dir``).
 - ``DatabaseSettings``: the connection alone, for the migration and key commands.
-- ``JobSettings``: model defaults and retries of jobs (API and daemon).
+- ``JobSettings``: routing rules and retries of jobs (API and daemon).
+- ``CatalogueSettings``: the model catalogue's deployment overlay (``MODELS_OVERLAY_DIR``).
 - ``QueueSettings``: leases, sweeps, retries, pools, shutdown and wake-ups (daemon).
 - ``MediaSettings``: what the media worker accepts, and the limits of ffmpeg and ffprobe.
 - ``SandboxSettings``: ``MEDIA_SANDBOX`` (daemon and realtime worker).
@@ -41,8 +42,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
 
@@ -234,22 +235,58 @@ class ProxySettings(BaseSettings):
         }
 
 
-class JobSettings(BaseSettings):
+class CatalogueSettings(BaseSettings):
+    """The model catalogue: the built-in YAML plus a deployment overlay (API, workers, the
+    ``models`` command; they must all see the same overlay)."""
+
+    model_config = _COMMON
+
+    # A directory of *.yaml files that add models or override fields of built-in ones
+    # (registry.catalogue); unset: the built-in catalogue alone.
+    models_overlay_dir: Path | None = Field(default=None, alias="MODELS_OVERLAY_DIR")
+
+
+class RoutingRule(BaseModel):
+    """One deployment routing rule: when the request's language (and tier, when given)
+    match, ``use`` is the recogniser. First match wins (pipeline.planner)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    language: tuple[str, ...] | None = None
+    tier: Literal["fast", "balanced", "accurate"] | None = None
+    use: str = Field(min_length=1, max_length=100)
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def _one_or_many(cls, v: Any) -> Any:
+        return (v,) if isinstance(v, str) else v
+
+
+def _routing_rules(value: Any) -> Any:
+    """``ROUTING_RULES`` is YAML (flow style fits one line), e.g.
+    ``[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]``."""
+    if not isinstance(value, str):
+        return value
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(value)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"ROUTING_RULES is not valid YAML: {exc}") from exc
+    return [] if parsed is None else parsed
+
+
+class JobSettings(CatalogueSettings):
     """How transcription jobs are made and retried: read by the API (at submit) and the daemon."""
 
     model_config = _COMMON
 
-    # Unset: the registry's default model.
-    default_model: str | None = Field(default=None, alias="DEFAULT_MODEL")
-    # Comma-separated model ids offered by GET /models; empty: every model.
-    enabled_models: str = Field(default="", alias="ENABLED_MODELS")
+    # Ordered routing rules (YAML list of {language, tier, use}); empty: the built-in order.
+    routing_rules: Annotated[tuple[RoutingRule, ...], BeforeValidator(_routing_rules), NoDecode] = Field(
+        default=(), alias="ROUTING_RULES"
+    )
     # Automatic retries of a failed or interrupted job: it gets 1 + MAX_FILE_RETRIES attempts.
     max_file_retries: int = Field(default=2, ge=0, alias="MAX_FILE_RETRIES")
-
-    def enabled_model_ids(self) -> list[str] | None:
-        """The ENABLED_MODELS list, or None for every model."""
-        ids = [x.strip() for x in self.enabled_models.split(",") if x.strip()]
-        return ids or None
 
 
 class Settings(ProxySettings, BlobSettings, JobSettings, DatabaseSettings):
@@ -397,17 +434,23 @@ def default_models_dir() -> Path:
     return base / _MODELS_SUBDIR
 
 
-class EngineSettings(BaseSettings):
-    """Read by the engines when they load a model (batch daemon and realtime worker)."""
+class EngineSettings(CatalogueSettings):
+    """Read by the engines when they load a model (batch daemon, realtime worker, the
+    ``models`` command)."""
 
     model_config = _COMMON
 
     # The one directory every model weight and library cache lives in (core.models_dir).
     models_dir: Path = Field(default_factory=default_models_dir, alias="MODELS_DIR")
-    # true: the directory is only read (a read-only mount, models fetched ahead of time
-    # with `specivo-speech fetch-models`); nothing is downloaded, a missing model fails.
-    models_read_only: EnvFlag = Field(default=False, alias="MODELS_READ_ONLY")
+    # true (default): workers only read the directory (a read-only mount; models are
+    # installed ahead of time with `specivo-speech models install`). false: the start-up
+    # check wants it writable. Workers never download either way; `models install`
+    # always writes.
+    models_read_only: EnvFlag = Field(default=True, alias="MODELS_READ_ONLY")
+    # Only `models install` uses it (gated models); never stored, never sent elsewhere.
     hf_token: SecretStr | None = Field(default=None, alias="HF_TOKEN")
+    # The model hub `models install` downloads from (a mirror for an air-gapped site).
+    hf_endpoint: str = Field(default="https://huggingface.co", alias="HF_ENDPOINT")
     whisper_threads: int = Field(default=8, alias="WHISPER_THREADS")
     # Unset: the engine's own default.
     torch_num_threads: int | None = Field(default=None, alias="TORCH_NUM_THREADS")
@@ -424,6 +467,18 @@ class EngineSettings(BaseSettings):
     @classmethod
     def _absolute_models_dir(cls, v: Path) -> Path:
         return v.expanduser().absolute()
+
+    @field_validator("hf_endpoint")
+    @classmethod
+    def _https_hub(cls, v: str) -> str:
+        """The hub token goes to this address: https only (http only to this machine)."""
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(v)
+        local = parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1")
+        if not parts.hostname or not (parts.scheme == "https" or local):
+            raise ValueError("an https URL (http only for localhost)")
+        return v.rstrip("/")
 
     def hf_token_value(self) -> str | None:
         """The Hugging Face token itself, for the library call that needs it."""
@@ -523,8 +578,6 @@ class DaemonSettings(QueueSettings, MediaSettings, EngineSettings, BlobSettings,
     device: str = Field(default="cuda", alias="DEVICE")
     compute_type: str = Field(default="float16", alias="COMPUTE_TYPE")
     diarize_device: str | None = Field(default=None, alias="DIARIZE_DEVICE")
-    # Load the default model at start (true) or with the first file (false).
-    preload_model: EnvFlag = Field(default=True, alias="PRELOAD_MODEL")
     # Release the model after this many idle seconds; 0 keeps it loaded.
     model_idle_unload_secs: float = Field(default=0.0, alias="MODEL_IDLE_UNLOAD_SECS")
     migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")

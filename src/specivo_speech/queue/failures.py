@@ -44,21 +44,26 @@ def is_retryable(exc: BaseException) -> bool:
     from sqlalchemy.exc import DataError
 
     from specivo_speech.core.errors import PermanentFileError
-    from specivo_speech.registry import model_registry as reg
+    from specivo_speech.pipeline.planner import InvalidPlan
+    from specivo_speech.registry.catalogue import UnknownModel
 
     cause, _stage = root_cause(exc)
-    return not isinstance(cause, (PermanentFileError, reg.ComboError, DataError))
+    return not isinstance(cause, (PermanentFileError, UnknownModel, InvalidPlan, DataError))
 
 
 def _known_failures() -> list[tuple[type[BaseException], str, str]]:
     from specivo_speech.core.errors import HandOverLimit, SourceMissing, UnsupportedInput
-    from specivo_speech.registry import model_registry as reg
+    from specivo_speech.core.models_dir import ModelNotInstalled
+    from specivo_speech.pipeline.planner import InvalidPlan
+    from specivo_speech.registry.catalogue import UnknownModel
 
     return [
         (SourceMissing, "source_missing", "The uploaded media is no longer available."),
         (HandOverLimit, "handover_limit", "The job moved between workers too often."),
         (UnsupportedInput, "unsupported_input", "The uploaded file could not be read as audio or video."),
-        (reg.ComboError, "invalid_request", "The requested model, language or diarization is not supported."),
+        (UnknownModel, "invalid_request", "The job's plan names a model this worker's catalogue does not have."),
+        (InvalidPlan, "invalid_request", "The job has no plan this worker can run; submit it again."),
+        (ModelNotInstalled, "model_not_installed", "A model of the job's plan is not installed on the worker."),
     ]
 
 

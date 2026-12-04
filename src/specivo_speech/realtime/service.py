@@ -18,7 +18,8 @@ from typing import Protocol
 import numpy as np
 
 from specivo_speech.pipeline import windowing
-from specivo_speech.registry import model_registry as reg
+from specivo_speech.registry import catalogue
+from specivo_speech.registry.catalogue import ModelEntry
 
 log = logging.getLogger("realtime.service")
 
@@ -49,7 +50,7 @@ class Recognizer(Protocol):
 class GigaAMRecognizer:
     """The GigaAM stage adapter (``engines.gigaam_asr``) on in-memory audio."""
 
-    def __init__(self, spec: reg.ModelSpec, device: str = "cpu") -> None:
+    def __init__(self, spec: ModelEntry, device: str = "cpu") -> None:
         self.model_id = spec.id
         self._spec = spec
         self._device = device
@@ -76,15 +77,43 @@ class GigaAMRecognizer:
         )
 
 
-def recognizer_for(model_id: str, device: str = "cpu") -> Recognizer:
-    spec = reg.get(model_id)
+def known_model(model_id: str) -> bool:
+    """The catalogue (with the deployment's overlay) has ``model_id``."""
+    from specivo_speech.core.settings import load_engine_settings
+
+    return catalogue.cached(load_engine_settings().models_overlay_dir).get(model_id) is not None
+
+
+def model_entry(model_id: str) -> ModelEntry:
+    """The catalogue entry of ``model_id`` (with the deployment's overlay); ValueError
+    when it is unknown or not allowed on the synchronous path (capability ``recognize``)."""
+    from specivo_speech.core.settings import load_engine_settings
+
+    spec = catalogue.cached(load_engine_settings().models_overlay_dir).get(model_id)
     if spec is None:
         raise ValueError(f"unknown model '{model_id}'")
-    if not spec.recognize:
-        raise ValueError(f"model '{model_id}' is not allowed for recognize (capability flag)")
-    if spec.engine == "gigaam":
+    if spec.kind != "recognizer" or not spec.capability("recognize", False):
+        raise ValueError(f"model '{model_id}' is not allowed for recognize (capability `recognize`)")
+    return spec
+
+
+def recognizer_for(model_id: str, device: str = "cpu") -> Recognizer:
+    spec = model_entry(model_id)
+    if spec.adapter == "gigaam":
         return GigaAMRecognizer(spec, device)
-    raise ValueError(f"no realtime adapter for engine '{spec.engine}'")
+    raise ValueError(f"no realtime adapter for '{spec.adapter}'")
+
+
+def resolve_language(spec: ModelEntry, requested: str | None) -> str:
+    """The language a phrase is recognised in: the requested one when the model covers
+    it; without one (or ``auto``) the model's only language. ValueError otherwise."""
+    if requested in (None, "", "auto"):
+        if len(spec.languages) == 1:
+            return spec.languages[0]
+        raise ValueError(f"model '{spec.id}' needs a language: one of {', '.join(spec.languages)}")
+    if spec.covers(requested):
+        return requested
+    raise ValueError(f"model '{spec.id}' does not cover language '{requested}'")
 
 
 class Busy(Exception):

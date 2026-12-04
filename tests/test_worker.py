@@ -17,9 +17,10 @@ from specivo_speech.blob.base import BlobStore
 from specivo_speech.blob.local import LocalBlobStore
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import new_id
+from specivo_speech.pipeline.planner import InvalidPlan
 from specivo_speech.queue import claims, failures, recovery
 from specivo_speech.queue.config import QueueConfig
-from specivo_speech.registry import model_registry as reg
+from specivo_speech.registry.catalogue import UnknownModel
 from specivo_speech.stages.errors import StageStopped
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
@@ -83,7 +84,12 @@ def _submit(tenant: Tenant, blobs: BlobStore, request: dict | None = None, max_a
             conn,
             tenant.context,
             jobs.NewJob(
-                id=new_id(), request=request or req, input_file_id=file_id, max_attempts=max_attempts, pool="inference"
+                id=new_id(),
+                request=request or req,
+                plan=helpers.plan_of(request or req),
+                input_file_id=file_id,
+                max_attempts=max_attempts,
+                pool="inference",
             ),
         )
     return job.id
@@ -111,7 +117,9 @@ def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
     job = _job(north, job_id)
     assert (job.status, job.claimed_by, job.lease_expires_at) == ("succeeded", None, None)
     assert job.result["model"] == "whisper-small" and job.result["language"] == "th"
-    assert _kinds(north, job_id) == ["claimed", *["stage_started", "stage_finished"] * 2, "succeeded"]
+    # voice activity, recognition and the planned Thai aligner (whisper-small times no words)
+    assert _kinds(north, job_id) == ["claimed", *["stage_started", "stage_finished"] * 3, "succeeded"]
+    assert job.plan is not None and job.plan["stages"]["alignment"]["models"] == {"th": "wav2vec2-large-xlsr-53-th"}
     (transcript,) = _table(transcripts)
     stored = storage.decode(blobs.read_bytes(transcript["blob_key"]))
     assert stored["segments"][0]["text"] == "Good morning."
@@ -121,7 +129,7 @@ def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
     assert str(document.id) == str(transcript["id"]) and document.source.file_id == job.input_file_id
     assert document.request["models"] == {"recognition": "whisper-small"}
     assert document.segments[0].confidence is None  # never derived from log probabilities
-    assert document.segments[0].word_timings == "failed"  # text without word times from the engine
+    assert document.segments[0].word_timings == "aligned"  # the aligner timed the words
     stages = {s.stage: s for s in document.stages}  # from the job's stage records
     assert list(stages) == ["vad", "language_id", "recognition", "alignment", "diarization", "punctuation"]
     assert (stages["recognition"].status, stages["recognition"].model) == ("ok", "whisper-small")
@@ -200,7 +208,8 @@ def test_client_errors_have_codes_and_fixed_messages() -> None:
 
     assert failures.client_error(SourceMissing("/data/t/x/content gone"))["code"] == "source_missing"
     assert failures.client_error(UnsupportedInput("ffmpeg said /x"))["code"] == "unsupported_input"
-    assert failures.client_error(reg.ComboError("bad"))["code"] == "invalid_request"
+    assert failures.client_error(UnknownModel("whisper-gone"))["code"] == "invalid_request"
+    assert failures.client_error(InvalidPlan("no plan"))["code"] == "invalid_request"
     detail = failures.client_error(MemoryError("CUDA out of memory on host gpu-7"))
     assert detail == {"code": "transcription_failed", "message": "The transcription failed.", "retryable": True}
 
@@ -357,7 +366,7 @@ def test_a_job_of_a_dead_worker_runs_again_and_spends_no_attempt(north: Tenant, 
         "claimed",
         "lease_lost",
         "claimed",
-        *["stage_started", "stage_finished"] * 2,
+        *["stage_started", "stage_finished"] * 3,
         "succeeded",
     ]
 
@@ -522,7 +531,8 @@ def test_a_result_after_a_lost_lease_is_dropped(north: Tenant, blobs: BlobStore)
 
 
 def test_shutdown_lets_a_job_finish_within_the_grace_period(north: Tenant, blobs: BlobStore) -> None:
-    job_id = _submit(north, blobs)
+    # Recognition is the last stage that runs (no alignment): no safe point after it.
+    job_id = _submit(north, blobs, _request(word_timings="off"))
     hold = threading.Event()
     manager = FakeHost(hold_transcribe=hold)
     worker = _worker(blobs, manager)
@@ -896,18 +906,23 @@ def test_the_job_records_its_stages_and_the_api_shows_them(north: Tenant, blobs:
         "vad": ("ok", None),
         "language_id": ("skipped", "not_needed"),  # the request names the language
         "recognition": ("ok", None),
-        "alignment": ("ok", "in_recognition"),
+        "alignment": ("ok", None),  # the plan's aligner (whisper-small times no words)
         "diarization": ("skipped", "not_requested"),
         "punctuation": ("ok", "in_recognition"),
     }
     resource = job_resource(job)
+    assert resource.plan is not None and resource.plan["stages"]["recognition"]["model"] == "whisper-small"
     assert resource.progress == 1.0 and resource.stage is None
     (recognition,) = [s for s in resource.stages if s.stage == "recognition"]
     assert (recognition.model, recognition.tries, recognition.restored) == ("whisper-small", 1, False)
     assert "key" not in recognition.model_dump()
     with begin() as conn:
         started = [e.data for e in job_events.list_for_job(conn, north.context, job_id) if e.kind == "stage_started"]
-    assert started == [{"stage": "recognition", "model": "whisper-small"}, {"stage": "vad", "model": "silero-vad-v6"}]
+    assert started == [  # newest first
+        {"stage": "alignment", "model": "wav2vec2-large-xlsr-53-th"},
+        {"stage": "recognition", "model": "whisper-small"},
+        {"stage": "vad", "model": "silero-vad-v6"},
+    ]
     assert _keys(blobs, "work") == []  # the checkpoints ended with the job
 
 
@@ -930,13 +945,13 @@ def test_a_retried_job_restores_the_finished_recognition(
     worker.round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.attempts) == ("queued", 1)
-    assert len(_keys(blobs, "work")) == 2 and _stages(north, job_id)["recognition"] == ("ok", None)
+    assert len(_keys(blobs, "work")) == 3 and _stages(north, job_id)["recognition"] == ("ok", None)
     helpers.make_due(north.context, job_id)
     worker.round(threading.Event())
     assert _job(north, job_id).status == "succeeded"
     assert manager.transcriptions == 1  # the second attempt did not transcribe again
     kinds = _kinds(north, job_id)
-    assert kinds[-4:] == ["claimed", "stage_restored", "stage_restored", "succeeded"]
+    assert kinds[-5:] == ["claimed", "stage_restored", "stage_restored", "stage_restored", "succeeded"]
     assert "stage_finished" in kinds[: kinds.index("retry_scheduled")]
     (recognition,) = [s for s in _job(north, job_id).stages or [] if s["stage"] == "recognition"]
     assert recognition["restored"] is True

@@ -17,7 +17,7 @@ import soundfile
 
 from specivo_speech.engines import align, diarize, gigaam_asr, silero, whisper
 from specivo_speech.engines.align import TimedWord
-from specivo_speech.registry import model_registry as reg
+from specivo_speech.registry import catalogue
 from specivo_speech.stages.errors import PermanentStageError, ResourceExhausted, StageStopped
 from specivo_speech.stages.types import (
     AudioRef,
@@ -150,7 +150,7 @@ class FakeWhisper:
 
 def _whisper(fake: FakeWhisper, model_id: str = "whisper-small", batch_size: int = 2) -> whisper.WhisperRecognizer:
     adapter = whisper.WhisperRecognizer(backend=lambda spec, device, compute: fake, batch_size=batch_size)
-    adapter.load(reg.get(model_id), "cpu", "int8")
+    adapter.load(catalogue.cached().require(model_id), "cpu", "int8")
     return adapter
 
 
@@ -217,7 +217,7 @@ def test_whisper_capabilities() -> None:
     caps = _whisper(FakeWhisper()).capabilities()
     assert caps.max_chunk_ms == 30_000 and caps.punctuates and not caps.native_word_timings
     assert caps.detects_language and caps.languages == ()
-    thai = _whisper(FakeWhisper(), "whisper-th-large-v3").capabilities()
+    thai = _whisper(FakeWhisper(), "whisper-th-large-v3-combined").capabilities()
     assert thai.languages == ("th",) and not thai.detects_language
 
 
@@ -247,7 +247,7 @@ class FakeGigaAM:
 
 def _gigaam(fake: FakeGigaAM) -> gigaam_asr.GigaAMRecognizer:
     adapter = gigaam_asr.GigaAMRecognizer(backend=lambda spec, device: fake, batch_size=2)
-    adapter.load(reg.get("gigaam-v4-ctc"), "cpu", "int8")
+    adapter.load(catalogue.cached().require("gigaam-v4-ctc"), "cpu", "int8")
     return adapter
 
 
@@ -322,11 +322,17 @@ class FakeAlignModel:
 class AlignLoader:
     loaded: list[str] = field(default_factory=list)
 
-    def __call__(self, language: str, device: str) -> FakeAlignModel:
-        if language == "xx":
-            raise PermanentStageError("alignment_unavailable", language)
+    def __call__(self, model: Any, language: str, device: str) -> FakeAlignModel:
         self.loaded.append(language)
         return FakeAlignModel(language)
+
+
+def _aligner(loader: AlignLoader) -> align.Wav2Vec2Aligner:
+    """The aligner with the plan's models for English and Thai."""
+    adapter = align.Wav2Vec2Aligner(backend=loader)
+    cat = catalogue.cached()
+    adapter.use({"en": cat.require("wav2vec2-base-960h-en"), "th": cat.require("wav2vec2-large-xlsr-53-th")})
+    return adapter
 
 
 def _segments(language: str = "en") -> list[RecSegment]:
@@ -340,7 +346,7 @@ def test_aligner_times_words_and_loads_a_language_on_demand(
     tmp_path: Path, ctx: KitContext, monkeypatch, caplog
 ) -> None:
     loader = AlignLoader()
-    adapter = align.Wav2Vec2Aligner(backend=loader)
+    adapter = _aligner(loader)
     adapter.load(None, "cpu", "int8")
     assert loader.loaded == [], "nothing is preloaded"
     audio = _audio(tmp_path)
@@ -353,14 +359,14 @@ def test_aligner_times_words_and_loads_a_language_on_demand(
 
 
 def test_aligner_without_a_model_for_the_language(tmp_path: Path, ctx: KitContext) -> None:
-    adapter = align.Wav2Vec2Aligner(backend=AlignLoader())
+    adapter = _aligner(AlignLoader())
     with pytest.raises(PermanentStageError) as raised:
-        adapter.align(_audio(tmp_path), _segments("xx"), "xx", ctx=ctx)
+        adapter.align(_audio(tmp_path), _segments("de"), "de", ctx=ctx)
     assert raised.value.code == "alignment_unavailable"
 
 
 def test_aligner_keeps_going_past_a_failed_segment(tmp_path: Path, ctx: KitContext, monkeypatch, caplog) -> None:
-    adapter = align.Wav2Vec2Aligner(backend=AlignLoader())
+    adapter = _aligner(AlignLoader())
     segments = [RecSegment(0, 500, 4000, "explode now"), *_segments()[1:]]
     out = run_aligner(adapter, _audio(tmp_path), segments, "en", ctx, monkeypatch, caplog)
     assert out[0].words == () and out[1].words
@@ -370,7 +376,7 @@ def test_aligner_keeps_going_past_a_failed_segment(tmp_path: Path, ctx: KitConte
 
 def test_aligner_stops_at_once_when_out_of_memory(tmp_path: Path, ctx: KitContext) -> None:
     loader = AlignLoader()
-    adapter = align.Wav2Vec2Aligner(backend=loader)
+    adapter = _aligner(loader)
     segments = [RecSegment(0, 500, 4000, "overflow here"), *_segments()[1:]]
     with pytest.raises(ResourceExhausted):
         adapter.align(_audio(tmp_path), segments, "en", ctx=ctx)
@@ -378,6 +384,8 @@ def test_aligner_stops_at_once_when_out_of_memory(tmp_path: Path, ctx: KitContex
 
 
 # -- pyannote (fake pipeline) ------------------------------------------------------
+
+PYANNOTE = catalogue.cached().require("pyannote-community-1")
 
 
 def test_diarizer_names_speakers_by_first_speech(tmp_path: Path, ctx: KitContext, monkeypatch) -> None:
@@ -388,8 +396,8 @@ def test_diarizer_names_speakers_by_first_speech(tmp_path: Path, ctx: KitContext
         progress(0.5)
         return [(6.0, 9.0, "SPEAKER_00"), (0.4, 5.5, "SPEAKER_01"), (9.5, 30.0, "SPEAKER_00"), (3.0, 3.0, "X")]
 
-    adapter = diarize.PyannoteDiarizer(token="secret-token-value", backend=lambda token, device: pipeline)
-    adapter.load(None, "cpu", "int8")
+    adapter = diarize.PyannoteDiarizer(backend=lambda model, device: pipeline)
+    adapter.load(PYANNOTE, "cpu", "int8")
     turns = run_diarizer(adapter, _audio(tmp_path), ctx, monkeypatch, DiarizeOptions(max_speakers=3))
     assert [(t.start_ms, t.end_ms, t.speaker) for t in turns] == [
         (400, 5500, "S1"),
@@ -397,7 +405,6 @@ def test_diarizer_names_speakers_by_first_speech(tmp_path: Path, ctx: KitContext
         (9500, 12000, "S2"),
     ]
     assert seen["options"].max_speakers == 3 and ctx.reports == [0.5]
-    assert "secret" not in repr(adapter)
 
 
 def test_no_adapter_logs_at_import_or_load(caplog) -> None:
@@ -416,8 +423,8 @@ def test_diarizer_stops_inside_the_pipeline_and_maps_out_of_memory(tmp_path: Pat
             progressed.append(step)
         return []
 
-    adapter = diarize.PyannoteDiarizer(backend=lambda token, device: pipeline)
-    adapter.load(None, "cpu", "int8")
+    adapter = diarize.PyannoteDiarizer(backend=lambda model, device: pipeline)
+    adapter.load(PYANNOTE, "cpu", "int8")
     stopping = KitContext(scratch_dir=tmp_path, stop_after=2)
     with pytest.raises(StageStopped):
         adapter.diarize(_audio(tmp_path), DiarizeOptions(), ctx=stopping)
@@ -426,7 +433,7 @@ def test_diarizer_stops_inside_the_pipeline_and_maps_out_of_memory(tmp_path: Pat
     def overflow(pcm: Any, options: DiarizeOptions, progress: Any) -> list[diarize.RawTurn]:
         raise RuntimeError("MPS backend out of memory")
 
-    adapter = diarize.PyannoteDiarizer(backend=lambda token, device: overflow)
-    adapter.load(None, "cpu", "int8")
+    adapter = diarize.PyannoteDiarizer(backend=lambda model, device: overflow)
+    adapter.load(PYANNOTE, "cpu", "int8")
     with pytest.raises(ResourceExhausted):
         adapter.diarize(_audio(tmp_path), DiarizeOptions(), ctx=KitContext(scratch_dir=tmp_path))

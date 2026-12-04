@@ -14,18 +14,22 @@
 #   S3_ADDRESSING_STYLE: path                  # virtual for AWS-style bucket host names
 #   S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
 #   S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
-# - Models: weights live in one host directory, bind-mounted at /models (MODELS_DIR)
-#   into every service that loads or fetches models: ${MODELS_HOST_DIR:-./models}
-#   (relative paths are relative to this file). The containers run as uid 10005, so the
-#   directory must belong to it, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR
-#   (or give the services `user: "<uid>:<gid>"` of the directory's owner). A process
-#   that cannot write it stops at start with this fix in its message. Fetch ahead of
-#   time with the fetch-models service:
-#     docker compose run --rm fetch-models [MODEL_ID ...]
-#   Read-only: fetch first, then mount with :ro and set MODELS_READ_ONLY=true for the
-#   service; nothing is downloaded then, and a missing model fails with a message that
-#   names fetch-models. Fetching first also keeps two services from downloading the
-#   same file at once on their first start.
+# - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
+#   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
+#   (the default), never download, and load only installed models. Install them first
+#   with the one-off `models` service, the only one with write access:
+#     docker compose run --rm models install MODEL_ID... [--device cpu|cuda]
+#     docker compose run --rm models list
+#     docker compose run --rm models verify
+#   The directory (${MODELS_HOST_DIR:-./models}, relative to this file) must belong to
+#   uid 10005, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR. Gated models
+#   (pyannote-community-1) need their terms accepted on the hub, `--accept-terms ID` and
+#   HF_TOKEN for that one command (`run --rm -e HF_TOKEN models install ...`). A worker registers what it can load; GET
+#   /v1/capabilities shows it, and a request nobody can serve is refused at submit.
+#   Deployment routing rules (ROUTING_RULES, on the api: first match wins), e.g.
+#     ROUTING_RULES: '[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]'
+#   A catalogue overlay (MODELS_OVERLAY_DIR, a directory of *.yaml) changes or adds
+#   entries; mount it into the api, the workers and the models service alike.
 x-db-env: &db-env
   POSTGRES_USER: ${POSTGRES_USER:-transcribe}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
@@ -56,6 +60,7 @@ services:
     environment:
       <<: *db-env
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
+      ROUTING_RULES: ${ROUTING_RULES:-}
     volumes:
       - blobs:/data/blobs
     ports:
@@ -75,12 +80,11 @@ services:
       <<: *db-env
       DEVICE: ${DEVICE:-cuda}
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
-      HF_TOKEN: ${HF_TOKEN:-}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
-      MODELS_READ_ONLY: ${MODELS_READ_ONLY:-false}
+      MODELS_READ_ONLY: "true"
     volumes:
       - blobs:/data/blobs
-      - ${MODELS_HOST_DIR:-./models}:/models
+      - ${MODELS_HOST_DIR:-./models}:/models:ro
     depends_on:
       postgres: {condition: service_healthy}
     deploy:
@@ -91,18 +95,19 @@ services:
               count: 1
               capabilities: [gpu]
 
-  fetch-models:
-    # One-off: downloads weights into the models directory (always read-write here),
-    # e.g. `docker compose run --rm fetch-models whisper-large-v3`. Never started by `up`.
+  models:
+    # One-off: installs models into the models directory (the only service that writes
+    # it), e.g. `docker compose run --rm models install whisper-large-v3 silero-vad-v6`.
+    # Never started by `up`.
     profiles: [tools]
     build:
       context: ../..
       target: cuda
-    # An entrypoint, so the model ids given to `run` are its arguments.
-    entrypoint: ["specivo-speech", "fetch-models"]
+    # An entrypoint, so the arguments given to `run` are the command's.
+    entrypoint: ["specivo-speech", "models"]
     environment:
-      HF_TOKEN: ${HF_TOKEN:-}
-      DEFAULT_MODEL: ${DEFAULT_MODEL:-}
+      DEVICE: ${DEVICE:-cuda}   # the quantization of a converted model follows it
+      HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models
 

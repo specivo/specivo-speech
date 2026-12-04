@@ -8,6 +8,12 @@ your own hardware.
 service. Interfaces, configuration and the database schema will change without notice
 before the first release. Do not run it in production yet.
 
+## Models
+
+No weights ship with the service. The model catalogue, how to install models
+(`specivo-speech models install`), routing rules and every model's licence and attribution are
+in [MODELS.md](MODELS.md).
+
 ## Development
 
 Python 3.13 and [uv](https://docs.astral.sh/uv/).

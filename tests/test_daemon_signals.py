@@ -81,7 +81,7 @@ def test_a_second_signal_asks_to_hand_back_at_once() -> None:
 
 
 def test_a_signal_while_waiting_for_the_database_stops_the_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No model load, no worker loop: _run returns (exit code 0)."""
+    """No model used, no worker loop: _run returns (exit code 0)."""
     from sqlalchemy.exc import OperationalError
 
     from specivo_speech.store import migrate
@@ -95,10 +95,13 @@ def test_a_signal_while_waiting_for_the_database_stops_the_start(monkeypatch: py
 
     monkeypatch.setattr(migrate, "prepare_schema", not_ready)
 
-    def no_model(*args: object) -> None:
-        raise AssertionError("must not load a model")
+    class NoModels:
+        """The host is made before the wait (it loads nothing); nothing may use it."""
 
-    monkeypatch.setattr(daemon_main, "_load_model", no_model)
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f"must not touch the models: {name}")
+
+    monkeypatch.setattr(daemon_main, "_model_host", lambda settings: NoModels())
     monkeypatch.setenv("ENVIRONMENT", "development")
     started = time.monotonic()
     try:

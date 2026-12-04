@@ -391,7 +391,11 @@ workers = Table(
     Column("host", Text, nullable=False),
     Column("version", Text, nullable=False),
     Column("devices", JSONType, nullable=False, server_default=text("'[]'")),
+    # The models loaded now, and the catalogue ids this worker can load (installed in
+    # its MODELS_DIR, adapter importable, device listed): GET /v1/capabilities and the
+    # planner route only to those.
     Column("models", JSONType, nullable=False, server_default=text("'[]'")),
+    Column("installed", JSONType, nullable=False, server_default=text("'[]'")),
     Column("state", Text, nullable=False),
     # No foreign key: an operational pointer, like jobs.claimed_by.
     _uuid("current_job_id"),

@@ -1,4 +1,4 @@
-"""Readiness, the model list and the operator's deployment status."""
+"""Readiness and the operator's deployment status."""
 
 from __future__ import annotations
 
@@ -17,22 +17,18 @@ from specivo_speech.api.v1.schemas.service import (
     DiskUsage,
     GpuInfo,
     JobStatusCount,
-    ModelList,
-    ModelResource,
     WorkerStatus,
 )
+from specivo_speech.api.v1.services.capabilities import LIVE_WORKER_SECS
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.registry import model_registry as reg
 from specivo_speech.store.engine import abegin, ping
 from specivo_speech.store.repos import jobs, workers
 
 log = logging.getLogger("api.status")
 
-# A worker counts as live when it was heard from within this many seconds.
-LIVE_WORKER_SECS = 300.0
 # A key no tenant owns: asking the store whether it exists proves the store answers.
 _PROBE_TENANT = TenantContext(uuid.UUID(int=0))
 _PROBE_KEY = blob_keys.file_content(_PROBE_TENANT, uuid.UUID(int=0))
@@ -90,25 +86,6 @@ async def check_ready(store: BlobStore) -> None:
         raise retry_later(503, ErrorCode.NOT_READY, "The service is not ready.")
 
 
-def models(settings: Settings) -> ModelList:
-    default_id = settings.default_model or reg.DEFAULT_MODEL_ID
-    return ModelList(
-        data=[
-            ModelResource(
-                id=s.id,
-                label=s.label,
-                engine=s.engine,
-                languages=list(s.languages),
-                default_language=s.default_language,
-                default=s.id == default_id,
-                available=reg.is_available(s),
-                capabilities={**s.capabilities(), "diarization": "pyannote" in s.diarization},
-            )
-            for s in reg.enabled_models(settings.enabled_model_ids())
-        ]
-    )
-
-
 def _gpu_info() -> GpuInfo:
     try:
         result = subprocess.run(
@@ -158,6 +135,7 @@ async def admin_status(settings: Settings) -> AdminStatus:
                 pool=w.pool,
                 state=w.state,
                 models=list(w.models),
+                installed=list(w.installed),
                 current_job_id=w.current_job_id,
                 started_at=w.started_at,
                 heartbeat_at=w.heartbeat_at,

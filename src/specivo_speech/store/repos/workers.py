@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from sqlalchemy import Connection, delete, insert, select, update
@@ -16,9 +16,6 @@ from specivo_speech.store.types import utc_after, utcnow
 
 _COLUMNS = tuple(workers.c[f] for f in WorkerRow.__dataclass_fields__)
 
-# "Leave unchanged" for ``update``'s optional values (None is a value: no current job).
-UNCHANGED: Any = object()
-
 
 @dataclass(frozen=True)
 class NewWorker:
@@ -28,6 +25,10 @@ class NewWorker:
     version: str
     pool: str | None = None
     state: str = "starting"
+    # [{"device": "cpu", "compute_type": "int8"}, ...]
+    devices: list[dict[str, Any]] = field(default_factory=list)
+    # Catalogue ids this worker can load.
+    installed: list[str] = field(default_factory=list)
 
 
 @cross_tenant
@@ -35,20 +36,18 @@ def register(conn: Connection, worker: NewWorker) -> None:
     conn.execute(insert(workers).values(**asdict(worker)))
 
 
+# What a worker reports about itself (any subset, by keyword).
+_STATE_FIELDS = frozenset({"state", "current_job_id", "models", "installed"})
+
+
 @cross_tenant
-def update_state(
-    conn: Connection,
-    worker_id: uuid.UUID,
-    *,
-    state: str | Any = UNCHANGED,
-    current_job_id: uuid.UUID | None | Any = UNCHANGED,
-    models: list[str] | Any = UNCHANGED,
-) -> bool:
-    """Change what is given; always counts as a sign of life."""
-    values: dict[str, Any] = {"heartbeat_at": utcnow()}
-    for name, value in (("state", state), ("current_job_id", current_job_id), ("models", models)):
-        if value is not UNCHANGED:
-            values[name] = value
+def update_state(conn: Connection, worker_id: uuid.UUID, **changes: Any) -> bool:
+    """Change what is given (``state``, ``current_job_id``, ``models``, ``installed``);
+    always counts as a sign of life."""
+    unknown = set(changes) - _STATE_FIELDS
+    if unknown:
+        raise TypeError(f"not a worker state field: {', '.join(sorted(unknown))}")
+    values: dict[str, Any] = {"heartbeat_at": utcnow(), **changes}
     return changed(conn.execute(update(workers).where(workers.c.id == worker_id).values(**values)))
 
 
@@ -66,6 +65,18 @@ def list_live(conn: Connection, max_age_secs: float) -> list[WorkerRow]:
         .order_by(workers.c.started_at)
     )
     return all_rows(conn, stmt, WorkerRow)
+
+
+@cross_tenant
+def installed_models(conn: Connection, max_age_secs: float) -> list[tuple[str, list[str]]]:
+    """``(pool, installed ids)`` of the live inference workers (seen within
+    ``max_age_secs``, not stopped): what the planner may route to."""
+    stmt = select(workers.c.pool, workers.c.installed).where(
+        workers.c.heartbeat_at > utc_after(-max_age_secs),
+        workers.c.state.notin_(("stopped", "error")),
+        workers.c.kind == "inference",
+    )
+    return [(row.pool or "", list(row.installed or [])) for row in conn.execute(stmt)]
 
 
 @cross_tenant

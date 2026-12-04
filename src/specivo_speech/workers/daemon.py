@@ -125,7 +125,7 @@ class Worker:
         self._maybe_unload()
         now = time.monotonic()
         if now - self.last_beat >= self.config.heartbeat_secs:
-            claims.report_state(self.worker_id, "idle", self._models())
+            claims.report_state(self.worker_id, "idle", self._models(), self._installed())
             self._touch_scratch()
             self.last_beat = now
 
@@ -246,10 +246,17 @@ class Worker:
             log.warning("Could not reset the worker state: %s", exc)
 
     def _models(self) -> list[str]:
+        return self.manager.loaded_ids() if self.manager is not None else []
+
+    def _installed(self) -> list[str] | None:
+        """What this worker can load now (an operator may install a model while it runs)."""
         if self.manager is None:
-            return []
-        current = self.manager.current_id()
-        return [current] if current else []
+            return None
+        try:
+            return self.manager.loadable()
+        except OSError as exc:
+            log.warning("Could not list the installed models: %s", exc)
+            return None
 
     def _maybe_unload(self) -> None:
         """Release the resident model after ``idle_unload_secs`` without work (0: never)."""

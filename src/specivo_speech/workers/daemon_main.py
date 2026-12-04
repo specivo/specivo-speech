@@ -1,18 +1,21 @@
-"""Daemon entry point: prepare the schema, register, load the model, run the worker loop.
+"""Daemon entry point: prepare the schema, register, run the worker loop.
 
-Each start registers a new row in ``workers`` (a fresh id). A daemon whose pools are
-only ``media`` (``WORKER_POOLS=media``) is a media worker: it never loads a model, and
-its row says ``kind = media``. Besides the worker loop the
+Each start registers a new row in ``workers`` (a fresh id) with its devices and the
+catalogue models it can load (installed in ``MODELS_DIR``, adapter importable, device
+listed); the heartbeat keeps that list current. Models load with the first job that
+needs them; nothing is downloaded. A daemon whose pools are only ``media``
+(``WORKER_POOLS=media``) is a media worker: it never loads a model, and its row says
+``kind = media``. Besides the worker loop the
 daemon runs the housekeeping loop that returns jobs with an expired lease to the queue
 and, in a thread of its own, the blob sweep (there is no separate housekeeper process
 yet). Each daemon has its own scratch directory, ``<SCRATCH_DIR>/<worker id>/``.
 
 SIGTERM and SIGINT stop claiming and hand the current job back (see ``workers.daemon``);
 a second one hands it back without waiting for the grace period. A signal during the
-start (waiting for the database, loading the model) stops the daemon after the step
-in progress, with exit code 0. If the job had to be left running, the process ends
-with ``os._exit(0)`` once the worker is marked stopped, so the abandoned thread cannot
-hold it. A default model that fails to load ends the process with exit code 1.
+start (waiting for the database) stops the daemon after the step in progress, with
+exit code 0. If the job had to be left running, the process ends with ``os._exit(0)``
+once the worker is marked stopped, so the abandoned thread cannot hold it. An invalid
+catalogue overlay ends the start with exit code 2.
 
 A daemon of the inference pool checks the models directory (``MODELS_DIR``) and points
 every library cache at it before anything imports an ML library
@@ -138,11 +141,16 @@ def _harden(settings: DaemonSettings, config: QueueConfig) -> None:
         sys.exit(1)
 
 
-def _register(config: QueueConfig) -> uuid.UUID:
+def _register(config: QueueConfig, settings: DaemonSettings, manager: Any) -> uuid.UUID:
+    """A new row in ``workers``: pools, devices, and the models this worker can load."""
     from specivo_speech.store.engine import begin
     from specivo_speech.store.repos import workers
 
     worker_id = new_id()
+    devices = [{"device": settings.device, "compute_type": settings.compute_type}]
+    if settings.diarize_device and settings.diarize_device != settings.device:
+        devices.append({"device": settings.diarize_device, "stage": "diarization"})
+    installed = manager.loadable() if manager is not None else []
     with begin() as conn:
         workers.register(
             conn,
@@ -152,41 +160,28 @@ def _register(config: QueueConfig) -> uuid.UUID:
                 host=socket.gethostname(),
                 version=_version(),
                 pool=",".join(config.pools),
+                devices=devices if manager is not None else [],
+                installed=installed,
             ),
         )
+    if manager is not None:
+        log.info("Models this worker can load: %s", ", ".join(installed) or "none (install them: models install)")
     return worker_id
 
 
-def _load_model(settings: DaemonSettings, worker_id: uuid.UUID) -> Any:
-    """The model host, with the default recogniser loaded when ``PRELOAD_MODEL`` says so
-    (voice activity, aligner and diarizer models load with the first job that needs
-    them). A model that fails to load ends the process with exit code 1."""
+def _model_host(settings: DaemonSettings) -> Any:
+    """The model host over the catalogue (with the deployment's overlay). Models load
+    with the first job that needs them; nothing is downloaded."""
     from specivo_speech.engines.host import ModelHost
-    from specivo_speech.registry import model_registry as reg
-    from specivo_speech.store.engine import dispose_sync
+    from specivo_speech.registry import catalogue
 
-    manager = ModelHost(
+    return ModelHost(
         device=settings.device,
         compute_type=settings.compute_type,
-        hf_token=settings.hf_token_value(),
+        catalogue=catalogue.load(settings.models_overlay_dir),
+        models_dir=settings.models_dir,
         diarize_device=settings.diarize_device,
     )
-    default_model = settings.default_model or reg.DEFAULT_MODEL_ID
-    if not settings.preload_model:
-        # The first job loads its model: a bad model id or missing weights show up as
-        # a failed (retried) job, not a dead daemon.
-        log.info("PRELOAD_MODEL=false: the model loads with the first job")
-        return manager
-    report_state(worker_id, "loading")
-    log.info("Loading %s (device=%s, compute_type=%s)", default_model, settings.device, settings.compute_type)
-    try:
-        manager.ensure(default_model)
-    except Exception as exc:
-        log.exception("Fatal error loading the default model: %s", exc)
-        report_state(worker_id, "error", [])
-        dispose_sync()
-        sys.exit(1)
-    return manager
 
 
 def _run() -> None:
@@ -202,11 +197,10 @@ def _run() -> None:
         from specivo_speech.core import models_dir
 
         models_dir.prepare(settings)  # ModelsDirError: the command prints the fix and exits 2
+    manager = None if _media_only(config) else _model_host(settings)
     try:
         wait_for_schema(settings)
-        worker_id = _register(config)
-        _check_stop()
-        manager = None if _media_only(config) else _load_model(settings, worker_id)
+        worker_id = _register(config, settings, manager)
         _check_stop()
     except StartAborted:
         log.info("Stopped while starting")
@@ -274,8 +268,7 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
     from specivo_speech.workers.daemon import Worker
 
     blobs = open_store(settings, scratch_dir=_scratch_dir(settings, config, worker_id))
-    loaded = manager.current_id() if manager is not None else None
-    report_state(worker_id, "idle", [loaded] if loaded else [])
+    report_state(worker_id, "idle", [])
     worker = Worker(
         worker_id=worker_id,
         manager=manager,

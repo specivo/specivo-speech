@@ -63,6 +63,7 @@ def job_resource(row: JobRow) -> JobResource:
         stages=_stages(row.stages),
         priority=row.priority,
         request=JobRequest.model_validate(row.request),
+        plan=row.plan,
         input_file_id=row.input_file_id,
         attempt=row.attempts,
         max_attempts=row.max_attempts,

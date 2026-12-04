@@ -14,12 +14,15 @@ key helpers, ids, `TenantContext`, errors), `store/` (tables, engines, repositor
 tenant guard, Alembic migrations), `blob/` (the blob store: key layout, local directory,
 S3, orphan sweep), `queue/` (claims, leases, heartbeats, hand-back,
 lease recovery, failures and backoff, wake-ups),
-`registry/` (model registry, weight fetch), `stages/` (stage protocols, their shared
-types and errors, the checkpoint codec), `pipeline/` (the stage runner: plans, stage
-records, retries in place, checkpoints through a journal; the chunk planner after voice
-activity; `assemble`, chunk results into one timeline), `engines/` (one stage adapter per
-module: `silero` voice activity, `whisper` and `gigaam_asr` recognition, `align`,
-`diarize`; `host.py` makes and loads them, one recogniser at a time),
+`registry/` (the model catalogue: YAML files in `registry/models/` plus the
+deployment overlay; what is installed; `models install` and `verify`), `stages/` (stage
+protocols, their shared types and errors, the checkpoint codec), `pipeline/` (the stage
+runner: plans, stage records, retries in place, checkpoints through a journal; the
+planner, `pipeline/planner.py`, which picks each stage's model at submit; the chunk
+planner after voice activity; `assemble`, chunk results into one timeline), `engines/`
+(one stage adapter per module: `silero` voice activity, `whisper` and `gigaam_asr`
+recognition, `align`, `diarize`; `host.py` makes and loads them by catalogue entry, one
+model per kind at a time),
 `media/`, `transcript/`, `realtime/`, `workers/` (batch daemon; `workers/inference.py`
 runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
@@ -115,7 +118,8 @@ Rules:
   dev-down` and remove the dev volumes; `make test-db-down`). From the first published
   release on, an applied revision is never edited: every change is a new revision.
 - **Imports:** checked by import-linter (`[tool.importlinter]` in `pyproject.toml`):
-  `transcript` imports nothing from `store` or `api`; `engines` import only `core`,
+  `transcript` imports nothing from `store` or `api`; `registry` imports only `core`;
+  `engines` import only `core`,
   `registry` and `stages`; `stages` imports only `core` and `registry`; `pipeline`
   imports only `core`, `registry` and `stages` (the worker gives the runner a journal
   for the store and the blobs); `api` never imports an engine; `store` imports only `core`; `api`,
@@ -133,21 +137,40 @@ Rules:
   records every stage in `jobs.stages`, writes each finished stage's output as a
   checkpoint (`blob.keys.work`), and a later attempt of the same job restores it;
   checkpoints end with the job.
+- **Models:** every model is an entry of the catalogue (`registry/catalogue.py`; the
+  YAML files in `registry/models/`, one per family, plus a deployment overlay in
+  `MODELS_OVERLAY_DIR`): its kind (the stage it serves), adapter, languages (listed, never
+  a wildcard), tier, capabilities, devices with memory, licence, and artifacts pinned to
+  a hub commit or URLs with each file's size and sha256. Ids carry the model's version
+  (a hub model named after its repository is versioned by its pinned commit); new
+  weights mean a new id, never an alias. Pin a new entry from the hub API (commit
+  and sha256s), never invent one. Weights that may not be shipped are never in the
+  repository; `MODELS.md` carries the attributions.
+- **Routing:** `pipeline/planner.py` decides at submit which model runs each stage
+  (pins, language coverage, `ROUTING_RULES`, the built-in order) against the models
+  every live inference worker registered as loadable (`workers.installed`; any of them
+  may claim the job, so a model only some have is not routed to); what cannot run is a
+  422 then (`unsupported_language`, `model_unavailable`, `alignment_unavailable`,
+  `diarization_unavailable`), never a failure in the queue. The plan is stored on the
+  job (`jobs.plan`) and the worker runs it as it is. `GET /v1/capabilities` shows the
+  same snapshot (`api/v1/services/capabilities.py`).
 - **Models directory:** every model weight and library cache lives in one directory,
   `MODELS_DIR` (native default `~/.local/share/specivo-speech/models` or
   `$XDG_DATA_HOME/specivo-speech/models`; `/models` in the images, a host directory
-  bind-mounted from `MODELS_HOST_DIR` in compose), never in `~/.cache` or an image.
-  `core.models_dir.prepare()` checks it (writable, or readable with
-  `MODELS_READ_ONLY=true`) and sets the libraries' cache variables (`HF_HOME`,
-  `HF_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, `NLTK_DATA`, ...); the inference
-  daemon, the realtime worker and `fetch-models` call it before any ML import. GigaAM
-  ignores the environment: its adapter passes `MODELS_DIR/gigaam`. The aligner fetches
-  NLTK's `punkt_tab` into `MODELS_DIR/nltk_data` when it loads (`models_dir.ensure_punkt`),
-  never from inside WhisperX's `align()`. `make dev-up` creates `deploy/local/models` (on Linux owned by
-  uid 10005). An adapter's library load goes
-  through `models_dir.loading()`, so a model missing from a read-only directory is
-  `ModelNotInstalled` with a message that names `fetch-models`.
-  `tests/test_models_dir_escape.py` checks that nothing is written elsewhere.
+  bind-mounted from `MODELS_HOST_DIR` in compose), never in `~/.cache` or an image. A
+  model lives in `MODELS_DIR/<id>/` with its manifest (`installed.json`), written by
+  `specivo-speech models install` (download, sha256 check, CTranslate2 conversion when
+  the catalogue says so, one rename into place); `models verify` re-hashes. Only that
+  command writes; workers read (`MODELS_READ_ONLY=true` by default, a `:ro` mount), never
+  download, and load from `registry.installed.require()`, so a model that is not
+  installed fails with `ModelNotInstalled` naming the install command.
+  `core.models_dir.prepare()` checks the directory and sets the libraries' cache
+  variables (`HF_HOME`, `HF_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, `NLTK_DATA`, ...);
+  the inference daemon, the realtime worker and `models` call it before any ML import.
+  NLTK's `punkt_tab` is installed with an aligner (`models_dir.ensure_punkt(download=True)`)
+  and only looked up by workers. `make dev-up` creates `deploy/local/models` (on Linux
+  owned by uid 10005). `tests/test_models_dir_escape.py` checks that loading writes
+  nothing elsewhere and downloads nothing.
 - **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
   (argument templates with slots, no shell, whitelists of protocols, containers and
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,

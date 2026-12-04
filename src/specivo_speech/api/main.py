@@ -22,6 +22,12 @@ from specivo_speech.store import engine
 async def lifespan(app: FastAPI):
     settings = get_settings()
     settings.require_database_password()
+    # The model catalogue with the deployment's overlay, and the routing rules against
+    # it: an invalid one stops the start.
+    from specivo_speech.pipeline.planner import check_rules
+    from specivo_speech.registry import catalogue
+
+    check_rules(settings.routing_rules, catalogue.cached(settings.models_overlay_dir).entries)
 
     # Migrate (advisory-locked: other processes may start at the same time), or refuse to
     # start on an old schema when MIGRATE_ON_START is off.

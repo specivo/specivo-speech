@@ -4,30 +4,99 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Any
 
 from pydantic import Field
 
-from specivo_speech.api.v1.schemas.common import ResponseModel
+from specivo_speech.api.v1.schemas.common import ResponseModel, open_string
+
+KINDS = ("recognizer", "aligner", "diarizer", "vad", "language_id", "punctuator")
+
+
+class ModelLicence(ResponseModel):
+    code: str | None = Field(description="SPDX id of the model's code licence, when known.")
+    weights: str | None = Field(description="SPDX id of the weights' licence, when known.")
+    attribution: str | None = Field(description="The text a deployment shows when it uses the model.")
+    commercial_use: str = open_string(("yes", "no", "unknown"), "Whether the weights' licence allows it.")
+    terms_url: str | None
+
+
+class ModelDevice(ResponseModel):
+    device: str = open_string(("cuda", "cpu", "mps"), "Where it runs.")
+    compute_types: list[str]
+    memory_mb: int = Field(description="Memory it needs there; an estimate unless `measured`.")
+    rtf: float | None = Field(description="Processing time over audio time; an estimate unless `measured`.")
+    measured: bool
 
 
 class ModelResource(ResponseModel):
-    id: str = Field(description="Pin it as `models.recognition`.")
+    """A catalogue entry that a running worker has installed."""
+
+    id: str = Field(description="Pin it in `models.<stage>`. Ids carry the model's version; there are no aliases.")
     label: str
-    engine: str
-    languages: list[str] = Field(description="`multi` (any language) or the language codes it covers.")
-    default_language: str | None
-    default: bool = Field(description="The model a transcription runs when none is pinned.")
-    available: bool = Field(description="False when its engine package is not installed.")
-    capabilities: dict[str, bool] = Field(
-        description="`word_timestamps`, `diarization`, `punctuation`, `raw_text`, `longform`, `streaming`, "
-        "`cpu_feasible`, `recognize`; more are added."
+    kind: str = open_string(KINDS, "The stage it serves.")
+    adapter: str
+    location: str = open_string(("local", "remote"), "Where inference runs.")
+    tier: str = open_string(("fast", "balanced", "accurate"), "Quality tier inside its kind.")
+    languages: list[str] = Field(description="The language codes it covers (listed, never a wildcard).")
+    capabilities: dict[str, Any] = Field(
+        description="By kind. Recognizer: `word_timings` (`native`, `none`), `punctuation`, `raw_text`, "
+        "`language_detection`, `max_chunk_ms`, `recognize`, `streaming`, ...; aligner: `word_unit`; diarizer: "
+        "`max_speakers`, `overlap`."
     )
+    pools: list[str] = Field(description="The pools whose running workers all have it installed.")
+    devices: list[ModelDevice]
+    licence: ModelLicence
+    gated: bool = Field(description="Its terms had to be accepted on the model hub to install it.")
+    status: str = open_string(("stable", "experimental", "deprecated"), "Its catalogue status.")
+    size_bytes: int = Field(description="The size of its pinned files (0: shipped inside a package).")
 
 
 class ModelList(ResponseModel):
-    """The models this deployment enables."""
+    """The models that running workers have installed (catalogue entries)."""
 
     data: list[ModelResource]
+
+
+class PoolInfo(ResponseModel):
+    name: str
+    available: str = open_string(("now", "on_demand"), "`now`: a worker of the pool is running.")
+    workers: int
+
+
+class LanguageCoverage(ResponseModel):
+    """Which stages have a model for one language (the coverage table)."""
+
+    code: str
+    recognizers: list[str] = Field(description="Recognisers that list the language.")
+    aligners: list[str] = Field(description="Aligners for it (word timings for recognisers without their own).")
+    language_id: bool = Field(description="An installed recogniser detects the language (`language: auto`).")
+    punctuators: list[str]
+
+
+class Features(ResponseModel):
+    diarization: bool = Field(description="A speaker separation model is installed.")
+    word_timings: bool = Field(description="Some recogniser or aligner gives word timings.")
+    url_fetch: bool
+    remote_engines: bool
+    streaming: bool
+
+
+class Limits(ResponseModel):
+    max_upload_bytes: int
+
+
+class Capabilities(ResponseModel):
+    """What this deployment can run now: the models every running inference worker has
+    installed (any of them may take a job). The planner routes only to these models."""
+
+    transcript_format_versions: list[int]
+    pools: list[PoolInfo]
+    models: list[ModelResource]
+    languages: list[LanguageCoverage]
+    tiers: list[str] = Field(description="The recogniser tiers installed (a request's `tier` picks among them).")
+    features: Features
+    limits: Limits
 
 
 class GpuInfo(ResponseModel):
@@ -55,7 +124,8 @@ class WorkerStatus(ResponseModel):
     kind: str
     pool: str | None
     state: str
-    models: list[str]
+    models: list[str] = Field(description="Loaded now.")
+    installed: list[str] = Field(description="Catalogue ids it can load (installed in its models directory).")
     current_job_id: uuid.UUID | None
     started_at: datetime
     heartbeat_at: datetime

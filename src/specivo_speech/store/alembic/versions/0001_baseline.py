@@ -341,6 +341,7 @@ def _upgrade_operations() -> None:
         sa.Column("version", sa.Text, nullable=False),
         sa.Column("devices", JSON, nullable=False, server_default=sa.text("'[]'")),
         sa.Column("models", JSON, nullable=False, server_default=sa.text("'[]'")),
+        sa.Column("installed", JSON, nullable=False, server_default=sa.text("'[]'")),
         sa.Column("state", sa.Text, nullable=False),
         sa.Column("current_job_id", UUID, nullable=True),
         _now_column("started_at"),

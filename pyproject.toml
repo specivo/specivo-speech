@@ -19,6 +19,7 @@ dependencies = [
     "pydantic==2.10.4",
     "pydantic-settings==2.7.1",
     "zstandard==0.25.0",        # transcripts are stored as zstd-compressed JSON
+    "pyyaml==6.0.3",            # the model catalogue and ROUTING_RULES
 ]
 
 [project.urls]
@@ -255,6 +256,25 @@ name = "transcript imports nothing from store or api"
 type = "forbidden"
 source_modules = ["specivo_speech.transcript"]
 forbidden_modules = ["specivo_speech.store", "specivo_speech.api"]
+
+[[tool.importlinter.contracts]]
+name = "registry (the model catalogue, installs) imports only core"
+type = "forbidden"
+source_modules = ["specivo_speech.registry"]
+forbidden_modules = [
+    "specivo_speech.api",
+    "specivo_speech.blob",
+    "specivo_speech.store",
+    "specivo_speech.queue",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.pipeline",
+    "specivo_speech.stages",
+    "specivo_speech.transcript",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+]
 
 [[tool.importlinter.contracts]]
 name = "engines import only core, registry and stages"

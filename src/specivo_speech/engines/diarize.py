@@ -1,9 +1,10 @@
 """``pyannote``: speaker diarization with pyannote's community-1 pipeline (through
 WhisperX's wrapper), over the whole file so speakers stay consistent across it.
 
-The pipeline is gated on the model hub: it needs a Hugging Face token (``HF_TOKEN``)
-of an account that accepted its terms. Without one the model host offers no diarizer
-and the stage is skipped as ``unavailable``.
+The pipeline is gated on the model hub: ``models install pyannote-community-1
+--accept-terms pyannote-community-1`` downloads it once with a Hugging Face token
+(``HF_TOKEN``) of an account that accepted its terms. The worker loads it from its
+directory under ``MODELS_DIR`` and needs no token.
 
 Speakers are named ``S1``, ``S2``, ... in the order they first speak.
 """
@@ -15,14 +16,13 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from specivo_speech.core import models_dir
+from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.engines import recognition_audio
 from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
 from specivo_speech.engines.versions import library_version
+from specivo_speech.registry import installed
 from specivo_speech.stages.protocols import ModelEntry, StageContext
 from specivo_speech.stages.types import AdapterInfo, AudioRef, DiarizeOptions, Turn
-
-MODEL_ID = "pyannote-community-1"
-_PIPELINE = "pyannote/speaker-diarization-community-1"
 
 # A turn as the pipeline gives it: start and end in seconds, and its own label.
 RawTurn = tuple[float, float, str]
@@ -47,31 +47,31 @@ class _Pipeline:
         return [(float(r.start), float(r.end), str(r.speaker)) for r in frame.itertuples()]
 
 
-def _load_backend(token: str | None, device: str) -> DiarizeBackend:
+def _load_backend(model: ModelEntry, device: str) -> DiarizeBackend:
     from whisperx.diarize import DiarizationPipeline
 
-    # The pipeline and its models come from the Hugging Face cache under MODELS_DIR.
-    with models_dir.loading(f"the diarization pipeline {_PIPELINE}"):
-        return _Pipeline(DiarizationPipeline(model_name=_PIPELINE, token=token, device=device))
+    settings = load_engine_settings()
+    # The pipeline's directory (config.yaml and its models) installed by `models install`.
+    path = installed.require(model, settings.models_dir)
+    with models_dir.loading(f"the diarization pipeline {model.id}", model.id, settings):
+        return _Pipeline(DiarizationPipeline(model_name=str(path), token=None, device=device))
 
 
 @dataclass
 class PyannoteDiarizer:
     """``Diarizer``. ``backend`` loads the pipeline (a fake in tests)."""
 
-    token: str | None = None
-    backend: Callable[[str | None, str], DiarizeBackend] = _load_backend
+    backend: Callable[[ModelEntry, str], DiarizeBackend] = _load_backend
     _pipeline: DiarizeBackend | None = None
-
-    def __repr__(self) -> str:  # never the token
-        return f"PyannoteDiarizer(loaded={self._pipeline is not None})"
 
     def info(self) -> AdapterInfo:
         return AdapterInfo(name="pyannote", library="pyannote.audio", version=library_version("pyannote.audio"))
 
     def load(self, model: ModelEntry | None = None, device: str = "cpu", compute_type: str = "") -> None:
+        if model is None:
+            raise ValueError("a diarizer loads a catalogue entry")
         if self._pipeline is None:
-            self._pipeline = self.backend(self.token, device)
+            self._pipeline = self.backend(model, device)
 
     def unload(self) -> None:
         if self._pipeline is not None:

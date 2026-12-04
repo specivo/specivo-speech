@@ -161,10 +161,10 @@ class TestHeaders:
     async def test_an_unexpected_error_gets_the_same_headers(self, north: Tenant, test_settings, monkeypatch) -> None:
         from specivo_speech.api.v1.routers import service
 
-        def broken(settings):
+        def broken(snap):
             raise RuntimeError("bug")
 
-        monkeypatch.setattr(service.status, "models", broken)
+        monkeypatch.setattr(service.capabilities, "models", broken)
         store_key(north, NORTH_READ, ["read"], name="read")
         async with _client_from(test_settings, raise_errors=False) as ac:
             resp = await ac.get("/v1/models", headers={**_h(NORTH_READ), "X-Request-Id": "trace-0500"})

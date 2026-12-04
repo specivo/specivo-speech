@@ -5,20 +5,19 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from specivo_speech.core.ids import id_time
-from specivo_speech.registry import model_registry as reg
 from specivo_speech.stages.types import RecSegment
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.tables import files, job_events, jobs, outbox_events, transcripts
+from specivo_speech.store.tables import workers as workers_table
 from specivo_speech.transcript.v1 import Transcript
 from tests import helpers
 from tests.conftest import auth_headers, other_headers
@@ -65,7 +64,8 @@ class TestCreateFromAFile:
         assert job["request"] == {
             "transcription": {
                 "language": "auto",
-                "models": {"recognition": "whisper-large-v3"},
+                "tier": "balanced",
+                "models": {"recognition": "whisper-large-v3", "alignment": None, "diarization": None},
                 "word_timings": "preferred",
                 "diarization": {"mode": "preferred"},
                 "retention": {"source": "keep"},
@@ -143,21 +143,46 @@ class TestCreateRefused:
         assert error(await transcribe(client, file["id"], **options), 422)["code"] == code
         assert _rows(jobs) == []
 
-    async def test_required_diarization_on_a_model_without_it_is_422(self, client: AsyncClient, monkeypatch) -> None:
-        """Every registered model allows pyannote today; a model that does not is refused."""
-        without = [replace(s, diarization=("none",)) for s in reg.enabled_models(None)]
-        monkeypatch.setattr(reg, "enabled_models", lambda enabled_ids: without)
+    async def test_required_diarization_with_no_diarizer_installed_is_422(self, client: AsyncClient) -> None:
+        with guard.unguarded(), begin() as conn:
+            conn.execute(delete(workers_table))
+        helpers.register_inference_worker([m for m in helpers.TEST_MODELS if m != "pyannote-community-1"])
         file = await upload(client)
-        found = error(
-            await transcribe(client, file["id"], models={"recognition": "whisper-small"}, diarization="required"), 422
-        )
+        found = error(await transcribe(client, file["id"], language="en", diarization="required"), 422)
         assert found["code"] == "diarization_unavailable" and _rows(jobs) == []
 
-    async def test_a_model_that_is_not_enabled(self, client: AsyncClient, test_settings, monkeypatch) -> None:
-        monkeypatch.setattr(test_settings, "enabled_models", "whisper-large-v3")
+    async def test_a_model_that_is_not_installed(self, client: AsyncClient) -> None:
         file = await upload(client)
-        found = error(await transcribe(client, file["id"], models={"recognition": "whisper-small"}), 422)
-        assert (found["code"], found["details"]["available"]) == ("model_unavailable", ["whisper-large-v3"])
+        found = error(await transcribe(client, file["id"], models={"recognition": "whisper-medium"}), 422)
+        assert (found["code"], found["details"]["model"]) == ("model_unavailable", "whisper-medium")
+        assert "whisper-small" in found["details"]["available"]
+
+    async def test_a_language_nobody_covers_is_422(self, client: AsyncClient) -> None:
+        with guard.unguarded(), begin() as conn:
+            conn.execute(delete(workers_table))
+        helpers.register_inference_worker(["gigaam-v4-ctc", "silero-vad-v6"])
+        file = await upload(client)
+        found = error(await transcribe(client, file["id"], language="th"), 422)
+        assert (found["code"], found["details"]["supported"]) == ("unsupported_language", ["ru"])
+
+    async def test_no_inference_worker_is_503(self, client: AsyncClient) -> None:
+        with guard.unguarded(), begin() as conn:
+            conn.execute(delete(workers_table))
+        file = await upload(client)
+        resp = await transcribe(client, file["id"])
+        found = error(resp, 503)
+        assert (found["code"], found["retryable"]) == ("not_ready", True) and _rows(jobs) == []
+
+    async def test_the_plan_is_stored_and_shown(self, client: AsyncClient) -> None:
+        file = await upload(client)
+        resp = await transcribe(client, file["id"], language="th", tier="accurate")
+        assert resp.status_code == 202, resp.text
+        plan = resp.json()["plan"]
+        stages = plan["stages"]
+        assert stages["recognition"] == {"status": "planned", "model": "whisper-th-large-v3-combined", "rule": "tier"}
+        assert stages["alignment"]["models"] == {"th": "wav2vec2-large-xlsr-53-th"}
+        assert stages["diarization"]["model"] == "pyannote-community-1"
+        assert resp.json()["request"]["transcription"]["tier"] == "accurate"
 
     async def test_a_deleted_file(self, client: AsyncClient) -> None:
         file = await upload(client)

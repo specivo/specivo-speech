@@ -1199,7 +1199,7 @@
           "transcriptions"
         ],
         "summary": "Create a transcription job",
-        "description": "JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)\nand the options as a JSON part (`options`) for one-call clients. The request is checked as it will\nrun (the tenant's default language and the default model filled in); everything that can be\nrefused is refused here with 422. Answers 202 with the job, `status: queued`, and its `Location`;\nfollow it there.",
+        "description": "JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)\nand the options as a JSON part (`options`) for one-call clients. The request is checked as it will\nrun (the tenant's default language filled in, the model of each stage chosen from what the running\nworkers have installed, see `GET /v1/capabilities`); everything that can be refused is refused here\nwith 422 (503 `not_ready` while no inference worker runs). Answers 202 with the job, `status:\nqueued`, and its `Location`; follow it there.",
         "operationId": "create_transcription_v1_transcriptions_post",
         "security": [
           {
@@ -1434,7 +1434,7 @@
             }
           },
           "503": {
-            "description": "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`.",
+            "description": "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`. Codes: `not_ready`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3359,13 +3359,137 @@
         "x-required-scope": "read"
       }
     },
+    "/v1/capabilities": {
+      "get": {
+        "tags": [
+          "models"
+        ],
+        "summary": "What this deployment can run",
+        "description": "The models the running workers have installed, the pools, and the coverage table: for each language,\nwhich recognisers, aligners and language detection there are. A transcription is planned against\nexactly this, so a client can see before it submits that a language has no aligner here. Empty\n`models` while no inference worker is running.",
+        "operationId": "get_capabilities_v1_capabilities_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
+        "x-required-scope": "read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ]
+      }
+    },
     "/v1/models": {
       "get": {
         "tags": [
           "models"
         ],
         "summary": "List models",
-        "description": "The models this deployment enables (`ENABLED_MODELS`, every model when unset); `default`\nmarks the one a transcription runs when none is pinned.",
+        "description": "The `models` part of `GET /v1/capabilities`: the catalogue entries the running workers have\ninstalled, with devices, memory and licence.",
         "operationId": "list_models_v1_models_get",
         "responses": {
           "200": {
@@ -3708,6 +3832,64 @@
         ],
         "title": "AudioStreamInfo"
       },
+      "Capabilities": {
+        "properties": {
+          "transcript_format_versions": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Transcript Format Versions"
+          },
+          "pools": {
+            "items": {
+              "$ref": "#/components/schemas/PoolInfo"
+            },
+            "type": "array",
+            "title": "Pools"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ModelResource"
+            },
+            "type": "array",
+            "title": "Models"
+          },
+          "languages": {
+            "items": {
+              "$ref": "#/components/schemas/LanguageCoverage"
+            },
+            "type": "array",
+            "title": "Languages"
+          },
+          "tiers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Tiers",
+            "description": "The recogniser tiers installed (a request's `tier` picks among them)."
+          },
+          "features": {
+            "$ref": "#/components/schemas/Features"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/Limits"
+          }
+        },
+        "type": "object",
+        "required": [
+          "transcript_format_versions",
+          "pools",
+          "models",
+          "languages",
+          "tiers",
+          "features",
+          "limits"
+        ],
+        "title": "Capabilities",
+        "description": "What this deployment can run now: the models every running inference worker has\ninstalled (any of them may take a job). The planner routes only to these models."
+      },
       "DiarizationMode": {
         "type": "string",
         "enum": [
@@ -3866,6 +4048,41 @@
           "retryable"
         ],
         "title": "ErrorDetail"
+      },
+      "Features": {
+        "properties": {
+          "diarization": {
+            "type": "boolean",
+            "title": "Diarization",
+            "description": "A speaker separation model is installed."
+          },
+          "word_timings": {
+            "type": "boolean",
+            "title": "Word Timings",
+            "description": "Some recogniser or aligner gives word timings."
+          },
+          "url_fetch": {
+            "type": "boolean",
+            "title": "Url Fetch"
+          },
+          "remote_engines": {
+            "type": "boolean",
+            "title": "Remote Engines"
+          },
+          "streaming": {
+            "type": "boolean",
+            "title": "Streaming"
+          }
+        },
+        "type": "object",
+        "required": [
+          "diarization",
+          "word_timings",
+          "url_fetch",
+          "remote_engines",
+          "streaming"
+        ],
+        "title": "Features"
       },
       "FieldError": {
         "properties": {
@@ -4166,6 +4383,7 @@
               "media_failed",
               "handover_limit",
               "invalid_request",
+              "model_not_installed",
               "transcription_failed",
               "worker_crashed",
               "unsupported_language",
@@ -4419,6 +4637,18 @@
           },
           "request": {
             "$ref": "#/components/schemas/JobRequest"
+          },
+          "plan": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan",
+            "description": "Transcriptions: the model of each stage as the planner chose it at submit, with the reason (`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable` or `not_requested`; `model`, or `models` per language for the alignment; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, `coverage`, `default`). The shape may grow inside `/v1`."
           },
           "input_file_id": {
             "anyOf": [
@@ -4769,6 +4999,52 @@
         ],
         "title": "JobWarning"
       },
+      "LanguageCoverage": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "recognizers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Recognizers",
+            "description": "Recognisers that list the language."
+          },
+          "aligners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Aligners",
+            "description": "Aligners for it (word timings for recognisers without their own)."
+          },
+          "language_id": {
+            "type": "boolean",
+            "title": "Language Id",
+            "description": "An installed recogniser detects the language (`language: auto`)."
+          },
+          "punctuators": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Punctuators"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "recognizers",
+          "aligners",
+          "language_id",
+          "punctuators"
+        ],
+        "title": "LanguageCoverage",
+        "description": "Which stages have a model for one language (the coverage table)."
+      },
       "LanguageShare": {
         "properties": {
           "code": {
@@ -4798,6 +5074,19 @@
           "share"
         ],
         "title": "LanguageShare"
+      },
+      "Limits": {
+        "properties": {
+          "max_upload_bytes": {
+            "type": "integer",
+            "title": "Max Upload Bytes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "max_upload_bytes"
+        ],
+        "title": "Limits"
       },
       "Liveness": {
         "properties": {
@@ -4857,6 +5146,127 @@
         "title": "MediaInfo",
         "description": "What the media worker's probe found in the content."
       },
+      "ModelDevice": {
+        "properties": {
+          "device": {
+            "type": "string",
+            "title": "Device",
+            "description": "Where it runs. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "cuda",
+              "cpu",
+              "mps"
+            ]
+          },
+          "compute_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Compute Types"
+          },
+          "memory_mb": {
+            "type": "integer",
+            "title": "Memory Mb",
+            "description": "Memory it needs there; an estimate unless `measured`."
+          },
+          "rtf": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rtf",
+            "description": "Processing time over audio time; an estimate unless `measured`."
+          },
+          "measured": {
+            "type": "boolean",
+            "title": "Measured"
+          }
+        },
+        "type": "object",
+        "required": [
+          "device",
+          "compute_types",
+          "memory_mb",
+          "rtf",
+          "measured"
+        ],
+        "title": "ModelDevice"
+      },
+      "ModelLicence": {
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code",
+            "description": "SPDX id of the model's code licence, when known."
+          },
+          "weights": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weights",
+            "description": "SPDX id of the weights' licence, when known."
+          },
+          "attribution": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attribution",
+            "description": "The text a deployment shows when it uses the model."
+          },
+          "commercial_use": {
+            "type": "string",
+            "title": "Commercial Use",
+            "description": "Whether the weights' licence allows it. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "yes",
+              "no",
+              "unknown"
+            ]
+          },
+          "terms_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terms Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "weights",
+          "attribution",
+          "commercial_use",
+          "terms_url"
+        ],
+        "title": "ModelLicence"
+      },
       "ModelList": {
         "properties": {
           "data": {
@@ -4872,22 +5282,54 @@
           "data"
         ],
         "title": "ModelList",
-        "description": "The models this deployment enables."
+        "description": "The models that running workers have installed (catalogue entries)."
       },
       "ModelResource": {
         "properties": {
           "id": {
             "type": "string",
             "title": "Id",
-            "description": "Pin it as `models.recognition`."
+            "description": "Pin it in `models.<stage>`. Ids carry the model's version; there are no aliases."
           },
           "label": {
             "type": "string",
             "title": "Label"
           },
-          "engine": {
+          "kind": {
             "type": "string",
-            "title": "Engine"
+            "title": "Kind",
+            "description": "The stage it serves. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "recognizer",
+              "aligner",
+              "diarizer",
+              "vad",
+              "language_id",
+              "punctuator"
+            ]
+          },
+          "adapter": {
+            "type": "string",
+            "title": "Adapter"
+          },
+          "location": {
+            "type": "string",
+            "title": "Location",
+            "description": "Where inference runs. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "local",
+              "remote"
+            ]
+          },
+          "tier": {
+            "type": "string",
+            "title": "Tier",
+            "description": "Quality tier inside its kind. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "fast",
+              "balanced",
+              "accurate"
+            ]
           },
           "languages": {
             "items": {
@@ -4895,50 +5337,71 @@
             },
             "type": "array",
             "title": "Languages",
-            "description": "`multi` (any language) or the language codes it covers."
-          },
-          "default_language": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Default Language"
-          },
-          "default": {
-            "type": "boolean",
-            "title": "Default",
-            "description": "The model a transcription runs when none is pinned."
-          },
-          "available": {
-            "type": "boolean",
-            "title": "Available",
-            "description": "False when its engine package is not installed."
+            "description": "The language codes it covers (listed, never a wildcard)."
           },
           "capabilities": {
-            "additionalProperties": {
-              "type": "boolean"
-            },
             "type": "object",
             "title": "Capabilities",
-            "description": "`word_timestamps`, `diarization`, `punctuation`, `raw_text`, `longform`, `streaming`, `cpu_feasible`, `recognize`; more are added."
+            "description": "By kind. Recognizer: `word_timings` (`native`, `none`), `punctuation`, `raw_text`, `language_detection`, `max_chunk_ms`, `recognize`, `streaming`, ...; aligner: `word_unit`; diarizer: `max_speakers`, `overlap`."
+          },
+          "pools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Pools",
+            "description": "The pools whose running workers all have it installed."
+          },
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/ModelDevice"
+            },
+            "type": "array",
+            "title": "Devices"
+          },
+          "licence": {
+            "$ref": "#/components/schemas/ModelLicence"
+          },
+          "gated": {
+            "type": "boolean",
+            "title": "Gated",
+            "description": "Its terms had to be accepted on the model hub to install it."
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "Its catalogue status. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "stable",
+              "experimental",
+              "deprecated"
+            ]
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes",
+            "description": "The size of its pinned files (0: shipped inside a package)."
           }
         },
         "type": "object",
         "required": [
           "id",
           "label",
-          "engine",
+          "kind",
+          "adapter",
+          "location",
+          "tier",
           "languages",
-          "default_language",
-          "default",
-          "available",
-          "capabilities"
+          "capabilities",
+          "pools",
+          "devices",
+          "licence",
+          "gated",
+          "status",
+          "size_bytes"
         ],
-        "title": "ModelResource"
+        "title": "ModelResource",
+        "description": "A catalogue entry that a running worker has installed."
       },
       "ModelSettings": {
         "properties": {
@@ -4953,6 +5416,30 @@
             ],
             "title": "Recognition",
             "description": "The model that runs (or ran) the recognition."
+          },
+          "alignment": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alignment",
+            "description": "The pinned aligner, when the request pinned one."
+          },
+          "diarization": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diarization",
+            "description": "The pinned diarizer, when the request pinned one."
           }
         },
         "type": "object",
@@ -4960,6 +5447,34 @@
           "recognition"
         ],
         "title": "ModelSettings"
+      },
+      "PoolInfo": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "available": {
+            "type": "string",
+            "title": "Available",
+            "description": "`now`: a worker of the pool is running. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "now",
+              "on_demand"
+            ]
+          },
+          "workers": {
+            "type": "integer",
+            "title": "Workers"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "available",
+          "workers"
+        ],
+        "title": "PoolInfo"
       },
       "Range": {
         "properties": {
@@ -5768,6 +6283,23 @@
             "title": "Language",
             "description": "`auto` or the language code that runs."
           },
+          "tier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tier",
+            "description": "The requested tier. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "fast",
+              "balanced",
+              "accurate"
+            ]
+          },
           "models": {
             "$ref": "#/components/schemas/ModelSettings",
             "description": "The resolved model of each stage."
@@ -5874,7 +6406,16 @@
               "type": "string"
             },
             "type": "array",
-            "title": "Models"
+            "title": "Models",
+            "description": "Loaded now."
+          },
+          "installed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Installed",
+            "description": "Catalogue ids it can load (installed in its models directory)."
           },
           "current_job_id": {
             "anyOf": [
@@ -5906,6 +6447,7 @@
           "pool",
           "state",
           "models",
+          "installed",
           "current_job_id",
           "started_at",
           "heartbeat_at"
@@ -6004,8 +6546,38 @@
               }
             ],
             "default": null,
-            "description": "A model id from `GET /v1/models`. A pinned model that is unknown, not enabled, or does not cover the language gives 422 (`model_unavailable`, `unsupported_language`); never a substitute.",
+            "description": "The recogniser. A model id from `GET /v1/capabilities` (`models`). A pinned model that is unknown or not installed on a running worker gives 422 `model_unavailable`; one that does not cover the language, 422 `unsupported_language`. Never a substitute.",
             "title": "Recognition"
+          },
+          "alignment": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The aligner (used only when the recogniser gives no word timings). A model id from `GET /v1/capabilities` (`models`). A pinned model that is unknown or not installed on a running worker gives 422 `model_unavailable`; one that does not cover the language, 422 `unsupported_language`. Never a substitute.",
+            "title": "Alignment"
+          },
+          "diarization": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The speaker separation model. A model id from `GET /v1/capabilities` (`models`). A pinned model that is unknown or not installed on a running worker gives 422 `model_unavailable`; one that does not cover the language, 422 `unsupported_language`. Never a substitute.",
+            "title": "Diarization"
           }
         },
         "title": "ModelPins",
@@ -6022,6 +6594,15 @@
         },
         "title": "Retention",
         "type": "object"
+      },
+      "Tier": {
+        "enum": [
+          "fast",
+          "balanced",
+          "accurate"
+        ],
+        "title": "Tier",
+        "type": "string"
       },
       "TranscriptionForm": {
         "additionalProperties": false,
@@ -6093,6 +6674,11 @@
             "default": null,
             "title": "Language"
           },
+          "tier": {
+            "$ref": "#/components/schemas/Tier",
+            "default": "balanced",
+            "description": "The quality tier the recogniser is chosen by (the deployment's routing rules first, then the installed models of this tier, else of the nearest one)."
+          },
           "models": {
             "anyOf": [
               {
@@ -6103,7 +6689,7 @@
               }
             ],
             "default": null,
-            "description": "Pins per stage; without them the default model."
+            "description": "Pins per stage; without them the planner chooses (see `GET /v1/capabilities`)."
           },
           "word_timings": {
             "$ref": "#/components/schemas/WordTimings",
@@ -6196,6 +6782,11 @@
             "default": null,
             "title": "Language"
           },
+          "tier": {
+            "$ref": "#/components/schemas/Tier",
+            "default": "balanced",
+            "description": "The quality tier the recogniser is chosen by (the deployment's routing rules first, then the installed models of this tier, else of the nearest one)."
+          },
           "models": {
             "anyOf": [
               {
@@ -6206,7 +6797,7 @@
               }
             ],
             "default": null,
-            "description": "Pins per stage; without them the default model."
+            "description": "Pins per stage; without them the planner chooses (see `GET /v1/capabilities`)."
           },
           "word_timings": {
             "$ref": "#/components/schemas/WordTimings",

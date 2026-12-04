@@ -4,10 +4,15 @@ The job starts in the ``media`` pool, which prepares the recognition audio and h
 it over to the ``inference`` pool; when the file already has recognition audio (an
 earlier transcription made it), it starts in the ``inference`` pool.
 
-Every default is filled in here (the tenant's language, the deployment's default
-model) and stored in the job's request; the worker reads no settings. Whatever can be
-refused is refused now with 422: a model that is not enabled, a language the model
-does not cover, word timings or diarization ``required`` from a model without them.
+Every default is filled in here (the tenant's language, the tier) and the planner
+(``pipeline.planner``) chooses the model of each stage from what the running workers
+have installed and the deployment's routing rules (``ROUTING_RULES``). The request and
+the plan are stored on the job; the worker runs the plan as it is. Whatever can be
+refused is refused now with 422: a language no installed model covers
+(``unsupported_language``), a pinned model that is unknown or not installed
+(``model_unavailable``), word timings or diarization ``required`` with no model for
+them (``alignment_unavailable``, ``diarization_unavailable``). While no inference worker
+runs, the answer is 503 ``not_ready``.
 """
 
 from __future__ import annotations
@@ -21,7 +26,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import Connection
 
 from specivo_speech.api.blobs import blob_io
-from specivo_speech.api.v1.errors import ApiError, ErrorCode
+from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.common import RequestModel
@@ -31,9 +36,9 @@ from specivo_speech.api.v1.schemas.transcriptions import (
     SourceRetention,
     TranscriptionOptions,
     TranscriptionRequest,
-    WordTimings,
 )
-from specivo_speech.api.v1.services import forms
+from specivo_speech.api.v1.services import capabilities, forms
+from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.api.v1.services.creates import (
     JOB,
     Answer,
@@ -51,7 +56,7 @@ from specivo_speech.core import pools, quotas
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.registry import model_registry as reg
+from specivo_speech.pipeline import planner
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import files, job_events, jobs, tenants
 from specivo_speech.store.repos.idempotency import Created
@@ -69,68 +74,62 @@ ACCEPTED = (forms.JSON, forms.MULTIPART)
 @dataclass(frozen=True)
 class Plan:
     request: dict[str, Any]  # the job's request: {"transcription": {...}}
+    plan: dict[str, Any]  # the planner's plan (jobs.plan)
     model_id: str
 
 
-def _model(options: TranscriptionOptions, language: str, settings: Settings) -> reg.ModelSpec:
-    enabled = reg.enabled_models(settings.enabled_model_ids())
-    pinned = options.models.recognition if options.models else None
-    if pinned is not None:
-        spec = next((s for s in enabled if s.id == pinned), None)
-        if spec is None:
-            raise ApiError(
-                422,
-                ErrorCode.MODEL_UNAVAILABLE,
-                "The pinned model is not enabled here; see GET /v1/models.",
-                details={"available": [s.id for s in enabled]},
-            )
-        return spec
-    default_id = settings.default_model or reg.DEFAULT_MODEL_ID
-    candidates = sorted(enabled, key=lambda s: s.id != default_id)  # the default first
-    for spec in candidates:
-        if language == "auto" or spec.languages == ("multi",) or language in spec.languages:
-            return spec
-    raise _unsupported_language(enabled)
+def _pins(options: TranscriptionOptions) -> dict[str, str]:
+    pins = options.models.model_dump(exclude_none=True) if options.models else {}
+    return {stage: str(model_id) for stage, model_id in pins.items()}
 
 
-def _unsupported_language(specs: list[reg.ModelSpec]) -> ApiError:
-    languages = sorted({lang for s in specs for lang in s.languages})
-    return ApiError(
-        422,
-        ErrorCode.UNSUPPORTED_LANGUAGE,
-        "No enabled model covers this language.",
-        details={"supported": languages},
-    )
+def _refused(exc: planner.PlanRefused) -> ApiError:
+    return ApiError(422, ErrorCode(exc.code), exc.message, details=exc.details)
 
 
-def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | None) -> Plan:
-    """The job's request with every default resolved, or the 422 that refuses it.
-    ``own``: the caller's tenant (its default language and quotas)."""
+def _check_priority(options: TranscriptionOptions, own: TenantRow | None) -> None:
     allowed = quotas.max_priority(own.quotas if own else None)
     if options.priority > allowed:
         message = f"This tenant may ask for a priority of at most {allowed}."
-        details = {"max_priority": allowed}
-        raise ApiError(422, ErrorCode.PRIORITY_NOT_ALLOWED, message, details=details)
-    language = options.language or (own.default_language if own else None) or "auto"
-    spec = _model(options, language, settings)
-    try:
-        language = reg.resolve_language(spec, language)
-    except reg.ComboError:
-        raise _unsupported_language([spec]) from None
-    if options.word_timings == WordTimings.REQUIRED and not spec.word_timestamps:
-        raise ApiError(422, ErrorCode.ALIGNMENT_UNAVAILABLE, "The model gives no word timings.")
+        raise ApiError(422, ErrorCode.PRIORITY_NOT_ALLOWED, message, details={"max_priority": allowed})
+
+
+def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | None, snap: Snapshot) -> Plan:
+    """The job's request and plan with every default resolved, or the 422 (503 while no
+    inference worker runs) that refuses it. ``own``: the caller's tenant (its default
+    language and quotas); ``snap``: what the running workers have installed."""
+    _check_priority(options, own)
+    if snap.workers == 0:
+        raise retry_later(503, ErrorCode.NOT_READY, "No inference worker is running; retry later.")
     mode = options.diarization if isinstance(options.diarization, DiarizationMode) else options.diarization.mode
-    if mode == DiarizationMode.REQUIRED and "pyannote" not in spec.diarization:
-        raise ApiError(422, ErrorCode.DIARIZATION_UNAVAILABLE, "The model cannot tell speakers apart.")
+    wanted = planner.Request(
+        language=options.language or (own.default_language if own else None) or planner.AUTO,
+        tier=str(options.tier),
+        pins=_pins(options),
+        word_timings=str(options.word_timings),
+        diarization=str(mode),
+    )
+    try:
+        decided = planner.plan(wanted, snap.available, settings.routing_rules, known=snap.catalogue.__contains__)
+    except planner.PlanRefused as exc:
+        raise _refused(exc) from None
     retention = options.retention.source if options.retention else SourceRetention.KEEP
     settings_of_job = {
-        "language": language,
-        "models": {"recognition": spec.id},
+        "language": decided.language,
+        "tier": str(options.tier),
+        "models": {k: v for k, v in (("recognition", decided.recognizer), *_pins(options).items()) if v},
         "word_timings": str(options.word_timings),
         "diarization": {"mode": str(mode)},
         "retention": {"source": str(retention)},
     }
-    return Plan(request={"transcription": settings_of_job}, model_id=spec.id)
+    return Plan(request={"transcription": settings_of_job}, plan=decided.to_json(), model_id=decided.recognizer)
+
+
+def _plan_now(
+    conn: Connection, tenant: TenantContext, options: TranscriptionOptions, settings: Settings
+) -> tuple[TenantRow | None, Plan]:
+    own = tenants.get_own(conn, tenant)
+    return own, plan(options, settings, own, capabilities.snapshot(conn, capabilities.catalogue_of(settings)))
 
 
 @dataclass(frozen=True)
@@ -145,8 +144,7 @@ class _Submit:
 
     def __call__(self, conn: Connection, tenant: TenantContext, file: FileRow) -> JobRow:
         """``file``: the input's row as the caller read it (locked, or just created)."""
-        own = tenants.get_own(conn, tenant)
-        job_plan = plan(self.options, self.settings, own)
+        _own, job_plan = _plan_now(conn, tenant, self.options, self.settings)
         file_id = file.id
         # The media pool prepares the recognition audio first, unless it exists (a copy
         # made for an earlier job, or the file is recognition audio itself).
@@ -157,6 +155,7 @@ class _Submit:
             jobs.NewJob(
                 id=new_id(),
                 request=job_plan.request,
+                plan=job_plan.plan,
                 input_file_id=file_id,
                 key_id=self.key_id,
                 pool=pools.INFERENCE if prepared else pools.MEDIA,
@@ -238,8 +237,7 @@ class _Multipart:
         settings = self.idem.settings
         # Refuse what cannot run before the upload is stored.
         async with abegin(self.tenant) as conn:
-            own = await conn.run_sync(tenants.get_own, self.tenant)
-        plan(options, settings, own)
+            await conn.run_sync(_plan_now, self.tenant, options, settings)
         stored = await store_upload(self.blobs, (await self.reader.read()).file, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
         submit = _Submit(self.key_id, options, settings, self.idem, request_hash)

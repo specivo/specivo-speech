@@ -12,12 +12,11 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from specivo_speech.registry import model_registry as reg
 from specivo_speech.stages.types import (
     AdapterInfo,
     AudioRef,
@@ -27,6 +26,7 @@ from specivo_speech.stages.types import (
     RecognizerCapabilities,
     RecSegment,
     Region,
+    Turn,
     VadOptions,
     Word,
 )
@@ -82,6 +82,16 @@ class FakeAligner:
         return out
 
 
+class FakeDiarizer:
+    """One speaker over the whole file."""
+
+    def info(self) -> AdapterInfo:
+        return AdapterInfo(name="fake-diarizer", library="fake")
+
+    def diarize(self, audio: AudioRef, options: Any, *, ctx: Any) -> list[Turn]:
+        return [Turn(0, audio.duration_ms, "S1")] if audio.duration_ms > 0 else []
+
+
 class FakeHost:
     def __init__(
         self,
@@ -91,6 +101,7 @@ class FakeHost:
         expect_bytes: bytes | None = b"spoken words",
         transcribe_secs: float = 0.0,
         native_words: bool = True,
+        installed: Sequence[str] = ("whisper-small", "silero-vad-v6"),
         **_: Any,
     ) -> None:
         self.fail = fail
@@ -103,10 +114,13 @@ class FakeHost:
         self.expect_bytes = expect_bytes
         self.transcribe_secs = transcribe_secs
         self.native_words = native_words
+        self.installed = list(installed)
+        self.aligner_models: dict[str, str] | None = None
         self._adapters: dict[str, Any] = {
             "vad": FakeVad(),
             "recognizer": FakeRecognizer(self),
             "aligner": FakeAligner(),
+            "diarizer": FakeDiarizer(),
         }
 
     def adapter(self, kind: str, model_id: str | None = None) -> Any:
@@ -120,17 +134,18 @@ class FakeHost:
             assert self.hold_load.wait(10)
         self.loaded = model_id
 
-    def ensure(self, model_id: str) -> reg.ModelSpec:
-        spec = reg.get(model_id)
-        assert spec is not None
-        self.load("recognizer", model_id)
-        return spec
+    def aligner(self, models: Mapping[str, str]) -> Any:
+        self.aligner_models = dict(models)
+        return self._adapters["aligner"]
 
-    def can_diarize(self) -> bool:
-        return False
+    def loadable(self) -> list[str]:
+        return list(self.installed)
 
     def current_id(self) -> str | None:
         return self.loaded
+
+    def loaded_ids(self) -> list[str]:
+        return [self.loaded] if self.loaded else []
 
     def release(self) -> None:
         self.loaded = None

@@ -29,7 +29,7 @@ from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.engines import batching, recognition_audio
 from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
 from specivo_speech.engines.versions import library_version
-from specivo_speech.registry.model_registry import whisper_model_name
+from specivo_speech.registry import installed
 from specivo_speech.stages.protocols import ModelEntry, StageContext
 from specivo_speech.stages.types import (
     AdapterInfo,
@@ -131,14 +131,15 @@ def _load_backend(model: ModelEntry, device: str, compute_type: str) -> WhisperB
     from whisperx.asr import WhisperModel
 
     settings = load_engine_settings()
-    # The weights come from the Hugging Face cache under MODELS_DIR (HF_HUB_CACHE).
+    # The CTranslate2 files installed in MODELS_DIR/<id>/ (`models install`); never a download.
+    path = installed.require(model, settings.models_dir)
     with models_dir.loading(f"Whisper model {model.id}", model.id, settings):
         loaded = WhisperModel(
-            whisper_model_name(model),
+            str(path),
             device=device,
             compute_type=compute_type,
             cpu_threads=settings.whisper_threads,
-            local_files_only=settings.models_read_only,
+            local_files_only=True,
         )
     options = TranscriptionOptions(**{**_OPTIONS, "multilingual": loaded.model.is_multilingual})
     return _Model(loaded, options)
@@ -169,10 +170,12 @@ class WhisperRecognizer:
 
     def load(self, model: ModelEntry | None, device: str = "cpu", compute_type: str = "int8") -> None:
         if model is None:
-            raise ValueError("a Whisper recogniser loads a registry entry")
+            raise ValueError("a Whisper recogniser loads a catalogue entry")
         if self.batch_size is None:
             self.batch_size = load_engine_settings().whisper_batch_size
-        self._languages = () if "multi" in model.languages else model.languages
+        # A model that detects the language decodes any of its languages; one that does
+        # not (a fine-tune for one language) is held to its own.
+        self._languages = () if model.detects_language else model.languages
         self._model = self.backend(model, device, compute_type)
 
     def unload(self) -> None:
