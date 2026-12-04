@@ -13,7 +13,7 @@ its recogniser times words itself; with `word_timings: preferred` its segments s
 - **Recognisers:** in routing order (a model of one language before a multilingual one, then the
   least memory); the planner then applies the request's tier and `ROUTING_RULES`.
 - **Detection:** `yes` when an installed recogniser that detects the language lists it
-  (`language: auto`, `languages`, `code_switching: segments`).
+  (`language: auto`, `language_candidates`, `code_switching: segments`).
 - **Word unit:** what a timed word is with the aligner (`word`, `token`, `char`); `-` without
   word timings.
 

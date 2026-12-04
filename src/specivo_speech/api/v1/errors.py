@@ -104,7 +104,7 @@ class FieldError(ResponseModel):
     location: str = Field(description="Where the field is: `body`, `form`, `query`, `path` or `header`.")
     field: str = Field(
         description="Dotted path inside the location, e.g. `diarization.mode`, `options.diarization.mode` "
-        "(inside a multipart JSON part) or `Idempotency-Key`; list positions are numbers (`languages.1`)."
+        "(inside a multipart JSON part) or `Idempotency-Key`; list positions are numbers (`language_candidates.1`)."
     )
     code: str = open_string(FieldCode, "Why it is invalid.")
     message: str = Field(description="For people; may change.")

@@ -4134,7 +4134,7 @@
           "language_detection": {
             "type": "boolean",
             "title": "Language Detection",
-            "description": "A recogniser that detects the language is installed (`language: auto`, `languages`, `code_switching: segments`). Added in 0.2.0.",
+            "description": "A recogniser that detects the language is installed (`language: auto`, `language_candidates`, `code_switching: segments`). Added in 0.2.0.",
             "default": false
           },
           "word_timings": {
@@ -4175,7 +4175,7 @@
           "field": {
             "type": "string",
             "title": "Field",
-            "description": "Dotted path inside the location, e.g. `diarization.mode`, `options.diarization.mode` (inside a multipart JSON part) or `Idempotency-Key`; list positions are numbers (`languages.1`)."
+            "description": "Dotted path inside the location, e.g. `diarization.mode`, `options.diarization.mode` (inside a multipart JSON part) or `Idempotency-Key`; list positions are numbers (`language_candidates.1`)."
           },
           "code": {
             "type": "string",
@@ -5093,7 +5093,7 @@
           "language_id": {
             "type": "boolean",
             "title": "Language Id",
-            "description": "An installed recogniser detects the language (`language: auto`, `languages`, `code_switching: segments`)."
+            "description": "An installed recogniser detects the language (`language: auto`, `language_candidates`, `code_switching: segments`)."
           },
           "punctuators": {
             "items": {
@@ -6455,7 +6455,7 @@
             "title": "Language",
             "description": "`auto` or the language code that runs."
           },
-          "languages": {
+          "language_candidates": {
             "anyOf": [
               {
                 "items": {
@@ -6467,7 +6467,7 @@
                 "type": "null"
               }
             ],
-            "title": "Languages",
+            "title": "Language Candidates",
             "description": "The candidates detection may answer with, when the request gave them. Added in 0.2.0."
           },
           "code_switching": {
@@ -6890,7 +6890,7 @@
           "language": {
             "anyOf": [
               {
-                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`; with `languages` or `code_switching: segments`, `auto`. On a deployment where no installed recogniser detects the language, `auto` runs the one language installed, or is refused with 422 `unsupported_language` (`details.reason`: `detection_unavailable`; `language_detection_unavailable` with `languages` or `code_switching: segments`).",
+                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`; with `language_candidates` or `code_switching: segments`, `auto`. On a deployment where no installed recogniser detects the language, `auto` runs the one language installed, or is refused with 422 `unsupported_language` (`details.reason`: `detection_unavailable`; `language_detection_unavailable` with `language_candidates` or `code_switching: segments`).",
                 "examples": [
                   "auto",
                   "th"
@@ -6905,7 +6905,7 @@
             "default": null,
             "title": "Language"
           },
-          "languages": {
+          "language_candidates": {
             "anyOf": [
               {
                 "items": {
@@ -6926,7 +6926,7 @@
             ],
             "default": null,
             "description": "Candidate languages (1 to 5, compared by their primary subtag): detection may only answer with one of them. Implies detection: refused (422 `invalid_params`) with a `language` other than `auto`. One candidate runs that language without detection. A candidate no installed recogniser covers is 422 `unsupported_language`; no installed recogniser that detects among them, 422 `language_detection_unavailable`. Added in 0.2.0.",
-            "title": "Languages"
+            "title": "Language Candidates"
           },
           "code_switching": {
             "$ref": "#/components/schemas/CodeSwitching",
@@ -7026,7 +7026,7 @@
           "language": {
             "anyOf": [
               {
-                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`; with `languages` or `code_switching: segments`, `auto`. On a deployment where no installed recogniser detects the language, `auto` runs the one language installed, or is refused with 422 `unsupported_language` (`details.reason`: `detection_unavailable`; `language_detection_unavailable` with `languages` or `code_switching: segments`).",
+                "description": "`auto` (detect) or a language code. Without it the tenant's default language applies, else `auto`; with `language_candidates` or `code_switching: segments`, `auto`. On a deployment where no installed recogniser detects the language, `auto` runs the one language installed, or is refused with 422 `unsupported_language` (`details.reason`: `detection_unavailable`; `language_detection_unavailable` with `language_candidates` or `code_switching: segments`).",
                 "examples": [
                   "auto",
                   "th"
@@ -7041,7 +7041,7 @@
             "default": null,
             "title": "Language"
           },
-          "languages": {
+          "language_candidates": {
             "anyOf": [
               {
                 "items": {
@@ -7062,7 +7062,7 @@
             ],
             "default": null,
             "description": "Candidate languages (1 to 5, compared by their primary subtag): detection may only answer with one of them. Implies detection: refused (422 `invalid_params`) with a `language` other than `auto`. One candidate runs that language without detection. A candidate no installed recogniser covers is 422 `unsupported_language`; no installed recogniser that detects among them, 422 `language_detection_unavailable`. Added in 0.2.0.",
-            "title": "Languages"
+            "title": "Language Candidates"
           },
           "code_switching": {
             "$ref": "#/components/schemas/CodeSwitching",

@@ -130,7 +130,7 @@ joined only up to 10 s, so a change of language falls between two chunks more of
 
 ## Languages
 
-Added in 0.2.0. When the language is not given (`language: auto`, a candidate list `languages`,
+Added in 0.2.0. When the language is not given (`language: auto`, a candidate list `language_candidates`,
 or `code_switching: segments`), the `language_id` stage identifies it after `vad`:
 
 - **Whole file:** the longest chunk of each third of the voiced time is identified; the highest

@@ -102,7 +102,7 @@ A short English meeting with two speakers, recognised by `whisper-small`, aligne
 | `complete` | `true` for a finished transcript |
 | `client_ref`, `metadata` | As submitted with the job; the service never reads them |
 | `source` | The file the job transcribed: `file_id`, `duration_ms`, `channels`, and `timeline`, the file whose playback the times refer to |
-| `request` | The effective options after defaults: language, tier, pins, `word_timings`, `diarization`, retention; with detection also `languages` (the candidates), `code_switching` and `models.recognition_by_language` (added in 0.2.0) |
+| `request` | The effective options after defaults: language, tier, pins, `word_timings`, `diarization`, retention; with detection also `language_candidates`, `code_switching` and `models.recognition_by_language` (added in 0.2.0) |
 | `languages[]` | Each language with its speech time and share, largest first |
 | `stages[]` | What ran: one record per stage (see below) |
 | `speakers[]` | `S1`, `S2`, ... in order of first speech, with a generic `label` ("Speaker 1"), speech time, segment count and a sample range to play |
