@@ -1,0 +1,245 @@
+# AGENTS.md: Specivo Speech
+
+Guide for coding agents and contributors working in this repository.
+
+Self-hosted speech-to-text HTTP service: batch transcription of audio and video files
+(a daemon that claims jobs from PostgreSQL) and realtime recognition of short phrases
+(a separate worker with one pinned model). Package `specivo_speech`, command
+`specivo-speech`. Status: early; the code is being restructured step by step.
+
+## Layout
+
+`src/specivo_speech/`: `api/` (FastAPI app, routers, Pydantic schemas), `core/` (settings,
+key helpers, ids, `TenantContext`, errors), `store/` (tables, engines, repositories,
+tenant guard, Alembic migrations), `blob/` (the blob store: key layout, local directory,
+S3, orphan sweep), `queue/` (claims, leases, heartbeats, hand-back,
+lease recovery, failures and backoff, wake-ups),
+`registry/` (the model catalogue: YAML files in `registry/models/` plus the
+deployment overlay; what is installed; `models install` and `verify`), `stages/` (stage
+protocols, their shared types and errors, the checkpoint codec), `pipeline/` (the stage
+runner: plans, stage records, retries in place, checkpoints through a journal; the
+planner, `pipeline/planner.py`, which picks each stage's model at submit; the chunk
+planner after voice activity; `assemble`, chunk results into one timeline), `engines/`
+(one stage adapter per module: `silero` voice activity, `whisper` and `gigaam_asr`
+recognition, `align`, `diarize`; `host.py` makes and loads them by catalogue entry, one
+model per kind at a time),
+`media/`, `transcript/`, `realtime/`, `workers/` (batch daemon; `workers/inference.py`
+runs a job's stages), `cli/`. Tests in
+`tests/` run against a real PostgreSQL with the ML libraries mocked.
+
+Rules:
+
+- **Settings:** every environment variable is read in `core/settings.py` and nowhere
+  else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+  connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
+  sync and the async engine), never a hand-formatted connection string.
+- **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
+  `admin`) never reach beyond that tenant. Deployment-wide views (`/v1/admin/status`) need
+  the `operator` scope, granted only by `keys create --operator` (never by `--scopes`,
+  never implied by `admin`).
+- **API:** the HTTP API is `/v1` (`api/v1/`), its contract the checked-in
+  `schemas/openapi-v1.json` (`make openapi`; a test fails when it is stale). Routes
+  declare scope, errors and query handling through `routers/_contract.route()`; logic
+  lives in `api/v1/services/`. Requests refuse unknown fields and query parameters
+  (`RequestModel`); responses are open (`ResponseModel`), and enumerations that grow are
+  strings with `x-known-values` (the enum policy in the document's description). Every
+  error is the one `ErrorBody`, raised as `ApiError`. Creates take an `Idempotency-Key`
+  (`api/v1/idempotency.py`). Only fields, endpoints and values are added inside `/v1`.
+- **Command:** each `specivo-speech` subcommand has its own argparse parser; `--help`
+  must not start a process or connect to the database.
+- **Store:** SQLAlchemy Core, no ORM. `store/tables.py` is the schema; only the
+  repositories in `store/repos/` touch the tables. A repository function is a plain sync
+  function on a `Connection`; the caller owns the transaction (`store.engine.begin()` in
+  the daemon and the commands, `abegin()` plus `conn.run_sync(...)` in the API). Every
+  public repository function is marked `@tenant_scoped` (takes `(conn, tenant:
+  TenantContext, ...)` and filters every tenant table on `tenant_id`) or `@cross_tenant`
+  (deliberate, e.g. authentication and the claim). The tenant guard (`store/guard.py`)
+  checks every statement in tests: a tenant table without a `tenant_id = <context
+  tenant>` conjunct (also the extra FROM tables of an UPDATE or DELETE, and `tenants`
+  by its `id`), an insert for another tenant, an UPDATE that sets `tenant_id`, or raw
+  SQL inside a repository fails. `begin(tenant)` / `abegin(tenant)` bind the
+  transaction to one tenant: a `@tenant_scoped` call for another tenant inside it
+  raises, in production too, so a unit of work never mixes tenants.
+  References between tenant tables are composite foreign keys `(tenant_id, x_id)`. Ids
+  are UUID v7 from `core.ids.new_id()`; timestamps are `UTCDateTime` and SQL compares
+  them with `store.types.utcnow()` / `utc_after()`. Keep repositories portable to
+  SQLite where it costs nothing (no PostgreSQL-only types in the tables). Never index a
+  column that changes on every heartbeat (lease, heartbeat, `updated_at`, progress).
+- **Queue:** jobs are rows of `jobs`, claimed with `FOR UPDATE SKIP LOCKED` by the
+  workers of the job's `pool`. Every worker write is conditional on `claimed_by`. Back
+  to `queued` only by: a transient failure (`attempts + 1`, `run_after` = backoff with
+  jitter), a hand-back on SIGTERM (`handbacks + 1`, nothing spent), or lease recovery
+  (`lease_losses + 1`; `worker_crashed` at `MAX_LEASE_LOSSES`). A job whose
+  `cancel_requested` is set ends `cancelled` instead on each of these (a retry clears
+  the flag); a running one learns of it from its heartbeat and stops at its next
+  `stop.check()`. Whatever makes a job
+  claimable now calls `store.notify.wake()` in the same transaction; a final failure
+  writes the `job.failed` outbox event in its transaction. The job runs in a thread
+  watched by `workers/supervisor.py`; it checks `stop.check()` before each slow step.
+  Never index lease or heartbeat columns; sweeps find expired leases through
+  `ix_jobs_running`.
+- **Blobs:** uploads and transcripts live in the blob store (`blob/`), never in paths
+  the code builds. `blob/keys.py` is the only place keys are made (`t/<tenant_id>/...`,
+  ids only, never a client file name). The interface is synchronous; the API calls it
+  only through `api.blobs.blob_io` (a thread pool of its own, `BLOB_IO_THREADS`; also
+  for parsing or rendering a stored transcript), never on the event loop or in the
+  default pool. Transcripts are stored as zstd-compressed canonical JSON
+  (`transcript/storage.py`, `transcripts/<id>.json.zst`); the format's models are
+  `transcript/v1.py`, its JSON Schema `schemas/speech-transcript-1.json` (`make
+  transcript-schema`; `make lint` fails when it is stale), the exports
+  `transcript/export.py`. Views and exports are rendered within the per-tenant render
+  slots (`TRANSCRIPT_RENDERS_PER_TENANT`) and cached (`TRANSCRIPT_RENDER_CACHE_MB`).
+  Upload requests pass `api/upload_limits.py` (matched on the route path, also
+  under `ROOT_PATH`: size before the body is read, `MAX_CONCURRENT_UPLOADS`, a minimum
+  rate), then the per-tenant slots (`MAX_CONCURRENT_UPLOADS_PER_TENANT`) and the form
+  reader's own size cap. The API and the workers use
+  `store.for_tenant(tenant)`, which refuses keys of another tenant; only the sweep
+  lists across tenants. A blob is stored before its row is committed; the row is the
+  truth, and the sweep (`blob/sweep.py`, a daemon thread of its own, never in the lease
+  recovery loop; one daemon per interval by an advisory lock; bounded in items and
+  time) deletes blobs without a row after `BLOB_ORPHAN_GRACE_SECS`. A worker that needs
+  a file for ffmpeg or an engine uses `materialise(key, stop.check)`: a copy for S3 in
+  the daemon's own `<SCRATCH_DIR>/<worker id>/`, removed on every way out of the
+  block; a daemon killed meanwhile leaves it, and the next daemon start removes the
+  directories of workers that no longer run (`blob/scratch.py`). Only
+  `blob/local.py` touches blob files on disk and only `blob/s3.py` imports boto3 (the
+  optional extra `s3`, installed in every image). Both stores pass the same contract
+  tests (`tests/test_blob_contract.py`).
+- **Migrations:** Alembic, revisions in `store/alembic/versions/`, run by `specivo-speech
+  migrate` (`--status`, `--to REV`) or at process start (`MIGRATE_ON_START`, advisory
+  lock; with it off, start-up refuses an old schema and needs no DDL rights). A
+  multi-tenant deployment migrates as a separate step with the owner role and runs the
+  services with `MIGRATE_ON_START=false` and a role with data rights only. The baseline
+  is self-contained: frozen column types and every constraint named in full (`op.f`),
+  nothing imported from `store.types` or `store.tables`. Until the first release is
+  published, the schema is one revision (`0001_baseline`), written by hand and edited in
+  place together with `store/tables.py`; `tests/test_store_migrations.py` compares the
+  catalog both produce. Recreate dev and test databases after a schema change (`make
+  dev-down` and remove the dev volumes; `make test-db-down`). From the first published
+  release on, an applied revision is never edited: every change is a new revision.
+- **Imports:** checked by import-linter (`[tool.importlinter]` in `pyproject.toml`):
+  `transcript` imports nothing from `store` or `api`; `registry` imports only `core`;
+  `engines` import only `core`,
+  `registry` and `stages`; `stages` imports only `core` and `registry`; `pipeline`
+  imports only `core`, `registry` and `stages` (the worker gives the runner a journal
+  for the store and the blobs); `api` never imports an engine; `store` imports only `core`; `api`,
+  `realtime`, `workers` and `cli` never import `store.tables` (repositories only);
+  `queue` imports no worker, engine or api module; `blob` imports only `core` and
+  `store`; nothing but `blob` imports boto3 or botocore;
+  `core` imports nothing else of the package; `media` imports only `core`.
+- **Stages:** an inference job runs as adapter stages (`vad`, `language_id`,
+  `recognition`, `alignment`, `diarization`, `punctuation`) through
+  `pipeline.runner.Runner`. Adapters implement `stages.protocols`, take and return only
+  `stages.types` (integer milliseconds on the prepared audio), call `ctx.check()`
+  between batches, raise `TransientStageError` (retried in place), `PermanentStageError`
+  (fails the job with its code) or anything else (the job's own retry decides), and
+  never touch the database, the network for downloads, or logs with text. The runner
+  records every stage in `jobs.stages`, writes each finished stage's output as a
+  checkpoint (`blob.keys.work`), and a later attempt of the same job restores it;
+  checkpoints end with the job.
+- **Models:** every model is an entry of the catalogue (`registry/catalogue.py`; the
+  YAML files in `registry/models/`, one per family, plus a deployment overlay in
+  `MODELS_OVERLAY_DIR`): its kind (the stage it serves), adapter, languages (listed, never
+  a wildcard), tier, capabilities, devices with memory, licence, and artifacts pinned to
+  a hub commit or URLs with each file's size and sha256. Ids carry the model's version
+  (a hub model named after its repository is versioned by its pinned commit); new
+  weights mean a new id, never an alias. Pin a new entry from the hub API (commit
+  and sha256s), never invent one. The licence's `use` class (`commercial`, `non_commercial`,
+  `unknown`) is derived from the weights' SPDX id (`catalogue.licence_use`); `models install`
+  installs `non_commercial` and `unknown` models only with `--accept-licence <id>`, the manifest
+  records it, and a model installed without it is `unaccepted` (not loaded). Weights that
+  may not be shipped are never in the repository; `MODELS.md` carries the attributions.
+- **Routing:** `pipeline/planner.py` decides at submit which model runs each stage
+  (pins, language coverage, `ROUTING_RULES`, the built-in order) against the models
+  every live inference worker registered as loadable (`workers.installed`; any of them
+  may claim the job, so a model only some have is not routed to); what cannot run is a
+  422 then (`unsupported_language`, `model_unavailable`, `alignment_unavailable`,
+  `diarization_unavailable`), never a failure in the queue. The plan is stored on the
+  job (`jobs.plan`) and the worker runs it as it is. `GET /v1/capabilities` shows the
+  same snapshot (`api/v1/services/capabilities.py`).
+- **Models directory:** every model weight and library cache lives in one directory,
+  `MODELS_DIR` (native default `~/.local/share/specivo-speech/models` or
+  `$XDG_DATA_HOME/specivo-speech/models`; `/models` in the images, a host directory
+  bind-mounted from `MODELS_HOST_DIR` in compose), never in `~/.cache` or an image. A
+  model lives in `MODELS_DIR/<id>/` with its manifest (`installed.json`), written by
+  `specivo-speech models install` (download, sha256 check, CTranslate2 conversion when
+  the catalogue says so, one rename into place); `models verify` re-hashes. Only that
+  command writes; workers read (`MODELS_READ_ONLY=true` by default, a `:ro` mount), never
+  download, and load from `registry.installed.require()`, so a model that is not
+  installed fails with `ModelNotInstalled` naming the install command.
+  `core.models_dir.prepare()` checks the directory and sets the libraries' cache
+  variables (`HF_HOME`, `HF_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, `NLTK_DATA`, ...);
+  the inference daemon, the realtime worker and `models` call it before any ML import.
+  `prepare()` and the catalogue's overlay loader refuse a directory that anyone but the
+  operator can change (`core/operator_only.py`: owner the service's account or root, no
+  group or other write, no symbolic link out of it, the parents too).
+  NLTK's `punkt_tab` is installed with an aligner (`models_dir.ensure_punkt(download=True)`)
+  and only looked up by workers. `make dev-up` creates `deploy/local/models` (on Linux
+  owned by uid 10005). `tests/test_models_dir_escape.py` checks that loading writes
+  nothing elsewhere and downloads nothing.
+- **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
+  (argument templates with slots, no shell, whitelists of protocols, containers and
+  codecs, paths only inside the job's scratch directory, limits on wall time, CPU,
+  memory, output and stderr, a scrubbed environment, the process group killed on
+  every way out). No other module starts a process (`tests/test_media_runner.py`
+  checks the source).
+
+## Build and test
+
+Python 3.13 (`.python-version`; 3.14 is blocked by WhisperX and GigaAM pins), `uv`,
+PostgreSQL 19 (`SPECIVO_SPEECH_PG_IMAGE` overrides the image of the test and dev stacks).
+
+```
+make install                  # .venv with server, s3, daemon-cpu and dev extras
+make lint                     # ruff check, ruff format --check, ty check, lint-imports, OpenAPI and transcript schema current
+make format                   # ruff --fix and ruff format
+make test-db-up               # test PostgreSQL :5455 and S3 server :9455 (tmpfs, project specivo-speech-test)
+make test                     # the whole suite (starts the S3 server); ARGS="tests/test_x.py" for a part
+make test-db-down
+make dev-up / dev-down        # dev stack (project specivo-speech-dev); PROFILES="--profile realtime --profile daemon"
+make dev-key [NAME=..]        # a new admin + operator key of tenant "dev" (created when missing); keys only via `specivo-speech keys`
+make complexity               # cognitive complexity of the whole package (complexipy)
+make complexity-diff          # structure check of this change against the base branch
+make trivy-fs                 # Trivy: lockfile, Dockerfile, secrets
+make trivy-image [TARGET=api] # build the image and scan it, as the release gate does (large)
+make sbom [TARGET=..] [IMAGE=..]  # CycloneDX SBOM of a local image
+```
+
+- **Structure check before tests:** once a change and its tests are written, run
+  `make complexity-diff` and fix what will snowball (functions above cognitive
+  complexity 15 that the change added or made worse, copy-paste, modules past ~800
+  lines that grew, new complexity noqa) before running tests.
+- **Types:** `ty check` with a baseline of older code's diagnostics
+  (`ty-baseline.json`); new diagnostics fail. Suppress with `# ty: ignore[rule]`, never
+  a bare `# type: ignore`. After fixing baselined ones, `make ty-baseline`. The
+  baseline only shrinks.
+- **Ruff** keeps `C90` (max 15) and `PLR09` on; older modules that break them are
+  listed in `per-file-ignores`. Remove an entry when its module is rewritten; never add
+  one for new code.
+- One test run at a time on a machine; stop the test database when done.
+- Tests marked `s3` run against the S3-compatible test server (Versity S3 Gateway in
+  `deploy/test/compose.yml`). They fail, not skip, when it is down; deselect them on
+  purpose with `-m "not s3"`.
+- Docker: one `Dockerfile` with targets `api`, `cpu`, `cuda`; compose examples in
+  `deploy/` (`local`, `cpu-server`, `gpu-vm`, `test`). No weights at build time, no
+  tokens as build arguments.
+
+Ports on a development machine: dev API 8037, dev realtime 8038, dev PostgreSQL 5454,
+test PostgreSQL 5455, test S3 server 9455. Containers listen on 8000.
+
+## Contributing
+
+- Never commit secrets or real environment files (only `.env.example` with
+  placeholders), and nothing that identifies a private deployment: host names, IP
+  addresses, local paths, personal data. Review your diff for these before committing.
+- Test sample data: synthetic, English and neutral; Thai (`th`, `Asia/Bangkok`) as the
+  second-language example. No real recordings, no model weights.
+- Conventional commits (`feat:`, `fix:`, `refactor:`, `build:`, `ci:`, `test:`,
+  `docs:`, `chore:`).
+- Work on a branch; do not push, tag or open pull requests unless asked to.
+
+## Complete work
+
+- `make complexity-diff`, `make lint` and the tests the change can affect, all green.
+- Describe user-facing changes: what changed for users and operators, new settings and
+  defaults, and the steps an upgrade needs.

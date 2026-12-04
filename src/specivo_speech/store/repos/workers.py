@@ -1,0 +1,89 @@
+"""Workers: the processes that claim jobs. Deployment-wide, no tenant."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from sqlalchemy import Connection, delete, insert, select, update
+
+from specivo_speech.store.repos._rows import all_rows, changed
+from specivo_speech.store.rows import WorkerRow
+from specivo_speech.store.scope import cross_tenant
+from specivo_speech.store.tables import workers
+from specivo_speech.store.types import utc_after, utcnow
+
+_COLUMNS = tuple(workers.c[f] for f in WorkerRow.__dataclass_fields__)
+
+
+@dataclass(frozen=True)
+class NewWorker:
+    id: uuid.UUID
+    kind: str
+    host: str
+    version: str
+    pool: str | None = None
+    state: str = "starting"
+    # [{"device": "cpu", "compute_type": "int8"}, ...]
+    devices: list[dict[str, Any]] = field(default_factory=list)
+    # Catalogue ids this worker can load.
+    installed: list[str] = field(default_factory=list)
+
+
+@cross_tenant
+def register(conn: Connection, worker: NewWorker) -> None:
+    conn.execute(insert(workers).values(**asdict(worker)))
+
+
+# What a worker reports about itself (any subset, by keyword).
+_STATE_FIELDS = frozenset({"state", "current_job_id", "models", "installed"})
+
+
+@cross_tenant
+def update_state(conn: Connection, worker_id: uuid.UUID, **changes: Any) -> bool:
+    """Change what is given (``state``, ``current_job_id``, ``models``, ``installed``);
+    always counts as a sign of life."""
+    unknown = set(changes) - _STATE_FIELDS
+    if unknown:
+        raise TypeError(f"not a worker state field: {', '.join(sorted(unknown))}")
+    values: dict[str, Any] = {"heartbeat_at": utcnow(), **changes}
+    return changed(conn.execute(update(workers).where(workers.c.id == worker_id).values(**values)))
+
+
+@cross_tenant
+def heartbeat(conn: Connection, worker_id: uuid.UUID) -> bool:
+    return changed(conn.execute(update(workers).where(workers.c.id == worker_id).values(heartbeat_at=utcnow())))
+
+
+@cross_tenant
+def list_live(conn: Connection, max_age_secs: float) -> list[WorkerRow]:
+    """Workers seen within ``max_age_secs`` that have not stopped, oldest first."""
+    stmt = (
+        select(*_COLUMNS)
+        .where(workers.c.heartbeat_at > utc_after(-max_age_secs), workers.c.state != "stopped")
+        .order_by(workers.c.started_at)
+    )
+    return all_rows(conn, stmt, WorkerRow)
+
+
+@cross_tenant
+def installed_models(conn: Connection, max_age_secs: float) -> list[tuple[str, list[str]]]:
+    """``(pool, installed ids)`` of the live inference workers (seen within
+    ``max_age_secs``, not stopped): what the planner may route to."""
+    stmt = select(workers.c.pool, workers.c.installed).where(
+        workers.c.heartbeat_at > utc_after(-max_age_secs),
+        workers.c.state.notin_(("stopped", "error")),
+        workers.c.kind == "inference",
+    )
+    return [(row.pool or "", list(row.installed or [])) for row in conn.execute(stmt)]
+
+
+@cross_tenant
+def prune(conn: Connection, older_than_secs: float) -> int:
+    """Delete the rows of workers that stopped, or were last seen, ``older_than_secs``
+    ago (a killed worker never marks itself stopped). Returns how many."""
+    # A running worker refreshes heartbeat_at every heartbeat (idle or busy), so the
+    # age of the last sign of life covers both stopped and dead workers.
+    stmt = delete(workers).where(workers.c.heartbeat_at < utc_after(-older_than_secs))
+    return conn.execute(stmt).rowcount

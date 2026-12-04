@@ -1,0 +1,126 @@
+"""Schema migrations with Alembic: the runner, the start-up check and the command.
+
+The revisions live in ``store/alembic/versions/`` inside the package; the configuration
+is built here, so no ``alembic.ini`` is needed. Until the first release is published
+there is one revision, ``0001_baseline``, edited in place.
+
+The command ``specivo-speech migrate`` is in ``cli/migrate.py``.
+
+Processes call ``prepare_schema()`` at start: with ``MIGRATE_ON_START`` (the default) it
+migrates, serialised by an advisory lock (``store/alembic/env.py``), so several processes
+may start at once; without it, it refuses to start unless the database is at the newest
+revision (migration is then a release step). That check only reads ``alembic_version``,
+so processes that do not migrate need no DDL rights: a multi-tenant deployment runs
+``specivo-speech migrate`` with an owner role and the services with
+``MIGRATE_ON_START=false`` and a role that has only data rights.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from alembic.util.exc import CommandError
+from sqlalchemy import Engine
+from sqlalchemy.pool import NullPool
+
+log = logging.getLogger("migrate")
+
+ALEMBIC_DIR = Path(__file__).parent / "alembic"
+
+# The advisory lock every migrating process takes (``store/alembic/env.py``).
+MIGRATION_LOCK_KEY = 7_211_934_001
+
+
+class MigrationError(RuntimeError):
+    pass
+
+
+def alembic_config() -> Config:
+    cfg = Config()
+    cfg.set_main_option("script_location", str(ALEMBIC_DIR))
+    return cfg
+
+
+def _engine(engine: Engine | None) -> tuple[Engine, bool]:
+    """The given engine, or a throw-away one from the settings (True: dispose it)."""
+    if engine is not None:
+        return engine, False
+    from specivo_speech.store.engine import make_sync_engine
+
+    return make_sync_engine(poolclass=NullPool), True
+
+
+def _run(engine: Engine | None, fn, *args: str) -> None:
+    eng, own = _engine(engine)
+    try:
+        with eng.connect() as conn:
+            cfg = alembic_config()
+            cfg.attributes["connection"] = conn
+            fn(cfg, *args)
+            conn.commit()
+    finally:
+        if own:
+            eng.dispose()
+
+
+def run_migrations(engine: Engine | None = None, revision: str = "head") -> None:
+    """Upgrade to ``revision`` (default: the newest)."""
+    _run(engine, command.upgrade, revision)
+
+
+def downgrade(engine: Engine | None = None, revision: str = "base") -> None:
+    _run(engine, command.downgrade, revision)
+
+
+def head_revision() -> str | None:
+    return ScriptDirectory.from_config(alembic_config()).get_current_head()
+
+
+def current_revision(engine: Engine | None = None) -> str | None:
+    eng, own = _engine(engine)
+    try:
+        with eng.connect() as conn:
+            return MigrationContext.configure(conn).get_current_revision()
+    finally:
+        if own:
+            eng.dispose()
+
+
+def require_current_schema(engine: Engine | None = None) -> None:
+    """Refuse to start when the database is not at the newest revision."""
+    current, head = current_revision(engine), head_revision()
+    if current != head:
+        raise MigrationError(
+            f"the database schema is at {current or 'no revision'}, this version needs {head}; "
+            "run `specivo-speech migrate` (or set MIGRATE_ON_START=true)"
+        )
+
+
+def prepare_schema(migrate_on_start: bool, engine: Engine | None = None) -> None:
+    """At process start: migrate, or check that the schema is current."""
+    if migrate_on_start:
+        run_migrations(engine)
+    else:
+        require_current_schema(engine)
+
+
+def move_to(revision: str, engine: Engine | None = None) -> None:
+    """Upgrade or downgrade to ``revision`` ("base": an empty schema)."""
+    current = current_revision(engine)
+    script = ScriptDirectory.from_config(alembic_config())
+    if revision != "base":
+        try:
+            script.get_revision(revision)
+        except CommandError as exc:
+            raise MigrationError(f"unknown revision {revision!r}") from exc
+    # Downgrade when the target is the current revision or one of its ancestors.
+    ancestors = {r.revision for r in script.iterate_revisions(current, "base")} if current else set()
+    if revision == "base" or revision in ancestors:
+        downgrade(engine, revision)
+    else:
+        run_migrations(engine, revision)

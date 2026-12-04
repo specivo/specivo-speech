@@ -1,0 +1,209 @@
+# CPU server profile: API, realtime worker, batch daemon (inference pool) and media
+# worker (media pool: ffmpeg on uploaded files) from the `cpu` image, on a shared host
+# next to other services. An example; deployment is reworked later.
+#
+# - No published ports: clients join the network `speech_net` and call
+#   http://speech-api:8000 and http://speech-realtime:8000.
+# - Configuration: copy .env.example from the repository root to .env next to this file.
+# - PostgreSQL is an existing server, reached through the external network `db_net`;
+#   connection settings come from .env (see .env.example). A direct connection or a
+#   transaction pooler (PgBouncer in transaction mode) both work: the engines turn off
+#   psycopg's prepared statements, and the migration lock is held per transaction.
+#   Behind a transaction pooler set QUEUE_LISTEN=false: the daemon then polls for new
+#   jobs every QUEUE_POLL_SECS instead of waiting for a notification.
+# - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
+#   CPU weight, so the host's other services keep priority.
+# - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
+# - Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
+#   daemon and the media worker (BLOB_STORE=local). For S3-compatible object storage
+#   instead, set in .env (see .env.example) and drop the `blobs` mounts:
+#     BLOB_STORE=s3
+#     S3_BUCKET=speech-blobs
+#     S3_ENDPOINT_URL=https://s3.example.test   (empty for AWS)
+#     S3_ACCESS_KEY_ID=...  S3_SECRET_ACCESS_KEY=...
+# - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
+#   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
+#   (the default), never download, and load only installed models. Install them first
+#   with the one-off `models` service, the only one with write access:
+#     docker compose run --rm models install MODEL_ID... [--device cpu|cuda]
+#     docker compose run --rm models list
+#     docker compose run --rm models verify
+#   The directory (${MODELS_HOST_DIR:-./models}, relative to this file) must belong to
+#   uid 10005, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR. Gated models
+#   (pyannote-community-1) need their terms accepted on the hub, `--accept-terms ID` and
+#   HF_TOKEN for that one command (`run --rm -e HF_TOKEN models install ...`). Models whose
+#   weights' licence is non-commercial or unknown install only with `--accept-licence ID`
+#   (see MODELS.md). A worker registers what it can load; GET
+#   /v1/capabilities shows it, and a request nobody can serve is refused at submit.
+#   Deployment routing rules (ROUTING_RULES, on the api: first match wins), e.g.
+#     ROUTING_RULES: '[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]'
+#   A catalogue overlay (MODELS_OVERLAY_DIR, a directory of *.yaml) changes or adds
+#   entries; mount it into the api, the workers and the models service alike.
+#   Only the operator may be able to change it or the models directory: owned by
+#   10005 or root, no group or other write (sudo chmod -R go-w DIR), else the
+#   services refuse to start and name the paths.
+x-common: &common
+  image: ${SPECIVO_SPEECH_IMAGE:-specivo/specivo-speech}:${IMAGE_TAG:?set IMAGE_TAG}
+  env_file: .env
+  restart: unless-stopped
+  oom_score_adj: 500
+  pids_limit: 256
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3", compress: "true"}
+
+services:
+  speech-api:
+    <<: *common
+    command: ["specivo-speech", "api"]
+    environment:
+      MIGRATE_ON_START: "true"
+    cpus: 0.5
+    mem_limit: 512m
+    memswap_limit: 512m
+    volumes:
+      - blobs:/data/blobs
+    networks: [db_net, speech_net]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  speech-realtime:
+    <<: *common
+    command: ["specivo-speech", "realtime"]
+    environment:
+      REALTIME_PORT: "8000"
+      MODELS_DIR: /models   # here, not in .env: environment wins over env_file
+      MODELS_READ_ONLY: "true"
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpu_shares: 1024
+    volumes:
+      - ${MODELS_HOST_DIR:-./models}:/models:ro
+    # Audio is decoded here too (ffmpeg on short phrases, under the same Landlock
+    # sandbox and limits): a read-only root, and its scratch is a small private /tmp.
+    # Landlock does not block UDP, Unix sockets with a path, or netlink: never mount a
+    # socket (docker.sock, the PostgreSQL socket directory) into this container.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=0700,uid=10005,gid=10005
+    networks: [db_net, speech_net]
+    depends_on:
+      speech-api: {condition: service_healthy}   # schema migrated before keys are read
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/recognize/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 60s   # loads the installed checkpoint (models install gigaam-v4-ctc first)
+
+  speech-daemon:
+    <<: *common
+    # On a restart the daemon hands its job back at once (no attempt spent); a job of a
+    # killed daemon is taken again once its lease (JOB_LEASE_SECS) runs out.
+    command: ["specivo-speech", "daemon"]
+    # SIGTERM: the daemon hands its job back within WORKER_SHUTDOWN_GRACE_SECS (30 s by
+    # default), plus WORKER_FINISH_GRACE_SECS (10 s) for a job storing its result; the
+    # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
+    stop_grace_period: 50s
+    environment:
+      WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in speech-media
+      DEVICE: cpu
+      COMPUTE_TYPE: int8
+      MODELS_DIR: /models
+      MODELS_READ_ONLY: "true"
+    cpus: 1.5
+    mem_limit: 2560m
+    memswap_limit: 2560m
+    cpu_shares: 256
+    volumes:
+      - blobs:/data/blobs
+      - ${MODELS_HOST_DIR:-./models}:/models:ro
+    networks: [db_net]
+    depends_on:
+      speech-api: {condition: service_healthy}
+
+  models:
+    <<: *common
+    # One-off: installs models into the models directory (the only service that writes
+    # it), e.g. `docker compose run --rm models install gigaam-v4-ctc silero-vad-v6`.
+    # Never started by `up`.
+    profiles: [tools]
+    restart: "no"
+    # An entrypoint, so the arguments given to `run` are the command's.
+    entrypoint: ["specivo-speech", "models"]
+    environment:
+      MODELS_DIR: /models
+      DEVICE: cpu
+    volumes:
+      - ${MODELS_HOST_DIR:-./models}:/models
+    networks: [default]   # the internet; no database needed
+
+  speech-media:
+    <<: *common
+    # The media pool: probes uploads and prepares the audio the daemon transcribes. No
+    # model is loaded. Untrusted files are decoded here, so this container gets the
+    # least: a read-only root, no capabilities, and the tools run under Landlock
+    # (MEDIA_SANDBOX=required, the default: the worker does not start without it), so
+    # they see only the files of their own call and open no TCP connection.
+    # Landlock does not block UDP (DNS included), Unix sockets with a path, or netlink:
+    # the network this container joins is all a hostile file could reach that way, and
+    # no socket (docker.sock, the PostgreSQL socket directory, any other) may ever be
+    # mounted into it.
+    command: ["specivo-speech", "daemon"]
+    stop_grace_period: 50s
+    environment:
+      WORKER_POOLS: media
+      SCRATCH_DIR: /data/scratch
+      MEDIA_THREADS: "1"
+    cpus: 1
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpu_shares: 256
+    pids_limit: 64
+    read_only: true
+    # Scratch: a disk-backed volume, not tmpfs (tmpfs counts against the memory
+    # limit, so a large upload could get the worker killed). The daemon checks the free
+    # room before it copies a file in. No nosuid/nodev/noexec mount flags are needed
+    # for it: the tools may execute only the system's directories (Landlock), the
+    # container has no capabilities (no device nodes) and no-new-privileges (no setuid).
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
+    volumes:
+      - media-scratch:/data/scratch
+      # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
+      # (read-write). With S3, drop this mount.
+      - blobs:/data/blobs
+    # A network of its own that holds only the database (or its pooler): not db_net,
+    # which carries other services of the host. Create it once, internal (no way out),
+    # and attach the database to it:
+    #   docker network create --internal speech_media_db
+    #   docker network connect speech_media_db <postgres or pooler container>
+    # and set POSTGRES_HOST in .env to a name the database has on it. With
+    # BLOB_STORE=s3 the worker also needs the endpoint: attach the endpoint (or a proxy
+    # that forwards only to it) to this network as well, never a network with a way out.
+    networks: [media_db_net]
+    depends_on:
+      speech-api: {condition: service_healthy}
+
+volumes:
+  blobs:
+  media-scratch:
+
+networks:
+  default:
+  db_net:
+    external: true
+  media_db_net:
+    external: true
+    name: ${MEDIA_DB_NETWORK:-speech_media_db}
+  speech_net:
+    external: true

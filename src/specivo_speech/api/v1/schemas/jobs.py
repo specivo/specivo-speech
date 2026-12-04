@@ -1,0 +1,263 @@
+"""Jobs: one resource for every kind of work (transcriptions now; conversions and edits later)."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import AwareDatetime, Field
+
+from specivo_speech.api.v1.schemas.common import (
+    ClientRef,
+    ListQuery,
+    Metadata,
+    Page,
+    ResponseModel,
+    open_string,
+)
+from specivo_speech.api.v1.schemas.transcriptions import (
+    RETENTION_SOURCE_TEXT,
+    DiarizationMode,
+    SourceRetention,
+    WordTimings,
+)
+
+
+class JobType(StrEnum):
+    TRANSCRIPTION = "transcription"
+    CONVERSION = "conversion"
+    EDIT = "edit"
+
+
+class JobStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+# What a client sees of a failed job (queue.failures, queue.recovery).
+JOB_ERROR_CODES = (
+    "source_missing",
+    "unsupported_input",
+    "format_not_allowed",
+    "no_audio_stream",
+    "too_many_streams",
+    "duration_too_long",
+    "file_too_large",
+    "media_limit_exceeded",
+    "media_check_failed",
+    "media_failed",
+    "handover_limit",
+    "invalid_request",
+    "model_not_installed",
+    "transcription_failed",
+    "worker_crashed",
+    "unsupported_language",
+    "no_speech",
+    "alignment_unavailable",
+    "diarization_unavailable",
+    "stage_failed",
+)
+# A job's history (store job_events kinds).
+EVENT_KINDS = (
+    "created",
+    "claimed",
+    "succeeded",
+    "retry_scheduled",
+    "failed",
+    "handed_back",
+    "lease_lost",
+    "retried",
+    "cancel_requested",
+    "cancelled",
+    "preparing",
+    "prepared",
+    "handed_over",
+    "stage_started",
+    "stage_retry",
+    "stage_finished",
+    "stage_restored",
+)
+# Values of a job's `stage`: the media pool's `preparing`, then the adapter stages.
+PIPELINE_STAGES = ("vad", "language_id", "recognition", "alignment", "diarization", "punctuation")
+STAGES = ("preparing", *PIPELINE_STAGES)
+STAGE_STATUSES = ("pending", "running", "ok", "skipped", "failed")
+STAGE_REASONS = ("in_recognition", "not_requested", "not_needed", "unavailable", "failed")
+WARNING_CODES = (
+    "word_timings_unavailable",
+    "diarization_unavailable",
+    "alignment_unavailable",
+    "alignment_failed",
+    "diarization_failed",
+    "punctuation_failed",
+)
+
+
+class ModelSettings(ResponseModel):
+    recognition: str | None = Field(description="The model that runs (or ran) the recognition.")
+    alignment: str | None = Field(default=None, description="The pinned aligner, when the request pinned one.")
+    diarization: str | None = Field(default=None, description="The pinned diarizer, when the request pinned one.")
+
+
+class DiarizationSettings(ResponseModel):
+    mode: DiarizationMode
+
+
+class RetentionSettings(ResponseModel):
+    source: SourceRetention = Field(description=RETENTION_SOURCE_TEXT)
+
+
+class TranscriptionSettings(ResponseModel):
+    """A transcription as it runs: every default filled in at submit."""
+
+    language: str = Field(description="`auto` or the language code that runs.")
+    tier: str | None = open_string(("fast", "balanced", "accurate"), "The requested tier.", default=None)
+    models: ModelSettings = Field(description="The resolved model of each stage.")
+    word_timings: WordTimings
+    diarization: DiarizationSettings
+    retention: RetentionSettings
+
+
+class JobRequest(ResponseModel):
+    """The job's request, one member per job type (the member of the job's `type` is set).
+    Conversions and edits add `conversion` and `edit` beside it."""
+
+    transcription: TranscriptionSettings | None = None
+
+
+class JobResult(ResponseModel):
+    transcript_id: uuid.UUID | None = Field(default=None, description="Transcriptions: the transcript.")
+
+
+class JobError(ResponseModel):
+    """Why a job failed. The message is fixed per code; server details stay in the server log."""
+
+    code: str = open_string(JOB_ERROR_CODES, "Why it failed.", examples=["unsupported_input"])
+    message: str
+    stage: str | None = open_string(
+        STAGES,
+        "The stage that failed, when known. Null for a failure outside a stage (a model that could not "
+        "be loaded, storing the result).",
+        default=None,
+    )
+    retryable: bool = Field(description="True when `POST /v1/jobs/{id}/retry` may succeed without a change.")
+
+
+class JobWarning(ResponseModel):
+    code: str = open_string(WARNING_CODES, "What was not as asked.")
+    stage: str | None = None
+    message: str
+
+
+class JobStage(ResponseModel):
+    """One stage of a transcription as the job runs it, in the order they run."""
+
+    stage: str = open_string(PIPELINE_STAGES, "The stage.")
+    status: str = open_string(
+        STAGE_STATUSES, "`pending` (not reached), `running`, `ok`, `skipped` (see `reason`) or `failed`."
+    )
+    reason: str | None = open_string(
+        STAGE_REASONS,
+        "Why it was skipped or failed: `in_recognition` (the recogniser did it), `not_requested`, `not_needed`, "
+        "`unavailable` (no model can), `failed` (a preferred stage that failed; the job went on with a warning).",
+        default=None,
+    )
+    model: str | None = Field(default=None, description="The model that runs it, when the stage has one.")
+    progress: float | None = Field(default=None, ge=0, le=1, description="0 to 1 while it runs; 1 when `ok`.")
+    tries: int = Field(default=0, description="Tries in this attempt (a transient failure is retried in place).")
+    duration_ms: int | None = Field(default=None, description="How long it ran, once it ended.")
+    restored: bool = Field(
+        default=False, description="Its output came from a checkpoint of an earlier attempt of the same job."
+    )
+
+
+class JobResource(ResponseModel):
+    id: uuid.UUID
+    type: str = open_string(JobType, "`transcription`; later `conversion`, `edit`.")
+    status: JobStatus
+    stage: str | None = open_string(
+        STAGES,
+        "The stage running now: `preparing` in the media pool, then a pipeline stage. Null while the job is "
+        "queued, between two stages, and after it ended (see `stages` for what ran).",
+    )
+    progress: float | None = Field(
+        default=None, ge=0, le=1, description="Overall progress of the transcription stages, 0 to 1; null before."
+    )
+    stages: list[JobStage] = Field(
+        default_factory=list,
+        description="The transcription stages of the current attempt with their status (empty until the "
+        "inference worker plans them; cleared by a retry).",
+    )
+    priority: int
+    request: JobRequest
+    plan: dict[str, Any] | None = Field(
+        default=None,
+        description="Transcriptions: the model of each stage as the planner chose it at submit, with the reason "
+        "(`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable` or `not_requested`; `model`, or "
+        "`models` per language for the alignment; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, "
+        "`coverage`, `default`). The shape may grow inside `/v1`.",
+    )
+    input_file_id: uuid.UUID | None
+    attempt: int = Field(description="Attempts spent so far (restarts and deploys spend none).")
+    max_attempts: int
+    cancel_requested: bool = Field(
+        description="A cancel was asked for while the job ran. The worker stops at its next safe point and the "
+        "job ends `cancelled`; a job already storing its result may still end `succeeded` with this set."
+    )
+    created_at: datetime = Field(
+        description="When the job was created: the time inside its id (UUID v7, whole milliseconds). "
+        "`created_after` and `created_before` compare it."
+    )
+    started_at: datetime | None
+    finished_at: datetime | None
+    result: JobResult | None = Field(description="Set when `succeeded`.")
+    error: JobError | None = Field(description="Set when `failed`.")
+    warnings: list[JobWarning]
+    client_ref: ClientRef | None
+    metadata: Metadata | None
+
+
+class JobEvent(ResponseModel):
+    """One step of a job's history. Never content: ids, codes, counts, durations."""
+
+    id: int = Field(description="Increasing within the job; pass the last one as `after_id`.")
+    at: datetime
+    kind: str = open_string(EVENT_KINDS, "What happened.")
+    data: dict[str, Any] | None
+
+
+class JobList(Page[JobResource]):
+    """A page of jobs."""
+
+
+class JobEventList(Page[JobEvent]):
+    """A page of a job's events, oldest first."""
+
+
+class JobListQuery(ListQuery):
+    """Filters of `GET /v1/jobs`; all optional, combined with AND."""
+
+    type: JobType | None = None
+    status: JobStatus | None = None
+    client_ref: ClientRef | None = None
+    created_after: AwareDatetime | None = Field(
+        default=None,
+        description="RFC 3339 with a time zone offset (`Z` or `+07:00`), exclusive. Compared with the "
+        "job's `created_at`, which is the time inside its id (UUID v7, whole milliseconds); a bound with "
+        "finer digits is compared exactly.",
+    )
+    created_before: AwareDatetime | None = Field(
+        default=None, description="RFC 3339 with a time zone offset, exclusive; compared like `created_after`."
+    )
+
+
+class JobEventQuery(ListQuery):
+    """Paging of a job's history: `after_id` reads on from an event already seen."""
+
+    after_id: int | None = Field(
+        default=None, ge=0, description="Only events after this id (the last `id` you have). Used without `cursor`."
+    )

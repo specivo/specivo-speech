@@ -1,0 +1,183 @@
+"""What repositories return: frozen dataclasses, the same on every dialect and driver.
+
+``from_row`` builds one from a SQLAlchemy row mapping, taking only the dataclass's
+fields, and normalises driver UUID types to ``uuid.UUID`` (a driver may return its own
+UUID class; equality and hashing with ``uuid.UUID`` must hold everywhere).
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
+from datetime import datetime
+from typing import Any
+
+
+def _normalise(value: Any) -> Any:
+    if isinstance(value, uuid.UUID) and type(value) is not uuid.UUID:
+        return uuid.UUID(str(value))
+    return value
+
+
+def from_row[T](cls: type[T], row: Mapping[Any, Any]) -> T:
+    names = [f.name for f in fields(cls)]  # ty: ignore[invalid-argument-type]
+    return cls(**{name: _normalise(row[name]) for name in names})
+
+
+@dataclass(frozen=True, slots=True)
+class TenantRow:
+    id: uuid.UUID
+    name: str
+    status: str
+    policy: dict[str, Any]
+    quotas: dict[str, Any]
+    retention: dict[str, Any]
+    default_language: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class KeyRow:
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    name: str
+    prefix: str
+    scopes: list[str]
+    local_only: bool
+    allowed_cidrs: list[str] | None
+    rate_limits: dict[str, Any] | None
+    expires_at: datetime | None
+    created_at: datetime
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class KeyListing:
+    """A key with its tenant's name, for the command line (never the key itself)."""
+
+    tenant_name: str
+    name: str
+    prefix: str
+    scopes: list[str]
+    created_at: datetime
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+    expires_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class FileRow:
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    status: str
+    role: str
+    blob_key: str | None
+    bytes: int | None
+    sha256: str | None
+    filename: str | None
+    client_ref: str | None
+    metadata: dict[str, Any] | None
+    expires_at: datetime | None
+    deleted_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    # The probe of the content (container, streams, duration); null until probed.
+    media: dict[str, Any] | None = None
+    # The file this one was made from (the recognition audio of an upload, later
+    # conversions and edits).
+    derived_from_id: uuid.UUID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class JobRow:
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    key_id: uuid.UUID | None
+    type: str
+    status: str
+    stage: str | None
+    pool: str
+    priority: int
+    request: dict[str, Any]
+    plan: dict[str, Any] | None
+    stages: list[dict[str, Any]] | None
+    progress: float | None
+    primary_model_id: str | None
+    input_file_id: uuid.UUID | None
+    attempts: int
+    max_attempts: int
+    run_after: datetime
+    claimed_by: uuid.UUID | None
+    lease_expires_at: datetime | None
+    handbacks: int
+    lease_losses: int
+    handovers: int
+    cancel_requested: bool
+    result: dict[str, Any] | None
+    error: dict[str, Any] | None
+    warnings: list[dict[str, Any]] | None
+    client_ref: str | None
+    metadata: dict[str, Any] | None
+    created_at: datetime
+    updated_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class JobEventRow:
+    id: int
+    job_id: uuid.UUID
+    at: datetime
+    kind: str
+    data: dict[str, Any] | None
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptRow:
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    job_id: uuid.UUID
+    blob_key: str
+    bytes: int  # stored (compressed) size
+    sha256: str  # of the stored bytes
+    json_bytes: int  # size of the JSON document
+    format_version: int
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerRow:
+    id: uuid.UUID
+    kind: str
+    pool: str | None
+    host: str
+    version: str
+    devices: list[dict[str, Any]]
+    models: list[str]
+    installed: list[str]
+    state: str
+    current_job_id: uuid.UUID | None
+    started_at: datetime
+    heartbeat_at: datetime
+
+    @property
+    def pools(self) -> list[str]:
+        return pool_names(self.pool)
+
+
+def pool_names(pool: str | None) -> list[str]:
+    """A worker's pools, stored comma-separated in the order it claims them."""
+    return list(dict.fromkeys(p for p in (pool or "").split(",") if p))
+
+
+@dataclass(frozen=True, slots=True)
+class BlobRef:
+    """A row that names a stored blob: what the blob sweep checks against the store."""
+
+    tenant_id: uuid.UUID
+    id: uuid.UUID
+    blob_key: str

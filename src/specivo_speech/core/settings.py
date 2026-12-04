@@ -1,0 +1,588 @@
+"""Typed settings for every process: API, realtime worker, batch daemon and the CLI.
+
+This is the only module of the package that reads the environment. Variable names and
+defaults are the ones the processes used before they shared this module.
+
+- ``Settings``: the API (and the database and keys the realtime worker shares with it).
+  Cached by ``get_settings()``.
+- ``RealtimeSettings``: the realtime recognize worker. Cached by
+  ``get_realtime_settings()``.
+- ``DaemonSettings``: the batch daemon. Not cached: ``load_daemon_settings()`` reads the
+  environment on every call, as the daemon always did (an operator restarting with a new
+  environment, or a test changing a variable, sees the current value).
+- ``EngineSettings``: what the engines read when they load a model, and where the models
+  live (``MODELS_DIR``, ``MODELS_READ_ONLY``; see ``core.models_dir``).
+- ``DatabaseSettings``: the connection alone, for the migration and key commands.
+- ``JobSettings``: routing rules and retries of jobs (API and daemon).
+- ``CatalogueSettings``: the model catalogue's deployment overlay (``MODELS_OVERLAY_DIR``).
+- ``QueueSettings``: leases, sweeps, retries, pools, shutdown and wake-ups (daemon).
+- ``MediaSettings``: what the media worker accepts, and the limits of ffmpeg and ffprobe.
+- ``SandboxSettings``: ``MEDIA_SANDBOX`` (daemon and realtime worker).
+- ``BlobSettings``: the blob store (local directory or S3) and its sweep (API and daemon).
+- ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
+
+Rules shared by every class:
+
+- Variables are found by their documented names only (``POSTGRES_PORT``,
+  ``REALTIME_PORT``, ...), never by the Python field name (``port``, ``host``).
+- An empty variable counts as unset: the default applies.
+- Outside ``ENVIRONMENT=development`` a process refuses to start without a real
+  database password (``DatabaseSettings.require_database_password``).
+- Secrets (``POSTGRES_PASSWORD``, ``HF_TOKEN``, the S3 keys) are ``SecretStr``: ``repr()`` and
+  ``str()`` of a settings object never show them, and no field shows a connection
+  string. Code that needs the value calls ``get_secret_value()``.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from functools import lru_cache
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any, Literal
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
+
+if TYPE_CHECKING:
+    from sqlalchemy import URL
+
+# The development database password of the compose files and the tests. Refused, like
+# an empty password, outside ENVIRONMENT=development.
+DEV_DATABASE_PASSWORD = "devpassword"
+
+# GigaAM's short form takes up to about 25 s per call; one recognition window never goes
+# beyond it. Longer audio is cut at pauses into windows (pipeline.windowing).
+ENGINE_MAX_SECONDS = 25.0
+# Upper bound for RECOGNIZE_MAX_SECONDS: the recognize path is for phrases, not files.
+RECOGNIZE_HARD_MAX_SECONDS = 60.0
+
+_FALSE = ("0", "false", "no", "off")
+
+
+def _env_flag(value: Any) -> Any:
+    """The daemon's flag rule: anything but 0/false/no/off (any case) is true."""
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE
+    return value
+
+
+# A boolean read with the daemon's lenient rule (see ``_env_flag``).
+EnvFlag = Annotated[bool, BeforeValidator(_env_flag)]
+
+_COMMON = SettingsConfigDict(
+    env_file=".env",
+    env_file_encoding="utf-8",
+    extra="ignore",
+    env_ignore_empty=True,
+)
+
+
+class ConfigurationError(RuntimeError):
+    """A setting makes it unsafe or impossible to start the process."""
+
+
+class DatabaseSettings(BaseSettings):
+    """PostgreSQL connection from POSTGRES_*, and ENVIRONMENT."""
+
+    model_config = _COMMON
+
+    # "development" allows the development database password; anything else refuses it.
+    environment: str = Field(default="production", alias="ENVIRONMENT")
+    postgres_user: str = Field(default="transcribe", alias="POSTGRES_USER")
+    postgres_password: SecretStr = Field(default=SecretStr(""), alias="POSTGRES_PASSWORD")
+    postgres_db: str = Field(default="transcribe", alias="POSTGRES_DB")
+    postgres_host: str = Field(default="localhost", alias="POSTGRES_HOST")
+    postgres_port: int = Field(default=5432, alias="POSTGRES_PORT")
+
+    @property
+    def database_url(self) -> URL:
+        """SQLAlchemy URL of every process (psycopg 3 driver).
+
+        One URL for both sides: ``create_engine`` uses psycopg synchronously (daemon,
+        commands, migrations), ``create_async_engine`` asynchronously (API, realtime).
+        Built from its parts, so any character in the user name or password is safe.
+        ``str()`` and ``repr()`` of the URL mask the password.
+        """
+        from sqlalchemy import URL  # every extra that connects installs SQLAlchemy
+
+        return URL.create(
+            "postgresql+psycopg",
+            username=self.postgres_user,
+            password=self.postgres_password.get_secret_value(),
+            host=self.postgres_host,
+            port=self.postgres_port,
+            database=self.postgres_db,
+        )
+
+    def require_database_password(self) -> None:
+        """Refuse to start without a real POSTGRES_PASSWORD outside development.
+
+        Every server process and command that connects calls this first.
+        """
+        if self.environment == "development":
+            return
+        if self.postgres_password.get_secret_value() in ("", DEV_DATABASE_PASSWORD):
+            raise ConfigurationError(
+                "POSTGRES_PASSWORD is unset, empty or the development default "
+                f"'{DEV_DATABASE_PASSWORD}'. Set a real password, or ENVIRONMENT=development "
+                "for a local development setup."
+            )
+
+
+class BlobSettings(BaseSettings):
+    """Where blobs live (uploads, transcripts): the API and the daemon share one store.
+
+    ``BLOB_STORE=local`` keeps them under ``BLOB_LOCAL_DIR`` (one host, or a volume all
+    processes mount); ``s3`` in an S3-compatible bucket (required when workers run on
+    several hosts). The orphan sweep runs in the daemon's housekeeping loop.
+    """
+
+    model_config = _COMMON
+
+    blob_store: Literal["local", "s3"] = Field(default="local", alias="BLOB_STORE")
+    blob_local_dir: str = Field(default="/data/blobs", alias="BLOB_LOCAL_DIR")
+    # Local copies of blobs for tools that need a file (ffmpeg, the engines); empty: the
+    # system's temporary directory.
+    scratch_dir: str | None = Field(default=None, alias="SCRATCH_DIR")
+
+    s3_bucket: str | None = Field(default=None, alias="S3_BUCKET")
+    # Empty: AWS. Any S3-compatible server otherwise, e.g. https://s3.example.test.
+    s3_endpoint_url: str | None = Field(default=None, alias="S3_ENDPOINT_URL")
+    s3_region: str = Field(default="us-east-1", alias="S3_REGION")
+    s3_addressing_style: Literal["path", "virtual"] = Field(default="path", alias="S3_ADDRESSING_STYLE")
+    # Empty: boto3's own credential chain (environment, shared files, instance role).
+    s3_access_key_id: SecretStr | None = Field(default=None, alias="S3_ACCESS_KEY_ID")
+    s3_secret_access_key: SecretStr | None = Field(default=None, alias="S3_SECRET_ACCESS_KEY")
+    # Put every key under this prefix (sharing a bucket), e.g. "speech/".
+    s3_key_prefix: str = Field(default="", alias="S3_KEY_PREFIX")
+    # Uploads longer than one part go up as a multipart upload of parts this size.
+    s3_part_size_mb: int = Field(default=16, ge=5, le=512, alias="S3_PART_SIZE_MB")
+    # A CA bundle file for an endpoint whose certificate a private authority signed.
+    s3_ca_bundle: str | None = Field(default=None, alias="S3_CA_BUNDLE")
+
+    # The orphan sweep (one daemon at a time, in a thread of its own): every
+    # BLOB_SWEEP_SECS (0: off), at most BLOB_SWEEP_BATCH blobs and rows and
+    # BLOB_SWEEP_MAX_SECS per run. A blob without a row is deleted once it is older than
+    # BLOB_ORPHAN_GRACE_SECS: keep that above the longest upload plus clock skew between
+    # the hosts and the store (an S3 multipart object's time is when its upload began).
+    blob_sweep_secs: float = Field(default=3600.0, ge=0, alias="BLOB_SWEEP_SECS")
+    blob_orphan_grace_secs: float = Field(default=86400.0, ge=3600, alias="BLOB_ORPHAN_GRACE_SECS")
+    blob_sweep_batch: int = Field(default=1000, ge=1, le=100_000, alias="BLOB_SWEEP_BATCH")
+    blob_sweep_max_secs: float = Field(default=300.0, gt=0, alias="BLOB_SWEEP_MAX_SECS")
+
+    @field_validator("s3_key_prefix")
+    @classmethod
+    def _prefix_shape(cls, v: str) -> str:
+        if v and (v.startswith("/") or not v.endswith("/") or "//" in v or ".." in v.split("/")):
+            raise ValueError("S3_KEY_PREFIX: empty, or segments ending with '/', e.g. 'speech/'")
+        return v
+
+    @model_validator(mode="after")
+    def _s3_needs_a_bucket(self) -> BlobSettings:
+        if self.blob_store == "s3" and not self.s3_bucket:
+            raise ValueError("BLOB_STORE=s3 needs S3_BUCKET")
+        if (self.s3_access_key_id is None) != (self.s3_secret_access_key is None):
+            raise ValueError("set both S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY, or neither")
+        return self
+
+    def scratch_base(self) -> str:
+        """Where the daemons keep their scratch directories (``<base>/<worker id>/``)."""
+        if self.scratch_dir:
+            return self.scratch_dir
+        import os
+        import tempfile
+
+        return os.path.join(tempfile.gettempdir(), "specivo-speech-scratch")
+
+
+class ProxySettings(BaseSettings):
+    """Running behind a reverse proxy: shared by both HTTP servers (API and realtime).
+
+    ``specivo-speech api`` and ``specivo-speech realtime`` pass these to uvicorn; the
+    flags --root-path, --[no-]proxy-headers and --forwarded-allow-ips override them.
+    The defaults are uvicorn's own.
+    """
+
+    model_config = _COMMON
+
+    # The path prefix the proxy serves the server under, e.g. /speech; empty: the root.
+    root_path: str = Field(default="", alias="ROOT_PATH")
+    # Trust X-Forwarded-For / X-Forwarded-Proto from the addresses below.
+    proxy_headers: bool = Field(default=True, alias="PROXY_HEADERS")
+    # Comma-separated addresses or networks whose forwarded headers are trusted; "*"
+    # trusts every client (only when nothing but the proxy can reach the server).
+    forwarded_allow_ips: str = Field(default="127.0.0.1", alias="FORWARDED_ALLOW_IPS")
+
+    def uvicorn_proxy_options(
+        self,
+        root_path: str | None = None,
+        proxy_headers: bool | None = None,
+        forwarded_allow_ips: str | None = None,
+    ) -> dict[str, Any]:
+        """``uvicorn.run`` keyword arguments: each value given wins over its setting."""
+        return {
+            "root_path": self.root_path if root_path is None else root_path,
+            "proxy_headers": self.proxy_headers if proxy_headers is None else proxy_headers,
+            "forwarded_allow_ips": self.forwarded_allow_ips if forwarded_allow_ips is None else forwarded_allow_ips,
+        }
+
+
+class CatalogueSettings(BaseSettings):
+    """The model catalogue: the built-in YAML plus a deployment overlay (API, workers, the
+    ``models`` command; they must all see the same overlay)."""
+
+    model_config = _COMMON
+
+    # A directory of *.yaml files that add models or override fields of built-in ones
+    # (registry.catalogue); unset: the built-in catalogue alone.
+    models_overlay_dir: Path | None = Field(default=None, alias="MODELS_OVERLAY_DIR")
+
+
+class RoutingRule(BaseModel):
+    """One deployment routing rule: when the request's language (and tier, when given)
+    match, ``use`` is the recogniser. First match wins (pipeline.planner)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    language: tuple[str, ...] | None = None
+    tier: Literal["fast", "balanced", "accurate"] | None = None
+    use: str = Field(min_length=1, max_length=100)
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def _one_or_many(cls, v: Any) -> Any:
+        return (v,) if isinstance(v, str) else v
+
+
+def _routing_rules(value: Any) -> Any:
+    """``ROUTING_RULES`` is YAML (flow style fits one line), e.g.
+    ``[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]``."""
+    if not isinstance(value, str):
+        return value
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(value)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"ROUTING_RULES is not valid YAML: {exc}") from exc
+    return [] if parsed is None else parsed
+
+
+class JobSettings(CatalogueSettings):
+    """How transcription jobs are made and retried: read by the API (at submit) and the daemon."""
+
+    model_config = _COMMON
+
+    # Ordered routing rules (YAML list of {language, tier, use}); empty: the built-in order.
+    routing_rules: Annotated[tuple[RoutingRule, ...], BeforeValidator(_routing_rules), NoDecode] = Field(
+        default=(), alias="ROUTING_RULES"
+    )
+    # Automatic retries of a failed or interrupted job: it gets 1 + MAX_FILE_RETRIES attempts.
+    max_file_retries: int = Field(default=2, ge=0, alias="MAX_FILE_RETRIES")
+
+
+class Settings(ProxySettings, BlobSettings, JobSettings, DatabaseSettings):
+    """The API process."""
+
+    model_config = _COMMON
+
+    max_upload_bytes: int = Field(default=2 * 1024 * 1024 * 1024, alias="MAX_UPLOAD_BYTES")  # 2 GB
+
+    def tenant_upload_slots(self) -> int:
+        """Uploads one tenant may have in progress at once."""
+        return self.max_concurrent_uploads_per_tenant or max(1, self.max_concurrent_uploads // 2)
+
+    # Uploads received at once: one more is answered 503 with Retry-After before its
+    # body is read. Threads for blob store calls (uploads, transcript reads, deletes),
+    # apart from the default thread pool that short calls use.
+    max_concurrent_uploads: int = Field(default=8, ge=1, le=1000, alias="MAX_CONCURRENT_UPLOADS")
+    # Uploads one tenant may have in progress at once (per API process); 0: half of
+    # MAX_CONCURRENT_UPLOADS, at least 1. One more gets 503 `busy` with Retry-After.
+    max_concurrent_uploads_per_tenant: int = Field(default=0, ge=0, le=1000, alias="MAX_CONCURRENT_UPLOADS_PER_TENANT")
+    # A slow upload holds a slot: after UPLOAD_RATE_GRACE_SECS its body must have arrived
+    # at UPLOAD_MIN_BYTES_PER_SEC on average, else 408 `request_timeout` and the
+    # connection is closed. 0 turns the check off.
+    upload_min_bytes_per_sec: int = Field(default=16 * 1024, ge=0, alias="UPLOAD_MIN_BYTES_PER_SEC")
+    upload_rate_grace_secs: float = Field(default=30.0, gt=0, le=3600, alias="UPLOAD_RATE_GRACE_SECS")
+    blob_io_threads: int = Field(default=16, ge=1, le=256, alias="BLOB_IO_THREADS")
+    # Transcript views and exports (JSON with words=false or a time range, VTT, SRT, text)
+    # are rendered in the blob I/O threads. One tenant may have this many renders in
+    # progress at once (per API process); one more gets 503 `busy` with Retry-After.
+    transcript_renders_per_tenant: int = Field(default=2, ge=1, le=64, alias="TRANSCRIPT_RENDERS_PER_TENANT")
+    # Rendered views and exports kept in memory (per API process, least recently used
+    # first out); a repeated request is answered from it. 0 turns the cache off.
+    transcript_render_cache_mb: int = Field(default=64, ge=0, le=4096, alias="TRANSCRIPT_RENDER_CACHE_MB")
+    # The largest transcript (its JSON size) a view or export is rendered from; a larger
+    # one answers 413 `too_large` (the whole JSON document is still served, streamed).
+    transcript_render_max_mb: int = Field(default=64, ge=1, le=512, alias="TRANSCRIPT_RENDER_MAX_MB")
+
+    def render_slots(self) -> int:
+        """Transcript renders in progress at once per API process, all tenants together:
+        a quarter of the blob I/O threads, at least 1 (the rest stay for uploads and reads)."""
+        return max(1, self.blob_io_threads // 4)
+
+    # Apply pending schema migrations at start (store.migrate). Turn off when a
+    # deployment runs `specivo-speech migrate` as a separate step: the process then
+    # refuses to start while the database is not at the current schema.
+    migrate_on_start: bool = Field(default=True, alias="MIGRATE_ON_START")
+    # /v1/openapi.json without a key (there is no HTML API browser).
+    api_docs_enabled: bool = Field(default=True, alias="API_DOCS_ENABLED")
+    # How long an Idempotency-Key is remembered (24 hours), and the lock of a request
+    # still running: taken for IDEMPOTENCY_LOCK_SECS, renewed every
+    # IDEMPOTENCY_LOCK_RENEW_SECS while the request (an upload) runs. A lock that ran
+    # out (its request died) may be taken over by a retry.
+    idempotency_ttl_secs: int = Field(default=86400, ge=60, le=7 * 86400, alias="IDEMPOTENCY_TTL_SECS")
+    idempotency_lock_secs: int = Field(default=90, ge=10, le=3600, alias="IDEMPOTENCY_LOCK_SECS")
+    idempotency_lock_renew_secs: int = Field(default=30, ge=1, le=1800, alias="IDEMPOTENCY_LOCK_RENEW_SECS")
+    # Rows a filtered list reads at most per page; a page may come back short (even
+    # empty) with a next_cursor when its filters match few of them.
+    list_scan_budget: int = Field(default=1000, ge=200, le=100_000, alias="LIST_SCAN_BUDGET")
+
+    @model_validator(mode="after")
+    def _lock_renewed_in_time(self) -> Settings:
+        if self.idempotency_lock_renew_secs * 2 > self.idempotency_lock_secs:
+            raise ValueError("IDEMPOTENCY_LOCK_RENEW_SECS must be at most half of IDEMPOTENCY_LOCK_SECS")
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+SandboxMode = Literal["required", "best_effort", "off"]
+
+
+def _default_media_sandbox() -> SandboxMode:
+    return "required" if sys.platform.startswith("linux") else "off"
+
+
+class SandboxSettings(BaseSettings):
+    """The sandbox of the media tools (daemon and realtime worker): ``required`` (the
+    default on Linux: a process that runs them refuses to start without Landlock),
+    ``best_effort`` (a warning instead), ``off`` (the default elsewhere)."""
+
+    model_config = _COMMON
+
+    media_sandbox: SandboxMode = Field(default=_default_media_sandbox(), alias="MEDIA_SANDBOX")
+
+
+class RealtimeSettings(ProxySettings, SandboxSettings):
+    """The realtime recognize worker (database and keys: ``Settings``)."""
+
+    model_config = _COMMON
+
+    host: str = Field(default="0.0.0.0", alias="REALTIME_HOST")
+    port: int = Field(default=8000, alias="REALTIME_PORT")
+    model: str = Field(default="gigaam-v4-ctc", alias="REALTIME_MODEL")
+    device: str = Field(default="cpu", alias="DEVICE")
+    max_seconds: float = Field(default=45.0, alias="RECOGNIZE_MAX_SECONDS")
+    # Audio up to this long is one model call; longer audio is cut at pauses into windows
+    # of at most this length.
+    window_secs: float = Field(default=22.0, alias="RECOGNIZE_WINDOW_SECONDS")
+    max_bytes: int = Field(default=2 * 1024 * 1024, alias="RECOGNIZE_MAX_BYTES")
+    max_waiting: int = Field(default=2, alias="RECOGNIZE_MAX_WAITING")
+    wait_secs: float = Field(default=2.0, alias="RECOGNIZE_WAIT_SECONDS")
+    deadline_secs: float = Field(default=8.0, alias="RECOGNIZE_DEADLINE_SECONDS")
+    # Deadline for audio longer than one window (recognised in several model calls).
+    # Measured on a 2-CPU container: 40 s took 2.8-4.6 s against 0.5 s for a 5 s phrase.
+    long_deadline_secs: float = Field(default=20.0, alias="RECOGNIZE_LONG_DEADLINE_SECONDS")
+    # Below this level the audio counts as silence and the model is not run.
+    silence_dbfs: float = Field(default=-55.0, alias="RECOGNIZE_SILENCE_DBFS")
+    # After this many seconds without a recognition run a short throw-away one, so the
+    # host does not reclaim the model's idle memory (0 = off). See RecognizeService.keep_warm.
+    keepwarm_secs: float = Field(default=60.0, ge=0, alias="RECOGNIZE_KEEPWARM_SECS")
+
+    @field_validator("max_seconds")
+    @classmethod
+    def _within_engine_limit(cls, v: float) -> float:
+        if not 0 < v <= RECOGNIZE_HARD_MAX_SECONDS:
+            raise ValueError(f"RECOGNIZE_MAX_SECONDS must be in (0, {RECOGNIZE_HARD_MAX_SECONDS:g}]")
+        return v
+
+    @field_validator("window_secs")
+    @classmethod
+    def _window_within_engine_limit(cls, v: float) -> float:
+        if not 8.0 <= v <= ENGINE_MAX_SECONDS:
+            raise ValueError(f"RECOGNIZE_WINDOW_SECONDS must be in [8, {ENGINE_MAX_SECONDS:g}]")
+        return v
+
+
+@lru_cache
+def get_realtime_settings() -> RealtimeSettings:
+    return RealtimeSettings()
+
+
+# Under the user's data directory when MODELS_DIR is unset (a native install); the
+# images set MODELS_DIR=/models.
+_MODELS_SUBDIR = Path("specivo-speech") / "models"
+
+
+def default_models_dir() -> Path:
+    """``$XDG_DATA_HOME/specivo-speech/models``, else ``~/.local/share/specivo-speech/models``
+    (the same path on Linux and macOS)."""
+    data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(data_home) if data_home and Path(data_home).is_absolute() else Path.home() / ".local" / "share"
+    return base / _MODELS_SUBDIR
+
+
+class EngineSettings(CatalogueSettings):
+    """Read by the engines when they load a model (batch daemon, realtime worker, the
+    ``models`` command)."""
+
+    model_config = _COMMON
+
+    # The one directory every model weight and library cache lives in (core.models_dir).
+    models_dir: Path = Field(default_factory=default_models_dir, alias="MODELS_DIR")
+    # true (default): workers only read the directory (a read-only mount; models are
+    # installed ahead of time with `specivo-speech models install`). false: the start-up
+    # check wants it writable. Workers never download either way; `models install`
+    # always writes.
+    models_read_only: EnvFlag = Field(default=True, alias="MODELS_READ_ONLY")
+    # Only `models install` uses it (gated models); never stored, never sent elsewhere.
+    hf_token: SecretStr | None = Field(default=None, alias="HF_TOKEN")
+    # The model hub `models install` downloads from (a mirror for an air-gapped site).
+    hf_endpoint: str = Field(default="https://huggingface.co", alias="HF_ENDPOINT")
+    whisper_threads: int = Field(default=8, alias="WHISPER_THREADS")
+    # Unset: the engine's own default.
+    torch_num_threads: int | None = Field(default=None, alias="TORCH_NUM_THREADS")
+    gigaam_batch_size: int | None = Field(default=None, alias="GIGAAM_BATCH_SIZE")
+    # Chunks a Whisper recogniser decodes at once (each padded to 30 s).
+    whisper_batch_size: int = Field(default=16, ge=1, le=256, alias="WHISPER_BATCH_SIZE")
+    # Voice activity (silero-vad), the one pass the chunk planner cuts at.
+    vad_threshold: float = Field(default=0.5, gt=0.0, lt=1.0, alias="VAD_THRESHOLD")
+    vad_min_speech_ms: int = Field(default=250, ge=0, le=10_000, alias="VAD_MIN_SPEECH_MS")
+    vad_min_silence_ms: int = Field(default=500, ge=0, le=10_000, alias="VAD_MIN_SILENCE_MS")
+    vad_speech_pad_ms: int = Field(default=400, ge=0, le=2_000, alias="VAD_SPEECH_PAD_MS")
+
+    @field_validator("models_dir", mode="after")
+    @classmethod
+    def _absolute_models_dir(cls, v: Path) -> Path:
+        return v.expanduser().absolute()
+
+    @field_validator("hf_endpoint")
+    @classmethod
+    def _https_hub(cls, v: str) -> str:
+        """The hub token goes to this address: https only (http only to this machine)."""
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(v)
+        local = parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1")
+        if not parts.hostname or not (parts.scheme == "https" or local):
+            raise ValueError("an https URL (http only for localhost)")
+        return v.rstrip("/")
+
+    def hf_token_value(self) -> str | None:
+        """The Hugging Face token itself, for the library call that needs it."""
+        return self.hf_token.get_secret_value() if self.hf_token is not None else None
+
+
+def load_engine_settings() -> EngineSettings:
+    """Fresh from the environment on every call."""
+    return EngineSettings()
+
+
+# A pool name: also part of the notification channel ``speech_jobs_<pool>``.
+POOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,39}$"
+
+
+class QueueSettings(BaseSettings):
+    """The job queue as a worker sees it (see ``queue.config.QueueConfig``).
+
+    A claimed job holds a lease of ``JOB_LEASE_SECS``, extended every
+    ``JOB_HEARTBEAT_SECS``. A job whose lease ran out (its worker died) goes back to the
+    queue on the next sweep (every ``JOB_SWEEP_SECS``) and counts a lease loss; after
+    ``MAX_LEASE_LOSSES`` it fails. A transient failure waits a backoff with jitter. On
+    SIGTERM a worker hands its job back within ``WORKER_SHUTDOWN_GRACE_SECS`` (plus
+    ``WORKER_FINISH_GRACE_SECS`` for a job already storing its result).
+    """
+
+    model_config = _COMMON
+
+    # inference: transcription (loads models); media: ffmpeg work (probe, prepare). A
+    # daemon with both runs every job alone; production splits them (compose files).
+    worker_pools: str = Field(default=",".join(DEFAULT_WORKER_POOLS), alias="WORKER_POOLS")
+    job_lease_secs: float = Field(default=90.0, ge=1, alias="JOB_LEASE_SECS")
+    job_heartbeat_secs: float = Field(default=30.0, gt=0, alias="JOB_HEARTBEAT_SECS")
+    job_sweep_secs: float = Field(default=15.0, gt=0, alias="JOB_SWEEP_SECS")
+    max_lease_losses: int = Field(default=3, ge=1, alias="MAX_LEASE_LOSSES")
+    retry_backoff_secs: float = Field(default=60.0, ge=0, alias="RETRY_BACKOFF_SECS")
+    retry_backoff_max_secs: float = Field(default=1800.0, ge=0, alias="RETRY_BACKOFF_MAX_SECS")
+    retry_backoff_jitter: float = Field(default=0.2, ge=0, le=1, alias="RETRY_BACKOFF_JITTER")
+    worker_shutdown_grace_secs: float = Field(default=30.0, ge=0, alias="WORKER_SHUTDOWN_GRACE_SECS")
+    # Extra time at shutdown for a job that is already storing its result.
+    worker_finish_grace_secs: float = Field(default=10.0, ge=0, alias="WORKER_FINISH_GRACE_SECS")
+    # Rows of stopped (or silent) workers are deleted after this many days.
+    worker_rows_keep_days: float = Field(default=7.0, gt=0, alias="WORKER_ROWS_KEEP_DAYS")
+    # LISTEN for new jobs on a dedicated connection; off behind a transaction pooler.
+    queue_listen: EnvFlag = Field(default=True, alias="QUEUE_LISTEN")
+    queue_poll_secs: float = Field(default=5.0, gt=0, alias="QUEUE_POLL_SECS")
+
+    @field_validator("worker_pools")
+    @classmethod
+    def _valid_pools(cls, v: str) -> str:
+        names = [name.strip() for name in v.split(",") if name.strip()]
+        if not names or any(re.fullmatch(POOL_NAME_PATTERN, name) is None for name in names):
+            raise ValueError("WORKER_POOLS: one or more comma-separated pool names (a-z, 0-9, _)")
+        return ",".join(dict.fromkeys(names))
+
+    @model_validator(mode="after")
+    def _heartbeat_within_lease(self) -> QueueSettings:
+        if self.job_heartbeat_secs * 2 > self.job_lease_secs:
+            raise ValueError("JOB_HEARTBEAT_SECS must be at most half of JOB_LEASE_SECS")
+        return self
+
+    def pools(self) -> tuple[str, ...]:
+        return tuple(self.worker_pools.split(","))
+
+
+class MediaSettings(SandboxSettings):
+    """What the media worker accepts and how ffmpeg and ffprobe are limited (``media``).
+
+    Every tool run gets a wall-clock limit of ``MEDIA_TOOL_TIMEOUT_SECS`` plus
+    ``MEDIA_TOOL_TIMEOUT_FACTOR`` seconds per second of media (the probe:
+    ``MEDIA_PROBE_TIMEOUT_SECS``), a CPU-time limit of that times
+    ``MEDIA_THREADS``, an address-space limit of ``MEDIA_TOOL_MEMORY_MB`` (Linux), and
+    an output size limit from the preset. 0 turns the memory limit off (rely on the
+    container's limit).
+    """
+
+    model_config = _COMMON
+
+    media_max_input_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=1024, alias="MEDIA_MAX_INPUT_BYTES")
+    media_max_duration_secs: float = Field(default=6 * 3600.0, gt=0, alias="MEDIA_MAX_DURATION_SECS")
+    media_max_streams: int = Field(default=16, ge=1, le=256, alias="MEDIA_MAX_STREAMS")
+    media_probe_timeout_secs: float = Field(default=30.0, gt=0, alias="MEDIA_PROBE_TIMEOUT_SECS")
+    media_tool_timeout_secs: float = Field(default=60.0, gt=0, alias="MEDIA_TOOL_TIMEOUT_SECS")
+    media_tool_timeout_factor: float = Field(default=0.5, ge=0, alias="MEDIA_TOOL_TIMEOUT_FACTOR")
+    media_tool_memory_mb: int = Field(default=1024, ge=0, alias="MEDIA_TOOL_MEMORY_MB")
+    media_threads: int = Field(default=2, ge=1, le=64, alias="MEDIA_THREADS")
+    # The lowest bit rate a real recording has (kbit/s): bounds the time given to a
+    # file whose duration is unknown or only estimated (its size at this rate).
+    media_min_bitrate_kbps: int = Field(default=16, ge=1, le=1024, alias="MEDIA_MIN_BITRATE_KBPS")
+
+
+class DaemonSettings(QueueSettings, MediaSettings, EngineSettings, BlobSettings, JobSettings, DatabaseSettings):
+    """The batch daemon."""
+
+    model_config = _COMMON
+
+    device: str = Field(default="cuda", alias="DEVICE")
+    compute_type: str = Field(default="float16", alias="COMPUTE_TYPE")
+    diarize_device: str | None = Field(default=None, alias="DIARIZE_DEVICE")
+    # Release the model after this many idle seconds; 0 keeps it loaded.
+    model_idle_unload_secs: float = Field(default=0.0, alias="MODEL_IDLE_UNLOAD_SECS")
+    migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")
+
+
+def load_daemon_settings() -> DaemonSettings:
+    """Fresh from the environment on every call (not cached, see the module docstring)."""
+    return DaemonSettings()
+
+
+def load_database_settings() -> DatabaseSettings:
+    return DatabaseSettings()

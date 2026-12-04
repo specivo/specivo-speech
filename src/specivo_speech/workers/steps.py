@@ -1,0 +1,89 @@
+"""Steps every kind of job shares: its input file, its stage, its outcomes."""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import tempfile
+import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import Connection
+
+from specivo_speech.blob.base import TenantBlobs
+from specivo_speech.core.errors import SourceMissing
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.queue import claims
+from specivo_speech.stages.errors import StageStopped
+from specivo_speech.store.engine import begin
+from specivo_speech.store.repos import files, job_events, jobs
+from specivo_speech.store.rows import FileRow, JobRow
+
+log = logging.getLogger("daemon.job")
+
+
+class LostClaim(StageStopped):
+    """The job is no longer this worker's: handed to another worker, or deleted. A
+    ``StageStopped``, so the stage runner passes it through untouched wherever a
+    journal write notices it (the daemon drops the job's result, records no failure)."""
+
+
+class HandedOver(Exception):  # noqa: N818 (an outcome, not an error)
+    """The job's stage is done and the job waits in another pool for its next one
+    (``status`` ``queued``), or it ended there because a cancel was requested
+    (``cancelled``)."""
+
+    def __init__(self, pool: str, status: str = "queued") -> None:
+        super().__init__(pool)
+        self.pool = pool
+        self.status = status
+
+
+def hand_over(conn: Connection, job: JobRow, worker_id: uuid.UUID, pool: str) -> HandedOver:
+    """Move the job to ``pool`` inside the caller's transaction; the outcome to raise
+    once it is committed. ``LostClaim`` when the job is no longer ours."""
+    status = claims.hand_over(job, worker_id, pool, conn)
+    if status is None:
+        raise LostClaim(str(job.id))
+    return HandedOver(pool, status)
+
+
+def input_file(conn: Connection, tenant: TenantContext, job: JobRow) -> FileRow:
+    """The job's input, when its content is still there; ``SourceMissing`` otherwise."""
+    file = files.get(conn, tenant, job.input_file_id) if job.input_file_id else None
+    if file is None or file.status != "ready" or not file.blob_key:
+        raise SourceMissing("the job's input file is gone")
+    return file
+
+
+def set_stage(tenant: TenantContext, job: JobRow, worker_id: uuid.UUID, stage: str, data: dict[str, Any]) -> None:
+    """Record the stage the job enters (and its event); ``LostClaim`` when not ours."""
+    with begin(tenant) as conn:
+        if not jobs.set_stage(conn, tenant, job.id, worker_id=worker_id, stage=stage):
+            raise LostClaim(str(job.id))
+        job_events.add(conn, tenant, job.id, stage, data)
+
+
+def remove_quietly(blobs: TenantBlobs, key: str) -> None:
+    """Best effort: a blob left behind is an orphan the blob sweep removes."""
+    try:
+        blobs.delete(key)
+    except Exception as exc:
+        log.warning("Could not remove blob of tenant %s: %s", blobs.tenant.tenant_id, str(exc).strip()[:200])
+
+
+@contextmanager
+def job_scratch(base: Path | None, job_id: uuid.UUID) -> Generator[Path]:
+    """A directory of the job's own inside the daemon's scratch directory (mode 0700),
+    removed with everything in it on every way out. The base is created when missing
+    (a stale-directory sweep of another daemon may have removed it)."""
+    if base is not None:
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory = Path(tempfile.mkdtemp(prefix=f"job-{job_id}-", dir=base))
+    try:
+        yield directory.resolve()
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)

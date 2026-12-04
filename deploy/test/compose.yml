@@ -1,0 +1,35 @@
+# PostgreSQL and an S3-compatible server for the test suite: data on tmpfs, nothing kept
+# between runs. make test-db-up / test-db-down (compose project specivo-speech-test).
+services:
+  test-db:
+    image: ${SPECIVO_SPEECH_PG_IMAGE:-postgres:19}
+    environment:
+      POSTGRES_USER: transcribe
+      POSTGRES_PASSWORD: devpassword
+      POSTGRES_DB: transcribe
+    command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+    tmpfs:
+      - /var/lib/postgresql:size=512m
+    ports:
+      - "127.0.0.1:${TEST_POSTGRES_PORT:-5455}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U transcribe -d transcribe"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # S3-compatible object storage for the blob store's tests (tests marked `s3`):
+  # Versity S3 Gateway (Apache-2.0) over a POSIX directory. Pinned by digest of the
+  # multi-platform index; to update: `docker buildx imagetools inspect <image:tag>`.
+  # Test-only credentials.
+  test-s3:
+    # versity/versitygw:v1.11.0
+    image: versity/versitygw:v1.11.0@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+    command: ["posix", "/data"]
+    environment:
+      ROOT_ACCESS_KEY: speech-test
+      ROOT_SECRET_KEY: speech-test-secret-not-for-production
+    tmpfs:
+      - /data:size=1g
+    ports:
+      - "127.0.0.1:${TEST_S3_PORT:-9455}:7070"

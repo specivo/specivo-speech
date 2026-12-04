@@ -1,0 +1,128 @@
+# Specivo Speech: development commands. `make help` lists them.
+#
+# Ports (local machine):  dev API 8037, dev realtime 8038, dev PostgreSQL 5454,
+#                         test PostgreSQL 5455, test S3 server 9455.
+
+RUN = uv run --frozen
+# The extras of the development environment: the API, the S3 client, the CPU engines (mocked in the
+# tests, but imported) and the dev tools.
+EXTRAS = --extra server --extra s3 --extra daemon-cpu --extra dev
+
+# PostgreSQL image of the test and dev stacks.
+SPECIVO_SPEECH_PG_IMAGE ?= postgres:19
+export SPECIVO_SPEECH_PG_IMAGE
+
+TEST_COMPOSE = docker compose -p specivo-speech-test -f deploy/test/compose.yml
+DEV_COMPOSE = docker compose -p specivo-speech-dev -f deploy/local/compose.yml
+# Optional dev services: make dev-up PROFILES="--profile realtime --profile daemon"
+PROFILES ?=
+
+# The test database (deploy/test/compose.yml). Override to use another server.
+TEST_DB_ENV = ENVIRONMENT=$${ENVIRONMENT:-development} POSTGRES_HOST=$${POSTGRES_HOST:-localhost} POSTGRES_PORT=$${POSTGRES_PORT:-5455} \
+	POSTGRES_USER=$${POSTGRES_USER:-transcribe} POSTGRES_PASSWORD=$${POSTGRES_PASSWORD:-devpassword} \
+	POSTGRES_DB=$${POSTGRES_DB:-transcribe}
+
+# Version from pyproject.toml: the one version source.
+VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
+# Image target of trivy-image and sbom: api, cpu or cuda.
+TARGET ?= cpu
+
+# The release branch this branch was cut from (newest local release/*).
+BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/release/*' | head -1)
+
+.PHONY: help install lint format test test-db-up test-db-down dev-up dev-down \
+	dev-key complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi transcript-schema \
+	dev-models-dir
+
+help:  ## List the targets
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t 18
+
+install:  ## Install the dev environment into .venv (server, CPU engines, dev tools)
+	uv sync --frozen $(EXTRAS)
+
+lint:  ## ruff, ruff format --check, ty, import-linter, OpenAPI document and transcript schema up to date
+	$(RUN) ruff check .
+	$(RUN) ruff format --check .
+	$(RUN) ty check
+	$(RUN) lint-imports
+	$(RUN) python -m specivo_speech.api.v1.openapi --check
+	$(RUN) python -m specivo_speech.transcript.schema --check
+
+openapi:  ## Regenerate schemas/openapi-v1.json from the /v1 routers
+	$(RUN) python -m specivo_speech.api.v1.openapi
+
+transcript-schema:  ## Regenerate schemas/speech-transcript-1.json from transcript/v1.py
+	$(RUN) python -m specivo_speech.transcript.schema
+
+format:  ## Fix lint findings that ruff can fix, and format
+	$(RUN) ruff check --fix .
+	$(RUN) ruff format .
+
+test:  ## The test suite against the test database (make test-db-up first; starts the S3 server)
+	@echo "Test database: $(TEST_DB_ENV)" | sed 's/POSTGRES_PASSWORD=[^ ]*/POSTGRES_PASSWORD=***/'
+	$(TEST_COMPOSE) up -d --wait test-s3
+	$(TEST_DB_ENV) $(RUN) pytest -q $(ARGS)
+
+test-db-up:  ## Start the test PostgreSQL on localhost:5455 and the S3 server on :9455 (tmpfs)
+	$(TEST_COMPOSE) up -d --wait
+
+test-db-down:  ## Stop and remove the test PostgreSQL
+	$(TEST_COMPOSE) down -v
+
+# The dev stack's models directory (deploy/local/models unless MODELS_HOST_DIR is set):
+# created, and on Linux given to uid 10005 (the containers' user) by a throw-away
+# container, so no sudo is needed. Docker Desktop (macOS) maps ownership itself.
+DEV_MODELS_DIR = $(CURDIR)/deploy/local/models
+dev-models-dir:
+	@if [ -z "$$MODELS_HOST_DIR" ]; then \
+		mkdir -p "$(DEV_MODELS_DIR)"; \
+		if [ "$$(uname)" = Linux ] && [ "$$(stat -c %u "$(DEV_MODELS_DIR)")" != 10005 ]; then \
+			docker run --rm -v "$(DEV_MODELS_DIR):/models" "$(SPECIVO_SPEECH_PG_IMAGE)" chown 10005:10005 /models; \
+		fi; \
+	fi
+
+dev-up: dev-models-dir  ## Start the dev stack: PostgreSQL :5454, API :8037 (PROFILES for realtime, daemon)
+	$(DEV_COMPOSE) $(PROFILES) up -d --build
+
+# Prints the key once; the database keeps only its hash. Key names are unique within a
+# tenant, so each run makes a new key dev-admin-<timestamp>; a NAME=... that exists is
+# refused. The dev key is the tenant's admin and the deployment's operator (/v1/admin/status).
+NAME ?= dev-admin-$(shell date +%Y%m%d%H%M%S)
+dev-key:  ## New admin + operator key of tenant "dev" (created when missing); label dev-admin-<timestamp>, or NAME=...
+	$(DEV_COMPOSE) exec api specivo-speech keys create --tenant dev --create-tenant --name "$(NAME)" --scopes admin --operator
+
+dev-down:  ## Stop the dev stack (volumes are kept)
+	$(DEV_COMPOSE) --profile realtime --profile daemon down
+
+complexity:  ## Functions above cognitive complexity 15 in the whole package (complexipy)
+	-$(RUN) complexipy src/specivo_speech --failed --sort desc --plain
+
+# Structure check of the current change only (committed or not) against BASE:
+# functions above cognitive complexity 15 that are new or more complex, new
+# complexity noqa, modules over 800 lines that grew. Run it once the code and its
+# tests are written, before the first test run. Never fails.
+complexity-diff:  ## Structure check of this change against BASE (a report, never fails)
+	-$(RUN) python scripts/complexity_diff.py --base "$(BASE)"
+
+ty-baseline:  ## Rewrite ty-baseline.json after fixing baselined type diagnostics
+	$(RUN) ty check --update-baseline
+
+trivy-fs:  ## Trivy scan of the repository (lockfile, Dockerfile, secrets)
+	trivy fs --scanners vuln,misconfig,secret .
+
+trivy-image:  ## Local release gate: build TARGET (default cpu) for linux/amd64 and scan it
+	docker buildx build --platform linux/amd64 --target $(TARGET) --load \
+		-t specivo-speech-release-scan:local .
+	trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+		--exit-code 1 specivo-speech-release-scan:local
+
+# CycloneDX SBOM of an image built on this machine: inventory only, no vulnerability
+# data. Scans specivo/specivo-speech:<VERSION>-<TARGET> unless IMAGE=... is given.
+# The file is not signed.
+sbom:  ## CycloneDX SBOM of a local image (IMAGE=... overrides the default name)
+	@set -e; \
+	IMG=$${IMAGE:-specivo/specivo-speech:$(VERSION)-$(TARGET)}; \
+	OUT=specivo-speech-$(VERSION)-$(TARGET).cdx.json; \
+	rm -f $$OUT; \
+	trivy image --config trivy.yaml --scanners license --format cyclonedx --output $$OUT "$$IMG"; \
+	echo "SBOM written: $$OUT"

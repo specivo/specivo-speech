@@ -1,0 +1,1547 @@
+# The built-in model catalogue (see registry/catalogue.py). Pins: a hub commit or a URL,
+# every file with its size and sha256, checked by `specivo-speech models install`.
+# Licences: `licence.weights` is the SPDX id of the weights' licence (null: not stated).
+# `licence.use` (commercial, non_commercial, unknown) is derived from it: MIT, Apache-2.0,
+# BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
+# other id is unknown. Shipped entries never set `use`; an overlay may. `models install`
+# installs non_commercial and unknown models only with `--accept-licence <id>`.
+
+# Forced aligners (WhisperX's wav2vec2 alignment): word timings for recognisers without
+# their own. One per language; the planner picks the one that covers the job's language.
+x-aligner-capabilities: &aligner-capabilities {word_unit: word}
+
+models:
+  - id: wav2vec2-base-960h-en
+    label: wav2vec2 base 960h (English, torchaudio)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: Meta AI
+    languages: ["en"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+    licence:
+      code: BSD-2-Clause
+      weights: MIT
+      attribution: "wav2vec 2.0 base, LibriSpeech 960h, by Meta AI (fairseq, MIT), torchaudio bundle."
+      terms_url: https://pytorch.org/audio/stable/pipelines.html
+    options:
+      torchaudio_bundle: WAV2VEC2_ASR_BASE_960H
+    artifacts:
+      - source: url
+        files:
+          - path: "wav2vec2_fairseq_base_ls960_asr_ls960.pth"
+            size: 377664473
+            sha256: 488fd4f16de84438ffc945334278c1b9fb9b7159a806c1080b16111a958c945d
+            url: "https://download.pytorch.org/torchaudio/models/wav2vec2_fairseq_base_ls960_asr_ls960.pth"
+
+  - id: voxpopuli-base-10k-fr
+    label: VoxPopuli wav2vec2 base 10k (fr, torchaudio)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: Meta AI
+    languages: ["fr"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+    licence:
+      code: BSD-2-Clause
+      weights: CC-BY-NC-4.0
+      attribution: "VoxPopuli wav2vec 2.0 ASR by Meta AI (CC-BY-NC-4.0), torchaudio bundle."
+      terms_url: https://pytorch.org/audio/stable/pipelines.html
+    options:
+      torchaudio_bundle: VOXPOPULI_ASR_BASE_10K_FR
+    artifacts:
+      - source: url
+        files:
+          - path: "wav2vec2_voxpopuli_base_10k_asr_fr.pt"
+            size: 377708313
+            sha256: 30eeb5e5000e011838a39328c21eadf5ddaedbef0ea3f7cf5a790fd8695b92b5
+            url: "https://download.pytorch.org/torchaudio/models/wav2vec2_voxpopuli_base_10k_asr_fr.pt"
+
+  - id: voxpopuli-base-10k-de
+    label: VoxPopuli wav2vec2 base 10k (de, torchaudio)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: Meta AI
+    languages: ["de"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+    licence:
+      code: BSD-2-Clause
+      weights: CC-BY-NC-4.0
+      attribution: "VoxPopuli wav2vec 2.0 ASR by Meta AI (CC-BY-NC-4.0), torchaudio bundle."
+      terms_url: https://pytorch.org/audio/stable/pipelines.html
+    options:
+      torchaudio_bundle: VOXPOPULI_ASR_BASE_10K_DE
+    artifacts:
+      - source: url
+        files:
+          - path: "wav2vec2_voxpopuli_base_10k_asr_de.pt"
+            size: 377677593
+            sha256: 5fcd937817d4cc358aa9730ccaa92cdae37af4b62959b67ba77ef1f5da7938cf
+            url: "https://download.pytorch.org/torchaudio/models/wav2vec2_voxpopuli_base_10k_asr_de.pt"
+
+  - id: voxpopuli-base-10k-es
+    label: VoxPopuli wav2vec2 base 10k (es, torchaudio)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: Meta AI
+    languages: ["es"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+    licence:
+      code: BSD-2-Clause
+      weights: CC-BY-NC-4.0
+      attribution: "VoxPopuli wav2vec 2.0 ASR by Meta AI (CC-BY-NC-4.0), torchaudio bundle."
+      terms_url: https://pytorch.org/audio/stable/pipelines.html
+    options:
+      torchaudio_bundle: VOXPOPULI_ASR_BASE_10K_ES
+    artifacts:
+      - source: url
+        files:
+          - path: "wav2vec2_voxpopuli_base_10k_asr_es.pt"
+            size: 377686809
+            sha256: 272a92b156b78e697e6c7cf7c64f274250a36d0047440e27a895a377d3af818f
+            url: "https://download.pytorch.org/torchaudio/models/wav2vec2_voxpopuli_base_10k_asr_es.pt"
+
+  - id: voxpopuli-base-10k-it
+    label: VoxPopuli wav2vec2 base 10k (it, torchaudio)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: Meta AI
+    languages: ["it"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+    licence:
+      code: BSD-2-Clause
+      weights: CC-BY-NC-4.0
+      attribution: "VoxPopuli wav2vec 2.0 ASR by Meta AI (CC-BY-NC-4.0), torchaudio bundle."
+      terms_url: https://pytorch.org/audio/stable/pipelines.html
+    options:
+      torchaudio_bundle: VOXPOPULI_ASR_BASE_10K_IT
+    artifacts:
+      - source: url
+        files:
+          - path: "wav2vec2_voxpopuli_base_10k_asr_it.pt"
+            size: 377689881
+            sha256: 620bad579ee46ba1f67df2e7c858c111d14a09b349a62b1c672f0275a68484eb
+            url: "https://download.pytorch.org/torchaudio/models/wav2vec2_voxpopuli_base_10k_asr_it.pt"
+
+  - id: wav2vec2-large-xlsr-53-arabic
+    label: wav2vec2 aligner ar (jonatasgrosman/wav2vec2-large-xlsr-53-arabic)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["ar"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-arabic on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-arabic
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-arabic
+        revision: af46c2d8531b8dcbb5e23b952f739b372c2e5d2d
+        files:
+          - path: "config.json"
+            size: 1565
+            sha256: 9283014cd08d1fbcb13f7965c4dda8ef54a988e40945ff2616e15afcd0f1fac7
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1262142936
+            sha256: a0b26f6d9d3edfde1784aef863c192a8cc1e438a23b45910ab648531ebe1857b
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "vocab.json"
+            size: 507
+            sha256: 96a92ff9bd106f825c878f502fe341f9f0488ace92d3c76dc40a6b30296efedd
+
+  - id: wav2vec2-large-xlsr-catala
+    label: wav2vec2 aligner ca (softcatala/wav2vec2-large-xlsr-catala)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: softcatala
+    languages: ["ca"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "softcatala/wav2vec2-large-xlsr-catala on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/softcatala/wav2vec2-large-xlsr-catala
+    artifacts:
+      - source: huggingface
+        repo: softcatala/wav2vec2-large-xlsr-catala
+        revision: 4e8ceed125344298e04a2a5d9ce1645f7fc3d4b9
+        files:
+          - path: "config.json"
+            size: 1563
+            sha256: cc7612edcb82027d7f335c7ef9ff8322f11e68e718cc56d8b377bf38f88afb45
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1262106007
+            sha256: fa55a8433c1933d7f6f4a4aa2ef62a943a2dd39523f47d40d956301b28894b4d
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: 50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2
+          - path: "tokenizer_config.json"
+            size: 138
+            sha256: 3160c256a4d10e1fc5133a2d318e63406cc382b957563198931c8a90f9b9242d
+          - path: "vocab.json"
+            size: 387
+            sha256: 55922b0b9b4c25c14091d212d9e3f117383add0d53a502a5ca6c7fd43f8092cf
+
+  - id: wav2vec2-xls-r-300m-cs-250
+    label: wav2vec2 aligner cs (comodoro/wav2vec2-xls-r-300m-cs-250)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: comodoro
+    languages: ["cs"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "comodoro/wav2vec2-xls-r-300m-cs-250 on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/comodoro/wav2vec2-xls-r-300m-cs-250
+    artifacts:
+      - source: huggingface
+        repo: comodoro/wav2vec2-xls-r-300m-cs-250
+        revision: 73e2b9004f35d3ca79316a624e7edc3cdaa45d40
+        files:
+          - path: "added_tokens.json"
+            size: 23
+            sha256: 462236017bb79296545ff6db99d980cd981258a0ec05dc225a6d1b1774df8aed
+          - path: "alphabet.json"
+            size: 343
+            sha256: cf62d800faedf1ba5b60910a140e88b819f8b8411522ba31e72ab34a68938df4
+          - path: "config.json"
+            size: 2061
+            sha256: 35d09d7133b26340c9e701e84aca947ed27a8256b9b2988dfcf18a5bdab3440f
+          - path: "model.safetensors"
+            size: 1261996032
+            sha256: 99376277738caade67bf57b7dfab362b3172323b4724c0db4c51a56254340099
+          - path: "preprocessor_config.json"
+            size: 262
+            sha256: 2c594304e9d9832162bedd5345051df29e8daf458a845cbed58c6ede23ceeae3
+          - path: "special_tokens_map.json"
+            size: 309
+            sha256: fe9499f3f127cf340419ded12d4175b3a28a58c99c949bf3f8343a6f6b9fa872
+          - path: "tokenizer_config.json"
+            size: 300
+            sha256: b0626ad58b7eeb65a115845531226942bd0ce17a091f72674ec3062a2ecb074c
+          - path: "vocab.json"
+            size: 469
+            sha256: 1d646d6bdb317d6ab037994ad52eddefe51ddade07727fa41b5a05ad76e0ffd2
+
+  - id: wav2vec2-xls-r-300m-ftspeech-da
+    label: wav2vec2 aligner da (saattrupdan/wav2vec2-xls-r-300m-ftspeech)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: saattrupdan
+    languages: ["da"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      # The model card names no SPDX licence (`license: other`): use must follow the Danish
+      # Parliament's terms for its broadcasts (ft.dk, "Deling og rettigheder"). A LicenseRef
+      # id: stated, but not classified (unknown use).
+      weights: LicenseRef-ft-dk-terms
+      attribution: "saattrupdan/wav2vec2-xls-r-300m-ftspeech on the Hugging Face Hub (licence: the Danish Parliament's terms, no SPDX id)."
+      terms_url: https://huggingface.co/saattrupdan/wav2vec2-xls-r-300m-ftspeech
+    artifacts:
+      - source: huggingface
+        repo: saattrupdan/wav2vec2-xls-r-300m-ftspeech
+        revision: 7a60985d596e7a9e26b01a0707fe59daac6ffe84
+        files:
+          - path: "alphabet.json"
+            size: 233
+            sha256: 52f5247b1a6e1a58ee17070fad94339f104be664e71670e81525803fe0760967
+          - path: "config.json"
+            size: 2064
+            sha256: bf640f5d4cc305caffd4e9100873625a9e712e9d3be859f69984aac36447555d
+          - path: "model.safetensors"
+            size: 1261950932
+            sha256: b2d42bb9c2db3a576d2a2c75c7b9080f1195f9acffe255317694e8c5b8143ca3
+          - path: "preprocessor_config.json"
+            size: 262
+            sha256: 2c594304e9d9832162bedd5345051df29e8daf458a845cbed58c6ede23ceeae3
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "tokenizer_config.json"
+            size: 344
+            sha256: 485dd42266c7ebe52d6e359bd87802a5b7db0eb5347fa4b37b0f7f43c64d4888
+          - path: "vocab.json"
+            size: 322
+            sha256: 51dbfcc3b17ed317b2c149019286fbc292c5fab37f7a410e3b56fe492d840cf6
+
+  - id: wav2vec2-large-xlsr-53-greek
+    label: wav2vec2 aligner el (jonatasgrosman/wav2vec2-large-xlsr-53-greek)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["el"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-greek on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-greek
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-greek
+        revision: 489b34fb35fc5876af6193d419772cb9d6d1d531
+        files:
+          - path: "config.json"
+            size: 1811
+            sha256: e7176181819df26877beeeba8b1abe9dd7ff5cea4b0562ae8031bd09e8939e12
+          - path: "preprocessor_config.json"
+            size: 214
+            sha256: 60ca5a31e13f69ee2fbf147504c8676db5f6398fd7a6b12294341dff838edfcf
+          - path: "pytorch_model.bin"
+            size: 1262101912
+            sha256: 65f2b38c59498e261b55da3d81f1156c22531b798055174e62a4343bbc22951f
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "vocab.json"
+            size: 405
+            sha256: 6990910750304a4ce9af15462f2cbb3494ace69311f631eb5993d5bb3df89a79
+
+  - id: wav2vec2-large-xlsr-53-basque
+    label: wav2vec2 aligner eu (stefan-it/wav2vec2-large-xlsr-53-basque)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: stefan-it
+    languages: ["eu"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "stefan-it/wav2vec2-large-xlsr-53-basque on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/stefan-it/wav2vec2-large-xlsr-53-basque
+    artifacts:
+      - source: huggingface
+        repo: stefan-it/wav2vec2-large-xlsr-53-basque
+        revision: ac4e27d2d376a5ed919b381ec99d7a86b37c0a6b
+        files:
+          - path: "config.json"
+            size: 1562
+            sha256: 126189fd177e475ad6a6d60f8b03995d7c4f578f0d4d5b5f955cbcb3ad59a27f
+          - path: "model.safetensors"
+            size: 1261934532
+            sha256: 65ee5653ca6f5643963a96ef02e6079d875f6031626d78aea52a0baa1c69423e
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: 50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2
+          - path: "tokenizer_config.json"
+            size: 138
+            sha256: 3160c256a4d10e1fc5133a2d318e63406cc382b957563198931c8a90f9b9242d
+          - path: "vocab.json"
+            size: 279
+            sha256: bcdf7a4a7aa0ac4416ce5b77a5cd8f3eefac49c1e09256b69ed348bd027f840b
+
+  - id: wav2vec2-large-xlsr-53-persian
+    label: wav2vec2 aligner fa (jonatasgrosman/wav2vec2-large-xlsr-53-persian)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["fa"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-persian on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-persian
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-persian
+        revision: 234714078a1398a9db88194c5a40fefe6f376dc1
+        files:
+          - path: "config.json"
+            size: 1565
+            sha256: a58a11ca6cd6387f97ba4f51ba5621ba5eec26b565c65dda080c573facae61c8
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1262208535
+            sha256: 3b859c7f562a2cc3c6002c2eb5178b66777406c4fccf53f196ead46a4f6c4796
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "vocab.json"
+            size: 656
+            sha256: d1691d3d4a072da1ddc1703ca8ee142f8e0fc0f64fa50f4b76963008262c9f94
+
+  - id: wav2vec2-large-xlsr-53-finnish
+    label: wav2vec2 aligner fi (jonatasgrosman/wav2vec2-large-xlsr-53-finnish)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["fi"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-finnish on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-finnish
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-finnish
+        revision: a497f86c265cffe9f5d6f0162bc7862dc3e11c00
+        files:
+          - path: "config.json"
+            size: 1565
+            sha256: 461be094840c2f2a895b192c77dd3fe55395f2fe960100d536a082edfb518b2d
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1262073239
+            sha256: b3293144121790976a21ddd565d25aef7024c94309d9638e12c4e77106eb5ac2
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "tokenizer_config.json"
+            size: 138
+            sha256: 3160c256a4d10e1fc5133a2d318e63406cc382b957563198931c8a90f9b9242d
+          - path: "vocab.json"
+            size: 311
+            sha256: 59889ff20e5796585d715e75b5ddbffdbc4ee35490e50fefb83d4ea448f2e533
+
+  - id: wav2vec2-large-xlsr-galician
+    label: wav2vec2 aligner gl (ifrz/wav2vec2-large-xlsr-galician)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: ifrz
+    languages: ["gl"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: null
+      attribution: "ifrz/wav2vec2-large-xlsr-galician on the Hugging Face Hub (licence not stated)."
+      terms_url: https://huggingface.co/ifrz/wav2vec2-large-xlsr-galician
+    artifacts:
+      - source: huggingface
+        repo: ifrz/wav2vec2-large-xlsr-galician
+        revision: 70b3bfad73c9cec3b2c638c655bc6dc7ceef2c9e
+        files:
+          - path: "config.json"
+            size: 1906
+            sha256: a77b190264e1e142c57ef45f63775e7dfaeb9ed8860c1c3f5bd7cc793fb904e5
+          - path: "preprocessor_config.json"
+            size: 214
+            sha256: 60ca5a31e13f69ee2fbf147504c8676db5f6398fd7a6b12294341dff838edfcf
+          - path: "pytorch_model.bin"
+            size: 1262071281
+            sha256: 4c5ce268747b19fc3a1a7955756d9ae7e874ca487fc98d49c7d16ccbd8df2169
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "tokenizer_config.json"
+            size: 181
+            sha256: 981c86ec4dedea9836497381a1e58b2f8cfc2f49ab6a741eaeec23bba4629930
+          - path: "vocab.json"
+            size: 357
+            sha256: 3b98a4e4c773b5a3b174ba7ac4494912a0ce235130adbf98ae047491f7fe202d
+
+  - id: wav2vec2-xls-r-300m-hebrew
+    label: wav2vec2 aligner he (imvladikon/wav2vec2-xls-r-300m-hebrew)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: imvladikon
+    languages: ["he"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: null
+      attribution: "imvladikon/wav2vec2-xls-r-300m-hebrew on the Hugging Face Hub (licence not stated)."
+      terms_url: https://huggingface.co/imvladikon/wav2vec2-xls-r-300m-hebrew
+    artifacts:
+      - source: huggingface
+        repo: imvladikon/wav2vec2-xls-r-300m-hebrew
+        revision: b2e683004903f1b11bee2c6092a7c323ed858d82
+        files:
+          - path: "added_tokens.json"
+            size: 23
+            sha256: fab5e2d4f8deb5acbdb10f1e3af9a58961c74a532cd51905bf958cba0a404854
+          - path: "config.json"
+            size: 2042
+            sha256: 7f6fb18feda97b96c8c7a11dd4c613b27a195367ab4ba837a4ed43b25b133ada
+          - path: "model.safetensors"
+            size: 1261938632
+            sha256: 75c4e535a62575ac57cf374dec17fb72fbab973dbd69d0391e47918880cf4e00
+          - path: "preprocessor_config.json"
+            size: 214
+            sha256: 60ca5a31e13f69ee2fbf147504c8676db5f6398fd7a6b12294341dff838edfcf
+          - path: "special_tokens_map.json"
+            size: 1274
+            sha256: 33238ee53fdde916cdd7508a659dba61badd77ded8809a7aae99788eefa11aa2
+          - path: "tokenizer_config.json"
+            size: 288
+            sha256: 268f84789f1032644f6ac76d43335a0fd85acd09d87de874158ac7b47df44ef9
+          - path: "validation_results.json"
+            size: 227
+            sha256: 3c2badb99ec95c7f722048260a6b803172d3baa47ad22d55be89f95159b89e2c
+          - path: "vocab.json"
+            size: 295
+            sha256: b8d588aed425f2be4aa84d18ec2ecc0d9dffc4b35577ab15c2d7737f30eb0efe
+
+  - id: wav2vec2-large-xlsr-hindi
+    label: wav2vec2 aligner hi (theainerd/Wav2Vec2-large-xlsr-hindi)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: theainerd
+    languages: ["hi"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: null
+      attribution: "theainerd/Wav2Vec2-large-xlsr-hindi on the Hugging Face Hub (licence not stated)."
+      terms_url: https://huggingface.co/theainerd/Wav2Vec2-large-xlsr-hindi
+    artifacts:
+      - source: huggingface
+        repo: theainerd/Wav2Vec2-large-xlsr-hindi
+        revision: 3020b7d543a987afd986f1a5a241d47c588fe865
+        files:
+          - path: "config.json"
+            size: 1563
+            sha256: fb5bc87f291c930687bab0d0cd35013beff2269892bc05a5ea4fd77dc0833865
+          - path: "model.safetensors"
+            size: 1262069832
+            sha256: c9469047fff51aa63e2ac40bdcef19ad5a5ab62fdfa04d14c05840e7398d1532
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: 50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2
+          - path: "tokenizer_config.json"
+            size: 138
+            sha256: 3160c256a4d10e1fc5133a2d318e63406cc382b957563198931c8a90f9b9242d
+          - path: "vocab.json"
+            size: 696
+            sha256: 0ece4033f4111e3d9e7cd9e068dd4922072628f41fd622a3e57ee46df77b2094
+
+  - id: wav2vec2-xls-r-parlaspeech-hr
+    label: wav2vec2 aligner hr (classla/wav2vec2-xls-r-parlaspeech-hr)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: classla
+    languages: ["hr"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: null
+      attribution: "classla/wav2vec2-xls-r-parlaspeech-hr on the Hugging Face Hub (licence not stated)."
+      terms_url: https://huggingface.co/classla/wav2vec2-xls-r-parlaspeech-hr
+    artifacts:
+      - source: huggingface
+        repo: classla/wav2vec2-xls-r-parlaspeech-hr
+        revision: a6075e0c9e0c49a533dc61876b1eafc6bc78de92
+        files:
+          - path: "config.json"
+            size: 2061
+            sha256: d3afc8dc7e1391047efde9620e6643c5ece17ebd71f3fca5732233b82959e888
+          - path: "model.safetensors"
+            size: 1262012432
+            sha256: 97160711a4a768f822821c4dcc16a998c636337f379fb01d8642d1ad9a00183d
+          - path: "preprocessor_config.json"
+            size: 214
+            sha256: 60ca5a31e13f69ee2fbf147504c8676db5f6398fd7a6b12294341dff838edfcf
+          - path: "tokenizer_config.json"
+            size: 120
+            sha256: f6760560cea97d7a52930a031efd0e1f5053462aa31e13ad0257877cdb237a52
+          - path: "vocab.json"
+            size: 463
+            sha256: 3b115ebe97945d7bb610dd01b4fe08a1b6aac45d287cf11f48d63f831b4fadef
+
+  - id: wav2vec2-large-xlsr-53-hungarian
+    label: wav2vec2 aligner hu (jonatasgrosman/wav2vec2-large-xlsr-53-hungarian)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["hu"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-hungarian on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-hungarian
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-hungarian
+        revision: 2bd0786e71cad097c4e6ce9b3e45b40c74ad8f37
+        files:
+          - path: "config.json"
+            size: 1565
+            sha256: 4388dcd3842a6a64eafb76c83189675214eb21671ff4729a70d77e4fe7b56f7b
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1262101911
+            sha256: 9ab6510ff7c1c59ff751c63047eba527956df889284321f87a73cbf322012932
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "vocab.json"
+            size: 381
+            sha256: 7643e88d614b21855951b295328866543dae9a030b4d44d9bce74c1d9d10f811
+
+  - id: wav2vec2-large-xlsr-53-japanese
+    label: wav2vec2 aligner ja (jonatasgrosman/wav2vec2-large-xlsr-53-japanese)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["ja"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-japanese on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-japanese
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-japanese
+        revision: cf031e020336460d15a417eba710bbc5bb43be9a
+        files:
+          - path: "config.json"
+            size: 1567
+            sha256: 552b8c8c85c54a761899eb94b5eb3d58166e769df8e26cf515ab9da695772cd7
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1271531927
+            sha256: 4f6821dcd79770fcd4c11487c4ee5c040b3a7e1863425224014ba5ea8fbc1b67
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "vocab.json"
+            size: 29298
+            sha256: 9ffedf9c2da2617b01c4227a4db875d2dfd4e8c31fb9a13182d03c3280679ffe
+
+  - id: wav2vec2-large-xlsr-georgian
+    label: wav2vec2 aligner ka (xsway/wav2vec2-large-xlsr-georgian)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: xsway
+    languages: ["ka"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "xsway/wav2vec2-large-xlsr-georgian on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/xsway/wav2vec2-large-xlsr-georgian
+    artifacts:
+      - source: huggingface
+        repo: xsway/wav2vec2-large-xlsr-georgian
+        revision: b29b81945f5fa2e35fbb05da5256815d8cc71e20
+        files:
+          - path: "config.json"
+            size: 1563
+            sha256: 5631a004a2a0bb288ad860d86e76b2e4e5843ca6ba0297ae5eb44b8de40b061c
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1262089623
+            sha256: d0c8aa29ae2f27184e9ee0d569dac804e64e7d069f1bdcb646bef24f10fd5e7c
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: 50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2
+          - path: "tokenizer_config.json"
+            size: 138
+            sha256: 3160c256a4d10e1fc5133a2d318e63406cc382b957563198931c8a90f9b9242d
+          - path: "vocab.json"
+            size: 410
+            sha256: 1613b84bdc7fd8d3d47bf7be8c183fc7152044c1789057550f70427c42030056
+
+  - id: wav2vec2-large-xlsr-korean
+    label: wav2vec2 aligner ko (kresnik/wav2vec2-large-xlsr-korean)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: kresnik
+    languages: ["ko"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "kresnik/wav2vec2-large-xlsr-korean on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/kresnik/wav2vec2-large-xlsr-korean
+    artifacts:
+      - source: huggingface
+        repo: kresnik/wav2vec2-large-xlsr-korean
+        revision: 629c9a3501c10ba128bf3fa1eebb12af3be03f61
+        files:
+          - path: "config.json"
+            size: 2313
+            sha256: 51dc5f213d247606740afc690711e9880349d2e2ff29c922c657e2116b660ffa
+          - path: "model.safetensors"
+            size: 1266747952
+            sha256: 29be111b9247cfc2c72f125c1b1f50021ecfded8f0d947bbfb7e31dc7f0ddd07
+          - path: "preprocessor_config.json"
+            size: 214
+            sha256: 60ca5a31e13f69ee2fbf147504c8676db5f6398fd7a6b12294341dff838edfcf
+          - path: "tokenizer_config.json"
+            size: 161
+            sha256: 739a1c535c79132847eba6488d1160638450012037d9114ea2f9b01bcd64cbb1
+          - path: "vocab.json"
+            size: 18163
+            sha256: 4db1411162e9603b3b555a7dbc08807256b885ea0beb60ab110b283c338cfc85
+
+  - id: wav2vec2-large-xlsr-latvian-cv
+    label: wav2vec2 aligner lv (jimregan/wav2vec2-large-xlsr-latvian-cv)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jimregan
+    languages: ["lv"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jimregan/wav2vec2-large-xlsr-latvian-cv on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jimregan/wav2vec2-large-xlsr-latvian-cv
+    artifacts:
+      - source: huggingface
+        repo: jimregan/wav2vec2-large-xlsr-latvian-cv
+        revision: ca99957784deb8ffadf4b782db3e96dde797d164
+        files:
+          - path: "config.json"
+            size: 1558
+            sha256: e40028f6edf539fe866203d9017efe75d90fc7e1abf5d7a3910ad773797a030a
+          - path: "model.safetensors"
+            size: 1261963232
+            sha256: 0bf9cdd31d8fbabc4486b88a64369b837f4ddba965cda45d3903acab78755e1c
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: 50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2
+          - path: "tokenizer_config.json"
+            size: 138
+            sha256: 3160c256a4d10e1fc5133a2d318e63406cc382b957563198931c8a90f9b9242d
+          - path: "vocab.json"
+            size: 351
+            sha256: 8f3efd390c41bd93669947ec500dd4da8ce53d3c02bd436f401800ffeb3b1c6c
+
+  - id: wav2vec2-large-xlsr-malayalam
+    label: wav2vec2 aligner ml (gvs/wav2vec2-large-xlsr-malayalam)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: gvs
+    languages: ["ml"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "gvs/wav2vec2-large-xlsr-malayalam on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/gvs/wav2vec2-large-xlsr-malayalam
+    artifacts:
+      - source: huggingface
+        repo: gvs/wav2vec2-large-xlsr-malayalam
+        revision: b073beb93616a83d26933e1aa98d9299a5f4af23
+        files:
+          - path: "config.json"
+            size: 1569
+            sha256: 687f585db409adf83cce596e990c4f316f397f462d3ddf96dd2e303dc259a324
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1262245399
+            sha256: b5c39014b08099f35aa8eab263323ff24c61f959eddd9d50dc9716ab0df8afee
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: 50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2
+          - path: "tokenizer_config.json"
+            size: 138
+            sha256: 3160c256a4d10e1fc5133a2d318e63406cc382b957563198931c8a90f9b9242d
+          - path: "vocab.json"
+            size: 828
+            sha256: 87c6fee51ada83b24505f51ee25157c7985dfd0239b0a7cfb2876788be708b48
+
+  - id: wav2vec2-large-xlsr-53-dutch
+    label: wav2vec2 aligner nl (jonatasgrosman/wav2vec2-large-xlsr-53-dutch)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["nl"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-dutch on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-dutch
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-dutch
+        revision: 46f221381d200f7bef268309b3f02023ccf11fcc
+        files:
+          - path: "alphabet.json"
+            size: 236
+            sha256: 1b477792b1245dc5cb0767f68b758bdea38a64a89e6f16fb5eae2ad4c8826002
+          - path: "config.json"
+            size: 1782
+            sha256: 9f02bcac826a79be1bc20cff20fb2ed830f3538ec282c65050f9195d61499deb
+          - path: "preprocessor_config.json"
+            size: 262
+            sha256: ca5999a45e98bb76ea87a461ba28a23ad32a5bb9f733b8e0f6546ff38b6c612d
+          - path: "pytorch_model.bin"
+            size: 1262093720
+            sha256: f307fd2a7a323dbc4dc6fda728e97d51c0be50fed198cb4d1a14d275acb255cd
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "vocab.json"
+            size: 360
+            sha256: 82f746bb960adcf0324ab04fdcc97b4e56f22b75559fbcaf04845fffbe4d46c9
+
+  - id: nb-wav2vec2-1b-nynorsk
+    label: wav2vec2 aligner nn (NbAiLab/nb-wav2vec2-1b-nynorsk)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: NbAiLab
+    languages: ["nn"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 5000}
+      - {device: cpu, compute_types: [float32], memory_mb: 5000}
+    licence:
+      weights: Apache-2.0
+      attribution: "NbAiLab/nb-wav2vec2-1b-nynorsk on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/NbAiLab/nb-wav2vec2-1b-nynorsk
+    artifacts:
+      - source: huggingface
+        repo: NbAiLab/nb-wav2vec2-1b-nynorsk
+        revision: 37107327f6af742c008042d8cfdba4276de18f82
+        files:
+          - path: "added_tokens.json"
+            size: 23
+            sha256: a58d8a84e7348641d7c15233f9c114a991aa2a7f2598579e17f94faf5dd22643
+          - path: "alphabet.json"
+            size: 223
+            sha256: b263735d71d177b330ff32d9294a1b3421390f3598531313f0ce55634bd03f5f
+          - path: "config.json"
+            size: 2042
+            sha256: ee41a09d449fc8875b6179db551e96f01732e76337bc291352e1b54d10ad5d0c
+          - path: "model.safetensors"
+            size: 3850265160
+            sha256: 55b79d680168317058eaa54710838e49501cba54bfc9403b6c9b83fa8c6c67cd
+          - path: "preprocessor_config.json"
+            size: 260
+            sha256: 8f9f560daa144e525174a9ce159ac4d168e010006d6c3e46cad02cae72a6c5ad
+          - path: "special_tokens_map.json"
+            size: 695
+            sha256: f5ec6860161cef6dfcba2ae449a2565a08367acc1df8c6339b4f2d55f8793087
+          - path: "tokenizer_config.json"
+            size: 282
+            sha256: d9be53051db7cc8f8d4e939cf92cd24bb736dec503caa695ce869bc1b0dda0c9
+          - path: "vocab.json"
+            size: 289
+            sha256: a7293e2f1c25d015aac1e491daaa13d1f03798df48afb2d9d72c290ea8d9a342
+
+  - id: nb-wav2vec2-1b-bokmaal-v2
+    label: wav2vec2 aligner no (NbAiLab/nb-wav2vec2-1b-bokmaal-v2)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: NbAiLab
+    languages: ["no"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 5000}
+      - {device: cpu, compute_types: [float32], memory_mb: 5000}
+    licence:
+      weights: Apache-2.0
+      attribution: "NbAiLab/nb-wav2vec2-1b-bokmaal-v2 on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/NbAiLab/nb-wav2vec2-1b-bokmaal-v2
+    artifacts:
+      - source: huggingface
+        repo: NbAiLab/nb-wav2vec2-1b-bokmaal-v2
+        revision: 58a6eb5d7927c378f5d2785bc865756c9ae273ae
+        files:
+          - path: "added_tokens.json"
+            size: 23
+            sha256: 88f73c913695cb5ef83a96ea2a5f08289e7c38979cf32f3d98026dcd08631c7d
+          - path: "alphabet.json"
+            size: 258
+            sha256: f4a340760e36b38ad92db87b8c4c6fc4a0e97443486969593f9abbf5f48280c2
+          - path: "config.json"
+            size: 2037
+            sha256: 5c1056914dfb0540fe7756f97d436987b28dd6f078defa9f406516ce87cd3b00
+          - path: "model.safetensors"
+            size: 3850301028
+            sha256: 6ab493ecc739df905d0decdc09ce1d9ee4453987bb1bdbcf2e8b06642b3c47b6
+          - path: "preprocessor_config.json"
+            size: 260
+            sha256: 8f9f560daa144e525174a9ce159ac4d168e010006d6c3e46cad02cae72a6c5ad
+          - path: "special_tokens_map.json"
+            size: 695
+            sha256: f5ec6860161cef6dfcba2ae449a2565a08367acc1df8c6339b4f2d55f8793087
+          - path: "tokenizer_config.json"
+            size: 318
+            sha256: f7188aa61db5681fbbb1445440c1976ebd5c02d314a532f2f5fcc0a7c56c64d6
+          - path: "vocab.json"
+            size: 352
+            sha256: 2845960b07c17f6dae3acd31d4080499bf32e648fb9e1dd3efb9c48f781c9540
+
+  - id: wav2vec2-large-xlsr-53-polish
+    label: wav2vec2 aligner pl (jonatasgrosman/wav2vec2-large-xlsr-53-polish)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["pl"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-polish on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-polish
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-polish
+        revision: 6b1cea36bd8bc5f65ec8081667cd9c0207d51970
+        files:
+          - path: "alphabet.json"
+            size: 244
+            sha256: 58a87fc20f75aac10296e1ffa7b67c28b8806d0b3cc3b5b9ca2bc1842b3e1bf9
+          - path: "config.json"
+            size: 1782
+            sha256: 819dac7fa3ad7f4c11c15c2ede5f323effc5bcfaa311645a250392b65524c29c
+          - path: "preprocessor_config.json"
+            size: 262
+            sha256: ca5999a45e98bb76ea87a461ba28a23ad32a5bb9f733b8e0f6546ff38b6c612d
+          - path: "pytorch_model.bin"
+            size: 1262097815
+            sha256: 1bd2a29f3b6093cc7a0f9ad39d56b5b11ae00f588878035e117e379dd3c204a6
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "vocab.json"
+            size: 372
+            sha256: bf4603ae2fc39fa1e10a633b533c7535d7d6ffeb21181b6200c403264569cd0e
+
+  - id: wav2vec2-large-xlsr-53-portuguese
+    label: wav2vec2 aligner pt (jonatasgrosman/wav2vec2-large-xlsr-53-portuguese)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["pt"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-portuguese on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-portuguese
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-portuguese
+        revision: 634ac655299bcdc46c83bc01da9bab52d2987e4f
+        files:
+          - path: "alphabet.json"
+            size: 278
+            sha256: a54fe91a7fcf7175afcf4f7131c484a7530897914d5c226dace2ac5ffd07ddb8
+          - path: "config.json"
+            size: 1777
+            sha256: ea1d581f043b854671b11d6b7db606e1ec5aafbfdd6b964c3f2f5975e335761c
+          - path: "preprocessor_config.json"
+            size: 262
+            sha256: ca5999a45e98bb76ea87a461ba28a23ad32a5bb9f733b8e0f6546ff38b6c612d
+          - path: "pytorch_model.bin"
+            size: 1262122456
+            sha256: c244caf8395a0c333bdc877e7b62ce5efea12ad8cfec0851c0fe6efb844b834e
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "vocab.json"
+            size: 430
+            sha256: 66b0813833e1536fb028f675e10ceda8254e6ee400d8cfd48359f39982190696
+
+  - id: romanian-wav2vec2
+    label: wav2vec2 aligner ro (gigant/romanian-wav2vec2)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: gigant
+    languages: ["ro"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "gigant/romanian-wav2vec2 on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/gigant/romanian-wav2vec2
+    artifacts:
+      - source: huggingface
+        repo: gigant/romanian-wav2vec2
+        revision: 79cf603aac59501d02bfeb37f615efc3ac4ce1b3
+        files:
+          - path: "added_tokens.json"
+            size: 23
+            sha256: 713e9a68c4e99e21102fb4c629cde74cbb2b40a3896eac6dbc115ac1041536a1
+          - path: "alphabet.json"
+            size: 243
+            sha256: fae7a341fd8b17764da845150ad8cbb04d7c57d1a7c841be1a2e09a6ed6d9b87
+          - path: "config.json"
+            size: 2032
+            sha256: 73af70d212244b91c8158e78bc2630b2e71ebdb31f226647abf9a3a10bbd833d
+          - path: "model.safetensors"
+            size: 1261955032
+            sha256: a42ddf6318dfb62d1375887f03cf8d725d7c91e257f8b86487384d4e8d98a800
+          - path: "preprocessor_config.json"
+            size: 260
+            sha256: 8f9f560daa144e525174a9ce159ac4d168e010006d6c3e46cad02cae72a6c5ad
+          - path: "special_tokens_map.json"
+            size: 502
+            sha256: a8d4108744f9b30c57365da221c760137c262a6ddfa4a71a9a68a561d7b842ee
+          - path: "tokenizer_config.json"
+            size: 330
+            sha256: 9cc720accf6e3b20534478844aca0b5ae525dbfc108fed4b0691c8f308d87282
+          - path: "vocab.json"
+            size: 309
+            sha256: fbd02cb8a81424e1a3af006576333dd5668b7ef13ebc8c194e55f3b20bfa3adf
+
+  - id: wav2vec2-large-xlsr-53-russian
+    label: wav2vec2 aligner ru (jonatasgrosman/wav2vec2-large-xlsr-53-russian)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["ru"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-russian on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-russian
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-russian
+        revision: 2329100508896c6d9b157019803ab5601e6f3406
+        files:
+          - path: "alphabet.json"
+            size: 263
+            sha256: 3cde6d3da15a0573fd80c8c730960acd712cbafef3d1e32809eee9dbf30520ce
+          - path: "config.json"
+            size: 1782
+            sha256: 9f02bcac826a79be1bc20cff20fb2ed830f3538ec282c65050f9195d61499deb
+          - path: "preprocessor_config.json"
+            size: 262
+            sha256: ca5999a45e98bb76ea87a461ba28a23ad32a5bb9f733b8e0f6546ff38b6c612d
+          - path: "pytorch_model.bin"
+            size: 1262093719
+            sha256: d1cdb1a7921de7d363f967a9b0101a713602e109dba62b6f3f9ae2e0b2df0c1c
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "vocab.json"
+            size: 387
+            sha256: 3def5e6b6c6fcbe9a674e58b8f7f9e608742414db0188ec50bb3ac565612f0d7
+
+  - id: wav2vec2-xls-r-300m-sk-cv8
+    label: wav2vec2 aligner sk (comodoro/wav2vec2-xls-r-300m-sk-cv8)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: comodoro
+    languages: ["sk"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "comodoro/wav2vec2-xls-r-300m-sk-cv8 on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/comodoro/wav2vec2-xls-r-300m-sk-cv8
+    artifacts:
+      - source: huggingface
+        repo: comodoro/wav2vec2-xls-r-300m-sk-cv8
+        revision: caba6c9c8800778823ce75d96bed9ee2eb56ea3a
+        files:
+          - path: "added_tokens.json"
+            size: 23
+            sha256: 6738224214b5e9394fea55903f7f2483cd175609039df889a2ae97299e35b702
+          - path: "config.json"
+            size: 2067
+            sha256: fcbc6ec5f42c5f2687adf9b88b0cfeecb65a6c735842ca69105c68faa7a37892
+          - path: "preprocessor_config.json"
+            size: 256
+            sha256: ffc72f475cd79680d5d659fbaefc691cdbcee5c9703a15faf708a5e91452a8d8
+          - path: "pytorch_model.bin"
+            size: 1262124593
+            sha256: 721ace680bba9be71df42335fd08f2b631aa72bdd168b1804d9eb98fd9e25c90
+          - path: "special_tokens_map.json"
+            size: 309
+            sha256: fe9499f3f127cf340419ded12d4175b3a28a58c99c949bf3f8343a6f6b9fa872
+          - path: "tokenizer_config.json"
+            size: 300
+            sha256: b0626ad58b7eeb65a115845531226942bd0ce17a091f72674ec3062a2ecb074c
+          - path: "vocab.json"
+            size: 439
+            sha256: 682087b788a6f3db7219ebf90f02564fe156e977f48841907c46356d70f3a0fb
+
+  - id: wav2vec2-large-xlsr-53-slovenian
+    label: wav2vec2 aligner sl (anton-l/wav2vec2-large-xlsr-53-slovenian)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: anton-l
+    languages: ["sl"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "anton-l/wav2vec2-large-xlsr-53-slovenian on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/anton-l/wav2vec2-large-xlsr-53-slovenian
+    artifacts:
+      - source: huggingface
+        repo: anton-l/wav2vec2-large-xlsr-53-slovenian
+        revision: 9801c0c603f87bd0f2ad0504ba16966f2984571e
+        files:
+          - path: "config.json"
+            size: 1570
+            sha256: a9a89071b178964502b43686474cbcdb6b323035797f5afb3c222ab1e5e7d243
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1262060951
+            sha256: 671d8dfa6418930dd2d75e3a7c5281d682d9fa46fb9c060b3a2e0a282464341e
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: 50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2
+          - path: "tokenizer_config.json"
+            size: 138
+            sha256: 3160c256a4d10e1fc5133a2d318e63406cc382b957563198931c8a90f9b9242d
+          - path: "vocab.json"
+            size: 280
+            sha256: 0446ba5bf34fa6b447bed7ea2b5f4a8c749f732b54215ace7bfabf5dd017f97c
+
+  - id: wav2vec2-large-voxrex-swedish
+    label: wav2vec2 aligner sv (KBLab/wav2vec2-large-voxrex-swedish)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: KBLab
+    languages: ["sv"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: CC0-1.0
+      attribution: "KBLab/wav2vec2-large-voxrex-swedish on the Hugging Face Hub (CC0-1.0)."
+      terms_url: https://huggingface.co/KBLab/wav2vec2-large-voxrex-swedish
+    artifacts:
+      - source: huggingface
+        repo: KBLab/wav2vec2-large-voxrex-swedish
+        revision: ca70e31c06a2617bf7fe3b4fb5d387d2b19b2983
+        files:
+          - path: "config.json"
+            size: 1757
+            sha256: a3442c57602ff6fbc003444eaea6d7592473c9c4216ed3b66538cf2610a5cb69
+          - path: "model.safetensors"
+            size: 1261996032
+            sha256: d09f24c48fdb07865246e3cf06fc47c881ce911f02a6983bce70595ba417e02b
+          - path: "preprocessor_config.json"
+            size: 212
+            sha256: a2254a5b58f72cd4de3632f8eee64f3f098b7c1402128d2f419e7d00ae13e335
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "tokenizer_config.json"
+            size: 211
+            sha256: 52eca319954e2c9a429c5e5c15604d30d2917210e641f084045a83f9ff18098f
+          - path: "vocab.json"
+            size: 421
+            sha256: 1d1b27eb4ed992f4560d4bccbb95e353f6a8a057faca71241dc7a863bc2cebb3
+
+  - id: wav2vec2-large-xlsr-53-telugu
+    label: wav2vec2 aligner te (anuragshas/wav2vec2-large-xlsr-53-telugu)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: anuragshas
+    languages: ["te"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "anuragshas/wav2vec2-large-xlsr-53-telugu on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/anuragshas/wav2vec2-large-xlsr-53-telugu
+    artifacts:
+      - source: huggingface
+        repo: anuragshas/wav2vec2-large-xlsr-53-telugu
+        revision: 102b87629072c9e8562f43a1864fb3ede8df11fa
+        files:
+          - path: "config.json"
+            size: 1563
+            sha256: 471e9049c6b8bcd4adc871ecf487ddc3099b656752619f06925230f35526bb3a
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1262204439
+            sha256: 78dfdcf81d5d1cbb1430b0a283bacebe721b5f1b50b6fdfe58e635f31b4c2526
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: 50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2
+          - path: "tokenizer_config.json"
+            size: 138
+            sha256: 3160c256a4d10e1fc5133a2d318e63406cc382b957563198931c8a90f9b9242d
+          - path: "vocab.json"
+            size: 718
+            sha256: e2431a43c4ee005bc2c9d09ed22999bf664bf19657065d014fc5b8d548b80cba
+
+  - id: wav2vec2-large-xlsr-53-th
+    label: wav2vec2 aligner th (airesearch/wav2vec2-large-xlsr-53-th)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: airesearch
+    languages: ["th"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: CC-BY-SA-4.0
+      attribution: "airesearch/wav2vec2-large-xlsr-53-th on the Hugging Face Hub (CC-BY-SA-4.0)."
+      terms_url: https://huggingface.co/airesearch/wav2vec2-large-xlsr-53-th
+    artifacts:
+      - source: huggingface
+        repo: airesearch/wav2vec2-large-xlsr-53-th
+        revision: 3155938c549b23eee16b1d4b55dcb161b7fe4bcf
+        files:
+          - path: "config.json"
+            size: 1837
+            sha256: a02e17b3052326e31a7519114b2ec969d7412559921191dcce9f304aef09c330
+          - path: "preprocessor_config.json"
+            size: 215
+            sha256: 8cdfd65ff4115423185a1512bdae100e2e0cd744f5b322417429944aaafd0827
+          - path: "pytorch_model.bin"
+            size: 1262210673
+            sha256: 54824f24eb41e1b095bcc1d1b735da40b344ed24e484abccfd0795d0036418b8
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: 50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2
+          - path: "tokenizer_config.json"
+            size: 181
+            sha256: 573f3d46704a5482552885e2ca828fdcb2df1fbe90059a4d18ac2ee15820ca31
+          - path: "vocab.json"
+            size: 762
+            sha256: 34cb13014de24604e4fa30aa54424d1e0f9a380290e968f1279fe8e1fb67e9f6
+
+  - id: filipino-wav2vec2-l-xls-r-300m-official
+    label: wav2vec2 aligner tl (Khalsuu/filipino-wav2vec2-l-xls-r-300m-official)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: Khalsuu
+    languages: ["tl"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "Khalsuu/filipino-wav2vec2-l-xls-r-300m-official on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/Khalsuu/filipino-wav2vec2-l-xls-r-300m-official
+    artifacts:
+      - source: huggingface
+        repo: Khalsuu/filipino-wav2vec2-l-xls-r-300m-official
+        revision: 06e33a5630c543cffb68a011fef6eea64dcc09d8
+        files:
+          - path: "added_tokens.json"
+            size: 23
+            sha256: a078eb364da8305a28070ed844edf5792449ef165d67ffdad3c128ec6a7fa422
+          - path: "config.json"
+            size: 1658
+            sha256: 0179a33df891ac756a5f7924e8d5085a4a35d5ef3e6c950e47a6edb907f58e1f
+          - path: "preprocessor_config.json"
+            size: 240
+            sha256: 19200eba2d23408cf9b92a6f0b765cd78593ac276c7a49678921367d02a9019c
+          - path: "pytorch_model.bin"
+            size: 1262050737
+            sha256: 20d9bde03634fa29feec409abc66ba0df3e3b4450f5bbba202c49c65cabe030c
+          - path: "special_tokens_map.json"
+            size: 309
+            sha256: fe9499f3f127cf340419ded12d4175b3a28a58c99c949bf3f8343a6f6b9fa872
+          - path: "tokenizer_config.json"
+            size: 260
+            sha256: c327ab50fbefdaf6bdab7ed27270d27dc92e18f8e922e836a2a516b90a2d8078
+          - path: "vocab.json"
+            size: 259
+            sha256: a935095e5968d3e329ff178c249515d06780ff76e2067a2434617106bd756330
+
+  - id: wav2vec2-xls-r-300m-cv7-turkish
+    label: wav2vec2 aligner tr (mpoyraz/wav2vec2-xls-r-300m-cv7-turkish)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: mpoyraz
+    languages: ["tr"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: CC-BY-4.0
+      attribution: "mpoyraz/wav2vec2-xls-r-300m-cv7-turkish on the Hugging Face Hub (CC-BY-4.0)."
+      terms_url: https://huggingface.co/mpoyraz/wav2vec2-xls-r-300m-cv7-turkish
+    artifacts:
+      - source: huggingface
+        repo: mpoyraz/wav2vec2-xls-r-300m-cv7-turkish
+        revision: 708639f50559d7970f462e13ec64d3f059ca89f6
+        files:
+          - path: "alphabet.json"
+            size: 232
+            sha256: b4b9065960dfd3fee7ce66e32b230a13a937df3871fdbfe6b4ff22aa1bfb5a07
+          - path: "config.json"
+            size: 2035
+            sha256: 8c8c02e416aaca6f258fd270eec4d646e8ad60a7a2bc6516f37cef9f21589df5
+          - path: "preprocessor_config.json"
+            size: 260
+            sha256: 94c00f2bccbdbf4891a1ed8be371e59debaedd03d64f5e8313cedfa4c60da22b
+          - path: "pytorch_model.bin"
+            size: 1262079473
+            sha256: 008d69c82bf45c82ec5485e550abc86ddabefe75080f22e1ebfdc1699889d82e
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: 50eb73d51191696209d30d42d6ede50e57e7a542ca1db12df714b2c0aa3da8e2
+          - path: "tokenizer_config.json"
+            size: 181
+            sha256: 573f3d46704a5482552885e2ca828fdcb2df1fbe90059a4d18ac2ee15820ca31
+          - path: "vocab.json"
+            size: 351
+            sha256: 6641ad4761f75bbba7ca2591b1eaef57d1ab444762bf6a51f2ddbd70bfe3ee2f
+
+  - id: wav2vec2-xls-r-300m-uk-with-small-lm
+    label: wav2vec2 aligner uk (Yehor/wav2vec2-xls-r-300m-uk-with-small-lm)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: Yehor
+    languages: ["uk"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "Yehor/wav2vec2-xls-r-300m-uk-with-small-lm on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/Yehor/wav2vec2-xls-r-300m-uk-with-small-lm
+    artifacts:
+      - source: huggingface
+        repo: Yehor/wav2vec2-xls-r-300m-uk-with-small-lm
+        revision: e3ced4def0d70be3aab0f2db598a59961fe9ab3b
+        files:
+          - path: "added_tokens.json"
+            size: 30
+            sha256: 0b6cfb85e4e0b3da8f3ab5940a02c7ff7aceb7c844ebc3ed64520d4655446aec
+          - path: "alphabet.json"
+            size: 403
+            sha256: faa5d9f251e3e366e6b749c6502eb15247ff3b8bf6dbe66c9268e6d04b9eed4b
+          - path: "config.json"
+            size: 2063
+            sha256: 18cfcf1ecfeda0f499a3ef0866943d8e8f274219736bed4a51c57c2d0658d5b9
+          - path: "model.safetensors"
+            size: 1261971432
+            sha256: e8d3ea3825853c6016539d474878fc281cf0bbb2fa9209f34f403b91e2eb0fe9
+          - path: "preprocessor_config.json"
+            size: 262
+            sha256: 2c594304e9d9832162bedd5345051df29e8daf458a845cbed58c6ede23ceeae3
+          - path: "special_tokens_map.json"
+            size: 406
+            sha256: b51414c824f9a5aef78bebd44a22564f5e98c67ab06a6cdb25a07a247febf03f
+          - path: "tokenizer_config.json"
+            size: 337
+            sha256: d57dc2850ae95c6cf4c274c411a7651f912b00e6b467d716b826e2ee03b64e56
+          - path: "vocab.json"
+            size: 452
+            sha256: cbd3c988a282c33e41d2cdee5071733de78a0eba61d0314f23a0940a8618ad6c
+
+  - id: wav2vec2-large-xls-r-300m-urdu
+    label: wav2vec2 aligner ur (kingabzpro/wav2vec2-large-xls-r-300m-Urdu)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: kingabzpro
+    languages: ["ur"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "kingabzpro/wav2vec2-large-xls-r-300m-Urdu on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/kingabzpro/wav2vec2-large-xls-r-300m-Urdu
+    artifacts:
+      - source: huggingface
+        repo: kingabzpro/wav2vec2-large-xls-r-300m-Urdu
+        revision: 18a6595fc0cc4d9c63fc8d0407b5596f09c49edb
+        files:
+          - path: "added_tokens.json"
+            size: 23
+            sha256: d0b03b59c1165ace02a3d77a2d9123064b9f2b311d121327b71ae5b920c05aab
+          - path: "alphabet.json"
+            size: 583
+            sha256: 1173a729d59c8e90db72b1e800d6ef1a383b6b3c8602b9c9f2b423ed1725abd6
+          - path: "attrs.json"
+            size: 78
+            sha256: f5ffd02e1ceef6517476e72ebe7997ddef7e92d27cb5a23d6695d64c4317d6ad
+          - path: "config.json"
+            size: 2063
+            sha256: fa0fc7d0d227999b107bd94e6493cbf974e1162644c9bff5c0a187cb078b9a4f
+          - path: "model.safetensors"
+            size: 1262041132
+            sha256: 9281f8afcaaff6f9774595749c225cf30ab5a7377644eed35079e46c6d770cfd
+          - path: "preprocessor_config.json"
+            size: 262
+            sha256: 2c594304e9d9832162bedd5345051df29e8daf458a845cbed58c6ede23ceeae3
+          - path: "special_tokens_map.json"
+            size: 502
+            sha256: a8d4108744f9b30c57365da221c760137c262a6ddfa4a71a9a68a561d7b842ee
+          - path: "tokenizer_config.json"
+            size: 345
+            sha256: 483c7cc5f2c7af7d3e70fdc8b4f7a457c71d8dc10e0609d9b454a5261764e6ee
+          - path: "vocab.json"
+            size: 545
+            sha256: 499859ef03821002ac7c2ed73c8dd3705709a82cd2070b0426e1663c0c2f7350
+
+  - id: wav2vec2-base-vi-vlsp2020
+    label: wav2vec2 aligner vi (nguyenvulebinh/wav2vec2-base-vi-vlsp2020)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: nguyenvulebinh
+    languages: ["vi"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+    licence:
+      weights: CC-BY-NC-4.0
+      attribution: "nguyenvulebinh/wav2vec2-base-vi-vlsp2020 on the Hugging Face Hub (CC-BY-NC-4.0)."
+      terms_url: https://huggingface.co/nguyenvulebinh/wav2vec2-base-vi-vlsp2020
+    artifacts:
+      - source: huggingface
+        repo: nguyenvulebinh/wav2vec2-base-vi-vlsp2020
+        revision: 50a30dadb3ec98a0d4cdb1eb1ea315aff538f7c2
+        files:
+          - path: "added_tokens.json"
+            size: 30
+            sha256: 2a414043a349f4e700923daad59bf62a4a760bce33863d8fe5057e25a4f0ad2d
+          - path: "alphabet.json"
+            size: 863
+            sha256: d525851a0539796120f0606e882d0341a9455aa980bd487df443f11380e3ca2d
+          - path: "config.json"
+            size: 2070
+            sha256: 7ad1f5a8de0c54c9df0510db80779a13a306b36307197f06c80bb08423b2d00d
+          - path: "preprocessor_config.json"
+            size: 263
+            sha256: 0fe637f769a755763e83127effe7034a1bfb51620361893f265f3f86fd930839
+          - path: "pytorch_model.bin"
+            size: 384987309
+            sha256: 0e85ff35346e235b16fbe3821091323c377113828e8fdffd1c151c928035530b
+          - path: "special_tokens_map.json"
+            size: 2590
+            sha256: 3bc2262731c0b1e7daa3025ce4f2879c0932183d1d02e6ec196907989f29d1e7
+          - path: "tokenizer_config.json"
+            size: 396
+            sha256: a3a663074285787f0e8940c1e528c05ac612324507815a4c0a1b524e078c1e55
+          - path: "vocab.json"
+            size: 1169
+            sha256: 4339e2cb5c97554f089fe317120e794efce3f7626ad205fb496d34bddd2c6ae7
+
+  - id: wav2vec2-large-xlsr-53-chinese-zh-cn
+    label: wav2vec2 aligner zh (jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn)
+    kind: aligner
+    adapter: wav2vec2-align
+    vendor: jonatasgrosman
+    languages: ["zh"]
+    capabilities: *aligner-capabilities
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+    licence:
+      weights: Apache-2.0
+      attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn on the Hugging Face Hub (Apache-2.0)."
+      terms_url: https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn
+    artifacts:
+      - source: huggingface
+        repo: jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn
+        revision: 99ccb2737be22b8bb50dcfcc39ad4d567fb90cfd
+        files:
+          - path: "config.json"
+            size: 1567
+            sha256: 9af98614e322a5300c75605227d93c98af0c8f78754aba1dfc279166688afddd
+          - path: "preprocessor_config.json"
+            size: 158
+            sha256: c403ce09975b90dff0dd8302c42d422e9de1f166cd7772df23490069893cb0cf
+          - path: "pytorch_model.bin"
+            size: 1276296151
+            sha256: de031fd4b29e0c0667e5346450fadfe1326c89936b888b59c4ede608db763ee4
+          - path: "special_tokens_map.json"
+            size: 85
+            sha256: bb7068de1150661a10b55f9e4b12a0e77af8bf91f5e45e1b58afaf1d0e17f675
+          - path: "vocab.json"
+            size: 44357
+            sha256: 33fea3444869c2cd2433f59da079b04ce91515f946d21fe1b0ff3825398bcec7

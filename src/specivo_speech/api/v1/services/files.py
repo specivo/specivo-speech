@@ -1,0 +1,248 @@
+"""Files: upload, read, list, download, delete."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import Request
+from pydantic import TypeAdapter
+from sqlalchemy import Connection
+
+from specivo_speech.api.blobs import blob_io
+from specivo_speech.api.blobs import chunks as blob_chunks
+from specivo_speech.api.v1 import paging
+from specivo_speech.api.v1.errors import ApiError, ErrorCode, not_found, retry_later
+from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
+from specivo_speech.api.v1.render import file_resource
+from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel
+from specivo_speech.api.v1.schemas.files import FileList, FileListQuery, FileName, FileResource, FileStatus
+from specivo_speech.api.v1.services import forms
+from specivo_speech.api.v1.services.creates import (
+    FILE,
+    Answer,
+    StoredUpload,
+    create_from_upload,
+    discard_upload,
+    file_location,
+    store_upload,
+    upload_body_limit,
+)
+from specivo_speech.blob.base import BlobStore, TenantBlobs
+from specivo_speech.core.settings import Settings
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.engine import abegin
+from specivo_speech.store.repos import files, jobs
+from specivo_speech.store.repos.idempotency import Created
+from specivo_speech.store.rows import FileRow
+
+log = logging.getLogger("api.files")
+
+OPERATION = "files.create"
+UPLOAD_PARTS = ("filename", "client_ref", "metadata")
+METADATA = TypeAdapter(Metadata)
+# How long a presigned download URL is valid.
+PRESIGN_SECS = 900
+
+
+class UploadFields(RequestModel):
+    filename: FileName | None = None
+    client_ref: ClientRef | None = None
+    metadata: str | None = None
+
+
+@dataclass(frozen=True)
+class FileFields:
+    filename: str | None
+    client_ref: str | None
+    metadata: dict[str, Any] | None
+
+    def fingerprint(self, size: int, sha256: str) -> str:
+        return fingerprint(OPERATION, {**self.__dict__, "bytes": size, "sha256": sha256})
+
+
+def file_fields(texts: dict[str, str]) -> FileFields:
+    fields = forms.form_fields(UploadFields, texts)
+    return FileFields(fields.filename, fields.client_ref, forms.json_part(fields.metadata, METADATA, "metadata"))
+
+
+# -- create ------------------------------------------------------------------------
+
+
+@dataclass
+class _Create:
+    request: Request
+    settings: Settings
+    blobs: TenantBlobs
+    idem: IdempotentCreate
+    reader: forms.FormReader
+
+    @property
+    def tenant(self) -> TenantContext:
+        return self.blobs.tenant
+
+    async def fingerprint_body(self) -> str:
+        upload = await self.reader.read()
+        fields = file_fields(upload.texts)
+        size, sha256 = await blob_io(forms.content_digest, upload.file)
+        return fields.fingerprint(size, sha256)
+
+    async def create(self) -> Answer:
+        upload = await self.reader.read()
+        fields = file_fields(upload.texts)
+        stored = await store_upload(self.blobs, upload.file, self.settings.max_upload_bytes)
+        request_hash = fields.fingerprint(stored.size, stored.sha256)
+        tenant = self.blobs.tenant
+        try:
+            async with abegin(tenant) as conn:
+                row = await conn.run_sync(self._insert, tenant, stored, fields, request_hash)
+        except BaseException as exc:
+            await discard_upload(self.blobs, stored, exc)
+            raise
+        return Answer(201, file_resource(row), file_location(row.id))
+
+    def _insert(
+        self, conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, request_hash: str
+    ) -> FileRow:
+        row = files.create(conn, tenant, new_file(stored, fields))
+        self.idem.complete(conn, Created(FILE, row.id, 201, request_hash))
+        return row
+
+
+def new_file(stored: StoredUpload, fields: FileFields) -> files.NewFile:
+    return files.NewFile(
+        id=stored.file_id,
+        blob_key=stored.key,
+        size=stored.size,
+        sha256=stored.sha256,
+        filename=fields.filename,
+        client_ref=fields.client_ref,
+        metadata=fields.metadata,
+    )
+
+
+async def create(
+    request: Request, tenant: TenantContext, settings: Settings, store: BlobStore, key: str | None
+) -> Answer:
+    idem = IdempotentCreate(tenant, OPERATION, key, settings)
+    await idem.precheck()
+    if forms.media_type(request) != forms.MULTIPART:
+        raise forms.unsupported({forms.MULTIPART})
+    reader = forms.FormReader(request, UPLOAD_PARTS, upload_body_limit(settings))
+    return await create_from_upload(idem, _Create(request, settings, store.for_tenant(tenant), idem, reader))
+
+
+# -- read --------------------------------------------------------------------------
+
+
+async def get(tenant: TenantContext, file_id: uuid.UUID) -> FileResource:
+    async with abegin(tenant) as conn:
+        row = await conn.run_sync(files.get, tenant, file_id)
+    if row is None:
+        raise not_found("file")
+    return file_resource(row)
+
+
+def _matches(query: FileListQuery) -> Callable[[files.ScannedFile], bool]:
+    def matches(row: files.ScannedFile) -> bool:
+        if query.role is not None and row.role != query.role:
+            return False
+        if query.status is not None:
+            return row.status == query.status
+        return row.status != FileStatus.DELETED
+
+    return matches
+
+
+async def list_files(tenant: TenantContext, query: FileListQuery, settings: Settings) -> FileList:
+    filters = paging.digest(query.model_dump(mode="json", exclude={"limit", "cursor"}))
+    before = paging.decode_id(query.cursor, filters)
+    # Without role or status the default (everything but deleted) still needs a filter.
+    budget = max(query.limit + 1, settings.list_scan_budget)
+    async with abegin(tenant) as conn:
+        scanned = await conn.run_sync(files.scan, tenant, before=before, client_ref=query.client_ref, budget=budget)
+        page = paging.select_page(scanned, limit=query.limit, read=budget, matches=_matches(query), key=lambda r: r.id)
+        rows = await conn.run_sync(files.get_many, tenant, [r.id for r in page.rows])
+    cursor = paging.encode(page.next_position, filters) if page.next_position else None
+    return FileList(data=[file_resource(r) for r in rows], next_cursor=cursor)
+
+
+# -- content -----------------------------------------------------------------------
+
+
+def readable(row: FileRow | None) -> FileRow:
+    """The file, when its content can be read (downloaded or transcribed); else 404 or 409."""
+    if row is None:
+        raise not_found("file")
+    if row.status == FileStatus.PENDING:
+        raise retry_later(409, ErrorCode.FILE_NOT_READY, "The file is still being received.")
+    if row.status == FileStatus.FAILED:
+        raise ApiError(409, ErrorCode.FILE_FAILED, "The file could not be stored or read.")
+    if row.status == FileStatus.DELETED or not row.blob_key:
+        raise ApiError(409, ErrorCode.FILE_DELETED, "The file's content was deleted.")
+    return row
+
+
+@dataclass(frozen=True)
+class Content:
+    """The content to send: a presigned URL to redirect to, or a stream."""
+
+    file: FileRow
+    redirect_to: str | None = None
+    chunks: AsyncIterator[bytes] | None = None
+
+
+async def content(tenant: TenantContext, file_id: uuid.UUID, store: BlobStore, redirect: bool) -> Content:
+    async with abegin(tenant) as conn:
+        row = readable(await conn.run_sync(files.get, tenant, file_id))
+    blobs = store.for_tenant(tenant)
+    key = row.blob_key or ""
+    if redirect:
+        url = await blob_io(blobs.presign_get, key, PRESIGN_SECS, str(row.id))
+        if url is not None:
+            return Content(row, redirect_to=url)
+    return Content(row, chunks=_stream(blobs, key))
+
+
+async def _stream(blobs: TenantBlobs, key: str) -> AsyncIterator[bytes]:
+    """The blob's bytes, opened only when the response starts sending (a response that is
+    never sent leaves nothing open)."""
+    stream = await blob_io(blobs.open, key)
+    async for chunk in blob_chunks(stream):
+        yield chunk
+
+
+# -- delete ------------------------------------------------------------------------
+
+
+def _delete(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> list[str]:
+    """Mark the file and its copies of the same audio (the recognition audio) deleted;
+    the blob keys to remove."""
+    # FOR UPDATE: waits for a job being created from the file (it holds FOR SHARE), so the
+    # job check below sees that job.
+    row = files.get(conn, tenant, file_id, lock="update")
+    if row is None:
+        raise not_found("file")
+    if row.status == FileStatus.DELETED:
+        return []
+    files.derived_copies(conn, tenant, file_id, lock="update")  # a job being created from a copy
+    if jobs.reads_file(conn, tenant, file_id):
+        raise ApiError(409, ErrorCode.FILE_IN_USE, "A queued or running job reads this file; cancel it first.")
+    files.mark_deleted(conn, tenant, file_id)
+    copies = files.delete_copies(conn, tenant, file_id)
+    return [key for key in (row.blob_key, *copies) if key]
+
+
+async def delete(tenant: TenantContext, file_id: uuid.UUID, store: BlobStore) -> None:
+    async with abegin(tenant) as conn:
+        keys = await conn.run_sync(_delete, tenant, file_id)
+    blobs = store.for_tenant(tenant)
+    for key in keys:
+        try:
+            await blob_io(blobs.delete, key)
+        except Exception as exc:
+            # The row says deleted already; a blob left behind is an orphan for the sweep.
+            log.warning("Could not remove the content of file %s: %s", file_id, str(exc).strip()[:200])

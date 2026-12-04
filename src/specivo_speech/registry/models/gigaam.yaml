@@ -1,0 +1,44 @@
+# The built-in model catalogue (see registry/catalogue.py). Pins: a hub commit or a URL,
+# every file with its size and sha256, checked by `specivo-speech models install`.
+# Licences: `licence.weights` is the SPDX id of the weights' licence (null: not stated).
+# `licence.use` (commercial, non_commercial, unknown) is derived from it: MIT, Apache-2.0,
+# BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
+# other id is unknown. Shipped entries never set `use`; an overlay may. `models install`
+# installs non_commercial and unknown models only with `--accept-licence <id>`.
+
+models:
+  - id: gigaam-v4-ctc
+    label: GigaAM v4 CTC (Russian)
+    kind: recognizer
+    adapter: gigaam
+    vendor: Salute Developers
+    languages: ["ru"]
+    tier: balanced
+    capabilities:
+      word_timings: native
+      punctuation: true
+      raw_text: true
+      language_detection: false
+      max_chunk_ms: 25000
+      recognize: true
+      streaming: none
+    devices:
+      - {device: cuda, compute_types: [float32], memory_mb: 2000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1900, measured: true}
+    # MIT: the publisher's GitHub repository, whose README names this CDN checkpoint
+    # (v4_ctc), is MIT since 2024-12; its hub card for GigaAM-v4 (another file format)
+    # also states MIT.
+    licence:
+      code: MIT
+      weights: MIT
+      attribution: "GigaAM v4 by Salute Developers (MIT)."
+      terms_url: https://github.com/salute-developers/GigaAM/blob/main/LICENSE
+    options:
+      checkpoint: v4_ctc
+    artifacts:
+      - source: url
+        files:
+          - path: "v4_ctc.ckpt"
+            size: 472398109
+            sha256: ba841f31bfbaaadb0bf6501549e6875d5881b77285ba68e1479b381e74d32ba3
+            url: "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v4_ctc.ckpt"

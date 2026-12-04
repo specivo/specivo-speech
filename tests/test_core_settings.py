@@ -1,0 +1,519 @@
+"""core.settings: names, defaults, empty values, flags and the database password rule."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from specivo_speech.core.settings import (
+    BlobSettings,
+    ConfigurationError,
+    DaemonSettings,
+    DatabaseSettings,
+    EngineSettings,
+    MediaSettings,
+    ProxySettings,
+    QueueSettings,
+    RealtimeSettings,
+    Settings,
+    get_realtime_settings,
+    get_settings,
+)
+
+_ALL_CLASSES = (
+    DatabaseSettings,
+    BlobSettings,
+    ProxySettings,
+    Settings,
+    RealtimeSettings,
+    EngineSettings,
+    QueueSettings,
+    MediaSettings,
+    DaemonSettings,
+)
+
+_DAEMON_VARS = (
+    "DEVICE",
+    "COMPUTE_TYPE",
+    "DIARIZE_DEVICE",
+    "MODEL_IDLE_UNLOAD_SECS",
+    "MODELS_READ_ONLY",
+    "MODELS_OVERLAY_DIR",
+    "ROUTING_RULES",
+    "MIGRATE_ON_START",
+    "WORKER_POOLS",
+    "JOB_LEASE_SECS",
+    "JOB_HEARTBEAT_SECS",
+    "JOB_SWEEP_SECS",
+    "MAX_LEASE_LOSSES",
+    "MAX_FILE_RETRIES",
+    "RETRY_BACKOFF_SECS",
+    "RETRY_BACKOFF_MAX_SECS",
+    "RETRY_BACKOFF_JITTER",
+    "WORKER_SHUTDOWN_GRACE_SECS",
+    "QUEUE_LISTEN",
+    "QUEUE_POLL_SECS",
+    "HF_TOKEN",
+    "WHISPER_THREADS",
+    "TORCH_NUM_THREADS",
+    "GIGAAM_BATCH_SIZE",
+)
+
+_DIR_VARS = (
+    "BLOB_STORE",
+    "BLOB_LOCAL_DIR",
+    "SCRATCH_DIR",
+    "S3_BUCKET",
+    "S3_ENDPOINT_URL",
+    "S3_REGION",
+    "S3_ADDRESSING_STYLE",
+    "S3_ACCESS_KEY_ID",
+    "S3_SECRET_ACCESS_KEY",
+    "S3_KEY_PREFIX",
+    "S3_PART_SIZE_MB",
+    "S3_CA_BUNDLE",
+    "BLOB_SWEEP_SECS",
+    "BLOB_ORPHAN_GRACE_SECS",
+    "BLOB_SWEEP_BATCH",
+    "BLOB_SWEEP_MAX_SECS",
+    "MAX_CONCURRENT_UPLOADS",
+    "BLOB_IO_THREADS",
+    "UPLOADS_DIR",
+    "TRANSCRIPTS_DIR",
+)
+_PROXY_VARS = ("ROOT_PATH", "PROXY_HEADERS", "FORWARDED_ALLOW_IPS")
+
+
+@pytest.fixture
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
+    """No settings variables from the test run or the developer's shell; fresh caches."""
+    for name in (*_DAEMON_VARS, "ENVIRONMENT", "HOST", "PORT", "MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("REALTIME_HOST", "REALTIME_PORT", "REALTIME_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB", "POSTGRES_HOST", "POSTGRES_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    for name in (*_DIR_VARS, *_PROXY_VARS):
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    get_realtime_settings.cache_clear()
+    yield monkeypatch
+    get_settings.cache_clear()
+    get_realtime_settings.cache_clear()
+
+
+# --- defaults ------------------------------------------------------------------
+
+
+def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
+    s = DaemonSettings()
+    assert (s.device, s.compute_type, s.diarize_device) == ("cuda", "float16", None)
+    assert s.models_read_only is True, "workers only read MODELS_DIR"
+    assert s.models_overlay_dir is None
+    assert s.model_idle_unload_secs == 0.0
+    assert s.migrate_on_start is True
+    assert (s.pools(), s.job_lease_secs, s.job_heartbeat_secs, s.job_sweep_secs) == (("inference", "media"), 90, 30, 15)
+    assert (s.max_lease_losses, s.max_file_retries) == (3, 2)
+    assert (s.retry_backoff_secs, s.retry_backoff_max_secs, s.retry_backoff_jitter) == (60, 1800, 0.2)
+    assert (s.worker_shutdown_grace_secs, s.queue_listen, s.queue_poll_secs) == (30, True, 5)
+    assert (s.hf_token, s.whisper_threads, s.torch_num_threads, s.gigaam_batch_size) == (None, 8, None, None)
+    assert s.environment == "production"
+    assert s.postgres_password.get_secret_value() == ""
+
+
+@pytest.mark.parametrize("variable", ["API_KEY", "WEB_UI_ENABLED", "MACHINE_CONTROL_ENABLED", "SAMPLES_DIR"])
+def test_removed_settings_are_not_read(clean_env: pytest.MonkeyPatch, variable: str) -> None:
+    clean_env.setenv(variable, "1")
+    for cls in _ALL_CLASSES:
+        assert variable not in {f.alias for f in cls.model_fields.values()}
+        assert not any(variable.lower() == name for name in cls.model_fields)
+
+
+# --- names -----------------------------------------------------------------------
+
+
+def test_settings_are_found_by_variable_name_only(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("HOST", "192.0.2.10")
+    clean_env.setenv("PORT", "9999")
+    clean_env.setenv("MODEL", "whisper-large-v3")
+    s = RealtimeSettings()
+    assert (s.host, s.port, s.model) == ("0.0.0.0", 8000, "gigaam-v4-ctc")
+
+    clean_env.setenv("REALTIME_HOST", "127.0.0.1")
+    clean_env.setenv("REALTIME_PORT", "8100")
+    clean_env.setenv("REALTIME_MODEL", "whisper-large-v3")
+    s = RealtimeSettings()
+    assert (s.host, s.port, s.model) == ("127.0.0.1", 8100, "whisper-large-v3")
+
+
+def test_field_names_are_not_accepted_as_arguments(clean_env: pytest.MonkeyPatch) -> None:
+    assert RealtimeSettings(port=9999).port == 8000
+    assert RealtimeSettings(REALTIME_PORT=9999).port == 9999
+
+
+# --- empty values ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cls", "variable", "attribute", "default"),
+    [
+        (DatabaseSettings, "POSTGRES_PORT", "postgres_port", 5432),
+        (DatabaseSettings, "POSTGRES_USER", "postgres_user", "transcribe"),
+        (Settings, "MAX_UPLOAD_BYTES", "max_upload_bytes", 2 * 1024**3),
+        (RealtimeSettings, "REALTIME_PORT", "port", 8000),
+        (RealtimeSettings, "RECOGNIZE_MAX_SECONDS", "max_seconds", 45.0),
+        (EngineSettings, "TORCH_NUM_THREADS", "torch_num_threads", None),
+        (EngineSettings, "WHISPER_THREADS", "whisper_threads", 8),
+        (DaemonSettings, "MODELS_READ_ONLY", "models_read_only", True),
+        (DaemonSettings, "JOB_LEASE_SECS", "job_lease_secs", 90),
+    ],
+)
+def test_an_empty_variable_counts_as_unset(clean_env, cls, variable, attribute, default) -> None:
+    clean_env.setenv(variable, "")
+    assert getattr(cls(), attribute) == default
+
+
+def test_every_class_ignores_empty_variables() -> None:
+    assert all(cls.model_config.get("env_ignore_empty") is True for cls in _ALL_CLASSES)
+
+
+# --- flags -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0", False),
+        ("false", False),
+        ("FALSE", False),
+        ("no", False),
+        ("off", False),
+        (" Off ", False),
+        ("1", True),
+        ("true", True),
+        ("yes", True),
+        ("on", True),
+        ("anything", True),
+    ],
+)
+def test_daemon_flags_are_true_unless_0_false_no_off(clean_env, raw: str, expected: bool) -> None:
+    clean_env.setenv("MODELS_READ_ONLY", raw)
+    clean_env.setenv("MIGRATE_ON_START", raw)
+    s = DaemonSettings()
+    assert (s.models_read_only, s.migrate_on_start) == (expected, expected)
+
+
+def test_routing_rules_are_yaml(clean_env) -> None:
+    clean_env.setenv("ROUTING_RULES", "[{language: th, tier: accurate, use: whisper-th-large-v3-combined}, {use: x}]")
+    rules = Settings().routing_rules
+    assert rules[0].language == ("th",) and rules[0].tier == "accurate"
+    assert rules[0].use == "whisper-th-large-v3-combined"
+    assert (rules[1].language, rules[1].tier) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "raw", ["{use: x}", "[{language: th}]", "[{use: x, speakers: 2}]", "[{use: x, tier: best}]", "[unclosed"]
+)
+def test_invalid_routing_rules_are_refused(clean_env, raw: str) -> None:
+    clean_env.setenv("ROUTING_RULES", raw)
+    with pytest.raises(ValueError):
+        Settings()
+
+
+# --- database password rule --------------------------------------------------------
+
+
+@pytest.mark.parametrize("password", [None, "", "devpassword"])
+@pytest.mark.parametrize("cls", [DatabaseSettings, Settings, DaemonSettings])
+def test_outside_development_a_real_password_is_required(clean_env, cls, password: str | None) -> None:
+    clean_env.setenv("ENVIRONMENT", "production")
+    if password is not None:
+        clean_env.setenv("POSTGRES_PASSWORD", password)
+    with pytest.raises(ConfigurationError, match="POSTGRES_PASSWORD"):
+        cls().require_database_password()
+
+
+def test_a_real_password_is_accepted(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("ENVIRONMENT", "production")
+    clean_env.setenv("POSTGRES_PASSWORD", "a-real-secret")
+    DatabaseSettings().require_database_password()
+
+
+@pytest.mark.parametrize("password", [None, "devpassword"])
+def test_development_accepts_the_development_password(clean_env, password: str | None) -> None:
+    clean_env.setenv("ENVIRONMENT", "development")
+    if password is not None:
+        clean_env.setenv("POSTGRES_PASSWORD", password)
+    DatabaseSettings().require_database_password()
+
+
+def test_daemon_main_refuses_to_start_without_a_password(clean_env: pytest.MonkeyPatch) -> None:
+    from specivo_speech.workers import daemon_main
+
+    clean_env.setenv("ENVIRONMENT", "production")
+    with pytest.raises(ConfigurationError, match="POSTGRES_PASSWORD"):
+        daemon_main.main()
+
+
+@pytest.mark.parametrize("argv", [["migrate"], ["migrate", "--status"], ["keys", "list"], ["realtime"]])
+def test_commands_refuse_to_start_without_a_password(clean_env, capsys, argv: list[str]) -> None:
+    from specivo_speech.cli.main import main
+
+    clean_env.setenv("ENVIRONMENT", "production")
+    assert main(argv) == 2
+    assert "POSTGRES_PASSWORD" in capsys.readouterr().err
+
+
+def test_api_command_refuses_to_start_without_a_password(clean_env, capsys, monkeypatch) -> None:
+    import uvicorn
+
+    from specivo_speech.cli.main import main
+
+    started: list[str] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: started.append("run"))
+    clean_env.setenv("ENVIRONMENT", "production")
+    assert main(["api"]) == 2
+    assert started == []
+    assert "POSTGRES_PASSWORD" in capsys.readouterr().err
+
+
+# --- .env ----------------------------------------------------------------------------
+
+
+def test_env_file_is_read_when_given(clean_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("POSTGRES_PASSWORD=from-file\nDEVICE=cpu\nJOB_LEASE_SECS=\nREALTIME_PORT=8200\n")
+    daemon = DaemonSettings(_env_file=env_file)
+    assert (daemon.postgres_password.get_secret_value(), daemon.device, daemon.job_lease_secs) == (
+        "from-file",
+        "cpu",
+        90,
+    )
+    assert RealtimeSettings(_env_file=env_file).port == 8200
+
+
+def test_environment_variables_win_over_the_env_file(clean_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("DEVICE=cpu\n")
+    clean_env.setenv("DEVICE", "cuda")
+    assert DaemonSettings(_env_file=env_file).device == "cuda"
+
+
+def test_tests_never_read_a_dotenv_in_the_working_directory(clean_env, tmp_path, monkeypatch) -> None:
+    (tmp_path / ".env").write_text("DEVICE=cpu\nMAX_UPLOAD_BYTES=1024\n")
+    monkeypatch.chdir(tmp_path)
+    assert DaemonSettings().device == "cuda"
+    assert Settings().max_upload_bytes == 2 * 1024**3
+
+
+# --- secrets ---------------------------------------------------------------------------
+
+# A password with every character that breaks a hand-built URL or libpq string.
+_AWKWARD_PASSWORD = "p ss@w/rd:50%x"
+_TOKEN = "hf_synthetic-token-for-tests"
+
+
+@pytest.mark.parametrize("cls", _ALL_CLASSES)
+def test_repr_and_str_never_show_a_secret(clean_env: pytest.MonkeyPatch, cls) -> None:
+    clean_env.setenv("POSTGRES_PASSWORD", _AWKWARD_PASSWORD)
+    clean_env.setenv("HF_TOKEN", _TOKEN)
+    settings = cls()
+    for shown in (repr(settings), str(settings)):
+        assert _AWKWARD_PASSWORD not in shown
+        assert _TOKEN not in shown
+        assert "postgresql" not in shown  # no connection string among the fields
+
+
+def test_secret_values_stay_readable(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("POSTGRES_PASSWORD", _AWKWARD_PASSWORD)
+    clean_env.setenv("HF_TOKEN", _TOKEN)
+    settings = DaemonSettings()
+    assert settings.postgres_password.get_secret_value() == _AWKWARD_PASSWORD
+    assert settings.hf_token_value() == _TOKEN
+
+
+def test_hf_token_unset_is_none(clean_env: pytest.MonkeyPatch) -> None:
+    assert EngineSettings().hf_token_value() is None
+
+
+@pytest.mark.parametrize("url", ["http://hub.example.test", "ftp://hub.example.test", "hub.example.test"])
+def test_the_hub_the_token_goes_to_is_https(clean_env: pytest.MonkeyPatch, url: str) -> None:
+    clean_env.setenv("HF_ENDPOINT", url)
+    with pytest.raises(ValidationError, match="an https URL"):
+        EngineSettings()
+
+
+def test_a_local_hub_mirror_may_be_http(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("HF_ENDPOINT", "http://localhost:8080/")
+    assert EngineSettings().hf_endpoint == "http://localhost:8080"
+
+
+# --- connection parameters ---------------------------------------------------------------
+
+
+def test_database_url_keeps_every_part_intact(clean_env: pytest.MonkeyPatch) -> None:
+    from sqlalchemy import make_url
+
+    clean_env.setenv("POSTGRES_PASSWORD", _AWKWARD_PASSWORD)
+    clean_env.setenv("POSTGRES_USER", "speech user")
+    clean_env.setenv("POSTGRES_HOST", "db.example.test")
+    clean_env.setenv("POSTGRES_PORT", "6543")
+    clean_env.setenv("POSTGRES_DB", "speech/db")
+    url = Settings().database_url
+    parsed = make_url(url.render_as_string(hide_password=False))
+    for candidate in (url, parsed):
+        assert candidate.drivername == "postgresql+psycopg"
+        assert (candidate.username, candidate.password) == ("speech user", _AWKWARD_PASSWORD)
+        assert (candidate.host, candidate.port, candidate.database) == ("db.example.test", 6543, "speech/db")
+    assert _AWKWARD_PASSWORD not in str(url) and _AWKWARD_PASSWORD not in repr(url)
+
+
+def test_psycopg_params_are_gone() -> None:
+    """One driver, one URL: no separate keyword arguments for a second driver."""
+    assert not hasattr(DatabaseSettings, "psycopg_params")
+
+
+# --- blob store ----------------------------------------------------------------------------
+
+
+def test_api_and_daemon_read_the_same_blob_variables(clean_env: pytest.MonkeyPatch) -> None:
+    for settings in (Settings(), DaemonSettings()):
+        assert (settings.blob_store, settings.blob_local_dir) == ("local", "/data/blobs")
+        assert (settings.blob_sweep_secs, settings.blob_orphan_grace_secs, settings.blob_sweep_batch) == (
+            3600,
+            86400,
+            1000,
+        )
+    clean_env.setenv("BLOB_LOCAL_DIR", "/srv/speech/blobs")
+    for settings in (Settings(), DaemonSettings()):
+        assert settings.blob_local_dir == "/srv/speech/blobs"
+        assert settings.blob_sweep_max_secs == 300
+
+
+def test_api_blob_io_settings(clean_env: pytest.MonkeyPatch) -> None:
+    settings = Settings()
+    assert (settings.max_concurrent_uploads, settings.blob_io_threads) == (8, 16)
+    clean_env.setenv("MAX_CONCURRENT_UPLOADS", "0")
+    with pytest.raises(ValueError, match="MAX_CONCURRENT_UPLOADS"):
+        Settings()
+
+
+def test_the_scratch_base(clean_env: pytest.MonkeyPatch) -> None:
+    import tempfile
+
+    assert DaemonSettings().scratch_base().startswith(tempfile.gettempdir())
+    clean_env.setenv("SCRATCH_DIR", "/srv/speech/scratch")
+    clean_env.setenv("BLOB_STORE", "s3")
+    clean_env.setenv("S3_BUCKET", "speech-blobs")
+    settings = DaemonSettings()
+    assert settings.scratch_base() == "/srv/speech/scratch"
+
+
+def test_the_old_directory_variables_are_not_read(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("UPLOADS_DIR", "/srv/old/uploads")
+    clean_env.setenv("TRANSCRIPTS_DIR", "/srv/old/transcripts")
+    assert Settings().blob_local_dir == "/data/blobs"
+    assert not hasattr(Settings(), "uploads_dir")
+
+
+def test_s3_settings(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("BLOB_STORE", "s3")
+    clean_env.setenv("S3_BUCKET", "speech-blobs")
+    clean_env.setenv("S3_ENDPOINT_URL", "https://s3.example.test")
+    clean_env.setenv("S3_ACCESS_KEY_ID", "example-key-id")
+    clean_env.setenv("S3_SECRET_ACCESS_KEY", "example-secret-value")
+    clean_env.setenv("S3_KEY_PREFIX", "speech/")
+    settings = BlobSettings()
+    assert settings.s3_addressing_style == "path" and settings.s3_part_size_mb == 16
+    assert settings.s3_secret_access_key is not None
+    assert settings.s3_secret_access_key.get_secret_value() == "example-secret-value"
+    assert "example-secret-value" not in repr(settings) and "example-key-id" not in repr(settings)
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        ({"BLOB_STORE": "s3"}, "S3_BUCKET"),
+        ({"BLOB_STORE": "s3", "S3_BUCKET": "b", "S3_ACCESS_KEY_ID": "k"}, "S3_SECRET_ACCESS_KEY"),
+        ({"S3_KEY_PREFIX": "speech"}, "S3_KEY_PREFIX"),
+        ({"S3_KEY_PREFIX": "../speech/"}, "S3_KEY_PREFIX"),
+        ({"S3_PART_SIZE_MB": "4"}, "S3_PART_SIZE_MB"),
+        ({"BLOB_STORE": "nfs"}, "BLOB_STORE"),
+        ({"BLOB_ORPHAN_GRACE_SECS": "3599"}, "BLOB_ORPHAN_GRACE_SECS"),
+        ({"BLOB_SWEEP_MAX_SECS": "0"}, "BLOB_SWEEP_MAX_SECS"),
+    ],
+)
+def test_bad_blob_settings_are_refused(clean_env: pytest.MonkeyPatch, env: dict[str, str], message: str) -> None:
+    for name, value in env.items():
+        clean_env.setenv(name, value)
+    with pytest.raises(ValueError, match=message):
+        BlobSettings()
+
+
+# --- reverse proxy -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cls", [Settings, RealtimeSettings])
+def test_proxy_settings_default_to_uvicorn_defaults(clean_env: pytest.MonkeyPatch, cls) -> None:
+    s = cls()
+    assert (s.root_path, s.proxy_headers, s.forwarded_allow_ips) == ("", True, "127.0.0.1")
+
+
+def test_both_servers_read_the_same_proxy_variables(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("ROOT_PATH", "/speech")
+    clean_env.setenv("PROXY_HEADERS", "false")
+    clean_env.setenv("FORWARDED_ALLOW_IPS", "192.0.2.1,198.51.100.0/24")
+    for s in (Settings(), RealtimeSettings()):
+        assert s.uvicorn_proxy_options() == {
+            "root_path": "/speech",
+            "proxy_headers": False,
+            "forwarded_allow_ips": "192.0.2.1,198.51.100.0/24",
+        }
+
+
+@pytest.mark.parametrize("variable", ["API_ROOT_PATH", "API_PROXY_HEADERS", "API_FORWARDED_ALLOW_IPS"])
+def test_prefixed_proxy_names_are_not_read(clean_env: pytest.MonkeyPatch, variable: str) -> None:
+    clean_env.setenv(variable, "0")
+    defaults = {"root_path": "", "proxy_headers": True, "forwarded_allow_ips": "127.0.0.1"}
+    assert Settings().uvicorn_proxy_options() == defaults
+
+
+# --- the queue -----------------------------------------------------------------------
+
+
+def test_worker_pools_are_a_clean_list(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("WORKER_POOLS", " media, inference ,media")
+    assert DaemonSettings().pools() == ("media", "inference")
+
+
+@pytest.mark.parametrize("pools", [",", "GPU", "media-1", "a" * 41, "inference;drop"])
+def test_bad_pool_names_are_refused(clean_env: pytest.MonkeyPatch, pools: str) -> None:
+    clean_env.setenv("WORKER_POOLS", pools)
+    with pytest.raises(ValueError, match="WORKER_POOLS"):
+        DaemonSettings()
+
+
+def test_the_heartbeat_fits_twice_into_the_lease(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("JOB_LEASE_SECS", "40")
+    clean_env.setenv("JOB_HEARTBEAT_SECS", "21")
+    with pytest.raises(ValueError, match="JOB_HEARTBEAT_SECS"):
+        DaemonSettings()
+    clean_env.setenv("JOB_HEARTBEAT_SECS", "20")
+    assert DaemonSettings().job_heartbeat_secs == 20
+
+
+def test_queue_listen_can_be_turned_off(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("QUEUE_LISTEN", "false")
+    assert DaemonSettings().queue_listen is False
+
+
+def test_media_limits_have_safe_defaults_and_bounds(clean_env: pytest.MonkeyPatch) -> None:
+    s = DaemonSettings()
+    assert (s.media_max_duration_secs, s.media_max_streams, s.media_probe_timeout_secs) == (21600, 16, 30)
+    assert (s.media_tool_memory_mb, s.media_threads) == (1024, 2)
+    clean_env.setenv("MEDIA_MAX_STREAMS", "0")
+    with pytest.raises(ValueError, match="MEDIA_MAX_STREAMS"):
+        DaemonSettings()

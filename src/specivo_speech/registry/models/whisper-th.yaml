@@ -1,0 +1,74 @@
+# The built-in model catalogue (see registry/catalogue.py). Pins: a hub commit or a URL,
+# every file with its size and sha256, checked by `specivo-speech models install`.
+# Licences: `licence.weights` is the SPDX id of the weights' licence (null: not stated).
+# `licence.use` (commercial, non_commercial, unknown) is derived from it: MIT, Apache-2.0,
+# BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
+# other id is unknown. Shipped entries never set `use`; an overlay may. `models install`
+# installs non_commercial and unknown models only with `--accept-licence <id>`.
+
+models:
+  # A Transformers checkpoint: `models install` converts it to CTranslate2 (int8 for
+  # CPU, float16 for CUDA). The conversion needs about the model's fp16 size in memory.
+  - id: whisper-th-large-v3-combined
+    label: Whisper large-v3 Thai (biodatlab, combined)
+    kind: recognizer
+    adapter: faster-whisper
+    vendor: biodatlab
+    languages: ["th"]
+    tier: accurate
+    capabilities:
+      word_timings: none
+      punctuation: true
+      language_detection: false
+      max_chunk_ms: 30000
+      batching: true
+    devices:
+      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 10000}
+      - {device: cpu, compute_types: [int8, float32], memory_mb: 10000}
+    licence:
+      code: MIT
+      weights: Apache-2.0
+      attribution: "Thonburian Whisper (biodatlab/whisper-th-large-v3-combined), Apache-2.0."
+      terms_url: https://huggingface.co/biodatlab/whisper-th-large-v3-combined
+    artifacts:
+      - source: huggingface
+        repo: biodatlab/whisper-th-large-v3-combined
+        revision: ba7197f618400e41b4826c18b2f48e0bc45ed3ca
+        convert:
+          to: ctranslate2
+          quantization: {cpu: int8, cuda: float16, mps: int8}
+          copy_files: [tokenizer.json, preprocessor_config.json]
+        files:
+          - path: "added_tokens.json"
+            size: 34648
+            sha256: 3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0
+          - path: "config.json"
+            size: 1295
+            sha256: 0c0159bc8bfa746e2c9e5d092c3685a0349df871fa42ca7102af90e809428063
+          - path: "generation_config.json"
+            size: 3898
+            sha256: 656c3d12ed61c8be74decd09e9f56cbe19c4a1723497d7a036f535117d780191
+          - path: "merges.txt"
+            size: 493869
+            sha256: 2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6
+          - path: "model.safetensors"
+            size: 3219908024
+            sha256: 72f992425e9005c8794951aac7a5ec609b894cb59a6b5f2894b4c52baeea2831
+          - path: "normalizer.json"
+            size: 52666
+            sha256: bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd
+          - path: "preprocessor_config.json"
+            size: 340
+            sha256: 7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711
+          - path: "special_tokens_map.json"
+            size: 2186
+            sha256: baea4ea09372eb4fca86b4e4346139fd73cb807d5087e9de0948e971739c3e74
+          - path: "tokenizer.json"
+            size: 2481353
+            sha256: 125cebb6a27e6e20d265e3c23bdca63c37279da75cfca8e7725f1c092b465a9b
+          - path: "tokenizer_config.json"
+            size: 282843
+            sha256: 844b642c73a91359722f47b35705f7174686df33d252695d8572cf9ac03a6389
+          - path: "vocab.json"
+            size: 835528
+            sha256: 6788c80b082e9b0d1393147d3a3e62ba19285ac0c82ace8e5ef00f37ead58971

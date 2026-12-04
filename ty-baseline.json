@@ -1,0 +1,27 @@
+{
+  "version": 0,
+  "files": {
+    "src/specivo_speech/realtime/main.py": [
+      {
+        "rule": "invalid-explicit-return",
+        "startColumn": 19,
+        "endColumn": 55,
+        "lineCount": 1
+      }
+    ],
+    "tests/test_realtime.py": [
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 8,
+        "endColumn": 42,
+        "lineCount": 1
+      }
+    ]
+  }
+}

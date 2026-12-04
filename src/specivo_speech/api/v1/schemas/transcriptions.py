@@ -1,0 +1,144 @@
+"""``POST /v1/transcriptions``: the request.
+
+Only options the service can honour are accepted; unknown fields are refused with
+``422 invalid_params``, so a client never believes an option took effect when it did
+not. Later releases add fields (``languages``, ``code_switching``, ``hints``,
+``processing``, ``fallback``, ``audio``, ``webhook``, ``url``, ``retention.transcript_days``,
+speaker bounds, per-language model pins) without changing these; until then each of them
+is refused like any unknown field.
+"""
+
+from __future__ import annotations
+
+import uuid
+from enum import StrEnum
+from typing import Annotated
+
+from pydantic import Field, StringConstraints
+
+from specivo_speech.api.v1.schemas.common import LANGUAGE_PATTERN, ClientRef, Metadata, RequestModel
+from specivo_speech.api.v1.schemas.files import FileName
+
+
+class WordTimings(StrEnum):
+    REQUIRED = "required"  # refuse (422 alignment_unavailable) when the model cannot give them
+    PREFERRED = "preferred"  # when the model can; a warning when it cannot
+    OFF = "off"  # no word lists in the transcript
+
+
+class DiarizationMode(StrEnum):
+    REQUIRED = "required"  # refuse (422 diarization_unavailable) when no diarizer can run
+    PREFERRED = "preferred"  # when possible; a warning when it was skipped
+    OFF = "off"
+
+
+class Diarization(RequestModel):
+    """The object form of `diarization`; speaker bounds and `channels` mode come later."""
+
+    mode: DiarizationMode
+
+
+class SourceRetention(StrEnum):
+    KEEP = "keep"
+    DELETE_ON_SUCCESS = "delete_on_success"
+
+
+RETENTION_SOURCE_TEXT = (
+    "`keep` (default): this job does not delete the file; the file's own expiry applies. "
+    "`delete_on_success`: delete the input file's content as soon as this job succeeded "
+    "(its row stays as `deleted`)."
+)
+
+
+class Retention(RequestModel):
+    source: SourceRetention = Field(default=SourceRetention.KEEP, description=RETENTION_SOURCE_TEXT)
+
+
+ModelId = Annotated[str, StringConstraints(min_length=1, max_length=100)]
+
+
+_PIN = (
+    "A model id from `GET /v1/capabilities` (`models`). A pinned model that is unknown or not installed on a "
+    "running worker gives 422 `model_unavailable`; one that does not cover the language, 422 "
+    "`unsupported_language`. Never a substitute."
+)
+
+
+class ModelPins(RequestModel):
+    recognition: ModelId | None = Field(default=None, description=f"The recogniser. {_PIN}")
+    alignment: ModelId | None = Field(
+        default=None, description=f"The aligner (used only when the recogniser gives no word timings). {_PIN}"
+    )
+    diarization: ModelId | None = Field(default=None, description=f"The speaker separation model. {_PIN}")
+
+
+class Tier(StrEnum):
+    FAST = "fast"
+    BALANCED = "balanced"
+    ACCURATE = "accurate"
+
+
+Language = Annotated[
+    str,
+    StringConstraints(pattern=f"(^auto$)|({LANGUAGE_PATTERN})"),
+    Field(
+        description="`auto` (detect) or a language code. Without it the tenant's default language "
+        "applies, else `auto`.",
+        examples=["auto", "th"],
+    ),
+]
+
+
+class TranscriptionOptions(RequestModel):
+    """Options shared by the JSON and the multipart form of the request."""
+
+    language: Language | None = None
+    tier: Tier = Field(
+        default=Tier.BALANCED,
+        description="The quality tier the recogniser is chosen by (the deployment's routing rules first, then the "
+        "installed models of this tier, else of the nearest one).",
+    )
+    models: ModelPins | None = Field(
+        default=None, description="Pins per stage; without them the planner chooses (see `GET /v1/capabilities`)."
+    )
+    word_timings: WordTimings = WordTimings.PREFERRED
+    diarization: DiarizationMode | Diarization = Field(
+        default=DiarizationMode.PREFERRED,
+        description="A mode (`required`, `preferred`, `off`) or an object with `mode`.",
+    )
+    priority: int = Field(
+        default=5,
+        ge=0,
+        le=9,
+        description="0 to 9; higher runs first. Above the tenant's `max_priority` (5 unless the operator "
+        "set another): 422 `priority_not_allowed` with `details.max_priority`.",
+    )
+    retention: Retention | None = None
+    client_ref: ClientRef | None = None
+    metadata: Metadata | None = None
+
+
+class TranscriptionRequest(TranscriptionOptions):
+    """`application/json` body: the media is a file uploaded before (`POST /v1/files`)."""
+
+    file_id: uuid.UUID = Field(description="A `ready` file of the caller's tenant (else 404, or 409 `file_not_ready`).")
+
+
+class TranscriptionForm(RequestModel):
+    """`multipart/form-data` body: upload and transcribe in one call.
+
+    The upload becomes a file resource (`input_file_id` on the job) exactly as with
+    `POST /v1/files`. Options travel as one JSON text part, `options`, with the fields
+    of the JSON form except `file_id`. An error inside it names the field as
+    `location: form`, `field: options.<path>`.
+    """
+
+    file: bytes = Field(json_schema_extra={"format": "binary"}, description="The media.")
+    filename: FileName | None = Field(
+        default=None, description="Stored with the file only when sent; see `POST /v1/files`."
+    )
+    options: str | None = Field(
+        default=None,
+        description='`TranscriptionOptions` as JSON text, e.g. `{"language": "th", "diarization": "off"}`.',
+        json_schema_extra={"contentMediaType": "application/json"},
+    )

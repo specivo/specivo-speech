@@ -1,0 +1,29 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.venv-*/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+.env
+.env.*
+!.env.example
+.local-data/
+uploads/
+transcripts/
+*.log
+.idea/
+.vscode/
+.DS_Store
+# Scan output (make sbom, trivy)
+*.cdx.json
+*.sarif
+
+# Local agent settings
+.claude/
+# Model directories of the compose examples (MODELS_HOST_DIR default)
+/deploy/*/models/

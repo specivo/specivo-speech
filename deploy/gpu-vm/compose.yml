@@ -1,0 +1,177 @@
+# GPU VM profile: PostgreSQL, the API, the CUDA batch daemon (inference pool) and the
+# media worker (media pool) on one rented GPU machine. Needs the NVIDIA container toolkit. An example; deployment is reworked later.
+# Clients authenticate with scoped keys made by the key command, e.g.
+#   docker compose exec api specivo-speech keys create --tenant main --create-tenant --name uploader --scopes batch
+# PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
+# Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API and the
+# daemon (BLOB_STORE=local). For S3-compatible object storage instead (required once
+# daemons run on several hosts), add to the environment of the API and the daemon and
+# drop the `blobs` mounts:
+#   BLOB_STORE: s3
+#   S3_BUCKET: speech-blobs
+#   S3_ENDPOINT_URL: https://s3.example.test   # empty for AWS
+#   S3_REGION: us-east-1
+#   S3_ADDRESSING_STYLE: path                  # virtual for AWS-style bucket host names
+#   S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
+#   S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+# - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
+#   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
+#   (the default), never download, and load only installed models. Install them first
+#   with the one-off `models` service, the only one with write access:
+#     docker compose run --rm models install MODEL_ID... [--device cpu|cuda]
+#     docker compose run --rm models list
+#     docker compose run --rm models verify
+#   The directory (${MODELS_HOST_DIR:-./models}, relative to this file) must belong to
+#   uid 10005, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR. Gated models
+#   (pyannote-community-1) need their terms accepted on the hub, `--accept-terms ID` and
+#   HF_TOKEN for that one command (`run --rm -e HF_TOKEN models install ...`). Models whose
+#   weights' licence is non-commercial or unknown install only with `--accept-licence ID`
+#   (see MODELS.md). A worker registers what it can load; GET
+#   /v1/capabilities shows it, and a request nobody can serve is refused at submit.
+#   Deployment routing rules (ROUTING_RULES, on the api: first match wins), e.g.
+#     ROUTING_RULES: '[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]'
+#   A catalogue overlay (MODELS_OVERLAY_DIR, a directory of *.yaml) changes or adds
+#   entries; mount it into the api, the workers and the models service alike.
+#   Only the operator may be able to change it or the models directory: owned by
+#   10005 or root, no group or other write (sudo chmod -R go-w DIR), else the
+#   services refuse to start and name the paths.
+x-db-env: &db-env
+  POSTGRES_USER: ${POSTGRES_USER:-transcribe}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+  POSTGRES_DB: ${POSTGRES_DB:-transcribe}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+
+services:
+  postgres:
+    image: ${SPECIVO_SPEECH_PG_IMAGE:-postgres:19}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-transcribe}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-transcribe}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    networks: [default, media_db]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transcribe}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ../..
+      target: api
+    environment:
+      <<: *db-env
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
+      ROUTING_RULES: ${ROUTING_RULES:-}
+    volumes:
+      - blobs:/data/blobs
+    ports:
+      - "${HTTP_PORT:-8000}:8000"
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  daemon:
+    build:
+      context: ../..
+      target: cuda
+    # SIGTERM: the daemon hands its job back within WORKER_SHUTDOWN_GRACE_SECS (30 s by
+    # default), plus WORKER_FINISH_GRACE_SECS (10 s) for a job storing its result; the
+    # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
+    stop_grace_period: 50s
+    environment:
+      <<: *db-env
+      DEVICE: ${DEVICE:-cuda}
+      COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
+      WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
+      MODELS_READ_ONLY: "true"
+    volumes:
+      - blobs:/data/blobs
+      - ${MODELS_HOST_DIR:-./models}:/models:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  models:
+    # One-off: installs models into the models directory (the only service that writes
+    # it), e.g. `docker compose run --rm models install whisper-large-v3 silero-vad-v6`.
+    # Never started by `up`.
+    profiles: [tools]
+    build:
+      context: ../..
+      target: cuda
+    # An entrypoint, so the arguments given to `run` are the command's.
+    entrypoint: ["specivo-speech", "models"]
+    environment:
+      DEVICE: ${DEVICE:-cuda}   # the quantization of a converted model follows it
+      HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
+    volumes:
+      - ${MODELS_HOST_DIR:-./models}:/models
+
+  media:
+    # The media pool: probes uploads and prepares the audio the daemon transcribes
+    # (ffmpeg on untrusted files). No model: the small `api` image is enough. Read-only
+    # root, no capabilities, and the tools run under Landlock (MEDIA_SANDBOX=required,
+    # the default: the worker does not start without it), so they see only the files of
+    # their own call and open no TCP connection.
+    # Landlock does not block UDP (DNS included), Unix sockets with a path, or netlink:
+    # the network this container joins is all a hostile file could reach that way, and
+    # no socket (docker.sock, the PostgreSQL socket directory, any other) may ever be
+    # mounted into it.
+    build:
+      context: ../..
+      target: api
+    command: ["specivo-speech", "daemon"]
+    stop_grace_period: 50s
+    environment:
+      <<: *db-env
+      WORKER_POOLS: media
+      SCRATCH_DIR: /data/scratch
+      MEDIA_THREADS: "1"
+    read_only: true
+    # Scratch: a disk-backed volume, not tmpfs (tmpfs counts against the memory
+    # limit, so a large upload could get the worker killed). The daemon checks the free
+    # room before it copies a file in. No nosuid/nodev/noexec mount flags are needed
+    # for it: the tools may execute only the system's directories (Landlock), the
+    # container has no capabilities (no device nodes) and no-new-privileges (no setuid).
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    cpus: 1
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    volumes:
+      - media-scratch:/data/scratch
+      # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
+      # (read-write). With S3, drop this mount and add a network that reaches the endpoint.
+      - blobs:/data/blobs
+    # An internal network with PostgreSQL only: nothing else, no way out.
+    networks: [media_db]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+volumes:
+  postgres_data:
+  blobs:
+  media-scratch:
+
+networks:
+  default:
+  media_db:
+    internal: true

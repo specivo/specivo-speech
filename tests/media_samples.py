@@ -1,0 +1,120 @@
+"""Synthetic media for the media tests, made with ffmpeg (no real recordings).
+
+Good samples: a small video with a tone, a tone as WAV or Ogg. Hostile samples: HLS
+and concat playlists pointing to a local file outside the scratch directory and to a
+network address, a file far over the size limit, a truncated MP4, a video without
+audio, a Matroska file whose header claims a huge (or just too long) duration, files
+whose names lie about their container, a file with more streams than accepted.
+"""
+
+from __future__ import annotations
+
+import struct
+import subprocess
+from pathlib import Path
+
+import pytest
+
+# A documentation address (RFC 5737): never routed.
+NETWORK_URL = "http://192.0.2.10/segment.ts"
+
+
+def _ffmpeg(*args: str) -> None:
+    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", *args], check=True, capture_output=True)
+
+
+def video(target: Path, secs: float = 2.0) -> Path:
+    """MPEG-4 video with an AAC stereo tone at 44.1 kHz, in MP4."""
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"testsrc=size=64x48:rate=10:duration={secs}",
+        "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=44100:duration={secs}",
+        "-ac", "2", "-c:v", "mpeg4", "-c:a", "aac", "-shortest", str(target),
+    )  # fmt: skip
+    return target
+
+
+def tone(target: Path, secs: float = 1.0, fmt: str = "wav") -> Path:
+    codec = {"wav": "pcm_s16le", "ogg": "libvorbis" if _has_encoder("libvorbis") else "flac", "flac": "flac"}[fmt]
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"sine=frequency=300:sample_rate=22050:duration={secs}",
+        "-c:a", codec, "-f", fmt, str(target),
+    )  # fmt: skip
+    return target
+
+
+def _has_encoder(name: str) -> bool:
+    found = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, check=True)
+    return f" {name} " in found.stdout
+
+
+def video_without_audio(target: Path) -> Path:
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=size=32x32:rate=5:duration=1", "-c:v", "mpeg4", "-f", "mp4", str(target))
+    return target
+
+
+def many_streams(target: Path, streams: int) -> Path:
+    inputs: list[str] = []
+    maps: list[str] = []
+    for i in range(streams):
+        inputs += ["-f", "lavfi", "-i", f"sine=frequency={200 + 50 * i}:sample_rate=8000:duration=1"]
+        maps += ["-map", str(i)]
+    _ffmpeg(*inputs, *maps, "-c:a", "flac", "-f", "matroska", str(target))
+    return target
+
+
+def hls_playlist(target: Path, outside: Path) -> Path:
+    """An HLS playlist whose segments are a local file outside the scratch directory and
+    a network address."""
+    target.write_text(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n"
+        f"#EXTINF:2.0,\n{outside.as_uri()}\n#EXTINF:2.0,\n{outside}\n"
+        f"#EXTINF:2.0,\n{NETWORK_URL}\n#EXT-X-ENDLIST\n"
+    )
+    return target
+
+
+def concat_script(target: Path, outside: Path) -> Path:
+    target.write_text(f"ffconcat version 1.0\nfile '{outside}'\nfile '{NETWORK_URL}'\n")
+    return target
+
+
+def truncated(source: Path, target: Path, keep: int = 3000) -> Path:
+    """The first bytes of an MP4 (no index): a broken download."""
+    target.write_bytes(source.read_bytes()[:keep])
+    return target
+
+
+def claiming_duration(target: Path, claimed_secs: float, real_secs: float = 1.0) -> Path:
+    """Matroska with ``real_secs`` of FLAC whose header claims ``claimed_secs``."""
+    _ffmpeg("-f", "lavfi", "-i", f"sine=frequency=300:sample_rate=16000:duration={real_secs}", "-c:a", "flac",
+            str(target))  # fmt: skip
+    data = bytearray(target.read_bytes())
+    at = data.find(b"\x44\x89\x88")  # Segment Info, Duration: an 8-byte float in milliseconds
+    if at < 0:
+        raise pytest.skip.Exception("this ffmpeg writes no Matroska duration element to patch")
+    data[at + 3 : at + 11] = struct.pack(">d", claimed_secs * 1000.0)
+    target.write_bytes(bytes(data))
+    return target
+
+
+def vbr_mp3(target: Path) -> Path:
+    """MP3 without a Xing header: 8 s of noise (high bit rate), then 24 s of silence
+    (low). ffprobe estimates the duration from the first frames' bit rate: about 25 s
+    for 32 s of audio."""
+    _ffmpeg(
+        "-f", "lavfi", "-i", "anoisesrc=d=8:a=0.5:r=44100",
+        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+        "-filter_complex", "[1]atrim=0:24[s];[0][s]concat=n=2:v=0:a=1",
+        "-c:a", "libmp3lame", "-q:a", "9", "-write_xing", "0", "-f", "mp3", str(target),
+    )  # fmt: skip
+    return target
+
+
+def adts_aac(target: Path, secs: float = 3.0) -> Path:
+    """Raw AAC (ADTS): no header states the duration."""
+    _ffmpeg("-f", "lavfi", "-i", f"sine=frequency=300:duration={secs}", "-c:a", "aac", "-f", "adts", str(target))
+    return target
+
+
+def has_encoder(name: str) -> bool:
+    return _has_encoder(name)

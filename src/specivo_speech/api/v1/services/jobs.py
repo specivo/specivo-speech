@@ -1,0 +1,171 @@
+"""Jobs: read, list, cancel, retry, delete, history."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from collections.abc import Callable
+
+from sqlalchemy import Connection
+
+from specivo_speech.api.blobs import blob_io
+from specivo_speech.api.v1 import paging
+from specivo_speech.api.v1.errors import ApiError, ErrorCode, bad_request, not_found
+from specivo_speech.api.v1.render import job_event, job_resource
+from specivo_speech.api.v1.schemas.jobs import (
+    JobEventList,
+    JobEventQuery,
+    JobList,
+    JobListQuery,
+    JobResource,
+    JobStatus,
+)
+from specivo_speech.api.v1.services.creates import Answer, job_location
+from specivo_speech.blob.base import BlobStore
+from specivo_speech.core.ids import time_bound
+from specivo_speech.core.settings import Settings
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.queue.failures import job_cancelled
+from specivo_speech.store.engine import abegin
+from specivo_speech.store.repos import files, job_events, jobs, transcripts
+from specivo_speech.store.repos.jobs import ScanBounds, ScannedJob
+from specivo_speech.store.rows import JobRow
+
+log = logging.getLogger("api.jobs")
+
+_OPEN = (JobStatus.QUEUED, JobStatus.RUNNING)
+
+
+def _found(job: JobRow | None) -> JobRow:
+    if job is None:
+        raise not_found("job")
+    return job
+
+
+async def get(tenant: TenantContext, job_id: uuid.UUID) -> JobResource:
+    async with abegin(tenant) as conn:
+        job = _found(await conn.run_sync(jobs.get, tenant, job_id))
+    return job_resource(job)
+
+
+# -- list --------------------------------------------------------------------------
+
+
+def _bounds(query: JobListQuery, before: uuid.UUID | None) -> ScanBounds:
+    upper = before
+    if query.created_before is not None:
+        limit = time_bound(query.created_before, after=False)
+        upper = limit if upper is None else min(upper, limit)
+    lower = time_bound(query.created_after, after=True) if query.created_after is not None else None
+    return ScanBounds(before=upper, after=lower, client_ref=query.client_ref, open_only=query.status in _OPEN)
+
+
+def _matches(query: JobListQuery) -> Callable[[ScannedJob], bool]:
+    def matches(row: ScannedJob) -> bool:
+        if query.type is not None and row.type != query.type:
+            return False
+        return query.status is None or row.status == query.status
+
+    return matches
+
+
+async def list_jobs(tenant: TenantContext, query: JobListQuery, settings: Settings) -> JobList:
+    """Newest first. With ``type`` or ``status`` a page reads at most ``LIST_SCAN_BUDGET``
+    rows and may be short (see ``api.v1.paging``)."""
+    filters = paging.digest(query.model_dump(mode="json", exclude={"limit", "cursor"}))
+    bounds = _bounds(query, paging.decode_id(query.cursor, filters))
+    filtered = query.type is not None or query.status is not None
+    budget = max(query.limit + 1, settings.list_scan_budget) if filtered else query.limit + 1
+    async with abegin(tenant) as conn:
+        scanned = await conn.run_sync(jobs.scan, tenant, bounds, budget)
+        page = paging.select_page(scanned, limit=query.limit, read=budget, matches=_matches(query), key=lambda r: r.id)
+        rows = await conn.run_sync(jobs.get_many, tenant, [r.id for r in page.rows])
+    cursor = paging.encode(page.next_position, filters) if page.next_position else None
+    return JobList(data=[job_resource(r) for r in rows], next_cursor=cursor)
+
+
+# -- cancel and retry --------------------------------------------------------------
+
+
+def _cancel(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> tuple[int, JobRow]:
+    found = jobs.cancel(conn, tenant, job_id)
+    if found is None:
+        raise not_found("job")
+    outcome, job = found
+    if outcome == "finished":
+        raise ApiError(409, ErrorCode.JOB_NOT_CANCELLABLE, f"The job has {job.status}; it cannot be cancelled.")
+    if outcome == "cancelled":
+        job_cancelled(conn, tenant, job_id, "api")
+    elif outcome == "requested":  # once: asking again changes nothing and records nothing
+        job_events.add(conn, tenant, job_id, "cancel_requested", {"source": "api"})
+    return (202 if outcome in ("requested", "requested_before") else 200), job
+
+
+async def cancel(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
+    """A queued job ends now (200); a running one is asked to stop (202); a cancelled one
+    answers 200 again; a finished one is 409."""
+    async with abegin(tenant) as conn:
+        status, job = await conn.run_sync(_cancel, tenant, job_id)
+    return Answer(status, job_resource(job), job_location(job.id))
+
+
+def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow:
+    job = _found(jobs.get(conn, tenant, job_id, lock="update"))
+    if job.status != JobStatus.FAILED:
+        raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, f"Only a failed job can be retried; this one is {job.status}.")
+    # FOR SHARE: the file cannot be deleted between this check and the job's requeue.
+    source = files.get(conn, tenant, job.input_file_id, lock="share") if job.input_file_id else None
+    if source is None or source.status != "ready":
+        raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, "The job's input file is no longer available.")
+    previous = {"attempts": job.attempts, "error_code": (job.error or {}).get("code")}
+    retried = jobs.retry(conn, tenant, job_id)
+    if retried is None:  # changed meanwhile
+        raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, "The job is no longer failed.")
+    job_events.add(conn, tenant, job_id, "retried", {"source": "api", **previous})
+    return retried
+
+
+async def retry(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
+    async with abegin(tenant) as conn:
+        job = await conn.run_sync(_retry, tenant, job_id)
+    return Answer(200, job_resource(job), job_location(job.id))
+
+
+# -- delete ------------------------------------------------------------------------
+
+
+def _delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> set[str]:
+    job = _found(jobs.get(conn, tenant, job_id, lock="update"))
+    transcript_id = (job.result or {}).get("transcript_id")
+    keys = transcripts.blob_keys(conn, tenant, [uuid.UUID(transcript_id)]) if transcript_id else set()
+    if not jobs.delete(conn, tenant, job_id):  # conditional on status: never an open job
+        raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
+    return keys
+
+
+async def delete(tenant: TenantContext, job_id: uuid.UUID, store: BlobStore) -> None:
+    """The job, its events and its transcript go; the input file stays (a resource of its own)."""
+    async with abegin(tenant) as conn:
+        keys = await conn.run_sync(_delete, tenant, job_id)
+    blobs = store.for_tenant(tenant)
+    for key in keys:
+        try:
+            await blob_io(blobs.delete, key)
+        except Exception as exc:
+            log.warning("Could not remove a transcript of job %s: %s", job_id, str(exc).strip()[:200])
+
+
+# -- history -----------------------------------------------------------------------
+
+
+async def events(tenant: TenantContext, job_id: uuid.UUID, query: JobEventQuery) -> JobEventList:
+    filters = paging.digest({"job_id": str(job_id)})
+    if query.cursor is not None and query.after_id is not None:
+        raise bad_request("Pass either cursor or after_id, not both.")
+    after = paging.decode_int(query.cursor, filters) if query.cursor else query.after_id
+    async with abegin(tenant) as conn:
+        _found(await conn.run_sync(jobs.get, tenant, job_id))
+        rows = await conn.run_sync(job_events.page_for_job, tenant, job_id, after_id=after, limit=query.limit + 1)
+    page, more = rows[: query.limit], len(rows) > query.limit
+    cursor = paging.encode(page[-1].id, filters) if more else None
+    return JobEventList(data=[job_event(r) for r in page], next_cursor=cursor)
