@@ -14,17 +14,16 @@ import pytest
 import soundfile
 
 from specivo_speech.pipeline.assemble import assemble
-from specivo_speech.pipeline.legacy import engine_raw
 from specivo_speech.pipeline.runner import Runner
 from specivo_speech.pipeline.state import PipelineState
 from specivo_speech.registry import model_registry as reg
 from specivo_speech.stages.errors import PermanentStageError, StageFailed
 from specivo_speech.stages.types import AdapterInfo, AudioRef, StageName, Turn
-from specivo_speech.transcript.assemble import Run
-from specivo_speech.transcript.assemble import assemble as transcript
+from specivo_speech.transcript import build
 from specivo_speech.workers.inference import Choice, plan
 from tests.fake_host import FakeHost
 from tests.test_stage_runner import Journal, Stop
+from tests.transcript_checks import assert_valid
 
 
 class Diarizer:
@@ -111,23 +110,18 @@ def test_diarization_turns_become_speakers_in_the_transcript(audio: AudioRef, tm
     result = _run(stages, audio, tmp_path)
     segments = assemble(result.state, punctuated=True)
     assert [(s.text, s.speaker) for s in segments] == [("Good", "S1"), ("morning.", "S2")]
-    run = Run(
+    run = build.Run(
         transcript_id=uuid.uuid4(),
         job_id=uuid.uuid4(),
         file_id=uuid.uuid4(),
         created_at=datetime.now(UTC),
         request={},
-        model_id="whisper-small",
-        engine="whisperx",
-        device="cpu",
-        duration_ms=1_500,
-        transcribe_ms=10,
         word_timings="preferred",
-        word_timings_supported=True,
-        diarization="preferred",
-        diarize_method="pyannote",
+        duration_ms=1_500,
     )
-    document = transcript(engine_raw(result.state, segments), run)
+    output = build.Output(segments, result.state.chunks, result.state.recognized or (), result.records, result.warnings)
+    document = build.build(run, output)
+    assert_valid(document)
     assert [s["speaker"] for s in document["segments"]] == ["S1", "S2"]
     assert [s["id"] for s in document["speakers"]] == ["S1", "S2"]
 

@@ -363,6 +363,7 @@ transcripts = Table(
     Column("blob_key", Text, nullable=False),
     Column("bytes", BigInt, nullable=False),
     Column("sha256", Text, nullable=False),
+    Column("json_bytes", BigInt, nullable=False),
     Column("format_version", SmallInteger, nullable=False),
     Column("languages", JSONType, nullable=True),
     Column("duration_ms", BigInt, nullable=True),

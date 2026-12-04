@@ -2751,10 +2751,10 @@
             "required": false,
             "schema": {
               "$ref": "#/components/schemas/TranscriptFormat",
-              "description": "`json` is the canonical document. This release serves `json` only; the exports answer 422 `format_unavailable`.",
+              "description": "`json` is the canonical document (format version 1). `vtt` (WebVTT), `srt` (SubRip) and `txt` (plain text) are exports derived on request; they carry no language, confidence, words, stages or warnings.",
               "default": "json"
             },
-            "description": "`json` is the canonical document. This release serves `json` only; the exports answer 422 `format_unavailable`."
+            "description": "`json` is the canonical document (format version 1). `vtt` (WebVTT), `srt` (SubRip) and `txt` (plain text) are exports derived on request; they carry no language, confidence, words, stages or warnings."
           },
           {
             "name": "words",
@@ -2782,10 +2782,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Only segments that intersect [from_ms, to_ms). `stats`, `speakers` and `languages` still describe the whole transcript.",
+              "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. `stats`, `speakers` and `languages` still describe the whole transcript.",
               "title": "From Ms"
             },
-            "description": "Only segments that intersect [from_ms, to_ms). `stats`, `speakers` and `languages` still describe the whole transcript."
+            "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. `stats`, `speakers` and `languages` still describe the whole transcript."
           },
           {
             "name": "to_ms",
@@ -2817,10 +2817,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Exports: speaker labels; default true when diarized.",
+              "description": "Exports: speaker labels (`Speaker 1`); default: shown when the transcript has speakers. `vtt`: a voice span `<v Speaker 1>` on every cue; `srt`: a `Speaker 1: ` prefix on every cue; `txt`: one paragraph per speaker turn, `Speaker 1: text`.",
               "title": "Speakers"
             },
-            "description": "Exports: speaker labels; default true when diarized."
+            "description": "Exports: speaker labels (`Speaker 1`); default: shown when the transcript has speakers. `vtt`: a voice span `<v Speaker 1>` on every cue; `srt`: a `Speaker 1: ` prefix on every cue; `txt`: one paragraph per speaker turn, `Speaker 1: text`."
           },
           {
             "name": "timestamps",
@@ -2828,11 +2828,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "`txt`: `[00:00:15]` before each turn.",
+              "description": "`txt`: `[hh:mm:ss]` before each paragraph (on a line of its own when it has no speaker).",
               "default": true,
               "title": "Timestamps"
             },
-            "description": "`txt`: `[00:00:15]` before each turn."
+            "description": "`txt`: `[hh:mm:ss]` before each paragraph (on a line of its own when it has no speaker)."
           },
           {
             "name": "max_cue_ms",
@@ -2842,11 +2842,11 @@
               "type": "integer",
               "maximum": 60000,
               "minimum": 1000,
-              "description": "`vtt`, `srt`: longest cue.",
+              "description": "`vtt`, `srt`: a segment longer than this is split into several cues (between words when it has word timings, else in proportion to its text).",
               "default": 7000,
               "title": "Max Cue Ms"
             },
-            "description": "`vtt`, `srt`: longest cue."
+            "description": "`vtt`, `srt`: a segment longer than this is split into several cues (between words when it has word timings, else in proportion to its text)."
           },
           {
             "name": "max_line_chars",
@@ -2856,11 +2856,11 @@
               "type": "integer",
               "maximum": 200,
               "minimum": 20,
-              "description": "`vtt`, `srt`: characters per cue (two lines).",
+              "description": "`vtt`, `srt`: the most characters of a cue; a cue over half of it is shown on two lines.",
               "default": 84,
               "title": "Max Line Chars"
             },
-            "description": "`vtt`, `srt`: characters per cue (two lines)."
+            "description": "`vtt`, `srt`: the most characters of a cue; a cue over half of it is shown on two lines."
           },
           {
             "$ref": "#/components/parameters/XRequestId"
@@ -2871,7 +2871,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The transcript: the canonical document (format version 1), `application/json`. The exports (`text/vtt`, `application/x-subrip`, `text/plain`, UTF-8) are not served by this release.",
+            "description": "The transcript: the canonical document (format version 1, `application/json`; its JSON Schema is `schemas/speech-transcript-1.json` in the repository), or with `format=vtt|srt|txt` an export (`text/vtt`, `application/x-subrip`, `text/plain`; UTF-8).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2964,7 +2964,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `format_unavailable`, `invalid_params`.",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3039,7 +3039,7 @@
           "transcripts"
         ],
         "summary": "Get a transcript",
-        "description": "This release serves `format=json` (the default); `vtt`, `srt` and `txt` answer 422\n`format_unavailable`.",
+        "description": "`format=json` (the default) is the canonical document; `vtt`, `srt` and `txt` are exports\nderived on request. Views and exports are rendered: a tenant has a few renders in progress at\nonce (503 `busy` with `Retry-After` beyond them); a repeated request is served from a cache.",
         "operationId": "get_transcript_v1_transcripts__transcript_id__get",
         "security": [
           {
@@ -3065,10 +3065,10 @@
             "required": false,
             "schema": {
               "$ref": "#/components/schemas/TranscriptFormat",
-              "description": "`json` is the canonical document. This release serves `json` only; the exports answer 422 `format_unavailable`.",
+              "description": "`json` is the canonical document (format version 1). `vtt` (WebVTT), `srt` (SubRip) and `txt` (plain text) are exports derived on request; they carry no language, confidence, words, stages or warnings.",
               "default": "json"
             },
-            "description": "`json` is the canonical document. This release serves `json` only; the exports answer 422 `format_unavailable`."
+            "description": "`json` is the canonical document (format version 1). `vtt` (WebVTT), `srt` (SubRip) and `txt` (plain text) are exports derived on request; they carry no language, confidence, words, stages or warnings."
           },
           {
             "name": "words",
@@ -3096,10 +3096,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Only segments that intersect [from_ms, to_ms). `stats`, `speakers` and `languages` still describe the whole transcript.",
+              "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. `stats`, `speakers` and `languages` still describe the whole transcript.",
               "title": "From Ms"
             },
-            "description": "Only segments that intersect [from_ms, to_ms). `stats`, `speakers` and `languages` still describe the whole transcript."
+            "description": "Only segments that intersect [from_ms, to_ms), in JSON and in the exports. `stats`, `speakers` and `languages` still describe the whole transcript."
           },
           {
             "name": "to_ms",
@@ -3131,10 +3131,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Exports: speaker labels; default true when diarized.",
+              "description": "Exports: speaker labels (`Speaker 1`); default: shown when the transcript has speakers. `vtt`: a voice span `<v Speaker 1>` on every cue; `srt`: a `Speaker 1: ` prefix on every cue; `txt`: one paragraph per speaker turn, `Speaker 1: text`.",
               "title": "Speakers"
             },
-            "description": "Exports: speaker labels; default true when diarized."
+            "description": "Exports: speaker labels (`Speaker 1`); default: shown when the transcript has speakers. `vtt`: a voice span `<v Speaker 1>` on every cue; `srt`: a `Speaker 1: ` prefix on every cue; `txt`: one paragraph per speaker turn, `Speaker 1: text`."
           },
           {
             "name": "timestamps",
@@ -3142,11 +3142,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "`txt`: `[00:00:15]` before each turn.",
+              "description": "`txt`: `[hh:mm:ss]` before each paragraph (on a line of its own when it has no speaker).",
               "default": true,
               "title": "Timestamps"
             },
-            "description": "`txt`: `[00:00:15]` before each turn."
+            "description": "`txt`: `[hh:mm:ss]` before each paragraph (on a line of its own when it has no speaker)."
           },
           {
             "name": "max_cue_ms",
@@ -3156,11 +3156,11 @@
               "type": "integer",
               "maximum": 60000,
               "minimum": 1000,
-              "description": "`vtt`, `srt`: longest cue.",
+              "description": "`vtt`, `srt`: a segment longer than this is split into several cues (between words when it has word timings, else in proportion to its text).",
               "default": 7000,
               "title": "Max Cue Ms"
             },
-            "description": "`vtt`, `srt`: longest cue."
+            "description": "`vtt`, `srt`: a segment longer than this is split into several cues (between words when it has word timings, else in proportion to its text)."
           },
           {
             "name": "max_line_chars",
@@ -3170,11 +3170,11 @@
               "type": "integer",
               "maximum": 200,
               "minimum": 20,
-              "description": "`vtt`, `srt`: characters per cue (two lines).",
+              "description": "`vtt`, `srt`: the most characters of a cue; a cue over half of it is shown on two lines.",
               "default": 84,
               "title": "Max Line Chars"
             },
-            "description": "`vtt`, `srt`: characters per cue (two lines)."
+            "description": "`vtt`, `srt`: the most characters of a cue; a cue over half of it is shown on two lines."
           },
           {
             "$ref": "#/components/parameters/XRequestId"
@@ -3185,7 +3185,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The transcript: the canonical document (format version 1), `application/json`. The exports (`text/vtt`, `application/x-subrip`, `text/plain`, UTF-8) are not served by this release.",
+            "description": "The transcript: the canonical document (format version 1, `application/json`; its JSON Schema is `schemas/speech-transcript-1.json` in the repository), or with `format=vtt|srt|txt` an export (`text/vtt`, `application/x-subrip`, `text/plain`; UTF-8).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3260,7 +3260,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `format_unavailable`, `invalid_params`.",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4743,18 +4743,21 @@
         "properties": {
           "code": {
             "type": "string",
-            "title": "Code"
+            "title": "Code",
+            "description": "Language code, as on the segments."
           },
           "speech_ms": {
             "type": "integer",
             "minimum": 0.0,
-            "title": "Speech Ms"
+            "title": "Speech Ms",
+            "description": "Speech time of the segments in this language."
           },
           "share": {
             "type": "number",
             "maximum": 1.0,
             "minimum": 0.0,
-            "title": "Share"
+            "title": "Share",
+            "description": "`speech_ms` over the speech time of all segments with a language."
           }
         },
         "additionalProperties": true,
@@ -4990,8 +4993,9 @@
           },
           "end_ms": {
             "type": "integer",
-            "minimum": 0.0,
-            "title": "End Ms"
+            "minimum": 1.0,
+            "title": "End Ms",
+            "description": "Above `start_ms`."
           },
           "speaker": {
             "anyOf": [
@@ -5014,11 +5018,13 @@
                 "type": "null"
               }
             ],
-            "title": "Language"
+            "title": "Language",
+            "description": "The language the segment was routed to and recognised as."
           },
           "text": {
             "type": "string",
-            "title": "Text"
+            "title": "Text",
+            "description": "Display text, NFC, single spaces."
           },
           "text_raw": {
             "anyOf": [
@@ -5029,7 +5035,8 @@
                 "type": "null"
               }
             ],
-            "title": "Text Raw"
+            "title": "Text Raw",
+            "description": "The recogniser's plain form, or null."
           },
           "confidence": {
             "anyOf": [
@@ -5042,7 +5049,8 @@
                 "type": "null"
               }
             ],
-            "title": "Confidence"
+            "title": "Confidence",
+            "description": "Comparable only within one recogniser."
           },
           "words": {
             "anyOf": [
@@ -5068,14 +5076,21 @@
               "failed",
               "not_requested"
             ],
-            "title": "Word Timings"
+            "title": "Word Timings",
+            "description": "`native` (from the recogniser), `aligned` (from an aligner), `unavailable` (no model), `failed` (the aligner gave none for this segment), `not_requested`."
           },
           "flags": {
             "items": {
-              "type": "string"
+              "type": "string",
+              "x-known-values": [
+                "forced_cut",
+                "overlap",
+                "low_confidence"
+              ]
             },
             "type": "array",
-            "title": "Flags"
+            "title": "Flags",
+            "description": "`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), `low_confidence`."
           }
         },
         "additionalProperties": true,
@@ -5099,7 +5114,8 @@
           "file_id": {
             "type": "string",
             "format": "uuid",
-            "title": "File Id"
+            "title": "File Id",
+            "description": "The file the job transcribed."
           },
           "duration_ms": {
             "anyOf": [
@@ -5111,7 +5127,8 @@
                 "type": "null"
               }
             ],
-            "title": "Duration Ms"
+            "title": "Duration Ms",
+            "description": "The media's duration, when known."
           },
           "channels": {
             "anyOf": [
@@ -5123,7 +5140,8 @@
                 "type": "null"
               }
             ],
-            "title": "Channels"
+            "title": "Channels",
+            "description": "Audio channels of the source, when known."
           },
           "timeline": {
             "$ref": "#/components/schemas/Timeline"
@@ -5173,7 +5191,21 @@
               "$ref": "#/components/schemas/Range"
             },
             "type": "array",
-            "title": "Sample Ranges"
+            "title": "Sample Ranges",
+            "description": "Up to three stretches (at most 10 s each) where only this speaker talks, longest first."
+          },
+          "channel": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Channel",
+            "description": "With channel diarization: the source channel."
           }
         },
         "additionalProperties": true,
@@ -5191,7 +5223,16 @@
           "stage": {
             "type": "string",
             "title": "Stage",
-            "description": "`prepare`, `vad`, `language_id`, `recognition`, `alignment`, `diarization`, `punctuation`."
+            "description": "The stage.",
+            "x-known-values": [
+              "prepare",
+              "vad",
+              "language_id",
+              "recognition",
+              "alignment",
+              "diarization",
+              "punctuation"
+            ]
           },
           "status": {
             "type": "string",
@@ -5201,7 +5242,8 @@
               "skipped",
               "failed"
             ],
-            "title": "Status"
+            "title": "Status",
+            "description": "`partial`: it ran, but not for every segment (see `reason`)."
           },
           "reason": {
             "anyOf": [
@@ -5213,7 +5255,16 @@
               }
             ],
             "title": "Reason",
-            "description": "For skipped, partial, failed."
+            "description": "For `skipped`, `partial`, `failed`: `not_requested`, `not_needed` (nothing to do, e.g. the language was given), `native` (the recogniser did it), `no_model`, `failed`, `no_turn` (diarization: some segments overlap no speaker turn), or an error code.",
+            "x-known-values": [
+              "not_requested",
+              "not_needed",
+              "native",
+              "no_model",
+              "failed",
+              "no_turn",
+              "not_finished"
+            ]
           },
           "model": {
             "anyOf": [
@@ -5224,7 +5275,8 @@
                 "type": "null"
               }
             ],
-            "title": "Model"
+            "title": "Model",
+            "description": "The catalogue id of the model that ran."
           },
           "models": {
             "anyOf": [
@@ -5250,7 +5302,8 @@
                 "type": "null"
               }
             ],
-            "title": "Library"
+            "title": "Library",
+            "description": "The adapter's library and its version."
           },
           "location": {
             "anyOf": [
@@ -5265,7 +5318,30 @@
                 "type": "null"
               }
             ],
-            "title": "Location"
+            "title": "Location",
+            "description": "`remote`: audio left the deployment (see `vendor`, `region`)."
+          },
+          "vendor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vendor"
+          },
+          "region": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region"
           },
           "device": {
             "anyOf": [
@@ -5276,7 +5352,74 @@
                 "type": "null"
               }
             ],
-            "title": "Device"
+            "title": "Device",
+            "description": "`cuda`, `cpu`, `mps`; absent for remote."
+          },
+          "fallback_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback From",
+            "description": "The model that failed before this one."
+          },
+          "confidence_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confidence Kind",
+            "description": "What segment `confidence` means for this recogniser (recognition only)."
+          },
+          "word_unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Word Unit",
+            "description": "Alignment: what a word is (`word`, `character`)."
+          },
+          "skipped_languages": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skipped Languages",
+            "description": "Languages the stage did not cover."
+          },
+          "candidates": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidates",
+            "description": "Language identification: the allowed answers."
           },
           "duration_ms": {
             "anyOf": [
@@ -5288,7 +5431,8 @@
                 "type": "null"
               }
             ],
-            "title": "Duration Ms"
+            "title": "Duration Ms",
+            "description": "How long the stage ran."
           }
         },
         "additionalProperties": true,
@@ -5297,7 +5441,8 @@
           "stage",
           "status"
         ],
-        "title": "Stage"
+        "title": "Stage",
+        "description": "What one stage of the pipeline did. Engine-neutral: model ids are catalogue ids."
       },
       "Stats": {
         "properties": {
@@ -5309,12 +5454,14 @@
           "word_count": {
             "type": "integer",
             "minimum": 0.0,
-            "title": "Word Count"
+            "title": "Word Count",
+            "description": "Whitespace-separated tokens of the segments' text."
           },
           "speech_ms": {
             "type": "integer",
             "minimum": 0.0,
-            "title": "Speech Ms"
+            "title": "Speech Ms",
+            "description": "The sum of the segments' durations."
           }
         },
         "additionalProperties": true,
@@ -5344,7 +5491,8 @@
                 "type": "null"
               }
             ],
-            "title": "Edit Id"
+            "title": "Edit Id",
+            "description": "The edit that made that file, after a re-time."
           },
           "derived_from": {
             "anyOf": [
@@ -5365,7 +5513,8 @@
         "required": [
           "file_id"
         ],
-        "title": "Timeline"
+        "title": "Timeline",
+        "description": "On which file's timeline the times are."
       },
       "Transcript": {
         "properties": {
@@ -5398,7 +5547,8 @@
           },
           "complete": {
             "type": "boolean",
-            "title": "Complete"
+            "title": "Complete",
+            "description": "False for a partial transcript of a running or failed job."
           },
           "client_ref": {
             "anyOf": [
@@ -5409,7 +5559,8 @@
                 "type": "null"
               }
             ],
-            "title": "Client Ref"
+            "title": "Client Ref",
+            "description": "As submitted; the service never reads it."
           },
           "metadata": {
             "anyOf": [
@@ -5420,7 +5571,8 @@
                 "type": "null"
               }
             ],
-            "title": "Metadata"
+            "title": "Metadata",
+            "description": "As submitted; the service never reads it."
           },
           "source": {
             "$ref": "#/components/schemas/Source"
@@ -5435,7 +5587,8 @@
               "$ref": "#/components/schemas/LanguageShare"
             },
             "type": "array",
-            "title": "Languages"
+            "title": "Languages",
+            "description": "By speech time, largest first."
           },
           "stages": {
             "items": {
@@ -5504,7 +5657,17 @@
         "properties": {
           "code": {
             "type": "string",
-            "title": "Code"
+            "title": "Code",
+            "description": "Stable code; switch on it, never on `message`.",
+            "x-known-values": [
+              "word_timings_unavailable",
+              "diarization_unavailable",
+              "alignment_unavailable",
+              "alignment_failed",
+              "diarization_failed",
+              "punctuation_failed",
+              "language_id_failed"
+            ]
           },
           "stage": {
             "anyOf": [
@@ -5520,6 +5683,44 @@
           "message": {
             "type": "string",
             "title": "Message"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          },
+          "segments": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segments",
+            "description": "How many segments it concerns."
+          },
+          "ranges": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Range"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ranges"
           }
         },
         "additionalProperties": true,
@@ -5566,7 +5767,8 @@
         "properties": {
           "w": {
             "type": "string",
-            "title": "W"
+            "title": "W",
+            "description": "The word as it appears in the segment's `text`, with attached punctuation."
           },
           "start_ms": {
             "type": "integer",

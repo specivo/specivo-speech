@@ -15,12 +15,14 @@ from sqlalchemy import select, update
 
 from specivo_speech.core.ids import id_time
 from specivo_speech.registry import model_registry as reg
+from specivo_speech.stages.types import RecSegment
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.tables import files, job_events, jobs, outbox_events, transcripts
 from specivo_speech.transcript.v1 import Transcript
 from tests import helpers
 from tests.conftest import auth_headers, other_headers
+from tests.transcript_checks import assert_valid
 from tests.v1 import CONTENT, create_job, error, field_codes, transcribe, upload
 
 
@@ -485,13 +487,82 @@ class TestTranscript:
         outside = (await client.get(f"{url}?from_ms=5000", headers=auth_headers())).json()
         assert outside["segments"] == []
 
-    @pytest.mark.parametrize("fmt", ["vtt", "srt", "txt"])
-    async def test_exports_are_not_served_yet(self, client: AsyncClient, test_settings, fmt: str) -> None:
+    async def test_the_whole_document_is_streamed_with_its_length(self, client: AsyncClient, test_settings) -> None:
         await create_job(client)
         transcript_id = _succeed(test_settings)
+        (row,) = _rows(transcripts)
+        assert row["blob_key"].endswith(".json.zst") and row["bytes"] < row["json_bytes"] + 64
+        resp = await client.get(f"/v1/transcripts/{transcript_id}", headers=auth_headers())
+        assert int(resp.headers["content-length"]) == row["json_bytes"] == len(resp.content)
+        assert resp.headers["content-type"] == "application/json"
+        assert_valid(resp.json())
+
+    @pytest.mark.parametrize(
+        ("fmt", "media_type", "body"),
+        [
+            ("vtt", "text/vtt; charset=utf-8", "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nGood evening.\n"),
+            ("srt", "application/x-subrip; charset=utf-8", "1\n00:00:01,000 --> 00:00:02,500\nGood evening.\n"),
+            ("txt", "text/plain; charset=utf-8", "[00:00:01]\nGood evening.\n"),
+        ],
+    )
+    async def test_exports(self, client: AsyncClient, test_settings, fmt: str, media_type: str, body: str) -> None:
+        job = await create_job(client)
+        transcript_id = _succeed(test_settings)
         resp = await client.get(f"/v1/transcripts/{transcript_id}?format={fmt}", headers=auth_headers())
-        found = error(resp, 422)
-        assert found["code"] == "format_unavailable"
+        assert resp.status_code == 200, resp.text
+        assert (resp.headers["content-type"], resp.text) == (media_type, body)
+        by_job = await client.get(f"/v1/jobs/{job['id']}/transcript?format={fmt}", headers=auth_headers())
+        assert by_job.text == body
+
+    async def test_export_options_and_a_time_range(self, client: AsyncClient, test_settings) -> None:
+        await create_job(client)
+        speakers = [
+            RecSegment(0, 1000, 2000, "Hello there.", speaker="SPK_A", language="en"),
+            RecSegment(0, 2000, 3000, "Hi.", speaker="SPK_B", language="en"),
+        ]
+        transcript_id = helpers.succeed(helpers.claim(), helpers.store_of(test_settings), speakers)
+        url = f"/v1/transcripts/{transcript_id}"
+        vtt = (await client.get(f"{url}?format=vtt", headers=auth_headers())).text
+        assert "<v Speaker 1>Hello there.</v>" in vtt and "<v Speaker 2>Hi.</v>" in vtt
+        plain = (await client.get(f"{url}?format=vtt&speakers=false", headers=auth_headers())).text
+        assert "<v " not in plain
+        txt = (await client.get(f"{url}?format=txt&timestamps=false&from_ms=2000", headers=auth_headers())).text
+        assert txt == "Speaker 2: Hi.\n"
+        resp = await client.get(f"{url}?format=srt&max_cue_ms=10", headers=auth_headers())
+        assert error(resp, 422)["code"] == "invalid_params"
+
+    async def test_renders_are_cached_and_bounded_per_tenant(
+        self, client: AsyncClient, test_settings, north, monkeypatch
+    ) -> None:
+        from specivo_speech.api.v1.services import transcripts as service
+
+        renders: list[str] = []
+        real = service.render
+        monkeypatch.setattr(service, "render", lambda *args: renders.append("x") or real(*args))
+        await create_job(client)
+        transcript_id = _succeed(test_settings)
+        url = f"/v1/transcripts/{transcript_id}?format=srt"
+        first = await client.get(url, headers=auth_headers())
+        again = await client.get(url, headers=auth_headers())
+        assert first.text == again.text and renders == ["x"]  # the second came from the cache
+        monkeypatch.setitem(service.RENDERS.active, north.id, test_settings.transcript_renders_per_tenant)
+        resp = await client.get(f"{url}&speakers=false", headers=auth_headers())
+        found = error(resp, 503)
+        assert (found["code"], found["retryable"], resp.headers["retry-after"]) == ("busy", True, "1")
+        assert (await client.get(url, headers=auth_headers())).status_code == 200  # cached: no render needed
+
+    async def test_the_render_cache_is_off_at_zero(self, client: AsyncClient, test_settings, monkeypatch) -> None:
+        from specivo_speech.api.v1.services import transcripts as service
+
+        monkeypatch.setattr(test_settings, "transcript_render_cache_mb", 0)
+        renders: list[str] = []
+        real = service.render
+        monkeypatch.setattr(service, "render", lambda *args: renders.append("x") or real(*args))
+        await create_job(client)
+        transcript_id = _succeed(test_settings)
+        for _ in range(2):
+            assert (await client.get(f"/v1/transcripts/{transcript_id}?format=txt", headers=auth_headers())).is_success
+        assert renders == ["x", "x"]
 
     async def test_a_missing_blob_is_404(self, client: AsyncClient, test_settings) -> None:
         await create_job(client)

@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 from specivo_speech.pipeline.assemble import MAX_SEGMENT_MS, assemble
-from specivo_speech.pipeline.legacy import engine_raw
 from specivo_speech.pipeline.state import PipelineState
 from specivo_speech.stages.types import AudioRef, Chunk, RecognizedChunk, RecSegment, Turn, Word
 
@@ -107,18 +106,3 @@ def test_long_segments_are_capped_between_words() -> None:
     out = assemble(_state([seg], [chunk]), punctuated=False)
     assert len(out) == 3 and all(s.end_ms - s.start_ms <= MAX_SEGMENT_MS for s in out)
     assert " ".join(s.text for s in out) == text
-
-
-def test_the_legacy_shape_for_the_transcript() -> None:
-    chunk = Chunk(0, 0, 10_000)
-    seg = RecSegment(0, 1_234, 2_000, "Hi.", words=_words(("Hi.", 1_234, 2_000)), word_source="aligned", speaker="S1")
-    raw = engine_raw(_state([seg], [chunk]), [seg])
-    assert raw["detected_language"] == "en"
-    assert raw["result"]["segments"][0] == {
-        "start": 1.234,
-        "end": 2.0,
-        "text": "Hi.",
-        "text_raw": None,
-        "speaker": "S1",
-        "words": [{"w": "Hi.", "start": 1.234, "end": 2.0, "conf": 0.9}],
-    }

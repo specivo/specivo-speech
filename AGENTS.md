@@ -80,7 +80,13 @@ Rules:
   ids only, never a client file name). The interface is synchronous; the API calls it
   only through `api.blobs.blob_io` (a thread pool of its own, `BLOB_IO_THREADS`; also
   for parsing or rendering a stored transcript), never on the event loop or in the
-  default pool. Upload requests pass `api/upload_limits.py` (matched on the route path, also
+  default pool. Transcripts are stored as zstd-compressed canonical JSON
+  (`transcript/storage.py`, `transcripts/<id>.json.zst`); the format's models are
+  `transcript/v1.py`, its JSON Schema `schemas/speech-transcript-1.json` (`make
+  transcript-schema`; `make lint` fails when it is stale), the exports
+  `transcript/export.py`. Views and exports are rendered within the per-tenant render
+  slots (`TRANSCRIPT_RENDERS_PER_TENANT`) and cached (`TRANSCRIPT_RENDER_CACHE_MB`).
+  Upload requests pass `api/upload_limits.py` (matched on the route path, also
   under `ROOT_PATH`: size before the body is read, `MAX_CONCURRENT_UPLOADS`, a minimum
   rate), then the per-tenant slots (`MAX_CONCURRENT_UPLOADS_PER_TENANT`) and the form
   reader's own size cap. The API and the workers use
@@ -141,7 +147,7 @@ PostgreSQL 19 (`SPECIVO_SPEECH_PG_IMAGE` overrides the image of the test and dev
 
 ```
 make install                  # .venv with server, s3, daemon-cpu and dev extras
-make lint                     # ruff check, ruff format --check, ty check, lint-imports
+make lint                     # ruff check, ruff format --check, ty check, lint-imports, OpenAPI and transcript schema current
 make format                   # ruff --fix and ruff format
 make test-db-up               # test PostgreSQL :5455 and S3 server :9455 (tmpfs, project specivo-speech-test)
 make test                     # the whole suite (starts the S3 server); ARGS="tests/test_x.py" for a part

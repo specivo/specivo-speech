@@ -30,7 +30,6 @@ the job ``succeeded``.
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
 import uuid
 from collections.abc import Generator, Mapping
@@ -50,7 +49,6 @@ from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import recognition_audio
 from specivo_speech.pipeline.assemble import assemble as assemble_segments
-from specivo_speech.pipeline.legacy import engine_raw
 from specivo_speech.registry import model_registry as reg
 from specivo_speech.stages.types import AudioRef, StageName, VadOptions
 from specivo_speech.store.engine import begin, commit_outcome_unknown
@@ -58,8 +56,7 @@ from specivo_speech.store.repos import files, job_events, jobs, outbox, transcri
 from specivo_speech.store.repos.transcripts import NewTranscript
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
-from specivo_speech.transcript import v1
-from specivo_speech.transcript.assemble import Run, assemble, ms
+from specivo_speech.transcript import build, storage, v1
 from specivo_speech.workers import inference
 from specivo_speech.workers.steps import LostClaim, hand_over, input_file, remove_quietly
 from specivo_speech.workers.supervisor import StopSignal
@@ -156,14 +153,15 @@ def _write_transcript(job: JobRow, blobs: TenantBlobs, document: dict[str, Any])
     """Store the document as a blob (atomically); the row is written later."""
     transcript_id = uuid.UUID(document["id"])
     key = blob_keys.transcript(blobs.tenant, transcript_id)
-    content = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    stored = blobs.put_bytes(key, content)
+    encoded = storage.encode(document)
+    stored = blobs.put_bytes(key, encoded.content)
     return NewTranscript(
         id=transcript_id,
         job_id=job.id,
         blob_key=key,
         size=stored.size,
         sha256=stored.sha256,
+        json_bytes=encoded.json_bytes,
         format_version=TRANSCRIPT_FORMAT_VERSION,
         languages=[lang["code"] for lang in document["languages"]],
         duration_ms=document["source"]["duration_ms"],
@@ -307,7 +305,7 @@ def _duration_secs(audio: FileRow) -> float | None:
 @dataclass(frozen=True)
 class _Outcome:
     plan: Plan
-    raw: Any
+    output: build.Output
     transcribe_secs: float
     facts: dict[str, Any]
 
@@ -328,7 +326,7 @@ def _spec(settings: Settings) -> reg.ModelSpec:
 
 def _audio_ref(audio: _Audio) -> AudioRef:
     """The recognition audio for the stages: its probed duration, else its header's."""
-    known = ms(audio.duration) if audio.duration is not None else recognition_audio.duration_ms(audio.path)
+    known = _ms(audio.duration) if audio.duration is not None else recognition_audio.duration_ms(audio.path)
     return AudioRef(path=audio.path, duration_ms=known)
 
 
@@ -360,8 +358,14 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
         "warnings": warnings,
     }
     plan = dataclasses.replace(plan, warnings=warnings)
-    segments = assemble_segments(result.state, punctuated=spec.punctuation)
-    return _Outcome(plan=plan, raw=engine_raw(result.state, segments), transcribe_secs=transcribe_secs, facts=facts)
+    output = build.Output(
+        segments=assemble_segments(result.state, punctuated=spec.punctuation),
+        chunks=result.state.chunks,
+        recognized=result.state.recognized or (),
+        records=result.records,
+        warnings=warnings,
+    )
+    return _Outcome(plan=plan, output=output, transcribe_secs=transcribe_secs, facts=facts)
 
 
 def vad_options() -> VadOptions:
@@ -375,28 +379,32 @@ def vad_options() -> VadOptions:
     )
 
 
+def _ms(seconds: float) -> int:
+    """Seconds to whole milliseconds, never negative."""
+    return max(0, round(seconds * 1000))
+
+
+def _devices(manager: Any) -> dict[str, str]:
+    """The device each stage that runs on this worker used."""
+    device = manager.device
+    diarize = getattr(manager, "diarize_device", None) or device
+    return {"vad": "cpu", "recognition": device, "alignment": device, "diarization": diarize}
+
+
 def _document(job: JobRow, file: FileRow, manager: Any, outcome: _Outcome) -> dict[str, Any]:
     """The version 1 transcript of this run, validated by its models as it is built."""
-    plan, settings = outcome.plan, Settings.of(job)
     duration = outcome.facts["duration_secs"]
     transcript_id = new_id()
-    run = Run(
+    run = build.Run(
         transcript_id=transcript_id,
         job_id=job.id,
         file_id=file.id,
         created_at=id_time(transcript_id),
         request=dict(_mapping(job.request.get("transcription"))),
-        model_id=plan.model_id,
-        engine=plan.engine,
-        device=manager.device,
-        duration_ms=ms(duration) if duration is not None else None,
-        transcribe_ms=ms(outcome.transcribe_secs),
-        word_timings=settings.word_timings,
-        word_timings_supported=plan.word_timings_supported,
-        diarization=settings.diarization,
-        diarize_method=plan.diarize_method,
+        word_timings=Settings.of(job).word_timings,
+        duration_ms=_ms(duration) if duration is not None else None,
+        devices=_devices(manager),
         client_ref=job.client_ref,
         metadata=job.metadata,
-        warnings=plan.warnings,
     )
-    return assemble(outcome.raw, run)
+    return build.build(run, outcome.output)

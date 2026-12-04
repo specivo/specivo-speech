@@ -117,9 +117,10 @@ async def list_job_events(
     ),
 )
 async def get_job_transcript(
-    principal: Reader, store: Blobs, job_id: uuid.UUID, options: TranscriptOptions
+    principal: Reader, store: Blobs, settings: ApiSettings, job_id: uuid.UUID, options: TranscriptOptions
 ) -> Response:
     """The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the
     job is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it
     failed or was cancelled."""
-    return send(await transcripts.of_job(principal.tenant, job_id, options, store))
+    reading = transcripts.Reading(principal.tenant, store, settings)
+    return send(await transcripts.of_job(reading, job_id, options))

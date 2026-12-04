@@ -247,7 +247,7 @@ class Runner:
         records, before, intact = [], "", True
         for planned in plan:
             key = chain(before, planned)
-            record = StageRecord(stage=str(planned.stage), model=_model_of(planned))
+            record = StageRecord(stage=str(planned.stage), model=_model_of(planned), library=_library_of(planned))
             if planned.not_run is not None:
                 status = "ok" if planned.not_run.status == "ok" else "skipped"
                 records.append(record.but(status=status, reason=planned.not_run.reason, key=key))
@@ -418,3 +418,10 @@ class Runner:
 def _model_of(planned: PlannedStage) -> str | None:
     models = sorted({r.model_id for r in planned.routes if r.model_id})
     return ",".join(models) if models else None
+
+
+def _library_of(planned: PlannedStage) -> str | None:
+    """The adapters' libraries with their versions (``faster-whisper 1.2.1``)."""
+    infos = (route.adapter.info() for route in planned.routes)
+    libraries = sorted({f"{i.library} {i.version}" if i.version else i.library for i in infos})
+    return ",".join(libraries) if libraries else None

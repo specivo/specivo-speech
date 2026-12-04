@@ -26,6 +26,7 @@ from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, job_events, jobs, workers
 from specivo_speech.store.tables import outbox_events, transcripts, usage_records
 from specivo_speech.store.tables import workers as workers_table
+from specivo_speech.transcript import storage
 from specivo_speech.transcript.v1 import Transcript
 from specivo_speech.workers import inference, transcribe_job
 from specivo_speech.workers.daemon import Worker
@@ -112,7 +113,7 @@ def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
     assert job.result["model"] == "whisper-small" and job.result["language"] == "th"
     assert _kinds(north, job_id) == ["claimed", *["stage_started", "stage_finished"] * 2, "succeeded"]
     (transcript,) = _table(transcripts)
-    stored = json.loads(blobs.read_bytes(transcript["blob_key"]))
+    stored = storage.decode(blobs.read_bytes(transcript["blob_key"]))
     assert stored["segments"][0]["text"] == "Good morning."
     # the written document is a version 1 transcript, true to the run
     document = Transcript.model_validate(stored)
@@ -121,8 +122,11 @@ def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
     assert document.request["models"] == {"recognition": "whisper-small"}
     assert document.segments[0].confidence is None  # never derived from log probabilities
     assert document.segments[0].word_timings == "failed"  # text without word times from the engine
-    assert [s.stage for s in document.stages] == ["recognition", "alignment", "diarization"]
-    assert document.stages[2].reason == "not_requested" and document.speakers == []
+    stages = {s.stage: s for s in document.stages}  # from the job's stage records
+    assert list(stages) == ["vad", "language_id", "recognition", "alignment", "diarization", "punctuation"]
+    assert (stages["recognition"].status, stages["recognition"].model) == ("ok", "whisper-small")
+    assert stages["diarization"].reason == "not_requested" and document.speakers == []
+    assert document.segments[0].language == "en"  # what the (fake) recogniser reported for the segment
     assert transcript["segment_count"] == 1 and transcript["duration_ms"] == 1500
     (usage,) = _table(usage_records)
     assert (usage["kind"], usage["audio_ms"], usage["model_id"]) == ("transcription", 1500, "whisper-small")
@@ -163,7 +167,7 @@ def test_a_job_runs_on_either_blob_store(north: Tenant, blob_store: BlobStore) -
     assert _worker(blob_store).round(threading.Event())
     assert _job(north, job_id).status == "succeeded"
     (transcript,) = _table(transcripts)
-    assert json.loads(blob_store.read_bytes(transcript["blob_key"]))["segments"][0]["text"] == "Good morning."
+    assert storage.decode(blob_store.read_bytes(transcript["blob_key"]))["segments"][0]["text"] == "Good morning."
     assert [info.key for info in blob_store.list("t/")] == [transcript["blob_key"]]
     assert blob_store.scratch_dir is not None and list(blob_store.scratch_dir.iterdir()) == []
 
@@ -937,7 +941,7 @@ def test_a_retried_job_restores_the_finished_recognition(
     (recognition,) = [s for s in _job(north, job_id).stages or [] if s["stage"] == "recognition"]
     assert recognition["restored"] is True
     (transcript,) = _table(transcripts)
-    assert json.loads(blobs.read_bytes(transcript["blob_key"]))["segments"][0]["text"] == "Good morning."
+    assert storage.decode(blobs.read_bytes(transcript["blob_key"]))["segments"][0]["text"] == "Good morning."
     assert _keys(blobs, "work") == []
 
 

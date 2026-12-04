@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -10,10 +11,12 @@ from specivo_speech.blob.base import BlobStore
 from specivo_speech.blob.factory import open_store
 from specivo_speech.core.ids import id_time, new_id
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.pipeline.records import StageRecord
+from specivo_speech.stages.types import RecSegment, Word
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import jobs
 from specivo_speech.store.rows import JobRow
-from specivo_speech.transcript.assemble import Run, assemble
+from specivo_speech.transcript import build
 from specivo_speech.workers.transcribe_job import _finish, _write_transcript
 
 WORKER = uuid.UUID("01900000-0000-7000-8000-000000000001")
@@ -37,26 +40,27 @@ def claim(
     return job
 
 
-# An engine's output: one segment with word times, as WhisperX gives it.
-RAW: dict[str, Any] = {
-    "result": {
-        "segments": [
-            {
-                "start": 1.0,
-                "end": 2.5,
-                "text": " Good evening.",
-                "text_raw": "good evening",
-                "words": [
-                    {"word": "Good", "start": 1.0, "end": 1.4, "score": 0.91},
-                    {"word": "evening.", "start": 1.6, "end": 2.5, "score": 0.87},
-                ],
-            }
-        ]
-    },
-    "detected_language": "en",
-    "model_name": "large-v3",
-    "duration_secs": 12.5,
-}
+# The pipeline's output: one segment with aligned word times, and the stage records.
+SEGMENTS: tuple[RecSegment, ...] = (
+    RecSegment(
+        chunk_index=0,
+        start_ms=1000,
+        end_ms=2500,
+        text=" Good evening.",
+        text_raw="good evening",
+        language="en",
+        words=(Word("Good", 1000, 1400, 0.91), Word("evening.", 1600, 2500, 0.87)),
+        word_source="aligned",
+    ),
+)
+RECORDS: tuple[StageRecord, ...] = (
+    StageRecord("vad", "ok", model="silero-vad", library="faster-whisper 1.2.1", duration_ms=40),
+    StageRecord("language_id", "skipped", reason="not_needed"),
+    StageRecord("recognition", "ok", model="whisper-large-v3", library="faster-whisper 1.2.1", duration_ms=1250),
+    StageRecord("alignment", "ok", model="wav2vec2-align", library="whisperx 3.8.5", duration_ms=90),
+    StageRecord("diarization", "skipped", reason="not_requested"),
+    StageRecord("punctuation", "ok", reason="in_recognition"),
+)
 
 
 def add_recognition_copy(
@@ -93,8 +97,8 @@ def add_recognition_copy(
     return copy_id
 
 
-def document(job: JobRow, raw: dict[str, Any] | None = None, **run: Any) -> dict[str, Any]:
-    """The version 1 transcript the worker would write for ``raw``."""
+def document(job: JobRow, segments: Sequence[RecSegment] | None = None, **run: Any) -> dict[str, Any]:
+    """The version 1 transcript the worker would write for ``segments``."""
     transcript_id = run.pop("transcript_id", None) or new_id()
     given: dict[str, Any] = {
         "transcript_id": transcript_id,
@@ -102,27 +106,22 @@ def document(job: JobRow, raw: dict[str, Any] | None = None, **run: Any) -> dict
         "file_id": job.input_file_id or new_id(),
         "created_at": id_time(transcript_id),  # as the worker sets it
         "request": (job.request or {}).get("transcription") or {},
-        "model_id": "whisper-large-v3",
-        "engine": "whisperx",
-        "device": "cpu",
-        "duration_ms": 12500,
-        "transcribe_ms": 1250,
         "word_timings": "preferred",
-        "word_timings_supported": True,
-        "diarization": "off",
-        "diarize_method": "none",
+        "duration_ms": 12500,
+        "devices": {"recognition": "cpu", "alignment": "cpu"},
         "client_ref": job.client_ref,
         "metadata": job.metadata,
         **run,
     }
-    return assemble(RAW if raw is None else raw, Run(**given))
+    output = build.Output(segments=SEGMENTS if segments is None else segments, records=RECORDS)
+    return build.build(build.Run(**given), output)
 
 
 def succeed(
-    job: JobRow, store: BlobStore, raw: dict[str, Any] | None = None, worker_id: uuid.UUID = WORKER
+    job: JobRow, store: BlobStore, segments: Sequence[RecSegment] | None = None, worker_id: uuid.UUID = WORKER
 ) -> uuid.UUID:
     """Finish a claimed job as the worker does; returns the transcript's id."""
-    transcript = _write_transcript(job, store.for_tenant(TenantContext(job.tenant_id)), document(job, raw))
+    transcript = _write_transcript(job, store.for_tenant(TenantContext(job.tenant_id)), document(job, segments))
     with begin(TenantContext(job.tenant_id)) as conn:
         _finish(conn, job, worker_id, transcript, FACTS)
     return transcript.id
