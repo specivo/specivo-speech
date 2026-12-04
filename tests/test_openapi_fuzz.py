@@ -17,6 +17,7 @@ from schemathesis.specs.openapi.checks import (
 
 from specivo_speech.api.main import app
 from specivo_speech.core.settings import get_settings
+from tests import helpers
 from tests.conftest import TEST_API_KEY, Tenant, get_test_settings, store_key
 
 schema = schemathesis.openapi.from_asgi("/v1/openapi.json", app)
@@ -33,6 +34,7 @@ CHECKS = [
 @pytest.fixture
 def keyed(north: Tenant, tmp_path):
     store_key(north, TEST_API_KEY, ["admin", "operator"])
+    helpers.register_inference_worker()  # a live worker: submissions are planned, not 503 not_ready
     app.dependency_overrides[get_settings] = lambda: get_test_settings(tmp_path)
     yield
     app.dependency_overrides.clear()

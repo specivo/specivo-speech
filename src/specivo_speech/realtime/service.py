@@ -77,6 +77,13 @@ class GigaAMRecognizer:
         )
 
 
+def known_model(model_id: str) -> bool:
+    """The catalogue (with the deployment's overlay) has ``model_id``."""
+    from specivo_speech.core.settings import load_engine_settings
+
+    return catalogue.cached(load_engine_settings().models_overlay_dir).get(model_id) is not None
+
+
 def model_entry(model_id: str) -> ModelEntry:
     """The catalogue entry of ``model_id`` (with the deployment's overlay); ValueError
     when it is unknown or not allowed on the synchronous path (capability ``recognize``)."""

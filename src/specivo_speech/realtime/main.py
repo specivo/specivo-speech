@@ -22,7 +22,7 @@ import uuid
 from contextlib import asynccontextmanager
 from email.parser import BytesParser
 from email.policy import HTTP
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -36,11 +36,15 @@ from specivo_speech.realtime.service import (
     DeadlineExceeded,
     Recognition,
     RecognizeService,
+    known_model,
     model_entry,
     recognizer_for,
     resolve_language,
 )
 from specivo_speech.store import engine as store_engine
+
+if TYPE_CHECKING:
+    from specivo_speech.registry.catalogue import ModelEntry
 
 log = logging.getLogger("realtime")
 
@@ -106,6 +110,19 @@ def _log_failure(request: Request, status: int, started: float) -> None:
         audio_ms if audio_ms is not None else "-",
         " ".join(f"{k}={v}" for k, v in timings.items()),
     )
+
+
+def _pinned_entry(model_id: str, pinned: list[str]) -> ModelEntry:
+    """The entry of a model this worker pins: 409 for a known model it does not pin,
+    422 for an unknown one or one not allowed on the synchronous path."""
+    if model_id not in pinned and known_model(model_id):
+        raise RecognizeError(
+            409, "model_not_loaded", f"model '{model_id}' is not pinned on this worker; pinned: {', '.join(pinned)}"
+        )
+    try:
+        return model_entry(model_id)
+    except ValueError as exc:
+        raise RecognizeError(422, "invalid_params", str(exc)) from exc
 
 
 def create_app(
@@ -212,17 +229,7 @@ def create_app(
         if svc is None or not svc.ready:
             raise RecognizeError(503, "not_ready", "model is loading", {"Retry-After": "5"})
 
-        model_id = model or svc.model_ids[0]
-        try:
-            spec = model_entry(model_id)
-        except ValueError as exc:
-            raise RecognizeError(422, "invalid_params", str(exc)) from exc
-        if model_id not in svc.model_ids:
-            raise RecognizeError(
-                409,
-                "model_not_loaded",
-                f"model '{model_id}' is not pinned on this worker; pinned: {', '.join(svc.model_ids)}",
-            )
+        spec = _pinned_entry(model or svc.model_ids[0], svc.model_ids)
         try:
             lang = resolve_language(spec, language)
         except ValueError as exc:
@@ -289,7 +296,7 @@ def create_app(
         )
         return _response(
             request,
-            model_id,
+            spec.id,
             lang,
             decoded,
             result,
