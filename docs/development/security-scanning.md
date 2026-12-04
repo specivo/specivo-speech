@@ -63,6 +63,12 @@ For each finding:
    ```
 
    After the `exp:` date the entry stops applying and the finding comes back.
+   The entries in force, each with its reason, are in `.trivyignore`.
+4. **Python outside the virtualenv** (Trivy's `Python` target, not under
+   `/opt/venv`): the runtime images remove the base image's pip, whose vendored
+   copies of msgpack, urllib3 and setuptools trail their fixes. Nothing else in
+   the image installs Python packages outside `/opt/venv`; a finding there means
+   something new does.
 
 ## SBOM of a local image
 
