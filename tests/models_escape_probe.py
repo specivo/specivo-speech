@@ -1,0 +1,127 @@
+"""Run by tests/test_models_dir_escape.py in a fresh interpreter (never imported by pytest).
+
+Prepares the models directory from the environment (``MODELS_DIR``), then loads each
+stage adapter through its real loading code. Only the last step of each library's
+download (the function that would fetch bytes over the network) is replaced by a fake
+that writes a small file where the library asked for it and stops the load; everything
+before it (resolving the cache from the environment, creating directories) is the
+library's own. Prints JSON: where each library's cache resolves, which files the fakes
+wrote, and how each load ended.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from specivo_speech.core import models_dir
+
+
+class Fetched(Exception):  # noqa: N818 (an outcome)
+    """A fake download wrote its file: the load stops here."""
+
+
+written: dict[str, list[str]] = {}
+current = ["?"]
+
+
+def _write(path: str | Path) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"fake weights")
+    written.setdefault(current[0], []).append(str(target))
+    raise Fetched(str(target))
+
+
+def _patch_downloads() -> None:
+    import gigaam
+    import huggingface_hub
+    import pyannote.audio.utils.hf_hub as pyannote_hub
+    import torch.hub
+    import transformers.utils.hub as transformers_hub
+    from huggingface_hub import constants
+    from huggingface_hub.file_download import repo_folder_name
+
+    def hub_file(repo_id: str, filename: str, cache_dir: Any = None, subfolder: str | None = None) -> Path:
+        root = Path(cache_dir or constants.HF_HUB_CACHE) / repo_folder_name(repo_id=repo_id, repo_type="model")
+        return root / "snapshots" / "fake" / (subfolder or "") / filename
+
+    def snapshot_download(repo_id: str, *args: Any, cache_dir: Any = None, **kwargs: Any) -> str:
+        _write(hub_file(repo_id, "model.bin", cache_dir))
+        return ""
+
+    def hf_hub_download(repo_id: str, filename: str, *args: Any, cache_dir: Any = None, **kwargs: Any) -> str:
+        _write(hub_file(repo_id, filename, cache_dir, kwargs.get("subfolder")))
+        return ""
+
+    def download_url_to_file(url: str, dst: str, *args: Any, **kwargs: Any) -> None:
+        _write(dst)
+
+    def gigaam_download_file(url: str, file_path: str, *args: Any, **kwargs: Any) -> str:
+        _write(file_path)
+        return file_path
+
+    # The fakes take what the real functions take; ty compares the full signatures.
+    huggingface_hub.snapshot_download = snapshot_download  # ty: ignore[invalid-assignment] (faster-whisper)
+    transformers_hub.hf_hub_download = hf_hub_download  # ty: ignore[invalid-assignment] (aligners)
+    pyannote_hub.hf_hub_download = hf_hub_download  # ty: ignore[invalid-assignment] (pyannote)
+    torch.hub.download_url_to_file = download_url_to_file  # ty: ignore[invalid-assignment] (torchaudio)
+    gigaam._download_file = gigaam_download_file  # ty: ignore[invalid-assignment] (gigaam)
+
+
+def _resolved() -> dict[str, str]:
+    import huggingface_hub.constants as hf
+    import torch.hub
+
+    out = {
+        "HF_HOME": hf.HF_HOME,
+        "HF_HUB_CACHE": hf.HF_HUB_CACHE,
+        "HF_ASSETS_CACHE": hf.HF_ASSETS_CACHE,
+        "torch.hub": torch.hub.get_dir(),
+    }
+    xet = getattr(hf, "HF_XET_CACHE", None)
+    if xet:
+        out["HF_XET_CACHE"] = xet
+    return {k: str(v) for k, v in out.items()}
+
+
+def _loads() -> dict[str, Any]:
+    from specivo_speech.engines.align import Wav2Vec2Aligner
+    from specivo_speech.engines.diarize import PyannoteDiarizer
+    from specivo_speech.engines.gigaam_asr import GigaAMRecognizer
+    from specivo_speech.engines.silero import SileroVad
+    from specivo_speech.engines.whisper import WhisperRecognizer
+    from specivo_speech.registry import model_registry as reg
+
+    return {
+        "silero": lambda: SileroVad().load(),
+        "whisper": lambda: WhisperRecognizer().load(reg.get("whisper-base"), "cpu", "int8"),
+        "gigaam": lambda: GigaAMRecognizer().load(reg.get("gigaam-v4-ctc"), "cpu"),
+        "aligner-en": lambda: Wav2Vec2Aligner()._for("en"),
+        "aligner-th": lambda: Wav2Vec2Aligner()._for("th"),
+        "pyannote": lambda: PyannoteDiarizer(token="hf_fake").load(),
+    }
+
+
+def main() -> int:
+    root = models_dir.prepare()  # before any ML import, as the processes do
+    _patch_downloads()
+    outcomes: dict[str, str] = {}
+    for name, load in _loads().items():
+        current[0] = name
+        try:
+            load()
+            outcomes[name] = "loaded"
+        except Fetched:
+            outcomes[name] = "fetched"
+        except Exception as exc:
+            # A library that catches the fake's stop and raises its own error.
+            outcomes[name] = f"{type(exc).__name__}: {exc}"[:300]
+    print(json.dumps({"models_dir": str(root), "resolved": _resolved(), "written": written, "outcomes": outcomes}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

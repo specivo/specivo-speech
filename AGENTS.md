@@ -133,6 +133,18 @@ Rules:
   records every stage in `jobs.stages`, writes each finished stage's output as a
   checkpoint (`blob.keys.work`), and a later attempt of the same job restores it;
   checkpoints end with the job.
+- **Models directory:** every model weight and library cache lives in one directory,
+  `MODELS_DIR` (native default `~/.local/share/specivo-speech/models` or
+  `$XDG_DATA_HOME/specivo-speech/models`; `/models` in the images, a host directory
+  bind-mounted from `MODELS_HOST_DIR` in compose), never in `~/.cache` or an image.
+  `core.models_dir.prepare()` checks it (writable, or readable with
+  `MODELS_READ_ONLY=true`) and sets the libraries' cache variables (`HF_HOME`,
+  `HF_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, ...); the inference daemon, the
+  realtime worker and `fetch-models` call it before any ML import. GigaAM ignores the
+  environment: its adapter passes `MODELS_DIR/gigaam`. An adapter's library load goes
+  through `models_dir.loading()`, so a model missing from a read-only directory is
+  `ModelNotInstalled` with a message that names `fetch-models`.
+  `tests/test_models_dir_escape.py` checks that nothing is written elsewhere.
 - **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
   (argument templates with slots, no shell, whitelists of protocols, containers and
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,

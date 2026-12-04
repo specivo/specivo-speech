@@ -10,7 +10,8 @@ defaults are the ones the processes used before they shared this module.
 - ``DaemonSettings``: the batch daemon. Not cached: ``load_daemon_settings()`` reads the
   environment on every call, as the daemon always did (an operator restarting with a new
   environment, or a test changing a variable, sees the current value).
-- ``EngineSettings``: what the engines read when they load a model.
+- ``EngineSettings``: what the engines read when they load a model, and where the models
+  live (``MODELS_DIR``, ``MODELS_READ_ONLY``; see ``core.models_dir``).
 - ``DatabaseSettings``: the connection alone, for the migration and key commands.
 - ``JobSettings``: model defaults and retries of jobs (API and daemon).
 - ``QueueSettings``: leases, sweeps, retries, pools, shutdown and wake-ups (daemon).
@@ -33,9 +34,11 @@ Rules shared by every class:
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
@@ -381,11 +384,29 @@ def get_realtime_settings() -> RealtimeSettings:
     return RealtimeSettings()
 
 
+# Under the user's data directory when MODELS_DIR is unset (a native install); the
+# images set MODELS_DIR=/models.
+_MODELS_SUBDIR = Path("specivo-speech") / "models"
+
+
+def default_models_dir() -> Path:
+    """``$XDG_DATA_HOME/specivo-speech/models``, else ``~/.local/share/specivo-speech/models``
+    (the same path on Linux and macOS)."""
+    data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(data_home) if data_home and Path(data_home).is_absolute() else Path.home() / ".local" / "share"
+    return base / _MODELS_SUBDIR
+
+
 class EngineSettings(BaseSettings):
     """Read by the engines when they load a model (batch daemon and realtime worker)."""
 
     model_config = _COMMON
 
+    # The one directory every model weight and library cache lives in (core.models_dir).
+    models_dir: Path = Field(default_factory=default_models_dir, alias="MODELS_DIR")
+    # true: the directory is only read (a read-only mount, models fetched ahead of time
+    # with `specivo-speech fetch-models`); nothing is downloaded, a missing model fails.
+    models_read_only: EnvFlag = Field(default=False, alias="MODELS_READ_ONLY")
     hf_token: SecretStr | None = Field(default=None, alias="HF_TOKEN")
     whisper_threads: int = Field(default=8, alias="WHISPER_THREADS")
     # Unset: the engine's own default.
@@ -398,6 +419,11 @@ class EngineSettings(BaseSettings):
     vad_min_speech_ms: int = Field(default=250, ge=0, le=10_000, alias="VAD_MIN_SPEECH_MS")
     vad_min_silence_ms: int = Field(default=500, ge=0, le=10_000, alias="VAD_MIN_SILENCE_MS")
     vad_speech_pad_ms: int = Field(default=400, ge=0, le=2_000, alias="VAD_SPEECH_PAD_MS")
+
+    @field_validator("models_dir", mode="after")
+    @classmethod
+    def _absolute_models_dir(cls, v: Path) -> Path:
+        return v.expanduser().absolute()
 
     def hf_token_value(self) -> str | None:
         """The Hugging Face token itself, for the library call that needs it."""

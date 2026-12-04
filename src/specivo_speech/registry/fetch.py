@@ -1,16 +1,20 @@
-"""Download model weights ahead of time, into the cache the engine reads.
+"""Download model weights ahead of time, into the models directory (``MODELS_DIR``).
 
-A container that runs the models may sit on an internal network with no way out, so it
-cannot download weights on first use. Run this once, from a container that can reach
-the internet and shares the cache volume, before the services start::
+A container that runs the models may sit on an internal network with no way out, or
+mount the models directory read-only (``MODELS_READ_ONLY=true``), so it cannot download
+weights on first use. Run this once, from a container that can reach the internet and
+mounts the same directory read-write, before the services start::
 
     specivo-speech fetch-models                  # the models of REALTIME_MODEL and DEFAULT_MODEL
     specivo-speech fetch-models gigaam-v4-ctc    # named model ids
 
-Only GigaAM weights are fetched here (the checkpoint, plus the voice-activity model that
-long-form transcription needs). Other engines fetch their own weights when they load.
-Files already present with the right checksum are left alone; a file with a wrong
-checksum (an interrupted download) is fetched again. Exits non-zero on any failure.
+Recognisers are fetched: GigaAM (the checkpoint, plus its voice-activity model) into
+``MODELS_DIR/gigaam``, Whisper (the faster-whisper files) into the Hugging Face cache
+under ``MODELS_DIR/huggingface``, exactly where the engines look. Aligners and the
+diarizer still download on first use (models install, later, fetches them too). The
+command always needs write access, whatever ``MODELS_READ_ONLY`` says. Files already
+present (with the right checksum, for GigaAM) are left alone; a GigaAM file with a
+wrong checksum (an interrupted download) is fetched again. Exits non-zero on any failure.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import logging
 import sys
 from pathlib import Path
 
+from specivo_speech.core import models_dir
 from specivo_speech.registry import model_registry as reg
 
 log = logging.getLogger("fetch_models")
@@ -57,17 +62,16 @@ def md5_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def fetch_gigaam(name: str, cache_dir: Path | None = None) -> str:
-    """Make sure ``<cache>/<name>.ckpt`` exists with the package's checksum.
+def fetch_gigaam(name: str, root: Path) -> str:
+    """Make sure ``<root>/<name>.ckpt`` exists with the package's checksum.
 
     Uses the package's own download helper and checksums (gigaam 1.0.0:
-    ``_download_model``, ``_MODEL_HASHES``, ``_CACHE_DIR``; private names, pinned
-    package), so the file lands exactly where ``gigaam.load_model(name)`` looks for it.
-    Returns "present" or "downloaded".
+    ``_download_model``, ``_MODEL_HASHES``; private names, pinned package), so the file
+    lands exactly where the adapter's ``gigaam.load_model(name, download_root=root)``
+    looks for it. Returns "present" or "downloaded".
     """
     import gigaam
 
-    root = Path(cache_dir or gigaam._CACHE_DIR)
     path = root / f"{name}.ckpt"
     expected = gigaam._MODEL_HASHES.get(name)
 
@@ -87,8 +91,51 @@ def fetch_gigaam(name: str, cache_dir: Path | None = None) -> str:
     return "downloaded"
 
 
-def fetch(model_ids: list[str], cache_dir: Path | None = None) -> int:
-    """Fetch weights for ``model_ids``; returns the number of failures."""
+def fetch_whisper(spec: reg.ModelSpec) -> str:
+    """Make sure the faster-whisper files of ``spec`` are in the Hugging Face cache
+    (``HF_HUB_CACHE``, set under MODELS_DIR by ``models_dir.prepare``), where the
+    adapter's ``WhisperModel`` loads them from. Returns "present" or "downloaded"."""
+    from faster_whisper.utils import download_model
+
+    name = reg.whisper_model_name(spec)
+    try:
+        download_model(name, local_files_only=True)
+        return "present"
+    except Exception:  # not in the cache (huggingface_hub's LocalEntryNotFoundError)
+        pass
+    try:
+        download_model(name)
+    except Exception as exc:
+        raise FetchError(f"download of Whisper '{name}' failed: {exc}") from exc
+    return "downloaded"
+
+
+def _fetch_gigaam_files(spec: reg.ModelSpec, root: Path, done: set[str]) -> int:
+    failures = 0
+    for name in gigaam_files(spec):
+        if name in done:
+            continue
+        done.add(name)
+        try:
+            print(f"{spec.id}: {name}.ckpt {fetch_gigaam(name, root)}")
+        except Exception as exc:
+            print(f"{spec.id}: {name}.ckpt FAILED: {exc}", file=sys.stderr)
+            failures += 1
+    return failures
+
+
+def _fetch_whisper_files(spec: reg.ModelSpec) -> int:
+    try:
+        print(f"{spec.id}: {fetch_whisper(spec)}")
+        return 0
+    except Exception as exc:
+        print(f"{spec.id}: FAILED: {exc}", file=sys.stderr)
+        return 1
+
+
+def fetch(model_ids: list[str], root: Path) -> int:
+    """Fetch weights for ``model_ids`` into the models directory ``root`` (its cache
+    variables already set); returns the number of failures."""
     failures = 0
     done: set[str] = set()
     for model_id in model_ids:
@@ -96,34 +143,26 @@ def fetch(model_ids: list[str], cache_dir: Path | None = None) -> int:
         if spec is None:
             print(f"{model_id}: unknown model id", file=sys.stderr)
             failures += 1
-            continue
-        if spec.engine != "gigaam":
+        elif spec.engine == "gigaam":
+            failures += _fetch_gigaam_files(spec, models_dir.gigaam_dir(root), done)
+        elif spec.engine == "whisperx":
+            failures += _fetch_whisper_files(spec)
+        else:
             print(f"{model_id}: engine '{spec.engine}' fetches its weights itself when it loads")
-            continue
-        for name in gigaam_files(spec):
-            if name in done:
-                continue
-            done.add(name)
-            try:
-                state = fetch_gigaam(name, cache_dir)
-                print(f"{model_id}: {name}.ckpt {state}")
-            except Exception as exc:
-                print(f"{model_id}: {name}.ckpt FAILED: {exc}", file=sys.stderr)
-                failures += 1
     return failures
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="specivo-speech fetch-models", description="Download model weights into the engine cache."
+        prog="specivo-speech fetch-models",
+        description="Download model weights into the models directory (MODELS_DIR; needs write access).",
     )
     parser.add_argument("models", nargs="*", help="model ids (default: REALTIME_MODEL and DEFAULT_MODEL)")
-    parser.add_argument(
-        "--cache-dir", type=Path, default=None, help="GigaAM cache directory (default: the package's, ~/.cache/gigaam)"
-    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    failures = fetch(args.models or default_model_ids(), args.cache_dir)
+    # Before any ML import: the libraries read their cache variables when imported.
+    root = models_dir.prepare(writable=True)
+    failures = fetch(args.models or default_model_ids(), root)
     return 1 if failures else 0
 
 

@@ -3,6 +3,8 @@
 One uvicorn worker process on purpose: the model is loaded once and recognitions are
 serialised by the service's gate. Host and port from REALTIME_HOST / REALTIME_PORT;
 behind a reverse proxy, ROOT_PATH, PROXY_HEADERS and FORWARDED_ALLOW_IPS as for the API.
+The models directory (``MODELS_DIR``) is checked and every library cache pointed at it
+before the app (and with it any ML library) is imported.
 """
 
 import logging
@@ -12,6 +14,7 @@ from typing import Any
 
 import uvicorn
 
+from specivo_speech.core import models_dir
 from specivo_speech.core.settings import RealtimeSettings, get_settings
 
 
@@ -21,6 +24,7 @@ def main(proxy_overrides: Mapping[str, Any] | None = None) -> None:
     get_settings().require_database_password()  # it reads API keys from the database
     settings = RealtimeSettings()
     _harden(settings)
+    models_dir.prepare()  # ModelsDirError: the command prints the fix and exits 2
     uvicorn.run(
         "specivo_speech.realtime.main:app",
         host=settings.host,

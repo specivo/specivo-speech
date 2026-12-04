@@ -13,6 +13,11 @@ start (waiting for the database, loading the model) stops the daemon after the s
 in progress, with exit code 0. If the job had to be left running, the process ends
 with ``os._exit(0)`` once the worker is marked stopped, so the abandoned thread cannot
 hold it. A default model that fails to load ends the process with exit code 1.
+
+A daemon of the inference pool checks the models directory (``MODELS_DIR``) and points
+every library cache at it before anything imports an ML library
+(``core.models_dir.prepare``); a directory it cannot use ends the start with a message
+that gives the fix.
 """
 
 from __future__ import annotations
@@ -193,6 +198,10 @@ def _run() -> None:
     worker_id: uuid.UUID | None = None
     config = QueueConfig.from_settings(settings)
     _harden(settings, config)
+    if not _media_only(config):
+        from specivo_speech.core import models_dir
+
+        models_dir.prepare(settings)  # ModelsDirError: the command prints the fix and exits 2
     try:
         wait_for_schema(settings)
         worker_id = _register(config)

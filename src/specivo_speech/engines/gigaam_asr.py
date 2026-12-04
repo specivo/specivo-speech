@@ -22,7 +22,8 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from specivo_speech.core.settings import load_engine_settings
+from specivo_speech.core import models_dir
+from specivo_speech.core.settings import EngineSettings, load_engine_settings
 from specivo_speech.engines import batching, recognition_audio
 from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
 from specivo_speech.engines.versions import library_version
@@ -98,17 +99,32 @@ class _Model:
         return out
 
 
+def checkpoint_dir(model: ModelEntry, settings: EngineSettings) -> str:
+    """Where GigaAM's checkpoint is (``MODELS_DIR/gigaam``, not the package's
+    ``~/.cache/gigaam``). With a read-only directory a missing checkpoint fails here,
+    before the package would try to download it."""
+    root = models_dir.gigaam_dir(settings.models_dir)
+    name = model.weights or "v4_ctc"
+    if settings.models_read_only and not (root / f"{name}.ckpt").is_file():
+        hint = models_dir.fetch_hint(model.id)
+        raise models_dir.not_installed(f"GigaAM checkpoint {name}.ckpt", settings.models_dir, hint)
+    return str(root)
+
+
 def _load_backend(model: ModelEntry, device: str) -> GigaAMBackend:
     import gigaam  # import-guarded: only reached when the package exists
     import torch
 
     settings = load_engine_settings()
+    root = checkpoint_dir(model, settings)
     # TORCH_NUM_THREADS=0 (or less) leaves torch's own default.
     threads = settings.torch_num_threads if settings.torch_num_threads is not None else DEFAULT_THREADS
     if threads > 0:
         torch.set_num_threads(threads)
     torch_device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
-    return _Model(gigaam.load_model(model.weights or "v4_ctc", device=torch_device), torch_device)
+    with models_dir.loading(f"GigaAM model {model.id}", model.id, settings):
+        loaded = gigaam.load_model(model.weights or "v4_ctc", device=torch_device, download_root=root)
+    return _Model(loaded, torch_device)
 
 
 @dataclass

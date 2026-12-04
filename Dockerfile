@@ -10,8 +10,10 @@
 #
 # The process is chosen by the command: `specivo-speech api | realtime | daemon |
 # migrate | keys | fetch-models`. No model weights are downloaded at build time and no
-# token is a build argument: run `specivo-speech fetch-models` against the cache
-# volume, or let the engine download on first load.
+# token is a build argument. Weights live outside the image and the container, in the
+# models directory MODELS_DIR=/models: a host directory bind-mounted there (compose:
+# MODELS_HOST_DIR), owned by uid 10005. Run `specivo-speech fetch-models` against it,
+# or let the engine download on first load.
 
 # Base images pinned by digest (multi-platform index), so a rebuild gets the same
 # bytes. To update: `docker buildx imagetools inspect <image:tag>` and copy the
@@ -73,8 +75,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # ---------------------------------------------------------------------------
 # Runtime base: ffmpeg, curl for health checks, a non-root user, data directories.
-# Named volumes mounted on /data/* and /home/app/.cache inherit the ownership;
-# /data/scratch (mode 0700) is the media worker's scratch volume.
+# Named volumes mounted on /data/* inherit the ownership; /data/scratch (mode 0700) is
+# the media worker's scratch volume. /models is the mount point of the models
+# directory: a bind mount keeps the host directory's own ownership, so the host
+# directory must belong to uid 10005 (the processes check it at start).
 # ---------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS runtime
 # upgrade: Debian security fixes published since the base image was built.
@@ -83,14 +87,14 @@ RUN apt-get update && apt-get upgrade -y \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10005 app \
     && useradd -u 10005 -g 10005 -d /home/app -m app \
-    && mkdir -p /data/blobs /data/scratch \
-        /home/app/.cache/gigaam /home/app/.cache/huggingface \
-    && chown -R 10005:10005 /data /home/app \
+    && mkdir -p /data/blobs /data/scratch /models \
+    && chown -R 10005:10005 /data /home/app /models \
     && chmod 0700 /data/scratch
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     HOME=/home/app \
-    BLOB_LOCAL_DIR=/data/blobs
+    BLOB_LOCAL_DIR=/data/blobs \
+    MODELS_DIR=/models
 WORKDIR /home/app
 EXPOSE 8000
 
