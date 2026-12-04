@@ -21,8 +21,9 @@ In order:
 4. ``exec`` the tool.
 
 Any failure of steps 1 to 3 on Linux ends the launcher with exit code 125 and a line
-on standard error that starts with ``MARKER`` (``best_effort`` skips a missing
-Landlock only). Elsewhere (macOS, for development) only the limits apply, as far as
+on standard error that starts with ``MARKER``: also ``required`` on a kernel whose
+Landlock ABI is below 4 (no network rules). ``best_effort`` applies what the kernel
+offers. Elsewhere (macOS, for development) only the limits apply, as far as
 the system honours them.
 """
 
@@ -58,6 +59,11 @@ _SCOPE_ABSTRACT_UNIX_SOCKET, _SCOPE_SIGNAL = 1 << 0, 1 << 1
 # What the tool may touch besides its job directory.
 _SYSTEM_EXEC_DIRS = ("/usr", "/lib", "/lib64", "/lib32", "/bin")
 _SYSTEM_READ_FILES = ("/etc/ld.so.cache", "/etc/localtime", "/dev/null", "/dev/urandom")
+
+
+# The ABI versions that add TCP rules and scoping. ``required`` needs NETWORK_ABI.
+NETWORK_ABI = 4
+SCOPE_ABI = 6
 
 
 class SetupError(Exception):
@@ -143,8 +149,8 @@ def apply_landlock(libc: ctypes.CDLL, abi: int, exec_dirs: list[str], work_dirs:
     handled = _fs_rights(abi)
     attr = _RulesetAttr(
         handled_access_fs=handled,
-        handled_access_net=_NET_BIND_TCP | _NET_CONNECT_TCP if abi >= 4 else 0,
-        scoped=_SCOPE_ABSTRACT_UNIX_SOCKET | _SCOPE_SIGNAL if abi >= 6 else 0,
+        handled_access_net=_NET_BIND_TCP | _NET_CONNECT_TCP if abi >= NETWORK_ABI else 0,
+        scoped=_SCOPE_ABSTRACT_UNIX_SOCKET | _SCOPE_SIGNAL if abi >= SCOPE_ABI else 0,
     )
     ruleset = _check(
         libc.syscall(
@@ -201,9 +207,9 @@ def _linux_setup(config: dict) -> None:
     if mode == "off":
         return
     abi = landlock_abi(libc)
+    if mode == "required" and abi < NETWORK_ABI:
+        raise SetupError("Landlock is not available" if abi < 1 else f"Landlock ABI {abi} has no network rules")
     if abi < 1:
-        if mode == "required":
-            raise SetupError("Landlock is not available")
         return
     apply_landlock(libc, abi, config["exec_dirs"], config["work_dirs"])
 
