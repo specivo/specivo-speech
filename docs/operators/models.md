@@ -174,8 +174,8 @@ deployment that alternates between models does not load and unload one on every 
   not listed for its device) or is too large stops the daemon with exit code 2.
 - **Idle unload.** When the worker finds no job, `MODEL_IDLE_UNLOAD_SECS` unloads each model
   (warm ones excepted) not used for that long; `0`, the default, keeps them loaded.
-- After models are unloaded the worker collects garbage, frees the device caches and, on Linux
-  with glibc, returns freed memory to the system (`malloc_trim`).
+- After models are unloaded, and after every job, the worker collects garbage, frees the device
+  caches and, on Linux with glibc, returns freed memory to the system (`malloc_trim`).
 
 A worker also prefers jobs whose models it has loaded: see
 [the queue](../architecture/queue.md#claim) (`CLAIM_AFFINITY_MAX_SKIP_SECS`).
