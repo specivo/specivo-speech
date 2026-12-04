@@ -102,6 +102,10 @@ EXPOSE 8000
 FROM runtime AS api
 COPY --from=build-api /opt/venv /opt/venv
 USER 10005:10005
+# Liveness of the API process. A one-shot command (migrate, keys) exits before the first
+# probe. An API started with another --port needs its own probe (compose healthcheck).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:8000/healthz"]
 CMD ["specivo-speech", "api"]
 
 FROM runtime AS cuda
@@ -109,6 +113,10 @@ COPY --from=build-cuda /opt/venv /opt/venv
 ENV DEVICE=cuda \
     COMPUTE_TYPE=float16
 USER 10005:10005
+# No image-level probe: this image runs the daemon (no HTTP port) or another process
+# chosen by the command, and a fixed probe would mark the others unhealthy. Each compose
+# service sets the probe of its own process.
+HEALTHCHECK NONE
 CMD ["specivo-speech", "daemon"]
 
 # Last, so a plain `docker build .` gives the CPU image.
@@ -117,4 +125,8 @@ COPY --from=build-cpu /opt/venv /opt/venv
 ENV DEVICE=cpu \
     COMPUTE_TYPE=int8
 USER 10005:10005
+# No image-level probe: the same image runs the API, the realtime worker (another health
+# path) and the daemon (no HTTP port), so a fixed probe would mark some of them unhealthy.
+# Each compose service sets the probe of its own process.
+HEALTHCHECK NONE
 CMD ["specivo-speech", "api"]
