@@ -1,0 +1,25 @@
+# Accepted findings of the Trivy scans (`make trivy-fs`, `make trivy-image`, the release
+# gate). Each entry has a reason and an exp: date; after that date the finding comes back
+# and must be looked at again. See docs/development/security-scanning.md.
+
+# torch 2.8: arbitrary code execution through a crafted checkpoint loaded with
+# torch.load(weights_only=True); fixed in torch 2.10. Blocked: whisperx (3.8.5, and the
+# latest 3.8.6) requires torch~=2.8.0, and the whole lock shares one torch. Not reachable
+# from a client: the service loads checkpoints only from MODELS_DIR, whose files
+# `specivo-speech models install` checks against the catalogue's sha256 pins, and the
+# workers mount it read-only and offline. Clients send audio, never model files.
+# In the cpu and cuda images. Revisit when whisperx allows torch>=2.10.
+CVE-2026-24747 exp:2027-03-04
+
+# transformers 4.57: code execution or file writes through a crafted model repository
+# (remote code via config.json, LightGlue's trust_remote_code, tokenizer save_pretrained
+# path traversal); fixed in 5.3 to 5.10. Blocked: transformers 5.x needs
+# huggingface-hub>=1.5 and whisperx requires huggingface-hub<1.0. Not reachable from a
+# client: the only models loaded are the catalogue's wav2vec2 aligners, from pinned hub
+# commits with sha256-checked files, offline at job time; LightGlue and causal LM
+# loading are never used. Only in images with WhisperX (cuda, or cpu built with
+# CPU_ENGINE_EXTRA=daemon-cpu); not in the api or default cpu image.
+# Revisit when whisperx allows huggingface-hub>=1.0.
+CVE-2026-4372 exp:2027-03-04
+CVE-2026-5241 exp:2027-03-04
+CVE-2026-9856 exp:2027-03-04

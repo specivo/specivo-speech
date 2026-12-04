@@ -83,7 +83,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ---------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS runtime
 # upgrade: Debian security fixes published since the base image was built.
-RUN apt-get update && apt-get upgrade -y \
+# pip: the base image's own pip is not used at run time (the venv comes from the build
+# stage, without pip) and carries vendored copies of msgpack, urllib3 and setuptools that
+# trail their fixes; it is removed so the image ships no Python outside /opt/venv.
+RUN python -m pip uninstall -y --no-input pip \
+    && apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ffmpeg curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10005 app \
