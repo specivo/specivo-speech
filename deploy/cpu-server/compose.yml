@@ -6,7 +6,7 @@
 # - Configuration: copy .env.example from the repository root to .env next to this file.
 # - PostgreSQL is an existing server, reached through the external network `db_net`;
 #   connection settings come from .env (see .env.example). A direct session connection,
-#   not a transaction pooler: asyncpg's statement cache and the migration runner need it.
+#   not a transaction pooler: the migration runner's advisory lock needs it.
 # - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
 #   CPU weight, so the host's other services keep priority.
 # - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
@@ -67,10 +67,7 @@ services:
 
   speech-daemon:
     <<: *common
-    # A fixed host name makes the daemon's file claims (host:pid:token) recognisable
-    # after the container is recreated, so a file cut off by a restart is taken again at
-    # once instead of after STALE_CLAIM_SECS. Only valid with a single daemon replica.
-    hostname: speech-daemon
+    # A job cut off by a restart is taken again once its lease (STALE_CLAIM_SECS) runs out.
     command: ["specivo-speech", "daemon"]
     environment:
       DEVICE: cpu
