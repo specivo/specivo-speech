@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.v1.errors import ErrorCode, retry_later
+from specivo_speech.api.v1.readiness import ReadyCache
 from specivo_speech.api.v1.schemas.admin import (
     AdminStatus,
     BlobStoreHealth,
@@ -40,40 +41,6 @@ _PROBE_TIMEOUT_SECS = 5.0
 _STATUS_QUERY_TIMEOUT_SECS = 30.0
 
 
-class ReadyCache:
-    """The last readiness result for ``READY_CACHE_SECS``, probed by one request at a time:
-    a flood of ``/readyz`` calls costs at most one database and one store call per period."""
-
-    def __init__(self) -> None:
-        self._lock = asyncio.Lock()
-        self._result: tuple[float, bool] | None = None
-
-    def clear(self) -> None:
-        """Forget the result (tests: each runs in its own event loop, so a new lock too)."""
-        self._result = None
-        self._lock = asyncio.Lock()
-
-    def _fresh(self) -> bool | None:
-        if self._result is not None and time.monotonic() - self._result[0] < READY_CACHE_SECS:
-            return self._result[1]
-        return None
-
-    async def ready(self, store: BlobStore) -> bool:
-        cached = self._fresh()
-        if cached is not None:
-            return cached
-        async with self._lock:
-            cached = self._fresh()  # probed by the request this one waited for
-            if cached is None:
-                cached = await _probe(store)
-                self._result = (time.monotonic(), cached)
-            return cached
-
-
-READY_CACHE_SECS = 2.0
-READY = ReadyCache()
-
-
 async def _probe(store: BlobStore) -> bool:
     try:
         await asyncio.wait_for(ping(), _PROBE_TIMEOUT_SECS)
@@ -84,9 +51,12 @@ async def _probe(store: BlobStore) -> bool:
     return True
 
 
+READY = ReadyCache(_probe)
+
+
 async def check_ready(store: BlobStore) -> None:
     """The database and the blob store answer; else 503 ``not_ready`` (no detail of which).
-    The result is reused for ``READY_CACHE_SECS``."""
+    The result is reused for ``READY.ttl_secs`` (``api.v1.readiness``)."""
     if not await READY.ready(store):
         raise retry_later(503, ErrorCode.NOT_READY, "The service is not ready.")
 

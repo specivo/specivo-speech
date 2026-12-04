@@ -74,7 +74,7 @@ The thresholds are the operator's settings (`LANGUAGE_*`, [Settings](../operator
 | Short interjections in another language | Absorbed by smoothing; recognised with the surrounding language's model |
 | Closely related languages | Detection confuses them; give `language_candidates` or a fixed `language` |
 | Cost | One detection pass, and one recogniser load per language; more, shorter chunks. A two-language file costs noticeably more than a one-language file on a small machine |
-| Realtime recognition (`/api/v1/recognize`) | No detection stage and no code-switching: one language per call |
+| Realtime recognition (`/v1/recognize`) | No detection stage and no code-switching: one language per call: no separate detection stage (a pinned Whisper model detects the language when none is given; the pinned model covering `language` answers) |
 
 ## When a language has no model for a stage
 

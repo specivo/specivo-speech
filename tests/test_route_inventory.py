@@ -40,12 +40,17 @@ API_ROUTES = API_OPEN | {
     ("GET", "/v1/admin/status"),
 }
 
-REALTIME_ROUTES = {
-    ("GET", "/api/v1/recognize/health"),
+REALTIME_OPEN = {
+    ("GET", "/healthz"),
+    ("GET", "/readyz"),
+    ("GET", "/api/v1/recognize/health"),  # deprecated in 0.2.0
+}
+REALTIME_ROUTES = REALTIME_OPEN | {
+    ("POST", "/v1/recognize"),
+    # Deprecated in 0.2.0.
     ("GET", "/api/v1/recognize/status"),
     ("POST", "/api/v1/recognize"),
 }
-REALTIME_OPEN = {("GET", "/api/v1/recognize/health")}
 
 
 def _routes(app: FastAPI) -> dict[tuple[str, str], RouteContext]:
@@ -81,7 +86,8 @@ def test_every_v1_route_refuses_unknown_query_parameters():
     """A query model (``extra="forbid"``) or the ``no_query`` check, never neither."""
     from specivo_speech.api.v1.routers._contract import no_query
 
-    for (method, path), route in _routes(api_app).items():
+    routes = {**_routes(api_app), **_routes(create_app(service=None))}
+    for (method, path), route in routes.items():
         if not path.startswith("/v1/") or path == "/v1/openapi.json":
             continue
         checked = any(d.call is no_query for d in route.dependant.dependencies)

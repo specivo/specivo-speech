@@ -61,6 +61,38 @@ Languages (added in 0.2.0):
   `LANGUAGE_ISLAND_CONFIDENCE`, `MAX_LANGUAGES` ([Settings](operators/settings.md)).
 - No schema change and no data to convert.
 
+Realtime recognition (added in 0.2.0):
+
+- **`POST /v1/recognize` replaces `POST /api/v1/recognize`.** The new route is part of `/v1` and
+  its OpenAPI document, with the `/v1` key check and error body (`retryable`, `details`,
+  `insufficient_scope` for a missing scope, `internal_error`, `model_unavailable` and
+  `unsupported_language` where 0.1.0 answered `invalid_params`, unknown query parameters
+  refused). The realtime worker still serves it: route `/v1/recognize` at your reverse proxy to
+  the realtime worker, the rest of `/v1` to the API.
+- **The 0.1.0 routes are deprecated, not removed.** `POST /api/v1/recognize`,
+  `GET /api/v1/recognize/health` and `GET /api/v1/recognize/status` keep their 0.1.0 answers
+  (body, codes, ignored unknown query parameters) and add a `Deprecation` header and a `Link` to
+  the successor. They will be removed in a later minor release; move clients to `/v1/recognize`
+  ([Realtime recognition](integrators/realtime.md#deprecated-routes)).
+- **Health check:** point the realtime worker's probe at `GET /readyz` (every pinned model warm
+  and the database answering) instead of `GET /api/v1/recognize/health`. The `cpu-server`
+  example does. `GET /healthz` answers as soon as the process runs.
+- **Several pinned models:** `REALTIME_MODELS` (comma-separated) replaces `REALTIME_MODEL`, which
+  still works when `REALTIME_MODELS` is empty. Requests pick a model with `model`, or by
+  `language`. `whisper-base` and `whisper-small` may now be pinned (they need the `cpu` image
+  built with `CPU_ENGINE_EXTRA=daemon-cpu`, or the `cuda` image). Install every pinned model
+  first. New settings: `REALTIME_MEMORY_BUDGET_MB`, `REALTIME_GPU_MEMORY_BUDGET_MB`,
+  `REALTIME_COMPUTE_TYPE` ([Settings](operators/settings.md#realtime-worker)); the defaults need
+  no action.
+- **Behind a proxy:** give the realtime worker the same `FORWARDED_ALLOW_IPS` as the API (the
+  proxy's address), or keys with `allowed_cidrs` are checked against the proxy's address.
+- **Legacy status:** `GET /api/v1/recognize/status` shows `waiting`, `idle_secs` and
+  `load_error` only to a key with the `operator` scope.
+- **Usage records:** each answered recognize call now writes one row to `usage_records` (`kind`
+  `recognize`); the table exists since 0.1.0, so there is no migration. The realtime worker's
+  database role needs `INSERT` on `usage_records`, which the data-rights role of
+  [Production](operators/production.md) already has.
+
 ## Upgrading to 0.1.0
 
 0.1.0 is the first release. There is nothing to upgrade from: install it fresh.

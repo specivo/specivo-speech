@@ -1,0 +1,214 @@
+"""One recognize request, from the checked key to the answer (both routes run it).
+
+Ready check, routing, the body read into memory, the in-memory decode (at most
+``_MAX_PARALLEL_DECODES`` at once, refused as ``busy`` beyond), the length check, the
+silence shortcut, the model behind its gate with the deadline, the answer. Nothing is
+written anywhere; the usage record goes out after the answer (``realtime.usage``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import Request
+
+from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
+from specivo_speech.core.settings import RealtimeSettings
+from specivo_speech.realtime import audio
+from specivo_speech.realtime.body import bad_audio, read_audio
+from specivo_speech.realtime.pinned import PinnedModels
+from specivo_speech.realtime.service import Busy, DeadlineExceeded, Recognition, RecognizeService
+from specivo_speech.realtime.usage import RecognizeUsage
+from specivo_speech.registry.catalogue import ModelEntry
+
+log = logging.getLogger("realtime")
+
+# Decoding runs before the model gate; this bounds how many ffmpeg processes run at once.
+MAX_PARALLEL_DECODES = 2
+# Request bodies read at once (each up to RECOGNIZE_MAX_BYTES in memory); beyond: busy.
+MAX_PARALLEL_BODIES = 16
+# Decode this much past the limit, so "too long" can be told from "exactly at the limit".
+_DECODE_MARGIN_SECS = 1.0
+# The language of a detecting model's answer when it never ran (silence).
+UNDETERMINED = "und"
+
+
+@dataclass(frozen=True)
+class Params:
+    model: str | None = None
+    language: str | None = None
+    words: bool = False
+    text: str = "both"
+
+
+@dataclass(frozen=True)
+class Answer:
+    body: dict[str, Any]
+    usage: RecognizeUsage
+
+
+def _busy() -> ApiError:
+    return retry_later(503, ErrorCode.BUSY, "The recogniser is busy; retry shortly.", 1)
+
+
+@dataclass
+class _Clock:
+    """One request as it runs: its parameters, its start and deadline (``loop.time()``
+    values) and its timings."""
+
+    request: Request
+    params: Params
+    legacy: bool
+    loop: asyncio.AbstractEventLoop
+    start: float
+    deadline: float
+    deadline_secs: float
+    timings: dict[str, int]
+
+    def ms_since(self, t: float) -> int:
+        return int((self.loop.time() - t) * 1000)
+
+
+async def run(request: Request, params: Params, *, legacy: bool = False) -> Answer:
+    cfg: RealtimeSettings = request.app.state.settings
+    models: PinnedModels | None = request.app.state.models
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    clock = _Clock(request, params, legacy, loop, start, start + cfg.deadline_secs, cfg.deadline_secs, {})
+    request.state.timings = clock.timings  # read by the failure log line
+
+    if models is None or not models.ready:
+        raise retry_later(503, ErrorCode.NOT_READY, "The models are loading.", 5)
+    service, entry, language = models.route(params.model, params.language, legacy=legacy)
+
+    decoded = await _decode(request, cfg, clock)
+    request.state.audio_ms = decoded.duration_ms
+    if decoded.duration_ms > cfg.max_seconds * 1000:
+        raise ApiError(413, ErrorCode.TOO_LARGE, f"The audio is longer than the limit of {cfg.max_seconds:g}s.")
+    if decoded.duration_ms > service.window_secs * 1000:
+        # several model calls (windows): the longer deadline, from the request start
+        clock.deadline_secs = max(cfg.deadline_secs, cfg.long_deadline_secs)
+        clock.deadline = start + clock.deadline_secs
+
+    if decoded.rms_dbfs() < cfg.silence_dbfs:
+        result, wait_ms, inference_ms = Recognition(text="", text_raw="", language=language), 0, 0
+    else:
+        result, wait_ms, inference_ms = await _infer(clock, service, decoded, language)
+
+    timings = {**clock.timings, "wait": wait_ms, "inference": inference_ms, "total": clock.ms_since(start)}
+    principal = request.state.principal
+    log.info(
+        "request %s key=%s model=%s audio_ms=%d decode=%d wait=%d inference=%d total=%d",
+        request.state.request_id,
+        principal.key_prefix,
+        entry.id,
+        decoded.duration_ms,
+        timings["decode"],
+        wait_ms,
+        inference_ms,
+        timings["total"],
+    )
+    body = _body(clock, entry, decoded, result, timings)
+    usage = RecognizeUsage(
+        principal, entry.id, decoded.duration_ms, inference_ms, models.device, request.state.request_id
+    )
+    return Answer(body, usage)
+
+
+async def _read_body(request: Request, cfg: RealtimeSettings, clock: _Clock) -> bytes:
+    """The body, read within the request's deadline and only while fewer than
+    ``MAX_PARALLEL_BODIES`` bodies are being read: memory stays bounded."""
+    bodies: asyncio.Semaphore = request.app.state.body_slots
+    if bodies.locked():
+        raise _busy()
+    async with bodies:
+        try:
+            async with asyncio.timeout(max(0.1, clock.deadline - clock.loop.time())):
+                return await read_audio(request, cfg)
+        except TimeoutError:
+            raise ApiError(
+                408,
+                ErrorCode.REQUEST_TIMEOUT,
+                "The body did not arrive within the deadline.",
+                retryable=True,
+                headers={"Connection": "close"},
+            ) from None
+
+
+async def _decode(request: Request, cfg: RealtimeSettings, clock: _Clock) -> audio.DecodedAudio:
+    body = await _read_body(request, cfg, clock)
+    t_decode = time.monotonic()
+    slots: asyncio.Semaphore = request.app.state.decode_slots
+    if slots.locked():
+        raise _busy()
+    try:
+        async with slots:
+            decoded = await asyncio.to_thread(
+                audio.decode,
+                body,
+                max(0.5, min(5.0, clock.deadline - clock.loop.time())),
+                cfg.max_seconds + _DECODE_MARGIN_SECS,
+            )
+    except audio.BadAudio as exc:
+        raise bad_audio(str(exc)) from exc
+    finally:
+        del body
+    clock.timings["decode"] = int((time.monotonic() - t_decode) * 1000)
+    return decoded
+
+
+async def _infer(
+    clock: _Clock, service: RecognizeService, decoded: audio.DecodedAudio, language: str | None
+) -> tuple[Recognition, int, int]:
+    t_model = clock.loop.time()
+    try:
+        return await service.recognize(
+            decoded.pcm, clock.params.words, clock.deadline, clock.request.state.request_id, language=language
+        )
+    except Busy as exc:
+        clock.timings["wait"] = clock.ms_since(t_model)
+        raise _busy() from exc
+    except DeadlineExceeded as exc:
+        clock.timings["wait"], clock.timings["inference"] = exc.wait_ms, exc.inference_ms
+        raise ApiError(
+            504, ErrorCode.DEADLINE_EXCEEDED, f"No result within {clock.deadline_secs:g}s.", retryable=True
+        ) from exc
+
+
+def _body(
+    clock: _Clock, entry: ModelEntry, decoded: audio.DecodedAudio, result: Recognition, timings: dict[str, int]
+) -> dict[str, Any]:
+    params, legacy = clock.params, clock.legacy
+    text_raw = result.text_raw
+    if text_raw is None and legacy:
+        text_raw = result.text  # 0.1.0 answered both fields
+    body: dict[str, Any] = {
+        "request_id": clock.request.state.request_id,
+        "model": entry.id,
+        "language": result.language or (entry.languages[0] if len(entry.languages) == 1 else UNDETERMINED),
+        "audio": {
+            "duration_ms": decoded.duration_ms,
+            "sample_rate": decoded.sample_rate,
+            "channels": decoded.channels,
+            "resampled": decoded.resampled,
+        },
+        "no_speech": not (result.text or result.text_raw),
+        "text": result.text if params.text in ("both", "punctuated") else None,
+        "text_raw": text_raw if params.text in ("both", "raw") else None,
+        "timings_ms": timings,
+    }
+    if params.words:
+        body["words"] = _words(result, params.text) if entry.native_word_timings or legacy else None
+    return body
+
+
+def _words(result: Recognition, text_mode: str) -> list[dict[str, Any]]:
+    source = result.words_raw if text_mode == "raw" else result.words
+    return [
+        {"w": w.text, "start_ms": int(round(w.start * 1000)), "end_ms": int(round(w.end * 1000)), "conf": None}
+        for w in source
+    ]

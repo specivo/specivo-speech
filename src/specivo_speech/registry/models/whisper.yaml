@@ -14,6 +14,10 @@ x-whisper-capabilities: &whisper-capabilities
   language_detection: true
   max_chunk_ms: 30000
   batching: true
+# The small models also serve the realtime worker's synchronous recognize (`recognize`).
+x-whisper-realtime-capabilities: &whisper-realtime-capabilities
+  <<: *whisper-capabilities
+  recognize: true
 x-whisper-licence: &whisper-licence
   code: MIT
   weights: MIT
@@ -28,7 +32,7 @@ models:
     vendor: OpenAI
     languages: *whisper-languages
     tier: fast
-    capabilities: *whisper-capabilities
+    capabilities: *whisper-realtime-capabilities
     devices:
       - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 1000}
       - {device: cpu, compute_types: [int8, float32], memory_mb: 1500}
@@ -58,7 +62,7 @@ models:
     vendor: OpenAI
     languages: *whisper-languages
     tier: fast
-    capabilities: *whisper-capabilities
+    capabilities: *whisper-realtime-capabilities
     devices:
       - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 2000}
       - {device: cpu, compute_types: [int8, float32], memory_mb: 7500, measured: true}

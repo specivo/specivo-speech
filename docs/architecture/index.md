@@ -12,7 +12,7 @@ routing and the deployment profiles.
 |---|---|---|---|
 | `specivo-speech api` | The HTTP API (`/v1`) | PostgreSQL, blob store | Runs no model, ffmpeg or ffprobe |
 | `specivo-speech daemon` | Batch worker: claims jobs of its pools (`WORKER_POOLS`) | PostgreSQL, blob store, models directory (read only) | ffmpeg for the `media` pool, the engines for the `inference` pool |
-| `specivo-speech realtime` | Synchronous recognition of short audio (`POST /api/v1/recognize`) with one pinned model | PostgreSQL (key lookup only), models directory (read only) | One engine, ffmpeg for decoding through pipes |
+| `specivo-speech realtime` | Synchronous recognition of short audio (`POST /v1/recognize`) with several pinned models | PostgreSQL (key lookup and usage records), models directory (read only) | One engine, ffmpeg for decoding through pipes |
 | `specivo-speech migrate` | Applies the database schema (Alembic) | PostgreSQL | |
 | `specivo-speech tenants`, `keys` | Operator commands for tenants and API keys | PostgreSQL | |
 | `specivo-speech models` | Lists, installs and verifies models | Models directory (the only writer), the model hub | |
@@ -25,7 +25,7 @@ job from upload to transcript. The deployment profiles split them: a daemon with
 ```mermaid
 flowchart LR
   C["Client"] -->|"HTTPS, Bearer key"| A["api<br/>/v1"]
-  C -->|"short audio"| R["realtime<br/>/api/v1/recognize"]
+  C -->|"short audio"| R["realtime<br/>/v1/recognize"]
   subgraph Workers["Batch daemons"]
     M["daemon<br/>pool media<br/>(ffmpeg in a sandbox)"]
     I["daemon<br/>pool inference<br/>(models)"]
@@ -87,7 +87,10 @@ row in PostgreSQL:
   happens between short transactions; the heartbeat runs on its own connection.
 - **The realtime worker never touches the job queue** and writes no audio or text anywhere: the
   request body is decoded in memory, recognised and dropped. It is a separate process so a short
-  request never waits behind a long file or a model swap.
+  request never waits behind a long file or a model swap. Since 0.2.0 it serves `/v1/recognize`
+  with the API's key check and error body, loads its pinned models (`REALTIME_MODELS`) through
+  the same model pool and stage adapters as the inference daemon (as warm models: never
+  unloaded), gives each model its own gate, and writes one usage record per answered call.
 - **Every tenant's data is filtered by tenant.** Repository functions take a tenant context and
   a statement guard checks every query in the tests. See
   [Tenants, keys and scopes](../security/tenants-and-keys.md).

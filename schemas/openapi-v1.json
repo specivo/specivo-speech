@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Specivo Speech API",
-    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`).\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401), its networks (403 `address_not_allowed`), its limits (403 `forbidden`: this release\n  refuses a key that carries rate limits), the scope (403 `insufficient_scope`).\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention.\n",
+    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`). A short phrase is recognised synchronously\nby `POST /v1/recognize`, which the realtime worker serves.\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401), its networks (403 `address_not_allowed`), its limits (403 `forbidden`: this release\n  refuses a key that carries rate limits), the scope (403 `insufficient_scope`).\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention.\n",
     "version": "0.1.0",
     "x-api-major": 1
   },
@@ -3730,6 +3730,390 @@
           }
         ]
       }
+    },
+    "/v1/recognize": {
+      "post": {
+        "tags": [
+          "recognize"
+        ],
+        "summary": "Recognize a short phrase",
+        "description": "A short phrase in, its text out, nothing stored: no audio or text is written to disk, to the\ndatabase or to the logs. Served by the realtime worker (`specivo-speech realtime`), which keeps\nits pinned models loaded; a deployment's reverse proxy routes `/v1/recognize` to it. Added in\n0.2.0 (it replaces `POST /api/v1/recognize`, deprecated).\n\n- **Routing:** `model` picks a pinned model; without it the pinned model covering `language`\n  serves the request, else the first pinned one.\n- **Backpressure:** one recognition per model at a time; at most `RECOGNIZE_MAX_WAITING` (2)\n  requests wait, each at most `RECOGNIZE_WAIT_SECONDS` (2 s); beyond that 503 `busy` with\n  `Retry-After`. Before the pinned models are warm: 503 `not_ready`.\n- **Deadline:** `RECOGNIZE_DEADLINE_SECONDS` (8 s), `RECOGNIZE_LONG_DEADLINE_SECONDS` (20 s) for\n  audio longer than one model window; then 504 `deadline_exceeded`.\n- Audio below the silence level answers at once with `no_speech: true`.\n- No side effects: no `Idempotency-Key`; a client may repeat the call. Each answered call writes\n  one usage record (`kind: recognize`, model, audio and compute milliseconds; no content).",
+        "operationId": "recognize_v1_recognize_post",
+        "security": [
+          {
+            "bearerAuth": [
+              "recognize"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9.-]{1,79}$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A model this worker pins. A model allowed on this path that it does not pin: 409 `model_not_loaded` (`details.pinned` lists the pinned ones); an unknown one, or one not allowed on this path: 422 `model_unavailable`. Without it the pinned model that covers `language` serves the request; with `language=auto` the first pinned model that detects the language; without a `language` the first pinned model.",
+              "title": "Model"
+            },
+            "description": "A model this worker pins. A model allowed on this path that it does not pin: 409 `model_not_loaded` (`details.pinned` lists the pinned ones); an unknown one, or one not allowed on this path: 422 `model_unavailable`. Without it the pinned model that covers `language` serves the request; with `language=auto` the first pinned model that detects the language; without a `language` the first pinned model."
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "(^auto$)|(^[a-z]{2,3}(-[A-Z]{2})?$)"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A language code, or `auto`. Without it (or with `auto`) a model that detects the language detects it, a model of one language uses that one, and any other model refuses with 422 `invalid_params`. A language no pinned model covers (or the given `model` does not cover): 422 `unsupported_language` with `details.supported`.",
+              "examples": [
+                "th",
+                "en"
+              ],
+              "title": "Language"
+            },
+            "description": "A language code, or `auto`. Without it (or with `auto`) a model that detects the language detects it, a model of one language uses that one, and any other model refuses with 422 `invalid_params`. A language no pinned model covers (or the given `model` does not cover): 422 `unsupported_language` with `details.supported`."
+          },
+          {
+            "name": "words",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Add word times (`words`), where the model gives them.",
+              "default": false,
+              "title": "Words"
+            },
+            "description": "Add word times (`words`), where the model gives them."
+          },
+          {
+            "name": "text",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "both",
+                "punctuated",
+                "raw"
+              ],
+              "type": "string",
+              "description": "Which text to return: `punctuated` (`text`), `raw` (`text_raw`) or `both`; the other is null.",
+              "default": "both",
+              "title": "Text"
+            },
+            "description": "Which text to return: `punctuated` (`text`), `raw` (`text_raw`) or `both`; the other is null."
+          },
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecognizeResult"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request (`bad_request`): unparsable JSON or multipart, a bad cursor. Codes: `bad_audio`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "408": {
+            "description": "An upload arrived too slowly (`request_timeout`): below the deployment's minimum rate after a grace period. The connection is closed; retry, faster or from closer. Codes: `request_timeout`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "409": {
+            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `model_not_loaded`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`). Codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "415": {
+            "description": "Content type not accepted by this route (`unsupported_media_type`). Codes: `unsupported_media_type`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`, `model_unavailable`, `unsupported_language`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`. Codes: `busy`, `not_ready`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "504": {
+            "description": "No result within the deadline (`deadline_exceeded`); the same request may succeed later. Codes: `deadline_exceeded`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          }
+        },
+        "x-required-scope": "recognize",
+        "requestBody": {
+          "required": true,
+          "description": "The audio itself with its content type, or multipart with the audio as the `file` part. At most `RECOGNIZE_MAX_BYTES` (2 MB by default) and `RECOGNIZE_MAX_SECONDS` (45 s by default): 413 `too_large` above them. Another content type: 415 `unsupported_media_type`.",
+          "content": {
+            "audio/wav": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/x-wav": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/wave": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/vnd.wave": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/mpeg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/mp3": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/ogg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/opus": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/flac": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/x-flac": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file"
+                ],
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "The audio."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4040,6 +4424,7 @@
             "description": "Stable error code; clients switch on it, an unknown one by its HTTP status. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "bad_request",
+              "bad_audio",
               "unauthorized",
               "forbidden",
               "insufficient_scope",
@@ -4058,6 +4443,7 @@
               "file_failed",
               "transcript_not_ready",
               "transcript_unavailable",
+              "model_not_loaded",
               "transcript_expired",
               "too_large",
               "unsupported_media_type",
@@ -4075,7 +4461,8 @@
               "queue_full",
               "internal_error",
               "not_ready",
-              "busy"
+              "busy",
+              "deadline_exceeded"
             ]
           },
           "message": {
@@ -5648,6 +6035,188 @@
         "type": "object",
         "title": "Readiness",
         "description": "Ready: the database and the blob store answer. A failing check gives 503 `not_ready`\nwith no detail of which one; operators read `GET /v1/admin/status` and the logs."
+      },
+      "RecognizeResult": {
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "title": "Request Id",
+            "description": "The same value as the `X-Request-Id` response header."
+          },
+          "model": {
+            "type": "string",
+            "title": "Model",
+            "description": "The pinned model that recognised the audio."
+          },
+          "language": {
+            "type": "string",
+            "title": "Language",
+            "description": "The language recognised: as requested, the model's one, or detected; `und` when a model that detects the language got audio below the silence threshold (nothing to detect)."
+          },
+          "audio": {
+            "$ref": "#/components/schemas/RecognizedAudio"
+          },
+          "no_speech": {
+            "type": "boolean",
+            "title": "No Speech",
+            "description": "True when nothing was recognised (or the audio was below the silence level)."
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text",
+            "description": "Punctuated text; null with `text=raw`."
+          },
+          "text_raw": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text Raw",
+            "description": "Plain lower-case text without punctuation; null with `text=punctuated`, and when the model gives no plain form (Whisper)."
+          },
+          "words": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RecognizedWord"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Words",
+            "description": "With `words=true`: each word with its times (from the head `text` asks for); null without `words=true`, or when the model gives no word times (Whisper)."
+          },
+          "timings_ms": {
+            "$ref": "#/components/schemas/RecognizeTimings"
+          }
+        },
+        "type": "object",
+        "required": [
+          "request_id",
+          "model",
+          "language",
+          "audio",
+          "no_speech",
+          "text",
+          "text_raw",
+          "timings_ms"
+        ],
+        "title": "RecognizeResult",
+        "description": "What ``POST /v1/recognize`` answers. A later streaming mode sends the same object."
+      },
+      "RecognizeTimings": {
+        "properties": {
+          "decode": {
+            "type": "integer",
+            "title": "Decode",
+            "description": "Decoding the audio (ffmpeg), in milliseconds."
+          },
+          "wait": {
+            "type": "integer",
+            "title": "Wait",
+            "description": "Waiting for the model (another request held it)."
+          },
+          "inference": {
+            "type": "integer",
+            "title": "Inference",
+            "description": "The model's recognition."
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total",
+            "description": "From the request's start to the answer."
+          }
+        },
+        "type": "object",
+        "required": [
+          "decode",
+          "wait",
+          "inference",
+          "total"
+        ],
+        "title": "RecognizeTimings"
+      },
+      "RecognizedAudio": {
+        "properties": {
+          "duration_ms": {
+            "type": "integer",
+            "title": "Duration Ms",
+            "description": "Length of the audio as decoded."
+          },
+          "sample_rate": {
+            "type": "integer",
+            "title": "Sample Rate",
+            "description": "Sample rate of the audio as sent."
+          },
+          "channels": {
+            "type": "integer",
+            "title": "Channels",
+            "description": "Channels of the audio as sent (mixed down to one)."
+          },
+          "resampled": {
+            "type": "boolean",
+            "title": "Resampled",
+            "description": "True when the audio was converted to 16 kHz mono for the model."
+          }
+        },
+        "type": "object",
+        "required": [
+          "duration_ms",
+          "sample_rate",
+          "channels",
+          "resampled"
+        ],
+        "title": "RecognizedAudio"
+      },
+      "RecognizedWord": {
+        "properties": {
+          "w": {
+            "type": "string",
+            "title": "W",
+            "description": "The word."
+          },
+          "start_ms": {
+            "type": "integer",
+            "title": "Start Ms"
+          },
+          "end_ms": {
+            "type": "integer",
+            "title": "End Ms"
+          },
+          "conf": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conf",
+            "description": "Confidence, when the model gives one (none does yet)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "w",
+          "start_ms",
+          "end_ms"
+        ],
+        "title": "RecognizedWord"
       },
       "RetentionSettings": {
         "properties": {

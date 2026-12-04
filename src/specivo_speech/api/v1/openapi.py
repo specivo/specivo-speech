@@ -23,7 +23,7 @@ from fastapi.openapi.utils import get_openapi
 from pydantic.json_schema import models_json_schema
 
 from specivo_speech.api.v1.errors import RETRY_AFTER_STATUSES, ErrorBody
-from specivo_speech.api.v1.routers import files, jobs, service, transcriptions, transcripts
+from specivo_speech.api.v1.routers import files, jobs, recognize, service, transcriptions, transcripts
 from specivo_speech.api.v1.schemas.files import FileUploadForm
 from specivo_speech.api.v1.schemas.transcriptions import TranscriptionForm, TranscriptionOptions, TranscriptionRequest
 from specivo_speech.core.checked_in import write_or_check
@@ -36,12 +36,13 @@ SCHEME = "bearerAuth"
 DESCRIPTION = """\
 Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job
 (`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the
-transcript (`GET /v1/jobs/{id}/transcript`).
+transcript (`GET /v1/jobs/{id}/transcript`). A short phrase is recognised synchronously
+by `POST /v1/recognize`, which the realtime worker serves.
 
 - **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that
   tenant's resources; another tenant's id answers 404 like an unknown one. Each operation
   names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);
-  a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,
+  `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,
   never implied by `admin`). The checks run in this order, before any lookup: the key
   (401), its networks (403 `address_not_allowed`), its limits (403 `forbidden`: this release
   refuses a key that carries rate limits), the scope (403 `insufficient_scope`).
@@ -92,6 +93,8 @@ def contract_app() -> FastAPI:
     app.include_router(service.probes)
     for router in ROUTERS:
         app.include_router(router, prefix="/v1")
+    # Served by the realtime worker, not by the API process (see routers.recognize).
+    app.include_router(recognize.router, prefix="/v1")
     return app
 
 

@@ -36,7 +36,7 @@ flowchart LR
   end
   subgraph host["CPU server"]
     A["speech-api<br/>(cpu image)"]
-    R["speech-realtime<br/>(one pinned model)"]
+    R["speech-realtime<br/>(pinned models)"]
     I["speech-daemon<br/>WORKER_POOLS=inference<br/>low CPU weight"]
     M["speech-media<br/>WORKER_POOLS=media<br/>ffmpeg only"]
     MO["models<br/>(one-off, profile tools)"]

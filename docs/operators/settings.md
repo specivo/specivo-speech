@@ -140,14 +140,14 @@ default of `--device`. See [Models](models.md).
 | `HF_TOKEN` | empty | Model hub token. Only for `models install` of a gated model; give it to that one command, never to the services |
 | `HF_ENDPOINT` | `https://huggingface.co` | Hub `models install` downloads from (a mirror with the same layout). Must be `https`, except for localhost |
 | `DEVICE` | `cuda` (daemon), `cpu` (realtime) | `cpu`, `cuda` or `mps`. The `cpu` and `cuda` images set it to their own device |
-| `COMPUTE_TYPE` | `float16` (`int8` in the `cpu` image) | Daemon only. Quantization of CTranslate2 models. The realtime worker always uses `int8` |
+| `COMPUTE_TYPE` | `float16` (`int8` in the `cpu` image) | Daemon only. Quantization of CTranslate2 models. The realtime worker reads `REALTIME_COMPUTE_TYPE` instead |
 | `DIARIZE_DEVICE` | empty | Daemon only. Run diarization on another device. Empty means `DEVICE` |
 | `WORKER_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. Memory in MB the loaded models on the CPU or Apple MPS may take, counted by each model's catalogue `memory_mb`. `0` means 75 % of the container's memory limit, or of the machine's memory when there is none. See [Memory budget and warm models](models.md#memory-budget-and-warm-models) |
 | `WORKER_GPU_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. The same for models on a CUDA card. `0` means 90 % of the card's memory |
 | `WARM_MODELS` | empty | Daemon only. Added in 0.2.0. Catalogue ids, comma-separated, loaded at start and never unloaded. One that is unknown, cannot load on this worker or is larger than the budget stops the daemon at start (exit code 2) |
 | `ALIGNERS_KEPT` | `2` | Daemon only. Added in 0.2.0. Aligners (one per language) kept loaded at most, 1 to 16. Loading one more unloads another aligner first |
 | `MODEL_IDLE_UNLOAD_SECS` | `0` | Daemon only. When the worker finds no job, unload each model not used for this long; warm models stay. `0` keeps them loaded. Changed in 0.2.0: counted per model, no longer from the worker's last job |
-| `WHISPER_THREADS` | `8` | CPU threads of faster-whisper |
+| `WHISPER_THREADS` | `8` | CPU threads of faster-whisper. On the realtime worker keep it at most its CPUs (the `cpu-server` example sets `2`): more threads than CPUs make a pinned Whisper model slower |
 | `WHISPER_BATCH_SIZE` | `16` | Chunks Whisper decodes at once. This is the memory peak: lower it when memory runs out |
 | `TORCH_NUM_THREADS` | empty | Torch threads. Empty or `0` leaves the library's default |
 | `GIGAAM_BATCH_SIZE` | empty | GigaAM batch size. Empty leaves the engine's default |
@@ -178,16 +178,20 @@ turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 |---|---|---|
 | `REALTIME_HOST` | `0.0.0.0` | Address to listen on |
 | `REALTIME_PORT` | `8000` | Port to listen on |
-| `REALTIME_MODEL` | `gigaam-v4-ctc` | The model kept loaded. Install it first |
+| `REALTIME_MODELS` | empty | Added in 0.2.0. The pinned models: catalogue ids, comma-separated (at most 8), each with the capability `recognize` (`gigaam-v4-ctc`, `whisper-base`, `whisper-small`). Loaded at start and kept warm; the first is the default of a request without `model` and `language`. Install them first. Empty means `REALTIME_MODEL` alone |
+| `REALTIME_MODEL` | `gigaam-v4-ctc` | Deprecated in 0.2.0: one pinned model, read only when `REALTIME_MODELS` is empty |
+| `REALTIME_MEMORY_BUDGET_MB` | `0` | Added in 0.2.0. Memory in MB the pinned models on the CPU may take together, by their catalogue `memory_mb`. `0` means no check (size the container instead). Pinned models that do not fit keep the worker not ready (`/readyz` 503) and the log says why |
+| `REALTIME_GPU_MEMORY_BUDGET_MB` | `0` | Added in 0.2.0. The same for pinned models on a CUDA card. `0` means 90 % of the card |
+| `REALTIME_COMPUTE_TYPE` | `int8` | Added in 0.2.0. Quantization of a pinned Whisper model (CTranslate2): `int8` on a CPU, `float16` on a GPU. GigaAM ignores it |
 | `RECOGNIZE_MAX_SECONDS` | `45` | Longest audio accepted (at most 60) |
 | `RECOGNIZE_WINDOW_SECONDS` | `22` | Audio longer than this (8 to 25) is cut at pauses and recognised window by window |
 | `RECOGNIZE_MAX_BYTES` | `2097152` | Largest request body |
-| `RECOGNIZE_MAX_WAITING` | `2` | Requests that may wait for the model |
+| `RECOGNIZE_MAX_WAITING` | `2` | Requests that may wait for each pinned model |
 | `RECOGNIZE_WAIT_SECONDS` | `2` | How long a request waits for the model |
 | `RECOGNIZE_DEADLINE_SECONDS` | `8` | Deadline for audio up to one window (504 `deadline_exceeded` after it) |
 | `RECOGNIZE_LONG_DEADLINE_SECONDS` | `20` | Deadline for longer audio |
 | `RECOGNIZE_SILENCE_DBFS` | `-55` | Level below which audio counts as silence |
-| `RECOGNIZE_KEEPWARM_SECS` | `60` | Seconds without a request before a short throw-away recognition keeps the model resident. `0` turns it off |
+| `RECOGNIZE_KEEPWARM_SECS` | `60` | Seconds without a request before a short throw-away recognition keeps a pinned model resident (each model on its own). `0` turns it off |
 
 ## Removed settings
 

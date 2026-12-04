@@ -33,19 +33,20 @@ Every error of `/v1` has the same body:
 
 | Status | Codes | Retry |
 |---|---|---|
-| 400 | `bad_request`: unparsable JSON or multipart, a bad cursor | No |
+| 400 | `bad_request`: unparsable JSON or multipart, a bad cursor; `bad_audio` (recognize, added in 0.2.0): the body is not decodable audio | No |
 | 401 | `unauthorized`: no key, or unknown, revoked, expired, or of a suspended tenant | No |
 | 403 | `insufficient_scope`, `address_not_allowed`, `forbidden` | No |
 | 404 | `not_found`: unknown id, or another tenant's | No |
 | 405 | `method_not_allowed` | No |
 | 408 | `request_timeout`: an upload arrived too slowly; the connection is closed | Yes |
-| 409 | `idempotency_key_reused`, `idempotency_key_in_progress`, `job_not_cancellable`, `job_not_retryable`, `job_active`, `file_in_use`, `file_not_ready`, `file_deleted`, `file_failed`, `transcript_not_ready`, `transcript_unavailable` | Only with `Retry-After` |
+| 409 | `idempotency_key_reused`, `idempotency_key_in_progress`, `job_not_cancellable`, `job_not_retryable`, `job_active`, `file_in_use`, `file_not_ready`, `file_deleted`, `file_failed`, `transcript_not_ready`, `transcript_unavailable`, `model_not_loaded` (recognize, added in 0.2.0: a known model the realtime worker does not pin) | Only with `Retry-After` |
 | 413 | `too_large`: body, file or transcript rendering above the deployment's limit | No |
 | 415 | `unsupported_media_type` | No |
 | 422 | `invalid_params` (with `fields`), `unsupported_language`, `language_detection_unavailable` (added in 0.2.0), `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed` | No |
 | 429 | `rate_limited`, `quota_exceeded`, `queue_full` (reserved; not raised in this release) | Yes, after `Retry-After` |
 | 500 | `internal_error` | Yes |
-| 503 | `not_ready` (no inference worker, the database unavailable), `busy` (too many uploads or renderings at once) | Yes, after `Retry-After` |
+| 503 | `not_ready` (no inference worker, the database unavailable; recognize: the pinned models are loading), `busy` (too many uploads or renderings at once; recognize: the model's waiting room is full) | Yes, after `Retry-After` |
+| 504 | `deadline_exceeded` (recognize, added in 0.2.0): no result within the deadline | Yes |
 
 `invalid_language`, `format_unavailable` and `transcript_expired` are reserved codes, not raised in
 this release.

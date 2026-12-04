@@ -4,7 +4,7 @@ Guide for coding agents and contributors working in this repository.
 
 Self-hosted speech-to-text HTTP service: batch transcription of audio and video files
 (a daemon that claims jobs from PostgreSQL) and realtime recognition of short phrases
-(a separate worker with one pinned model). Package `specivo_speech`, command
+(a separate worker with several pinned models, `POST /v1/recognize`). Package `specivo_speech`, command
 `specivo-speech`. Status: early; the code is being restructured step by step.
 
 ## Layout
@@ -24,7 +24,9 @@ planner after voice activity; `languages`, the language decision after identific
 (one stage adapter per module: `silero` voice activity, `whisper` and `gigaam_asr`
 recognition, `align`, `diarize`; `pool.py`, the model pool, makes and loads them by
 catalogue entry and keeps them loaded within the worker's memory budget),
-`media/`, `transcript/`, `realtime/`, `workers/` (batch daemon; `workers/inference.py`
+`media/`, `transcript/`, `realtime/` (the recognize worker: `pinned` models loaded through the
+model pool, `routing` by request, one `RecognizeService` gate per model, `usage` records; the
+0.1.0 `/api/v1/recognize*` routes stay as deprecated aliases with their old answers), `workers/` (batch daemon; `workers/inference.py`
 runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
 

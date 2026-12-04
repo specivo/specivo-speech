@@ -143,7 +143,7 @@ bits or owners a network mount fakes; keep those in order yourself. See
   `WORKER_FINISH_GRACE_SECS` plus about 10 s (50 s in the compose examples), so a deploy hands
   jobs back instead of killing them.
 - Give each HTTP service its own health check: `GET /healthz` on the API,
-  `GET /api/v1/recognize/health` on the realtime worker. The images declare none.
+  `GET /readyz` on the realtime worker (every pinned model warm). The images declare none.
 - Keep at least one daemon running at all times: lease recovery and the blob sweep run in the
   daemons.
 

@@ -103,7 +103,7 @@ pinned files changed, needs the flag again.
 | Recognition | At least one recogniser for each language you serve | `whisper-small` (many languages), `gigaam-v4-ctc` (Russian), `whisper-th-large-v3-combined` (Thai) |
 | Alignment | For word times with Whisper, one aligner per language | `wav2vec2-base-960h-en` |
 | Diarization | For speakers | `pyannote-community-1` |
-| Realtime | The model of `REALTIME_MODEL` | `gigaam-v4-ctc` (the default) |
+| Realtime | The models of `REALTIME_MODELS` (capability `recognize`) | `gigaam-v4-ctc` (the default), `whisper-base`, `whisper-small` |
 
 Install the same models on every inference worker. Any inference worker may take any job, so
 the API routes only to models that **every** live inference worker can load, and logs a warning

@@ -1,159 +1,82 @@
-"""Realtime recognize worker: ``POST /api/v1/recognize`` with one pinned model.
+"""Realtime recognize worker: ``POST /v1/recognize`` with several pinned, warm models.
 
 A separate process from the API and the batch daemon (run with ``specivo-speech realtime``),
 so a short request never waits behind a batch file or a model swap.
 
 Stateless by design: the request body is read into memory with a size cap, decoded
 through ffmpeg pipes, recognised, and dropped. No audio and no text is written to disk,
-to the database or to the logs. Multipart bodies are parsed in memory too, because the
-framework's own form parser spools uploads over 1 MB to a temporary file.
+to the database or to the logs. The database holds the keys it checks and the usage
+record of each answered call (``realtime.usage``).
 
-The response object is shaped so that a later streaming mode (``/api/v1/recognize/stream``)
-can send the same object as its ``partial`` and ``final`` messages.
+Routes:
+
+- ``POST /v1/recognize`` (added in 0.2.0): the ``/v1`` contract (``api.v1.routers.recognize``),
+  key check and error body as every ``/v1`` route (``api.v1.security.require``).
+- ``GET /healthz`` (the process answers) and ``GET /readyz`` (every pinned model warm and
+  the database answering), no key.
+- ``POST /api/v1/recognize``, ``GET /api/v1/recognize/health``, ``GET /api/v1/recognize/status``:
+  the 0.1.0 routes, deprecated in 0.2.0, with their 0.1.0 answers (``realtime.http``).
+
+The response object is shaped so that a later streaming mode can send the same object as
+its ``partial`` and ``final`` messages.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import re
-import time
-import uuid
 from contextlib import asynccontextmanager
-from email.parser import BytesParser
-from email.policy import HTTP
-from typing import TYPE_CHECKING, Literal
+from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Query, Request
-from fastapi.exceptions import RequestValidationError
+from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
-from specivo_speech.api.auth import KEY_CHECKS, Restriction, authenticate, check_restrictions
+from specivo_speech.api.v1 import http as v1_http
+from specivo_speech.api.v1.errors import ErrorCode, FieldCode, FieldError, invalid_params, retry_later
+from specivo_speech.api.v1.readiness import ReadyCache
+from specivo_speech.api.v1.routers import recognize as contract
+from specivo_speech.api.v1.routers._contract import route
+from specivo_speech.api.v1.schemas.health import Liveness, Readiness
+from specivo_speech.api.v1.schemas.recognize import RecognizeQuery
+from specivo_speech.api.v1.security import require_recognize
 from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
-from specivo_speech.realtime import audio
-from specivo_speech.realtime.service import (
-    Busy,
-    DeadlineExceeded,
-    Recognition,
-    RecognizeService,
-    known_model,
-    model_entry,
-    recognizer_for,
-    resolve_language,
-)
+from specivo_speech.realtime import flow, http, usage
+from specivo_speech.realtime.pinned import PinnedModels, build
+from specivo_speech.realtime.service import RecognizeService
 from specivo_speech.store import engine as store_engine
-
-if TYPE_CHECKING:
-    from specivo_speech.registry.catalogue import ModelEntry
 
 log = logging.getLogger("realtime")
 
-AUDIO_TYPES = {
-    "audio/wav",
-    "audio/x-wav",
-    "audio/wave",
-    "audio/vnd.wave",
-    "audio/mpeg",
-    "audio/mp3",
-    "audio/ogg",
-    "audio/opus",
-    "audio/flac",
-    "audio/x-flac",
-}
-_MULTIPART_OVERHEAD = 64 * 1024
-# Decoding runs before the model gate; this bounds how many ffmpeg processes run at once.
-_MAX_PARALLEL_DECODES = 2
-# Decode this much past the limit, so "too long" can be told from "exactly at the limit".
-_DECODE_MARGIN_SECS = 1.0
-_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,128}$")
+_PROBE_TIMEOUT_SECS = 5.0
 
 
-class RecognizeError(Exception):
-    def __init__(self, status: int, code: str, message: str, headers: dict[str, str] | None = None) -> None:
-        super().__init__(message)
-        self.status, self.code, self.message, self.headers = status, code, message, headers or {}
-
-
-def _error_response(
-    request: Request, status: int, code: str, message: str, headers: dict[str, str] | None = None
-) -> JSONResponse:
-    request_id = getattr(request.state, "request_id", None) or str(uuid.uuid4())
-    request.state.error_code = code  # for the failure log line (request_id middleware)
-    return JSONResponse(
-        status_code=status,
-        content={"error": {"code": code, "message": message}, "request_id": request_id},
-        headers={**(headers or {}), "X-Request-Id": request_id},
-    )
-
-
-RECOGNIZE_PATH = "/api/v1/recognize"
-HEALTH_PATH = "/api/v1/recognize/health"
-STATUS_PATH = "/api/v1/recognize/status"
-
-
-def _log_failure(request: Request, status: int, started: float) -> None:
-    """One WARNING line per refused or failed recognize request: who, what, how long.
-
-    Only identifiers, the error code, the audio duration and timings: never text or audio.
-    """
-    state = request.state
-    principal = getattr(state, "principal", None)
-    audio_ms = getattr(state, "audio_ms", None)
-    timings = dict(getattr(state, "timings", None) or {})
-    timings["total"] = int((time.monotonic() - started) * 1000)
-    log.warning(
-        "request %s failed: status=%d code=%s key=%s audio_ms=%s %s",
-        getattr(state, "request_id", "-"),
-        status,
-        getattr(state, "error_code", "-"),
-        principal.key_prefix if principal else "-",
-        audio_ms if audio_ms is not None else "-",
-        " ".join(f"{k}={v}" for k, v in timings.items()),
-    )
-
-
-def _pinned_entry(model_id: str, pinned: list[str]) -> ModelEntry:
-    """The entry of a model this worker pins: 409 for a known model it does not pin,
-    422 for an unknown one or one not allowed on the synchronous path."""
-    if model_id not in pinned and known_model(model_id):
-        raise RecognizeError(
-            409, "model_not_loaded", f"model '{model_id}' is not pinned on this worker; pinned: {', '.join(pinned)}"
-        )
+async def _database_answers() -> bool:
     try:
-        return model_entry(model_id)
-    except ValueError as exc:
-        raise RecognizeError(422, "invalid_params", str(exc)) from exc
+        await asyncio.wait_for(store_engine.ping(), _PROBE_TIMEOUT_SECS)
+    except Exception as exc:
+        log.warning("Not ready: %s", type(exc).__name__)
+        return False
+    return True
+
+
+# /readyz takes no key: at most one database round trip per period.
+DATABASE_READY = ReadyCache(_database_answers)
 
 
 def create_app(
     service: RecognizeService | None = None,
     settings: RealtimeSettings | None = None,
+    models: PinnedModels | None = None,
 ) -> FastAPI:
-    """Build the app. Tests pass a ready service with a fake recogniser."""
+    """Build the app. Tests pass ready models (or one service) with fake recognisers;
+    without them the lifespan loads the pinned models of ``settings``."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        keepwarm = None
-        owns_engine = False
-        if app.state.service is None:
-            api_settings = get_settings()
-            api_settings.require_database_password()
-            from specivo_speech.store.migrate import prepare_schema
-
-            await asyncio.to_thread(prepare_schema, api_settings.migrate_on_start)
-            # Key lookups only: a small pool (the API's default is sized for uploads).
-            store_engine.configure(async_=store_engine.make_async_engine(pool_size=2, max_overflow=4, pool_timeout=10))
-            owns_engine = True
-            cfg = app.state.settings
-            app.state.service = RecognizeService(
-                recognizer_for(cfg.model, cfg.device), cfg.max_waiting, cfg.wait_secs, cfg.max_seconds, cfg.window_secs
-            )
-            # Load in the background: health answers 503 not_ready until the warm-up ran.
-            app.state.loader = asyncio.create_task(asyncio.to_thread(app.state.service.load_and_warm_up))
+        owns_engine = await _start(app)
         interval = app.state.settings.keepwarm_secs
-        if interval > 0:
-            # waits for the service to be ready, then keeps the model's memory in use
-            keepwarm = asyncio.create_task(app.state.service.keep_warm(interval, app.state.decode_slots))
+        # waits for the models to be ready, then keeps their memory in use
+        keepwarm = app.state.models.keep_warm(interval, app.state.decode_slots) if interval > 0 else None
         yield
         if keepwarm is not None:
             keepwarm.cancel()
@@ -164,284 +87,136 @@ def create_app(
         if owns_engine:
             await store_engine.dispose_async()
 
-    app = FastAPI(
-        title="Remote Transcribe API: realtime recognize",
+    app = v1_http.SpeechAPI(
+        title="Specivo Speech realtime recognize",
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
     )
-    app.state.service = service
+    app.state.models = models if models is not None else (PinnedModels.of(service) if service else None)
     app.state.settings = settings or get_realtime_settings()
-    app.state.decode_slots = asyncio.Semaphore(_MAX_PARALLEL_DECODES)
+    app.state.decode_slots = asyncio.Semaphore(flow.MAX_PARALLEL_DECODES)
+    app.state.body_slots = asyncio.Semaphore(flow.MAX_PARALLEL_BODIES)
+    http.install(app)
 
-    @app.middleware("http")
-    async def request_id(request: Request, call_next):
-        given = request.headers.get("x-request-id", "")
-        request.state.request_id = given if _REQUEST_ID_RE.match(given) else str(uuid.uuid4())
-        watched = request.method == "POST" and request.url.path == RECOGNIZE_PATH
-        started = time.monotonic()
-        try:
-            response = await call_next(request)
-        except Exception:
-            if watched:
-                request.state.error_code = "internal"
-                _log_failure(request, 500, started)
-            raise
-        if watched and not 200 <= response.status_code < 300:
-            _log_failure(request, response.status_code, started)
-        response.headers["X-Request-Id"] = request.state.request_id
-        return response
+    app.add_api_route("/healthz", healthz, methods=["GET"], response_model=Liveness, **route(scope=None))
+    app.add_api_route("/readyz", readyz, methods=["GET"], response_model=Readiness, **route(scope=None))
+    app.add_api_route(http.RECOGNIZE_PATH, recognize, methods=["POST"], **contract.route_kwargs())
 
-    @app.exception_handler(RecognizeError)
-    async def _recognize_error(request: Request, exc: RecognizeError):
-        return _error_response(request, exc.status, exc.code, exc.message, exc.headers)
-
-    @app.exception_handler(RequestValidationError)
-    async def _invalid(request: Request, exc: RequestValidationError):
-        fields = ", ".join(".".join(str(p) for p in e["loc"][1:]) for e in exc.errors())
-        return _error_response(request, 422, "invalid_params", f"invalid parameter: {fields}")
-
-    @app.exception_handler(Exception)
-    async def _unexpected(request: Request, exc: Exception):
-        log.error("request %s failed: %s", getattr(request.state, "request_id", "-"), type(exc).__name__)
-        return _error_response(request, 500, "internal", "internal error")
-
-    app.add_api_route(HEALTH_PATH, _health, methods=["GET"])
-    app.add_api_route(STATUS_PATH, _status, methods=["GET"], dependencies=[Depends(require_recognize)])
-
-    @app.post(RECOGNIZE_PATH, dependencies=[Depends(require_recognize)])
-    async def recognize(
-        request: Request,
-        model: str | None = Query(default=None),
-        language: str | None = Query(default=None),
-        words: bool = Query(default=False),
-        text: Literal["both", "punctuated", "raw"] = Query(default="both"),
-    ):
-        cfg: RealtimeSettings = request.app.state.settings
-        loop = asyncio.get_running_loop()
-        t_start = loop.time()
-        deadline = t_start + cfg.deadline_secs
-        timings: dict[str, int] = {}
-        request.state.timings = timings  # read by the failure log line
-
-        svc: RecognizeService | None = request.app.state.service
-        if svc is None or not svc.ready:
-            raise RecognizeError(503, "not_ready", "model is loading", {"Retry-After": "5"})
-
-        spec = _pinned_entry(model or svc.model_ids[0], svc.model_ids)
-        try:
-            lang = resolve_language(spec, language)
-        except ValueError as exc:
-            raise RecognizeError(422, "invalid_params", str(exc)) from exc
-
-        body = await _read_audio(request, cfg)
-
-        t_decode = time.monotonic()
-        slots: asyncio.Semaphore = request.app.state.decode_slots
-        if slots.locked():
-            raise RecognizeError(503, "busy", "the recogniser is busy; retry shortly", {"Retry-After": "1"})
-        try:
-            async with slots:
-                decoded = await asyncio.to_thread(
-                    audio.decode,
-                    body,
-                    max(0.5, min(5.0, deadline - loop.time())),
-                    cfg.max_seconds + _DECODE_MARGIN_SECS,
-                )
-        except audio.BadAudio as exc:
-            raise RecognizeError(400, "bad_audio", str(exc)) from exc
-        finally:
-            del body
-        decode_ms = int((time.monotonic() - t_decode) * 1000)
-        timings["decode"] = decode_ms
-        request.state.audio_ms = decoded.duration_ms
-
-        if decoded.duration_ms > cfg.max_seconds * 1000:
-            raise RecognizeError(413, "too_large", f"audio is longer than the limit of {cfg.max_seconds:g}s")
-        deadline_secs = cfg.deadline_secs
-        if decoded.duration_ms > svc.window_secs * 1000:
-            # several model calls (windows): the longer deadline, from the request start
-            deadline_secs = max(cfg.deadline_secs, cfg.long_deadline_secs)
-            deadline = t_start + deadline_secs
-
-        wait_ms = inference_ms = 0
-        if decoded.rms_dbfs() < cfg.silence_dbfs:
-            result = Recognition(text="", text_raw="")
-        else:
-            t_model = loop.time()
-            try:
-                result, wait_ms, inference_ms = await svc.recognize(
-                    decoded.pcm, words, deadline, request.state.request_id
-                )
-            except Busy as exc:
-                timings["wait"] = int((loop.time() - t_model) * 1000)
-                raise RecognizeError(
-                    503, "busy", "the recogniser is busy; retry shortly", {"Retry-After": "1"}
-                ) from exc
-            except DeadlineExceeded as exc:
-                timings["wait"], timings["inference"] = exc.wait_ms, exc.inference_ms
-                raise RecognizeError(504, "deadline_exceeded", f"no result within {deadline_secs:g}s") from exc
-
-        total_ms = int((loop.time() - t_start) * 1000)
-        log.info(
-            "request %s key=%s audio_ms=%d decode=%d wait=%d inference=%d total=%d",
-            request.state.request_id,
-            request.state.principal.key_prefix,
-            decoded.duration_ms,
-            decode_ms,
-            wait_ms,
-            inference_ms,
-            total_ms,
-        )
-        return _response(
-            request,
-            spec.id,
-            lang,
-            decoded,
-            result,
-            words,
-            text,
-            {"decode": decode_ms, "wait": wait_ms, "inference": inference_ms, "total": total_ms},
-        )
-
+    # Deprecated in 0.2.0: the 0.1.0 routes, with their 0.1.0 answers.
+    app.add_api_route(http.LEGACY_PATH, legacy_recognize, methods=["POST"], dependencies=[Depends(require_recognize)])
+    app.add_api_route(http.LEGACY_HEALTH_PATH, legacy_health, methods=["GET"])
+    app.add_api_route(
+        http.LEGACY_STATUS_PATH, legacy_status, methods=["GET"], dependencies=[Depends(require_recognize)]
+    )
     return app
 
 
-async def _health(request: Request):
-    """No key: ``{"status": "ok"}`` once the model is warm, 503 ``not_ready`` before.
+async def _start(app: FastAPI) -> bool:
+    """Without models given: the schema, the database engine, and the pinned models
+    loading in the background (``/readyz`` answers 503 until they are warm). Returns
+    whether this app configured the engine (and disposes of it)."""
+    if app.state.models is not None:
+        return False
+    models = build(app.state.settings)  # a bad REALTIME_MODELS stops the start before any database work
+    api_settings = get_settings()
+    api_settings.require_database_password()
+    from specivo_speech.store.migrate import prepare_schema
 
-    Says nothing else (no models, queue or load error); the details are at
-    ``GET /api/v1/recognize/status`` with a ``recognize`` (or ``admin``) key.
-    """
-    svc: RecognizeService | None = request.app.state.service
-    if svc is None or not svc.ready:
-        return _error_response(request, 503, "not_ready", "model is loading")
-    return {"status": "ok"}
-
-
-async def _status(request: Request):
-    """Models, waiting requests, idle time and load error; needs the ``recognize`` scope."""
-    svc: RecognizeService | None = request.app.state.service
-    if svc is None:
-        return {"status": "not_ready", "models": [], "waiting": 0, "idle_secs": 0, "load_error": None}
-    return {
-        "status": "ready" if svc.ready else "not_ready",
-        "models": svc.model_ids,
-        "waiting": svc.gate.waiting,
-        "idle_secs": int(svc.idle_secs),
-        "load_error": svc.load_error,
-    }
+    await asyncio.to_thread(prepare_schema, api_settings.migrate_on_start)
+    # Key lookups and usage records only: a small pool (the API's default is sized for
+    # uploads), and a short wait for a connection, well inside a request's deadline.
+    store_engine.configure(async_=store_engine.make_async_engine(pool_size=2, max_overflow=4, pool_timeout=3))
+    app.state.models = models
+    app.state.loader = asyncio.create_task(asyncio.to_thread(app.state.models.load_and_warm_up))
+    return True
 
 
-async def require_recognize(request: Request) -> None:
-    """Route dependency: a stored key with the ``recognize`` scope, in this worker's error format.
-
-    The key check opens its own short transaction, so no connection is held while the
-    request waits for the model or runs inference.
-    """
-    await _authorize(request)
+# -- probes -------------------------------------------------------------------------
 
 
-KEY_CHECKS.add(require_recognize)
+async def healthz() -> Liveness:
+    """The process answers. No key, no details."""
+    return Liveness()
 
 
-async def _authorize(request: Request) -> None:
-    header = request.headers.get("authorization", "")
-    token = header[7:].strip() if header.lower().startswith("bearer ") else None
-    principal = await authenticate(token)
-    if principal is None:
-        raise RecognizeError(401, "unauthorized", "invalid or missing API key", {"WWW-Authenticate": "Bearer"})
-    restriction = check_restrictions(principal, request.client.host if request.client else None, request.headers)
-    if restriction is Restriction.ADDRESS:
-        raise RecognizeError(403, "address_not_allowed", "this key cannot be used from this address")
-    if restriction is Restriction.RATE_LIMITS:
-        raise RecognizeError(403, "forbidden", "this key has rate limits, which this release cannot enforce")
-    if not principal.allows("recognize"):
-        raise RecognizeError(403, "forbidden", "API key lacks scope 'recognize'")
-    request.state.principal = principal
+async def readyz(request: Request) -> Readiness:
+    """Every pinned model is loaded and warmed up, and the database (keys, usage) answers.
+    No key; otherwise 503 `not_ready` without saying which check failed."""
+    models: PinnedModels | None = request.app.state.models
+    if models is None or not models.ready or not await DATABASE_READY.ready():
+        raise retry_later(503, ErrorCode.NOT_READY, "The service is not ready.")
+    return Readiness()
 
 
-async def _read_body_capped(request: Request, limit: int) -> bytes:
-    length = request.headers.get("content-length")
-    if length and length.isdigit() and int(length) > limit:
-        raise RecognizeError(413, "too_large", f"body exceeds {limit} bytes")
-    chunks, size = [], 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > limit:
-            raise RecognizeError(413, "too_large", f"body exceeds {limit} bytes")
-        chunks.append(chunk)
-    return b"".join(chunks)
+# -- /v1/recognize ------------------------------------------------------------------
 
 
-async def _read_audio(request: Request, cfg: RealtimeSettings) -> bytes:
-    content_type = request.headers.get("content-type", "")
-    media = content_type.split(";", 1)[0].strip().lower()
-    if media == "multipart/form-data":
-        raw = await _read_body_capped(request, cfg.max_bytes + _MULTIPART_OVERHEAD)
-        data = _multipart_file(content_type, raw)
-    elif media in AUDIO_TYPES:
-        data = await _read_body_capped(request, cfg.max_bytes)
-    else:
-        raise RecognizeError(
-            415,
-            "unsupported_media_type",
-            f"Content-Type must be one of {', '.join(sorted(AUDIO_TYPES))} "
-            f"or multipart/form-data, got '{media or 'none'}'",
+async def recognize(
+    request: Request, query: Annotated[RecognizeQuery, Query()], background: BackgroundTasks
+) -> dict[str, Any]:
+    params = flow.Params(query.model, query.language, query.words, query.text)
+    answer = await flow.run(request, params)
+    background.add_task(usage.record, answer.usage)
+    return answer.body
+
+
+# -- deprecated in 0.2.0: the 0.1.0 routes ------------------------------------------
+
+_TRUE = ("true", "1", "yes", "on", "t", "y")
+_FALSE = ("false", "0", "no", "off", "f", "n")
+
+
+def _legacy_params(request: Request) -> flow.Params:
+    """The 0.1.0 query: unknown parameters are ignored, as they were then."""
+    q = request.query_params
+    words = q.get("words", "false").lower()
+    text = q.get("text", "both")
+    checks = {"words": words in _TRUE + _FALSE, "text": text in ("both", "punctuated", "raw")}
+    bad = [name for name, ok in checks.items() if not ok]
+    if bad:
+        raise invalid_params(
+            FieldError(location="query", field=name, code=FieldCode.INVALID_VALUE, message="Invalid value.")
+            for name in bad
         )
-    if len(data) > cfg.max_bytes:
-        raise RecognizeError(413, "too_large", f"audio exceeds {cfg.max_bytes} bytes")
-    if not data:
-        raise RecognizeError(400, "bad_audio", "empty body")
-    return data
+    return flow.Params(q.get("model") or None, q.get("language") or None, words in _TRUE, text)
 
 
-def _multipart_file(content_type: str, body: bytes) -> bytes:
-    """Return the ``file`` field of a multipart body, parsed in memory."""
-    message = BytesParser(policy=HTTP).parsebytes(
-        b"Content-Type: " + content_type.encode("latin-1") + b"\r\n\r\n" + body
-    )
-    if not message.is_multipart():
-        raise RecognizeError(400, "bad_audio", "malformed multipart body")
-    for part in message.iter_parts():
-        if part.get_param("name", header="content-disposition") == "file":
-            return part.get_payload(decode=True) or b""
-    raise RecognizeError(400, "bad_audio", "multipart body has no 'file' field")
+async def legacy_recognize(request: Request, background: BackgroundTasks) -> JSONResponse:
+    """``POST /api/v1/recognize`` (deprecated in 0.2.0; use ``POST /v1/recognize``)."""
+    answer = await flow.run(request, _legacy_params(request), legacy=True)
+    background.add_task(usage.record, answer.usage)
+    return JSONResponse(answer.body)  # FastAPI attaches ``background``
 
 
-def _response(
-    request: Request,
-    model_id: str,
-    language: str,
-    decoded: audio.DecodedAudio,
-    result: Recognition,
-    want_words: bool,
-    text_mode: str,
-    timings: dict,
-) -> dict:
-    no_speech = not (result.text or result.text_raw)
-    body = {
-        "request_id": request.state.request_id,
-        "model": model_id,
-        "language": language,
-        "audio": {
-            "duration_ms": decoded.duration_ms,
-            "sample_rate": decoded.sample_rate,
-            "channels": decoded.channels,
-            "resampled": decoded.resampled,
-        },
-        "no_speech": no_speech,
-        "text": result.text if text_mode in ("both", "punctuated") else None,
-        "text_raw": result.text_raw if text_mode in ("both", "raw") else None,
-        "timings_ms": timings,
+async def legacy_health(request: Request) -> JSONResponse:
+    """No key: ``{"status": "ok"}`` once every pinned model is warm, 503 ``not_ready`` before.
+    Deprecated in 0.2.0; use ``GET /readyz``."""
+    models: PinnedModels | None = request.app.state.models
+    if models is None or not models.ready:
+        return http.render(request, retry_later(503, ErrorCode.NOT_READY, "The models are loading."))
+    return JSONResponse({"status": "ok"})
+
+
+async def legacy_status(request: Request) -> dict[str, Any]:
+    """Models and readiness; scope ``recognize``. Deprecated in 0.2.0.
+
+    The waiting requests, idle time and load error are the worker's, shared by every
+    tenant: only a key with the ``operator`` scope sees them; any other key gets 0, 0 and
+    null (the fields stay, as in 0.1.0)."""
+    models: PinnedModels | None = request.app.state.models
+    if models is None:
+        return {"status": "not_ready", "models": [], "waiting": 0, "idle_secs": 0, "load_error": None}
+    body: dict[str, Any] = {
+        "status": "ready" if models.ready else "not_ready",
+        "models": models.ids,
+        "waiting": 0,
+        "idle_secs": 0,
+        "load_error": None,
     }
-    if want_words:
-        source = result.words_raw if text_mode == "raw" else result.words
-        body["words"] = [
-            {"w": w.text, "start_ms": int(round(w.start * 1000)), "end_ms": int(round(w.end * 1000)), "conf": None}
-            for w in source
-        ]
+    if request.state.principal.allows("operator"):
+        body.update(waiting=models.waiting, idle_secs=int(models.idle_secs), load_error=models.load_error)
     return body
 
 

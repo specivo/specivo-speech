@@ -68,6 +68,7 @@ def require(scope: str) -> Callable[..., Awaitable[Principal]]:
 require_read = require("read")
 require_batch = require("batch")
 require_operator = require("operator")
+require_recognize = require("recognize")
 
 Reader = Annotated[Principal, Depends(require_read)]
 Writer = Annotated[Principal, Depends(require_batch)]
