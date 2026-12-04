@@ -1,0 +1,157 @@
+"""API keys of a tenant. Only a hash of each key is stored; the key is returned once."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import Connection, insert, or_, select, update
+from sqlalchemy.exc import IntegrityError
+
+from specivo_speech.core import keys as keygen
+from specivo_speech.core.ids import new_id
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.repos._rows import all_rows, changed, one, one_or_none
+from specivo_speech.store.rows import KeyListing, KeyRow
+from specivo_speech.store.scope import cross_tenant, tenant_scoped
+from specivo_speech.store.tables import api_keys, tenants
+from specivo_speech.store.types import utc_after, utcnow
+
+_KEY_COLUMNS = (
+    api_keys.c.id,
+    api_keys.c.tenant_id,
+    api_keys.c.name,
+    api_keys.c.prefix,
+    api_keys.c.scopes,
+    api_keys.c.local_only,
+    api_keys.c.expires_at,
+    api_keys.c.created_at,
+    api_keys.c.last_used_at,
+    api_keys.c.revoked_at,
+)
+
+# A new key whose 8-character prefix is taken is made again; after this many tries
+# something is wrong with the random source.
+_PREFIX_ATTEMPTS = 5
+
+
+class PrefixCollision(RuntimeError):
+    pass
+
+
+@tenant_scoped
+def create(
+    conn: Connection,
+    tenant: TenantContext,
+    *,
+    name: str,
+    scopes: list[str],
+    expires_at: datetime | None = None,
+) -> tuple[KeyRow, str]:
+    """Store a new key. Returns the row and the plain key (shown once, never stored)."""
+    for _ in range(_PREFIX_ATTEMPTS):
+        key = keygen.generate_key()
+        stmt = (
+            insert(api_keys)
+            .values(
+                id=new_id(),
+                tenant_id=tenant.tenant_id,
+                name=name,
+                prefix=keygen.key_prefix(key),
+                key_hash=keygen.hash_key(key),
+                scopes=sorted(set(scopes)),
+                expires_at=expires_at,
+            )
+            .returning(*_KEY_COLUMNS)
+        )
+        try:
+            with conn.begin_nested():
+                row = one(conn, stmt, KeyRow)
+        except IntegrityError as exc:
+            if "uq_api_keys_prefix" not in str(exc.orig):
+                raise
+            continue
+        return row, key
+    raise PrefixCollision(f"no free key prefix after {_PREFIX_ATTEMPTS} attempts")
+
+
+@tenant_scoped
+def list_for_tenant(conn: Connection, tenant: TenantContext) -> list[KeyRow]:
+    stmt = select(*_KEY_COLUMNS).where(api_keys.c.tenant_id == tenant.tenant_id).order_by(api_keys.c.created_at)
+    return all_rows(conn, stmt, KeyRow)
+
+
+@tenant_scoped
+def touch_last_used(conn: Connection, tenant: TenantContext, key_id: uuid.UUID) -> None:
+    """Record use, at most once a minute per key (busy keys cause no write per request)."""
+    stmt = (
+        update(api_keys)
+        .where(
+            api_keys.c.tenant_id == tenant.tenant_id,
+            api_keys.c.id == key_id,
+            or_(api_keys.c.last_used_at.is_(None), api_keys.c.last_used_at < utc_after(-60)),
+        )
+        .values(last_used_at=utcnow())
+    )
+    conn.execute(stmt)
+
+
+@cross_tenant
+def find_by_hash(conn: Connection, key_hash: str) -> KeyRow | None:
+    """The usable key with this hash: not revoked, not expired, of an active tenant.
+
+    Authentication: the one lookup that runs before the tenant is known.
+    """
+    stmt = (
+        select(*_KEY_COLUMNS)
+        .join(tenants, tenants.c.id == api_keys.c.tenant_id)
+        .where(
+            api_keys.c.key_hash == key_hash,
+            api_keys.c.revoked_at.is_(None),
+            or_(api_keys.c.expires_at.is_(None), api_keys.c.expires_at > utcnow()),
+            tenants.c.status == "active",
+        )
+    )
+    return one_or_none(conn, stmt, KeyRow)
+
+
+@cross_tenant
+def owner_of_prefix(conn: Connection, prefix: str) -> str | None:
+    """The tenant name of the active (not revoked) key with this prefix, or None."""
+    stmt = (
+        select(tenants.c.name)
+        .join(api_keys, api_keys.c.tenant_id == tenants.c.id)
+        .where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None))
+    )
+    return conn.execute(stmt).scalar_one_or_none()
+
+
+@cross_tenant
+def revoke_by_prefix(conn: Connection, prefix: str) -> bool:
+    stmt = (
+        update(api_keys).where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None)).values(revoked_at=utcnow())
+    )
+    return changed(conn.execute(stmt))
+
+
+@cross_tenant
+def list_all(conn: Connection, tenant_name: str | None = None) -> list[KeyListing]:
+    """Keys of every tenant (or one), for ``specivo-speech keys list``."""
+    stmt = (
+        select(
+            tenants.c.name.label("tenant_name"),
+            api_keys.c.name,
+            api_keys.c.prefix,
+            api_keys.c.scopes,
+            api_keys.c.created_at,
+            api_keys.c.last_used_at,
+            api_keys.c.revoked_at,
+            api_keys.c.expires_at,
+        )
+        .join(tenants, tenants.c.id == api_keys.c.tenant_id)
+        .where(tenants.c.status != "deleted")
+        .order_by(tenants.c.name, api_keys.c.created_at)
+    )
+    if tenant_name is not None:
+        stmt = stmt.where(tenants.c.name == tenant_name)
+    return all_rows(conn, stmt, KeyListing)

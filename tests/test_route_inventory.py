@@ -17,24 +17,14 @@ from specivo_speech.realtime.main import create_app
 API_ROUTES = {
     ("GET", "/robots.txt"),
     ("GET", "/api/v1/health"),
-    ("GET", "/api/v1/queues"),
-    ("POST", "/api/v1/queues"),
-    ("GET", "/api/v1/queues/{queue_id}"),
-    ("PATCH", "/api/v1/queues/{queue_id}"),
-    ("DELETE", "/api/v1/queues/{queue_id}"),
-    ("POST", "/api/v1/queues/{queue_id}/reorder"),
-    ("POST", "/api/v1/queues/{queue_id}/chain"),
     ("POST", "/api/v1/files/upload"),
     ("GET", "/api/v1/files/{file_id}"),
     ("DELETE", "/api/v1/files/{file_id}"),
     ("POST", "/api/v1/files/{file_id}/retry"),
     ("GET", "/api/v1/files/{file_id}/transcript"),
     ("GET", "/api/v1/files/{file_id}/logs"),
-    ("GET", "/api/v1/logs"),
     ("GET", "/api/v1/admin/status"),
     ("GET", "/api/v1/models"),
-    ("GET", "/api/v1/settings"),
-    ("PUT", "/api/v1/settings/{key}"),
 }
 API_OPEN = {("GET", "/robots.txt"), ("GET", "/api/v1/health")}
 

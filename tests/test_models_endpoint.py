@@ -20,11 +20,8 @@ async def test_models_lists_registry(client):
     assert "pyannote" in large["diarization_methods"]
 
 
-async def test_models_respects_enabled_allowlist(client, db_session):
-    from sqlalchemy import text
-
-    await db_session.execute(text("UPDATE settings SET value = 'whisper-large-v3' WHERE key = 'enabled_models'"))
-    await db_session.commit()
+async def test_models_respects_enabled_allowlist(client, test_settings, monkeypatch):
+    monkeypatch.setattr(test_settings, "enabled_models", "whisper-large-v3")
     resp = await client.get("/api/v1/models", headers=auth_headers())
     ids = [m["id"] for m in resp.json()["models"]]
     assert ids == ["whisper-large-v3"]

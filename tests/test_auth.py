@@ -11,24 +11,25 @@ class TestAuth:
         resp = await unauth_client.get("/api/v1/health")
         assert resp.status_code == 200
 
-    async def test_queues_requires_auth(self, unauth_client: AsyncClient):
-        resp = await unauth_client.get("/api/v1/queues")
+    async def test_models_requires_auth(self, unauth_client: AsyncClient):
+        resp = await unauth_client.get("/api/v1/models")
         assert resp.status_code == 401
 
     async def test_files_upload_requires_auth(self, unauth_client: AsyncClient):
         resp = await unauth_client.post("/api/v1/files/upload")
         assert resp.status_code == 401
 
-    async def test_logs_requires_auth(self, unauth_client: AsyncClient):
-        resp = await unauth_client.get("/api/v1/logs")
-        assert resp.status_code == 401
+    @pytest.mark.parametrize("path", ["/api/v1/queues", "/api/v1/logs", "/api/v1/settings"])
+    async def test_removed_routes_are_gone(self, client: AsyncClient, path: str):
+        resp = await client.get(path, headers=auth_headers())
+        assert resp.status_code == 404
 
     async def test_wrong_api_key(self, unauth_client: AsyncClient):
-        resp = await unauth_client.get("/api/v1/queues", headers={"Authorization": "Bearer wrong-key"})
+        resp = await unauth_client.get("/api/v1/models", headers={"Authorization": "Bearer wrong-key"})
         assert resp.status_code == 401
 
     async def test_valid_api_key(self, client: AsyncClient):
-        resp = await client.get("/api/v1/queues", headers=auth_headers())
+        resp = await client.get("/api/v1/models", headers=auth_headers())
         assert resp.status_code == 200
 
 
@@ -61,14 +62,14 @@ class TestSecurityHeaders:
 
 class TestNoCors:
     async def test_no_cors_headers_on_a_cross_origin_request(self, client: AsyncClient):
-        resp = await client.get("/api/v1/queues", headers={**auth_headers(), "Origin": "https://example.com"})
+        resp = await client.get("/api/v1/models", headers={**auth_headers(), "Origin": "https://example.com"})
         assert resp.status_code == 200
         assert "access-control-allow-origin" not in resp.headers
         assert "access-control-allow-credentials" not in resp.headers
 
     async def test_preflight_is_not_answered(self, unauth_client: AsyncClient):
         resp = await unauth_client.options(
-            "/api/v1/queues",
+            "/api/v1/models",
             headers={"Origin": "https://example.com", "Access-Control-Request-Method": "POST"},
         )
         assert "access-control-allow-origin" not in resp.headers

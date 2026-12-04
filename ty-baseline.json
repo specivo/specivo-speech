@@ -23,32 +23,6 @@
         "lineCount": 1
       }
     ],
-    "src/specivo_speech/workers/daemon_main.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 27,
-        "endColumn": 46,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 25,
-        "endColumn": 44,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 10,
-        "endColumn": 29,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 50,
-        "endColumn": 69,
-        "lineCount": 1
-      }
-    ],
     "tests/test_fetch_models.py": [
       {
         "rule": "missing-attribute",
@@ -78,50 +52,6 @@
         "rule": "missing-attribute",
         "startColumn": 4,
         "endColumn": 15,
-        "lineCount": 1
-      }
-    ],
-    "tests/test_file_recovery.py": [
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 19,
-        "endColumn": 28,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 19,
-        "endColumn": 28,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 19,
-        "endColumn": 80,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 26,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 19,
-        "endColumn": 74,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 19,
-        "endColumn": 28,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 39,
-        "endColumn": 60,
         "lineCount": 1
       }
     ],
@@ -274,38 +204,6 @@
         "rule": "invalid-argument-type",
         "startColumn": 13,
         "endColumn": 43,
-        "lineCount": 1
-      }
-    ],
-    "tests/test_worker_model_resolution.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 63,
-        "endColumn": 70,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 67,
-        "endColumn": 74,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 60,
-        "endColumn": 67,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 61,
-        "endColumn": 68,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 67,
-        "endColumn": 73,
         "lineCount": 1
       }
     ]

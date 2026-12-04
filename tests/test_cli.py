@@ -31,13 +31,21 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
 
 
 def test_every_documented_command_exists() -> None:
-    assert set(cli.COMMANDS) == {"api", "daemon", "realtime", "migrate", "keys", "fetch-models"}
+    assert set(cli.COMMANDS) == {"api", "daemon", "realtime", "migrate", "tenants", "keys", "fetch-models"}
     assert all(f"  {name}" in cli.USAGE for name in cli.COMMANDS)
 
 
 @pytest.mark.parametrize(
     "argv",
-    [["api", "--port", "8100"], ["daemon"], ["realtime"], ["migrate", "--status"], ["keys", "list"], ["fetch-models"]],
+    [
+        ["api", "--port", "8100"],
+        ["daemon"],
+        ["realtime"],
+        ["migrate", "--status"],
+        ["tenants", "list"],
+        ["keys", "list"],
+        ["fetch-models"],
+    ],
 )
 def test_dispatches_to_the_command_with_the_remaining_arguments(recorded, argv: list[str]) -> None:
     assert cli.main(argv) == 0
@@ -69,7 +77,7 @@ def test_help_exits_0(capsys, flag: str) -> None:
 
 
 def test_migrate_dispatch_reaches_the_runner(monkeypatch: pytest.MonkeyPatch) -> None:
-    from specivo_speech.store import migrate
+    from specivo_speech.cli import migrate
 
     seen: list[list[str] | None] = []
     monkeypatch.setattr(migrate, "main", lambda argv=None: seen.append(argv) or 0)
@@ -79,11 +87,11 @@ def test_migrate_dispatch_reaches_the_runner(monkeypatch: pytest.MonkeyPatch) ->
 
 # --- per-subcommand parsers ----------------------------------------------------------
 
-_SUBCOMMANDS = ["api", "daemon", "realtime", "migrate", "keys", "fetch-models"]
+_SUBCOMMANDS = ["api", "daemon", "realtime", "migrate", "tenants", "keys", "fetch-models"]
 
 # Libraries of the extras: the base install has none of them. The wrapper makes them
 # unimportable, so a subcommand whose --help imports one fails here.
-_EXTRAS = ("psycopg2", "sqlalchemy", "fastapi", "uvicorn", "asyncpg", "starlette", "torch", "gigaam", "whisperx")
+_EXTRAS = ("psycopg", "sqlalchemy", "alembic", "fastapi", "uvicorn", "starlette", "torch", "gigaam", "whisperx")
 _BASE_INSTALL = f"""
 import sys
 
@@ -126,14 +134,16 @@ def test_subcommand_help_works_on_the_base_install_without_a_database(argv: list
 
 
 def test_the_base_install_wrapper_blocks_the_extras(tmp_path) -> None:
-    """Past --help, the key command needs psycopg2: the wrapper must refuse it."""
+    """Past --help, the key command needs the server extra: the wrapper must refuse it."""
     done = _run_base_install(["keys", "list"], tmp_path)
     assert done.returncode != 0
-    assert "not in the base install: psycopg2" in done.stderr
+    assert "not in the base install:" in done.stderr
 
 
 @pytest.mark.parametrize(
-    "command", [[name] for name in _SUBCOMMANDS if name != "keys"] + [["keys", "list"]], ids=" ".join
+    "command",
+    [[name] for name in _SUBCOMMANDS if name not in ("keys", "tenants")] + [["keys", "list"], ["tenants", "list"]],
+    ids=" ".join,
 )
 def test_unknown_arguments_are_refused_with_exit_2(command: list[str], capsys, monkeypatch: pytest.MonkeyPatch) -> None:
     import uvicorn

@@ -170,6 +170,13 @@ def quality_to_model_id(quality: str | None) -> str | None:
     return QUALITY_ALIAS.get(quality)
 
 
+def resolve_model_id(model: str | None, quality: str | None, default_model: str | None) -> str:
+    """The model a job runs: the requested model, else the quality alias, else the default."""
+    if model:
+        return model
+    return quality_to_model_id(quality) or default_model or DEFAULT_MODEL_ID
+
+
 def resolve_language(spec: ModelSpec, requested: str | None) -> str:
     """Return the effective language, enforcing the model's constraint."""
     if spec.languages == ("multi",):

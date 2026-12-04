@@ -2,12 +2,12 @@
 
 ``GET /health`` needs no key and answers ``{"status": "ok"}`` and nothing else, so an
 unauthenticated caller learns only that the process is up. The service details are at
-``GET /admin/status`` (admin scope, see ``routers/admin.py``).
+``GET /admin/status`` (operator scope, see ``routers/admin.py``).
 """
 
 from fastapi import APIRouter
 
-from specivo_speech.api.models import LivenessResponse
+from specivo_speech.api.schemas import LivenessResponse
 
 router = APIRouter(tags=["health"])
 

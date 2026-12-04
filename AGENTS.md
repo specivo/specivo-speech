@@ -3,37 +3,66 @@
 Guide for coding agents and contributors working in this repository.
 
 Self-hosted speech-to-text HTTP service: batch transcription of audio and video files
-(a daemon that claims files from PostgreSQL) and realtime recognition of short phrases
+(a daemon that claims jobs from PostgreSQL) and realtime recognition of short phrases
 (a separate worker with one pinned model). Package `specivo_speech`, command
 `specivo-speech`. Status: early; the code is being restructured step by step.
 
 ## Layout
 
-`src/specivo_speech/`: `api/` (FastAPI app, routers, ORM and schemas), `core/` (settings,
-keys, errors), `store/` (migration runner, SQL migrations, daemon connections), `queue/`
-(file claims, heartbeats, retries), `registry/` (model registry, weight fetch), `engines/`
-(GigaAM, WhisperX, model manager), `media/`, `transcript/`, `realtime/`, `workers/`
-(batch daemon), `cli/`. Tests in `tests/` run against a real PostgreSQL with the ML
-libraries mocked.
+`src/specivo_speech/`: `api/` (FastAPI app, routers, Pydantic schemas), `core/` (settings,
+key helpers, ids, `TenantContext`, errors), `store/` (tables, engines, repositories,
+tenant guard, Alembic migrations), `queue/` (leases, heartbeats, retry backoff),
+`registry/` (model registry, weight fetch), `engines/` (GigaAM, WhisperX, model manager),
+`media/`, `transcript/`, `realtime/`, `workers/` (batch daemon), `cli/`. Tests in
+`tests/` run against a real PostgreSQL with the ML libraries mocked.
 
 Rules:
 
 - **Settings:** every environment variable is read in `core/settings.py` and nowhere
   else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
-  connections use `database_url` (built with `URL.create`) or `psycopg_params()`
-  (keyword arguments), never a hand-formatted connection string.
+  connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
+  sync and the async engine), never a hand-formatted connection string.
+- **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
+  `admin`) never reach beyond that tenant. Deployment-wide views (`/admin/status`) need
+  the `operator` scope, granted only by `keys create --operator` (never by `--scopes`,
+  never implied by `admin`).
 - **Command:** each `specivo-speech` subcommand has its own argparse parser; `--help`
   must not start a process or connect to the database.
-- **Migrations:** plain SQL files `store/migrations/NNN_name.sql`, applied in order by
-  `specivo-speech migrate` (or on start) and recorded with a checksum. Until the first
-  release is published, the schema is one initial migration (`001_initial.sql`) and
-  schema changes are made in it, in place; dev and test databases must be recreated
-  after a schema change (`make dev-down` and remove the dev volumes; `make
-  test-db-down`). From the first published release on, an applied migration is never
-  edited: every change is a new migration with the next number.
+- **Store:** SQLAlchemy Core, no ORM. `store/tables.py` is the schema; only the
+  repositories in `store/repos/` touch the tables. A repository function is a plain sync
+  function on a `Connection`; the caller owns the transaction (`store.engine.begin()` in
+  the daemon and the commands, `abegin()` plus `conn.run_sync(...)` in the API). Every
+  public repository function is marked `@tenant_scoped` (takes `(conn, tenant:
+  TenantContext, ...)` and filters every tenant table on `tenant_id`) or `@cross_tenant`
+  (deliberate, e.g. authentication and the claim). The tenant guard (`store/guard.py`)
+  checks every statement in tests: a tenant table without a `tenant_id = <context
+  tenant>` conjunct (also the extra FROM tables of an UPDATE or DELETE, and `tenants`
+  by its `id`), an insert for another tenant, an UPDATE that sets `tenant_id`, or raw
+  SQL inside a repository fails. `begin(tenant)` / `abegin(tenant)` bind the
+  transaction to one tenant: a `@tenant_scoped` call for another tenant inside it
+  raises, in production too, so a unit of work never mixes tenants.
+  References between tenant tables are composite foreign keys `(tenant_id, x_id)`. Ids
+  are UUID v7 from `core.ids.new_id()`; timestamps are `UTCDateTime` and SQL compares
+  them with `store.types.utcnow()` / `utc_after()`. Keep repositories portable to
+  SQLite where it costs nothing (no PostgreSQL-only types in the tables). Never index a
+  column that changes on every heartbeat (lease, heartbeat, `updated_at`, progress).
+- **Migrations:** Alembic, revisions in `store/alembic/versions/`, run by `specivo-speech
+  migrate` (`--status`, `--to REV`) or at process start (`MIGRATE_ON_START`, advisory
+  lock; with it off, start-up refuses an old schema and needs no DDL rights). A
+  multi-tenant deployment migrates as a separate step with the owner role and runs the
+  services with `MIGRATE_ON_START=false` and a role with data rights only. The baseline
+  is self-contained: frozen column types and every constraint named in full (`op.f`),
+  nothing imported from `store.types` or `store.tables`. Until the first release is
+  published, the schema is one revision (`0001_baseline`), written by hand and edited in
+  place together with `store/tables.py`; `tests/test_store_migrations.py` compares the
+  catalog both produce. Recreate dev and test databases after a schema change (`make
+  dev-down` and remove the dev volumes; `make test-db-down`). From the first published
+  release on, an applied revision is never edited: every change is a new revision.
 - **Imports:** checked by import-linter (`[tool.importlinter]` in `pyproject.toml`):
   `transcript` imports nothing from `store` or `api`; `engines` import only `core` and
-  `registry`; `api` never imports an engine; `core` imports nothing else of the package.
+  `registry`; `api` never imports an engine; `store` imports only `core`; `api`,
+  `realtime`, `workers` and `cli` never import `store.tables` (repositories only);
+  `core` imports nothing else of the package.
 
 ## Build and test
 
@@ -48,7 +77,7 @@ make test-db-up               # test PostgreSQL on localhost:5455 (tmpfs, projec
 make test                     # the whole suite; ARGS="tests/test_x.py" for a part
 make test-db-down
 make dev-up / dev-down        # dev stack (project specivo-speech-dev); PROFILES="--profile realtime --profile daemon"
-make dev-key [NAME=..]        # a new admin key for the dev stack, each run a new client (keys only via `specivo-speech keys`)
+make dev-key [NAME=..]        # a new admin + operator key of tenant "dev" (created when missing); keys only via `specivo-speech keys`
 make complexity               # cognitive complexity of the whole package (complexipy)
 make complexity-diff          # structure check of this change against the base branch
 make trivy-fs                 # Trivy: lockfile, Dockerfile, secrets

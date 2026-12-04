@@ -27,10 +27,8 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from specivo_speech.api.auth import KEY_CHECKS, authenticate
-from specivo_speech.api.database import AsyncSessionLocal
 from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
 from specivo_speech.realtime import audio
 from specivo_speech.realtime.service import (
@@ -41,6 +39,7 @@ from specivo_speech.realtime.service import (
     recognizer_for,
 )
 from specivo_speech.registry import model_registry as reg
+from specivo_speech.store import engine as store_engine
 
 log = logging.getLogger("realtime")
 
@@ -98,11 +97,11 @@ def _log_failure(request: Request, status: int, started: float) -> None:
     timings = dict(getattr(state, "timings", None) or {})
     timings["total"] = int((time.monotonic() - started) * 1000)
     log.warning(
-        "request %s failed: status=%d code=%s client=%s audio_ms=%s %s",
+        "request %s failed: status=%d code=%s key=%s audio_ms=%s %s",
         getattr(state, "request_id", "-"),
         status,
         getattr(state, "error_code", "-"),
-        principal.client if principal else "-",
+        principal.key_prefix if principal else "-",
         audio_ms if audio_ms is not None else "-",
         " ".join(f"{k}={v}" for k, v in timings.items()),
     )
@@ -111,20 +110,22 @@ def _log_failure(request: Request, status: int, started: float) -> None:
 def create_app(
     service: RecognizeService | None = None,
     settings: RealtimeSettings | None = None,
-    session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> FastAPI:
     """Build the app. Tests pass a ready service with a fake recogniser."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         keepwarm = None
+        owns_engine = False
         if app.state.service is None:
             api_settings = get_settings()
             api_settings.require_database_password()
-            if api_settings.migrate_on_start:
-                from specivo_speech.store.migrate import run_migrations
+            from specivo_speech.store.migrate import prepare_schema
 
-                await asyncio.to_thread(run_migrations, api_settings.psycopg_params())
+            await asyncio.to_thread(prepare_schema, api_settings.migrate_on_start)
+            # Key lookups only: a small pool (the API's default is sized for uploads).
+            store_engine.configure(async_=store_engine.make_async_engine(pool_size=2, max_overflow=4, pool_timeout=10))
+            owns_engine = True
             cfg = app.state.settings
             app.state.service = RecognizeService(
                 recognizer_for(cfg.model, cfg.device), cfg.max_waiting, cfg.wait_secs, cfg.max_seconds, cfg.window_secs
@@ -142,6 +143,8 @@ def create_app(
                 await keepwarm
             except asyncio.CancelledError:
                 pass
+        if owns_engine:
+            await store_engine.dispose_async()
 
     app = FastAPI(
         title="Remote Transcribe API: realtime recognize",
@@ -152,9 +155,6 @@ def create_app(
     )
     app.state.service = service
     app.state.settings = settings or get_realtime_settings()
-    # The key check opens its own short session: a connection is not held while the
-    # request waits for the model or runs inference.
-    app.state.session_factory = session_factory or AsyncSessionLocal
     app.state.decode_slots = asyncio.Semaphore(_MAX_PARALLEL_DECODES)
 
     @app.middleware("http")
@@ -276,9 +276,9 @@ def create_app(
 
         total_ms = int((loop.time() - t_start) * 1000)
         log.info(
-            "request %s client=%s audio_ms=%d decode=%d wait=%d inference=%d total=%d",
+            "request %s key=%s audio_ms=%d decode=%d wait=%d inference=%d total=%d",
             request.state.request_id,
-            request.state.principal.client,
+            request.state.principal.key_prefix,
             decoded.duration_ms,
             decode_ms,
             wait_ms,
@@ -328,20 +328,19 @@ async def _status(request: Request):
 async def require_recognize(request: Request) -> None:
     """Route dependency: a stored key with the ``recognize`` scope, in this worker's error format.
 
-    The key check opens its own short session, so no connection is held while the
+    The key check opens its own short transaction, so no connection is held while the
     request waits for the model or runs inference.
     """
-    async with request.app.state.session_factory() as db:
-        await _authorize(request, db)
+    await _authorize(request)
 
 
 KEY_CHECKS.add(require_recognize)
 
 
-async def _authorize(request: Request, db: AsyncSession) -> None:
+async def _authorize(request: Request) -> None:
     header = request.headers.get("authorization", "")
     token = header[7:].strip() if header.lower().startswith("bearer ") else None
-    principal = await authenticate(token, db)
+    principal = await authenticate(token)
     if principal is None:
         raise RecognizeError(401, "unauthorized", "invalid or missing API key", {"WWW-Authenticate": "Bearer"})
     if not principal.allows("recognize"):

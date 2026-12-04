@@ -1,36 +1,33 @@
-"""Daemon entry point: load models, start worker loop, handle signals."""
+"""Daemon entry point: prepare the schema, register, load the model, run the worker loop.
 
-import json
+Each start registers a new row in ``workers`` (a fresh id); jobs claimed under an
+earlier id come back to the queue when their lease runs out.
+"""
+
+from __future__ import annotations
+
 import logging
 import signal
+import socket
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
-import psycopg2
-import psycopg2.extras
+from specivo_speech.core.ids import new_id
+from specivo_speech.core.settings import DaemonSettings, load_daemon_settings
 
-from specivo_speech.core.settings import load_daemon_settings
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
 log = logging.getLogger("daemon")
-
-# ---------------------------------------------------------------------------
-# Shutdown flag shared with the worker loop
-# ---------------------------------------------------------------------------
 
 shutdown_flag = threading.Event()
 
 
-def _handle_signal(signum: int, _frame) -> None:
-    sig_name = signal.Signals(signum).name
-    log.info("Received %s — requesting graceful shutdown", sig_name)
+def _handle_signal(signum: int, _frame: object) -> None:
+    log.info("Received %s; requesting graceful shutdown", signal.Signals(signum).name)
     shutdown_flag.set()
 
 
@@ -38,9 +35,8 @@ def _handle_signal(signum: int, _frame) -> None:
 def _shutdown_on_signals() -> Generator[None]:
     """SIGTERM and SIGINT request a graceful shutdown while the daemon runs.
 
-    Installed by ``main()``, not at import, so importing this module (tests, the
-    command's help) leaves the process's handlers alone; the previous handlers come
-    back when the daemon stops.
+    Installed by ``main()``, not at import, so importing this module leaves the
+    process's handlers alone; the previous handlers come back when the daemon stops.
     """
     previous = {sig: signal.signal(sig, _handle_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
@@ -50,193 +46,113 @@ def _shutdown_on_signals() -> Generator[None]:
             signal.signal(sig, handler)
 
 
-# ---------------------------------------------------------------------------
-# Database helpers
-# ---------------------------------------------------------------------------
+def _version() -> str:
+    try:
+        return version("specivo-speech")
+    except PackageNotFoundError:
+        return "unknown"
 
 
-def _connect_params() -> dict[str, Any]:
-    return load_daemon_settings().psycopg_params()
+def wait_for_schema(settings: DaemonSettings, max_wait_secs: float = 60) -> None:
+    """Wait until PostgreSQL answers, then migrate or check the schema."""
+    from sqlalchemy.exc import OperationalError
 
+    from specivo_speech.store.migrate import prepare_schema
 
-def get_db_connection() -> psycopg2.extensions.connection:
-    """Open a new psycopg2 connection using environment variables."""
-    conn = psycopg2.connect(
-        **_connect_params(),
-        cursor_factory=psycopg2.extras.RealDictCursor,
-    )
-    # Autocommit: no statement may leave a transaction open while the daemon loads a
-    # model or transcribes (see specivo_speech.store.db).
-    conn.autocommit = True
-    return conn
-
-
-def update_setting(conn: psycopg2.extensions.connection, key: str, value: str) -> None:
-    with conn.cursor() as cur:
-        cur.execute(
-            "UPDATE settings SET value = %s, updated_at = NOW() WHERE key = %s",
-            (value, key),
-        )
-    conn.commit()
-
-
-def log_event(
-    conn: psycopg2.extensions.connection,
-    event: str,
-    level: str = "info",
-    file_id: str | None = None,
-    queue_id: str | None = None,
-    data: dict | None = None,
-) -> None:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO logs (file_id, queue_id, event, level, data)
-            VALUES (%s, %s, %s, %s::log_level, %s)
-            """,
-            (
-                file_id,
-                queue_id,
-                event,
-                level,
-                json.dumps(data) if data else None,
-            ),
-        )
-    conn.commit()
-
-
-# ---------------------------------------------------------------------------
-# Postgres readiness wait
-# ---------------------------------------------------------------------------
-
-
-def wait_for_postgres(max_wait_secs: int = 60) -> psycopg2.extensions.connection:
-    """Block until Postgres is reachable, then return an open connection."""
     deadline = time.monotonic() + max_wait_secs
     delay = 1.0
-    attempt = 0
     while True:
-        attempt += 1
         try:
-            conn = get_db_connection()
-            log.info("Connected to PostgreSQL (attempt %d)", attempt)
-            return conn
-        except psycopg2.OperationalError as exc:
+            prepare_schema(settings.migrate_on_start)
+            return
+        except OperationalError as exc:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RuntimeError(f"PostgreSQL not ready after {max_wait_secs}s — last error: {exc}") from exc
-            log.info(
-                "Waiting for PostgreSQL (attempt %d, %.0fs remaining)…",
-                attempt,
-                remaining,
-            )
+                raise RuntimeError(f"PostgreSQL not ready after {max_wait_secs:.0f}s: {exc}") from exc
+            log.info("Waiting for PostgreSQL (%.0fs left)", remaining)
             time.sleep(min(delay, remaining))
             delay = min(delay * 2, 10.0)
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+def _set_state(worker_id: uuid.UUID, state: str, models: list[str] | None = None) -> None:
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import workers
+
+    with begin() as conn:
+        if models is None:
+            workers.update_state(conn, worker_id, state=state, current_job_id=None)
+        else:
+            workers.update_state(conn, worker_id, state=state, current_job_id=None, models=models)
 
 
 def main() -> None:
     """Run the daemon until SIGTERM or SIGINT."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     with _shutdown_on_signals():
         _run()
 
 
 def _run() -> None:
-    log.info("Daemon starting")
+    from specivo_speech.engines.model_manager import ModelManager
+    from specivo_speech.queue.claims import RecoveryConfig
+    from specivo_speech.registry import model_registry as reg
+    from specivo_speech.store.engine import begin, dispose_sync
+    from specivo_speech.store.repos import workers
+    from specivo_speech.workers.daemon import Worker
+    from specivo_speech.workers.transcribe_job import Dirs
 
-    # --- Environment ---
+    log.info("Daemon starting")
     settings = load_daemon_settings()
     settings.require_database_password()
-    device = settings.device
-    compute_type = settings.compute_type
-    hf_token = settings.hf_token_value()
-    diarize_device = settings.diarize_device
+    wait_for_schema(settings)
 
-    uploads_dir = settings.uploads_dir
-    transcripts_dir = settings.transcripts_dir
-
-    # --- Wait for Postgres ---
-    log.info("Waiting for PostgreSQL…")
-    conn = wait_for_postgres(max_wait_secs=60)
-
-    # --- Schema migrations (advisory-locked; the API may run them too) ---
-    from specivo_speech.store.migrate import migrate_on_start_enabled, run_migrations
-
-    if migrate_on_start_enabled():
-        applied = run_migrations(_connect_params())
-        if applied:
-            log.info("Applied migrations: %s", ", ".join(applied))
-
-    # --- Build the model manager and preload the default model ---
-    from specivo_speech.engines.model_manager import ModelManager
-    from specivo_speech.registry import model_registry as reg
-
-    default_model = settings.default_model or reg.DEFAULT_MODEL_ID
-    manager = ModelManager(
-        device=device,
-        compute_type=compute_type,
-        hf_token=hf_token,
-        diarize_device=diarize_device,
-    )
-
-    update_setting(conn, "models_loaded", "false")
-    if settings.preload_model:
-        update_setting(conn, "daemon_status", "loading_models")
-        log.info(
-            "Loading default model (device=%s, compute_type=%s, model=%s)",
-            device,
-            compute_type,
-            default_model,
+    worker_id = new_id()
+    with begin() as conn:
+        workers.register(
+            conn,
+            workers.NewWorker(
+                id=worker_id, kind="inference", host=socket.gethostname(), version=_version(), pool="default"
+            ),
         )
+    manager = ModelManager(
+        device=settings.device,
+        compute_type=settings.compute_type,
+        hf_token=settings.hf_token_value(),
+        diarize_device=settings.diarize_device,
+    )
+    default_model = settings.default_model or reg.DEFAULT_MODEL_ID
+    if settings.preload_model:
+        _set_state(worker_id, "loading")
+        log.info("Loading %s (device=%s, compute_type=%s)", default_model, settings.device, settings.compute_type)
         try:
             manager.ensure(default_model)
         except Exception as exc:
-            log.exception("Fatal error loading default model: %s", exc)
-            update_setting(conn, "daemon_status", "error")
-            conn.close()
+            log.exception("Fatal error loading the default model: %s", exc)
+            _set_state(worker_id, "error", [])
+            dispose_sync()
             sys.exit(1)
-        update_setting(conn, "models_loaded", "true")
-        log.info("Models loaded — entering worker loop")
     else:
-        # PRELOAD_MODEL=false: the first file loads its model. A bad model id or
-        # missing weights then show up as a failed (retried) file, not a dead daemon.
-        log.info("PRELOAD_MODEL=false — the model loads with the first file")
-    update_setting(conn, "daemon_status", "idle")
+        # The first job loads its model: a bad model id or missing weights show up as
+        # a failed (retried) job, not a dead daemon.
+        log.info("PRELOAD_MODEL=false: the model loads with the first job")
+    loaded = manager.current_id()
+    _set_state(worker_id, "idle", [loaded] if loaded else [])
 
-    # Close the setup connection; the worker loop manages its own connections.
-    conn.close()
-
-    # --- Worker loop ---
-    from pathlib import Path
-
-    from specivo_speech.workers.daemon import run_worker_loop
-
+    worker = Worker(
+        worker_id=worker_id,
+        manager=manager,
+        dirs=Dirs(uploads=Path(settings.uploads_dir), transcripts=Path(settings.transcripts_dir)),
+        recovery=RecoveryConfig.from_env(),
+        idle_unload_secs=settings.model_idle_unload_secs,
+    )
     try:
-        run_worker_loop(
-            conn_factory=get_db_connection,
-            manager=manager,
-            device=device,
-            compute_type=compute_type,
-            transcripts_dir=Path(transcripts_dir),
-            uploads_dir=Path(uploads_dir),
-            shutdown_flag=shutdown_flag,
-            idle_unload_secs=settings.model_idle_unload_secs,
-        )
+        worker.run(shutdown_flag)
     finally:
-        log.info("Worker loop exited — marking daemon stopped")
         try:
-            conn2 = get_db_connection()
-            update_setting(conn2, "daemon_status", "stopped")
-            update_setting(conn2, "models_loaded", "false")
-            update_setting(conn2, "current_file_id", "")
-            conn2.close()
+            _set_state(worker_id, "stopped", [])
         except Exception as exc:
-            log.warning("Could not update settings on shutdown: %s", exc)
-
+            log.warning("Could not mark the worker stopped: %s", exc)
+        dispose_sync()
     log.info("Daemon stopped")
 
 
