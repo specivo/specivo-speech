@@ -168,7 +168,7 @@ class VadOptions:
     min_speech_ms: int = 250
     min_silence_ms: int = 500
     threshold: float = 0.5
-    speech_pad_ms: int = 200
+    speech_pad_ms: int = 400
 
 
 @dataclass(frozen=True, slots=True)

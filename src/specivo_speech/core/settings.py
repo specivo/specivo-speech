@@ -381,7 +381,7 @@ class EngineSettings(BaseSettings):
     vad_threshold: float = Field(default=0.5, gt=0.0, lt=1.0, alias="VAD_THRESHOLD")
     vad_min_speech_ms: int = Field(default=250, ge=0, le=10_000, alias="VAD_MIN_SPEECH_MS")
     vad_min_silence_ms: int = Field(default=500, ge=0, le=10_000, alias="VAD_MIN_SILENCE_MS")
-    vad_speech_pad_ms: int = Field(default=200, ge=0, le=2_000, alias="VAD_SPEECH_PAD_MS")
+    vad_speech_pad_ms: int = Field(default=400, ge=0, le=2_000, alias="VAD_SPEECH_PAD_MS")
 
     def hf_token_value(self) -> str | None:
         """The Hugging Face token itself, for the library call that needs it."""
