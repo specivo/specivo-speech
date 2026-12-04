@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from specivo_speech.blob.base import BlobStore
@@ -148,12 +148,13 @@ def pin_id_clock(monkeypatch: Any, at: datetime) -> None:
     """Make ``new_id()`` read ``at`` as the time, also when ``at`` is earlier than the
     ids made before (the module's monotonic state is reset and restored by
     ``monkeypatch``). The database's ``now()`` stays the real time, so a row whose
-    ``created_at`` came from the database clock no longer matches its id."""
+    ``created_at`` came from the database clock no longer matches its id. One pinned
+    millisecond holds about 2048 ids before the counter borrows the next one."""
     from types import SimpleNamespace
 
     from specivo_speech.core import ids
 
-    ns = int(at.timestamp()) * 1_000_000_000 + at.microsecond * 1_000
+    ns = (at - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1) * 1_000
     monkeypatch.setattr(ids, "time", SimpleNamespace(time_ns=lambda: ns))
     monkeypatch.setattr(ids, "_last_ms", 0)
 

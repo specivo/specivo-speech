@@ -61,7 +61,7 @@ def id_time(value: uuid.UUID) -> datetime:
     """The creation time (millisecond precision, UTC) of a version 7 id."""
     if value.version != 7:
         raise ValueError(f"not a version 7 UUID: {value}")
-    return datetime.fromtimestamp((value.int >> 80) / 1000, tz=UTC)
+    return _EPOCH + timedelta(milliseconds=value.int >> 80)
 
 
 def time_bound(at: datetime, *, after: bool) -> uuid.UUID:

@@ -19,10 +19,11 @@ Rules:
   a purged tenant stays as a scrubbed ``deleted`` row.
 - **Enumerations** are ``text`` with a named ``CHECK``, never PostgreSQL enum types.
 - **Time.** ``UTCDateTime`` columns; columns that SQL compares against "now" default to
-  ``utcnow()`` (the database's clock). The exception is ``created_at`` of a row with a
-  UUID v7 id: the repositories set it to the id's time (``repos._rows.identity``), so
-  it is the instant the list filters compare; its default serves only rows without such
-  an id (``idempotency_keys``).
+  ``utcnow()`` (the database's clock). The exception is ``created_at``, which has no
+  default: a row with a UUID v7 id gets the id's time (``repos._rows.identity``), so it
+  is the instant the list filters compare. The id is made when the work starts (a
+  file's before its upload or conversion), so ``created_at`` is that moment, not the
+  insert. ``idempotency_keys`` (no such id) sets ``utcnow()``.
 - **Never index lease or heartbeat columns** (``jobs.lease_expires_at``,
   ``workers.heartbeat_at``), nor other columns rewritten on every heartbeat or progress
   update (``updated_at``, ``progress``). Those updates must stay HOT (heap-only, no
@@ -83,7 +84,9 @@ def _uuid(name: str, *, nullable: bool = True, primary_key: bool = False) -> Col
 
 
 def _created_at() -> Column:
-    return Column("created_at", UTCDateTime(), nullable=False, server_default=utcnow())
+    # No default: the repositories set it (the id's time; see the "Time" rule above), so
+    # an insert that forgets it fails instead of taking the database clock.
+    return Column("created_at", UTCDateTime(), nullable=False)
 
 
 def _updated_at() -> Column:

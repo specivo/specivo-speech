@@ -275,7 +275,7 @@ class TestList:
         own ``created_at`` leave it out, and a bound just past it either side takes it in."""
         helpers.pin_id_clock(monkeypatch, datetime(2026, 6, 1, 12, 0, 0, 123456, tzinfo=UTC))
         job = await create_job(client)
-        assert job["created_at"] in ("2026-06-01T12:00:00.123000Z", "2026-06-01T12:00:00.123Z")
+        assert job["created_at"] == "2026-06-01T12:00:00.123000Z"
         assert datetime.fromisoformat(job["created_at"]) == id_time(uuid.UUID(job["id"]))
 
         async def listed(query: str) -> list[str]:

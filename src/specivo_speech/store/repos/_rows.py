@@ -15,7 +15,9 @@ def identity(row_id: uuid.UUID) -> dict[str, Any]:
     """The ``id`` and ``created_at`` of a new row: ``created_at`` is the time inside the
     UUID v7 id (millisecond precision), never the database clock, so the list filters
     ``created_after`` / ``created_before`` (which compare the id) agree with the
-    ``created_at`` a client sees."""
+    ``created_at`` a client sees. It may be a millisecond or so ahead of the wall clock
+    (``new_id`` borrows the next millisecond when its counter is full, and never goes
+    back with the clock): keep it equal to the id's time, do not switch to ``now()``."""
     return {"id": row_id, "created_at": id_time(row_id)}
 
 

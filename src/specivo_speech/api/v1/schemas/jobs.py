@@ -139,7 +139,10 @@ class JobResource(ResponseModel):
         description="A cancel was asked for while the job ran. The worker stops at its next safe point and the "
         "job ends `cancelled`; a job already storing its result may still end `succeeded` with this set."
     )
-    created_at: datetime
+    created_at: datetime = Field(
+        description="When the job was created: the time inside its id (UUID v7, whole milliseconds). "
+        "`created_after` and `created_before` compare it."
+    )
     started_at: datetime | None
     finished_at: datetime | None
     result: JobResult | None = Field(description="Set when `succeeded`.")
@@ -175,8 +178,8 @@ class JobListQuery(ListQuery):
     created_after: AwareDatetime | None = Field(
         default=None,
         description="RFC 3339 with a time zone offset (`Z` or `+07:00`), exclusive. Compared with the "
-        "job's `created_at`, which is the time inside its id (UUID v7, whole milliseconds); a bound may "
-        "have finer digits.",
+        "job's `created_at`, which is the time inside its id (UUID v7, whole milliseconds); a bound with "
+        "finer digits is compared exactly.",
     )
     created_before: AwareDatetime | None = Field(
         default=None, description="RFC 3339 with a time zone offset, exclusive; compared like `created_after`."

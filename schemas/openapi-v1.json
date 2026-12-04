@@ -1592,10 +1592,10 @@
                   "type": "null"
                 }
               ],
-              "description": "RFC 3339 with a time zone offset (`Z` or `+07:00`), exclusive. Compared with the job's `created_at`, which is the time inside its id (UUID v7, whole milliseconds); a bound may have finer digits.",
+              "description": "RFC 3339 with a time zone offset (`Z` or `+07:00`), exclusive. Compared with the job's `created_at`, which is the time inside its id (UUID v7, whole milliseconds); a bound with finer digits is compared exactly.",
               "title": "Created After"
             },
-            "description": "RFC 3339 with a time zone offset (`Z` or `+07:00`), exclusive. Compared with the job's `created_at`, which is the time inside its id (UUID v7, whole milliseconds); a bound may have finer digits."
+            "description": "RFC 3339 with a time zone offset (`Z` or `+07:00`), exclusive. Compared with the job's `created_at`, which is the time inside its id (UUID v7, whole milliseconds); a bound with finer digits is compared exactly."
           },
           {
             "name": "created_before",
@@ -4025,7 +4025,8 @@
           "created_at": {
             "type": "string",
             "format": "date-time",
-            "title": "Created At"
+            "title": "Created At",
+            "description": "The time inside the file's id (UUID v7, whole milliseconds): when the upload, or the conversion that made the file, began."
           },
           "expires_at": {
             "anyOf": [
@@ -4374,7 +4375,8 @@
           "created_at": {
             "type": "string",
             "format": "date-time",
-            "title": "Created At"
+            "title": "Created At",
+            "description": "When the job was created: the time inside its id (UUID v7, whole milliseconds). `created_after` and `created_before` compare it."
           },
           "started_at": {
             "anyOf": [
