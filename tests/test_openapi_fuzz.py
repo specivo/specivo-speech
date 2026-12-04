@@ -20,7 +20,9 @@ from specivo_speech.core.settings import get_settings
 from tests import helpers
 from tests.conftest import TEST_API_KEY, Tenant, get_test_settings, store_key
 
-schema = schemathesis.openapi.from_asgi("/v1/openapi.json", app)
+# POST /v1/recognize is in the document but served by the realtime worker, not this app
+# (tests/test_realtime*.py check its answers).
+schema = schemathesis.openapi.from_asgi("/v1/openapi.json", app).exclude(path="/v1/recognize")
 
 CHECKS = [
     not_a_server_error,
