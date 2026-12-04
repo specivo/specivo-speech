@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
 import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Connection
@@ -65,3 +70,17 @@ def remove_quietly(blobs: TenantBlobs, key: str) -> None:
         blobs.delete(key)
     except Exception as exc:
         log.warning("Could not remove blob of tenant %s: %s", blobs.tenant.tenant_id, str(exc).strip()[:200])
+
+
+@contextmanager
+def job_scratch(base: Path | None, job_id: uuid.UUID) -> Generator[Path]:
+    """A directory of the job's own inside the daemon's scratch directory (mode 0700),
+    removed with everything in it on every way out. The base is created when missing
+    (a stale-directory sweep of another daemon may have removed it)."""
+    if base is not None:
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory = Path(tempfile.mkdtemp(prefix=f"job-{job_id}-", dir=base))
+    try:
+        yield directory.resolve()
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)

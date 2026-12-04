@@ -11,6 +11,7 @@ from specivo_speech.api.v1.schemas.jobs import (
     JobRequest,
     JobResource,
     JobResult,
+    JobStage,
     JobStatus,
     JobWarning,
 )
@@ -35,12 +36,22 @@ def file_resource(row: FileRow) -> FileResource:
     )
 
 
+def _stages(stored: list[dict[str, Any]] | None) -> list[JobStage]:
+    """The public fields of the job's stage records (the checkpoint key stays inside)."""
+    names = JobStage.model_fields
+    return [
+        JobStage.model_validate({k: v for k, v in s.items() if k in names}) for s in stored or [] if isinstance(s, dict)
+    ]
+
+
 def job_resource(row: JobRow) -> JobResource:
     return JobResource(
         id=row.id,
         type=row.type,
         status=JobStatus(row.status),
         stage=row.stage,
+        progress=row.progress,
+        stages=_stages(row.stages),
         priority=row.priority,
         request=JobRequest.model_validate(row.request),
         input_file_id=row.input_file_id,

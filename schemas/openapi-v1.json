@@ -4137,7 +4137,12 @@
               "handover_limit",
               "invalid_request",
               "transcription_failed",
-              "worker_crashed"
+              "worker_crashed",
+              "unsupported_language",
+              "no_speech",
+              "alignment_unavailable",
+              "diarization_unavailable",
+              "stage_failed"
             ]
           },
           "message": {
@@ -4190,7 +4195,6 @@
             "x-known-values": [
               "created",
               "claimed",
-              "transcribing",
               "succeeded",
               "retry_scheduled",
               "failed",
@@ -4201,7 +4205,11 @@
               "cancelled",
               "preparing",
               "prepared",
-              "handed_over"
+              "handed_over",
+              "stage_started",
+              "stage_retry",
+              "stage_finished",
+              "stage_restored"
             ]
           },
           "data": {
@@ -4336,8 +4344,35 @@
             "description": "The stage running now, or the last one that ran. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "preparing",
-              "transcribing"
+              "vad",
+              "language_id",
+              "recognition",
+              "alignment",
+              "diarization",
+              "punctuation"
             ]
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Progress",
+            "description": "Overall progress of the transcription stages, 0 to 1; null before."
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/JobStage"
+            },
+            "type": "array",
+            "title": "Stages",
+            "description": "The transcription stages of the current attempt with their status (empty until the inference worker plans them; cleared by a retry)."
           },
           "priority": {
             "type": "integer",
@@ -4501,6 +4536,111 @@
         "type": "object",
         "title": "JobResult"
       },
+      "JobStage": {
+        "properties": {
+          "stage": {
+            "type": "string",
+            "title": "Stage",
+            "description": "The stage. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "vad",
+              "language_id",
+              "recognition",
+              "alignment",
+              "diarization",
+              "punctuation"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "`pending` (not reached), `running`, `ok`, `skipped` (see `reason`) or `failed`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "pending",
+              "running",
+              "ok",
+              "skipped",
+              "failed"
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason",
+            "description": "Why it was skipped or failed: `in_recognition` (the recogniser did it), `not_requested`, `not_needed`, `unavailable` (no model can), `failed` (a preferred stage that failed; the job went on with a warning). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "in_recognition",
+              "not_requested",
+              "not_needed",
+              "unavailable",
+              "failed"
+            ]
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model",
+            "description": "The model that runs it, when the stage has one."
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Progress",
+            "description": "0 to 1 while it runs; 1 when `ok`."
+          },
+          "tries": {
+            "type": "integer",
+            "title": "Tries",
+            "description": "Tries in this attempt (a transient failure is retried in place).",
+            "default": 0
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms",
+            "description": "How long it ran, once it ended."
+          },
+          "restored": {
+            "type": "boolean",
+            "title": "Restored",
+            "description": "Its output came from a checkpoint of an earlier attempt of the same job.",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "stage",
+          "status"
+        ],
+        "title": "JobStage",
+        "description": "One stage of a transcription as the job runs it, in the order they run."
+      },
       "JobStatus": {
         "type": "string",
         "enum": [
@@ -4560,7 +4700,10 @@
             "description": "What was not as asked. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "word_timings_unavailable",
-              "diarization_unavailable"
+              "diarization_unavailable",
+              "alignment_failed",
+              "diarization_failed",
+              "punctuation_failed"
             ]
           },
           "stage": {

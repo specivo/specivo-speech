@@ -158,7 +158,7 @@ def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
     job = _job(north, job_id)
     assert (job.status, job.claimed_by, job.lease_expires_at) == ("succeeded", None, None)
     assert job.result["model"] == "whisper-small" and job.result["language"] == "th"
-    assert _kinds(north, job_id) == ["claimed", "transcribing", "succeeded"]
+    assert _kinds(north, job_id) == ["claimed", "stage_started", "stage_finished", "succeeded"]
     (transcript,) = _table(transcripts)
     stored = json.loads(blobs.read_bytes(transcript["blob_key"]))
     assert stored["segments"][0]["text"] == "Good morning."
@@ -397,7 +397,7 @@ def test_a_job_of_a_dead_worker_runs_again_and_spends_no_attempt(north: Tenant, 
     _worker(blobs).round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.attempts, job.lease_losses) == ("succeeded", 0, 1)
-    assert _kinds(north, job_id) == ["claimed", "lease_lost", "claimed", "transcribing", "succeeded"]
+    assert _kinds(north, job_id) == ["claimed", "lease_lost", "claimed", "stage_started", "stage_finished", "succeeded"]
 
 
 def test_the_housekeeper_sweeps_in_the_background(north: Tenant, blobs: BlobStore) -> None:
@@ -914,3 +914,103 @@ def test_a_cancel_during_the_transcription_stores_nothing(north: Tenant, blobs: 
     assert (job.status, job.attempts) == ("cancelled", 0)
     assert _table(transcripts) == [] and _keys(blobs, "transcripts") == []
     assert _table(usage_records) == []
+
+
+# -- the stage runner on the store -------------------------------------------------
+
+
+def _stages(tenant: Tenant, job_id: uuid.UUID) -> dict[str, tuple[str, str | None]]:
+    return {s["stage"]: (s["status"], s.get("reason")) for s in _job(tenant, job_id).stages or []}
+
+
+def test_the_job_records_its_stages_and_the_api_shows_them(north: Tenant, blobs: BlobStore) -> None:
+    from specivo_speech.api.v1.render import job_resource
+
+    job_id = _submit(north, blobs)
+    _worker(blobs).round(threading.Event())
+    job = _job(north, job_id)
+    assert _stages(north, job_id) == {
+        "vad": ("ok", "in_recognition"),
+        "language_id": ("skipped", "not_needed"),  # the request names the language
+        "recognition": ("ok", None),
+        "alignment": ("ok", "in_recognition"),
+        "diarization": ("skipped", "not_requested"),
+        "punctuation": ("ok", "in_recognition"),
+    }
+    resource = job_resource(job)
+    assert resource.progress == 1.0 and resource.stage is None
+    (recognition,) = [s for s in resource.stages if s.stage == "recognition"]
+    assert (recognition.model, recognition.tries, recognition.restored) == ("whisper-small", 1, False)
+    assert "key" not in recognition.model_dump()
+    with begin() as conn:
+        started = [e.data for e in job_events.list_for_job(conn, north.context, job_id) if e.kind == "stage_started"]
+    assert started == [{"stage": "recognition", "model": "whisper-small"}]
+    assert _keys(blobs, "work") == []  # the checkpoints ended with the job
+
+
+def test_a_retried_job_restores_the_finished_recognition(
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = _submit(north, blobs)
+    original = transcribe_job._write_transcript
+    calls = {"n": 0}
+
+    def fails_once(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("store unavailable")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(transcribe_job, "_write_transcript", fails_once)
+    manager = FakeManager()
+    worker = _worker(blobs, manager)
+    worker.round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, job.attempts) == ("queued", 1)
+    assert len(_keys(blobs, "work")) == 1 and _stages(north, job_id)["recognition"] == ("ok", None)
+    helpers.make_due(north.context, job_id)
+    worker.round(threading.Event())
+    assert _job(north, job_id).status == "succeeded"
+    assert manager.transcriptions == 1  # the second attempt did not transcribe again
+    kinds = _kinds(north, job_id)
+    assert kinds[-3:] == ["claimed", "stage_restored", "succeeded"]
+    assert "stage_finished" in kinds[: kinds.index("retry_scheduled")]
+    (recognition,) = [s for s in _job(north, job_id).stages or [] if s["stage"] == "recognition"]
+    assert recognition["restored"] is True
+    (transcript,) = _table(transcripts)
+    assert json.loads(blobs.read_bytes(transcript["blob_key"]))["segments"][0]["text"] == "Good morning."
+    assert _keys(blobs, "work") == []
+
+
+def test_a_job_that_fails_for_good_leaves_no_checkpoints(
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = _submit(north, blobs, max_attempts=1)
+
+    def fails(*args, **kwargs):
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(transcribe_job, "_write_transcript", fails)
+    _worker(blobs).round(threading.Event())
+    assert _job(north, job_id).status == "failed"
+    assert _keys(blobs, "work") == []
+
+
+def test_a_retry_through_the_api_starts_from_the_first_stage(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs, max_attempts=1)
+    _worker(blobs, FakeManager(fail=RuntimeError("device lost"))).round(threading.Event())
+    job = _job(north, job_id)
+    assert job.status == "failed" and job.stages
+    assert (job.error["code"], job.error["stage"]) == ("transcription_failed", "recognition")
+    with begin() as conn:
+        retried = jobs.retry(conn, north.context, job_id)
+    assert retried is not None and (retried.stages, retried.progress) == (None, None)
+
+
+def test_a_stage_failure_names_its_stage_in_the_retry_event(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    _worker(blobs, FakeManager(fail=RuntimeError("device lost"))).round(threading.Event())
+    with begin() as conn:
+        (event,) = [e for e in job_events.list_for_job(conn, north.context, job_id) if e.kind == "retry_scheduled"]
+    assert event.data is not None and event.data["stage"] == "recognition"
+    assert _stages(north, job_id)["recognition"] == ("failed", "failed")  # the next attempt runs it again

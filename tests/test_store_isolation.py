@@ -433,6 +433,16 @@ MATRIX = {
     "jobs.delete": (lambda c, t, d: jobs.delete(c, t, d["job"]), False),
     "jobs.retry": (lambda c, t, d: jobs.retry(c, t, d["failed"]), None),
     "jobs.set_stage": (lambda c, t, d: jobs.set_stage(c, t, d["running"], worker_id=helpers.WORKER, stage="x"), False),
+    "jobs.set_stages": (
+        lambda c, t, d: jobs.set_stages(
+            c, t, d["running"], worker_id=helpers.WORKER, update_=jobs.StagesUpdate([], None, None)
+        ),
+        False,
+    ),
+    "jobs.set_progress": (
+        lambda c, t, d: jobs.set_progress(c, t, d["running"], worker_id=helpers.WORKER, progress=0.5),
+        False,
+    ),
     "jobs.extend_lease": (
         lambda c, t, d: bool(jobs.extend_lease(c, t, d["running"], worker_id=helpers.WORKER, lease_secs=60)),
         False,

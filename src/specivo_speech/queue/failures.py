@@ -18,6 +18,7 @@ from sqlalchemy import Connection
 from specivo_speech.core.errors import ToolKilled
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
+from specivo_speech.stages.errors import STAGE_FAILURES, PermanentStageError, root_cause
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import job_events, jobs, outbox
 from specivo_speech.store.rows import JobRow
@@ -38,13 +39,15 @@ WORKER_CRASHED = {
 
 
 def is_retryable(exc: BaseException) -> bool:
-    """A database ``DataError`` (a value it refuses) fails the same way on every attempt."""
+    """A database ``DataError`` (a value it refuses) fails the same way on every attempt.
+    A failed stage is judged by the error it failed with."""
     from sqlalchemy.exc import DataError
 
     from specivo_speech.core.errors import PermanentFileError
     from specivo_speech.registry import model_registry as reg
 
-    return not isinstance(exc, (PermanentFileError, reg.ComboError, DataError))
+    cause, _stage = root_cause(exc)
+    return not isinstance(cause, (PermanentFileError, reg.ComboError, DataError))
 
 
 def _known_failures() -> list[tuple[type[BaseException], str, str]]:
@@ -60,14 +63,23 @@ def _known_failures() -> list[tuple[type[BaseException], str, str]]:
 
 
 def client_error(exc: BaseException, pool: str | None = None) -> dict[str, object]:
-    """The error recorded on a failed job: ``code``, ``message`` and ``retryable``. An
-    unknown failure in the media pool is ``media_failed``, elsewhere
+    """The error recorded on a failed job: ``code``, ``message``, ``retryable``, and
+    ``stage`` when a stage of the runner failed (classified by the error it failed
+    with). An unknown failure in the media pool is ``media_failed``, elsewhere
     ``transcription_failed``."""
+    cause, stage = root_cause(exc)
+    details = _classify(cause, pool)
+    return {**details, "stage": stage} if stage is not None else details
+
+
+def _classify(exc: BaseException, pool: str | None) -> dict[str, object]:
     from specivo_speech.core import pools
     from specivo_speech.core.errors import MEDIA_FAILED, MEDIA_REFUSALS, MediaRefused
 
     if isinstance(exc, MediaRefused):
         return {"code": exc.code, "message": MEDIA_REFUSALS[exc.code], "retryable": False}
+    if isinstance(exc, PermanentStageError):
+        return {"code": exc.code, "message": STAGE_FAILURES[exc.code], "retryable": False}
     found = [(code, message) for cls, code, message in _known_failures() if isinstance(exc, cls)]
     generic = MEDIA_FAILED if pool == pools.MEDIA else GENERIC_FAILURE
     code, message = found[0] if found else generic
@@ -108,6 +120,8 @@ def record_failure(
             return None
         if outcome.status == "queued":
             data = {"attempts": outcome.attempts, "delay_secs": outcome.delay_secs, "code": details["code"]}
+            if "stage" in details:
+                data["stage"] = details["stage"]
             if isinstance(exc, ToolKilled):
                 data["cause"] = "tool_killed"
             job_events.add(conn, tenant, job.id, "retry_scheduled", data)

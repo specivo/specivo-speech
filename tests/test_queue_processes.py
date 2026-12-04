@@ -140,7 +140,7 @@ def _wait_for(check: Callable[[], bool], timeout: float, daemons: Daemons, what:
 
 
 def _transcribing(tenant: Tenant, job_id: uuid.UUID) -> Callable[[], bool]:
-    return lambda: _job(tenant, job_id).stage == "transcribing"
+    return lambda: _job(tenant, job_id).stage == "recognition"
 
 
 def test_a_killed_worker_does_not_fail_the_job(north: Tenant, daemons: Daemons) -> None:
@@ -155,7 +155,15 @@ def test_a_killed_worker_does_not_fail_the_job(north: Tenant, daemons: Daemons) 
     _wait_for(lambda: _job(north, job_id).status == "succeeded", 30, daemons, "the job to succeed")
     job = _job(north, job_id)
     assert (job.attempts, job.lease_losses, job.handbacks, job.error) == (0, 1, 0, None)
-    assert _kinds(north, job_id) == ["claimed", "transcribing", "lease_lost", "claimed", "transcribing", "succeeded"]
+    assert _kinds(north, job_id) == [
+        "claimed",
+        "stage_started",
+        "lease_lost",
+        "claimed",
+        "stage_started",
+        "stage_finished",
+        "succeeded",
+    ]
 
 
 def test_sigterm_hands_the_job_back_without_spending_an_attempt(north: Tenant, daemons: Daemons) -> None:
@@ -176,7 +184,7 @@ def test_a_deploy_spends_no_attempt(north: Tenant, south: Tenant, daemons: Daemo
     """SIGTERM to both daemons mid-job, start new ones: every job succeeds on its first attempt."""
     ids = {_submit(north, daemons.data): north, _submit(south, daemons.data): south}
     old = [daemons.start(FAKE_TRANSCRIBE_SECS="30") for _ in range(2)]
-    _wait_for(lambda: all(_job(t, i).stage == "transcribing" for i, t in ids.items()), 30, daemons, "both jobs")
+    _wait_for(lambda: all(_job(t, i).stage == "recognition" for i, t in ids.items()), 30, daemons, "both jobs")
     for proc in old:
         proc.send_signal(signal.SIGTERM)
     for proc in old:
@@ -247,7 +255,7 @@ async def test_a_video_goes_through_a_media_daemon_and_an_inference_daemon(
     daemons.start(WORKER_POOLS="inference")
     _wait_for(lambda: _job(north, job_id).status == "succeeded", 60, daemons, "the job to succeed")
     kinds = _kinds(north, job_id)
-    assert kinds.index("prepared") < kinds.index("handed_over") < kinds.index("transcribing")
+    assert kinds.index("prepared") < kinds.index("handed_over") < kinds.index("stage_started")
     assert kinds.count("claimed") == 2 and kinds[-1] == "succeeded"
     job = await client.get(f"/v1/jobs/{job_id}", headers=auth_headers())
     assert job.json()["status"] == "succeeded"

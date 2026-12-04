@@ -14,8 +14,12 @@ key helpers, ids, `TenantContext`, errors), `store/` (tables, engines, repositor
 tenant guard, Alembic migrations), `blob/` (the blob store: key layout, local directory,
 S3, orphan sweep), `queue/` (claims, leases, heartbeats, hand-back,
 lease recovery, failures and backoff, wake-ups),
-`registry/` (model registry, weight fetch), `engines/` (GigaAM, WhisperX, model manager),
-`media/`, `transcript/`, `realtime/`, `workers/` (batch daemon), `cli/`. Tests in
+`registry/` (model registry, weight fetch), `stages/` (stage protocols, their shared
+types and errors, the checkpoint codec), `pipeline/` (the stage runner: plans, stage
+records, retries in place, checkpoints through a journal), `engines/` (GigaAM, WhisperX,
+model manager; `engines/whole.py` wraps each whole as one recogniser),
+`media/`, `transcript/`, `realtime/`, `workers/` (batch daemon; `workers/inference.py`
+runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
 
 Rules:
@@ -103,12 +107,24 @@ Rules:
   dev-down` and remove the dev volumes; `make test-db-down`). From the first published
   release on, an applied revision is never edited: every change is a new revision.
 - **Imports:** checked by import-linter (`[tool.importlinter]` in `pyproject.toml`):
-  `transcript` imports nothing from `store` or `api`; `engines` import only `core` and
-  `registry`; `api` never imports an engine; `store` imports only `core`; `api`,
+  `transcript` imports nothing from `store` or `api`; `engines` import only `core`,
+  `registry` and `stages`; `stages` imports only `core` and `registry`; `pipeline`
+  imports only `core`, `registry` and `stages` (the worker gives the runner a journal
+  for the store and the blobs); `api` never imports an engine; `store` imports only `core`; `api`,
   `realtime`, `workers` and `cli` never import `store.tables` (repositories only);
   `queue` imports no worker, engine or api module; `blob` imports only `core` and
   `store`; nothing but `blob` imports boto3 or botocore;
   `core` imports nothing else of the package; `media` imports only `core`.
+- **Stages:** an inference job runs as adapter stages (`vad`, `language_id`,
+  `recognition`, `alignment`, `diarization`, `punctuation`) through
+  `pipeline.runner.Runner`. Adapters implement `stages.protocols`, take and return only
+  `stages.types` (integer milliseconds on the prepared audio), call `ctx.check()`
+  between batches, raise `TransientStageError` (retried in place), `PermanentStageError`
+  (fails the job with its code) or anything else (the job's own retry decides), and
+  never touch the database, the network for downloads, or logs with text. The runner
+  records every stage in `jobs.stages`, writes each finished stage's output as a
+  checkpoint (`blob.keys.work`), and a later attempt of the same job restores it;
+  checkpoints end with the job.
 - **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
   (argument templates with slots, no shell, whitelists of protocols, containers and
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,

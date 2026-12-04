@@ -256,17 +256,53 @@ source_modules = ["specivo_speech.transcript"]
 forbidden_modules = ["specivo_speech.store", "specivo_speech.api"]
 
 [[tool.importlinter.contracts]]
-name = "engines import only core and registry"
+name = "engines import only core, registry and stages"
 type = "forbidden"
 source_modules = ["specivo_speech.engines"]
 forbidden_modules = [
     "specivo_speech.api",
+    "specivo_speech.pipeline",
     "specivo_speech.store",
     "specivo_speech.queue",
     "specivo_speech.workers",
     "specivo_speech.realtime",
     "specivo_speech.transcript",
     "specivo_speech.media",
+    "specivo_speech.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "stages (protocols and types) import only core and registry"
+type = "forbidden"
+source_modules = ["specivo_speech.stages"]
+forbidden_modules = [
+    "specivo_speech.api",
+    "specivo_speech.blob",
+    "specivo_speech.store",
+    "specivo_speech.queue",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.pipeline",
+    "specivo_speech.transcript",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "pipeline (the stage runner) imports only core, registry and stages"
+type = "forbidden"
+source_modules = ["specivo_speech.pipeline"]
+forbidden_modules = [
+    "specivo_speech.api",
+    "specivo_speech.blob",
+    "specivo_speech.store",
+    "specivo_speech.queue",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.transcript",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
     "specivo_speech.cli",
 ]
 

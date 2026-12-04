@@ -265,6 +265,10 @@ class TenantBlobs:
     def materialise(self, key: str, check: Callable[[], object] | None = None) -> AbstractContextManager[Path]:
         return self.store.materialise(self._own(key), check)
 
+    def delete_prefix(self, prefix: str) -> int:
+        """Every blob of the tenant under ``prefix`` (ending in "/"); returns how many."""
+        return self.store.delete_prefix(self._own(prefix.removesuffix("/")) + "/")
+
     def delete_all(self) -> int:
         """Every blob of the tenant (a tenant purge)."""
         return self.store.delete_prefix(keys.tenant_prefix(self.tenant))

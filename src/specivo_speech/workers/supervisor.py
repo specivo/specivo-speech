@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from specivo_speech.queue.claims import CANCELLED, LEASE_LOST
+from specivo_speech.stages.errors import StageStopped
 
 SHUTDOWN = "shutdown"
 
@@ -27,8 +28,9 @@ SHUTDOWN = "shutdown"
 _TICK_SECS = 0.2
 
 
-class StopRequested(Exception):
-    """The job stopped at a safe point because the worker asked it to."""
+class StopRequested(StageStopped):
+    """The job stopped at a safe point because the worker asked it to (a
+    ``StageStopped``, so the stage runner passes it through untouched)."""
 
 
 class StopSignal:
@@ -49,6 +51,11 @@ class StopSignal:
 
     def is_set(self) -> bool:
         return self._event.is_set()
+
+    def wait(self, timeout: float) -> bool:
+        """Sleep up to ``timeout`` seconds, waking at once on a stop request; True
+        when a stop was requested."""
+        return self._event.wait(timeout)
 
     def check(self) -> None:
         """A safe point: raise ``StopRequested`` when a stop was requested."""
