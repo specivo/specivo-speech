@@ -36,7 +36,7 @@ The realtime worker serves this route, not the API process. Behind one reverse p
 | Query parameter | Values | Default |
 |---|---|---|
 | `model` | A model this worker pins | The pinned model that covers `language`, else the first pinned model |
-| `language` | A language code (`th`, `en`, `pt-BR`), or `auto` | Detected by a model that detects the language; a model of one language uses that one |
+| `language` | A language code (`th`, `en`, `pt-BR`), or `auto` | Detected by a model that detects the language; a model of one language uses that one. Send it when you know it: detection is an extra pass (about 200 ms with `whisper-base` on a CPU) |
 | `words` | `true` adds word times | `false` |
 | `text` | `both`, `punctuated`, `raw` | `both` |
 

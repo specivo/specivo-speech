@@ -213,6 +213,9 @@ class RecognizeService:
         self.window_secs = window_secs
         self.search_secs = search_secs
         self.gate = Gate(max_waiting, wait_secs)
+        # The other pinned models' services: a keep-warm round waits while any of them
+        # recognises, so it never competes with a request for the CPU.
+        self.peers: list[RecognizeService] = []
         self._ready = threading.Event()
         self.load_error: str | None = None
         # time.monotonic() when the model last finished a recognition of any kind
@@ -294,8 +297,8 @@ class RecognizeService:
         request; a request arriving meanwhile waits on the gate as usual, for about one
         short inference. Returns True when the recognition ran.
         """
-        if not self.ready or self.gate.busy:
-            return False  # a request is using the model (and has just decoded)
+        if not self.ready or self.gate.busy or any(p.gate.busy for p in self.peers):
+            return False  # a request is using this model or another one (and has just decoded)
         decode = await self._keep_warm_decode(decode_slots)
         if not await self.gate.try_acquire():
             return False

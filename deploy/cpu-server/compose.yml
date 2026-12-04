@@ -82,6 +82,10 @@ services:
       REALTIME_PORT: "8000"
       MODELS_DIR: /models   # here, not in .env: environment wins over env_file
       MODELS_READ_ONLY: "true"
+      # Threads of a pinned Whisper model: no more than the CPUs below (the default, 8,
+      # oversubscribes them). Pinning more than gigaam-v4-ctc also needs a larger
+      # mem_limit: the catalogue's memory_mb of every pinned model together.
+      WHISPER_THREADS: "2"
     cpus: 2
     mem_limit: 2g
     memswap_limit: 2g

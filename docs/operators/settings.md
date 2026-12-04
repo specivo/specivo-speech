@@ -147,7 +147,7 @@ default of `--device`. See [Models](models.md).
 | `WARM_MODELS` | empty | Daemon only. Added in 0.2.0. Catalogue ids, comma-separated, loaded at start and never unloaded. One that is unknown, cannot load on this worker or is larger than the budget stops the daemon at start (exit code 2) |
 | `ALIGNERS_KEPT` | `2` | Daemon only. Added in 0.2.0. Aligners (one per language) kept loaded at most, 1 to 16. Loading one more unloads another aligner first |
 | `MODEL_IDLE_UNLOAD_SECS` | `0` | Daemon only. When the worker finds no job, unload each model not used for this long; warm models stay. `0` keeps them loaded. Changed in 0.2.0: counted per model, no longer from the worker's last job |
-| `WHISPER_THREADS` | `8` | CPU threads of faster-whisper |
+| `WHISPER_THREADS` | `8` | CPU threads of faster-whisper. On the realtime worker keep it at most its CPUs (the `cpu-server` example sets `2`): more threads than CPUs make a pinned Whisper model slower |
 | `WHISPER_BATCH_SIZE` | `16` | Chunks Whisper decodes at once. This is the memory peak: lower it when memory runs out |
 | `TORCH_NUM_THREADS` | empty | Torch threads. Empty or `0` leaves the library's default |
 | `GIGAAM_BATCH_SIZE` | empty | GigaAM batch size. Empty leaves the engine's default |

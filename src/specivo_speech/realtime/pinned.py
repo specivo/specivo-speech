@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
+from typing import Any
 
 from specivo_speech.core.settings import RealtimeSettings, load_engine_settings
 from specivo_speech.realtime import routing
@@ -34,6 +35,8 @@ class PinnedModels:
             raise ValueError("one service per pinned model, at least one")
         self.entries = list(entries)
         self.services = {e.id: s for e, s in zip(entries, services, strict=True)}
+        for service in services:
+            service.peers = [s for s in services if s is not service]
         self.device = device
         self._prepare = prepare
         self._load_error: str | None = None
@@ -87,8 +90,12 @@ class PinnedModels:
 
     def keep_warm(self, interval_secs: float, decode_slots: asyncio.Semaphore | None = None) -> asyncio.Future:
         """Each pinned model's keep-warm task (see ``RecognizeService.keep_warm``), started
-        now; cancel the future to stop them all."""
-        return asyncio.gather(*(s.keep_warm(interval_secs, decode_slots) for s in self.services.values()))
+        now and staggered by ``interval_secs / n`` so two idle models never warm at once;
+        cancel the future to stop them all."""
+        step = interval_secs / len(self.services)
+        return asyncio.gather(
+            *(_after(i * step, s.keep_warm(interval_secs, decode_slots)) for i, s in enumerate(self.services.values()))
+        )
 
     # -- requests -------------------------------------------------------------
 
@@ -97,6 +104,16 @@ class PinnedModels:
         chosen = routing.choose(self.entries, model, language, known_model)
         entry = next(e for e in self.entries if e.id == chosen.model_id)
         return self.services[chosen.model_id], entry, chosen.language
+
+
+async def _after(delay_secs: float, task: Coroutine[Any, Any, None]) -> None:
+    if delay_secs > 0:
+        try:
+            await asyncio.sleep(delay_secs)
+        except asyncio.CancelledError:
+            task.close()
+            raise
+    await task
 
 
 def build(cfg: RealtimeSettings) -> PinnedModels:

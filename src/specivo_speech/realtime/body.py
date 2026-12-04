@@ -6,6 +6,7 @@ spools uploads over 1 MB to a temporary file, and this worker writes no file.
 
 from __future__ import annotations
 
+import asyncio
 from email.parser import BytesParser
 from email.policy import HTTP
 
@@ -16,6 +17,8 @@ from specivo_speech.api.v1.schemas.recognize import AUDIO_TYPES
 from specivo_speech.core.settings import RealtimeSettings
 
 _MULTIPART_OVERHEAD = 64 * 1024
+# A larger multipart body is parsed in a thread, not on the event loop (2 MB takes ~30 ms).
+_PARSE_INLINE_BYTES = 256 * 1024
 _AUDIO_TYPES = frozenset(AUDIO_TYPES)
 
 
@@ -46,7 +49,10 @@ async def read_audio(request: Request, cfg: RealtimeSettings) -> bytes:
     media = content_type.split(";", 1)[0].strip().lower()
     if media == "multipart/form-data":
         raw = await _read_capped(request, cfg.max_bytes + _MULTIPART_OVERHEAD)
-        data = _multipart_file(content_type, raw)
+        if len(raw) > _PARSE_INLINE_BYTES:
+            data = await asyncio.to_thread(_multipart_file, content_type, raw)
+        else:
+            data = _multipart_file(content_type, raw)
     elif media in _AUDIO_TYPES:
         data = await _read_capped(request, cfg.max_bytes)
     else:

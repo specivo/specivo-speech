@@ -390,3 +390,47 @@ async def test_a_failed_usage_write_does_not_change_the_answer(db, recognize_key
     assert resp.status_code == 200
     assert "request rq-7: usage record not written: RuntimeError" in caplog.text
     assert _usage_rows() == []
+
+
+# -- keep-warm across pinned models ---------------------------------------------------
+
+
+def _two_fake_models() -> tuple[Any, Any, Any]:
+    from specivo_speech.realtime.service import RecognizeService, model_entry
+
+    class WhisperFake(FakeRecognizer):
+        model_id = "whisper-base"
+
+    giga, whisper = RecognizeService(FakeRecognizer()), RecognizeService(WhisperFake())
+    models = pinned_mod.PinnedModels([giga, whisper], [model_entry("gigaam-v4-ctc"), model_entry("whisper-base")])
+    giga.mark_ready()
+    whisper.mark_ready()
+    return models, giga, whisper
+
+
+async def test_keep_warm_waits_while_another_pinned_model_recognises():
+    _, giga, whisper = _two_fake_models()
+    await whisper.gate.acquire(asyncio.get_running_loop().time() + 1)
+    try:
+        assert await giga.keep_warm_once() is False
+    finally:
+        whisper.gate.release()
+    assert await giga.keep_warm_once() is True
+    assert giga.recognizer.calls == 1 and whisper.recognizer.calls == 0
+
+
+async def test_keep_warm_rounds_of_pinned_models_are_staggered():
+    models, giga, whisper = _two_fake_models()
+    giga._last_used = whisper._last_used = time.monotonic() - 10  # both idle long ago
+    task = models.keep_warm(1.0)
+    try:
+        await asyncio.sleep(0.35)
+        first = (giga.recognizer.calls, whisper.recognizer.calls)
+        await asyncio.sleep(0.6)
+        second = (giga.recognizer.calls, whisper.recognizer.calls)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert first == (1, 0)  # the second model waits interval / 2
+    assert second[1] == 1
