@@ -31,7 +31,7 @@ TARGET ?= cpu
 BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/release/*' | head -1)
 
 .PHONY: help install lint format test test-db-up test-db-down dev-up dev-down \
-	dev-key complexity complexity-diff ty-baseline trivy-fs trivy-image sbom
+	dev-key complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi
 
 help:  ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t 18
@@ -39,11 +39,15 @@ help:  ## List the targets
 install:  ## Install the dev environment into .venv (server, CPU engines, dev tools)
 	uv sync --frozen $(EXTRAS)
 
-lint:  ## ruff, ruff format --check, ty, import-linter
+lint:  ## ruff, ruff format --check, ty, import-linter, OpenAPI document up to date
 	$(RUN) ruff check .
 	$(RUN) ruff format --check .
 	$(RUN) ty check
 	$(RUN) lint-imports
+	$(RUN) python -m specivo_speech.api.v1.openapi --check
+
+openapi:  ## Regenerate schemas/openapi-v1.json from the /v1 routers
+	$(RUN) python -m specivo_speech.api.v1.openapi
 
 format:  ## Fix lint findings that ruff can fix, and format
 	$(RUN) ruff check --fix .
