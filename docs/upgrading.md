@@ -97,7 +97,9 @@ Realtime recognition (added in 0.2.0):
   pool's wait, the API and the realtime worker answer `503 busy` with `Retry-After: 5` and log
   `No free database connection (request <id>)`. Clients that retry on 503 need no change.
 - **IPv4 clients of a dual-stack listener** (`::ffff:a.b.c.d`) are now matched against a key's
-  IPv4 `allowed_cidrs`; before, they were refused.
+  IPv4 `allowed_cidrs`; before, they were refused. In turn, an IPv6 network such as `::/0` no
+  longer matches them: a key meant for every client needs `0.0.0.0/0` as well as `::/0` (or no
+  `allowed_cidrs` at all).
 
 Webhooks (added in 0.2.0):
 

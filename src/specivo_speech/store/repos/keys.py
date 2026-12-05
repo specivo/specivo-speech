@@ -95,6 +95,7 @@ def touch_last_used(conn: Connection, tenant: TenantContext, key_id: uuid.UUID) 
         .where(
             api_keys.c.tenant_id == tenant.tenant_id,
             api_keys.c.id == key_id,
+            api_keys.c.revoked_at.is_(None),
             or_(api_keys.c.last_used_at.is_(None), api_keys.c.last_used_at < utc_after(-LAST_USED_EVERY_SECS)),
         )
         .values(last_used_at=utcnow())

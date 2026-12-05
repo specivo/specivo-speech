@@ -306,11 +306,35 @@ class TestMappedAddresses:
 
         assert address_allowed(_principal(allowed_cidrs=tuple(cidrs)), host, {}) is allowed
 
-    @pytest.mark.parametrize(("host", "local"), [("::ffff:127.0.0.1", True), ("::ffff:192.0.2.10", False)])
+    @pytest.mark.parametrize(
+        ("host", "local"),
+        [
+            ("::ffff:127.0.0.1", True),
+            ("::ffff:192.0.2.10", False),
+            ("::127.0.0.1", False),  # IPv4-compatible: not unwrapped
+            ("64:ff9b::7f00:1", False),  # NAT64
+            ("2002:7f00:1::1", False),  # 6to4
+        ],
+    )
     def test_local_only(self, host: str, local: bool) -> None:
         from specivo_speech.api.auth import address_allowed
 
         assert address_allowed(_principal(local_only=True), host, {}) is local
+
+    def test_mapped_loopback_through_a_proxy_is_not_local(self) -> None:
+        from specivo_speech.api.auth import address_allowed
+
+        headers = {"x-forwarded-for": "127.0.0.1"}
+        assert address_allowed(_principal(local_only=True), "::ffff:127.0.0.1", headers) is False
+
+    @pytest.mark.parametrize(
+        ("host", "cidrs", "allowed"),
+        [("::ffff:192.0.2.10", ["::/0"], False), ("192.0.2.10", ["::ffff:0:0/96"], True)],
+    )
+    def test_wide_networks(self, host: str, cidrs: list[str], allowed: bool) -> None:
+        from specivo_speech.api.auth import address_allowed
+
+        assert address_allowed(_principal(allowed_cidrs=tuple(cidrs)), host, {}) is allowed
 
     async def test_a_mapped_peer_inside_the_keys_networks(self, north: Tenant, test_settings) -> None:
         key_id = store_key(north, NORTH_READ, ["read"], name="read")
@@ -406,8 +430,7 @@ class TestLastUsed:
             principal = await authenticate(NORTH_READ)
             assert principal is not None
             await record_use(principal)
-        assert [statement for statement, _ in seen] == ["SELECT", "UPDATE"]
-        assert seen[0][1] == "IDLE"  # the lookup outside a transaction, the write inside one
+        assert seen == [("SELECT", "IDLE"), ("UPDATE", "INTRANS")]  # the lookup outside a transaction
         assert _last_used(key_id) > before
 
     async def test_a_failed_write_does_not_fail_the_request(
@@ -425,6 +448,64 @@ class TestLastUsed:
         with caplog.at_level("WARNING", logger="api.auth"):
             assert (await client.get("/v1/models", headers=_h(NORTH_READ))).status_code == 200
         assert "last use of key ssk_north-re not recorded: OperationalError" in caplog.text
+
+    async def test_a_revoked_key_is_not_marked_used(self, client: AsyncClient, north: Tenant) -> None:
+        """Revoked between the lookup and the write: the write changes nothing."""
+        from specivo_speech.api.auth import authenticate, record_use
+
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        principal = await authenticate(NORTH_READ)
+        assert principal is not None
+        _set_key(north, key_id, revoked_at=datetime.now(UTC))
+        await record_use(principal)
+        assert _last_used(key_id) is None
+
+    async def test_a_slow_write_is_given_up(self, client: AsyncClient, north: Tenant, monkeypatch, caplog) -> None:
+        """A saturated pool never holds an accepted request for the pool's whole wait."""
+        import asyncio
+        import time
+
+        from specivo_speech.api import auth
+
+        @asynccontextmanager
+        async def waiting(tenant=None):
+            await asyncio.sleep(30)
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(auth, "abegin", waiting)
+        monkeypatch.setattr(auth, "RECORD_USE_SECS", 0.1)
+        store_key(north, NORTH_READ, ["read"], name="read")
+        started = time.monotonic()
+        with caplog.at_level("WARNING", logger="api.auth"):
+            assert (await client.get("/v1/models", headers=_h(NORTH_READ))).status_code == 200
+        assert time.monotonic() - started < 5
+        assert "last use of key ssk_north-re not recorded: TimeoutError" in caplog.text
+
+
+async def test_autocommit_does_not_outlive_the_read(db) -> None:
+    """The connection ``aread`` used goes back to the pool in its default mode: the next
+    unit of work on it is a transaction again."""
+    from sqlalchemy import text
+
+    from specivo_speech.core.settings import load_database_settings
+    from specivo_speech.store import engine as store_engine
+
+    single = store_engine.make_async_engine(load_database_settings(), pool_size=1, max_overflow=0)
+    previous = store_engine.async_engine()
+    store_engine.configure(async_=single)
+    try:
+        async with store_engine.aread() as conn:
+            first = (await conn.get_raw_connection()).driver_connection
+            assert first is not None
+            await conn.execute(text("SELECT 1"))
+            assert first.info.transaction_status.name == "IDLE"
+        async with store_engine.abegin() as conn:
+            assert (await conn.get_raw_connection()).driver_connection is first
+            await conn.execute(text("SELECT 1"))
+            assert first.info.transaction_status.name == "INTRANS"
+    finally:
+        store_engine.configure(async_=previous)
+        await single.dispose()
 
 
 class TestPoolTimeout:

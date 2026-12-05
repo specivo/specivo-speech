@@ -26,6 +26,7 @@ the next request on.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import uuid
@@ -46,6 +47,8 @@ log = logging.getLogger("api.auth")
 
 # ``last_used_at`` is written at most this often per key (the repository checks it again).
 LAST_USED_EVERY = timedelta(seconds=key_repo.LAST_USED_EVERY_SECS)
+# The longest a request waits for its key's ``last_used_at`` write (it is only a record).
+RECORD_USE_SECS = 0.5
 
 # Every route dependency that checks a scoped key. The route inventory tests assert that
 # each route except the health endpoints carries one of them.
@@ -96,15 +99,17 @@ async def authenticate(token: str | None) -> Principal | None:
 
 async def record_use(principal: Principal) -> None:
     """Set the key's ``last_used_at``, after every check passed; skipped while the value
-    read at authentication is under a minute old. Best effort: a failed write is logged
-    (the key prefix and the error type) and the request goes on."""
+    read at authentication is under a minute old (the repository checks the age again on
+    the database's clock). Best effort and bounded: a write that fails or takes longer than
+    ``RECORD_USE_SECS`` (a saturated pool) is given up and logged (the key prefix and the
+    error type), and the request goes on."""
     seen = principal.last_used_at
     if seen is not None and datetime.now(UTC) - seen < LAST_USED_EVERY:
         return
     try:
-        async with abegin(principal.tenant) as conn:
+        async with asyncio.timeout(RECORD_USE_SECS), abegin(principal.tenant) as conn:
             await conn.run_sync(key_repo.touch_last_used, principal.tenant, principal.key_id)
-    except SQLAlchemyError as exc:
+    except (SQLAlchemyError, TimeoutError) as exc:
         log.warning("last use of key %s not recorded: %s", principal.key_prefix, type(exc).__name__)
 
 

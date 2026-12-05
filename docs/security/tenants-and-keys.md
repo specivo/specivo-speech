@@ -67,7 +67,9 @@ key, or a key of a suspended tenant, is refused from the next request on, by the
 realtime worker alike. The lookup is one read outside a transaction. A key's last use
 (`last_used` in `keys list`) is recorded only after the key passed every check above, so a
 refused request never updates it, and at most once a minute per key, so a busy key costs no
-write per request.
+write per request. That write is best effort: when it fails or takes over half a second (a
+saturated database pool), it is given up, logged as `last use of key <prefix> not recorded`,
+and the request goes on.
 
 ## Tenant isolation in the code
 
