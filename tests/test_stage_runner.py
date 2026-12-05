@@ -235,6 +235,29 @@ def test_out_of_memory_halves_the_batch_size() -> None:
     assert recognizer.batch_sizes == [12, 6]
 
 
+def test_out_of_memory_halves_the_batch_the_recogniser_used_not_a_default() -> None:
+    """A worker with WHISPER_BATCH_SIZE=4: the first retry decodes 2 at once, not 8."""
+    recognizer = Recognizer(fail_after=(0, ResourceExhausted("out of memory", batch_size=4)))
+    _runner(Journal()).run([_recognition(recognizer)], _state())
+    assert recognizer.batch_sizes == [None, 2]
+
+
+def test_out_of_memory_halves_down_to_one_then_the_stage_fails() -> None:
+    recognizer = Recognizer(fail_always=ResourceExhausted("out of memory", batch_size=2))
+    with pytest.raises(StageFailed) as caught:
+        _runner(Journal()).run([_recognition(recognizer)], _state())
+    assert isinstance(caught.value.cause, ResourceExhausted)
+    assert recognizer.batch_sizes == [None, 1, 1]
+
+
+def test_out_of_memory_without_a_known_batch_leaves_the_batch_alone() -> None:
+    """Work that was not batched (no size in the error, none asked for): nothing to halve,
+    so the recogniser keeps its own size instead of a guessed one."""
+    recognizer = Recognizer(fail_after=(0, ResourceExhausted("out of memory")))
+    _runner(Journal()).run([_recognition(recognizer)], _state())
+    assert recognizer.batch_sizes == [None, None]
+
+
 def test_a_required_stage_failing_every_try_raises_stage_failed() -> None:
     journal = Journal()
     recognizer = Recognizer(fail_always=TransientStageError("vendor down"))

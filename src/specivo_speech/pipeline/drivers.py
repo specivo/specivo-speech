@@ -21,7 +21,7 @@ from typing import Any
 from specivo_speech.pipeline import languages
 from specivo_speech.pipeline.state import PipelineState
 from specivo_speech.registry.catalogue import primary
-from specivo_speech.stages.errors import StageStopped
+from specivo_speech.stages.errors import ResourceExhausted, StageStopped
 from specivo_speech.stages.protocols import StageContext
 from specivo_speech.stages.types import (
     Chunk,
@@ -33,9 +33,6 @@ from specivo_speech.stages.types import (
     StageName,
     VadOptions,
 )
-
-# The batch size a halving starts from when the adapter's own default is used.
-DEFAULT_BATCH_SIZE = 16
 
 
 @dataclass(frozen=True)
@@ -212,10 +209,14 @@ def _chunks(state: PipelineState, route: Route, claimed: frozenset[str] = frozen
     return [c for c in state.chunks if (wanted is None or c.index in wanted) and _takes(route, c, claimed)]
 
 
-def halve_batch(carry: Carry, options: Any) -> None:
-    """After running out of device memory: half the batch size for the next try."""
-    current = carry.batch_size or getattr(options, "batch_size", None) or DEFAULT_BATCH_SIZE
-    carry.batch_size = max(1, current // 2)
+def halve_batch(carry: Carry, options: Any, exhausted: ResourceExhausted) -> None:
+    """After running out of device memory: half the batch in use for the next try, down
+    to 1. The batch in use is the one the error names (the recogniser's own size, capped
+    by the worker's setting), else the one this stage last asked for. When neither is
+    known (the work that ran out was not batched) the batch stays as it is."""
+    current = exhausted.batch_size or carry.batch_size or getattr(options, "batch_size", None)
+    if current is not None:
+        carry.batch_size = max(1, current // 2)
 
 
 DRIVERS: dict[StageName, Driver] = {

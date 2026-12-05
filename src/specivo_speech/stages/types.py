@@ -192,8 +192,10 @@ class LanguageIdOptions:
 class RecognizeOptions:
     """``word_timings``: time words natively when the recogniser can (else the aligner
     does). ``hints``: names and terms to recognise as written (only recognisers with the
-    ``hints`` capability use them). ``batch_size``: None for the adapter's default (the
-    runner halves it after a ``ResourceExhausted``). ``candidates``: the only languages a
+    ``hints`` capability use them). ``batch_size``: None for the adapter's own size (the
+    worker's setting); the runner sets a smaller one after a ``ResourceExhausted``, and
+    a recogniser never decodes more at once than its own size (the model pool reserves
+    decode memory for that). ``candidates``: the only languages a
     recogniser that detects the language itself may answer with (empty: any).
     ``speakers``: for a recogniser that separates speakers itself, the diarization the
     request asks for; None means no speaker separation."""

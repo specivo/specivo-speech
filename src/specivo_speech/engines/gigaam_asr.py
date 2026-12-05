@@ -172,11 +172,11 @@ class GigaAMRecognizer:
         self, audio: AudioRef, chunks: Sequence[Chunk], options: RecognizeOptions, *, ctx: StageContext
     ) -> Iterator[RecognizedChunk]:
         model = self._loaded()
-        size = options.batch_size or self.batch_size or DEFAULT_BATCH_SIZE
+        size = batching.effective_size(options.batch_size, self.batch_size or DEFAULT_BATCH_SIZE)
         for batch in batching.by_length(chunks, size):
             ctx.check()
             pieces = [recognition_audio.read_pcm(audio.path, c.start_ms, c.end_ms) for c in batch]
-            with out_of_memory_as_exhausted("recognising"):
+            with out_of_memory_as_exhausted("recognising", batch_size=len(batch)):
                 results = model.recognize(pieces, True)
             for chunk, heads in zip(batch, results, strict=True):
                 yield _chunk_result(chunk, heads, chunk.language or self._languages[0])

@@ -57,7 +57,8 @@ does exactly one of these:
    recognisers (one per language) loads each one when its chunks come, so they take turns in
    memory. A transient error is
    tried in place up to 3 times in all (2 retries) with backoff and jitter, honouring a `Retry-After`; running
-   out of device memory halves the batch first. Recognition retries only the chunks still
+   out of device memory halves the batch in use first (down to 1; a recogniser never decodes more
+   at once than its batch setting, which the model pool reserves memory for). Recognition retries only the chunks still
    missing. The output is written as a checkpoint, then the stage is recorded `ok`.
 4. **Failed.** The stage is recorded `failed`. A `required` stage fails the job with its code. A
    `preferred` stage adds a warning and the job goes on without its output, unless the failure
