@@ -37,7 +37,7 @@ runs a job's stages), `cli/`. Tests in
 Rules:
 
 - **Settings:** every environment variable is read in `core/settings.py` (with its parts
-  `core/settings_base.py` and `core/settings_limits.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+  `core/settings_base.py`, `core/settings_limits.py` and `core/settings_observability.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
@@ -239,6 +239,19 @@ Rules:
   Rows stored before 0.2.0 get a date only from the operator's `retention backfill`
   (`housekeeper/backfill.py`), by the same rules as new rows (`core.retention.source_expiry`,
   `new_job_expiry`, `job_periods`); never date old rows on their own (that deletes data).
+- **Observability:** log lines, metrics and spans carry ids, codes, counts, sizes and
+  durations, never transcript text, file names, client references, metadata or audio
+  (`tests/test_no_content_in_logs.py` runs a marked file through every process and fails on
+  any trace of it). Each command's entry point calls `core.logs.configure` (`LOG_FORMAT`,
+  `LOG_LEVEL`; the request id and job id are on every line through context variables), and
+  each process calls `core.observability.start` (metrics, tracing, the probe server on
+  `METRICS_PORT`). Every metric is declared in `core/metrics.py` with fixed label names;
+  label values pass `metrics.label()` and are never ids of a job, file or key; the tenant id
+  only through `metrics.tenant()` (`METRICS_TENANT_LABEL`). HTTP routes are counted by
+  template. Deployment-wide gauges come from the housekeeper only (`housekeeper/gauges.py`).
+  Spans (`core.tracing`, the optional `otel` extra) take only the keys of
+  `tracing.ATTRIBUTES` with id-shaped values and record exceptions by type; a job carries
+  its creator's `traceparent` (`jobs.trace_parent`) so the workers' spans join that trace.
 
 ## Build and test
 
@@ -246,7 +259,7 @@ Python 3.13 (`.python-version`; 3.14 is blocked by WhisperX and GigaAM pins), `u
 PostgreSQL 19 (`SPECIVO_SPEECH_PG_IMAGE` overrides the image of the test and dev stacks).
 
 ```
-make install                  # .venv with server, s3, daemon-cpu and dev extras
+make install                  # .venv with server, s3, daemon-cpu, otel and dev extras
 make lint                     # ruff check, ruff format --check, ty check, lint-imports, OpenAPI and transcript schema current, openapi-compat
 make openapi-compat           # /v1 only grew since the last release tag (oasdiff; skips without it)
 make format                   # ruff --fix and ruff format
@@ -278,7 +291,8 @@ make sbom [TARGET=..] [IMAGE=..]  # CycloneDX SBOM of a local image
   `deploy/test/compose.yml`). They fail, not skip, when it is down; deselect them on
   purpose with `-m "not s3"`.
 - Docker: one `Dockerfile` with targets `api`, `cpu`, `cuda`; compose examples in
-  `deploy/` (`local`, `cpu-server`, `gpu-vm`, `test`). No weights at build time, no
+  `deploy/` (`local`, `cpu-server`, `gpu-vm`, `test`; `observability` holds an example
+  Prometheus configuration, alert rules and Grafana dashboard). No weights at build time, no
   tokens as build arguments.
 
 Ports on a development machine: dev API 8037, dev realtime 8038, dev PostgreSQL 5454,

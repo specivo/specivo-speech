@@ -1,0 +1,47 @@
+# Example alert rules for Specivo Speech; thresholds are starting points, tune them to
+# the deployment's audio and hardware.
+groups:
+  - name: specivo-speech
+    rules:
+      - alert: SpeechQueueWaitHigh
+        expr: max by (pool) (speech_queue_oldest_wait_seconds) > 900
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Jobs of pool {{ $labels.pool }} have waited over 15 minutes"
+      - alert: SpeechNoLiveWorker
+        expr: sum by (pool) (speech_jobs_queued) > 0 and on (pool) sum by (pool) (speech_workers_alive) == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Pool {{ $labels.pool }} has queued jobs and no live worker"
+      - alert: SpeechExpiredLeases
+        expr: sum by (pool) (speech_job_expired_leases) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Leases of pool {{ $labels.pool }} expired and were not recovered"
+      - alert: SpeechJobFailuresHigh
+        expr: sum by (pool) (rate(speech_job_failures_total{outcome="failed"}[15m])) > 0.05
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Jobs of pool {{ $labels.pool }} fail for good more than 3 per hour"
+      - alert: SpeechServerErrors
+        expr: sum (rate(speech_http_requests_total{status=~"5.."}[5m])) / sum (rate(speech_http_requests_total[5m])) > 0.05
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Over 5% of API requests answer 5xx"
+      - alert: SpeechWebhooksBacklog
+        expr: speech_webhook_pending > 1000
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Over 1000 webhook deliveries are waiting"
+      - alert: SpeechProcessDown
+        expr: up{job="specivo-speech"} == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} does not answer the metrics scrape"

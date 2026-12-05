@@ -1,0 +1,30 @@
+# Example Prometheus scrape configuration for Specivo Speech.
+#
+# Every process (API, realtime worker, daemons, housekeeper) serves /metrics, /healthz
+# and /readyz on its own probe port when METRICS_PORT is set (0, the default, is off).
+# Set METRICS_HOST=0.0.0.0 inside a container so Prometheus on the same network can
+# reach it; keep the port off any public interface (the probe port has no key check).
+#
+# The queue gauges (speech_jobs_queued, speech_queue_oldest_wait_seconds, ...) come from
+# the housekeeper only, so they are not summed over many processes.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: specivo-speech
+    static_configs:
+      - targets: ["speech-api:9400"]
+        labels: {process: api}
+      - targets: ["speech-realtime:9400"]
+        labels: {process: realtime}
+      - targets: ["speech-daemon:9400"]
+        labels: {process: daemon}
+      - targets: ["speech-media:9400"]
+        labels: {process: daemon}
+      - targets: ["speech-housekeeper:9400"]
+        labels: {process: housekeeper}
