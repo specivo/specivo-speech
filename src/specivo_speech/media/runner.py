@@ -66,6 +66,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from specivo_speech.core import metrics, tracing
 from specivo_speech.media import launcher
 from specivo_speech.media.formats import InputGuard
 
@@ -409,7 +410,24 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
     paths = _Paths(base, io.input_path, io.output_path)
     argv = [_executable(call.program), *_common_flags(call.program, call.args), *_fill(call.args, paths, call.guard)]
     command = _Command(argv, base, _grants(call.args, paths, rereads=call.rereads_output))
-    return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
+    operation = str(call.program)
+    started, result = time.monotonic(), "ok"
+    with tracing.span("media.tool", media_operation=operation) as span:
+        try:
+            return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
+        except ToolFailed as exc:
+            result = exc.reason
+            raise
+        except ToolStopped:
+            result = "stopped"
+            raise
+        except SandboxFailed:
+            result = "sandbox"
+            raise
+        finally:
+            span.set("media.result", result)
+            metrics.MEDIA_TOOL_RUNS.labels(operation, metrics.label(result)).inc()
+            metrics.MEDIA_TOOL_SECONDS.labels(operation, metrics.label(result)).observe(time.monotonic() - started)
 
 
 def _grants(args: Sequence[Arg], paths: _Paths, *, rereads: bool = False) -> list[list[str]]:

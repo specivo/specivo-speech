@@ -4,16 +4,19 @@ The realtime recognizer is a separate process (``specivo_speech.realtime``).
 """
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
 
-from specivo_speech.api.blobs import close_blob_io
+from specivo_speech.api.blobs import close_blob_io, get_blob_store
 from specivo_speech.api.upload_limits import UploadLimits
 from specivo_speech.api.v1 import docs, http
 from specivo_speech.api.v1.openapi import ROUTERS
 from specivo_speech.api.v1.routers import service
+from specivo_speech.api.v1.services import status
+from specivo_speech.core import observability
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import get_settings
 from specivo_speech.store import engine
@@ -36,9 +39,22 @@ async def lifespan(app: FastAPI):
 
     await asyncio.to_thread(prepare_schema, settings.migrate_on_start)
 
+    observed = observability.start("api", settings, _ready_from_thread(asyncio.get_running_loop()))
     yield
+    observed.stop()
     close_blob_io()
     await engine.dispose_async()
+
+
+def _ready_from_thread(loop: asyncio.AbstractEventLoop) -> Callable[[], bool]:
+    """``/readyz`` of the probe server (``METRICS_PORT``, its own thread): the same check
+    as the API's ``/readyz``, run on the API's event loop."""
+
+    def ready() -> bool:
+        store = get_blob_store(_settings())
+        return asyncio.run_coroutine_threadsafe(status.READY.ready(store), loop).result(timeout=15)
+
+    return ready
 
 
 # No CORS middleware: browsers on other origins get no access. A deployment that needs

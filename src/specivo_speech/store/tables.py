@@ -280,6 +280,8 @@ jobs = Table(
     # (an estimate); the probe of the prepare stage replaces it. Null: not known
     # (jobs queued before 0.3.0 count 0).
     Column("audio_ms", BigInt, nullable=True),
+    # The W3C traceparent the job's spans continue (added in 0.3.0; core.tracing). Null: none.
+    Column("trace_parent", Text, nullable=True),
     UniqueConstraint("tenant_id", "id"),
     # Purge deletes a tenant's jobs before its keys: NO ACTION, no index on key_id.
     ForeignKeyConstraint(

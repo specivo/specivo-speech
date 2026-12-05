@@ -39,7 +39,7 @@ from pathlib import Path
 from sqlalchemy import Connection
 
 from specivo_speech.blob.base import BlobStore, TenantBlobs
-from specivo_speech.core import pools, quotas
+from specivo_speech.core import metrics, pools, quotas
 from specivo_speech.core.errors import MediaRefused, ScratchFull, SourceMissing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
@@ -192,4 +192,6 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
         if reused:
             remove_quietly(blobs, stored.key)  # another job's copy holds the same audio
     log.info("Job %s prepared (%s ms of audio)", job.id, prepared.output.duration_ms)
+    if prepared.output.duration_ms:
+        metrics.MEDIA_SECONDS.labels("prepare", metrics.tenant(job.tenant_id)).inc(prepared.output.duration_ms / 1000)
     raise outcome

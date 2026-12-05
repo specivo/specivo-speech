@@ -20,6 +20,7 @@ import logging
 import threading
 import time
 
+from specivo_speech.core import metrics
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.failures import WORKER_CRASHED, job_cancelled, job_failed
@@ -62,6 +63,7 @@ def _recover_one(found: jobs.ExpiredLease, max_lease_losses: int) -> jobs.LeaseO
             job_failed(conn, tenant, found.id, WORKER_CRASHED)
         elif outcome.status == "cancelled":
             job_cancelled(conn, tenant, found.id, "lease_lost")
+    metrics.LEASE_LOSSES.labels(metrics.label(found.pool)).inc()
     log.warning(
         "Job %s lost its worker (lease ran out): now %s after %d lease losses",
         found.id,

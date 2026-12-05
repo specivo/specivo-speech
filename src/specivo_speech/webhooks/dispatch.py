@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from specivo_speech.core import metrics
 from specivo_speech.core.ids import id_time
 from specivo_speech.core.release import release_version
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
@@ -183,7 +184,10 @@ def _send(claimed: Claimed, config: DeliveryConfig) -> tuple[int | None, str | N
 def attempt(claimed: Claimed, config: DeliveryConfig) -> Outcome:
     status, error, excerpt = _send(claimed, config)
     ok = error is None
-    return Outcome(ok, status, error, excerpt, retry_in=None if ok else config.retry_in(claimed.attempts))
+    retry_in = None if ok else config.retry_in(claimed.attempts)
+    result = "delivered" if ok else ("failed" if retry_in is None else "retry")
+    metrics.WEBHOOK_DELIVERIES.labels(result).inc()
+    return Outcome(ok, status, error, excerpt, retry_in=retry_in)
 
 
 def record(claimed: Claimed, outcome: Outcome, config: DeliveryConfig) -> bool:

@@ -38,7 +38,7 @@ def test_the_document_is_valid_openapi_3_1(doc):
 
 def test_every_v1_operation_names_its_scope(doc):
     for method, path, operation in _operations(doc):
-        if path.startswith("/v1/"):
+        if path.startswith("/v1/") or path == "/metrics":
             scope = operation["x-required-scope"]
             assert operation["security"] == [{openapi.SCHEME: [scope]}], (method, path)
         else:

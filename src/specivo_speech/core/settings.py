@@ -1,6 +1,7 @@
 """Typed settings for every process: API, realtime worker, batch daemon and the CLI.
 
-This module (with its parts ``core.settings_limits`` and ``core.settings_base``) is the only
+This module (with its parts ``core.settings_limits``, ``core.settings_observability`` and
+``core.settings_base``) is the only
 place of the package that reads the environment. Variable names and
 defaults are the ones the processes used before they shared this module.
 
@@ -27,6 +28,9 @@ defaults are the ones the processes used before they shared this module.
 - ``QuotaSettings`` and ``MediaBudgetSettings`` (in ``core.settings_limits``, part of this
   module): the tenant quotas' defaults, the queue ceiling, the failed-key throttle, and
   the time budget of a file judged by its size.
+- ``ObservabilitySettings`` (in ``core.settings_observability``, part of every process's
+  settings): log format and level, the metrics and probe server, OpenTelemetry. The
+  OpenTelemetry exporter reads its own ``OTEL_EXPORTER_OTLP_*`` variables.
 
 Rules shared by every class:
 
@@ -64,6 +68,7 @@ from specivo_speech.core.settings_limits import (
     QuotaSettings,
     RunningLimitSettings,
 )
+from specivo_speech.core.settings_observability import ObservabilitySettings
 
 if TYPE_CHECKING:
     from sqlalchemy import URL
@@ -394,6 +399,7 @@ class Settings(
     RetentionSettings,
     QuotaSettings,
     MediaBudgetSettings,
+    ObservabilitySettings,
     DatabaseSettings,
 ):
     """The API process."""
@@ -481,7 +487,7 @@ class SandboxSettings(SettingsBase):
     media_sandbox: SandboxMode = Field(default=_default_media_sandbox(), alias="MEDIA_SANDBOX")
 
 
-class RealtimeSettings(ProxySettings, SandboxSettings):
+class RealtimeSettings(ProxySettings, SandboxSettings, ObservabilitySettings):
     """The realtime recognize worker (database and keys: ``Settings``)."""
 
     model_config = _COMMON
@@ -724,7 +730,14 @@ class MediaSettings(SandboxSettings, MediaBudgetSettings, AudioQuotaSettings):
 
 
 class DaemonSettings(
-    QueueSettings, MediaSettings, EngineSettings, BlobSettings, JobSettings, WebhookSettings, DatabaseSettings
+    QueueSettings,
+    MediaSettings,
+    EngineSettings,
+    BlobSettings,
+    JobSettings,
+    WebhookSettings,
+    ObservabilitySettings,
+    DatabaseSettings,
 ):
     """The batch daemon."""
 
@@ -755,7 +768,7 @@ class DaemonSettings(
         return tuple(self.warm_models.split(",")) if self.warm_models else ()
 
 
-class HousekeeperSettings(RetentionSettings, BlobSettings, WebhookSettings, DatabaseSettings):
+class HousekeeperSettings(RetentionSettings, BlobSettings, WebhookSettings, ObservabilitySettings, DatabaseSettings):
     """The housekeeper process (``specivo_speech.housekeeper``). Added in 0.2.0."""
 
     model_config = _COMMON

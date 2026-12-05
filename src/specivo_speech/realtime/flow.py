@@ -21,7 +21,7 @@ from fastapi import Request
 from specivo_speech.api.auth import Principal
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
 from specivo_speech.api.v1.services import admission
-from specivo_speech.core import quotas
+from specivo_speech.core import metrics, quotas
 from specivo_speech.core.settings import RealtimeSettings, get_settings
 from specivo_speech.realtime import audio, usage
 from specivo_speech.realtime.body import bad_audio, read_audio
@@ -90,6 +90,30 @@ class _Clock:
 
 
 async def run(request: Request, params: Params, *, legacy: bool = False) -> Answer:
+    """One recognize call, counted in ``speech_recognize_*`` by model and outcome."""
+    started = time.monotonic()
+    code = "error"
+    try:
+        answer = await _run(request, params, legacy=legacy)
+        code = "ok"
+        return answer
+    except ApiError as exc:
+        code = str(exc.code)
+        raise
+    finally:
+        _observe(request, code, time.monotonic() - started)
+
+
+def _observe(request: Request, code: str, seconds: float) -> None:
+    model = metrics.label(getattr(request.state, "model_id", None)) or "none"
+    metrics.RECOGNIZE_REQUESTS.labels(model, metrics.label(code)).inc()
+    metrics.RECOGNIZE_SECONDS.labels(model, metrics.label(code)).observe(seconds)
+    timings = getattr(request.state, "timings", None) or {}
+    if "wait" in timings:
+        metrics.RECOGNIZE_WAIT.labels(model).observe(timings["wait"] / 1000)
+
+
+async def _run(request: Request, params: Params, *, legacy: bool = False) -> Answer:
     cfg: RealtimeSettings = request.app.state.settings
     models: PinnedModels | None = request.app.state.models
     loop = asyncio.get_running_loop()
@@ -101,6 +125,7 @@ async def run(request: Request, params: Params, *, legacy: bool = False) -> Answ
         raise retry_later(503, ErrorCode.NOT_READY, "The models are loading.", 5)
     await _within_quota(request.state.principal)
     service, entry, language = models.route(params.model, params.language, legacy=legacy)
+    request.state.model_id = entry.id
 
     decoded = await _decode(request, cfg, clock)
     request.state.audio_ms = decoded.duration_ms
@@ -122,6 +147,7 @@ async def run(request: Request, params: Params, *, legacy: bool = False) -> Answ
     else:
         result, wait_ms, inference_ms = await _infer(clock, service, decoded, language, usage_of)
 
+    clock.timings["wait"] = wait_ms  # read by the metrics too
     timings = {**clock.timings, "wait": wait_ms, "inference": inference_ms, "total": clock.ms_since(start)}
     log.info(
         "request %s key=%s model=%s audio_ms=%d decode=%d wait=%d inference=%d total=%d",

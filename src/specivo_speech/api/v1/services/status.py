@@ -8,6 +8,7 @@ import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -29,7 +30,7 @@ from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin, ping
-from specivo_speech.store.repos import jobs, workers
+from specivo_speech.store.repos import clock, jobs, workers
 from specivo_speech.store.rows import WorkerRow
 
 log = logging.getLogger("api.status")
@@ -70,6 +71,7 @@ class _DatabaseRead:
     health: DatabaseHealth
     load: dict[str, jobs.PoolLoad]
     live: list[WorkerRow]
+    now: datetime
 
 
 async def _read_database() -> _DatabaseRead:
@@ -87,10 +89,11 @@ async def _read_database() -> _DatabaseRead:
             async with abegin() as conn:
                 load = await conn.run_sync(jobs.load_by_pool)
                 live = await conn.run_sync(workers.list_live, LIVE_WORKER_SECS)
+                now = await conn.run_sync(clock.now)
     except (SQLAlchemyError, OSError, TimeoutError) as exc:
         log.warning("Status: the database failed during the %s: %s", phase, type(exc).__name__)
         raise retry_later(503, ErrorCode.NOT_READY, "The service is not ready.") from None
-    return _DatabaseRead(health=health, load=load, live=live)
+    return _DatabaseRead(health=health, load=load, live=live, now=now)
 
 
 async def _blob_store_health(kind: str, store: BlobStore) -> BlobStoreHealth:
@@ -104,7 +107,7 @@ async def _blob_store_health(kind: str, store: BlobStore) -> BlobStoreHealth:
     return BlobStoreHealth(kind=kind, status="ok", latency_ms=_ms_since(started))
 
 
-def _pools(load: dict[str, jobs.PoolLoad], live: list[WorkerRow]) -> list[PoolStatus]:
+def _pools(load: dict[str, jobs.PoolLoad], live: list[WorkerRow], now: datetime) -> list[PoolStatus]:
     claimers = Counter(name for w in live for name in w.pools)
     fixed = [pools.MEDIA, pools.INFERENCE]
     names = fixed + sorted((set(load) | set(claimers)) - set(fixed))
@@ -116,6 +119,8 @@ def _pools(load: dict[str, jobs.PoolLoad], live: list[WorkerRow]) -> list[PoolSt
             running=load.get(name, empty).running,
             expired_leases=load.get(name, empty).expired_leases,
             workers=claimers[name],
+            queued_audio_secs=round(load.get(name, empty).queued_audio_ms / 1000, 3),
+            oldest_wait_secs=load.get(name, empty).oldest_wait_secs(now),
         )
         for name in names
     ]
@@ -144,6 +149,6 @@ async def admin_status(settings: Settings, store: BlobStore) -> AdminStatus:
         version=release_version(),
         database=read.health,
         blob_store=blob_store,
-        pools=_pools(read.load, read.live),
+        pools=_pools(read.load, read.live, read.now),
         workers=[_worker(w) for w in read.live],
     )

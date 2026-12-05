@@ -122,9 +122,11 @@ def _api(argv: Sequence[str]) -> int:
     args = api_parser().parse_args(list(argv))
     import uvicorn
 
+    from specivo_speech.core import logs
     from specivo_speech.core.settings import get_settings
 
     settings = get_settings()
+    logs.configure("api", settings)  # the rest of it (metrics, tracing) with the app
     settings.require_database_password()
     if args.access_log:
         install_access_log_filter()
