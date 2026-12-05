@@ -5,8 +5,12 @@ language, the diarizer, the voice activity model), one adapter per catalogue ent
 keeps them loaded after the job, so the next job that needs the same model does not load
 it again. What stays loaded is decided by:
 
-- **The budget.** Each model counts its catalogue ``memory_mb`` for the device it loads on
-  (the deployment overlay corrects an estimate). Models on the CPU or Apple's MPS count
+- **The budget.** Each loaded model counts its catalogue ``memory_mb`` (what it holds
+  after loading: weights and runtime) for the device it loads on (the deployment overlay
+  corrects an estimate). On top of that, a load leaves room for the decode working
+  memory (``decode_mb``) of the running job: the largest one among the job's models,
+  never summed (a job's stages run one after the other), and only the job's models, not
+  the others kept loaded. Models on the CPU or Apple's MPS count
   against the host budget (``WORKER_MEMORY_BUDGET_MB``; by default ``HOST_SHARE`` of the
   container's memory limit, or of the machine's memory); models on a CUDA card against
   the GPU budget (``WORKER_GPU_MEMORY_BUDGET_MB``; by default ``GPU_SHARE`` of the card).
@@ -68,6 +72,10 @@ HOST_SHARE = 0.75
 GPU_SHARE = 0.9
 # Load cost of a model that has not loaded yet: its memory at this many MB per second.
 ESTIMATED_LOAD_MB_PER_SEC = 500.0
+# The Whisper batch (chunks decoded at once) the catalogue's ``decode_mb`` of a Whisper model
+# was measured at: its decode memory grows in step with the batch, so the pool scales it by
+# ``WHISPER_BATCH_SIZE`` over this.
+DECODE_BATCH_SIZE = 16
 # Memory domains: what a model's memory counts against.
 HOST, GPU = "host", "gpu"
 # The order ``loaded_ids`` lists kinds in (the recogniser first: the worker's main model).
@@ -131,6 +139,16 @@ def need_mb(entry: ModelEntry, device: str) -> int:
     return listed.memory_mb if listed is not None else entry.cost()
 
 
+def decode_mb(entry: ModelEntry, device: str, whisper_batch_size: int = DECODE_BATCH_SIZE) -> int:
+    """The decode working memory for ``device`` (0: the catalogue states none). A Whisper
+    model's grows with the batch: the catalogue's figure is for ``DECODE_BATCH_SIZE`` chunks."""
+    listed = entry.device(device.split(":", 1)[0])
+    mb = (listed.decode_mb or 0) if listed is not None else 0
+    if entry.adapter == "faster-whisper":
+        mb = -(-mb * whisper_batch_size // DECODE_BATCH_SIZE)
+    return mb
+
+
 @dataclass(frozen=True)
 class Budget:
     """Memory in MB the pool may fill. ``host_mb`` None: no limit. ``gpu_mb`` None:
@@ -168,6 +186,7 @@ class _Slot:
     device: str
     need_mb: int
     domain: str
+    decode_mb: int = 0
     loaded: bool = False
     pinned: bool = False
     credit: float = 0.0
@@ -204,6 +223,9 @@ class ModelPool:
     budget: Budget = field(default_factory=Budget)
     warm: Sequence[str] = ()
     aligners_kept: int = 2
+    # Chunks a Whisper recogniser decodes at once (``WHISPER_BATCH_SIZE``; the realtime
+    # worker decodes one window): its decode memory is counted in proportion.
+    whisper_batch_size: int = DECODE_BATCH_SIZE
     adapters: Mapping[str, Callable[[], Any]] = field(default_factory=lambda: dict(ADAPTERS))
     clock: Callable[[], float] = time.monotonic
     gpu_probe: Callable[[str], int | None] = memory.gpu_memory_mb
@@ -244,6 +266,17 @@ class ModelPool:
         """Load and pin ``warm`` (at start). Raises ``ModelDoesNotFit`` when they do not
         fit together, and whatever a load raises (``ModelNotInstalled``, ...)."""
         loadable = set(self.loadable())
+        # The warm models are all "the job" here: the largest decode memory among them is
+        # reserved for each load, so the answer does not depend on their order.
+        with self._lock:
+            self._job = frozenset(self.warm)
+        try:
+            self._load_each_warm(loadable)
+        finally:
+            with self._lock:
+                self._job = frozenset()
+
+    def _load_each_warm(self, loadable: set[str]) -> None:
         for model_id in self.warm:
             entry = self.catalogue.require(model_id)
             if model_id not in loadable and self._fits_ever(entry):
@@ -255,7 +288,7 @@ class ModelPool:
             with self._lock:
                 if not self._fits_ever(entry, slot):
                     raise ModelDoesNotFit(
-                        f"WARM_MODELS: {model_id} needs {slot.need_mb} MB; "
+                        f"WARM_MODELS: {model_id} needs {slot.need_mb} MB and {slot.decode_mb} MB to decode; "
                         f"the {slot.domain} budget leaves {self._room_beside_pinned(slot.domain)} MB"
                     )
                 slot.pinned = True
@@ -349,7 +382,8 @@ class ModelPool:
                 factory = self.adapters.get(entry.adapter)
                 if factory is None:
                     raise UnknownModel(f"no adapter '{entry.adapter}' on this worker")
-                slot = _Slot(entry, factory(), device, need_mb(entry, device), domain_of(device))
+                decode = self._decode_of(entry, device)
+                slot = _Slot(entry, factory(), device, need_mb(entry, device), domain_of(device), decode)
                 self._slots[entry.id] = slot
             return slot
 
@@ -389,8 +423,32 @@ class ModelPool:
 
     def _fits_ever(self, entry: ModelEntry, slot: _Slot | None = None) -> bool:
         device = self._device_for(entry.kind)
-        room = self._room_beside_pinned(domain_of(device), but=slot or self._slots.get(entry.id))
-        return room is None or need_mb(entry, device) <= room
+        own = slot or self._slots.get(entry.id)
+        room = self._room_beside_pinned(domain_of(device), but=own)
+        # A pinned model's decode memory is reserved whenever a job uses it, and it never
+        # goes: count the largest one beside the model's own.
+        pinned = max(
+            (s.decode_mb for s in self._slots.values() if s.pinned and s is not own and s.domain == domain_of(device)),
+            default=0,
+        )
+        reserve = max(self._decode_of(entry, device), pinned)
+        return room is None or need_mb(entry, device) + reserve <= room
+
+    def _decode_of(self, entry: ModelEntry, device: str) -> int:
+        return decode_mb(entry, device, self.whisper_batch_size)
+
+    def _decode_reserve(self, wanted: _Slot) -> int:
+        """The decode working memory to leave free in ``wanted``'s domain: the largest
+        ``decode_mb`` among the running job's models there and ``wanted`` itself."""
+        reserve = wanted.decode_mb
+        for model_id in self._job:
+            entry = self.catalogue.get(model_id)
+            if entry is None:
+                continue
+            device = self._device_for(entry.kind)
+            if domain_of(device) == wanted.domain:
+                reserve = max(reserve, self._decode_of(entry, device))
+        return reserve
 
     def _make_room(self, slot: _Slot) -> None:
         """Unload models until ``slot`` fits: aligners past ``aligners_kept`` first, then
@@ -406,12 +464,13 @@ class ModelPool:
                 self._evict(victim, slot, "aligners kept")
                 evicted = True
         budget = self._budget(slot.domain)
-        while budget is not None and self.used_mb(slot.domain) + slot.need_mb > budget:
+        reserve = self._decode_reserve(slot)
+        while budget is not None and self.used_mb(slot.domain) + slot.need_mb + reserve > budget:
             victim = self._victim(slot, domain=slot.domain)
             if victim is None:
                 raise ModelDoesNotFit(
-                    f"{slot.entry.id} needs {slot.need_mb} MB; the {slot.domain} budget is {budget} MB "
-                    f"and {self.used_mb(slot.domain)} MB are held by models that stay"
+                    f"{slot.entry.id} needs {slot.need_mb} MB and {reserve} MB to decode; the {slot.domain} "
+                    f"budget is {budget} MB and {self.used_mb(slot.domain)} MB are held by models that stay"
                 )
             self._evict(victim, slot, "memory budget")
             evicted = True
@@ -427,10 +486,11 @@ class ModelPool:
         staying = sum(
             s.need_mb for s in self._slots.values() if s.loaded and s.domain == slot.domain and (s.pinned or s is slot)
         )
-        if staying + slot.need_mb > budget:
+        reserve = self._decode_reserve(slot)
+        if staying + slot.need_mb + reserve > budget:
             raise ModelDoesNotFit(
-                f"{slot.entry.id} needs {slot.need_mb} MB; the {slot.domain} budget is {budget} MB "
-                f"and {staying} MB are held by models that stay"
+                f"{slot.entry.id} needs {slot.need_mb} MB and {reserve} MB to decode; the {slot.domain} "
+                f"budget is {budget} MB and {staying} MB are held by models that stay"
             )
 
     def _count_loaded(self, kind: str) -> int:

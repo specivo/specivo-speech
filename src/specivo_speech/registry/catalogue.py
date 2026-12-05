@@ -83,12 +83,16 @@ class _Frozen(BaseModel):
 
 
 class Device(_Frozen):
-    """Where the model runs and what it needs there. ``memory_mb`` and ``rtf``
-    (processing time over audio time) are estimates unless ``measured``."""
+    """Where the model runs and what it needs there. ``memory_mb`` is the memory the
+    loaded model holds (weights and runtime, resident). ``decode_mb`` is the working
+    memory a running job needs on top of it (None: not stated, counts as 0); the model
+    pool reserves it for the running job's models only. ``memory_mb``, ``decode_mb`` and
+    ``rtf`` (processing time over audio time) are estimates unless ``measured``."""
 
     device: DeviceName
     compute_types: tuple[str, ...]
     memory_mb: int = Field(ge=1)
+    decode_mb: int | None = Field(default=None, ge=0)
     rtf: float | None = Field(default=None, gt=0)
     measured: bool = False
 

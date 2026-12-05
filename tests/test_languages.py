@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import soundfile
 
-from specivo_speech.engines.pool import Budget, ModelPool, PooledAligner, need_mb
+from specivo_speech.engines.pool import Budget, ModelPool, PooledAligner, decode_mb, need_mb
 from specivo_speech.engines.whisper import WhisperRecognizer
 from specivo_speech.pipeline import assemble as assemble_module
 from specivo_speech.pipeline import languages, planner
@@ -148,8 +148,11 @@ class Aligner(Loaded):
         return out
 
 
-def _pool(events: list[str], seen: dict[str, list[int]], budget_mb: int | None = None) -> ModelPool:
+def _pool(
+    events: list[str], seen: dict[str, list[int]], budget_mb: int | None = None, whisper_batch_size: int = 16
+) -> ModelPool:
     return ModelPool(
+        whisper_batch_size=whisper_batch_size,
         device="cpu",
         compute_type="int8",
         catalogue=catalogue.cached(),
@@ -305,9 +308,11 @@ def test_whole_file_detection_of_a_mixed_recording_warns() -> None:
 def test_through_a_pool_that_fits_one_recogniser_they_take_turns(audio: AudioRef, tmp_path: Path) -> None:
     events: list[str] = []
     cat = catalogue.cached()
-    big = max(need_mb(cat.require(m), "cpu") for m in ("whisper-small", "whisper-th-large-v3-combined"))
-    budget = big + need_mb(cat.require("silero-vad-v6"), "cpu") + need_mb(cat.require("wav2vec2-base-960h-en"), "cpu")
-    pool = _pool(events, {}, budget_mb=budget)
+    thai = cat.require("whisper-th-large-v3-combined")
+    # The Thai recogniser, the vad and its decode room (a batch of one chunk), and no room for
+    # the English recogniser beside them.
+    budget = need_mb(thai, "cpu") + need_mb(cat.require("silero-vad-v6"), "cpu") + decode_mb(thai, "cpu", 1) + 500
+    pool = _pool(events, {}, budget_mb=budget, whisper_batch_size=1)
     result = _run(_plan(candidates=("en", "th"), code_switching="segments"), pool, audio, tmp_path)
     assert [c.language for c in result.state.chunks] == ["en", "en", "th", "th"]
     loads = [e for e in events if "whisper" in e]

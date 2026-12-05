@@ -116,35 +116,44 @@ live inference worker has.
 
 ### Memory sizing
 
-Each worker counts the catalogue's `memory_mb` of its loaded models (the "Memory (estimate)"
-column of `MODELS.md`, or `GET /v1/capabilities`) against a budget, and does not register a
-model larger than its budget, so nothing is routed to it; a request that no worker can serve is
-refused at submit with `422 model_unavailable`. Size each worker for the models it runs:
+Each worker counts the catalogue's `memory_mb` of its loaded models (the "Memory (loaded +
+decode)" column of `MODELS.md`, or `GET /v1/capabilities`) against a budget, and leaves room for
+the `decode_mb` of the models the running job uses (the largest of them, not the sum). It does not
+register a model whose `memory_mb` plus `decode_mb` is larger than its budget, so nothing is
+routed to it; a request that no worker can serve is refused at submit with `422
+model_unavailable`. Size each worker for the models it runs:
 
-- **`speech-daemon`.** One job uses its recogniser, Silero VAD (50 MB), with word timings the
-  aligner of its language (`wav2vec2-base-960h-en`: 1000 MB), and with speakers
-  `pyannote-community-1` (1500 MB). Set `WORKER_MEMORY_BUDGET_MB` to at least the recogniser
-  plus what it is used with, and `mem_limit` (and `memswap_limit`) to the budget plus about
-  1.5 GB for the process itself. The example sets `WORKER_MEMORY_BUDGET_MB: "8600"` and
-  `mem_limit: 10g`, for `whisper-small` (7500 MB on a CPU) with the VAD and the English aligner.
-  On a smaller server run `whisper-base` (1500 MB): a budget of `2600` and `mem_limit: 4g`.
-  When the models do not all fit at once, the pool unloads one before it loads the next; the
-  job still runs, but slower. With `0`, the budget is 75 % of `mem_limit`.
+- **`speech-daemon`.** The budget is the loaded models of one job (its recogniser, Silero VAD
+  50 MB, with word timings the aligner of its language, `wav2vec2-base-960h-en` 1150 MB, with
+  speakers `pyannote-community-1` 150 MB) plus the largest decode memory among them, and
+  `mem_limit` (and `memswap_limit`) the budget plus about 1.5 GB for the process itself. Whisper's
+  decode memory follows `WHISPER_BATCH_SIZE` (the catalogue figure is for 16): the example sets
+  `4`, which a CPU does not notice and which cuts whisper-small's decode from 8400 to 2100 MB. The
+  example sets `WORKER_MEMORY_BUDGET_MB: "8600"` and `mem_limit: 10g`: `whisper-small` (1150),
+  the VAD, the English aligner and pyannote hold 2500 MB, and pyannote's 5200 MB decode is the
+  largest. For a smaller server, `whisper-base` with the VAD and the English aligner: a budget of
+  `3200` and `mem_limit: 5g` (`7300` and `9g` when jobs ask for speakers). With speakers, at a batch of 4,
+  `whisper-medium` needs `8500` and `mem_limit: 10g`, `whisper-large-v3-turbo` `8600` and `10g`,
+  `whisper-large-v3` `9500` and `11g`; without speakers, `whisper-large-v3` needs `6700` and `8g`.
+  When the models do not all fit at once, the pool unloads one before it loads the next; the job still runs, but slower. With `0`, the budget is 75 % of `mem_limit`.
 - **`speech-realtime`.** `REALTIME_MEMORY_BUDGET_MB` must hold every pinned model
-  (`REALTIME_MODELS`) together, and `mem_limit` the budget plus the process. The example pins
-  `gigaam-v4-ctc` in a budget of `2000` and `mem_limit: 2g`: its 1900 MB is a measured peak
-  of the whole process, so little room is needed beyond it. A pinned model that does
-  not fit keeps the worker not ready (`/readyz` 503) with a log line that says why.
-- **Threads.** Keep `WHISPER_THREADS` at most the container's `cpus` (the example sets `2` on
-  both workers); lower `WHISPER_BATCH_SIZE` to lower the decode peak.
+  (`REALTIME_MODELS`) together plus the largest `decode_mb` among them, and `mem_limit` the
+  budget plus about 1 GB. The example pins `gigaam-v4-ctc` in a budget of `2300` (1450 loaded, 800
+  decode) and `mem_limit: 3500m`; it decodes windows of at most 30 s, which need far less than the
+  800 MB of a half-hour file. A pinned Whisper model counts its decode for one window. A pinned
+  model that does not fit keeps the worker not ready (`/readyz` 503) with a log line that says why.
+- **Threads.** Keep `WHISPER_THREADS` and `TORCH_NUM_THREADS` at most the container's `cpus` (the
+  example sets `2` on both workers). `TORCH_NUM_THREADS` limits every torch model of the process
+  (GigaAM, the aligners, pyannote); without it they follow the host's cores, not the
+  container's allowance.
 
-The catalogue figures are estimates. Some are high (the CPU figure of `whisper-small` is a
-measured decode peak), and some are low: the CPU figures of `whisper-medium` (5000 MB) and
-`whisper-large-v3-turbo` (6000 MB) are unmeasured and below small's measured peak, so they fit
-the example's budget but can exceed its `mem_limit`. Measure a model before you run it under a
-tight limit. Once you have measured a model on your hardware, correct its figure in a catalogue
-overlay (`MODELS_OVERLAY_DIR`, see
-[Models](models.md#adding-or-changing-models-the-overlay)) instead of raising the limits.
+The CPU figures are measured on an arm64 CPU (int8 CTranslate2, float32 torch); a Linux amd64
+image differs a little, so keep the margin and watch the container's peak memory once. The CUDA
+figures are estimates. Once you have measured a model on your hardware, correct its figures in a
+catalogue overlay (`MODELS_OVERLAY_DIR`, see
+[Models](models.md#adding-or-changing-models-the-overlay); restate `memory_mb` and `decode_mb`
+together) instead of raising the limits. How to measure:
+[Measuring a model's memory](../development/measuring-model-memory.md).
 
 ## GPU machine
 

@@ -93,14 +93,18 @@ services:
       MODELS_READ_ONLY: "true"
       # Threads of a pinned Whisper model: no more than the CPUs below (the default, 8,
       # oversubscribes them). Pinning more than gigaam-v4-ctc also needs a larger
-      # mem_limit: the catalogue's memory_mb of every pinned model together.
+      # mem_limit: the catalogue's memory_mb of every pinned model together, plus the
+      # largest decode_mb among them.
       WHISPER_THREADS: "2"
-      # Pinned models that do not fit this (MB, catalogue memory_mb) keep the worker not
-      # ready with a clear log line, instead of being killed at mem_limit.
-      REALTIME_MEMORY_BUDGET_MB: "2000"
+      # Torch threads (GigaAM): the CPUs below.
+      TORCH_NUM_THREADS: "2"
+      # Pinned models that do not fit this (MB: memory_mb of all of them plus the largest
+      # decode_mb) keep the worker not ready with a clear log line, instead of being
+      # killed at mem_limit. gigaam-v4-ctc: 1450 + 800.
+      REALTIME_MEMORY_BUDGET_MB: "2300"
     cpus: 2
-    mem_limit: 2g
-    memswap_limit: 2g
+    mem_limit: 3500m
+    memswap_limit: 3500m
     cpu_shares: 1024
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models:ro
@@ -137,19 +141,24 @@ services:
       COMPUTE_TYPE: int8
       MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
-      # Threads of Whisper: no more than the CPUs below (the default, 8, oversubscribes them).
+      # Threads of Whisper and of every torch model (GigaAM, the aligners, pyannote): no
+      # more than the CPUs below (the defaults follow the host's cores and oversubscribe them).
       WHISPER_THREADS: "2"
-      # Memory sizing. The model pool counts each model's catalogue memory_mb (CPU, int8)
-      # against this budget, and a model larger than the budget is not offered at all.
-      # One job uses its recogniser, Silero VAD (50) and, with word timings, the aligner
-      # of its language (wav2vec2-base-960h-en: 1000), plus pyannote-community-1 (1500)
-      # with speakers. These values are for whisper-small (7500, measured): 8600 MB holds
-      # it with the VAD and the English aligner, and mem_limit is the budget plus about
-      # 1.5 GB for the process itself (libraries, audio, buffers). On a smaller server run
-      # whisper-base (1500): WORKER_MEMORY_BUDGET_MB=2600 and mem_limit 4g. The CPU
-      # figures of whisper-medium and whisper-large-v3-turbo are unmeasured estimates
-      # below small's measured peak: measure them and correct them in a catalogue
-      # overlay before running them under this budget (MODELS.md has every figure).
+      TORCH_NUM_THREADS: "2"
+      # Chunks Whisper decodes at once. The default, 16, needs about 8 GB of working memory
+      # with whisper-small and gives a CPU no speed; 4 needs about 2 GB.
+      WHISPER_BATCH_SIZE: "4"
+      # Memory sizing. The model pool counts each loaded model's catalogue memory_mb (CPU)
+      # against this budget, and leaves room for the decode_mb of the running job's models
+      # (the largest one, not the sum); a model whose memory_mb plus decode_mb exceeds the
+      # budget is not offered at all. A job loads its recogniser (whisper-small: 1150,
+      # decode 8400 at a batch of 16, so 2100 at 4), Silero VAD (50, decode 520), with
+      # word timings the aligner of its language (wav2vec2-base-960h-en: 1150, decode 650)
+      # and with speakers pyannote-community-1 (150, decode 5200, the largest here).
+      # 8600 MB holds all of them (2500 loaded plus 5200 = 7700) with some room. mem_limit
+      # is the budget plus about 1.5 GB for the process (libraries, audio, buffers). On a
+      # smaller server run whisper-base: WORKER_MEMORY_BUDGET_MB=3200 and mem_limit 5g, or
+      # 7300 and 9g when jobs ask for speakers. MODELS.md has every figure.
       WORKER_MEMORY_BUDGET_MB: "8600"
     cpus: 2
     mem_limit: 10g

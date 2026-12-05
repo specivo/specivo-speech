@@ -127,12 +127,14 @@ def build(cfg: RealtimeSettings) -> PinnedModels:
     """The pinned models of ``cfg`` (not loaded yet). ``ValueError`` for an unknown model, one
     without the capability ``recognize``, or one whose adapter has no in-memory path."""
     from specivo_speech.engines.pool import Budget, ModelPool
+    from specivo_speech.engines.threads import apply_torch_threads
     from specivo_speech.realtime.recognizers import PooledRecognizer
     from specivo_speech.registry import catalogue
 
     ids = cfg.pinned_model_ids()
     entries = [model_entry(model_id) for model_id in ids]
     engine = load_engine_settings()
+    apply_torch_threads(engine.torch_num_threads)  # before any model loads
     budget = Budget(
         cfg.memory_budget_mb or None,
         cfg.gpu_memory_budget_mb or None,
@@ -145,6 +147,7 @@ def build(cfg: RealtimeSettings) -> PinnedModels:
         models_dir=engine.models_dir,
         budget=budget,
         warm=ids,
+        whisper_batch_size=1,  # a window at a time
     )
     services = [
         RecognizeService(

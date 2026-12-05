@@ -103,6 +103,7 @@ RUN python -m pip uninstall -y --no-input pip \
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     HOME=/home/app \
+    MPLCONFIGDIR=/tmp/matplotlib \
     BLOB_LOCAL_DIR=/data/blobs \
     MODELS_DIR=/models
 WORKDIR /home/app

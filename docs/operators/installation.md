@@ -15,7 +15,7 @@ deployment needs and how to get the software onto it. How to lay the processes o
 | Blob store | A directory shared by every process (one host), or an S3-compatible bucket |
 | GPU (optional) | An NVIDIA GPU with the NVIDIA container toolkit, for the `cuda` image |
 | Disk | The images (the `cpu` and `cuda` images carry torch and are several GB), the models you install (see [Models](models.md)), and room for uploads and transcripts |
-| Memory | Depends on the models: see the "Memory (estimate)" column of [`MODELS.md`](https://github.com/specivo/specivo-speech/blob/main/MODELS.md), or `memory_mb` in `GET /v1/capabilities`. whisper-small needs about 2 GB of GPU memory, or about 7.5 GB on a CPU; whisper-large-v3 about 10 GB |
+| Memory | Depends on the models: see the "Memory (loaded + decode)" column of [`MODELS.md`](https://github.com/specivo/specivo-speech/blob/main/MODELS.md), or `memory_mb` and `decode_mb` in `GET /v1/capabilities`. whisper-small needs about 2 GB of GPU memory (an estimate), or on a CPU about 1.2 GB loaded plus up to 8.4 GB to decode (2.1 GB with `WHISPER_BATCH_SIZE=4`); whisper-large-v3 about 2.9 GB loaded plus up to 10.2 GB to decode |
 
 ### Kernel
 

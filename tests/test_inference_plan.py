@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import soundfile
 
+from specivo_speech.engines import pool as pool_mod
 from specivo_speech.pipeline import planner
 from specivo_speech.pipeline.assemble import assemble
 from specivo_speech.pipeline.runner import Runner
@@ -254,11 +255,15 @@ def test_through_the_pool_the_aligner_loads_before_its_stage_is_timed(audio: Aud
 
 def test_through_a_pool_that_fits_one_model_the_stages_take_turns(audio: AudioRef, tmp_path: Path) -> None:
     events: list[str] = []
-    pool = _real_pool(events, budget_mb=7600)  # whisper-small (7500 on cpu) + the vad, nothing more
+    cat = catalogue.cached()
+    # whisper-small and the vad loaded, with the room its decode needs, nothing more.
+    budget = sum(pool_mod.need_mb(cat.require(m), "cpu") for m in ("whisper-small", "silero-vad-v6"))
+    budget += pool_mod.decode_mb(cat.require("whisper-small"), "cpu")
+    pool = _real_pool(events, budget_mb=budget)
     result = _run(plan(_plan(language="en"), pool, audio), audio, tmp_path)
     assert _statuses(result)["alignment"] == ("ok", None)
     assert events[:2] == ["load silero-vad-v6", "load whisper-small"]
     assert "unload faster-whisper" in events[2:-1] and events[-1] == "load wav2vec2-base-960h-en", (
         "the recogniser makes room for the aligner after recognition"
     )
-    assert pool.used_mb() <= 7600
+    assert pool.used_mb() <= budget
