@@ -16,7 +16,7 @@ from specivo_speech.api.tenant_slots import TenantSlots
 from specivo_speech.api.upload_limits import MULTIPART_OVERHEAD, busy
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, not_found
 from specivo_speech.api.v1.idempotency import PENDING_HASH, IdempotentCreate, Superseded, in_progress, judge
-from specivo_speech.api.v1.render import file_resource, job_resource
+from specivo_speech.api.v1.render import file_resource, job_resource, transcript_ids
 from specivo_speech.api.v1.schemas.files import FileResource
 from specivo_speech.api.v1.schemas.jobs import JobResource
 from specivo_speech.api.v1.services.forms import FormReader
@@ -26,7 +26,7 @@ from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin, commit_outcome_unknown
-from specivo_speech.store.repos import files, jobs
+from specivo_speech.store.repos import files, jobs, transcripts
 from specivo_speech.store.repos.idempotency import IdempotencyRow
 
 log = logging.getLogger("api.creates")
@@ -101,9 +101,10 @@ async def replay(tenant: TenantContext, row: IdempotencyRow) -> Answer:
                 raise not_found("file")
             return Answer(row.response_status, file_resource(file), file_location(file.id), replayed=True)
         job = await conn.run_sync(jobs.get, tenant, row.resource_id)
-    if job is None:
-        raise not_found("job")
-    return Answer(row.response_status, job_resource(job), job_location(job.id), replayed=True)
+        if job is None:
+            raise not_found("job")
+        expiries = await conn.run_sync(transcripts.expiries, tenant, transcript_ids([job]))
+    return Answer(row.response_status, job_resource(job, expiries), job_location(job.id), replayed=True)
 
 
 # -- multipart uploads ----------------------------------------------------------------

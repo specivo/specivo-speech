@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 from specivo_speech.core.ids import id_time
@@ -54,14 +56,21 @@ def _envelope(event_type: str, event_id: uuid.UUID, data: dict[str, Any]) -> str
     return json.dumps(body, separators=(",", ":"), ensure_ascii=False)
 
 
-def job_body(event_type: str, event_id: uuid.UUID, job_id: uuid.UUID, job: JobRow | None) -> str:
-    """The body of a job event; ``job`` None: the job is gone, only its id and status."""
+def job_body(
+    event_type: str,
+    event_id: uuid.UUID,
+    job_id: uuid.UUID,
+    job: JobRow | None,
+    transcript_expiries: Mapping[uuid.UUID, datetime] | None = None,
+) -> str:
+    """The body of a job event; ``job`` None: the job is gone, only its id and status.
+    ``transcript_expiries`` as for ``api.v1.render.job_resource``."""
     if job is None:
         rendered: dict[str, Any] = {"id": str(job_id), "status": _STATUS_OF.get(event_type)}
     else:
         from specivo_speech.api.v1.render import job_resource
 
-        rendered = job_resource(job).model_dump(mode="json")
+        rendered = job_resource(job, transcript_expiries).model_dump(mode="json")
     return _envelope(event_type, event_id, {"job": rendered})
 
 

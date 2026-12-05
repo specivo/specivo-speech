@@ -44,7 +44,7 @@ from specivo_speech.core.release import release_version
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import audit, jobs, outbox, webhook_deliveries, webhook_endpoints
+from specivo_speech.store.repos import audit, jobs, outbox, transcripts, webhook_deliveries, webhook_endpoints
 from specivo_speech.store.repos.outbox import PendingEvent
 from specivo_speech.store.repos.webhook_deliveries import Claimed, ClaimLimits, NewDelivery, Outcome
 from specivo_speech.store.rows import JobRow, OutboxEventRow, WebhookEndpointRow
@@ -118,9 +118,12 @@ def _job_of(conn: Connection, tenant: TenantContext, event: OutboxEventRow) -> J
     return jobs.get(conn, tenant, event.subject_id)
 
 
-def _body(event: OutboxEventRow, job: JobRow | None) -> str:
+def _body(conn: Connection, tenant: TenantContext, event: OutboxEventRow, job: JobRow | None) -> str:
     if event.type in events.JOB_STATUS_EVENTS and event.subject_id is not None:
-        return events.job_body(event.type, event.id, event.subject_id, job)
+        from specivo_speech.api.v1.render import transcript_ids  # as events.job_body: rendered as the API does
+
+        expiries = transcripts.expiries(conn, tenant, transcript_ids([job])) if job is not None else {}
+        return events.job_body(event.type, event.id, event.subject_id, job, expiries)
     return events.data_body(event.type, event.id, event.payload)
 
 
@@ -139,7 +142,7 @@ def _fan_out_one(found: PendingEvent) -> int:
             named = event.endpoint_id or (job.webhook_endpoint_id if job is not None else None)
             endpoints = webhook_endpoints.targets(conn, tenant, event.type, id_time(event.id), named)
         if endpoints:
-            body = _body(event, job)
+            body = _body(conn, tenant, event, job)
             for endpoint in endpoints:
                 webhook_deliveries.add(
                     conn, tenant, NewDelivery(endpoint.id, event.id, event.type, event.subject_id, body)
