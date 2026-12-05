@@ -4,17 +4,21 @@
     python scripts/third_party.py notices          # write THIRD-PARTY-NOTICES.md
     python scripts/third_party.py notices --check  # exit 1 when the file is not current
 
-Both read only ``uv.lock`` and ``scripts/licences.toml`` (the recorded SPDX expression of every
-locked package, the allowlist and its named exceptions), so the result is the same on every
-machine. ``check`` fails when:
+Both read ``uv.lock`` and ``scripts/licences.toml`` (the recorded SPDX expression of every locked
+package, the allowlist and its named exceptions). The notices and every finding below but the last
+depend on nothing else, so they are the same on every machine; the last one compares the
+installed packages, so it covers only what the environment installed (in CI, the Linux set of the
+lint job). ``check`` fails when:
 
 - a package in ``uv.lock`` has no licence recorded, or a recorded package is no longer locked;
 - a recorded expression does not parse, or is not allowed: every licence joined by ``AND`` must
   be on the allowlist, and one side of each ``OR``;
+- ``scripts/licences.toml`` names one package twice (names compare as PEP 503 normalises them);
 - a package outside the allowlist is not named by an exception with exactly its expression, or
   an exception names a package that is not locked;
 - an installed distribution at the locked version declares a ``License-Expression`` in its
-  metadata that the recorded expression does not start with (a licence changed on an upgrade).
+  metadata that differs from the recorded expression, other than by licences the recorded one adds
+  with ``AND`` (a licence changed on an upgrade).
 
 Needs ``packaging`` (installed with the dev tools) to evaluate uv.lock's markers.
 """
@@ -35,9 +39,6 @@ from packaging.markers import Marker
 ROOT = Path(__file__).resolve().parents[1]
 NOTICES = "THIRD-PARTY-NOTICES.md"
 POLICY = "scripts/licences.toml"
-
-# Extras that only the development environment installs: their packages ship in no image.
-DEV_EXTRAS = frozenset({"dev"})
 
 _TOKEN = re.compile(r"\(|\)|[A-Za-z0-9.+:-]+")
 
@@ -149,18 +150,24 @@ class Policy:
     def allowed_ids(self) -> frozenset[str]:
         return frozenset(i for ids in self.families.values() for i in ids)
 
+    duplicates: tuple[str, ...] = ()
+
     def exception_for(self, name: str) -> Exception_ | None:
         return next((e for e in self.exceptions if name in e.packages), None)
 
 
+def _exception(item: dict) -> Exception_:
+    packages = tuple(normalise(name) for name in item["packages"])
+    return Exception_(packages, item["licence"], " ".join(item["reason"].split()))
+
+
 def load_policy(root: Path) -> Policy:
     data = tomllib.loads((root / POLICY).read_text())
-    exceptions = tuple(
-        Exception_(tuple(e["packages"]), e["licence"], " ".join(e["reason"].split())) for e in data.get("exception", [])
-    )
+    names = [normalise(k) for k in data["packages"]]
     return Policy(
         families=data["allow"],
-        exceptions=exceptions,
+        exceptions=tuple(_exception(e) for e in data.get("exception", [])),
+        duplicates=tuple(sorted({n for n in names if names.count(n) > 1})),
         packages={normalise(k): v for k, v in data["packages"].items()},
         bundled={normalise(k): " ".join(v.split()) for k, v in data.get("bundled", {}).items()},
         system=tuple(data.get("system", [])),
@@ -180,11 +187,21 @@ class Locked:
 _Node = tuple[str, str, str | None]
 
 # The platforms the extras column considers: a dependency counts when its marker holds on any.
+# Every marker variable is given, so the host's own interpreter never fills one in.
+_PYTHON = {
+    "implementation_name": "cpython",
+    "implementation_version": "3.13.0",
+    "platform_python_implementation": "CPython",
+    "platform_release": "",
+    "platform_version": "",
+    "python_version": "3.13",
+    "python_full_version": "3.13.0",
+}
 _PLATFORMS = (
-    {"sys_platform": "linux", "platform_system": "Linux", "platform_machine": "x86_64"},
-    {"sys_platform": "linux", "platform_system": "Linux", "platform_machine": "aarch64"},
-    {"sys_platform": "darwin", "platform_system": "Darwin", "platform_machine": "arm64"},
-    {"sys_platform": "win32", "platform_system": "Windows", "platform_machine": "AMD64"},
+    {"os_name": "posix", "sys_platform": "linux", "platform_system": "Linux", "platform_machine": "x86_64"},
+    {"os_name": "posix", "sys_platform": "linux", "platform_system": "Linux", "platform_machine": "aarch64"},
+    {"os_name": "posix", "sys_platform": "darwin", "platform_system": "Darwin", "platform_machine": "arm64"},
+    {"os_name": "nt", "sys_platform": "win32", "platform_system": "Windows", "platform_machine": "AMD64"},
 )
 
 
@@ -195,10 +212,7 @@ def _applies(marker: str | None, extra: str) -> bool:
     if not marker:
         return True
     parsed = Marker(marker)
-    return any(
-        parsed.evaluate({**platform, "python_version": "3.13", "python_full_version": "3.13.0", "extra": extra})
-        for platform in _PLATFORMS
-    )
+    return any(parsed.evaluate({**_PYTHON, **platform, "extra": extra}) for platform in _PLATFORMS)
 
 
 @dataclass
@@ -294,6 +308,16 @@ def _declared(dist: importlib.metadata.Distribution) -> str | None:
     return dist.metadata.get("License-Expression")
 
 
+def _declared_part(declared: str, recorded: str) -> bool:
+    """Whether the recorded expression is the declared one, or the declared one AND more
+    (licences of bundled native code the metadata leaves out). Compared as parsed trees."""
+    try:
+        want, have = parse(declared), parse(recorded)
+    except ExpressionError:
+        return declared == recorded
+    return have == want or (have[0] == "and" and have[1][0] == want)
+
+
 def metadata_findings(policy: Policy, locked: Locked, dists: Iterable[importlib.metadata.Distribution]) -> list[str]:
     """Installed distributions at a locked version whose declared SPDX expression differs."""
     found = []
@@ -303,14 +327,15 @@ def metadata_findings(policy: Policy, locked: Locked, dists: Iterable[importlib.
         recorded = policy.packages.get(name)
         if not declared or recorded is None or dist.version not in locked.versions.get(name, []):
             continue
-        if recorded != declared and not recorded.startswith(f"{declared} AND "):
+        if not _declared_part(declared, recorded):
             found.append(f"{name} {dist.version}: its metadata declares {declared}, {POLICY} records {recorded}")
     return found
 
 
 def check(root: Path, dists: Iterable[importlib.metadata.Distribution] | None = None) -> list[str]:
     policy, locked = load_policy(root), load_lock(root)
-    found = _coverage_findings(policy, locked)
+    found = [f"{name}: recorded twice in {POLICY}" for name in policy.duplicates]
+    found += _coverage_findings(policy, locked)
     for name in sorted(set(locked.versions) & set(policy.packages)):
         problem = _licence_finding(name, policy.packages[name], policy)
         if problem:
@@ -411,7 +436,7 @@ def _run_check(root: Path) -> int:
     if found:
         print(f"{len(found)} licence finding(s); see docs/development/licences.md", file=sys.stderr)
         return 1
-    print(f"licences: {len(load_policy(root).packages)} locked packages, all allowed or named exceptions")
+    print(f"licences: {len(load_lock(root).versions)} locked packages, all allowed or named exceptions")
     return 0
 
 

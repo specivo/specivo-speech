@@ -17,16 +17,18 @@ make licence-check          # the check and "THIRD-PARTY-NOTICES.md is current";
 make third-party-notices    # rewrite THIRD-PARTY-NOTICES.md
 ```
 
-`scripts/third_party.py check` reads only `uv.lock` and `scripts/licences.toml` (and the
-licence the installed packages declare, see below), so it gives the same answer on every
-machine and needs no network. It fails when:
+`scripts/third_party.py check` reads `uv.lock` and `scripts/licences.toml`, and needs no
+network. Everything it checks from those two files, and the generated notices, is the same on
+every machine. The last check below compares the packages the environment installed, so it covers
+only those: the CI lint job's Linux set is the reference. It fails when:
 
 - a package in `uv.lock` has no licence recorded, or a recorded package is no longer locked;
 - a licence is not allowed (below) and no exception names the package with exactly that
   expression;
-- an exception names a package that is not locked;
+- an exception names a package that is not locked, or a package is recorded twice;
 - an installed package at the locked version declares a `License-Expression` in its metadata
-  that the recorded expression does not start with: its licence changed on an upgrade.
+  other than the recorded one (the recorded one may add licences of bundled native code with
+  `AND`): its licence changed on an upgrade.
 
 The CI lint job runs the same two commands, so a pull request that adds a dependency without a
 reviewed licence, or forgets to regenerate the notices, fails.
@@ -57,12 +59,13 @@ until someone reviews it again.
 | Packages | Licence | Why it is acceptable |
 |---|---|---|
 | `psycopg`, `psycopg-binary` | `LGPL-3.0-only` | The PostgreSQL driver, used unmodified as a separate package |
-| `av` (PyAV) | `BSD-3-Clause AND LGPL-3.0-or-later AND GPL-2.0-or-later` | A dependency of faster-whisper; its wheels bundle FFmpeg libraries (LGPL) and libx264 and libx265 (GPL), used unmodified |
+| `av` (PyAV) | `BSD-3-Clause AND LGPL-3.0-or-later AND GPL-2.0-or-later` | A dependency of faster-whisper; its wheels bundle FFmpeg libraries (LGPL, used unmodified) and libx264 and libx265 (GPL). The images distribute the GPL libraries in binary form, so `NOTICE` points to their source. Kept in 0.3.0, whose images already carry a GPL ffmpeg; to be reviewed with the LGPL-only media build |
 | `soundfile` | `BSD-3-Clause AND LGPL-2.1-or-later` | Its wheels bundle libsndfile (LGPL), used unmodified |
 | the `nvidia-*` CUDA packages | `LicenseRef-NVIDIA-Proprietary` | CUDA libraries of torch's CUDA wheels, only in the `daemon` extra (the `cuda` image), redistributable under NVIDIA's terms |
 
 LGPL packages are acceptable only for unmodified use: we do not patch them or link them
-statically, so a user can replace them.
+statically, so a user can replace them. A GPL component (PyAV's x264 and x265) is not covered by
+that argument: it is accepted only by an explicit decision, with its source offer in `NOTICE`.
 
 ## Adding or upgrading a dependency
 

@@ -280,3 +280,28 @@ def test_notices_check_fails_until_the_file_is_written(repo: Path, capsys: pytes
 def test_the_repository_passes_and_its_notices_are_current() -> None:
     assert tp.check(ROOT) == []
     assert (ROOT / tp.NOTICES).read_text() == tp.render(ROOT)
+
+
+def test_a_package_recorded_twice_fails(repo: Path) -> None:
+    _policy(repo, 'alpha = "MIT"\n', 'alpha = "MIT"\nAlpha = "MIT"\n')
+    assert tp.check(repo, dists=[]) == [f"alpha: recorded twice in {tp.POLICY}"]
+
+
+def test_an_exception_matches_a_package_name_however_it_is_spelled(repo: Path) -> None:
+    _policy(repo, 'packages = ["driver"]', 'packages = ["Driver"]')
+    assert tp.check(repo, dists=[]) == []
+
+
+@pytest.mark.parametrize(
+    ("declared", "recorded", "ok"),
+    [
+        ("MIT", "MIT", True),
+        ("MIT", "MIT AND BSD-3-Clause", True),
+        ("MIT OR Apache-2.0", "(MIT OR Apache-2.0) AND BSD-3-Clause", True),
+        ("MIT OR Apache-2.0", "MIT OR Apache-2.0 AND BSD-3-Clause", False),  # reads MIT OR (Apache AND BSD)
+        ("MIT", "BSD-3-Clause AND MIT", False),
+        ("Apache-2.0", "MIT", False),
+    ],
+)
+def test_the_recorded_licence_may_only_add_to_the_declared_one(declared: str, recorded: str, ok: bool) -> None:
+    assert tp._declared_part(declared, recorded) is ok

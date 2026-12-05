@@ -26,5 +26,17 @@ corresponding source code is Debian's ffmpeg source package of the same version
 (https://sources.debian.org/src/ffmpeg/, or `apt-get source ffmpeg`). FFmpeg is a
 trademark of Fabrice Bellard, originator of the FFmpeg project.
 
+PyAV
+----
+
+The cpu and cuda images install PyAV (the Python package `av`), a dependency of
+faster-whisper. Its wheels bundle FFmpeg's libraries, built as LGPL-3.0-or-later, and
+codec libraries including libx264 and libx265, which are licensed under the GNU General
+Public License, version 2 or later. They are used unmodified. Their source code is
+available from the PyAV project (https://github.com/PyAV-Org/PyAV, the release of the
+installed version) and its FFmpeg build project (https://github.com/PyAV-Org/pyav-ffmpeg),
+which publishes the source archives of each build. THIRD-PARTY-NOTICES.md lists the
+bundled libraries.
+
 A deployment that builds its own image, or runs Specivo Speech outside a container, may
 install any ffmpeg build it chooses; its licence then follows that build.
