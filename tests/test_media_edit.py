@@ -486,3 +486,49 @@ def test_the_archive_of_a_sixteen_bit_source_stays_sixteen_bit(work: Path) -> No
         capture_output=True, text=True, check=True,
     )  # fmt: skip
     assert (done.preset, found.stdout.strip()) == ("archive", "16")
+
+
+# -- the source's timeline -----------------------------------------------------------------------
+
+
+def _onset_ms(path: Path) -> float:
+    """Where the first sound of ``path`` starts, in milliseconds of its decoded audio."""
+    pcm = subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-ac", "1", "-ar", "48000", "-f", "s16le", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    samples = np.frombuffer(pcm, dtype="<i2")
+    loud = np.flatnonzero(np.abs(samples) > 3000)
+    assert loud.size, "no sound decoded"
+    return float(loud[0]) * 1000 / 48000
+
+
+@pytest.mark.parametrize("fmt", ["m4a", "mp3", "ogg"])
+def test_encoder_priming_is_trimmed_so_ranges_land_where_the_sound_is(work: Path, fmt: str) -> None:
+    """AAC in MP4 (edit list), MP3 (LAME's gapless header) and Opus (pre-skip): ffmpeg drops
+    the codec's priming samples, so the decoded audio starts at the source's time 0 and a
+    range in milliseconds of the source is exactly where it sounds."""
+    source = _input(work, media_samples.click(work.parent / f"click.{fmt}", fmt))
+    kept = edit(source, work, _options({"start_ms": 2500, "end_ms": 2600}, output="archive"), POLICY)
+    assert abs(_onset_ms(kept.output.path) - media_samples.CLICK_MS) <= 2
+    silenced = edit(
+        source, work, _options({"start_ms": media_samples.CLICK_MS - 50, "end_ms": 1100}, output="archive"), POLICY
+    )
+    assert _peak_dbfs(silenced.output.path, media_samples.CLICK_MS - 50, 1100) <= edits.SILENCE_MAX_DBFS
+    assert _peak_dbfs(kept.output.path, media_samples.CLICK_MS - 50, 1100) > -6  # the burst was there
+
+
+def test_an_edit_and_the_recognition_audio_share_the_audio_streams_timeline(work: Path) -> None:
+    """A video whose audio starts 500 ms after its picture: the edit, like the recognition
+    audio a transcript is timed on, starts at the audio stream's first sample (no shift),
+    so ranges taken from a transcript land on the words they came from. A player shows that
+    moment 500 ms later (a follow-up moves both to the player's timeline)."""
+    from specivo_speech.media.prepare import prepare_recognition
+
+    source = _input(work, media_samples.click(work.parent / "delayed.mp4", "delayed"))
+    kept = edit(source, work, _options({"start_ms": 2500, "end_ms": 2600}, output="archive"), POLICY)
+    edited_at = _onset_ms(kept.output.path)
+    recognition_at = _onset_ms(prepare_recognition(source, work, POLICY).path)
+    assert abs(edited_at - recognition_at) <= 2
+    assert abs(edited_at - media_samples.CLICK_MS) <= 30  # the AAC priming without an edit list: about 21 ms

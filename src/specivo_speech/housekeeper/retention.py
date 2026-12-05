@@ -118,22 +118,8 @@ def _by_tenant(rows: Iterable[Any]) -> list[tuple[uuid.UUID, list[uuid.UUID]]]:
     return [(tenant_id, [r.id for r in group]) for tenant_id, group in groupby(ordered, key=lambda r: r.tenant_id)]
 
 
-def remove_blobs(store: BlobStore, tenant: TenantContext, keys: Sequence[str]) -> int:
-    """Remove a deletion's blobs; how many went. One left behind belongs to no live row,
-    so the blob sweep removes it later."""
-    blobs = store.for_tenant(tenant)
-    removed = 0
-    for key in keys:
-        try:
-            blobs.delete(key)
-            removed += 1
-        except Exception as exc:
-            log.warning("Could not remove a blob of tenant %s: %s", tenant.tenant_id, str(exc).strip()[:200])
-    return removed
-
-
 def _finish(store: BlobStore, tenant: TenantContext, deletion: deletions.Deletion, report: RetentionReport) -> None:
-    removed = remove_blobs(store, tenant, deletion.keys)
+    removed = store.for_tenant(tenant).remove(deletion.keys)
     report.blobs_removed += removed
     report.errors += len(deletion.keys) - removed
     if deletion.receipt_id is not None:

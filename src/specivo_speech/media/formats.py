@@ -136,3 +136,15 @@ def looks_like_playlist(head: bytes) -> bool:
 
 # The encode of an edit: the raw PCM the worker wrote itself (no container is parsed).
 PCM_INPUT = InputGuard(protocols=("file",), demuxers=("s16le", "s32le"), decoders=("pcm_s16le", "pcm_s32le"))
+
+# The check of an output the service wrote (added in 0.3.0): only the demuxer of the
+# muxer that wrote it and the decoder of its codec. The output was written from the
+# client's audio, so it is decoded under a list as narrow as its format.
+_OUTPUT_DEMUXERS = {"webm": ("matroska", "webm"), "ogg": ("ogg",), "mp4": ("mov", "mp4", "m4a"), "flac": ("flac",)}
+_OUTPUT_DECODERS = {"opus": ("opus", "libopus"), "aac": ("aac",), "flac": ("flac",)}
+
+
+def output_guard(muxer: str, codec: str) -> InputGuard:
+    """The input guard of a check of an output written by ``muxer`` in ``codec``
+    (``KeyError`` for a format the service does not write)."""
+    return InputGuard(protocols=("file",), demuxers=_OUTPUT_DEMUXERS[muxer], decoders=_OUTPUT_DECODERS[codec])

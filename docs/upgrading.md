@@ -90,6 +90,10 @@ The deployment files changed too (the compose examples, `.env.example` and the `
     a daemon run natively under systemd now finds its `MemoryMax=` for the model budget. Check
     the budgets with the start-up log line `Model memory budget`
     ([Memory sizing](operators/deployment-profiles.md#memory-sizing)).
+11. **Edits** need no step: `GET /v1/edits/{id}/time-map` and operations by transcript segment are
+    new ([Edits](integrators/edits.md#operations-by-transcript-segment)); no migration and no
+    setting. A media daemon still on 0.2.0 runs the new edit requests as before (it ignores the
+    stored `segments` record; the ranges are resolved by the API).
 
 ### The 0.1.0 realtime routes are removed
 

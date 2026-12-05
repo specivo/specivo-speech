@@ -50,11 +50,12 @@ from specivo_speech.core.conversions import (
     Preset,
     source_problems,
 )
-from specivo_speech.core.errors import MediaRefused, ScratchFull
+from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media import probe as media_probe
-from specivo_speech.media.formats import FILE_DECODE
+from specivo_speech.media.formats import FILE_DECODE, InputGuard, output_guard
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import AudioStream, MediaInfo
+from specivo_speech.media.room import require_room
 from specivo_speech.media.runner import (
     INPUT,
     LIMIT_REASONS,
@@ -87,8 +88,6 @@ ARCHIVE_MAX_RATE = 192_000
 ARCHIVE_DEFAULT_RATE = 48_000
 # Leeway for container overhead on top of the encoded size.
 _OUTPUT_SLACK_BYTES = 1024 * 1024
-# Free room the scratch directory keeps besides the outputs.
-_SCRATCH_SLACK_BYTES = 64 * 1024 * 1024
 _TOLERANCE_MS = 200
 _TOLERANCE_SHARE = 0.005
 # Over the longest duration by this much, the input was longer than it said.
@@ -123,6 +122,11 @@ class OutputFormat:
 
     def max_output_bytes(self, secs: float) -> int:
         return int(self.max_bytes_per_sec * secs * 1.1) + _OUTPUT_SLACK_BYTES
+
+    @property
+    def guard(self) -> InputGuard:
+        """What a check of the output may read: its own demuxer and decoder only."""
+        return output_guard(self.muxer, self.codec)
 
     def describe(self) -> dict[str, object]:
         """The format as the job's result shows it."""
@@ -236,28 +240,41 @@ def _filters(options: Options, target: Target) -> list[str]:
     return ["-af", ",".join(chain)]
 
 
+def stream_args(stream: int, longest_ms: int) -> list[Arg]:
+    """Read one audio stream of the input and nothing else (no video, subtitles, data,
+    metadata or chapters), at most ``longest_ms`` of it. Shared by conversions and edits."""
+    return [
+        "-i", INPUT, "-map", f"0:a:{int(stream)}", "-vn", "-sn", "-dn",
+        "-map_metadata", "-1", "-map_chapters", "-1", "-t", _secs(longest_ms),
+    ]  # fmt: skip
+
+
+def encoder_args(fmt: OutputFormat) -> list[Arg]:
+    """Encode to ``fmt`` and write it into the output slot. Shared by conversions and edits."""
+    args: list[Arg] = ["-ac", str(int(fmt.channels)), "-ar", str(int(fmt.sample_rate))]
+    if fmt.sample_fmt is not None:
+        args += ["-sample_fmt", fmt.sample_fmt]
+    args += ["-c:a", fmt.encoder]
+    if fmt.bitrate_kbps is not None:
+        args += ["-b:a", f"{int(fmt.bitrate_kbps)}k"]
+    return [*args, *fmt.encoder_options, *fmt.muxer_options, "-f", fmt.muxer, OUTPUT]
+
+
+# No encoder or library version in an output: it would tell a client which build decodes.
+BITEXACT: tuple[Arg, ...] = ("-fflags", "+bitexact", "-flags:a", "+bitexact")
+
+
 def template(options: Options, target: Target, max_secs: float, threads: int) -> list[Arg]:
     """The ffmpeg arguments of one output (the runner adds the input guard and flags).
     ``max_secs``: the most media it writes (the job's time budget with its tolerance)."""
-    fmt = target.format
     args: list[Arg] = ["-threads", str(int(threads)), "-filter_threads", "1"]
     if options.start_ms:
         args += ["-ss", _secs(options.start_ms)]
     longest_ms = round((max_secs + 1) * 1000)
     if options.end_ms is not None:
         longest_ms = min(longest_ms, options.end_ms - (options.start_ms or 0))
-    args += ["-i", INPUT, "-map", f"0:a:{int(options.stream)}", "-vn", "-sn", "-dn"]
-    args += ["-map_metadata", "-1", "-map_chapters", "-1", "-t", _secs(longest_ms)]
-    # No encoder or library version in the output: it would tell a client which build decodes.
-    args += ["-fflags", "+bitexact", "-flags:a", "+bitexact", "-threads", str(int(threads))]
-    args += _filters(options, target)
-    args += ["-ac", str(fmt.channels), "-ar", str(fmt.sample_rate)]
-    if fmt.sample_fmt is not None:
-        args += ["-sample_fmt", fmt.sample_fmt]
-    args += ["-c:a", fmt.encoder]
-    if fmt.bitrate_kbps is not None:
-        args += ["-b:a", f"{fmt.bitrate_kbps}k"]
-    return [*args, *fmt.encoder_options, *fmt.muxer_options, "-f", fmt.muxer, OUTPUT]
+    args += [*stream_args(options.stream, longest_ms), *BITEXACT, "-threads", str(int(threads))]
+    return [*args, *_filters(options, target), *encoder_args(target.format)]
 
 
 # -- what the output must hold --------------------------------------------------------
@@ -371,13 +388,9 @@ def written_secs(budget_secs: float) -> float:
 
 def _check_room(workdir: Path, outputs: list[Target], secs: float, max_output_bytes: int) -> None:
     """Room for every output and its checked copy (the tool's own file is removed
-    after the copy), at most the job's output allowance, plus slack; ``ScratchFull``
-    (retried later) otherwise."""
+    after the copy), at most the job's output allowance (``media.room``)."""
     planned = min(sum(t.format.max_output_bytes(written_secs(secs)) for t in outputs), max_output_bytes)
-    needed = planned * 2 + _SCRATCH_SLACK_BYTES
-    free = shutil.disk_usage(workdir).free
-    if free < needed:
-        raise ScratchFull(f"scratch has {free} bytes free, the conversion needs {needed}")
+    require_room(workdir, planned * 2, "the conversion")
 
 
 @dataclass
@@ -460,7 +473,7 @@ def _one(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Ou
         info = probe_output(copy, run.policy, run.stop)
     except MediaRefused as exc:
         raise _past_end(run, exc) from exc
-    decoded = decoded_ms(copy, run.policy, secs, run.stop)
+    decoded = decoded_ms(copy, run.policy, secs, run.stop, fmt.guard)
     if decoded <= 0:
         raise _past_end(run, MediaRefused("media_check_failed", "no audio decoded"))
     check_output(fmt, info, decoded, expect)

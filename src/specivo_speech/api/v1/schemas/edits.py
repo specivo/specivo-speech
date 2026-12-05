@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Annotated, Any
 
 from pydantic import Field
+from pydantic.json_schema import SkipJsonSchema
 
 from specivo_speech.api.v1.schemas.common import (
     ClientRef,
@@ -55,12 +57,38 @@ DELETE_SOURCE_TEXT = (
 )
 
 
+SEGMENTS_TEXT = (
+    "Instead of `start_ms` and `end_ms` (added in 0.3.0): segment ids (`segments[].id`) of the service's "
+    "transcript `transcript_id`, which must be a transcript of this file (its `source.timeline.file_id`). Each "
+    "segment's `start_ms` to `end_ms` becomes a range of this operation's action, taken when the edit is "
+    "submitted; `pad_ms` widens them like any range. 1 to 1000 ids; 1000 ranges at most in all."
+)
+
+
+def _no_default(schema: dict[str, Any]) -> None:
+    """An optional integer without a null in the document (it was required before 0.3.0)."""
+    schema.pop("default", None)
+
+
 class EditOperation(RequestModel):
-    """One range of the source, in milliseconds of the file given."""
+    """One range of the source, in milliseconds of the file given; or (since 0.3.0) segments
+    of a transcript of it."""
 
     action: Action = Field(default=Action.SILENCE, description=ACTION_TEXT)
-    start_ms: int = Field(ge=0, le=edits.MAX_MS - 1, description="Start, inclusive.")
-    end_ms: int = Field(ge=1, le=edits.MAX_MS, description="End, exclusive; after `start_ms`.")
+    start_ms: Annotated[int, Field(ge=0, le=edits.MAX_MS - 1)] | SkipJsonSchema[None] = Field(
+        default=None, description="Start, inclusive. Required without `segment_ids`.", json_schema_extra=_no_default
+    )
+    end_ms: Annotated[int, Field(ge=1, le=edits.MAX_MS)] | SkipJsonSchema[None] = Field(
+        default=None,
+        description="End, exclusive; after `start_ms`. Required without `segment_ids`.",
+        json_schema_extra=_no_default,
+    )
+    segment_ids: list[Annotated[int, Field(ge=0)]] | None = Field(
+        default=None, min_length=1, max_length=edits.MAX_OPERATIONS, description=SEGMENTS_TEXT
+    )
+    transcript_id: uuid.UUID | None = Field(
+        default=None, description="With `segment_ids`: the transcript they are of. Added in 0.3.0."
+    )
 
 
 class BeepOptions(RequestModel):
@@ -114,6 +142,14 @@ class EditRange(ResponseModel):
     end_ms: int
 
 
+class EditSegments(ResponseModel):
+    """An operation by transcript segment, as submitted. Added in 0.3.0."""
+
+    action: str = open_string(Action, ACTION_TEXT)
+    transcript_id: uuid.UUID
+    segment_ids: list[int]
+
+
 class EditBeep(ResponseModel):
     frequency_hz: int
     level_db: int
@@ -128,7 +164,13 @@ class EditOutputSettings(ResponseModel):
 class EditSettings(ResponseModel):
     """An edit as submitted: every default filled in. Added in 0.2.0."""
 
-    operations: list[EditRange] = Field(description="The ranges as given (see `result.applied` for what ran).")
+    operations: list[EditRange] = Field(
+        description="The ranges as given, then those of the segment operations, taken from their transcripts "
+        "at submission (see `result.applied` for what ran)."
+    )
+    segments: list[EditSegments] | None = Field(
+        default=None, description="The operations by transcript segment, when there were any. Added in 0.3.0."
+    )
     pad_ms: int
     fade_ms: int
     beep: EditBeep
@@ -186,4 +228,16 @@ class DeletionReceipt(ResponseModel):
         default=None,
         description="When the receipt itself is deleted (the deployment's `RETENTION_RECEIPT_DAYS` after "
         "`deleted_at`); null: kept until deleted. Added in 0.2.0.",
+    )
+
+
+class TimeMapQuery(RequestModel):
+    """`GET /v1/edits/{id}/time-map`. Added in 0.3.0."""
+
+    relative_to: uuid.UUID | None = Field(
+        default=None,
+        description="A file this edit's input was made from by earlier conversions and edits (the input itself "
+        "too): the map from that file's timeline onto this edit's output, composed from each step's map. "
+        "422 `invalid_params` when the service has no record of such a chain (an upload is where a chain "
+        "starts; a job record deleted by retention or `DELETE /v1/jobs/{id}` ends it).",
     )

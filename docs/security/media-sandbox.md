@@ -83,8 +83,9 @@ new directory that no call was granted, probed and checked again, and uploaded. 
 behind cannot change the output after it was checked.
 
 A conversion job's outputs (added in 0.2.0) are also decoded once from start to end before
-they count: one more ffmpeg run through the same runner, with the audio decoders and plain
-containers only, read access to that one copy, `-xerror`, and the decoded duration read from
+they count: one more ffmpeg run through the same runner, with only the demuxer of the output's
+container and the decoder of its codec (since 0.3.0; before, every whitelisted audio decoder and
+container), read access to that one copy, `-xerror`, and the decoded duration read from
 `-progress` on standard output (no file written). An output that does not decode, whose header
 claims more than it holds, or that does not hold what the request asked for fails the job with
 `media_check_failed` ([Conversions](../integrators/conversions.md#verification)).
@@ -104,11 +105,14 @@ output from raw PCM. That encode allows only the raw `s16le` and `s32le` demuxer
 matching PCM decoders, and the file protocol: whatever the client's file holds never reaches
 it. The PCM files are adopted without following links (`O_NOFOLLOW`, a regular file with one
 link, within the size cap) before the worker reads or writes them. The output is then decoded
-once more to PCM (`-xerror`) and measured: silence, beep and length
+once more to PCM (`-xerror`, under the same narrow list as a conversion's check: the output's
+own demuxer and decoder) and measured: silence, beep and length
 ([Edits](../integrators/edits.md#verification)). The decoded PCM of one edit is capped by
 `MEDIA_MAX_OUTPUT_BYTES` (a source whose decoded audio would be larger fails with
 `media_limit_exceeded`), and the scratch room for it, the output and its checked copy is
-checked before the first run.
+checked before the first run. The room checks of every media step are one check
+(`media/room.py`), not a reservation: a media daemon runs one job at a time on a scratch volume
+of its own.
 
 The processes that start tools are non-dumpable: a process of the same user cannot read their
 memory or environment through `/proc` or attach to them.

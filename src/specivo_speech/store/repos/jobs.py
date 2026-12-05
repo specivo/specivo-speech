@@ -280,6 +280,34 @@ def reads_file(
     return conn.execute(stmt.limit(1)).first() is not None
 
 
+# The most media jobs of one input a time map's chain looks through (``producer``).
+_MAX_PRODUCERS = 1000
+
+
+@tenant_scoped
+def producer(conn: Connection, tenant: TenantContext, output: uuid.UUID, input_file_id: uuid.UUID) -> JobRow | None:
+    """The succeeded conversion or edit of ``input_file_id`` that wrote the file
+    ``output`` (one of its ``result.output_file_ids``), or None. Added in 0.3.0 for a
+    time map's chain. Reads the input's jobs through ix_jobs_tenant_id_input_file_id and
+    picks in Python (no JSON operator: the store stays portable)."""
+    stmt = (
+        select(*COLUMNS)
+        .where(
+            jobs.c.tenant_id == tenant.tenant_id,
+            jobs.c.input_file_id == input_file_id,
+            jobs.c.type.in_(["conversion", "edit"]),
+            jobs.c.status == "succeeded",
+        )
+        .order_by(jobs.c.id.desc())
+        .limit(_MAX_PRODUCERS)
+    )
+    wanted = str(output)
+    for job in all_rows(conn, stmt, JobRow):
+        if wanted in ((job.result or {}).get("output_file_ids") or []):
+            return job
+    return None
+
+
 @tenant_scoped
 def cancel(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> tuple[str, JobRow] | None:
     """Cancel a job. Returns what happened and the job after it, or None when unknown:
