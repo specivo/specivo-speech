@@ -467,19 +467,23 @@ async def test_an_abandoned_recognition_writes_no_row_when_cancelled_or_closing(
     def usage_of(ms: int) -> usage.RecognizeUsage:
         return usage.RecognizeUsage(principal, "gigaam-v4-ctc", 1000, ms, "cpu", "rq-1")
 
+    rows = usage.AbandonedRows()
     loop = asyncio.get_running_loop()
     cancelled: asyncio.Future[int] = loop.create_future()
-    usage.record_when_done(cancelled, usage_of)
+    rows.record_when_done(cancelled, usage_of)
     cancelled.cancel()
     late: asyncio.Future[int] = loop.create_future()
-    usage.record_when_done(late, usage_of)
-    await usage.close()
-    try:
-        late.set_result(500)
-        await asyncio.sleep(0.1)
-        assert _usage_rows() == []
-    finally:
-        usage.reopen()
+    rows.record_when_done(late, usage_of)
+    await rows.close()
+    late.set_result(500)
+    await asyncio.sleep(0.1)
+    assert _usage_rows() == []
+
+    other = usage.AbandonedRows()  # another app in the same process is not affected
+    done: asyncio.Future[int] = loop.create_future()
+    other.record_when_done(done, usage_of)
+    done.set_result(500)
+    await _until(lambda: len(_usage_rows()) == 1, secs=5.0)
 
 
 async def test_a_call_refused_as_busy_writes_no_row(db, recognize_key):

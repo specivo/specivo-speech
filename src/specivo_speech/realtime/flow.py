@@ -182,7 +182,8 @@ async def _infer(
     except DeadlineExceeded as exc:
         clock.timings["wait"], clock.timings["inference"] = exc.wait_ms, exc.inference_ms
         if exc.finished is not None:
-            usage.record_when_done(exc.finished, usage_of)
+            rows: usage.AbandonedRows = clock.request.app.state.abandoned_rows
+            rows.record_when_done(exc.finished, usage_of)
         raise ApiError(
             504, ErrorCode.DEADLINE_EXCEEDED, f"No result within {clock.deadline_secs:g}s.", retryable=True
         ) from exc

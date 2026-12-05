@@ -73,7 +73,6 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        usage.reopen()
         owns_engine = await _start(app)
         interval = app.state.settings.keepwarm_secs
         # waits for the models to be ready, then keeps their memory in use
@@ -85,7 +84,7 @@ def create_app(
                 await keepwarm
             except asyncio.CancelledError:
                 pass
-        await usage.close()  # before the engine goes: no row starts a new one
+        await app.state.abandoned_rows.close()  # before the engine goes: no row starts a new one
         if owns_engine:
             await store_engine.dispose_async()
 
@@ -100,6 +99,7 @@ def create_app(
     app.state.settings = settings or get_realtime_settings()
     app.state.decode_slots = asyncio.Semaphore(flow.MAX_PARALLEL_DECODES)
     app.state.body_slots = asyncio.Semaphore(flow.MAX_PARALLEL_BODIES)
+    app.state.abandoned_rows = usage.AbandonedRows()
     http.install(app)
 
     app.add_api_route("/healthz", healthz, methods=["GET"], response_model=Liveness, **route(scope=None))
