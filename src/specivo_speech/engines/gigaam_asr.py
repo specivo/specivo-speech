@@ -45,11 +45,10 @@ SAMPLE_RATE = 16000
 MAX_CHUNK_MS = 25_000
 # A sentence that never meets a full stop is closed after this long.
 MAX_SENTENCE_SECS = 30.0
-# CPU defaults, measured on an Apple M-series Mac with a 5-minute excerpt
-# (2026-12-02): the package defaults (all cores, batch 16) took 60 s; 1-2 threads
-# with batch 4 took 6-7 s. More threads made it slower (contention). Both are
-# settings (TORCH_NUM_THREADS, GIGAAM_BATCH_SIZE) because another CPU may behave differently.
-DEFAULT_THREADS = 2
+# The CPU batch, measured on an Apple M-series Mac with a 5-minute excerpt (2026-12-02):
+# the package's batch of 16 was many times slower than 4. A setting (GIGAAM_BATCH_SIZE)
+# because another CPU may behave differently. Torch's threads are the process's
+# (TORCH_NUM_THREADS, applied when the worker starts); the adapter never changes them.
 DEFAULT_BATCH_SIZE = 4
 
 _SENTENCE_END_RE = re.compile(r"[.!?…]+[»\"”’)\]]*$")
@@ -118,10 +117,6 @@ def _load_backend(model: ModelEntry, device: str) -> GigaAMBackend:
 
     settings = load_engine_settings()
     root = checkpoint_dir(model, settings)
-    # TORCH_NUM_THREADS=0 (or less) leaves torch's own default.
-    threads = settings.torch_num_threads if settings.torch_num_threads is not None else DEFAULT_THREADS
-    if threads > 0:
-        torch.set_num_threads(threads)
     torch_device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
     with models_dir.loading(f"GigaAM model {model.id}", model.id, settings):
         loaded = gigaam.load_model(checkpoint_name(model), device=torch_device, download_root=root)

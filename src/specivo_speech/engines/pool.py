@@ -77,6 +77,11 @@ ESTIMATED_LOAD_MB_PER_SEC = 500.0
 # was measured at: its decode memory grows in step with the batch, so the pool scales it by
 # ``WHISPER_BATCH_SIZE`` over this.
 DECODE_BATCH_SIZE = 16
+# The GigaAM batch its catalogue ``decode_mb`` was measured at: the engine's default
+# (``gigaam_asr.DEFAULT_BATCH_SIZE``). Up to it the decode memory follows the recording's
+# length more than the batch (a batch of 1 needed as much as 4), so the figure stays; a
+# larger ``GIGAAM_BATCH_SIZE`` scales it in proportion (measured: 8 and 16 stay below that).
+GIGAAM_DECODE_BATCH_SIZE = 4
 # Memory domains: what a model's memory counts against.
 HOST, GPU = "host", "gpu"
 # The order ``loaded_ids`` lists kinds in (the recogniser first: the worker's main model).
@@ -145,13 +150,21 @@ def need_mb(entry: ModelEntry, device: str) -> int:
     return listed.memory_mb if listed is not None else entry.cost()
 
 
-def decode_mb(entry: ModelEntry, device: str, whisper_batch_size: int = DECODE_BATCH_SIZE) -> int:
+def decode_mb(
+    entry: ModelEntry,
+    device: str,
+    whisper_batch_size: int = DECODE_BATCH_SIZE,
+    gigaam_batch_size: int = GIGAAM_DECODE_BATCH_SIZE,
+) -> int:
     """The decode working memory for ``device`` (0: the catalogue states none). A Whisper
-    model's grows with the batch: the catalogue's figure is for ``DECODE_BATCH_SIZE`` chunks."""
+    model's grows with the batch: the catalogue's figure is for ``DECODE_BATCH_SIZE`` chunks.
+    GigaAM's is for ``GIGAAM_DECODE_BATCH_SIZE`` and grows only above it."""
     listed = entry.device(device.split(":", 1)[0])
     mb = (listed.decode_mb or 0) if listed is not None else 0
     if entry.adapter == "faster-whisper":
-        mb = -(-mb * whisper_batch_size // DECODE_BATCH_SIZE)
+        return -(-mb * whisper_batch_size // DECODE_BATCH_SIZE)
+    if entry.adapter == "gigaam" and gigaam_batch_size > GIGAAM_DECODE_BATCH_SIZE:
+        return -(-mb * gigaam_batch_size // GIGAAM_DECODE_BATCH_SIZE)
     return mb
 
 
@@ -237,6 +250,9 @@ class ModelPool:
     # Chunks a Whisper recogniser decodes at once (``WHISPER_BATCH_SIZE``; the realtime
     # worker decodes one window): its decode memory is counted in proportion.
     whisper_batch_size: int = DECODE_BATCH_SIZE
+    # GigaAM's batch (``GIGAAM_BATCH_SIZE``, else the engine's default): a larger one than
+    # the catalogue's figure was measured at counts more decode memory.
+    gigaam_batch_size: int = GIGAAM_DECODE_BATCH_SIZE
     adapters: Mapping[str, Callable[[], Any]] = field(default_factory=lambda: dict(ADAPTERS))
     clock: Callable[[], float] = time.monotonic
     gpu_probe: Callable[[str], int | None] = memory.gpu_memory_mb
@@ -462,7 +478,7 @@ class ModelPool:
         return room is None or need_mb(entry, device) + reserve <= room
 
     def _decode_of(self, entry: ModelEntry, device: str) -> int:
-        return decode_mb(entry, device, self.whisper_batch_size)
+        return decode_mb(entry, device, self.whisper_batch_size, self.gigaam_batch_size)
 
     def _decode_reserve(self, wanted: _Slot) -> int:
         """The decode working memory to leave free in ``wanted``'s domain: the largest

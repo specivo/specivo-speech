@@ -47,6 +47,7 @@ import psutil
 from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.engines import memory
 from specivo_speech.engines.pool import Budget, ModelPool
+from specivo_speech.engines.threads import apply_torch_threads
 from specivo_speech.pipeline.chunking import ChunkPolicy, plan_chunks
 from specivo_speech.registry import catalogue
 from specivo_speech.stages.types import (
@@ -188,6 +189,7 @@ def measure(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit("an aligner needs --text-file (the audio's transcript)")
     for module in LIBRARIES.get(entry.adapter, []):
         importlib.import_module(module)
+    apply_torch_threads(load_engine_settings().torch_num_threads)  # as the daemon does, before any load
     baseline = rss_mb()
     pool = ModelPool(
         device=args.device,
@@ -207,13 +209,16 @@ def measure(args: argparse.Namespace) -> dict[str, Any]:
             decode(pool, warm, args, Ctx(Path(warm_dir)))
     memory.trim_process_memory()  # a collection, and malloc_trim on Linux
     after_load = rss_mb()
+    engine = load_engine_settings()
     report: dict[str, Any] = {
         "model": args.model,
         "kind": entry.kind,
         "device": args.device,
         "compute_type": args.compute_type,
         "platform": sys.platform,
-        "whisper_batch_size": load_engine_settings().whisper_batch_size,
+        "whisper_batch_size": engine.whisper_batch_size,
+        "gigaam_batch_size": engine.gigaam_batch_size,
+        "torch_num_threads": engine.torch_num_threads,
         "baseline_mb": round(baseline),
         "after_load_mb": round(after_load - baseline),
         "load_secs": round(load_secs, 1),

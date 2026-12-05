@@ -30,7 +30,7 @@ models:
       streaming: none
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2000}
-      - {device: cpu, compute_types: [float32], memory_mb: 1450, decode_mb: 800, measured: true}
+      - {device: cpu, compute_types: [float32], memory_mb: 1450, decode_mb: 950, measured: true}
     # MIT: the publisher's GitHub repository, whose README names this CDN checkpoint
     # (v4_ctc), is MIT since 2024-12; its hub card for GigaAM-v4 (another file format)
     # also states MIT.
