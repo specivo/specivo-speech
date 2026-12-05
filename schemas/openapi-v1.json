@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Specivo Speech API",
-    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`). A short phrase is recognised synchronously\nby `POST /v1/recognize`, which the realtime worker serves.\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401), its networks (403 `address_not_allowed`), its limits (403 `forbidden`: this release\n  refuses a key that carries rate limits), the scope (403 `insufficient_scope`).\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention.\n",
+    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`). A conversion job (`POST /v1/conversions`, added in\n0.2.0) turns a file into checked audio for playback, recognition or the archive. A short\nphrase is recognised synchronously by `POST /v1/recognize`, which the realtime worker serves.\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401), its networks (403 `address_not_allowed`), its limits (403 `forbidden`: this release\n  refuses a key that carries rate limits), the scope (403 `insufficient_scope`).\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention.\n",
     "version": "0.1.0",
     "x-api-major": 1
   },
@@ -1476,6 +1476,264 @@
         }
       }
     },
+    "/v1/conversions": {
+      "post": {
+        "tags": [
+          "conversions"
+        ],
+        "summary": "Create a conversion job",
+        "description": "Convert one audio stream of an uploaded file (`file_id`) to a preset: `playback` (Opus in WebM or\nOgg), `playback-aac` (AAC-LC in M4A), `recognition` (FLAC 16 kHz mono) or `archive` (lossless FLAC),\nwith optional `channels`, `loudness`, `stream` and a clip (`start_ms`, `end_ms`). A media worker\nwrites the outputs and checks each one (format, decoded duration, expected duration) before the job\nsucceeds; `result.output_file_ids` names them (`role: converted`), `result.time_map` maps the source's\ntimeline onto them. `DELETE /v1/jobs/{id}` deletes the outputs, never the input. Answers 202 with the\njob and its `Location`.",
+        "operationId": "create_conversion_v1_conversions_post",
+        "security": [
+          {
+            "bearerAuth": [
+              "batch"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200,
+                  "pattern": "^[\\x21-\\x7e]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Makes a retry of this create safe for 24 hours. Same key, same operation and the same request: the first response's status with the resource as it is now (header `Idempotency-Replayed: true`; a file deleted since shows `deleted`, a deleted job answers 404). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`, before the body is read. Only a 2xx is remembered: after an error the key is free again. Printable ASCII, 1 to 200 characters; keys are per tenant and operation.",
+              "title": "Idempotency-Key"
+            },
+            "description": "Makes a retry of this create safe for 24 hours. Same key, same operation and the same request: the first response's status with the resource as it is now (header `Idempotency-Replayed: true`; a file deleted since shows `deleted`, a deleted job answers 404). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`, before the body is read. Only a 2xx is remembered: after an error the key is free again. Printable ASCII, 1 to 200 characters; keys are per tenant and operation."
+          },
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The job, `type: conversion`, `status: queued`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobResource"
+                }
+              }
+            },
+            "headers": {
+              "Location": {
+                "description": "The job: `/v1/jobs/{id}`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Idempotency-Replayed": {
+                "$ref": "#/components/headers/IdempotencyReplayed"
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request (`bad_request`): unparsable JSON or multipart, a bad cursor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "409": {
+            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `file_deleted`, `file_failed`, `file_not_ready`, `idempotency_key_in_progress`, `idempotency_key_reused`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "415": {
+            "description": "Content type not accepted by this route (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`, `priority_not_allowed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          }
+        },
+        "x-required-scope": "batch",
+        "x-idempotent-create": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConversionRequest"
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/jobs": {
       "get": {
         "tags": [
@@ -1921,7 +2179,7 @@
           "jobs"
         ],
         "summary": "Delete a job",
-        "description": "Delete the job, its events and its transcript. The input file is a resource of its own and\nstays. A queued or running job: 409 `job_active` (cancel it first).",
+        "description": "Delete the job, its events, its transcript and its output files (a conversion's\n`result.output_file_ids`: marked `deleted`, their content removed). The input file is a resource of\nits own and stays. A queued or running job: 409 `job_active` (cancel it first). An output that a\nqueued or running job reads: 409 `file_in_use` (added in 0.2.0).",
         "operationId": "delete_job_v1_jobs__job_id__delete",
         "security": [
           {
@@ -2003,7 +2261,7 @@
             }
           },
           "409": {
-            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `job_active`.",
+            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `file_in_use`, `job_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6046,6 +6304,111 @@
         "title": "Capabilities",
         "description": "What this deployment can run now: the models every running inference worker has\ninstalled (any of them may take a job). The planner routes only to these models."
       },
+      "ConversionRetention": {
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/SourceRetention",
+            "description": "`keep` (default): this job does not delete the file; the file's own expiry applies. `delete_on_success`: delete the input file's content as soon as this job succeeded (its row stays as `deleted`)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "ConversionRetention"
+      },
+      "ConversionSettings": {
+        "properties": {
+          "preset": {
+            "type": "string",
+            "title": "Preset",
+            "description": "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). `playback-aac`: AAC-LC, 64 kbit/s per channel, 44.1 kHz, mono, in M4A with the index at the front. `recognition`: FLAC, 16 kHz, mono, 16 bit (what the recognisers take). `archive`: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the source states none) and channels (at most 8). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "playback",
+              "playback-aac",
+              "recognition",
+              "archive"
+            ]
+          },
+          "container": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Container",
+            "description": "`playback`: the container; null for the other presets. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "webm",
+              "ogg"
+            ]
+          },
+          "channels": {
+            "type": "string",
+            "title": "Channels",
+            "description": "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the source's channels, at most 2 for the playback presets (more are mixed down to stereo) and 8 for the archive; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in channel order, for two-channel call recordings. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "mono",
+              "keep",
+              "split"
+            ]
+          },
+          "loudness": {
+            "type": "string",
+            "title": "Loudness",
+            "description": "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); the playback presets only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "none",
+              "speech"
+            ]
+          },
+          "stream": {
+            "type": "integer",
+            "title": "Stream"
+          },
+          "start_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Ms"
+          },
+          "end_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Ms"
+          },
+          "retention": {
+            "$ref": "#/components/schemas/ConversionRetention"
+          }
+        },
+        "type": "object",
+        "required": [
+          "preset",
+          "container",
+          "channels",
+          "loudness",
+          "stream",
+          "start_ms",
+          "end_ms",
+          "retention"
+        ],
+        "title": "ConversionSettings",
+        "description": "A conversion as it runs: every default filled in at submit. Added in 0.2.0."
+      },
       "DatabaseHealth": {
         "properties": {
           "status": {
@@ -6377,7 +6740,7 @@
           "role": {
             "type": "string",
             "title": "Role",
-            "description": "`source` (an upload); `recognition`: the audio the recognisers get, made from a source by the media worker (FLAC, 16 kHz, mono; deleted with its source); later `converted`, `edited`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`source` (an upload); `recognition`: the audio the recognisers get, made from a source by the media worker (FLAC, 16 kHz, mono; deleted with its source); `converted`: an output of a conversion job (added in 0.2.0; deleted with its job, not with its source); later `edited`. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "source",
               "recognition",
@@ -6563,6 +6926,9 @@
               "media_limit_exceeded",
               "media_check_failed",
               "media_failed",
+              "stream_not_found",
+              "clip_out_of_range",
+              "too_many_channels",
               "handover_limit",
               "invalid_request",
               "model_not_installed",
@@ -6592,6 +6958,7 @@
             "description": "The stage that failed, when known. Null for a failure outside a stage (a model that could not be loaded, storing the result). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "preparing",
+              "converting",
               "vad",
               "language_id",
               "recognition",
@@ -6648,7 +7015,8 @@
               "stage_started",
               "stage_retry",
               "stage_finished",
-              "stage_restored"
+              "stage_restored",
+              "converting"
             ]
           },
           "data": {
@@ -6733,6 +7101,91 @@
         "title": "JobList",
         "description": "A page of jobs."
       },
+      "JobOutput": {
+        "properties": {
+          "file_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "File Id"
+          },
+          "channel": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Channel",
+            "description": "With `channels: split`: the source channel it holds, from 0; else null."
+          },
+          "container": {
+            "type": "string",
+            "title": "Container",
+            "description": "The output's container. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "webm",
+              "ogg",
+              "m4a",
+              "flac"
+            ]
+          },
+          "codec": {
+            "type": "string",
+            "title": "Codec",
+            "description": "The output's codec, as a probe names it. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "opus",
+              "aac",
+              "flac"
+            ]
+          },
+          "sample_rate": {
+            "type": "integer",
+            "title": "Sample Rate"
+          },
+          "channels": {
+            "type": "integer",
+            "title": "Channels"
+          },
+          "bitrate_kbps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bitrate Kbps",
+            "description": "The target bit rate of a lossy codec."
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms",
+            "description": "Decoded from the output itself when it was checked."
+          }
+        },
+        "type": "object",
+        "required": [
+          "file_id",
+          "container",
+          "codec",
+          "sample_rate",
+          "channels",
+          "duration_ms"
+        ],
+        "title": "JobOutput",
+        "description": "One output file of a conversion and what it holds. Added in 0.2.0."
+      },
       "JobRequest": {
         "properties": {
           "transcription": {
@@ -6744,11 +7197,22 @@
                 "type": "null"
               }
             ]
+          },
+          "conversion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConversionSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Conversions. Added in 0.2.0."
           }
         },
         "type": "object",
         "title": "JobRequest",
-        "description": "The job's request, one member per job type (the member of the job's `type` is set).\nConversions and edits add `conversion` and `edit` beside it."
+        "description": "The job's request, one member per job type (the member of the job's `type` is set).\nEdits add `edit` beside them."
       },
       "JobResource": {
         "properties": {
@@ -6760,7 +7224,7 @@
           "type": {
             "type": "string",
             "title": "Type",
-            "description": "`transcription`; later `conversion`, `edit`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`transcription`, `conversion` (added in 0.2.0); later `edit`. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "transcription",
               "conversion",
@@ -6780,9 +7244,10 @@
               }
             ],
             "title": "Stage",
-            "description": "The stage running now: `preparing` in the media pool, then a pipeline stage. Null while the job is queued, between two stages, and after it ended (see `stages` for what ran). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "The stage running now: a transcription's `preparing` in the media pool, then a pipeline stage; a conversion's `converting` (added in 0.2.0). Null while the job is queued, between two stages, and after it ended (see `stages` for what ran). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "preparing",
+              "converting",
               "vad",
               "language_id",
               "recognition",
@@ -6982,6 +7447,48 @@
             ],
             "title": "Transcript Id",
             "description": "Transcriptions: the transcript."
+          },
+          "output_file_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output File Ids",
+            "description": "Conversions: the output files (`role: converted`), one, or one per channel in channel order with `channels: split`. Added in 0.2.0."
+          },
+          "outputs": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/JobOutput"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outputs",
+            "description": "Conversions: each output's format, in the order of `output_file_ids`. Added in 0.2.0."
+          },
+          "time_map": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TimeMap"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Conversions: the source's timeline on the outputs'. Added in 0.2.0."
           }
         },
         "type": "object",
@@ -8508,6 +9015,118 @@
         ],
         "title": "Stats"
       },
+      "TimeMap": {
+        "properties": {
+          "format": {
+            "type": "string",
+            "title": "Format",
+            "description": "The time map's format. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "speech-time-map"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          },
+          "job_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Job Id"
+          },
+          "source_file_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source File Id"
+          },
+          "source_duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Duration Ms",
+            "description": "Null when the source's duration is not known."
+          },
+          "output_duration_ms": {
+            "type": "integer",
+            "title": "Output Duration Ms"
+          },
+          "identity": {
+            "type": "boolean",
+            "title": "Identity",
+            "description": "True when no time moved: the output holds the whole source."
+          },
+          "spans": {
+            "items": {
+              "$ref": "#/components/schemas/TimeMapSpan"
+            },
+            "type": "array",
+            "title": "Spans"
+          }
+        },
+        "type": "object",
+        "required": [
+          "format",
+          "version",
+          "job_id",
+          "source_file_id",
+          "source_duration_ms",
+          "output_duration_ms",
+          "identity",
+          "spans"
+        ],
+        "title": "TimeMap",
+        "description": "Where a moment of the source is in the output (`format: speech-time-map`, version 1).\nSpans follow the source in order without gaps: a time `t` in a `keep` span maps to\n`out_start_ms + (t - src_start_ms)`, in a `cut` span to `out_start_ms`. Added in 0.2.0."
+      },
+      "TimeMapSpan": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "description": "`keep`: the span is in the output; `cut`: it is not. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "keep",
+              "cut"
+            ]
+          },
+          "src_start_ms": {
+            "type": "integer",
+            "title": "Src Start Ms"
+          },
+          "src_end_ms": {
+            "type": "integer",
+            "title": "Src End Ms"
+          },
+          "out_start_ms": {
+            "type": "integer",
+            "title": "Out Start Ms"
+          },
+          "out_end_ms": {
+            "type": "integer",
+            "title": "Out End Ms"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "src_start_ms",
+          "src_end_ms",
+          "out_start_ms",
+          "out_end_ms"
+        ],
+        "title": "TimeMapSpan"
+      },
       "Timeline": {
         "properties": {
           "file_id": {
@@ -9557,6 +10176,15 @@
         "title": "WorkerStatus",
         "description": "A live worker: heard from within the last 300 seconds and not stopped."
       },
+      "Channels": {
+        "enum": [
+          "mono",
+          "keep",
+          "split"
+        ],
+        "title": "Channels",
+        "type": "string"
+      },
       "CodeSwitching": {
         "enum": [
           "off",
@@ -9564,6 +10192,151 @@
         ],
         "title": "CodeSwitching",
         "type": "string"
+      },
+      "Container": {
+        "enum": [
+          "webm",
+          "ogg"
+        ],
+        "title": "Container",
+        "type": "string"
+      },
+      "ConversionRequest": {
+        "additionalProperties": false,
+        "description": "`application/json` body: the media is a file uploaded before (`POST /v1/files`).",
+        "properties": {
+          "preset": {
+            "$ref": "#/components/schemas/Preset",
+            "description": "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). `playback-aac`: AAC-LC, 64 kbit/s per channel, 44.1 kHz, mono, in M4A with the index at the front. `recognition`: FLAC, 16 kHz, mono, 16 bit (what the recognisers take). `archive`: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the source states none) and channels (at most 8)."
+          },
+          "container": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Container"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`playback` only: `webm` (default) or `ogg`; the codec is Opus either way."
+          },
+          "channels": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Channels"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the source's channels, at most 2 for the playback presets (more are mixed down to stereo) and 8 for the archive; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in channel order, for two-channel call recordings."
+          },
+          "loudness": {
+            "$ref": "#/components/schemas/Loudness",
+            "default": "none",
+            "description": "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); the playback presets only."
+          },
+          "stream": {
+            "default": 0,
+            "description": "Which audio stream, counting audio streams only, from 0 (see the file's `media.audio_streams`). A stream the file does not have: 422 when the file was probed before, else the job fails (`stream_not_found`).",
+            "maximum": 255,
+            "minimum": 0,
+            "title": "Stream",
+            "type": "integer"
+          },
+          "start_ms": {
+            "anyOf": [
+              {
+                "maximum": 604800000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A clip of the stream, in milliseconds of the source. `start_ms` from 0, `end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies.",
+            "title": "Start Ms"
+          },
+          "end_ms": {
+            "anyOf": [
+              {
+                "maximum": 604800000,
+                "minimum": 100,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A clip of the stream, in milliseconds of the source. `start_ms` from 0, `end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies.",
+            "title": "End Ms"
+          },
+          "priority": {
+            "default": 5,
+            "description": "0 to 9; higher runs first. Above the tenant's `max_priority`: 422 `priority_not_allowed`.",
+            "maximum": 9,
+            "minimum": 0,
+            "title": "Priority",
+            "type": "integer"
+          },
+          "retention": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Retention"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "client_ref": {
+            "anyOf": [
+              {
+                "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Ref"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON, no NUL characters), returned unchanged. Not searchable.",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Metadata"
+          },
+          "file_id": {
+            "description": "A `ready` file of the caller's tenant (else 404, or 409 `file_not_ready`).",
+            "format": "uuid",
+            "title": "File Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "preset",
+          "file_id"
+        ],
+        "title": "ConversionRequest",
+        "type": "object"
       },
       "Diarization": {
         "additionalProperties": false,
@@ -9642,6 +10415,14 @@
         "title": "FileUploadForm",
         "type": "object"
       },
+      "Loudness": {
+        "enum": [
+          "none",
+          "speech"
+        ],
+        "title": "Loudness",
+        "type": "string"
+      },
       "ModelPins": {
         "additionalProperties": false,
         "properties": {
@@ -9693,6 +10474,16 @@
         },
         "title": "ModelPins",
         "type": "object"
+      },
+      "Preset": {
+        "enum": [
+          "playback",
+          "playback-aac",
+          "recognition",
+          "archive"
+        ],
+        "title": "Preset",
+        "type": "string"
       },
       "Retention": {
         "additionalProperties": false,

@@ -26,6 +26,14 @@ class ToolKilled(RuntimeError):
     (``cause: tool_killed``), so a second kill in a row fails the job."""
 
 
+class InvalidJobRequest(PermanentFileError):
+    """The job's stored request cannot be run (written by another release, or edited)."""
+
+
+class ScratchFull(RuntimeError):
+    """Not enough room in the scratch directory for this file now (retried later)."""
+
+
 class HandOverLimit(PermanentFileError):
     """The job moved between worker pools too often (``core.pools.MAX_HANDOVERS``)."""
 
@@ -41,6 +49,10 @@ MEDIA_REFUSALS: dict[str, str] = {
     "file_too_large": "The file is larger than this deployment processes.",
     "media_limit_exceeded": "Reading the file took more time or resources than allowed.",
     "media_check_failed": "The converted audio did not pass its checks (the file may be truncated).",
+    # Added in 0.2.0 with conversions.
+    "stream_not_found": "The file has no audio stream with the requested index.",
+    "clip_out_of_range": "The requested clip starts after the end of the recording.",
+    "too_many_channels": "The audio stream has more channels than a split accepts.",
     # Not a refusal: the media stage failed (a tool killed twice, or no attempt left).
     "media_failed": "Preparing the media failed.",
 }

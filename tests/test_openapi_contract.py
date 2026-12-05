@@ -65,7 +65,7 @@ def test_every_response_carries_a_request_id_and_limits_carry_retry_after(doc):
 
 def test_creates_take_an_idempotency_key(doc):
     creates = {(m, p) for m, p, op in _operations(doc) if op.get("x-idempotent-create")}
-    assert creates == {("POST", "/v1/files"), ("POST", "/v1/transcriptions")}
+    assert creates == {("POST", "/v1/files"), ("POST", "/v1/transcriptions"), ("POST", "/v1/conversions")}
     for method, path, operation in _operations(doc):
         if (method, path) in creates:
             names = {p.get("name") for p in operation["parameters"]}

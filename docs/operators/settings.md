@@ -111,7 +111,11 @@ Keep the container's stop grace period above `WORKER_SHUTDOWN_GRACE_SECS` plus
 ## Media
 
 Read by daemons with the `media` pool. `MEDIA_SANDBOX` is also read by the realtime worker. See
-[The media sandbox](../security/media-sandbox.md).
+[The media sandbox](../security/media-sandbox.md). The same limits apply to the prepare stage of
+a transcription and to [conversion jobs](../integrators/conversions.md) (added in 0.2.0): each
+output of a conversion, and its decode check, gets the time and CPU limits of a conversion; its
+size is capped at the preset's largest size for the file's time budget, and all outputs of a job
+share `MEDIA_MAX_OUTPUT_BYTES` and twice one output's time.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -125,6 +129,7 @@ Read by daemons with the `media` pool. `MEDIA_SANDBOX` is also read by the realt
 | `MEDIA_TOOL_MEMORY_MB` | `1024` | Address space of one tool run (Linux). `0` leaves only the container's limit |
 | `MEDIA_THREADS` | `2` | ffmpeg threads per conversion |
 | `MEDIA_MIN_BITRATE_KBPS` | `16` | Lowest bit rate of a real recording. A conversion never gets more time than the file's size could hold at this rate |
+| `MEDIA_MAX_OUTPUT_BYTES` | `4294967296` (4 GiB) | Added in 0.2.0. All outputs of one conversion job together; more fails the job with `media_limit_exceeded`. A 6-hour stereo archive copy needs about 3 GB; raise it for long multi-channel archives |
 
 ## Models and engines
 

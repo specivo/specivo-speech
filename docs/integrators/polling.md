@@ -32,7 +32,8 @@ normal; keep polling. The set of statuses is closed for all of `/v1`.
 While it runs:
 
 - `stage` is `preparing` (the media worker probes and converts the upload), then `vad`,
-  `recognition`, `alignment`, `diarization`;
+  `recognition`, `alignment`, `diarization`; a [conversion](conversions.md) shows `converting`
+  (added in 0.2.0);
 - `progress` goes from 0 to 1, weighted by stage, with recognition the largest share;
 - `stages[]` lists each planned stage with its status, model, tries and duration;
 - `attempt` and `max_attempts` count the tries of the whole job.
@@ -80,7 +81,7 @@ creation time (`created_after`, `created_before`, with a time zone offset such a
 ## History
 
 `GET /v1/jobs/{id}/events` lists what happened to a job, oldest first: `created`, `claimed`,
-`preparing`, `prepared`, `handed_over`, `stage_started`, `stage_finished`, `stage_retry`,
+`preparing`, `prepared`, `converting` (added in 0.2.0), `handed_over`, `stage_started`, `stage_finished`, `stage_retry`,
 `stage_restored`, `retry_scheduled`, `handed_back`, `lease_lost`, `cancel_requested`,
 `cancelled`, `retried`, `succeeded`, `failed`. Events carry ids, codes and timings, never
 content.

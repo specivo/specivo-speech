@@ -44,7 +44,9 @@ On Linux each tool run is started by a small launcher that, before running the t
     - the tool may execute and read the system directories;
     - a probe may read its input file;
     - a conversion may read its input and write one output file that the worker created
-      beforehand;
+      beforehand; the M4A output of the `playback-aac` preset may also be read back by the tool
+      (the muxer moves its index to the front of the file it wrote: added in 0.2.0), and
+      nothing else;
     - a pipe run (realtime decoding) may touch no file;
     - nothing may be created, renamed, removed or listed anywhere;
     - with Landlock ABI 4 or later: no TCP bind or connect;
@@ -76,6 +78,19 @@ Only then is the output copied (no symbolic links, regular files only, with a si
 new directory that no call was granted, probed and checked again, and uploaded. A process left
 behind cannot change the output after it was checked.
 
+A conversion job's outputs (added in 0.2.0) are also decoded once from start to end before
+they count: one more ffmpeg run through the same runner, with the audio decoders and plain
+containers only, read access to that one copy, `-xerror`, and the decoded duration read from
+`-progress` on standard output (no file written). An output that does not decode, whose header
+claims more than it holds, or that does not hold what the request asked for fails the job with
+`media_check_failed` ([Conversions](../integrators/conversions.md#verification)).
+
+What a conversion request can change in a command is closed: the preset picks one of four fixed
+formats, and the options enter only as validated integers (the stream index, the channel of a
+`split` in the `pan` filter, the clip as `-ss` and `-t` with three decimals) or as one of two
+fixed filter strings (`loudness`). No request string reaches a codec, a muxer, a filter graph or
+an option name.
+
 The processes that start tools are non-dumpable: a process of the same user cannot read their
 memory or environment through `/proc` or attach to them.
 
@@ -92,10 +107,27 @@ header: FLAC, 16-bit PCM, 16 kHz, mono. Anything else fails the job with `unsupp
 | A limit was hit | `media_limit_exceeded` |
 | Not a whitelisted container or codec | `format_not_allowed` |
 | No audio stream, too many streams, too long, too large | `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` |
+| A conversion's stream, clip or split the file does not have (added in 0.2.0) | `stream_not_found`, `clip_out_of_range`, `too_many_channels` |
+| An output that fails its checks | `media_check_failed` |
 | Killed from outside (SIGKILL) | Retried once |
 
 The time budget of a conversion never exceeds what the file's size can hold at
 `MEDIA_MIN_BITRATE_KBPS`, so a small file cannot claim hours of CPU.
+
+Added in 0.2.0 for conversion jobs:
+
+- **An output holds at most the time budget**, plus its tolerance and a second (`-t` and the
+  output size limit are both set from it, not from `MEDIA_MAX_DURATION_SECS`). A header that
+  understates the length cannot make ffmpeg write hours; the output then fails its check
+  against the header (`media_check_failed`).
+- **The outputs of one job share one allowance:** `MEDIA_MAX_OUTPUT_BYTES` (4 GiB) of output
+  in all, and twice one output's wall time. Each output's limits are capped by what is left,
+  so `split` into 8 channels cannot multiply them. A job past it fails with
+  `media_limit_exceeded`. The scratch room is checked for the input before it is copied, and
+  for the planned outputs (at most the allowance, twice: the tool's file and its checked copy)
+  before any tool runs.
+- **Outputs name no library version** (`-fflags +bitexact -flags:a +bitexact`), and
+  filters run on one thread.
 
 | Setting | Default |
 |---|---|
@@ -106,6 +138,7 @@ The time budget of a conversion never exceeds what the file's size can hold at
 | `MEDIA_TOOL_TIMEOUT_SECS`, `MEDIA_TOOL_TIMEOUT_FACTOR` | 60 s plus 0.5 × the duration |
 | `MEDIA_TOOL_MEMORY_MB` | 1024 |
 | `MEDIA_THREADS` | 2 |
+| `MEDIA_MAX_OUTPUT_BYTES` (added in 0.2.0) | 4 GiB, all outputs of one conversion job |
 
 ## The container
 

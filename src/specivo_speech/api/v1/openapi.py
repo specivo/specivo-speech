@@ -23,7 +23,17 @@ from fastapi.openapi.utils import get_openapi
 from pydantic.json_schema import models_json_schema
 
 from specivo_speech.api.v1.errors import RETRY_AFTER_STATUSES, ErrorBody
-from specivo_speech.api.v1.routers import files, jobs, recognize, service, transcriptions, transcripts, webhooks
+from specivo_speech.api.v1.routers import (
+    conversions,
+    files,
+    jobs,
+    recognize,
+    service,
+    transcriptions,
+    transcripts,
+    webhooks,
+)
+from specivo_speech.api.v1.schemas.conversions import ConversionRequest
 from specivo_speech.api.v1.schemas.files import FileUploadForm
 from specivo_speech.api.v1.schemas.transcriptions import TranscriptionForm, TranscriptionOptions, TranscriptionRequest
 from specivo_speech.core.checked_in import write_or_check
@@ -36,8 +46,9 @@ SCHEME = "bearerAuth"
 DESCRIPTION = """\
 Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job
 (`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the
-transcript (`GET /v1/jobs/{id}/transcript`). A short phrase is recognised synchronously
-by `POST /v1/recognize`, which the realtime worker serves.
+transcript (`GET /v1/jobs/{id}/transcript`). A conversion job (`POST /v1/conversions`, added in
+0.2.0) turns a file into checked audio for playback, recognition or the archive. A short
+phrase is recognised synchronously by `POST /v1/recognize`, which the realtime worker serves.
 
 - **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that
   tenant's resources; another tenant's id answers 404 like an unknown one. Each operation
@@ -72,6 +83,7 @@ by `POST /v1/recognize`, which the realtime worker serves.
 ROUTERS: tuple[APIRouter, ...] = (
     files.router,
     transcriptions.router,
+    conversions.router,
     jobs.router,
     transcripts.router,
     service.router,
@@ -79,7 +91,7 @@ ROUTERS: tuple[APIRouter, ...] = (
     webhooks.deliveries,
 )
 
-EXTRA_MODELS = (FileUploadForm, TranscriptionOptions, TranscriptionRequest, TranscriptionForm)
+EXTRA_MODELS = (FileUploadForm, TranscriptionOptions, TranscriptionRequest, TranscriptionForm, ConversionRequest)
 
 
 _REF = "#/components/schemas/{model}"

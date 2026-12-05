@@ -703,6 +703,8 @@ class MediaSettings(SandboxSettings):
     # The lowest bit rate a real recording has (kbit/s): bounds the time given to a
     # file whose duration is unknown or only estimated (its size at this rate).
     media_min_bitrate_kbps: int = Field(default=16, ge=1, le=1024, alias="MEDIA_MIN_BITRATE_KBPS")
+    # All outputs of one conversion job together, in bytes (added in 0.2.0).
+    media_max_output_bytes: int = Field(default=4 * 1024 * 1024 * 1024, ge=1024 * 1024, alias="MEDIA_MAX_OUTPUT_BYTES")
 
 
 class DaemonSettings(
