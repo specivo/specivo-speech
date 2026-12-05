@@ -6,7 +6,7 @@ all running as the non-root user with uid 10005:
 | Target | Carries | Used for |
 |---|---|---|
 | `api` | The server, ffmpeg and the S3 client, no ML libraries | The API and the media worker |
-| `cpu` | The server, ffmpeg and GigaAM; with `--build-arg CPU_ENGINE_EXTRA=daemon-cpu` also Whisper, the aligners and pyannote | The realtime worker, CPU inference daemons, `models install` |
+| `cpu` | The server, ffmpeg and every CPU engine (Whisper, GigaAM, the aligners, pyannote, Silero VAD). With `--build-arg CPU_ENGINE_EXTRA=gigaam`, GigaAM alone: realtime only, no batch job | Any process: the realtime worker, CPU inference daemons, `models install` |
 | `cuda` | ffmpeg and the batch engines with CUDA torch (Whisper, aligners, pyannote); no GigaAM, no HTTP server | GPU inference daemons, `models install` |
 
 No image carries model weights. Models live in one host directory, mounted at `/models`
@@ -20,9 +20,9 @@ shows how the processes are placed.
 
 ## Local development
 
-`deploy/local/compose.yml`, started by `make dev-up`: PostgreSQL, the API, and on request the
-realtime worker (`--profile realtime`) and an inference daemon, a media worker and the
-housekeeper (`--profile daemon`). Every port is bound to `127.0.0.1` only.
+`deploy/local/compose.yml`, started by `make dev-up`: PostgreSQL, the API and the housekeeper,
+and on request the realtime worker (`--profile realtime`) and an inference daemon and a media
+worker (`--profile daemon`). Every port is bound to `127.0.0.1` only.
 
 ## CPU server
 
@@ -69,9 +69,13 @@ flowchart LR
 - **The housekeeper** (added in 0.2.0) delivers webhooks and deletes what has expired. It is the
   only service with a way out (`default`); `speech-daemon` shares the media worker's internal
   database network.
+- **One image.** Every service runs the `cpu` image; the ones that load models (the realtime
+  worker, the daemon, `models`) set `DEVICE: cpu` themselves, whatever the shared `.env` says.
 - **Limits.** Hard memory limits with swap equal to memory, a raised out-of-memory score, no
   capabilities, `no-new-privileges`, and the batch daemon at a low CPU weight, so realtime
-  requests and the host's other services keep their latency while a long file runs.
+  requests and the host's other services keep their latency while a long file runs. The
+  daemon's limit and its `WORKER_MEMORY_BUDGET_MB` are sized for `whisper-small` with the VAD
+  and an aligner ([Memory sizing](../operators/deployment-profiles.md#memory-sizing)).
 - **Models.** The one-off `models` service is the only one that mounts the models directory
   writable and the only one meant to reach the internet. Keep `db_net` and `speech_net`
   without an outside route if the other services should stay offline.

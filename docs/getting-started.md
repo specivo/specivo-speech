@@ -13,8 +13,8 @@ make dev-up PROFILES="--profile daemon"
 ```
 
 This builds the images and starts PostgreSQL, the API on `http://localhost:8037`, an inference
-daemon and a media worker (compose project `specivo-speech-dev`, every port bound to
-`127.0.0.1`). The API migrates the database when it starts. Add `--profile realtime` to
+daemon, a media worker and the housekeeper, which sends webhooks and deletes expired data
+(compose project `specivo-speech-dev`, every port bound to `127.0.0.1`). The API migrates the database when it starts. Add `--profile realtime` to
 `PROFILES` for the [realtime worker](integrators/realtime.md) on port 8038; it needs its model
 (`gigaam-v4-ctc` by default) installed as in step 2.
 

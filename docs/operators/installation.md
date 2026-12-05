@@ -35,8 +35,7 @@ git clone https://github.com/specivo/specivo-speech.git
 cd specivo-speech
 git checkout v0.1.0
 docker build --target api  -t specivo/specivo-speech:0.1.0-api  .
-docker build --target cpu --build-arg CPU_ENGINE_EXTRA=daemon-cpu \
-  -t specivo/specivo-speech:0.1.0-cpu .
+docker build --target cpu  -t specivo/specivo-speech:0.1.0-cpu  .
 docker build --target cuda -t specivo/specivo-speech:0.1.0-cuda .   # GPU hosts only
 ```
 
@@ -48,17 +47,20 @@ docker build --target cuda -t specivo/specivo-speech:0.1.0-cuda .   # GPU hosts 
 
 The `cpu` target takes a build argument, `CPU_ENGINE_EXTRA`:
 
-- `gigaam` (the default) carries only GigaAM. That is enough for the realtime worker only. A
-  batch daemon on it can run no job: voice activity detection, which every batch job needs,
+- `daemon-cpu` (the default since 0.2.0) carries WhisperX, faster-whisper, pyannote, Silero
+  VAD and GigaAM on CPU torch. The image runs every process and every model that runs on a
+  CPU. Use it for inference daemons, the `models` service, and a realtime worker that pins a
+  Whisper model.
+- `gigaam` carries only GigaAM: a smaller image for a realtime worker that pins only
+  `gigaam-v4-ctc`. It cannot run batch jobs: voice activity detection, which every job needs,
   comes with `daemon-cpu`, and so do Whisper, the aligners and diarization. While every
-  inference worker lacks it, jobs are refused at submit with `422 model_unavailable`.
-- `daemon-cpu` carries WhisperX, faster-whisper, pyannote, Silero and GigaAM on CPU torch.
-  Build with it whenever the image runs an inference daemon or the `models` service.
+  inference worker lacks them, jobs are refused at submit with `422 model_unavailable`.
+  Build it with `--build-arg CPU_ENGINE_EXTRA=gigaam`.
 
 Every image runs as uid and gid 10005, listens on port 8000 and declares no Docker health check,
 because each image runs more than one kind of process. Set a probe per service instead, as
-the compose examples do: `GET /healthz` for the API (every example) and
-`GET /readyz` for the realtime worker (the `cpu-server` example). No model weights or tokens are in any image.
+the compose examples do: `GET /healthz` for the API and `GET /readyz` for the realtime
+worker. No model weights or tokens are in any image.
 
 Before you run what you built, scan it as the release does; see
 [Production checklist](production.md#build-from-a-tag-and-scan-what-you-build).

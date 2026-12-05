@@ -79,8 +79,8 @@ Realtime recognition (added in 0.2.0):
   example does. `GET /healthz` answers as soon as the process runs.
 - **Several pinned models:** `REALTIME_MODELS` (comma-separated) replaces `REALTIME_MODEL`, which
   still works when `REALTIME_MODELS` is empty. Requests pick a model with `model`, or by
-  `language`. `whisper-base` and `whisper-small` may now be pinned (they need the `cpu` image
-  built with `CPU_ENGINE_EXTRA=daemon-cpu`, or the `cuda` image). Install every pinned model
+  `language`. `whisper-base` and `whisper-small` may now be pinned (they need the default `cpu`
+  image, or the `cuda` image; not a `cpu` image built with `CPU_ENGINE_EXTRA=gigaam`). Install every pinned model
   first. New settings: `REALTIME_MEMORY_BUDGET_MB`, `REALTIME_GPU_MEMORY_BUDGET_MB`,
   `REALTIME_COMPUTE_TYPE` ([Settings](operators/settings.md#realtime-worker)); the defaults need
   no action.
@@ -168,9 +168,9 @@ Edits and deletion (added in 0.2.0):
 Retention and the housekeeper (added in 0.2.0):
 
 - **A new process, `specivo-speech housekeeper`**, delivers webhooks, deletes what has expired,
-  runs the blob sweep and carries out tenant purges. Every compose example has it
-  (`housekeeper`, or `speech-housekeeper` in `cpu-server`; in `deploy/local` under
-  `--profile daemon`). Add one to your own deployment: the `api` image is enough, with the
+  runs the blob sweep and carries out tenant purges. Every compose example runs it by default
+  (`housekeeper`, or `speech-housekeeper` in `cpu-server`; in `deploy/local` without a
+  profile). Add one to your own deployment: the `api` image is enough, with the
   database settings, the blob store (the `blobs` volume with `BLOB_STORE=local`),
   `SPEECH_SECRET_KEY`, the `WEBHOOK_*` and `EGRESS_*` settings and a way out to the receivers.
   Without it jobs still run, but no webhook is delivered and nothing expires
@@ -221,6 +221,34 @@ Retention and the housekeeper (added in 0.2.0):
   uploads ([Retention and deletion](operators/retention.md#what-a-deletion-cannot-reach)).
 - **Upgrade order:** stop the daemons, migrate, start the API, then the daemons and the
   housekeeper. `GET /v1/admin/status` lists the housekeeper among the workers.
+
+Images, the compose examples and settings errors (changed in 0.2.0):
+
+- **The `cpu` image carries every CPU engine by default.** `CPU_ENGINE_EXTRA` now defaults to
+  `daemon-cpu` (Whisper, the aligners, pyannote, Silero VAD and GigaAM); 0.1.0 defaulted to
+  `gigaam`, which could run no batch job. Drop `--build-arg CPU_ENGINE_EXTRA=daemon-cpu` from
+  your build commands (it still works). To keep the smaller realtime-only image, build with
+  `--build-arg CPU_ENGINE_EXTRA=gigaam`. The image is larger than the 0.1.0 default.
+- **`.env.example` no longer sets `DEVICE` and `COMPUTE_TYPE`**: each image sets its own
+  (`cpu`/`int8`, `cuda`/`float16`). A `.env` copied from the 0.1.0 example still has
+  `DEVICE=cuda` and `COMPUTE_TYPE=float16`: remove both lines, or keep them only on a GPU host.
+  The `cpu-server` example now sets `DEVICE: cpu` on the realtime worker as well as the daemon,
+  so a shared `.env` cannot move it to a GPU; drop a `DEVICE=cpu` you added as a workaround if
+  you like.
+- **`cpu-server` daemon memory.** `speech-daemon` now has `mem_limit: 10g` (was `2560m`), which
+  holds `whisper-small` on a CPU, `WORKER_MEMORY_BUDGET_MB: "8600"` and `WHISPER_THREADS: "2"`,
+  and `cpus: 2` (was 1.5). With the old limit the daemon registered no Whisper model larger than
+  `whisper-base`. Size the limit and the budget to the models you run
+  ([Memory sizing](operators/deployment-profiles.md#memory-sizing)); a smaller server runs
+  `whisper-base` with a budget of `2600` and `mem_limit: 4g`.
+- **`deploy/local`** runs the housekeeper in every stack (no profile needed), and its realtime
+  worker has the `/readyz` health check of `cpu-server` and waits for a healthy API.
+- **An invalid setting ends with exit code 2.** A value of the wrong type or out of range (for
+  example `POSTGRES_PORT=abc` or `MEDIA_SANDBOX=strict`) now stops every command (`api`, `daemon`,
+  `realtime`, `housekeeper`, `migrate`, `tenants`, `keys`, `models`) with
+  `specivo-speech: invalid settings` and one line per variable, never its value, and exit
+  code 2. 0.1.0 printed a traceback and exited with 1. A supervisor that restarts on any non-zero
+  exit code needs no change.
 
 ## Upgrading to 0.1.0
 
