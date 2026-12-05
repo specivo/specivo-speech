@@ -8,6 +8,7 @@ recogniser.
 from __future__ import annotations
 
 import asyncio
+import threading
 from typing import Any
 
 import numpy as np
@@ -303,23 +304,39 @@ async def test_the_shared_waiting_room_is_one_room_for_every_model():
 # --- fairness over HTTP -------------------------------------------------------------------
 
 
+class BlockingRecognizer(FakeRecognizer):
+    """Recognises only once the test lets it: no timing in the test."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.go = threading.Event()
+
+    def recognize(self, pcm, word_timestamps, language=None):
+        assert self.go.wait(10), "the test never let the model run"
+        return super().recognize(pcm, word_timestamps, language)
+
+
 async def test_another_tenant_gets_in_while_one_tenant_keeps_the_model_busy(db, north: Tenant, south: Tenant):
     hog = create_key(north, "phone", ["recognize"])
     other = create_key(south, "phone", ["recognize"])
-    app, service = _make(db, FakeRecognizer(delay=0.3), max_waiting=2, wait_secs=4.0)
+    recognizer = BlockingRecognizer()
+    app, service = _make(db, recognizer, max_waiting=2, wait_secs=8.0)
     async with _client(app) as c:
         flood = []
         for waiting in range(3):  # one at a time: decodes are capped at two at once
             flood.append(asyncio.ensure_future(c.post(URL, content=_wav(), headers=_h(hog))))
             await _until(lambda n=waiting: service.busy and service.waiting == n)
-        polite = await c.post(URL, content=_wav(), headers=_h(other))
+        polite = asyncio.ensure_future(c.post(URL, content=_wav(), headers=_h(other)))
+        await _until(lambda: any(f.done() for f in flood))  # the hog's newest request was displaced
+        assert service.waiting == 2 and not polite.done()
+        recognizer.go.set()
         answers = await asyncio.gather(*flood)
-    assert polite.status_code == 200
-    codes = sorted(r.status_code for r in answers)
-    assert codes == [200, 200, 503]
-    refused = next(r for r in answers if r.status_code == 503)
-    _assert_error(refused, 503, "busy")
-    assert refused.headers["Retry-After"] == "1"
+        polite_answer = await polite
+    assert polite_answer.status_code == 200
+    codes = [r.status_code for r in answers]
+    assert codes == [200, 200, 503]  # the newest of the hog's requests lost its place
+    _assert_error(answers[2], 503, "busy")
+    assert answers[2].headers["Retry-After"] == "1"
 
 
 # --- GET /v1/recognize/status ---------------------------------------------------------------
