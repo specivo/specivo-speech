@@ -235,12 +235,30 @@ Images, the compose examples and settings errors (changed in 0.2.0):
   The `cpu-server` example now sets `DEVICE: cpu` on the realtime worker as well as the daemon,
   so a shared `.env` cannot move it to a GPU; drop a `DEVICE=cpu` you added as a workaround if
   you like.
-- **`cpu-server` daemon memory.** `speech-daemon` now has `mem_limit: 10g` (was `2560m`), which
-  holds `whisper-small` on a CPU, `WORKER_MEMORY_BUDGET_MB: "8600"` and `WHISPER_THREADS: "2"`,
-  and `cpus: 2` (was 1.5). With the old limit the daemon registered no Whisper model larger than
-  `whisper-base`. Size the limit and the budget to the models you run
-  ([Memory sizing](operators/deployment-profiles.md#memory-sizing)); a smaller server runs
-  `whisper-base` with a budget of `2600` and `mem_limit: 4g`.
+- **Memory figures and the budget.** The catalogue's `memory_mb` now means what a loaded model
+  holds, and a new `decode_mb` is the working memory a running job needs on top; the model pool
+  counts the first for every loaded model and reserves the largest `decode_mb` of the running
+  job's models. Both were measured on a CPU (`GET /v1/capabilities` shows `decode_mb`, a new
+  optional field; the CUDA figures are still estimates). Whisper's `decode_mb` is for
+  `WHISPER_BATCH_SIZE=16` and the pool scales it with your setting. **Check your budgets:** a model
+  is only offered when `memory_mb` plus `decode_mb` fits `WORKER_MEMORY_BUDGET_MB`, and a
+  whisper-small now needs 1150 + 8400 MB at the default batch (the old figure, 7500 MB, was a decode
+  peak). Lower `WHISPER_BATCH_SIZE` (4 costs a CPU nothing) or raise the budget; the
+  [memory sizing](operators/deployment-profiles.md#memory-sizing) lists the numbers. A catalogue
+  overlay that corrects `devices` must restate `decode_mb` too (it replaces the list).
+- **`cpu-server` daemon and realtime memory.** `speech-daemon` has `mem_limit: 10g` (was
+  `2560m`), `WORKER_MEMORY_BUDGET_MB: "8600"`, `WHISPER_THREADS: "2"`, `TORCH_NUM_THREADS: "2"`,
+  `WHISPER_BATCH_SIZE: "4"` and `cpus: 2` (was 1.5): enough for `whisper-small` with the VAD, the
+  English aligner and pyannote. With the old limit the daemon registered no Whisper model larger
+  than `whisper-base`. `speech-realtime` has `REALTIME_MEMORY_BUDGET_MB: "2300"` and
+  `mem_limit: 3g` (was `2000` and `2g`) for `gigaam-v4-ctc`, and `TORCH_NUM_THREADS: "2"`. Size the
+  limits to the models you run; a smaller server runs `whisper-base` with a budget of `3200` and
+  `mem_limit: 4g`.
+- **`TORCH_NUM_THREADS` applies to the whole process.** The daemon and the realtime worker apply it
+  to torch at start, so the aligners and pyannote obey the container's CPU allowance, not only
+  GigaAM. Set it to the container's `cpus` if you limit them. The images set `MPLCONFIGDIR=/tmp/matplotlib`,
+  so a read-only models directory no longer logs a matplotlib cache warning (the container needs a
+  writable `/tmp`, as the examples have).
 - **`deploy/local`** runs the housekeeper in every stack (no profile needed), and its realtime
   worker has the `/readyz` health check of `cpu-server` and waits for a healthy API.
 - **An invalid setting ends with exit code 2.** A value of the wrong type or out of range (for

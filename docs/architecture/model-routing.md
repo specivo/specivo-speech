@@ -37,7 +37,8 @@ plus an optional overlay directory of the deployment (`MODELS_OVERLAY_DIR`). An 
 - its `adapter`, and the `languages` it covers, always listed (never a wildcard);
 - its `tier` (`fast`, `balanced`, `accurate`) and capabilities (word timings, punctuation,
   language detection, window length, use on the realtime path);
-- the devices it runs on, with memory estimates;
+- the devices it runs on, with the memory it holds loaded (`memory_mb`) and the working memory a
+  running job needs on top (`decode_mb`);
 - its licence (code, weights, attribution) and the licence class `use`;
 - its artifacts, pinned to a model hub commit or to URLs, with every file's size and sha256.
 
@@ -61,7 +62,7 @@ mount.
 
 Each inference worker registers in the `workers` table the models it can load: installed,
 licence accepted when the licence asks for it, adapter importable, and listed for the device the
-model's kind loads on, and small enough for its memory budget beside its warm models. It
+model's kind loads on, and small enough for its memory budget beside its warm models (`memory_mb` plus `decode_mb`). It
 refreshes this on its heartbeat.
 
 **Available means every live inference worker has it.** Any inference worker may claim any

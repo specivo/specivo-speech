@@ -158,8 +158,8 @@ default of `--device`. See [Models](models.md).
 | `ALIGNERS_KEPT` | `2` | Daemon only. Added in 0.2.0. Aligners (one per language) kept loaded at most, 1 to 16. Loading one more unloads another aligner first |
 | `MODEL_IDLE_UNLOAD_SECS` | `0` | Daemon only. When the worker finds no job, unload each model not used for this long; warm models stay. `0` keeps them loaded. Changed in 0.2.0: counted per model, no longer from the worker's last job |
 | `WHISPER_THREADS` | `8` | CPU threads of faster-whisper. Keep it at most the container's CPUs (the `cpu-server` example sets `2` on the realtime worker and the daemon): more threads than CPUs make Whisper slower |
-| `WHISPER_BATCH_SIZE` | `16` | Chunks Whisper decodes at once. This is the memory peak: lower it when memory runs out |
-| `TORCH_NUM_THREADS` | empty | Torch threads. Empty or `0` leaves the library's default |
+| `WHISPER_BATCH_SIZE` | `16` | Chunks Whisper decodes at once. This is the memory peak: a CPU decode needs about 0.5 GB (whisper-small) to 0.65 GB (large) per chunk of the batch, and the model pool reserves it in proportion (the catalogue's `decode_mb` is for 16). Lower it when memory runs out; a CPU gains no speed from more than a few |
+| `TORCH_NUM_THREADS` | empty | Torch threads of the whole process (intra-op and inter-op), applied when the daemon or the realtime worker starts, before any model loads: GigaAM, the aligners and pyannote all obey it. Set it to the container's `cpus`. Empty: torch's default (the host's cores) for the aligners and pyannote, and 2 for GigaAM. `0` leaves torch's default for all. Changed in 0.2.0: before, only GigaAM obeyed it |
 | `GIGAAM_BATCH_SIZE` | empty | GigaAM batch size. Empty leaves the engine's default |
 | `VAD_THRESHOLD` | `0.5` | Speech probability a frame needs |
 | `VAD_MIN_SPEECH_MS` | `250` | Shortest speech kept |

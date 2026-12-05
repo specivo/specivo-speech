@@ -146,13 +146,20 @@ models whose catalogue entry lists its device.
 From 0.2.0 an inference daemon keeps several models loaded at once, within a memory budget, so a
 deployment that alternates between models does not load and unload one on every job.
 
-- **What counts.** Each loaded model counts its catalogue `memory_mb` for the device it runs on
-  (shown in `GET /v1/capabilities`; correct an estimate in the overlay). Models on the CPU or
+- **What counts.** Each loaded model counts its catalogue `memory_mb` for the device it runs on:
+  what it holds once loaded (weights and runtime). On top of that, a load leaves room for the
+  decode working memory (`decode_mb`) of the running job: the largest one among the job's models,
+  not the sum, because a job's stages run one after the other; models the job does not use do not
+  add to it. Both are shown in `GET /v1/capabilities` (correct an estimate in the overlay, and
+  restate both figures: an overlay's `devices` replaces the shipped list). Models on the CPU or
   Apple MPS count against `WORKER_MEMORY_BUDGET_MB`, models on a CUDA card against
   `WORKER_GPU_MEMORY_BUDGET_MB`. With `0`, the default, the budget is 75 % of the container's
   memory limit (or of the machine's memory) and 90 % of the card. The daemon logs the budget and
   where it came from at start. The budget counts the catalogue figures, not the process's
-  measured memory: leave room for the decode peak (`WHISPER_BATCH_SIZE`) and the process itself.
+  measured memory: leave room for the process itself (about 1.5 GB: libraries, audio, buffers).
+  A Whisper model's `decode_mb` is for a batch of 16 chunks and the pool scales it by
+  `WHISPER_BATCH_SIZE` (about 0.5 GB per chunk for whisper-small); a CPU gains no speed from a
+  large batch, so a small server sets 4.
 - **Set the budgets yourself when processes share memory.** Each daemon derives its default on
   its own, so two daemons, or a daemon and the realtime worker, on one host or card can together
   exceed it. The container limit is read from the cgroup root (`/sys/fs/cgroup`); a native
@@ -179,6 +186,34 @@ deployment that alternates between models does not load and unload one on every 
 
 A worker also prefers jobs whose models it has loaded: see
 [the queue](../architecture/queue.md#claim) (`CLAIM_AFFINITY_MAX_SKIP_SECS`).
+
+### The catalogue's memory figures
+
+The CPU figures are measured, by model class, on an arm64 CPU (int8 CTranslate2 for Whisper,
+float32 torch for the rest) with real speech of 30 s up to 30 minutes, and carry a margin of about
+10 %. A Linux amd64 image differs a little, and after each job it also returns freed memory to the
+system, so its resident memory between jobs is lower. The CUDA figures are estimates
+(`measured` false). In MB, loaded plus decode (Whisper's decode is for a batch of 16):
+
+| Model class | Entries | Loaded | Decode |
+|---|---|---|---|
+| `whisper-base` | | 650 | 5000 |
+| `whisper-small` | | 1150 | 8400 |
+| `whisper-medium` | | 1950 | 8900 |
+| `whisper-large-v3-turbo` | | 2050 | 8700 |
+| `whisper-large-v3` | also `whisper-th-large-v3-combined` (same architecture) | 2900 | 10200 |
+| `gigaam-v4-ctc` | | 1450 | 800 |
+| `silero-vad-v6` | | 50 | 520 |
+| `pyannote-community-1` | | 150 | 5200 |
+| base wav2vec2 aligner (378 MB) | English and the VoxPopuli languages, Vietnamese | 1150 | 650 |
+| large and XLS-R 300M aligners (1.26 GB) | most languages | 1850 | 900 |
+| 1B aligners (3.85 GB) | the two Norwegian ones | 4600 | 900 |
+
+Decode figures grow with the input: GigaAM's and the voice activity model's reach a plateau
+within half an hour of audio (800 and 520 MB), pyannote's grows slowly (3.1 GB for 30 s, 4.3 GB
+for 10 minutes, 4.8 GB for 20 minutes; the figure is for 20 minutes). A recogniser's decode
+figure includes the voice activity pass before it. How to measure a model of your own:
+[Measuring a model's memory](../development/measuring-model-memory.md).
 
 A job whose language is detected may need several recognisers (each detected language is routed
 to its own, for example Thai to `whisper-th-large-v3-combined` when it is installed). They load
