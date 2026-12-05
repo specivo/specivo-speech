@@ -35,13 +35,13 @@ import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from functools import partial
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import deletions, purges, tenants
+from specivo_speech.store.repos import clock, deletions, purges, tenants
 
 log = logging.getLogger("housekeeper.purge")
 
@@ -92,10 +92,10 @@ def purge_leftovers(store: BlobStore, purged: tenants.Purged) -> PurgeResult:
     """Delete what a request in flight wrote after the tenant was purged (nothing when
     nothing is left); settle the tenant once a check ran ``LEFTOVER_SECS`` after it."""
     tenant_id = purged.id
-    checked_at = datetime.now(UTC)
     tenant = TenantContext(tenant_id)
     result = PurgeResult(tenant_id, leftover=True)
     with begin(tenant) as conn:
+        checked_at = clock.now(conn)  # the clock ``purged_at`` was set by
         left = purges.has_data(conn, tenant)
     blobs = store.for_tenant(tenant)
     result.blobs = blobs.delete_all()

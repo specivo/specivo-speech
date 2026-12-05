@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from specivo_speech.store.engine import begin
+from tests import helpers
 from tests.conftest import Tenant, auth_headers, store_key
 from tests.v1 import error
 
@@ -432,6 +433,31 @@ class TestLastUsed:
             await record_use(principal)
         assert seen == [("SELECT", "IDLE"), ("UPDATE", "INTRANS")]  # the lookup outside a transaction
         assert _last_used(key_id) > before
+
+    @pytest.mark.parametrize(
+        ("used_secs_ago", "app_clock_off", "statements"),
+        [
+            (30, timedelta(minutes=5), [("SELECT", "IDLE")]),
+            (300, -timedelta(minutes=5), [("SELECT", "IDLE"), ("UPDATE", "INTRANS")]),
+        ],
+        ids=["recent-app-clock-ahead", "old-app-clock-behind"],
+    )
+    async def test_the_minute_is_judged_on_the_database_clock(
+        self, client: AsyncClient, north: Tenant, monkeypatch, used_secs_ago, app_clock_off, statements
+    ) -> None:
+        """An API host whose clock is off the database's neither writes on every request
+        nor skips a write that is due."""
+        from specivo_speech.api import auth
+        from specivo_speech.store.types import utc_after
+
+        helpers.skew_app_clock(monkeypatch, auth, app_clock_off)
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        _set_key(north, key_id, last_used_at=utc_after(-used_secs_ago))
+        with _statements() as seen:
+            principal = await auth.authenticate(NORTH_READ)
+            assert principal is not None
+            await auth.record_use(principal)
+        assert seen == statements
 
     async def test_a_failed_write_does_not_fail_the_request(
         self, client: AsyncClient, north: Tenant, monkeypatch, caplog

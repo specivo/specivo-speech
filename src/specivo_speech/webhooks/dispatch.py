@@ -239,6 +239,8 @@ def deliver_due(config: DeliveryConfig, batch: int = 50) -> list[Outcome]:
 def prune(keep_secs: float, batch: int = 1000, max_batches: int = 20) -> int:
     """Delete deliveries and outbox events older than ``keep_secs`` (the housekeeper's
     retention sweep), in bounded batches."""
+    # Compared with UUID v7 ids, whose time is the writing process's clock, not the
+    # database's: this process's clock is the comparable one (and the margin is days).
     older_than = datetime.now(UTC) - timedelta(seconds=keep_secs)
     removed = 0
     for _ in range(max_batches):

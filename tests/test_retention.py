@@ -33,6 +33,7 @@ from specivo_speech.store.tables import (
 from specivo_speech.store.tables import files as files_table
 from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.store.tables import transcripts as transcripts_table
+from specivo_speech.store.types import utc_after
 from tests import helpers
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.v1 import error, field_codes, transcribe, upload
@@ -255,6 +256,35 @@ class TestFileExpiry:
         row = _row(files_table, file_id)
         assert row is not None and row["status"] == "ready" and row["expires_at"] > datetime.now(UTC)
         assert _receipts(north) == []
+
+    def test_the_recheck_goes_by_the_database_clock(
+        self, north: Tenant, blob_store: BlobStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A housekeeper whose clock runs behind the database's still deletes a file the
+        database found due, in the same run."""
+        from specivo_speech.housekeeper import retention as sweep_module
+
+        helpers.skew_app_clock(monkeypatch, sweep_module, -timedelta(minutes=10))
+        file_id = _upload(blob_store, north, keep_secs=60, after_use=False)
+        _set(files_table, file_id, expires_at=utc_after(-60))
+        report = _sweeper(blob_store).run_once()
+        assert (report.files, report.files_kept) == (1, 0)
+        assert _must(files_table, file_id)["status"] == "deleted"
+
+    def test_the_wait_for_a_job_goes_by_the_database_clock(
+        self, north: Tenant, blob_store: BlobStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A housekeeper whose clock runs hours ahead moves the expiry of a file a job reads
+        on by ``IN_USE_DELAY_SECS`` from the database's now, not from its own."""
+        from specivo_speech.housekeeper import retention as sweep_module
+
+        helpers.skew_app_clock(monkeypatch, sweep_module, timedelta(hours=3))
+        file_id = _upload(blob_store, north, keep_secs=60, after_use=False)
+        _job(north, file_id)  # queued
+        _set(files_table, file_id, expires_at=utc_after(-60))
+        assert _sweeper(blob_store).run_once().files_kept == 1
+        delay = timedelta(seconds=sweep_module.IN_USE_DELAY_SECS)
+        assert _must(files_table, file_id)["expires_at"] <= helpers.db_now() + delay
 
     def test_a_derivation_chain(self, north: Tenant, blob_store: BlobStore) -> None:
         """An upload, its recognition audio, a conversion with its own recognition audio, an
@@ -581,6 +611,20 @@ class TestApi:
         content = await client.get(f"/v1/files/{file['id']}/content", headers=auth_headers())
         assert content.status_code == 409
 
+    async def test_a_fixed_expiry_is_judged_on_the_database_clock(
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An API host whose clock runs behind takes no job for a file the database has
+        seen expire (the sweep would delete it under the job)."""
+        from specivo_speech.api.v1.services import files as files_service
+
+        helpers.skew_app_clock(monkeypatch, files_service, -timedelta(minutes=10))
+        file = await upload(client, ttl_seconds="60")
+        _set(files_table, uuid.UUID(file["id"]), expires_at=utc_after(-60))
+        assert error(await transcribe(client, file["id"]), 409)["code"] == "file_deleted"
+        content = await client.get(f"/v1/files/{file['id']}/content", headers=auth_headers())
+        assert content.status_code == 409
+
     async def test_a_tenants_own_periods_apply(self, client: AsyncClient, north: Tenant) -> None:
         with begin() as conn:
             tenants.set_retention(conn, north.id, "transcript_days", 200)
@@ -711,6 +755,24 @@ class TestPurge:
         with begin() as conn:
             assert tenants.unsettled(conn) == []
         assert _must(tenants_table, north.id)["purge_settled"] is True
+
+    def test_the_leftover_check_settles_on_the_database_clock(
+        self, north: Tenant, blob_store: BlobStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A housekeeper whose clock runs behind settles a tenant purged long enough ago
+        by the database's clock (the one ``purged_at`` was written by)."""
+        from specivo_speech.housekeeper import purge as purge_module
+        from specivo_speech.store.tables import tenants as tenants_table
+
+        helpers.skew_app_clock(monkeypatch, purge_module, -timedelta(hours=1))
+        with begin() as conn:
+            tenants.mark_deleting(conn, north.id)
+        sweeper = _sweeper(blob_store)
+        sweeper.run_once()
+        _set(tenants_table, north.id, updated_at=utc_after(-(purge_module.LEFTOVER_SECS + 60)))
+        sweeper.run_once()
+        with begin() as conn:
+            assert tenants.unsettled(conn) == []
 
     @pytest.mark.parametrize("blob_store", [pytest.param("s3", marks=pytest.mark.s3)], indirect=True)
     def test_a_purge_on_s3(self, north: Tenant, south: Tenant, blob_store: BlobStore) -> None:

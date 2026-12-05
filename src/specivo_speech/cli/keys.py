@@ -33,12 +33,14 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from specivo_speech.core import keys as keygen
 from specivo_speech.core import quotas
 from specivo_speech.core.retention import KINDS
+
+if TYPE_CHECKING:
+    from specivo_speech.store.rows import KeyListing
 
 _STORE_HINT = "Store this key now; it is not shown again."
 
@@ -208,19 +210,17 @@ def _create_key(conn: Any, args: argparse.Namespace) -> int:
     context = TenantContext(tenant.id)
     if any(k.name == args.name for k in keys.list_for_tenant(conn, context)):
         return _fail(f"tenant {args.tenant!r} has a key named {args.name!r}; pick another name")
-    expires = None
-    if args.expires_in_days is not None:
-        expires = datetime.now(UTC) + timedelta(days=args.expires_in_days)
-    _, key = keys.create(conn, context, name=args.name, scopes=scopes, expires_at=expires)
+    expires_in = None if args.expires_in_days is None else args.expires_in_days * 86400
+    _, key = keys.create(conn, context, name=args.name, scopes=scopes, expires_in_secs=expires_in)
     print(key)
     print(_STORE_HINT, file=sys.stderr)
     return 0
 
 
-def _state(revoked: Any, expires: Any) -> str:
-    if revoked:
+def _state(key: KeyListing) -> str:
+    if key.revoked_at:
         return "revoked"
-    if expires is not None and expires <= datetime.now(UTC):
+    if key.expired:
         return "expired"
     return "active"
 
@@ -251,7 +251,7 @@ def keys_main(argv: list[str] | None = None) -> int:
                     used = f"{k.last_used_at:%Y-%m-%d %H:%M}" if k.last_used_at else "-"
                     print(
                         f"{k.tenant_name:20} {k.name:20} {','.join(k.scopes):24} {k.prefix:14} "
-                        f"{_state(k.revoked_at, k.expires_at):8} created={k.created_at:%Y-%m-%d} last_used={used}"
+                        f"{_state(k):8} created={k.created_at:%Y-%m-%d} last_used={used}"
                     )
                 return 0
             return _revoke(conn, args)

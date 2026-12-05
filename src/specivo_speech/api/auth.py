@@ -32,7 +32,6 @@ import logging
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -45,8 +44,6 @@ from specivo_speech.store.repos import keys as key_repo
 
 log = logging.getLogger("api.auth")
 
-# ``last_used_at`` is written at most this often per key (the repository checks it again).
-LAST_USED_EVERY = timedelta(seconds=key_repo.LAST_USED_EVERY_SECS)
 # The longest a request waits for its key's ``last_used_at`` write (it is only a record).
 RECORD_USE_SECS = 0.5
 
@@ -65,8 +62,9 @@ class Principal:
     allowed_cidrs: tuple[str, ...] | None = None
     local_only: bool = False
     rate_limits: dict[str, Any] | None = field(default=None, hash=False, compare=False)
-    # As read at authentication: ``record_use`` skips the write while it is recent.
-    last_used_at: datetime | None = field(default=None, hash=False, compare=False)
+    # The key's ``last_used_at`` was under a minute old at authentication, on the
+    # database's clock: ``record_use`` skips the write.
+    used_recently: bool = field(default=False, hash=False, compare=False)
 
     def allows(self, scope: str) -> bool:
         return keys.has_scope(self.scopes, scope)
@@ -93,18 +91,17 @@ async def authenticate(token: str | None) -> Principal | None:
         allowed_cidrs=tuple(row.allowed_cidrs) if row.allowed_cidrs is not None else None,
         local_only=row.local_only,
         rate_limits=row.rate_limits,
-        last_used_at=row.last_used_at,
+        used_recently=row.used_recently,
     )
 
 
 async def record_use(principal: Principal) -> None:
     """Set the key's ``last_used_at``, after every check passed; skipped while the value
-    read at authentication is under a minute old (the repository checks the age again on
-    the database's clock). Best effort and bounded: a write that fails or takes longer than
-    ``RECORD_USE_SECS`` (a saturated pool) is given up and logged (the key prefix and the
-    error type), and the request goes on."""
-    seen = principal.last_used_at
-    if seen is not None and datetime.now(UTC) - seen < LAST_USED_EVERY:
+    read at authentication is under a minute old (judged on the database's clock by the
+    lookup itself, and checked again by the write). Best effort and bounded: a write that
+    fails or takes longer than ``RECORD_USE_SECS`` (a saturated pool) is given up and
+    logged (the key prefix and the error type), and the request goes on."""
+    if principal.used_recently:
         return
     try:
         async with asyncio.timeout(RECORD_USE_SECS), abegin(principal.tenant) as conn:

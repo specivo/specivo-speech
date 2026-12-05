@@ -6,7 +6,6 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Request
@@ -205,8 +204,9 @@ def readable(row: FileRow | None) -> FileRow:
 def expired(row: FileRow) -> bool:
     """A file with a fixed expiry (``ttl_seconds``) that has passed: no new job and no
     download may keep it alive until the sweep deletes it. An upload kept "after use"
-    is not: a new job is a use, and moves its expiry on (added in 0.2.0)."""
-    return row.expires_at is not None and row.keep_after_use_secs is None and row.expires_at <= datetime.now(UTC)
+    is not: a new job is a use, and moves its expiry on (added in 0.2.0). Judged on the
+    database's clock when the row was read (``FileRow.expired``), as the sweep judges it."""
+    return row.expired and row.keep_after_use_secs is None
 
 
 @dataclass(frozen=True)

@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, exists, insert, select, update
+from sqlalchemy import Connection, and_, exists, insert, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
@@ -87,6 +87,8 @@ _COLUMNS = (
     files.c.media,
     files.c.derived_from_id,
     files.c.keep_after_use_secs,
+    # ``expires_at`` has passed, on the database's clock when the row was read.
+    and_(files.c.expires_at.is_not(None), files.c.expires_at <= utcnow()).label("expired"),
 )
 
 # Roles of the copies that hold a file's own audio: deleted with it.
@@ -388,7 +390,8 @@ def last_use(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> dat
 
 @tenant_scoped
 def extend_expiry(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, until: datetime) -> bool:
-    """Move a live file's expiry on to ``until`` (never earlier)."""
+    """Move a live file's expiry on to ``until`` (never earlier): a time on the database's
+    clock (``clock.now`` plus a period, or a stored time), as SQL compares it with ``utcnow()``."""
     stmt = (
         update(files)
         .where(

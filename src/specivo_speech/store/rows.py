@@ -52,6 +52,9 @@ class KeyRow:
     created_at: datetime
     last_used_at: datetime | None
     revoked_at: datetime | None
+    # ``last_used_at`` is under ``keys.LAST_USED_EVERY_SECS`` old, on the database's clock
+    # when the row was read: no new write is due.
+    used_recently: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +69,8 @@ class KeyListing:
     last_used_at: datetime | None
     revoked_at: datetime | None
     expires_at: datetime | None
+    # ``expires_at`` had passed when listed, on the database's clock.
+    expired: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +97,9 @@ class FileRow:
     # An upload kept this long after its last job ended; None: ``expires_at`` is fixed;
     # 0 (``files.KEPT``) with no ``expires_at``: kept until deleted by its period.
     keep_after_use_secs: int | None = None
+    # ``expires_at`` had passed when the row was read, on the database's clock (the one
+    # the expiry sweep goes by), never the reading process's own.
+    expired: bool = False
 
 
 @dataclass(frozen=True, slots=True)

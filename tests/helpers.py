@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Self
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.blob.factory import open_store
@@ -260,3 +260,18 @@ def register_inference_worker(
             ),
         )
     return worker_id
+
+
+def skew_app_clock(monkeypatch: Any, module: Any, offset: timedelta) -> None:
+    """Make ``datetime.now`` in ``module`` run ``offset`` off the database's clock, as a
+    process on another host or in a VM may. Code that compares a stored time with "now"
+    must not notice: it reads "now" from the database. A module that no longer reads the
+    process's clock is left as it is."""
+    real = datetime
+
+    class _Skewed(real):
+        @classmethod
+        def now(cls, tz: Any = None) -> Self:
+            return cls.fromtimestamp(real.now(UTC).timestamp() + offset.total_seconds(), tz)
+
+    monkeypatch.setattr(module, "datetime", _Skewed, raising=False)
