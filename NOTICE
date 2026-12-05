@@ -1,0 +1,30 @@
+Specivo Speech
+Copyright 2026 Specivo contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party software
+--------------------
+
+The source repository contains no third-party code and no model weights. Installing
+Specivo Speech, or building its container images, brings in third-party Python packages
+and system programs under their own licences. THIRD-PARTY-NOTICES.md lists them with
+their licences; each Python package's own licence and notice files are installed with it
+(site-packages/<name>-<version>.dist-info/). Model weights are downloaded by the operator
+under their publishers' licences, listed in MODELS.md.
+
+FFmpeg
+------
+
+Specivo Speech runs ffmpeg and ffprobe as separate programs and links no part of them.
+The container images built from this repository's Dockerfile install the ffmpeg package
+of the Debian release their Python base image is built on. Debian builds FFmpeg with its
+GPL parts enabled, so these binaries are licensed under the GNU General Public License,
+version 2 or later (and their libraries under the GPL as built). The licence texts are in
+the image under /usr/share/doc/ffmpeg/copyright and /usr/share/common-licenses/. The
+corresponding source code is Debian's ffmpeg source package of the same version
+(https://sources.debian.org/src/ffmpeg/, or `apt-get source ffmpeg`). FFmpeg is a
+trademark of Fabrice Bellard, originator of the FFmpeg project.
+
+A deployment that builds its own image, or runs Specivo Speech outside a container, may
+install any ffmpeg build it chooses; its licence then follows that build.
