@@ -35,6 +35,40 @@ that names both revisions and the command to run.
 - **Deployment can still change.** Settings, the compose examples and the images may still
   change between releases. Each change an operator must act on is listed here.
 
+## Upgrading to 0.3.0: the audit log, database roles, the seccomp filter
+
+Migration `0007_audit_log` adds the audit log, its settings row and the function that expires it.
+From this release each process should connect as a role of its own
+([Database roles](security/database-roles.md)). The steps, after the images are built:
+
+1. **Migrate as the schema owner**: `specivo-speech migrate`.
+2. **Create the roles** as the schema owner (it needs `CREATEROLE`; else a DBA runs
+   `specivo-speech roles sql`), with a password per role:
+   ```
+   export SPEECH_DB_PASSWORD_API=... SPEECH_DB_PASSWORD_WORKER=... SPEECH_DB_PASSWORD_MEDIA=... \
+          SPEECH_DB_PASSWORD_REALTIME=... SPEECH_DB_PASSWORD_HOUSEKEEPER=...
+   specivo-speech roles grant --create
+   specivo-speech roles list        # every role "ok"
+   ```
+   With the compose examples, put the five passwords in `.env` and `docker compose up` runs the
+   new one-off `migrate` service, which does steps 1 and 2.
+3. **Switch the services**: each gets `POSTGRES_USER=speech_<role>`, its password, and
+   `MIGRATE_ON_START=false` (the compose examples do this). Keep the owner's password for the
+   migrate step and the operator's commands only. `make dev-key` now runs through the migrate
+   service.
+4. **Check** each process: `specivo-speech doctor --process <api|daemon|media|realtime|housekeeper>`
+   in its container ([The doctor command](operators/doctor.md)). Fix every `fail`.
+5. **Media tools now run under a seccomp filter** as well as Landlock. With
+   `MEDIA_SANDBOX=required` (the default on Linux) a process that runs tools refuses to start
+   when the filter cannot be installed (an architecture other than x86_64 or aarch64, or a
+   container profile that blocks `seccomp(2)`); Docker's default profile allows it. Set
+   `MEDIA_SANDBOX=best_effort` to run without it.
+6. Audit rows are kept 365 days: `specivo-speech audit retention DAYS` changes it (0 keeps every
+   row). Read them with `GET /v1/admin/audit-log` (operator key) or `specivo-speech audit list`.
+
+Staying on the owner role works (the doctor warns), but then the processes can change the schema
+and the audit log.
+
 ## Upgrading to 0.2.0
 
 0.2.0 adds a process (the housekeeper), three migrations and settings whose defaults delete

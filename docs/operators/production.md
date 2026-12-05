@@ -96,6 +96,11 @@ sandbox. Keep its container as locked down as the compose examples have it:
 - **No sockets:** never mount the Docker socket, the PostgreSQL socket directory or any other
   socket into the media or realtime containers.
 - See [The media sandbox](../security/media-sandbox.md).
+- Each process connects as its own database role with data rights only, and the services run
+  with `MIGRATE_ON_START=false` ([Database roles](../security/database-roles.md)).
+- Run `specivo-speech doctor --process <name> --strict` in every container after a deployment
+  or an upgrade ([The doctor command](doctor.md)); the audit log records operator and API
+  changes ([The audit log](../security/audit-log.md)).
 
 ## Operator-only directories
 

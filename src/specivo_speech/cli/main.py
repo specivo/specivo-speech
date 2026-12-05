@@ -9,6 +9,9 @@
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize
     specivo-speech models list | install MODEL_ID... | verify [MODEL_ID...]
     specivo-speech retention backfill [--dry-run]
+    specivo-speech audit list [--tenant ID] [--action A] [--limit N] | retention [DAYS]
+    specivo-speech roles list | sql | grant [--create] [--rotate]
+    specivo-speech doctor [--process P] [--json] [--strict]
 
 Every subcommand has its own argument parser: ``--help`` prints its usage and exits
 before any process starts or any database connection is made, and an unknown argument
@@ -42,6 +45,9 @@ commands:
   keys          manage the API keys of tenants
   models        list, install and verify models in the models directory (MODELS_DIR)
   retention     date rows stored before 0.2.0 (backfill; --dry-run first)
+  audit         read the audit log, set how long it is kept
+  roles         the database roles of the processes (grant, list, sql)
+  doctor        check this process's deployment against the hardening checklist
 
 `specivo-speech COMMAND --help` describes a command.
 """
@@ -207,6 +213,24 @@ def _retention(argv: Sequence[str]) -> int:
     return main(list(argv))
 
 
+def _audit(argv: Sequence[str]) -> int:
+    from specivo_speech.cli.audit import main
+
+    return main(list(argv))
+
+
+def _roles(argv: Sequence[str]) -> int:
+    from specivo_speech.cli.roles import main
+
+    return main(list(argv))
+
+
+def _doctor(argv: Sequence[str]) -> int:
+    from specivo_speech.cli.doctor import main
+
+    return main(list(argv))
+
+
 COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
     "api": _api,
     "daemon": _daemon,
@@ -217,6 +241,9 @@ COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
     "keys": _keys,
     "models": _models,
     "retention": _retention,
+    "audit": _audit,
+    "roles": _roles,
+    "doctor": _doctor,
 }
 
 

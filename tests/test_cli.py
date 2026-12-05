@@ -41,6 +41,9 @@ def test_every_documented_command_exists() -> None:
         "keys",
         "models",
         "retention",
+        "audit",
+        "roles",
+        "doctor",
     }
     assert all(f"  {name}" in cli.USAGE for name in cli.COMMANDS)
 
@@ -98,7 +101,19 @@ def test_migrate_dispatch_reaches_the_runner(monkeypatch: pytest.MonkeyPatch) ->
 
 # --- per-subcommand parsers ----------------------------------------------------------
 
-_SUBCOMMANDS = ["api", "daemon", "realtime", "migrate", "tenants", "keys", "models", "retention"]
+_SUBCOMMANDS = [
+    "api",
+    "daemon",
+    "realtime",
+    "migrate",
+    "tenants",
+    "keys",
+    "models",
+    "retention",
+    "audit",
+    "roles",
+    "doctor",
+]
 
 # Libraries of the extras: the base install has none of them. The wrapper makes them
 # unimportable, so a subcommand whose --help imports one fails here.
@@ -153,8 +168,9 @@ def test_the_base_install_wrapper_blocks_the_extras(tmp_path) -> None:
 
 @pytest.mark.parametrize(
     "command",
-    [[name] for name in _SUBCOMMANDS if name not in ("keys", "tenants", "models", "retention")]
-    + [["keys", "list"], ["tenants", "list"], ["models", "list"], ["retention", "backfill"]],
+    [[name] for name in _SUBCOMMANDS if name not in ("keys", "tenants", "models", "retention", "audit", "roles")]
+    + [["keys", "list"], ["tenants", "list"], ["models", "list"], ["retention", "backfill"]]
+    + [["audit", "list"], ["roles", "sql"]],
     ids=" ".join,
 )
 def test_unknown_arguments_are_refused_with_exit_2(command: list[str], capsys, monkeypatch: pytest.MonkeyPatch) -> None:
