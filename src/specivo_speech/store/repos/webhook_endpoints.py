@@ -18,7 +18,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import RowLock, all_rows, changed, identity, locked, one, one_or_none
 from specivo_speech.store.rows import WebhookEndpointRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
-from specivo_speech.store.tables import webhook_endpoints
+from specivo_speech.store.tables import tenants, webhook_endpoints
 from specivo_speech.store.types import utc_after, utcnow
 
 _T = webhook_endpoints
@@ -155,10 +155,14 @@ def targets(
 
 @cross_tenant
 def tenants_receiving(conn: Connection, event_type: str) -> list[uuid.UUID]:
-    """Tenants with at least one enabled endpoint that receives ``event_type`` (a tenant
-    has a few endpoints, a deployment few tenants: the filter on the type is in Python,
-    portable over the JSON column)."""
-    stmt = select(_T.c.tenant_id, _T.c.events).where(_T.c.enabled.is_(True))
+    """Active tenants with at least one enabled endpoint that receives ``event_type`` (a
+    tenant has a few endpoints, a deployment few tenants: the filter on the type is in
+    Python, portable over the JSON column)."""
+    stmt = (
+        select(_T.c.tenant_id, _T.c.events)
+        .join(tenants, tenants.c.id == _T.c.tenant_id)
+        .where(_T.c.enabled.is_(True), tenants.c.status == "active")
+    )
     return sorted({r.tenant_id for r in conn.execute(stmt) if event_type in (r.events or [])}, key=str)
 
 

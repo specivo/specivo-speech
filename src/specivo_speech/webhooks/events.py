@@ -16,7 +16,9 @@ name, client reference or metadata; their ``data`` is the outbox row's payload a
   before the file's expiry (the housekeeper; a later expiry gets a new notice).
 - ``file.deleted``: ``{"file": {"id", "cause", "deleted_at", "receipt_id"}}``, for every
   file a deletion marked (not the internal recognition audio); ``cause`` as the deletion
-  receipt's (``expiry`` when it expired).
+  receipt's (``expiry`` when it expired). A deletion done by a job (its source retention,
+  an edit's ``delete_source``, ``DELETE /v1/jobs/{id}`` of its outputs) goes to that job's
+  endpoint, like the job's own events.
 - ``job.deleted``: ``{"job": {"id", "cause", "deleted_at", "receipt_id"}}``; ``cause``
   ``api`` (``DELETE /v1/jobs/{id}``) or ``expiry``.
 """

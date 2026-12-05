@@ -20,7 +20,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import all_rows, changed, identity, one_or_none
 from specivo_speech.store.rows import OutboxEventRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
-from specivo_speech.store.tables import outbox_events
+from specivo_speech.store.tables import jobs, outbox_events
 from specivo_speech.store.types import utcnow
 
 
@@ -60,7 +60,14 @@ def add(
     subject_id: uuid.UUID | None,
     payload: dict[str, Any],
 ) -> uuid.UUID:
-    return write(conn, tenant, NewEvent(event_type, subject_id, payload))
+    """An event about a job (or another subject). A job's own webhook endpoint is copied
+    onto the event now, so it is still routed there if the job is gone at fan-out."""
+    endpoint = None
+    if subject_id is not None and event_type.startswith("job."):
+        endpoint = conn.execute(
+            select(jobs.c.webhook_endpoint_id).where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == subject_id)
+        ).scalar_one_or_none()
+    return write(conn, tenant, NewEvent(event_type, subject_id, payload, endpoint))
 
 
 @dataclass(frozen=True, slots=True)

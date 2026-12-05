@@ -330,7 +330,13 @@ def _show(conn: Any, args: argparse.Namespace) -> int:
             own = quotas.own_value(row.quotas, name)
             print(f"{name:28} {'default' if own is None else own}")
         egress = row.policy.get(EGRESS_KEY)
-        print(f"{EGRESS_KEY:28} {'default' if egress is None else (','.join(egress) or 'none')}")
+        if egress is None:
+            shown = "default"
+        elif isinstance(egress, list):
+            shown = ",".join(map(str, egress)) or "none"
+        else:
+            shown = repr(egress)
+        print(f"{EGRESS_KEY:28} {shown}")
         return 0
     return _usage(conn, row.id, args)
 

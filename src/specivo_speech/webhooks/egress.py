@@ -117,14 +117,14 @@ class EgressPolicy:
         return cls(
             allow=tuple(ipaddress.ip_network(c) for c in settings.egress_allow_cidrs),
             http_loopback=bool(settings.webhook_allow_http_loopback),
-            tenant_inherits=getattr(settings, "egress_tenant_default", "inherit") == "inherit",
+            tenant_inherits=settings.egress_tenant_default == "inherit",
         )
 
     def for_tenant(self, tenant_policy: Mapping[str, Any] | None) -> EgressPolicy:
         """The allowance of one tenant (``tenants.policy``): its own list narrowed to the
         deployment's, never wider; without one, the deployment's or nothing
         (``EGRESS_TENANT_DEFAULT``). A malformed stored value allows nothing private."""
-        own = (tenant_policy or {}).get(TENANT_POLICY_KEY)
+        own = tenant_policy.get(TENANT_POLICY_KEY) if isinstance(tenant_policy, Mapping) else None
         if own is None:
             return self if self.tenant_inherits else replace(self, allow=())
         try:

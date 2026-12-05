@@ -87,8 +87,9 @@ def set_retention(conn: Connection, tenant_id: uuid.UUID, kind: str, value: int 
 @cross_tenant
 def set_policy(conn: Connection, tenant_id: uuid.UUID, name: str, value: Any) -> bool:
     """Set one entry of a tenant's ``policy`` (e.g. its egress allowance, checked by the
-    caller); None removes it (the deployment's default applies)."""
-    row = get(conn, tenant_id)
+    caller); None removes it (the deployment's default applies). The row is locked for
+    the read and the write, so a concurrent change of another entry is not lost."""
+    row = one_or_none(conn, select(tenants).where(tenants.c.id == tenant_id).with_for_update(), TenantRow)
     if row is None or row.status == "deleted":
         return False
     policy = {k: v for k, v in row.policy.items() if k != name}

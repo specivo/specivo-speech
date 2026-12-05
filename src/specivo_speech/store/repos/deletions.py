@@ -151,7 +151,9 @@ def delete_files(
         files.mark_deleted(conn, tenant, file.id)
     keys = [f.blob_key for f in going if f.blob_key]
     receipt_id = _receipt(conn, tenant, asked, file_ids=[str(f.id) for f in going], blobs=len(keys))
-    _announce_files(conn, tenant, going, Gone(asked.cause, receipt_id, clock.now(conn)))
+    _announce_files(
+        conn, tenant, going, Gone(asked.cause, receipt_id, clock.now(conn), _endpoint_of(conn, tenant, asked))
+    )
     return Deletion(receipt_id, [f.id for f in going], keys)
 
 
@@ -206,6 +208,13 @@ class Gone:
     cause: str
     receipt_id: uuid.UUID | None
     at: datetime
+    # The webhook endpoint of the job that did the deletion, if it named one.
+    endpoint_id: uuid.UUID | None = None
+
+
+def _endpoint_of(conn: Connection, tenant: TenantContext, asked: Asked) -> uuid.UUID | None:
+    job = jobs.get(conn, tenant, asked.job_id) if asked.job_id is not None else None
+    return job.webhook_endpoint_id if job is not None else None
 
 
 # What an event is about: ``file`` or ``job``, its id, and the endpoint it goes to (or None).
@@ -227,7 +236,7 @@ def _announce_files(conn: Connection, tenant: TenantContext, going: Sequence[Fil
     """``file.deleted`` for each file a client knows (recognition audio is internal)."""
     for file in going:
         if file.role != "recognition":
-            _announce(conn, tenant, FILE_DELETED, ("file", file.id, None), gone)
+            _announce(conn, tenant, FILE_DELETED, ("file", file.id, gone.endpoint_id), gone)
 
 
 def _str(value: uuid.UUID | None) -> str | None:

@@ -107,6 +107,34 @@ async def test_a_job_that_names_an_endpoint_goes_there_alone(client, receiver, t
     assert path == "/hooks/speech" and body["data"]["job"]["webhook_endpoint_id"] == named["id"]
 
 
+async def test_a_job_deleted_before_fan_out_still_goes_to_its_endpoint(client, receiver, test_settings):
+    named = await register(client, receiver.url)
+    await register(client, _second_receiver_url(receiver))
+    job_id = await _succeeded_job(client, test_settings, webhook_endpoint_id=named["id"])
+    assert (await client.delete(f"/v1/jobs/{job_id}", headers=auth_headers())).status_code in (200, 204)
+    [(path, body)] = _delivered(receiver)
+    assert path == "/hooks/speech" and body["data"]["job"] == {"id": job_id, "status": "succeeded"}
+
+
+async def test_a_file_deleted_by_a_job_goes_to_the_jobs_endpoint(client, receiver, north: Tenant):
+    named = await register(client, receiver.url, events=["file.deleted"])
+    await register(client, _second_receiver_url(receiver), events=["file.deleted"])
+    source = await v1.upload(client)
+    resp = await v1.transcribe(client, source["id"], webhook_endpoint_id=named["id"])
+    assert resp.status_code == 202, resp.text
+    tenant = TenantContext(north.id)
+    with begin(tenant) as conn:
+        asked = deletions.Asked("retention", job_id=uuid.UUID(resp.json()["id"]))
+        deletions.delete_files(conn, tenant, [uuid.UUID(source["id"])], asked)
+    [(path, body)] = _delivered(receiver)
+    assert path == "/hooks/speech" and body["data"]["file"]["id"] == source["id"]
+    # A deletion no job did goes to every subscribed endpoint.
+    receiver.received.clear()
+    other = await v1.upload(client)
+    assert (await client.delete(f"/v1/files/{other['id']}", headers=auth_headers())).status_code in (200, 204)
+    assert sorted(path for path, _ in _delivered(receiver)) == ["/hooks/other", "/hooks/speech"]
+
+
 async def test_a_job_naming_a_deleted_endpoint_sends_nothing(client, receiver, test_settings):
     named = await register(client, receiver.url)
     await register(client, _second_receiver_url(receiver))
@@ -286,6 +314,8 @@ def test_a_tenants_allowance_only_narrows_the_deployments():
     assert deployment.for_tenant({"egress_allow_cidrs": ["192.168.0.0/16"]}).allow == ()
     assert deployment.for_tenant({"egress_allow_cidrs": ["not a network"]}).allow == ()
     assert deployment.for_tenant({"egress_allow_cidrs": "10.0.0.0/8"}).allow == ()
+    assert deployment.for_tenant({"egress_allow_cidrs": [None, 10]}).allow == ()
+    assert deployment.for_tenant(["not", "an", "object"]).allow == deployment.allow  # ty: ignore[invalid-argument-type]
     strict = EgressPolicy(allow=_nets("10.0.0.0/8"), tenant_inherits=False)
     assert strict.for_tenant(None).allow == () and strict.for_tenant({"egress_allow_cidrs": ["10.1.0.0/16"]}).allow
     assert intersect(_nets("::1/128"), _nets("127.0.0.0/8")) == ()

@@ -120,7 +120,8 @@ async def rotate_secret(
 ) -> WebhookEndpointWithSecret:
     """A new secret, shown once. For 24 hours deliveries carry two signatures (new and old) in
     `webhook-signature`, so the receiver can switch without missing one; with
-    `{"revoke_previous": true}` (added in 0.3.0) the old secret stops signing at once."""
+    `{"revoke_previous": true}` (added in 0.3.0) the old secret stops signing from the next attempt
+    (one already in flight may still carry it)."""
     revoke = body.revoke_previous if body is not None else False
     return await webhooks.rotate_secret(principal.tenant, endpoint_id, settings, revoke_previous=revoke)
 
@@ -132,8 +133,8 @@ async def rotate_secret(
     **route(scope=WEBHOOKS, errors={404: (), 422: ()}),
 )
 async def revoke_previous_secret(principal: WebhookAdmin, endpoint_id: uuid.UUID) -> WebhookEndpoint:
-    """After a rotation, the replaced secret stops signing now instead of 24 hours after the
-    rotation (`previous_secret_expires_at` becomes null). Nothing changes without one. Added in 0.3.0."""
+    """After a rotation, the replaced secret stops signing from the next attempt instead of 24 hours
+    after the rotation (`previous_secret_expires_at` becomes null). Nothing changes without one. Added in 0.3.0."""
     return await webhooks.revoke_previous_secret(principal.tenant, endpoint_id)
 
 

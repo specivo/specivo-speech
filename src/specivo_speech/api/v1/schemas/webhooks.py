@@ -103,8 +103,9 @@ class WebhookSecretRotation(RequestModel):
 
     revoke_previous: bool = Field(
         default=False,
-        description="`true`: the current secret (and any earlier one) stops signing at once, for a secret that "
-        "leaked; deliveries carry only the new signature. `false` (default): it keeps signing for 24 hours.",
+        description="`true`: the current secret (and any earlier one) stops signing from the next attempt, for a "
+        "secret that leaked; attempts already in flight (at most the deployment's `WEBHOOK_TIMEOUT_SECS`) may "
+        "still carry it. `false` (default): it keeps signing for 24 hours.",
     )
 
 

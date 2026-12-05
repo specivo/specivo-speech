@@ -269,8 +269,15 @@ async def rotate_secret(
 
 
 def _revoke_previous(conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID) -> WebhookEndpointRow:
+    before = _endpoint(webhook_endpoints.get(conn, tenant, endpoint_id, lock="update"))
     row = _endpoint(webhook_endpoints.revoke_previous_secret(conn, tenant, endpoint_id))
-    audit_trail.record(conn, Action.WEBHOOK_ENDPOINT_PREVIOUS_SECRET_REVOKED, tenant, ("webhook_endpoint", endpoint_id))
+    audit_trail.record(
+        conn,
+        Action.WEBHOOK_ENDPOINT_PREVIOUS_SECRET_REVOKED,
+        tenant,
+        ("webhook_endpoint", endpoint_id),
+        had_previous=before.previous_secret is not None,
+    )
     return row
 
 
