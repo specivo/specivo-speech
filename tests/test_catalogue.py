@@ -160,7 +160,6 @@ NON_COMMERCIAL_SHIPPED = {
 }
 UNKNOWN_SHIPPED = {
     "wav2vec2-xls-r-300m-ftspeech-da",
-    "wav2vec2-large-xlsr-galician",
     "wav2vec2-xls-r-300m-hebrew",
     "wav2vec2-large-xlsr-hindi",
     "wav2vec2-xls-r-parlaspeech-hr",
