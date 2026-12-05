@@ -9,7 +9,8 @@
 # model holds, `decode_mb` the working memory a running job needs on top (reserved by the
 # model pool for the running job's models only). The CPU figures are measured by model
 # class (architecture and size) with int8 CTranslate2 or float32 torch on arm64, plus a margin
-# of about 10 %; the CUDA figures are estimates (`measured` is false).
+# of about 10 %: `measured: true` on the model that was measured, `measured_as: <that id>` on
+# the others of its class. The CUDA figures are estimates (neither is set).
 
 models:
   - id: gigaam-v4-ctc

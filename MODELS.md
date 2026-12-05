@@ -85,7 +85,7 @@ A rule whose model no running worker has is passed over. Pins (`models.recogniti
 
 | Id | Languages | Tier | Size | Memory (loaded + decode) | Weights licence | Use |
 |---|---|---|---|---|---|---|
-| `gigaam-v4-ctc` | ru | balanced | 472 MB | cuda 2.0 GB, cpu 1.45 GB + 0.8 GB decode (measured) | MIT | commercial |
+| `gigaam-v4-ctc` | ru | balanced | 472 MB | cuda 2.0 GB, cpu 1.45 GB + 0.95 GB decode (measured) | MIT | commercial |
 | `whisper-th-large-v3-combined` | th | accurate | 3.22 GB | cuda 10.0 GB, cpu 2.9 GB + 10.2 GB decode (measured as large-v3) | Apache-2.0 | commercial |
 | `whisper-base` | 99 languages | fast | 148 MB | cuda 1.0 GB, cpu 0.65 GB + 5.0 GB decode (measured) | MIT | commercial |
 | `whisper-small` | 99 languages | fast | 486 MB | cuda 2.0 GB, cpu 1.15 GB + 8.4 GB decode (measured) | MIT | commercial |
@@ -156,7 +156,10 @@ a running job needs on top of it (`decode`; for Whisper it is for the default ba
 The CPU figures marked measured come from an arm64 CPU with int8 CTranslate2 or float32 torch,
 by model class: every aligner of the same architecture and size shares its figures (the base
 wav2vec2 aligners: 1.15 GB loaded + 0.65 GB decode; the 1.26 GB large and XLS-R 300M aligners:
-1.85 GB + 0.9 GB; the 3.85 GB 1B aligners: 4.6 GB + 0.9 GB). The CUDA figures are estimates.
+1.85 GB + 0.9 GB; the 3.85 GB 1B aligners: 4.6 GB + 0.9 GB). One model per class was measured
+(`wav2vec2-base-960h-en`, `wav2vec2-large-xlsr-53-russian`, `nb-wav2vec2-1b-bokmaal-v2`,
+`whisper-large-v3`); the catalogue marks the others of the class with `measured_as`, naming it.
+The CUDA figures are estimates.
 [Measuring a model's memory](docs/development/measuring-model-memory.md) says how. A deployment changes
 or adds entries with a catalogue overlay (`MODELS_OVERLAY_DIR`).
 

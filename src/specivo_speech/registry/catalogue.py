@@ -100,7 +100,10 @@ class Device(_Frozen):
     loaded model holds (weights and runtime, resident). ``decode_mb`` is the working
     memory a running job needs on top of it (None: not stated, counts as 0); the model
     pool reserves it for the running job's models only. ``memory_mb``, ``decode_mb`` and
-    ``rtf`` (processing time over audio time) are estimates unless ``measured``."""
+    ``rtf`` (processing time over audio time) are estimates unless ``measured`` (this
+    model was measured on this device) or ``measured_as`` (the id of another model of the
+    same architecture and size whose measurement on this device the figures copy: applied
+    by class, not measured on this model). An entry sets at most one of the two."""
 
     device: DeviceName
     compute_types: tuple[str, ...]
@@ -108,6 +111,13 @@ class Device(_Frozen):
     decode_mb: int | None = Field(default=None, ge=0)
     rtf: float | None = Field(default=None, gt=0)
     measured: bool = False
+    measured_as: str | None = Field(default=None, pattern=ID_PATTERN)
+
+    @model_validator(mode="after")
+    def _one_source(self) -> Device:
+        if self.measured and self.measured_as is not None:
+            raise ValueError("set measured (this model was measured) or measured_as (another one was), not both")
+        return self
 
 
 class ArtifactFile(_Frozen):
@@ -466,7 +476,25 @@ def build(builtin: Sequence[tuple[str, str]], overlay: Sequence[tuple[str, str]]
     added: set[str] = set()
     for name, text in overlay:
         _apply_overlay(entries, added, name, text)
+    _check_measured_as(entries)
     return Catalogue(entries)
+
+
+def _check_measured_as(entries: Mapping[str, ModelEntry]) -> None:
+    """Every ``measured_as`` names another entry that was measured on the same device
+    (after the overlay: an overlay may correct either side)."""
+    for entry in entries.values():
+        for device in entry.devices:
+            source = device.measured_as
+            if source is None:
+                continue
+            other = entries.get(source)
+            measured = other.device(device.device) if other is not None and source != entry.id else None
+            if measured is None or not measured.measured:
+                raise CatalogueError(
+                    f"model '{entry.id}': devices.{device.device}.measured_as names '{source}', "
+                    f"which is not another model measured on {device.device}"
+                )
 
 
 def load(overlay_dir: Path | None = None) -> Catalogue:

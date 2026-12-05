@@ -275,3 +275,52 @@ def test_memory_is_what_the_loaded_model_holds_and_decode_is_on_top_of_it() -> N
     overlay = f"models:\n  - id: tiny-en\n    devices:\n      - {cpu}\n"
     corrected = catalogue.build([("base.yaml", TINY)], [("overlay.yaml", overlay)]).require("tiny-en").device("cpu")
     assert corrected is not None and corrected.decode_mb == 250
+
+
+def test_figures_applied_by_class_name_the_model_that_was_measured() -> None:
+    cat = catalogue.load()
+    th = cat.require("whisper-th-large-v3-combined").device("cpu")
+    assert th is not None and (th.measured, th.measured_as) == (False, "whisper-large-v3")
+    for entry in cat:
+        for device in entry.devices:
+            if device.measured_as is None:
+                continue
+            source = cat.require(device.measured_as).device(device.device)
+            assert source is not None and source.measured, f"{entry.id}: {device.measured_as} was not measured"
+            # Same class: the figures are the measured model's.
+            assert (device.memory_mb, device.decode_mb) == (source.memory_mb, source.decode_mb), entry.id
+    by_class = {e.id for e in cat.of_kind("aligner") if (d := e.device("cpu")) and d.measured_as}
+    measured = {e.id for e in cat.of_kind("aligner") if (d := e.device("cpu")) and d.measured}
+    assert measured == {"wav2vec2-base-960h-en", "wav2vec2-large-xlsr-53-russian", "nb-wav2vec2-1b-bokmaal-v2"}
+    assert len(by_class) + len(measured) == len(cat.of_kind("aligner"))
+
+
+SOURCE = TINY.replace("tiny-en", "tiny-src").replace("memory_mb: 100}", "memory_mb: 100, measured: true}")
+COPY = TINY.replace("models:\n", "").replace("memory_mb: 100}", "memory_mb: 100, measured_as: tiny-src}")
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (SOURCE.replace("measured: true", "measured: true, measured_as: tiny-src"), "not both"),
+        (TINY.replace("memory_mb: 100}", "memory_mb: 100, measured_as: Not An Id}"), "measured_as"),
+        (TINY.replace("memory_mb: 100}", "memory_mb: 100, measured_as: nowhere}"), "names 'nowhere'"),
+        (TINY.replace("memory_mb: 100}", "memory_mb: 100, measured_as: tiny-en}"), "names 'tiny-en'"),
+        (SOURCE.replace("measured: true", "measured: false") + COPY, "not another model measured on cpu"),
+        (SOURCE.replace("device: cpu", "device: cuda") + COPY, "not another model measured on cpu"),
+    ],
+)
+def test_measured_as_names_another_model_measured_on_the_device(text: str, message: str) -> None:
+    with pytest.raises(CatalogueError) as raised:
+        _one(text)
+    assert message in str(raised.value)
+
+
+def test_measured_as_resolves_after_the_overlay() -> None:
+    cat = _one(SOURCE + COPY)
+    device = cat.require("tiny-en").device("cpu")
+    assert device is not None and (device.measured, device.measured_as) == (False, "tiny-src")
+    # An overlay that marks the source as an estimate leaves the copy without a source.
+    overlay = "models:\n  - id: tiny-src\n    devices:\n      - {device: cpu, compute_types: [int8], memory_mb: 120}\n"
+    with pytest.raises(CatalogueError, match="'tiny-src', which is not another model measured"):
+        _one(SOURCE + COPY, overlay)
