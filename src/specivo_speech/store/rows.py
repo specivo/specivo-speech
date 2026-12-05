@@ -89,7 +89,8 @@ class FileRow:
     # The file this one was made from (the recognition audio of an upload, later
     # conversions and edits).
     derived_from_id: uuid.UUID | None = None
-    # An upload kept this long after its last job ended; None: ``expires_at`` is fixed.
+    # An upload kept this long after its last job ended; None: ``expires_at`` is fixed;
+    # 0 (``files.KEPT``) with no ``expires_at``: kept until deleted by its period.
     keep_after_use_secs: int | None = None
 
 

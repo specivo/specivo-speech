@@ -6,7 +6,8 @@
 ``backfill`` gives rows stored before 0.2.0 (which have no expiry) the date a row
 stored now would get (``housekeeper.backfill``). Rows already past it are deleted at
 the housekeeper's next sweep, so run ``--dry-run`` first and read it. Exit codes: 0
-done, 1 the schema is not current, 2 bad arguments or settings. Arguments are parsed
+done, 1 the schema is not current or the database failed (what was done before stays
+done; run it again), 2 bad arguments or settings. Arguments are parsed
 before anything that needs the server extra is imported, so ``--help`` works on the
 base install. Connection settings: POSTGRES_*; periods: RETENTION_*.
 """
@@ -53,7 +54,10 @@ def render(report: BackfillReport) -> list[str]:
     """The report as lines: a table by kind and tenant, then what to look out for."""
     from specivo_speech.housekeeper.backfill import KINDS
 
-    title = "Retention backfill, dry run: nothing was changed." if report.dry_run else "Retention backfill: done."
+    if report.dry_run:
+        title = "Retention backfill, dry run: nothing was changed."
+    else:
+        title = "Retention backfill: done." if report.complete else "Retention backfill: stopped part way."
     lines = [title, ""]
     head = f"{'kind':12} {'tenant':24} {'rows':>8} {'past due':>9} {'held':>6} {'kept':>6}  next expiry"
     rows = sorted(report.tallies.items(), key=lambda item: (KINDS.index(item[0][0]), item[0][1]))
@@ -78,7 +82,8 @@ def _notes(report: BackfillReport) -> list[str]:
     if past_due:
         notes.append(
             f"WARNING: {past_due} rows {verb} dated in the past. The housekeeper deletes them at its next "
-            "retention sweep (every HOUSEKEEPER_SWEEP_SECS), with their blobs."
+            "retention sweep (every HOUSEKEEPER_SWEEP_SECS), with their blobs; a job record waits for its "
+            "transcript when that is kept longer."
         )
     if held:
         notes.append(f"{held} files past due are read by a queued or running job: they stay until it ends.")
@@ -87,10 +92,16 @@ def _notes(report: BackfillReport) -> list[str]:
             f"{receipts} deletion receipts are older than RETENTION_RECEIPT_DAYS: the next sweep deletes them "
             "with or without this command."
         )
-    if report.running_jobs:
+    open_jobs = report.total("rows", ["open jobs"])
+    if open_jobs and not report.dry_run:
         notes.append(
-            f"{report.running_jobs} running jobs read their request before their periods were stored: what "
-            "they store in this run gets no expiry. Run this command again after they end."
+            f"{open_jobs} open jobs got their periods. One that was running, or was claimed while this ran, "
+            "stores what it makes in this run without an expiry: run this command again once they have ended."
+        )
+    elif open_jobs:
+        notes.append(
+            f"{open_jobs} open jobs would get their periods. Run this command again once they have ended: "
+            "what a running job stores in this run gets no expiry."
         )
     if report.dry_run:
         notes.append("Run `specivo-speech retention backfill` without --dry-run to store these dates.")
@@ -103,14 +114,27 @@ def main(argv: list[str] | None = None) -> int:
 
     limits = RetentionSettings().retention_limits()  # invalid: ConfigurationError, exit 2
     load_database_settings().require_database_password()
+    from sqlalchemy.exc import SQLAlchemyError
+
     from specivo_speech.housekeeper import backfill
     from specivo_speech.store import migrate
 
     try:
         migrate.require_current_schema()
-    except migrate.MigrationError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except (migrate.MigrationError, SQLAlchemyError) as exc:
+        print(f"error: {str(exc).strip()[:500]}", file=sys.stderr)
         return 1
-    report = backfill.run(limits, dry_run=args.dry_run, batch=args.batch)
+    report = backfill.BackfillReport(dry_run=args.dry_run)
+    try:
+        backfill.run(limits, dry_run=args.dry_run, batch=args.batch, into=report)
+    except SQLAlchemyError as exc:
+        report.complete = False
+        print("\n".join(render(report)))
+        print(
+            f"error: the run stopped: {str(exc).strip()[:500]}\n"
+            "What is listed above was done (each page is committed); run the command again to finish.",
+            file=sys.stderr,
+        )
+        return 1
     print("\n".join(render(report)))
     return 0

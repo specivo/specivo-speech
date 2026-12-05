@@ -8,8 +8,9 @@ sweep. A row gets the date a row stored now would get, from the same rules
 - **jobs** (ended): the record expires ``retain_secs`` after the job ended. The job
   stores the periods it goes by in ``request["expiry"]``, as a job submitted now does.
 - **open jobs** (queued or running): they store their periods, and their record is dated
-  when they end. A running job already read its request: what it stores in this run gets
-  no expiry, so the command is run again once it has ended.
+  when they end. A job that is running (or is claimed while the command runs) already read
+  its request: what it stores in this run gets no expiry, so the command is run again once
+  the open jobs have ended.
 - **transcripts**: ``transcript_days`` after they were stored, by their job's periods.
 - **outputs** (conversions and edits): ``output_days`` after they were made, by the
   periods of the job that wrote them.
@@ -80,7 +81,7 @@ class Tally:
 class BackfillReport:
     dry_run: bool
     tallies: dict[tuple[str, str], Tally] = field(default_factory=dict)  # (kind, tenant name)
-    running_jobs: int = 0  # running jobs given their periods: run again after they end
+    complete: bool = True  # False: stopped part way (a database error)
 
     def tally(self, kind: str, tenant: str) -> Tally:
         return self.tallies.setdefault((kind, tenant), Tally())
@@ -109,7 +110,8 @@ class _TenantRun:
         self.now = now
 
     def run(self) -> None:
-        self._pages(lambda conn, after: backfill.undated_jobs(conn, self.tenant, after, self.batch), self._jobs)
+        # Jobs last: transcripts and outputs read their job's request as it was before
+        # this run, so a dry run and a real run count the same.
         self._pages(
             lambda conn, after: backfill.undated_transcripts(conn, self.tenant, after, self.batch), self._transcripts
         )
@@ -121,6 +123,7 @@ class _TenantRun:
             lambda conn, after: backfill.undated_files(conn, self.tenant, SOURCE_ROLES, after, self.batch),
             self._uploads,
         )
+        self._pages(lambda conn, after: backfill.undated_jobs(conn, self.tenant, after, self.batch), self._jobs)
         self._receipts()
 
     def _pages(
@@ -153,19 +156,18 @@ class _TenantRun:
             backfill.date_jobs(conn, self.tenant, dated)
 
     def _job(self, job: backfill.UndatedJob) -> backfill.JobDate | None:
-        stored = "expiry" in job.request
+        stored = retention.stored_periods(job.request) is not None
         periods = retention.job_periods(job.request, job.retain_secs, self.periods)
         request = {**job.request, "expiry": periods.request}
         if job.finished_at is None:  # open: its record is dated when it ends
             if stored:
                 return None
             self._tally("open jobs").rows += 1  # no date yet: dated when it ends
-            self.report.running_jobs += job.status == "running"
             return backfill.JobDate(job.id, request, periods.retain_secs)
         expires_at = _after(job.finished_at, periods.retain_secs)
-        self._tally("jobs").count(expires_at, self.now)
         if stored and expires_at is None:
-            return None  # kept by the periods it stored: nothing to write
+            return None  # kept by the periods it stored (0.2.0 on): not a row to backfill
+        self._tally("jobs").count(expires_at, self.now)
         return backfill.JobDate(job.id, request, periods.retain_secs, job.finished_at, expires_at)
 
     # -- transcripts -------------------------------------------------------------------
@@ -175,6 +177,8 @@ class _TenantRun:
         for row in rows:
             periods = retention.job_periods(row.request, row.retain_secs, self.periods)
             expires_at = _after(row.created_at, periods.secs("transcript_days"))
+            if expires_at is None and retention.stored_periods(row.request) is not None:
+                continue  # kept by the periods its job stored (0.2.0 on)
             self._tally("transcripts").count(expires_at, self.now)
             if expires_at is not None:
                 dated.append((row.id, expires_at))
@@ -191,8 +195,7 @@ class _TenantRun:
             periods = retention.job_periods(makers.get(row.id), None, self.periods)
             expires_at = _after(row.created_at, periods.secs("output_days"))
             self._tally("outputs").count(expires_at, self.now, self._in_use(conn, row.id))
-            if expires_at is not None:
-                dated.append(backfill.FileDate(row.id, expires_at, None))
+            dated.append(backfill.FileDate(row.id, expires_at, files.KEPT if expires_at is None else None))
         if self.apply and dated:
             backfill.date_files(conn, self.tenant, dated)
 
@@ -203,8 +206,7 @@ class _TenantRun:
             used = files.last_use(conn, self.tenant, row.id) if keep is not None else None
             expires_at = _after(max(row.created_at, used or row.created_at), keep)
             self._tally("uploads").count(expires_at, self.now, self._in_use(conn, row.id))
-            if expires_at is not None:
-                dated.append(backfill.FileDate(row.id, expires_at, keep))
+            dated.append(backfill.FileDate(row.id, expires_at, files.KEPT if keep is None else keep))
         if self.apply and dated:
             backfill.date_files(conn, self.tenant, dated)
 
@@ -223,11 +225,20 @@ class _TenantRun:
             tally.past_due += due
 
 
-def run(limits: retention.Limits, *, dry_run: bool, batch: int = 500, now: datetime | None = None) -> BackfillReport:
-    """Backfill every live tenant (``dry_run``: count only, change nothing)."""
+def run(
+    limits: retention.Limits,
+    *,
+    dry_run: bool,
+    batch: int = 500,
+    now: datetime | None = None,
+    into: BackfillReport | None = None,
+) -> BackfillReport:
+    """Backfill every live tenant (``dry_run``: count only, change nothing). ``into``:
+    the report to fill, still holding what was done when the run fails part way (the
+    pages done by then are committed)."""
     if batch < 1:
         raise ValueError("batch: 1 or more")
-    report = BackfillReport(dry_run=dry_run)
+    report = into or BackfillReport(dry_run=dry_run)
     at = now or datetime.now(UTC)
     with begin() as conn:
         rows = [t for t in tenants.list_all(conn) if t.status in LIVE_TENANTS]

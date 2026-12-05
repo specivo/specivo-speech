@@ -184,9 +184,12 @@ It gives every row without an expiry the date a row stored now would get, from t
 | `uploads` | the upload period, counted again after each later job | the end of the last job that read it, or the upload |
 | `receipts` | nothing: counted only | when it was written (`RETENTION_RECEIPT_DAYS`) |
 
-- A job submitted from 0.2.0 on stored its periods: it, its transcript and its outputs go by
-  those. Every other row goes by its tenant's periods now.
-- A row whose period is `0` (kept until deleted) stays without a date (`kept` in the report).
+- Only data from before 0.2.0 is touched. A job submitted from 0.2.0 on stored its periods:
+  it, its transcript and its outputs go by those, and one kept until deleted that way is not
+  listed. An upload or output stored from 0.2.0 on without a period is marked as kept and is
+  never dated either. Every other row goes by its tenant's periods now.
+- A row from before 0.2.0 whose period is now `0` (kept until deleted) gets no date (`kept` in
+  the report) and is marked as decided: a later run, with other periods, leaves it.
 - Recognition audio has no date of its own (it goes with its upload). Tenants being purged are
   skipped.
 
@@ -202,9 +205,9 @@ transcripts  acme                          118        64      0      0  2026-12-
 uploads      acme                          120       117      1      0  2026-12-06 08:40 UTC
 
 rows: without an expiry; past due: their date has passed; held: past due, but a queued or running job reads the file; kept: kept until deleted (no date); open jobs: periods stored, dated when they end.
-WARNING: 193 rows would be dated in the past. The housekeeper deletes them at its next retention sweep (every HOUSEKEEPER_SWEEP_SECS), with their blobs.
+WARNING: 193 rows would be dated in the past. The housekeeper deletes them at its next retention sweep (every HOUSEKEEPER_SWEEP_SECS), with their blobs; a job record waits for its transcript when that is kept longer.
 1 files past due are read by a queued or running job: they stay until it ends.
-1 running jobs read their request before their periods were stored: what they store in this run gets no expiry. Run this command again after they end.
+2 open jobs would get their periods. Run this command again once they have ended: what a running job stores in this run gets no expiry.
 Run `specivo-speech retention backfill` without --dry-run to store these dates.
 ```
 
@@ -213,15 +216,18 @@ Run `specivo-speech retention backfill` without --dry-run to store these dates.
   want, raise the periods first and run the dry run again.
 - **Jobs in flight keep their data.** A file that a queued or running job reads is never
   deleted while it does (`held`); an upload then gets its period again from the end of that
-  job. Queued jobs store their periods, so what they make expires like new data. A running job
-  read its request before the backfill: what it stores in this run gets no date, and the report
-  says how many there are. Run the command again after they end.
+  job, an output with a fixed date goes at the next sweep after it. Open jobs store their
+  periods, so what a job claimed after the backfill makes expires like new data. A job that
+  was running, or was claimed while the command ran, read its request before: what it stores
+  in this run gets no date. When the report lists open jobs, run the command again once they
+  have ended.
 - **Safe to repeat, and beside the running service.** It works per tenant, `--batch` rows (500
   by default) per transaction, and changes only rows that still have no date (a job only while
   it is in the state it was read in). A second run changes nothing that has one.
 - **Exit codes:** `0` done (dry run or not); `1` the database schema is not current (run
-  `specivo-speech migrate` first); `2` a bad argument or an invalid setting (for example a
-  `RETENTION_*` default above its cap), with a message naming it.
+  `specivo-speech migrate` first) or the database failed part way (the report shows what was
+  done, which stays done; run the command again to finish); `2` a bad argument or an invalid
+  setting (for example a `RETENTION_*` default above its cap), with a message naming it.
 - It needs the database settings and the same `RETENTION_*` settings as the API and the
   housekeeper; run it where they run (for example `docker compose exec housekeeper
   specivo-speech retention backfill --dry-run`).

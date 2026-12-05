@@ -214,8 +214,9 @@ Retention and the housekeeper (added in 0.2.0):
      the dry run again, or back up the data first.
   4. `specivo-speech retention backfill` stores the dates. It is safe to run again: rows that
      have a date are never changed.
-  5. If it reported running jobs, run it again after they have ended: what a job running
-     during the backfill stores gets no date until then.
+  5. If it listed open jobs, run it again once they have ended: what a job running during
+     the backfill stores gets no date until then. Uploads and outputs stored from 0.2.0 on
+     without a period, and jobs that stored theirs, are never dated by it.
 
   See [Retention and deletion](operators/retention.md#dating-data-from-before-020).
 - **New defaults delete data.** After the upgrade, new uploads go 24 hours after their last job,

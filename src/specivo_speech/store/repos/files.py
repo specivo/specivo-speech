@@ -11,9 +11,12 @@ and times; its name, client reference, metadata and checksum are cleared.
 Expiry (added in 0.2.0): an upload expires ``keep_after_use_secs`` after its last job
 ended (the expiry sweep moves ``expires_at`` on, ``extend_expiry``), or at a fixed time
 (``ttl_seconds``); a conversion's or an edit's output at a fixed time; a recognition copy
-has none (it goes with its upload). The housekeeper finds what is due (``expired``) and
-deletes it through ``deletions``; a tombstone no job and no file refers to any more is
-removed after a while (``tombstones``, ``delete_tombstones``).
+has none (it goes with its upload). An upload or output stored without a period (kept
+until deleted) is marked ``keep_after_use_secs = KEPT`` (0), so ``retention backfill``
+tells it from a row stored before 0.2.0 (both have no ``expires_at``). The housekeeper
+finds what is due (``expired``) and deletes it through ``deletions``; a tombstone no job
+and no file refers to any more is removed after a while (``tombstones``,
+``delete_tombstones``).
 """
 
 from __future__ import annotations
@@ -54,6 +57,16 @@ class NewFile:
 
 def _expiry(keep_secs: int | None) -> Any:
     return None if keep_secs is None else utc_after(keep_secs)
+
+
+# ``keep_after_use_secs`` of a file kept until deleted by its period (no ``expires_at``).
+KEPT = 0
+
+
+def _after_use(keep_secs: int | None, after_use: bool) -> int | None:
+    if keep_secs is None:
+        return KEPT
+    return keep_secs if after_use else None
 
 
 _COLUMNS = (
@@ -115,7 +128,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewFile) -> FileRow:
             client_ref=new.client_ref,
             metadata=new.metadata,
             expires_at=_expiry(new.keep_secs),
-            keep_after_use_secs=new.keep_secs if new.after_use else None,
+            keep_after_use_secs=_after_use(new.keep_secs, new.after_use),
         )
         .returning(*_COLUMNS)
     )
@@ -138,6 +151,8 @@ def create_derived(conn: Connection, tenant: TenantContext, new: NewDerivedFile)
             sha256=new.sha256,
             media=new.media,
             expires_at=_expiry(new.keep_secs),
+            # A recognition copy goes with its source: no period of its own to mark.
+            keep_after_use_secs=None if new.role == "recognition" else _after_use(new.keep_secs, False),
         )
         .returning(*_COLUMNS)
     )

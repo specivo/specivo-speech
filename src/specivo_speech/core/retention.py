@@ -196,11 +196,18 @@ def new_job_expiry(periods: Periods, transcript_days: int | None = None) -> JobE
     return JobExpiry(values, None if days is None else days * DAY)
 
 
+def stored_periods(request: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """The periods a job stored when it was submitted (0.2.0 on); None for a job
+    submitted before 0.2.0."""
+    stored = (request or {}).get("expiry")
+    return stored if isinstance(stored, Mapping) else None
+
+
 def job_periods(request: Mapping[str, Any] | None, retain_secs: int | None, periods: Periods) -> JobExpiry:
     """The periods a stored job and what it made go by: those it stored when it was
-    submitted (0.2.0 on), else, for a job submitted before 0.2.0 (which stored none),
-    those a job of its tenant submitted now would store (``new_job_expiry``)."""
-    stored = (request or {}).get("expiry")
-    if isinstance(stored, Mapping):
+    submitted (``stored_periods``), else, for a job submitted before 0.2.0, those a job
+    of its tenant submitted now would store (``new_job_expiry``)."""
+    stored = stored_periods(request)
+    if stored is not None:
         return JobExpiry(dict(stored), retain_secs)
     return new_job_expiry(periods)

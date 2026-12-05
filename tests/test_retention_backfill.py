@@ -21,7 +21,8 @@ from specivo_speech.core.settings import RetentionSettings
 from specivo_speech.housekeeper import backfill
 from specivo_speech.store import migrate
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import deletions, tenants
+from specivo_speech.store.repos import backfill as backfill_repo
+from specivo_speech.store.repos import deletions, files, tenants
 from specivo_speech.store.tables import files as files_table
 from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.store.tables import transcripts as transcripts_table
@@ -174,7 +175,7 @@ class TestBackfill:
         assert _must(transcripts_table, transcript_id)["expires_at"] is None
         report = _run()
         assert _must(transcripts_table, transcript_id)["expires_at"] is None
-        assert report.tallies["transcripts", "north"].kept == 1
+        assert ("transcripts", "north") not in report.tallies  # not a row to backfill
 
     def test_an_output_by_the_job_that_wrote_it(self, north: Tenant, store) -> None:
         source = _upload(store, north)
@@ -182,7 +183,7 @@ class TestBackfill:
         job_id = _job(north, source)
         _set(jobs_table, job_id, type="conversion", result={"output_file_ids": [str(output)]})
         made = datetime.now(UTC) - 3 * DAY
-        _set(files_table, output, created_at=made)
+        _legacy_file(output, made)
         request = dict(_must(jobs_table, job_id)["request"])
         request["expiry"] = {**request["expiry"], "output_days": 2}
         _set(jobs_table, job_id, request=request)
@@ -200,6 +201,53 @@ class TestBackfill:
         assert len(_receipts_of(north)) == 1
 
 
+class TestKeptSince020:
+    """Rows stored from 0.2.0 on without a period are marked kept and never dated."""
+
+    KEEP = RetentionSettings(
+        RETENTION_SOURCE_HOURS=0, RETENTION_SOURCE_MAX_HOURS=0, RETENTION_OUTPUT_DAYS=0, RETENTION_OUTPUT_MAX_DAYS=0
+    ).retention_limits()
+
+    def test_an_upload_and_an_output_kept_by_their_period_stay_kept(self, north: Tenant, store) -> None:
+        kept = retention.source_expiry(retention.resolve(self.KEEP, {}))
+        upload = _upload(store, north, keep_secs=kept.keep_secs, after_use=kept.after_use)
+        output = _derived(store, north, upload, "converted", keep_secs=None)  # its job record is gone
+        copy = helpers.add_recognition_copy(store, north.context, upload)
+        assert [_must(files_table, f)["keep_after_use_secs"] for f in (upload, output, copy)] == [
+            files.KEPT,
+            files.KEPT,
+            None,
+        ]
+        before = [_must(files_table, f) for f in (upload, output)]
+        assert _run().tallies == {}  # the default periods now: still not dated
+        assert [_must(files_table, f) for f in (upload, output)] == before
+
+    def test_an_old_upload_kept_by_the_periods_now_is_marked_once(self, north: Tenant, store) -> None:
+        upload = _upload(store, north)
+        _legacy_file(upload, datetime.now(UTC) - 10 * DAY)
+        assert _run(limits=self.KEEP).tallies["uploads", "north"].kept == 1
+        row = _must(files_table, upload)
+        assert row["expires_at"] is None and row["keep_after_use_secs"] == files.KEPT
+        assert _run().tallies == {}  # decided: a later run with other periods leaves it
+
+    def test_a_tenant_being_purged_is_skipped(self, north: Tenant, store) -> None:
+        _, job_id, _ = _legacy_transcribed(store, north, age=100 * DAY)
+        with begin() as conn:
+            tenants.mark_deleting(conn, north.id)
+        assert _run().tallies == {}
+        assert _must(jobs_table, job_id)["expires_at"] is None
+
+    def test_a_job_retried_between_the_read_and_the_write_is_left(self, north: Tenant, store) -> None:
+        _, job_id, _ = _legacy_transcribed(store, north, age=100 * DAY)
+        with begin(north.context) as conn:
+            (row,) = backfill_repo.undated_jobs(conn, north.context, None, 10)
+        _set(jobs_table, job_id, finished_at=datetime.now(UTC))  # it ended again meanwhile
+        date = backfill_repo.JobDate(row.id, {"expiry": {}}, 60, row.finished_at, datetime.now(UTC))
+        with begin(north.context) as conn:
+            assert backfill_repo.date_jobs(conn, north.context, [date]) == 0
+        assert _must(jobs_table, job_id)["expires_at"] is None
+
+
 class TestOpenJobs:
     def test_a_queued_job_stores_its_periods_and_its_transcript_is_dated(self, north: Tenant, store) -> None:
         file_id = _upload(store, north)
@@ -208,7 +256,7 @@ class TestOpenJobs:
         _legacy_job(job_id)
         _legacy_file(file_id, datetime.now(UTC) - 3 * DAY)  # past due, but the job reads it
         report = _run()
-        assert report.tallies["open jobs", "north"].rows == 1 and report.running_jobs == 0
+        assert report.tallies["open jobs", "north"].rows == 1
         assert report.tallies["uploads", "north"].held == 1
         job = _must(jobs_table, job_id)
         assert job["request"]["expiry"]["transcript_days"] == 30 and job["retain_secs"] == 90 * 86400
@@ -227,8 +275,8 @@ class TestOpenJobs:
         claimed = helpers.claim()  # read its request before the backfill
         _legacy_file(file_id, datetime.now(UTC) - 3 * DAY)
         report = _run()
-        assert report.running_jobs == 1 and report.tallies["uploads", "north"].held == 1
-        assert "Run this command again after they end" in "\n".join(retention_cli.render(report))
+        assert report.tallies["open jobs", "north"].rows == 1 and report.tallies["uploads", "north"].held == 1
+        assert "run this command again once they have ended" in "\n".join(retention_cli.render(report))
         assert _sweeper(store).run_once().files == 0
         assert _must(files_table, file_id)["status"] == "ready"  # nothing lost mid-run
         transcript_id = helpers.succeed(claimed, store)
@@ -271,6 +319,18 @@ class TestCommand:
         connected.setattr(migrate, "require_current_schema", refuse)
         assert cli.main(["retention", "backfill"]) == 1
         assert "0003_deletion_receipts" in capsys.readouterr().err
+
+    def test_a_database_failure_part_way_exits_1_with_what_was_done(self, connected, north, store, capsys) -> None:
+        from sqlalchemy.exc import OperationalError
+
+        def fail(self: Any) -> None:
+            raise OperationalError("UPDATE jobs", {}, Exception("connection lost"))
+
+        _legacy_transcribed(store, north, age=DAY)
+        connected.setattr(backfill._TenantRun, "run", fail)
+        assert cli.main(["retention", "backfill"]) == 1
+        captured = capsys.readouterr()
+        assert "stopped part way" in captured.out and "run the command again" in captured.err
 
     def test_bad_arguments_exit_2(self, connected) -> None:
         for argv in (["retention"], ["retention", "backfill", "--batch", "0"]):

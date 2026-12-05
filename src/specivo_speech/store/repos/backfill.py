@@ -49,12 +49,14 @@ class UndatedFile:
 def undated_files(
     conn: Connection, tenant: TenantContext, roles: Sequence[str], after: uuid.UUID | None, limit: int
 ) -> list[UndatedFile]:
-    """Live files of these roles without an expiry, in id order after ``after``."""
+    """Live files of these roles stored before 0.2.0 (no expiry, and not marked kept
+    by their period: ``files.KEPT``), in id order after ``after``."""
     stmt = select(files.c.id, files.c.created_at, files.c.derived_from_id).where(
         files.c.tenant_id == tenant.tenant_id,
         files.c.role.in_(list(roles)),
         files.c.status != "deleted",
         files.c.expires_at.is_(None),
+        files.c.keep_after_use_secs.is_(None),
     )
     return all_rows(conn, _page(stmt, files.c.id, after, limit), UndatedFile)
 
@@ -84,13 +86,15 @@ def output_makers(
 @dataclass(frozen=True)
 class FileDate:
     id: uuid.UUID
-    expires_at: datetime
+    # None with ``keep_after_use_secs = files.KEPT``: kept until deleted by its period.
+    expires_at: datetime | None
     keep_after_use_secs: int | None
 
 
 @tenant_scoped
 def date_files(conn: Connection, tenant: TenantContext, dated: Sequence[FileDate]) -> int:
-    """Give these live files their expiry where they still have none; how many changed."""
+    """Give these live files their expiry (or mark them kept) where they still have
+    neither; how many changed."""
     done = 0
     for row in dated:
         stmt = (
@@ -100,6 +104,7 @@ def date_files(conn: Connection, tenant: TenantContext, dated: Sequence[FileDate
                 files.c.id == row.id,
                 files.c.status != "deleted",
                 files.c.expires_at.is_(None),
+                files.c.keep_after_use_secs.is_(None),
             )
             .values(expires_at=row.expires_at, keep_after_use_secs=row.keep_after_use_secs, updated_at=utcnow())
         )
