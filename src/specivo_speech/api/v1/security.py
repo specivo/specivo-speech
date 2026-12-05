@@ -53,18 +53,21 @@ def _rate_limited(retry_after: int, headers: dict[str, str] | None = None) -> Ap
 
 
 async def _authenticated(token: str | None, host: str | None, settings: Settings) -> Principal:
-    """The key's principal, behind the throttle of failed lookups by client address."""
-    key_hash = keys.hash_key(token) if token and token.startswith(keys.KEY_PREFIX) else None
+    """The key's principal, behind the throttle of failed lookups by client address. A
+    missing token or one that is not shaped like a key costs no lookup: 401 at once,
+    never counted."""
+    if not token or not token.startswith(keys.KEY_PREFIX):
+        raise _unauthorized()
+    key_hash = keys.hash_key(token)
     per_minute, burst = settings.auth_failures_per_minute, settings.auth_failure_burst
     wait = rate_limit.AUTH_FAILURES.refused(host, key_hash, per_minute, burst)
     if wait is not None:
         raise _rate_limited(wait)
     principal = await authenticate(token)
     if principal is None:
-        rate_limit.AUTH_FAILURES.failed(host, per_minute, burst)
+        rate_limit.AUTH_FAILURES.failed(host, key_hash, per_minute, burst)
         raise _unauthorized()
-    if key_hash is not None:
-        rate_limit.AUTH_FAILURES.succeeded(key_hash)
+    rate_limit.AUTH_FAILURES.succeeded(key_hash)
     return principal
 
 

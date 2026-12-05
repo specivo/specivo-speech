@@ -285,6 +285,9 @@ def _create_key(conn: Any, args: argparse.Namespace) -> int:
 
     if args.scopes is None and not args.operator:
         return _fail("give --scopes, --operator or both")
+    rpm = args.requests_per_minute
+    if rpm is not None and not 0 <= rpm <= quotas.LIMIT_MAX:
+        return _fail(f"--requests-per-minute must be 0 to {quotas.LIMIT_MAX}")
     scopes = keygen.parse_scopes(args.scopes) if args.scopes is not None else []
     if args.operator:
         scopes.append(keygen.OPERATOR)
@@ -298,10 +301,8 @@ def _create_key(conn: Any, args: argparse.Namespace) -> int:
         return _fail(f"tenant {args.tenant!r} has a key named {args.name!r}; pick another name")
     expires_in = None if args.expires_in_days is None else args.expires_in_days * 86400
     row, key = keys.create(conn, context, name=args.name, scopes=scopes, expires_in_secs=expires_in)
-    if args.requests_per_minute:
-        if args.requests_per_minute < 0:
-            return _fail("--requests-per-minute must be 0 or more")
-        keys.set_rate_limits(conn, row.prefix, {"requests_per_minute": args.requests_per_minute})
+    if rpm:
+        keys.set_rate_limits(conn, row.prefix, {"requests_per_minute": rpm})
     print(key)
     print(_STORE_HINT, file=sys.stderr)
     return 0

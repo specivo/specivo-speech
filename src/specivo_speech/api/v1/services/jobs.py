@@ -20,6 +20,7 @@ from specivo_speech.api.v1.schemas.jobs import (
     JobResource,
     JobStatus,
 )
+from specivo_speech.api.v1.services import admission
 from specivo_speech.api.v1.services.creates import Answer, job_location
 from specivo_speech.api.v1.services.files import remove_blobs
 from specivo_speech.blob.base import BlobStore
@@ -111,7 +112,8 @@ async def cancel(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
     return Answer(status, job_resource(job), job_location(job.id))
 
 
-def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow:
+def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -> JobRow:
+    admission.lock_tenant(conn, tenant)  # tenant, then job and file: the order every submit locks in
     job = _found(jobs.get(conn, tenant, job_id, lock="update"))
     if job.status != JobStatus.FAILED:
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, f"Only a failed job can be retried; this one is {job.status}.")
@@ -119,6 +121,7 @@ def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow
     source = files.get(conn, tenant, job.input_file_id, lock="share") if job.input_file_id else None
     if source is None or source.status != "ready":
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, "The job's input file is no longer available.")
+    admission.admit(conn, tenant, settings, pools=(job.pool,), audio_ms=job.audio_ms)
     previous = {"attempts": job.attempts, "error_code": (job.error or {}).get("code")}
     retried = jobs.retry(conn, tenant, job_id)
     if retried is None:  # changed meanwhile
@@ -127,9 +130,9 @@ def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow
     return retried
 
 
-async def retry(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
+async def retry(tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -> Answer:
     async with abegin(tenant) as conn:
-        job = await conn.run_sync(_retry, tenant, job_id)
+        job = await conn.run_sync(_retry, tenant, job_id, settings)
     return Answer(200, job_resource(job), job_location(job.id))
 
 

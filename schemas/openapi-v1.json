@@ -323,7 +323,7 @@
             }
           },
           "413": {
-            "description": "Body, file or transcript to render above the deployment's limit (`too_large`).",
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself. Codes: `too_large`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1651,7 +1651,7 @@
             }
           },
           "413": {
-            "description": "Body, file or transcript to render above the deployment's limit (`too_large`).",
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself. Codes: `too_large`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1714,7 +1714,7 @@
             }
           },
           "429": {
-            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`). Codes: `queue_full`, `quota_exceeded`, `rate_limited`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1985,7 +1985,7 @@
             }
           },
           "413": {
-            "description": "Body, file or transcript to render above the deployment's limit (`too_large`).",
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself. Codes: `too_large`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2048,7 +2048,7 @@
             }
           },
           "429": {
-            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`). Codes: `queue_full`, `quota_exceeded`, `rate_limited`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2309,7 +2309,7 @@
             }
           },
           "413": {
-            "description": "Body, file or transcript to render above the deployment's limit (`too_large`).",
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself. Codes: `too_large`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2372,7 +2372,7 @@
             }
           },
           "429": {
-            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`). Codes: `queue_full`, `quota_exceeded`, `rate_limited`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3477,7 +3477,7 @@
           "jobs"
         ],
         "summary": "Retry a failed job",
-        "description": "Back to `queued` with the same request and fresh attempts. Only a `failed` job whose input\nfile still exists; else 409 `job_not_retryable`.",
+        "description": "Back to `queued` with the same request and fresh attempts. Only a `failed` job whose input\nfile still exists; else 409 `job_not_retryable`. Admitted again like a new job (added in 0.3.0):\nthe tenant's queue limits and audio quotas apply.",
         "operationId": "retry_job_v1_jobs__job_id__retry_post",
         "security": [
           {
@@ -3613,6 +3613,27 @@
               }
             }
           },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself. Codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
           "422": {
             "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
             "content": {
@@ -3635,7 +3656,7 @@
             }
           },
           "429": {
-            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`). Codes: `queue_full`, `quota_exceeded`, `rate_limited`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4277,7 +4298,7 @@
             }
           },
           "413": {
-            "description": "Body, file or transcript to render above the deployment's limit (`too_large`). Codes: `too_large`.",
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself. Codes: `too_large`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4657,7 +4678,7 @@
             }
           },
           "413": {
-            "description": "Body, file or transcript to render above the deployment's limit (`too_large`). Codes: `too_large`.",
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself. Codes: `too_large`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7860,10 +7881,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Inclusive start, RFC 3339 with an offset. Default: the start of the current UTC month.",
+              "description": "Inclusive start, RFC 3339 with an offset. Default: the start of the UTC month `to` is in.",
               "title": "From"
             },
-            "description": "Inclusive start, RFC 3339 with an offset. Default: the start of the current UTC month."
+            "description": "Inclusive start, RFC 3339 with an offset. Default: the start of the UTC month `to` is in."
           },
           {
             "name": "to",
@@ -8429,7 +8450,7 @@
             }
           },
           "413": {
-            "description": "Body, file or transcript to render above the deployment's limit (`too_large`). Codes: `too_large`.",
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself. Codes: `too_large`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8492,7 +8513,7 @@
             }
           },
           "429": {
-            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`). Codes: `quota_exceeded`, `rate_limited`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14505,7 +14526,7 @@
         }
       },
       "RateLimitPolicy": {
-        "description": "Only for a key or tenant with a requests-per-minute limit: each policy's quota and window in seconds, e.g. `\"key\";q=60;w=60, \"tenant\";q=600;w=60`. `key`: the key's own limit; `tenant`: all keys of the tenant together (per API process).",
+        "description": "Only for a key or tenant with a requests-per-minute limit: each policy's quota and window in seconds, e.g. `\"key\";q=60;w=60, \"tenant\";q=600;w=60`. `key`: the key's own limit; `tenant`: all keys of the tenant together (per API process). Sent once the key passed its networks: not on 403 `address_not_allowed` nor on the 429 of too many failed keys.",
         "schema": {
           "type": "string"
         }

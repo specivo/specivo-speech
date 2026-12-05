@@ -257,8 +257,8 @@ class TestAffinity:
         affine = _planned(north, "gigaam-v4-ctc", ago=20)
         real = claiming._affine_choice
 
-        def taken_meanwhile(conn, pool, affinity, policy):
-            chosen = real(conn, pool, affinity, policy)
+        def taken_meanwhile(conn, lane, affinity):
+            chosen = real(conn, lane, affinity)
             assert chosen == affine
             with guard.unguarded():
                 conn.execute(update(jobs_table).where(jobs_table.c.id == affine).values(run_after=utc_after(3600)))

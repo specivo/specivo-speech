@@ -223,6 +223,7 @@ def _answer(job: JobRow) -> Answer:
 
 def _for_file(conn: Connection, tenant: TenantContext, body: TranscriptionRequest, submit: _Submit) -> JobRow:
     # FOR SHARE: a delete of the file waits until the job is in (and then refuses).
+    admission.lock_tenant(conn, tenant)  # tenant, then file: the order every submit locks in
     file = readable(files.get(conn, tenant, body.file_id, lock="share"))
     return submit(conn, tenant, file)
 
@@ -276,11 +277,14 @@ class _Multipart:
         return self._hash(filename, options, size, sha256)
 
     async def create(self) -> Answer:
-        filename, options = await self._fields()
         settings = self.idem.settings
-        # Refuse what cannot run before the upload is stored.
+        # The queue and the storage quota, before the body is read; the request's own
+        # options before the upload is stored.
         async with abegin(self.tenant) as conn:
-            await conn.run_sync(_precheck, self.tenant, options, settings)
+            await conn.run_sync(_room_for_one_more, self.tenant, settings)
+        filename, options = await self._fields()
+        async with abegin(self.tenant) as conn:
+            await conn.run_sync(_plan_now, self.tenant, options, settings)
         stored = await store_upload(self.blobs, (await self.reader.read()).file, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
         submit = _Submit(self.key_id, options, settings, self.idem, request_hash)
@@ -294,12 +298,11 @@ class _Multipart:
         return _answer(job)
 
 
-def _precheck(conn: Connection, tenant: TenantContext, options: TranscriptionOptions, settings: Settings) -> None:
-    """Before an upload is received: the request can run, the queue takes a job, and the
-    tenant has room for a byte more."""
+def _room_for_one_more(conn: Connection, tenant: TenantContext, settings: Settings) -> None:
+    """Before an upload is received: the queue takes a job, and the tenant has room for a
+    byte more (the job is admitted again with its size once stored)."""
     admission.admit(conn, tenant, settings, pools=(pools.MEDIA, pools.INFERENCE), audio_ms=None)
     admission.check_storage(conn, tenant, settings, 1)
-    _plan_now(conn, tenant, options, settings)
 
 
 def _upload_and_submit(

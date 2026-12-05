@@ -30,7 +30,8 @@ REQUEST_BODY = {
         errors={
             400: (),
             404: (),
-            413: (),
+            413: ("too_large",),
+            429: ("queue_full", "quota_exceeded", "rate_limited"),
             415: (),
             409: (
                 "idempotency_key_reused",

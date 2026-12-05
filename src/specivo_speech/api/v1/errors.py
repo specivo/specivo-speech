@@ -162,7 +162,8 @@ STATUS_DESCRIPTIONS: dict[int, str] = {
     409: "A conflict with the state of a resource or of an idempotency key.",
     410: "Gone for good: a transcript deleted by retention (`transcript_expired`) or by "
     "`DELETE /v1/transcripts/{id}` (`transcript_deleted`).",
-    413: "Body, file or transcript to render above the deployment's limit (`too_large`).",
+    413: "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` "
+    "(added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself.",
     415: "Content type not accepted by this route (`unsupported_media_type`).",
     422: "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
     429: "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. "

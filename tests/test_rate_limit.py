@@ -80,31 +80,53 @@ class TestAuthThrottle:
         clock = FakeClock()
         throttle = rate_limit.AuthThrottle(clock)
         for _ in range(3):
-            assert throttle.refused("198.51.100.7", None, 30, 3) is None
-            throttle.failed("198.51.100.7", 30, 3)
-        assert throttle.refused("198.51.100.7", None, 30, 3) == 2
-        assert throttle.refused("198.51.100.8", None, 30, 3) is None  # another address
+            assert throttle.refused("198.51.100.7", "h", 30, 3) is None
+            throttle.failed("198.51.100.7", "h", 30, 3)
+        assert throttle.refused("198.51.100.7", "h", 30, 3) == 2
+        assert throttle.refused("198.51.100.8", "h", 30, 3) is None  # another address
         clock.now += 2
-        assert throttle.refused("198.51.100.7", None, 30, 3) is None
+        assert throttle.refused("198.51.100.7", "h", 30, 3) is None
+
+    def test_failures_beyond_an_empty_bucket_do_not_lengthen_the_wait(self) -> None:
+        throttle = rate_limit.AuthThrottle(FakeClock())
+        for _ in range(50):
+            throttle.failed("198.51.100.7", "h", 30, 3)
+        assert throttle.refused("198.51.100.7", "h", 30, 3) == 2
 
     def test_a_key_that_authenticated_lately_passes(self) -> None:
         clock = FakeClock()
         throttle = rate_limit.AuthThrottle(clock)
         throttle.succeeded("good-hash")
         for _ in range(3):
-            throttle.failed("198.51.100.7", 30, 3)
+            throttle.failed("198.51.100.7", "bad-hash", 30, 3)
         assert throttle.refused("198.51.100.7", "good-hash", 30, 3) is None
         assert throttle.refused("198.51.100.7", "other-hash", 30, 3) is not None
         clock.now += rate_limit.KNOWN_GOOD_SECS + 1
         for _ in range(3):
-            throttle.failed("198.51.100.7", 30, 3)
+            throttle.failed("198.51.100.7", "bad-hash", 30, 3)
         assert throttle.refused("198.51.100.7", "good-hash", 30, 3) is not None  # no longer known
+
+    def test_a_revoked_key_loses_its_pass(self) -> None:
+        throttle = rate_limit.AuthThrottle(FakeClock())
+        throttle.succeeded("revoked")
+        for _ in range(3):
+            throttle.failed("198.51.100.7", "revoked", 30, 3)
+        assert throttle.refused("198.51.100.7", "revoked", 30, 3) is not None
+
+    def test_ipv6_counts_by_its_64(self) -> None:
+        throttle = rate_limit.AuthThrottle(FakeClock())
+        for host in ("2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2:ffff::9"):
+            throttle.failed(host, "h", 30, 3)
+        assert throttle.refused("2001:db8:1:2::77", "h", 30, 3) is not None
+        assert throttle.refused("2001:db8:1:3::1", "h", 30, 3) is None
+        assert rate_limit.address_key("2001:db8:1:2::1") == "2001:db8:1:2::/64"
+        assert rate_limit.address_key("198.51.100.7") == "198.51.100.7"
 
     def test_off(self) -> None:
         throttle = rate_limit.AuthThrottle(FakeClock())
         for _ in range(100):
-            throttle.failed("198.51.100.7", 0, 3)
-        assert throttle.refused("198.51.100.7", None, 0, 3) is None
+            throttle.failed("198.51.100.7", "h", 0, 3)
+        assert throttle.refused("198.51.100.7", "h", 0, 3) is None
 
 
 def _limit_key(tenant: Tenant, per_minute: int) -> None:
@@ -192,10 +214,13 @@ class TestFailedLookups:
         async with AsyncClient(transport=transport, base_url="http://test") as other:
             assert error(await other.get("/v1/models", headers=bad), 401)["code"] == "unauthorized"
 
-    async def test_a_missing_header_counts_as_failed(self, client: AsyncClient, tight: None) -> None:
-        for _ in range(2):
-            await client.get("/v1/models")
-        assert error(await client.get("/v1/models"), 429)["code"] == "rate_limited"
+    async def test_tokens_that_cost_no_lookup_are_not_counted(self, client: AsyncClient, tight: None) -> None:
+        for _ in range(5):
+            assert error(await client.get("/v1/models"), 401)["code"] == "unauthorized"
+            wrong = {"Authorization": "Bearer not-a-key"}
+            assert error(await client.get("/v1/models", headers=wrong), 401)["code"] == "unauthorized"
+        bad = {"Authorization": "Bearer ssk_not_a_key_at_all_000000000000000000"}
+        assert error(await client.get("/v1/models", headers=bad), 401)["code"] == "unauthorized"
 
     def test_the_test_key_constant(self) -> None:
         assert TEST_API_KEY.startswith("ssk_")

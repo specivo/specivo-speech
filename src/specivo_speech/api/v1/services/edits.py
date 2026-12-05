@@ -108,11 +108,13 @@ class _Submit:
     def __call__(self, conn: Connection, tenant: TenantContext) -> JobRow:
         check_priority(conn, tenant, self.body.priority)
         # FOR SHARE: a delete of the file waits until the job is in (and then refuses).
+        admission.lock_tenant(conn, tenant)  # tenant, then file: the order every submit locks in
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
         _check_source(file, self.options)
         _check_against_media(file, self.options)
         audio_ms = admission.estimated_audio_ms(file, self.idem.settings)
         admission.admit(conn, tenant, self.idem.settings, pools=(pools.MEDIA,), audio_ms=audio_ms)
+        admission.check_storage(conn, tenant, self.idem.settings, 1)  # its output adds to the stored files
         expiry = new_job_expiry(retention.periods(conn, tenant, self.idem.settings))
         job = jobs.create(
             conn,

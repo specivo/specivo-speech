@@ -64,7 +64,12 @@ class QuotaSettings(RunningLimitSettings):
     tenant_audio_hours_per_month: float = _limit("TENANT_AUDIO_HOURS_PER_MONTH")
     # Audio of POST /v1/recognize per UTC day (the realtime worker).
     tenant_recognize_seconds_per_day: int = _limit("TENANT_RECOGNIZE_SECONDS_PER_DAY", integer=True)
-    # Stored files of a tenant (uploads and outputs), checked at upload.
+    # The bit rate an unprobed input counts at for the audio quotas, until the media
+    # worker's probe replaces the estimate with the real duration (a typical compressed
+    # rate: a file of lower bit rate counts less than it holds, never refused for more).
+    admission_audio_kbps: int = Field(default=128, ge=8, le=10_000, alias="ADMISSION_AUDIO_KBPS")
+    # Stored files of a tenant (uploads and conversion and edit outputs; not the internal
+    # recognition copies), checked at upload and before a conversion or edit.
     tenant_storage_gb: float = _limit("TENANT_STORAGE_GB")
     # Queued audio of every tenant together in one pool; a job that would pass it is refused.
     pool_max_queued_hours: float = _limit("POOL_MAX_QUEUED_HOURS")

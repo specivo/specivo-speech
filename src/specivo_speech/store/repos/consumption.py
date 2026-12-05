@@ -4,7 +4,8 @@
   (a tenant's open jobs); queued audio of a whole pool through ``ix_jobs_claim``.
 - **Usage in a period:** sums of ``usage_records`` since a UTC day or month started on
   the database's clock, read through ``ix_usage_records_tenant_id_at``.
-- **Storage:** the bytes of the tenant's files that are not deleted.
+- **Storage:** the bytes of the tenant's files that are not deleted (recognition copies
+  excluded).
 
 Audio of a job is ``jobs.audio_ms`` (an estimate until probed; null counts 0).
 """
@@ -81,8 +82,9 @@ def used_audio_ms(conn: Connection, tenant: TenantContext, period: Period, *, re
 
 @tenant_scoped
 def storage_bytes(conn: Connection, tenant: TenantContext) -> int:
-    """Bytes of the tenant's stored files (uploads and outputs; deleted ones excluded)."""
+    """Bytes of the tenant's stored files: uploads and conversion and edit outputs. Not
+    deleted ones, and not the recognition copies the service makes for itself."""
     stmt = select(func.coalesce(func.sum(files.c.bytes), 0)).where(
-        files.c.tenant_id == tenant.tenant_id, files.c.status != "deleted"
+        files.c.tenant_id == tenant.tenant_id, files.c.status != "deleted", files.c.role != "recognition"
     )
     return int(conn.execute(stmt).scalar_one())

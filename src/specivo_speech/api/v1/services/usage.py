@@ -24,7 +24,7 @@ def _bad_period(field: str, message: str) -> Exception:
 
 def _period(now: datetime, query: UsageQuery) -> tuple[datetime, datetime]:
     end = query.end or now
-    start = query.start or now.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    start = query.start or end.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     if start >= end:
         raise _bad_period("from", "`from` must be before `to`.")
     if end - start > timedelta(days=USAGE_MAX_DAYS):

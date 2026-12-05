@@ -162,20 +162,51 @@ class TestPlan:
             conn.execute(text("ANALYZE jobs"))
             conn.execute(text("ANALYZE tenants"))
 
-    @pytest.mark.parametrize("policy", [claiming.ClaimPolicy(), claiming.ClaimPolicy(max_running=2)])
-    def test_the_strict_read(self, many: None, policy: claiming.ClaimPolicy) -> None:
-        plan = _explain(claiming._claimable("inference", policy).with_for_update(skip_locked=True, of=claiming.jobs))
+    @pytest.mark.parametrize("blocked", [False, True], ids=["none-blocked", "north-blocked"])
+    def test_the_strict_read(self, many: None, north: Tenant, blocked: bool) -> None:
+        lane = claiming.Lane("inference", (north.id,) if blocked else ())
+        plan = _explain(claiming._claimable(lane).with_for_update(skip_locked=True, of=claiming.jobs))
         assert "Index Scan using ix_jobs_claim" in plan, plan
         assert "Sort" not in plan and "Hash Join" not in plan, plan
 
-    def test_each_level_probe_of_ageing(self, many: None) -> None:
-        policy = claiming.ClaimPolicy(aging_secs=1800, max_running=2)
-        plan = _explain(claiming._claimable("inference", policy).where(claiming.jobs.c.priority == 3))
+    def test_each_level_probe_of_ageing(self, many: None, north: Tenant) -> None:
+        lane = claiming.Lane("inference", (north.id,))
+        plan = _explain(claiming._claimable(lane).where(claiming.jobs.c.priority == 3))
         assert "Index Scan using ix_jobs_claim" in plan, plan
         assert "Sort" not in plan, plan
 
+    def test_the_tenants_at_their_limit_are_read_from_running_jobs(self, many: None, north: Tenant) -> None:
+        with guard.unguarded(), begin() as conn:  # one of north's inference jobs runs
+            conn.execute(
+                text(
+                    "UPDATE jobs SET status = 'running', claimed_by = :worker, lease_expires_at = now() "
+                    "WHERE id = (SELECT id FROM jobs WHERE tenant_id = :north AND pool = 'inference' "
+                    "AND status = 'queued' LIMIT 1)"
+                ),
+                {"worker": helpers.WORKER, "north": north.id},
+            )
+        with guard.unguarded(), begin() as conn:  # a private helper of the claim, called directly
+            assert claiming._at_limit(conn, "inference", claiming.ClaimPolicy(max_running=1)) == (north.id,)
+            assert claiming._at_limit(conn, "inference", claiming.ClaimPolicy(max_running=2)) == ()
+            assert claiming._at_limit(conn, "media", claiming.ClaimPolicy(max_running=1)) == ()
+        for _ in range(5):
+            taken = _claim(claiming.ClaimPolicy(aging_secs=1800, max_running=1))
+            assert taken is not None and _tenant_of(taken) != north.id
+            with guard.unguarded(), begin() as conn:  # south's back in the queue: stays under its limit
+                requeue = "UPDATE jobs SET status = 'queued', claimed_by = NULL, lease_expires_at = NULL WHERE id = :id"
+                conn.execute(text(requeue), {"id": taken})
+
     def test_a_claim_with_both_works_on_many_rows(self, many: None) -> None:
         assert _claim(claiming.ClaimPolicy(aging_secs=1800, max_running=2)) is not None
+
+
+def _tenant_of(job_id: uuid.UUID) -> uuid.UUID:
+    from sqlalchemy import select
+
+    from specivo_speech.store.tables import jobs as jobs_table
+
+    with guard.unguarded(), begin() as conn:
+        return conn.execute(select(jobs_table.c.tenant_id).where(jobs_table.c.id == job_id)).scalar_one()
 
 
 def _explain(stmt) -> str:

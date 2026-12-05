@@ -100,12 +100,12 @@ class _Create:
         return fields.fingerprint(size, sha256)
 
     async def create(self) -> Answer:
+        tenant = self.blobs.tenant
+        async with abegin(tenant) as conn:  # a tenant at its storage quota: before the body is read
+            await conn.run_sync(admission.check_storage, tenant, self.settings, 1)
         upload = await self.reader.read()
         fields = file_fields(upload.texts)
         retention.check_ttl(self.settings, fields.ttl_seconds)
-        tenant = self.blobs.tenant
-        async with abegin(tenant) as conn:  # a tenant at its storage quota: before the upload is stored
-            await conn.run_sync(admission.check_storage, tenant, self.settings, 1)
         stored = await store_upload(self.blobs, upload.file, self.settings.max_upload_bytes)
         request_hash = fields.fingerprint(stored.size, stored.sha256)
         try:

@@ -9,11 +9,14 @@ the job's priority plus one for every ``ClaimPolicy.aging_secs`` it has been cla
 at most 9 (ageing: a low priority is delayed, never stuck behind a stream of higher ones).
 
 Every read keeps the index-ordered plan of ``ix_jobs_claim`` (``Limit -> LockRows ->
-Index Scan``): the tenant's status and running count are per-row filters (a correlated
-``EXISTS``, the count through ``ix_jobs_running``), never a join or a sort. With ageing
-the claim reads the head of each of the 10 priorities (one index probe each), picks the
-best by effective priority, and claims it by id with ``SKIP LOCKED``; when another
-worker took it meanwhile it tries again, then falls back to the strict order.
+Index Scan``). The tenants at their running limit in a pool are read first, once per
+claim, from the running jobs only (``ix_jobs_running``); the queue read then skips their
+jobs with a per-row ``tenant_id <> ALL(...)`` and checks the tenant's status with a
+correlated ``EXISTS`` (a primary-key probe): never a join, a sort or a count per queued
+row. With ageing the claim reads the head of each of the 10 priorities (one index probe
+each), picks the best by effective priority, and claims it by id with ``SKIP LOCKED``;
+when another worker took it meanwhile it tries again, then falls back to the strict
+order.
 
 The running limit is soft: claims of the same tenant at the same moment each see the
 count before the others and may pass it by the number of such claims.
@@ -27,7 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, Select, case, exists, func, literal_column, or_, select, union_all, update
+from sqlalchemy import Connection, Select, case, exists, func, literal_column, select, union_all, update
 
 from specivo_speech.core.pools import MEDIA as MEDIA_POOL
 from specivo_speech.core.quotas import MAX_RUNNING_JOBS, PRIORITY_RANGE, aged_priority
@@ -57,40 +60,42 @@ class ClaimPolicy:
     max_running: int = 0
 
 
-def _running_limit_ok(pool: str, policy: ClaimPolicy) -> Any:
-    """The job's tenant is active and runs fewer jobs in ``pool`` than its limit."""
+@dataclass(frozen=True)
+class Lane:
+    """One pool as a claim reads it: the tenants that may not start another job in it now
+    (at their running limit), read once per claim."""
+
+    pool: str
+    blocked: tuple[uuid.UUID, ...] = ()
+
+
+def _at_limit(conn: Connection, pool: str, policy: ClaimPolicy) -> tuple[uuid.UUID, ...]:
+    """The tenants running at least their limit of jobs in ``pool`` (through
+    ``ix_jobs_running``: only running jobs are read, never the queue)."""
     own = tenants.c.quotas[MAX_RUNNING_JOBS]
     limit = func.coalesce(case((func.jsonb_typeof(own) == "number", own.as_float()), else_=None), policy.max_running)
-    running = jobs.alias("running")
-    count = (
-        select(func.count())
-        .select_from(running)
-        .where(running.c.tenant_id == jobs.c.tenant_id, running.c.status == _RUNNING, running.c.pool == pool)
-        .correlate(jobs)
-        .scalar_subquery()
+    stmt = (
+        select(jobs.c.tenant_id)
+        .join(tenants, tenants.c.id == jobs.c.tenant_id)
+        .where(jobs.c.status == _RUNNING, jobs.c.pool == pool)
+        .group_by(jobs.c.tenant_id, tenants.c.quotas)
+        .having(limit > 0, func.count() >= limit)
     )
-    return (
-        exists()
-        .where(tenants.c.id == jobs.c.tenant_id, tenants.c.status == _ACTIVE, or_(limit <= 0, count < limit))
-        .correlate(jobs)
-    )
+    return tuple(conn.execute(stmt).scalars())
 
 
-def _claimable(pool: str, policy: ClaimPolicy) -> Select:
+def _claimable(lane: Lane) -> Select:
     """The claimable jobs of one pool in strict order (priority, ``run_after``, id): the
     order of ``ix_jobs_claim``. With one pool as an equality PostgreSQL reads the index in
-    this order and stops at the first row that passes the filters, however many wait."""
-    return (
-        select(jobs.c.id, jobs.c.priority, jobs.c.run_after)
-        .where(
-            jobs.c.status == _QUEUED,
-            jobs.c.pool == pool,
-            jobs.c.run_after <= utcnow(),
-            _running_limit_ok(pool, policy),
-        )
-        .order_by(jobs.c.priority.desc(), jobs.c.run_after, jobs.c.id)
-        .limit(1)
+    this order and stops at the first row that passes the filters, however many wait;
+    the tenant's status (a primary-key probe) and the blocked tenants are per-row filters."""
+    active = exists().where(tenants.c.id == jobs.c.tenant_id, tenants.c.status == _ACTIVE).correlate(jobs)
+    stmt = select(jobs.c.id, jobs.c.priority, jobs.c.run_after).where(
+        jobs.c.status == _QUEUED, jobs.c.pool == lane.pool, jobs.c.run_after <= utcnow(), active
     )
+    if lane.blocked:
+        stmt = stmt.where(jobs.c.tenant_id.not_in(lane.blocked))
+    return stmt.order_by(jobs.c.priority.desc(), jobs.c.run_after, jobs.c.id).limit(1)
 
 
 # -- ageing --------------------------------------------------------------------------
@@ -111,18 +116,18 @@ class Head:
         return (-self.effective, self.run_after, self.id)
 
 
-def _level_heads(conn: Connection, pool: str, policy: ClaimPolicy) -> list[Any]:
+def _level_heads(conn: Connection, lane: Lane) -> list[Any]:
     """The first claimable job of each priority (one index probe per priority)."""
-    probes = [_claimable(pool, policy).where(jobs.c.priority == level).subquery() for level in PRIORITY_RANGE]
+    probes = [_claimable(lane).where(jobs.c.priority == level).subquery() for level in PRIORITY_RANGE]
     return list(conn.execute(union_all(*(select(probe) for probe in probes))))
 
 
-def _best_head(conn: Connection, pool: str, policy: ClaimPolicy) -> Head | None:
+def _best_head(conn: Connection, lane: Lane, policy: ClaimPolicy) -> Head | None:
     """The pool's best claimable job by effective priority (strict order without ageing)."""
     if policy.aging_secs <= 0:
-        row = conn.execute(_claimable(pool, policy)).first()
+        row = conn.execute(_claimable(lane)).first()
         return None if row is None else Head(row.id, row.priority, row.priority, row.run_after, strict=True)
-    rows = _level_heads(conn, pool, policy)
+    rows = _level_heads(conn, lane)
     if not rows:
         return None
     now = clock.now(conn)
@@ -167,13 +172,13 @@ class Affinity:
         return found
 
 
-def _affine_choice(conn: Connection, pool: str, affinity: Affinity, policy: ClaimPolicy) -> uuid.UUID | None:
+def _affine_choice(conn: Connection, lane: Lane, affinity: Affinity) -> uuid.UUID | None:
     """The job affinity prefers over the pool's best one, or None (take the best)."""
     recognizer = jobs.c.primary_model_id  # the plan's recogniser
     aligners = jobs.c.plan[("stages", "alignment", "models")]
     overdue = jobs.c.run_after <= utc_after(-affinity.max_skip_secs)
     stmt = (
-        _claimable(pool, policy)
+        _claimable(lane)
         .with_only_columns(
             jobs.c.id, jobs.c.priority, recognizer.label("recognizer"), aligners.label("aligners"), overdue.label("due")
         )
@@ -206,10 +211,10 @@ class Claimant:
     affinity: Affinity | None = None
     policy: ClaimPolicy = ClaimPolicy()
 
-    def take(self, conn: Connection, pool: str, job_id: uuid.UUID | None = None) -> JobRow | None:
+    def take(self, conn: Connection, lane: Lane, job_id: uuid.UUID | None = None) -> JobRow | None:
         """Claim the pool's best claimable job in strict order, or ``job_id`` when it is
         still claimable."""
-        candidate = _claimable(pool, self.policy).with_only_columns(jobs.c.id)
+        candidate = _claimable(lane).with_only_columns(jobs.c.id)
         if job_id is not None:
             candidate = candidate.where(jobs.c.id == job_id)
         candidate = candidate.with_for_update(skip_locked=True, of=jobs)
@@ -227,30 +232,30 @@ class Claimant:
         )
         return one_or_none(conn, stmt, JobRow)
 
-    def strict(self, conn: Connection, pool: str) -> JobRow | None:
+    def strict(self, conn: Connection, lane: Lane) -> JobRow | None:
         """The pool's best job in strict order, or the one affinity prefers within its priority."""
         affinity = self.affinity
-        if affinity is not None and affinity.held and affinity.max_skip_secs > 0 and pool != MEDIA_POOL:
-            chosen = _affine_choice(conn, pool, affinity, self.policy)
+        if affinity is not None and affinity.held and affinity.max_skip_secs > 0 and lane.pool != MEDIA_POOL:
+            chosen = _affine_choice(conn, lane, affinity)
             if chosen is not None:
-                job = self.take(conn, pool, chosen)
+                job = self.take(conn, lane, chosen)
                 if job is not None:
                     return job
-        return self.take(conn, pool)
+        return self.take(conn, lane)
 
-    def aged(self, conn: Connection, pool: str, head: Head | None) -> JobRow | None:
+    def aged(self, conn: Connection, lane: Lane, head: Head | None) -> JobRow | None:
         """The best job by effective priority, claimed by id; another round when it was
         taken meanwhile, then the strict order."""
         for _ in range(_AGED_ATTEMPTS):
             if head is None:
                 return None
             if head.strict:
-                return self.strict(conn, pool)
-            job = self.take(conn, pool, head.id)
+                return self.strict(conn, lane)
+            job = self.take(conn, lane, head.id)
             if job is not None:
                 return job
-            head = _best_head(conn, pool, self.policy)
-        return self.strict(conn, pool)
+            head = _best_head(conn, lane, self.policy)
+        return self.strict(conn, lane)
 
 
 @cross_tenant
@@ -263,11 +268,13 @@ def claim_next(conn: Connection, pools: Sequence[str], claimant: Claimant) -> Jo
     ``affinity`` (an inference worker holding models), a pool other than ``media`` is
     read once more for a job of the same priority that uses those models (``Affinity``).
     """
-    if len(pools) == 1 and claimant.policy.aging_secs <= 0:
-        return claimant.strict(conn, pools[0])
-    heads = [(head, pool) for pool in pools if (head := _best_head(conn, pool, claimant.policy)) is not None]
-    for head, pool in sorted(heads, key=lambda item: item[0].key()):
-        job = claimant.aged(conn, pool, head)
+    policy = claimant.policy
+    lanes = [Lane(pool, _at_limit(conn, pool, policy)) for pool in pools]
+    if len(lanes) == 1 and policy.aging_secs <= 0:
+        return claimant.strict(conn, lanes[0])
+    heads = [(head, one) for one in lanes if (head := _best_head(conn, one, policy)) is not None]
+    for head, one in sorted(heads, key=lambda item: item[0].key()):
+        job = claimant.aged(conn, one, head)
         if job is not None:
             return job
     return None

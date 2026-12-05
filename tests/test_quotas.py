@@ -164,20 +164,42 @@ class TestAudioQuotas:
         _backdate_usage(days=2)
         await create_job(client)
 
-    async def test_the_size_estimate_before_the_probe(self, client: AsyncClient, north, test_settings) -> None:
-        # 16 kbit/s: 2000 bytes a second; an upload of 7.2 MB counts as an hour.
+    async def test_the_size_estimate_before_the_probe(
+        self, client: AsyncClient, north, test_settings, monkeypatch
+    ) -> None:
+        # 8 kbit/s: 1000 bytes a second; 2 MB counts as 2000 seconds until probed.
+        monkeypatch.setattr(test_settings, "admission_audio_kbps", 8)
         _quota(north, "audio_hours_per_day", 1)
-        big = await upload(client, content=b"x" * 7_300_000)
-        found = error(await transcribe(client, big["id"]), 429)
+        first = await upload(client, content=b"x" * 2_000_000)
+        assert (await transcribe(client, first["id"])).status_code == 202
+        found = error(await transcribe(client, first["id"]), 429)  # 4000 s with the open job
         assert found["details"]["quota"] == "audio_hours_per_day"
-        await create_job(client)  # a small one fits
+        await create_job(client)  # a small one still fits
+
+    async def test_a_job_larger_than_the_quota_by_itself_is_413(
+        self, client: AsyncClient, north, test_settings, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(test_settings, "admission_audio_kbps", 8)
+        _quota(north, "audio_hours_per_day", 1)
+        big = await upload(client, content=b"x" * 4_000_000)
+        resp = await transcribe(client, big["id"])
+        found = error(resp, 413)
+        assert found["code"] == "too_large" and found["retryable"] is False
+        assert found["details"]["quota"] == "audio_hours_per_day"
+        assert "Retry-After" not in resp.headers
+
+    async def test_a_typical_recording_fits_its_real_length(self, client: AsyncClient, north) -> None:
+        # 7 minutes at 128 kbit/s (6.7 MB) against one hour a day.
+        _quota(north, "audio_hours_per_day", 1)
+        rec = await upload(client, content=b"x" * 6_720_000)
+        assert (await transcribe(client, rec["id"])).status_code == 202
 
     @pytest.mark.parametrize(
         ("media", "size", "expected"),
         [
-            (None, 2000 * 60, 60_000),  # 16 kbit/s: 2000 bytes a second
-            ({"duration_ms": 1234}, 2000 * 60, 1234),
-            ({"duration_ms": 1234, "duration_estimated": True}, 2000 * 60, 60_000),
+            (None, 16_000 * 60, 60_000),  # 128 kbit/s: 16000 bytes a second
+            ({"duration_ms": 1234}, 16_000 * 60, 1234),
+            ({"duration_ms": 1234, "duration_estimated": True}, 16_000 * 60, 60_000),
             (None, None, None),
         ],
     )
@@ -228,6 +250,69 @@ class TestStorage:
             "/v1/transcriptions", files={"file": ("a.mp3", CONTENT, "audio/mpeg")}, headers=auth_headers()
         )
         assert error(resp, 413)["details"]["quota"] == "storage_gb"
+
+    async def test_a_conversion_is_refused_at_the_quota(self, client: AsyncClient, north) -> None:
+        _quota(north, "storage_gb", 0.00001)
+        file = await upload(client, content=b"x" * 10_000)
+        body = {"file_id": file["id"], "preset": "playback"}
+        resp = await client.post("/v1/conversions", json=body, headers=auth_headers())
+        assert error(resp, 413)["details"]["quota"] == "storage_gb"
+
+    async def test_recognition_copies_do_not_count(self, client: AsyncClient, north, test_settings) -> None:
+        file = await upload(client, content=b"x" * 1000)
+        helpers.add_recognition_copy(helpers.store_of(test_settings), north.context, uuid.UUID(file["id"]), b"y" * 5000)
+        with begin(north.context) as conn:
+            assert consumption.storage_bytes(conn, north.context) == 1000
+
+
+class TestRetry:
+    async def test_a_retry_is_admitted_again(self, client: AsyncClient, north) -> None:
+        job = await create_job(client)
+        helpers.fail(helpers.claim())
+        _quota(north, "max_queued_jobs", 1)
+        await create_job(client)  # the queue is full now
+        resp = await client.post(f"/v1/jobs/{job['id']}/retry", headers=auth_headers())
+        assert error(resp, 429)["code"] == "queue_full"
+        _quota(north, "max_queued_jobs", 2)
+        assert (await client.post(f"/v1/jobs/{job['id']}/retry", headers=auth_headers())).status_code == 200
+
+
+class TestReplays:
+    async def test_a_replay_is_never_refused_by_admission(self, client: AsyncClient, north) -> None:
+        file = await upload(client)
+        headers = {**auth_headers(), "Idempotency-Key": "job-1"}
+        first = await client.post("/v1/transcriptions", json={"file_id": file["id"]}, headers=headers)
+        assert first.status_code == 202
+        _quota(north, "max_queued_jobs", 1)
+        again = await client.post("/v1/transcriptions", json={"file_id": file["id"]}, headers=headers)
+        assert again.status_code == 202 and again.headers["idempotency-replayed"] == "true"
+
+    async def test_an_upload_replay_at_the_storage_quota(self, client: AsyncClient, north) -> None:
+        headers = {**auth_headers(), "Idempotency-Key": "file-1"}
+        files_part = {"file": ("a.mp3", b"x" * 10_000, "audio/mpeg")}
+        assert (await client.post("/v1/files", files=files_part, headers=headers)).status_code == 201
+        _quota(north, "storage_gb", 0.00001)
+        again = await client.post("/v1/files", files=files_part, headers=headers)
+        assert again.status_code == 201 and again.headers["idempotency-replayed"] == "true"
+
+
+class TestPeriods:
+    @pytest.mark.parametrize(
+        ("at", "period", "expected"),
+        [
+            ("2026-12-05T10:00:00+00:00", "day", "2026-12-06T00:00:00+00:00"),
+            ("2026-12-31T23:59:59+00:00", "day", "2027-01-01T00:00:00+00:00"),
+            ("2027-01-31T05:00:00+00:00", "month", "2027-02-01T00:00:00+00:00"),
+            ("2026-12-15T00:00:00+00:00", "month", "2027-01-01T00:00:00+00:00"),
+            ("2027-01-01T06:00:00+07:00", "month", "2027-01-01T00:00:00+00:00"),  # Asia/Bangkok: still December in UTC
+        ],
+    )
+    def test_the_next_utc_period(self, at: str, period, expected: str) -> None:
+        from datetime import datetime
+
+        from specivo_speech.store.repos import clock
+
+        assert clock._next_period_start(datetime.fromisoformat(at), period) == datetime.fromisoformat(expected)
 
 
 class TestQuotasEndpoint:

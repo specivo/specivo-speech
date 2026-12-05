@@ -20,7 +20,7 @@ class UsageQuery(RequestModel):
     start: AwareDatetime | None = Field(
         default=None,
         alias="from",
-        description="Inclusive start, RFC 3339 with an offset. Default: the start of the current UTC month.",
+        description="Inclusive start, RFC 3339 with an offset. Default: the start of the UTC month `to` is in.",
     )
     end: AwareDatetime | None = Field(
         default=None, alias="to", description="Exclusive end, RFC 3339 with an offset. Default: now."

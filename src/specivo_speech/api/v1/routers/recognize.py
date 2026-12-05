@@ -42,6 +42,7 @@ ERRORS: dict[int, tuple[str, ...]] = {
     409: (ErrorCode.MODEL_NOT_LOADED,),
     413: (ErrorCode.TOO_LARGE,),
     415: (ErrorCode.UNSUPPORTED_MEDIA_TYPE,),
+    429: (ErrorCode.QUOTA_EXCEEDED, ErrorCode.RATE_LIMITED),
     422: (
         ErrorCode.INVALID_PARAMS,
         ErrorCode.UNSUPPORTED_LANGUAGE,

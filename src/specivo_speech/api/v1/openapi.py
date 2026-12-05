@@ -192,7 +192,8 @@ def _headers() -> dict[str, Any]:
         "RateLimitPolicy": {
             "description": "Only for a key or tenant with a requests-per-minute limit: each policy's quota and "
             'window in seconds, e.g. `"key";q=60;w=60, "tenant";q=600;w=60`. `key`: the key\'s own limit; '
-            "`tenant`: all keys of the tenant together (per API process).",
+            "`tenant`: all keys of the tenant together (per API process). Sent once the key passed its "
+            "networks: not on 403 `address_not_allowed` nor on the 429 of too many failed keys.",
             "schema": {"type": "string"},
         },
         "IdempotencyReplayed": {
