@@ -449,3 +449,40 @@ def test_the_encode_reads_raw_pcm_only(work: Path) -> None:
             ToolCall(Tool.FFMPEG, template, PCM_INPUT, POLICY.convert_limits(1, 1 << 24)),
             ToolIO(workdir=work, input_path=wav, output_path=out),
         )
+
+
+def test_a_stored_beep_that_is_not_an_object_is_a_problem_not_a_crash() -> None:
+    with pytest.raises(InvalidEdit) as caught:
+        edits.parse({"operations": [{"start_ms": 0, "end_ms": 10}], "beep": [1000]})
+    assert [name for name, _ in caught.value.problems] == ["beep"]
+
+
+def test_a_range_to_the_end_takes_the_last_partial_millisecond(tmp_path: Path) -> None:
+    path = tmp_path / "audio.pcm"
+    np.full((44150, 1), 10000, dtype="<i2").tofile(path)  # 1001.13 ms at 44.1 kHz
+    layout = Layout(44100, 1, 2)
+    out = _render(path, layout, [Range(900, layout.ms(44150))])[:, 0]
+    assert (out[layout.frame(900) :] == 0).all()
+    path2 = tmp_path / "cut.pcm"
+    np.full((44150, 1), 10000, dtype="<i2").tofile(path2)
+    assert len(_render(path2, layout, [Range(900, layout.ms(44150), Action.CUT)])) == layout.frame(900)
+
+
+def test_a_beep_above_the_outputs_band_is_refused_before_any_work(work: Path) -> None:
+    source = _input(work, _noise(work.parent / "phone.wav", secs=1, rate=8000))
+    options = _options({"action": "beep", "start_ms": 100, "end_ms": 600}, beep={"frequency_hz": 4000})
+    with pytest.raises(MediaRefused) as caught:
+        edit(source, work, options, POLICY)
+    assert caught.value.code == "beep_too_high"
+    assert sorted(p.name for p in work.iterdir()) == ["input"]
+
+
+def test_the_archive_of_a_sixteen_bit_source_stays_sixteen_bit(work: Path) -> None:
+    source = _input(work, _noise(work.parent / "noise.wav", secs=1))
+    done = edit(source, work, _options({"start_ms": 100, "end_ms": 300}), POLICY)
+    found = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=bits_per_raw_sample", "-of", "csv=p=0",
+         str(done.output.path)],
+        capture_output=True, text=True, check=True,
+    )  # fmt: skip
+    assert (done.preset, found.stdout.strip()) == ("archive", "16")

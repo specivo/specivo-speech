@@ -109,11 +109,14 @@ class Segment:
 
 def segments(ranges: Sequence[Range], layout: Layout, frames: int) -> list[Segment]:
     """The source cut into kept stretches and the applied ranges (sorted, apart or
-    touching, inside the source)."""
+    touching, inside the source). A range that ends at the source's last whole
+    millisecond takes the samples after it too."""
     found: list[Segment] = []
     at = 0
+    last_ms = layout.ms(frames)
     for r in ranges:
-        start, end = min(layout.frame(r.start_ms), frames), min(layout.frame(r.end_ms), frames)
+        start = min(layout.frame(r.start_ms), frames)
+        end = frames if r.end_ms >= last_ms else min(layout.frame(r.end_ms), frames)
         if start > at:
             found.append(Segment("keep", at, start))
         if end > start:

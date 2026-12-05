@@ -7,9 +7,11 @@ one transaction: the job's result (conditional on the job still being ours), the
 as a file (``role: edited``, ``derived_from`` the input), the decoded duration as the
 input's probe when it had none, a usage record (``kind: edit``), with ``delete_source``
 the deletion of the input and of every file that holds its audio (``store.repos.
-deletions``; the blobs are removed before the transaction commits, so the job never
-succeeds before they are gone), the ``job.succeeded`` outbox event and the job event.
-Nothing is reported done that was not checked; a failure leaves no output behind.
+deletions``: tombstones and a receipt), the ``job.succeeded`` outbox event and the job
+event. After the commit the deleted files' blobs are removed and the receipt completed
+in a short transaction of its own; a blob that cannot be removed belongs to no live
+file, and the blob sweep removes it. Nothing is reported done that was not checked; a
+failure leaves no output behind and deletes nothing.
 
 The result: ``output_file_ids`` (one), ``outputs`` (its format), ``time_map``
 (``core.timemap``), ``applied`` (the ranges as they ran), ``verification`` (what the
@@ -40,7 +42,7 @@ from specivo_speech.store.repos import deletions, files, job_events, jobs, outbo
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import DeletionReceiptRow, FileRow, JobRow
 from specivo_speech.workers.media_steps import StoredOutput, copy_in, require_room, run_tools, store_output
-from specivo_speech.workers.steps import LostClaim, input_file, job_scratch, remove_quietly, set_stage
+from specivo_speech.workers.steps import LostClaim, input_file, job_scratch, remove_blobs, remove_quietly, set_stage
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.edit")
@@ -110,6 +112,8 @@ class _Done:
 
 
 def _receipt(deletion: deletions.Deletion, row: DeletionReceiptRow | None) -> dict[str, Any] | None:
+    """The receipt as the job succeeds: its blobs are removed right after the commit
+    (``GET /v1/deletion-receipts/{id}`` shows how many went, and when)."""
     if deletion.receipt_id is None or row is None:
         return None
     return {
@@ -119,9 +123,9 @@ def _receipt(deletion: deletions.Deletion, row: DeletionReceiptRow | None) -> di
         "key_id": str(row.key_id) if row.key_id else None,
         "job_id": str(row.job_id) if row.job_id else None,
         "blobs": row.blobs,
-        "blobs_removed": len(deletion.keys),
+        "blobs_removed": 0,
         "deleted_at": row.created_at.isoformat(),
-        "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+        "completed_at": None,
     }
 
 
@@ -138,12 +142,10 @@ def _plan_deletion(conn: Connection, tenant: TenantContext, job: JobRow) -> dele
         return None
 
 
-def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done, blobs: TenantBlobs) -> None:
+def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> deletions.Deletion | None:
     """The job's one finishing transaction (see the module docstring). The input is
-    locked ``FOR UPDATE`` (against a delete) and must still be ``ready``. With
-    ``delete_source`` the blobs are removed after the job's row says succeeded and
-    before the commit: a failure to remove one fails the attempt (retried), so the job
-    never succeeds while the source's content is still stored."""
+    locked ``FOR UPDATE`` (against a delete) and must still be ``ready``. Returns what
+    ``delete_source`` marked deleted, whose blobs the caller removes after the commit."""
     tenant = TenantContext(job.tenant_id)
     edited, stored = done.edited, done.stored
     result = result_of(job, edited, stored)
@@ -156,7 +158,6 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done, blobs: TenantBlobs) 
         _create_output(conn, tenant, source, edited, stored)
         deletion = _plan_deletion(conn, tenant, job) if done.options.delete_source else None
         if deletion is not None and deletion.receipt_id is not None:
-            deletions.complete(conn, tenant, deletion.receipt_id, len(deletion.keys))
             receipt = _receipt(deletion, deletions.get(conn, tenant, deletion.receipt_id))
         else:
             receipt = None
@@ -181,10 +182,19 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done, blobs: TenantBlobs) 
         payload = {"job_id": str(job.id), "output_file_ids": result["output_file_ids"]}
         outbox.add(conn, tenant, event_type="job.succeeded", subject_id=job.id, payload=payload)
         job_events.add(conn, tenant, job.id, "succeeded", {**payload, "source_deleted": receipt is not None})
-        if deletion is not None:
-            # Copies first, the source last: an attempt that fails here starts over.
-            for key in reversed(deletion.keys):
-                blobs.delete(key)
+    return deletion
+
+
+def _remove_deleted(blobs: TenantBlobs, deletion: deletions.Deletion | None) -> None:
+    """After the commit: the deleted files' blobs, then the receipt's count and time."""
+    if deletion is None or deletion.receipt_id is None:
+        return
+    removed = remove_blobs(blobs, deletion.keys)
+    try:
+        with begin(blobs.tenant) as conn:
+            deletions.complete(conn, blobs.tenant, deletion.receipt_id, removed)
+    except Exception:  # the job succeeded; the receipt stays open, the sweep still runs
+        log.warning("Could not complete deletion receipt %s", deletion.receipt_id, exc_info=True)
 
 
 def _create_output(
@@ -206,7 +216,9 @@ def _create_output(
     )
 
 
-def _run(job: JobRow, source: FileRow, directory: Path, policy: MediaPolicy, stop: StopSignal) -> tuple[Any, Edited]:
+def _run(
+    job: JobRow, source: FileRow, directory: Path, policy: MediaPolicy, stop: StopSignal
+) -> tuple[edits.EditOptions, Edited]:
     options = options_of(job)
 
     def run() -> Edited:
@@ -237,11 +249,12 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
         stop.check_finishing()
         stored = store_output(blobs, edited.output.path)
         try:
-            _finish(job, worker_id, _Done(options, edited, stored), blobs)
+            deletion = _finish(job, worker_id, _Done(options, edited, stored))
         except BaseException as exc:
             if commit_outcome_unknown(exc):
                 log.warning("Job %s: the connection broke while finishing; output %s kept", job.id, stored.file_id)
             else:
                 remove_quietly(blobs, stored.key)
             raise
+    _remove_deleted(blobs, deletion)
     log.info("Job %s edited (%d ranges, %.1fs of tools)", job.id, len(edited.applied.ranges), edited.tool_secs)

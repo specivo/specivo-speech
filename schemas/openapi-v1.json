@@ -7666,6 +7666,7 @@
               "too_many_channels",
               "range_out_of_bounds",
               "range_too_short",
+              "beep_too_high",
               "handover_limit",
               "invalid_request",
               "model_not_installed",
@@ -11340,7 +11341,7 @@
           },
           "delete_source": {
             "default": false,
-            "description": "Default false. True: once the output passed its checks, the input file is deleted in the same step as the job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own output stays. `result.deletion_receipt` says what went. When another queued or running job reads one of those files, nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`.",
+            "description": "Default false. True: once the output passed its checks, the input file is deleted in the same step as the job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own output stays. Only for an uploaded file (`role: source`), else 422 `invalid_params`. `result.deletion_receipt` says what went. When another queued or running job reads one of those files, nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`.",
             "title": "Delete Source",
             "type": "boolean"
           },

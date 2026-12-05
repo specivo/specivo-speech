@@ -155,10 +155,10 @@ Edits and deletion (added in 0.2.0):
   Give the media worker's scratch volume that much room, or keep the default and long archive
   edits fail with `media_limit_exceeded` ([Settings](operators/settings.md#media)).
 - **Deleting a file now deletes what holds its audio:** `DELETE /v1/files/{id}` also deletes the
-  file's conversions (`role: converted`), as a recognition copy always was. A client that keeps
-  a conversion and deletes its source loses the conversion now: ask for
-  `retention.source: delete_on_success` on the conversion instead, which keeps the outputs of
-  the job that asked for it.
+  file's conversions (`role: converted`), and theirs, as a recognition copy always was. A
+  client that keeps a conversion and deletes its source loses the conversion now: ask for
+  `retention.source: delete_on_success` on the conversion instead, which deletes the source and
+  its recognition audio and never a conversion.
 - **Deleted files become tombstones without `filename`, `client_ref`, `metadata` and `sha256`.**
 - **Every deletion writes a receipt**, and the `204` of `DELETE /v1/files/{id}` and
   `DELETE /v1/jobs/{id}` carries a `Deletion-Receipt` header. The API answers a file delete after

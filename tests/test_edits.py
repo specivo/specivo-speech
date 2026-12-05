@@ -276,15 +276,16 @@ async def test_delete_source_deletes_the_input_with_a_receipt(
     result = done["result"]
     receipt = result["deletion_receipt"]
     assert result["source_deleted"] is True
-    assert (receipt["cause"], receipt["file_ids"], receipt["blobs"], receipt["blobs_removed"]) == (
+    # As the job succeeded; the blobs go right after the commit.
+    assert (receipt["cause"], receipt["file_ids"], receipt["blobs"], receipt["completed_at"]) == (
         "delete_source",
         [source["id"]],
         1,
-        1,
+        None,
     )
     assert receipt["job_id"] == done["id"] and receipt["key_id"]
     stored = await _get(client, f"/v1/deletion-receipts/{receipt['id']}")
-    assert stored["file_ids"] == [source["id"]] and stored["completed_at"]
+    assert stored["file_ids"] == [source["id"]] and stored["completed_at"] and stored["blobs_removed"] == 1
     gone = await _get(client, f"/v1/files/{source['id']}")
     assert gone["status"] == "deleted" and gone["filename"] is None
     (output_id,) = result["output_file_ids"]
@@ -372,3 +373,56 @@ async def test_a_receiver_gets_job_succeeded_and_job_failed_for_edits(
     assert events[ok]["data"]["job"]["result"]["output_file_ids"]
     assert events[failed]["type"] == "job.failed"
     assert events[failed]["data"]["job"]["error"]["code"] == "unsupported_input"
+
+
+async def test_delete_source_is_refused_for_a_file_made_from_another(
+    client: AsyncClient, test_settings, tmp_path: Path
+) -> None:
+    """Deleting a copy would leave its upload holding the audio."""
+    store = helpers.store_of(test_settings)
+    source = await _tone(client, tmp_path)
+    converted = await client.post(
+        "/v1/conversions", json={"file_id": source["id"], "preset": "archive"}, headers=auth_headers()
+    )
+    (copy_id,) = (await _run(client, store, converted.json()["id"]))["result"]["output_file_ids"]
+    refused = await _edit(client, copy_id, {"start_ms": 0, "end_ms": 500}, delete_source=True)
+    assert [field for _, field, _ in field_codes(refused)] == ["delete_source"]
+    assert (await _edit(client, copy_id, {"start_ms": 0, "end_ms": 500}, output="archive")).status_code == 202
+
+
+async def test_a_retry_spelled_differently_is_the_same_request(client: AsyncClient, tmp_path: Path) -> None:
+    source = await _tone(client, tmp_path)
+    headers = {**auth_headers(), "Idempotency-Key": "edit-call-7"}
+    first = await _edit(client, source["id"], {"start_ms": 0, "end_ms": 500}, headers=headers)
+    again = await _edit(
+        client,
+        source["id"],
+        {"action": "silence", "start_ms": 0, "end_ms": 500},
+        headers=headers,
+        output={"preset": "same"},
+        beep={"frequency_hz": 1000, "level_db": -18},
+        fade_ms=20,
+    )
+    assert (first.status_code, again.status_code) == (202, 202), again.text
+    assert again.headers["idempotency-replayed"] == "true" and again.json()["id"] == first.json()["id"]
+    other = await _edit(client, source["id"], {"start_ms": 0, "end_ms": 600}, headers=headers)
+    assert error(other, 409)["code"] == "idempotency_key_reused"
+
+
+async def test_source_retention_keeps_the_clients_conversions(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    """A job's ``delete_on_success`` takes the recognition audio along, never a
+    conversion; ``DELETE /v1/files`` takes both."""
+    from specivo_speech.store.repos import deletions
+
+    store = helpers.store_of(test_settings)
+    source = await _tone(client, tmp_path)
+    converted = await client.post(
+        "/v1/conversions", json={"file_id": source["id"], "preset": "archive"}, headers=auth_headers()
+    )
+    (copy_id,) = (await _run(client, store, converted.json()["id"]))["result"]["output_file_ids"]
+    with begin(north.context) as conn:
+        deletion = deletions.delete_files(conn, north.context, [uuid.UUID(source["id"])], deletions.Asked("retention"))
+    assert deletion.file_ids == [uuid.UUID(source["id"])]
+    assert (await _get(client, f"/v1/files/{copy_id}"))["status"] == "ready"

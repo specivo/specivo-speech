@@ -214,5 +214,5 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
                 for blob in stored:
                     remove_quietly(blobs, blob.key)
             raise
-    release_source(blobs, job, source, request.source_retention, keep=[s.file_id for s in stored])
+    release_source(blobs, job, source, request.source_retention)
     log.info("Job %s converted (%d outputs, %.1fs of tools)", job.id, len(stored), converted.tool_secs)

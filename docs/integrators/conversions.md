@@ -184,7 +184,7 @@ those presets with `unsupported_input`, which then says nothing about the file.
 - **Deleting the input** (`DELETE /v1/files/{input}`) deletes its conversions too: they hold the
   same audio, so a deleted recording leaves no copy behind (added in 0.2.0). An
   [edit's](edits.md) output holds other audio and stays. `retention.source: delete_on_success`
-  deletes the input but keeps the outputs of the job that asked for it.
+  deletes the input and its recognition audio, never a conversion.
 - Every deletion writes a receipt, named in the `Deletion-Receipt` header of the `204`
   ([Deletion receipts](edits.md#deletion-receipts)).
 

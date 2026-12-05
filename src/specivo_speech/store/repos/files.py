@@ -12,7 +12,7 @@ and times; its name, client reference, metadata and checksum are cleared.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -62,8 +62,8 @@ _COLUMNS = (
 
 # Roles of the copies that hold a file's own audio: deleted with it.
 SAME_AUDIO_ROLES = ("recognition", "converted")
-# A chain of conversions of conversions is never longer than this (the cascade stops).
-_MAX_CASCADE_DEPTH = 16
+# What a job's source retention takes along: a client's own conversions stay.
+RECOGNITION_ONLY = ("recognition",)
 
 
 @dataclass(frozen=True)
@@ -155,17 +155,21 @@ def recognition_copy(conn: Connection, tenant: TenantContext, file_id: uuid.UUID
 
 @tenant_scoped
 def derived_copies(
-    conn: Connection, tenant: TenantContext, file_ids: Collection[uuid.UUID], lock: RowLock = None
+    conn: Connection,
+    tenant: TenantContext,
+    file_ids: Collection[uuid.UUID],
+    lock: RowLock = None,
+    roles: Sequence[str] = SAME_AUDIO_ROLES,
 ) -> list[FileRow]:
-    """The copies of these files that hold their own audio (``SAME_AUDIO_ROLES``) and
-    are not deleted yet. ``lock="update"`` waits for a job being created from a copy (it
+    """The copies of these files that hold their audio (of ``roles``) and are not
+    deleted yet. ``lock="update"`` waits for a job being created from a copy (it
     holds the copy ``FOR SHARE``), so a check after it sees that job."""
     if not file_ids:
         return []
     stmt = select(*_COLUMNS).where(
         files.c.tenant_id == tenant.tenant_id,
         files.c.derived_from_id.in_(list(file_ids)),
-        files.c.role.in_(SAME_AUDIO_ROLES),
+        files.c.role.in_(list(roles)),
         files.c.status != "deleted",
     )
     return all_rows(conn, locked(stmt.order_by(files.c.id), lock), FileRow)
@@ -176,19 +180,18 @@ def cascade(
     conn: Connection,
     tenant: TenantContext,
     file_ids: Collection[uuid.UUID],
-    lock: RowLock = None,
-    keep: Collection[uuid.UUID] = (),
+    roles: Sequence[str] = SAME_AUDIO_ROLES,
 ) -> list[FileRow]:
     """Every live file that holds the same audio as these and goes with them: their
-    same-audio copies, and the copies of those, level by level; never one of ``keep``
-    (nor what was made from it)."""
+    copies of ``roles``, and the copies of those, level by level. Locked ``FOR UPDATE``
+    (they are about to be deleted)."""
     found: list[FileRow] = []
-    seen = {*file_ids, *keep}
+    seen = set(file_ids)
     level = list(file_ids)
-    for _ in range(_MAX_CASCADE_DEPTH):
-        copies = [c for c in derived_copies(conn, tenant, level, lock) if c.id not in seen]
-        if not copies:
-            break
+    # Until a level is empty: ``seen`` ends it (``derived_from`` makes a tree), however
+    # deep a chain of conversions of conversions goes.
+    while level:
+        copies = [c for c in derived_copies(conn, tenant, level, "update", roles) if c.id not in seen]
         found += copies
         seen.update(c.id for c in copies)
         level = [c.id for c in copies]

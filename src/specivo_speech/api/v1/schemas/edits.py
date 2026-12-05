@@ -42,8 +42,9 @@ FADE_TEXT = (
 DELETE_SOURCE_TEXT = (
     "Default false. True: once the output passed its checks, the input file is deleted in the same step as the "
     "job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own "
-    "output stays. `result.deletion_receipt` says what went. When another queued or running job reads one of "
-    "those files, nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`."
+    "output stays. Only for an uploaded file (`role: source`), else 422 `invalid_params`. "
+    "`result.deletion_receipt` says what went. When another queued or running job reads one of those files, "
+    "nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`."
 )
 
 

@@ -134,8 +134,17 @@ def output_of(options: EditOptions, info: MediaInfo) -> tuple[OutputFormat, Layo
     fmt = target.format
     if fmt.codec == "opus":
         fmt = replace(fmt, encoder_options=_VOIP)
-    width = 4 if chosen.preset == Preset.ARCHIVE else 2
+    width = 4 if chosen.preset == Preset.ARCHIVE and not _sixteen_bit(stream.codec) else 2
     return fmt, Layout(fmt.sample_rate, fmt.channels, width), chosen.preset
+
+
+# Sources of at most 16 bits: their archive stays 16-bit FLAC, as a conversion's does
+# (from 32-bit samples the FLAC encoder writes 24 bits).
+_SIXTEEN_BIT_PREFIXES = ("pcm_s16", "pcm_u8", "pcm_s8", "pcm_alaw", "pcm_mulaw", "adpcm_", "gsm", "amr")
+
+
+def _sixteen_bit(codec: str | None) -> bool:
+    return codec is not None and codec.startswith(_SIXTEEN_BIT_PREFIXES)
 
 
 # -- running the tools ---------------------------------------------------------------------
@@ -343,6 +352,9 @@ def _remove(workdir: Path) -> None:
 
 def _run_edit(run: _Run, source: Path, info: MediaInfo, options: EditOptions) -> Edited:
     fmt, layout, preset = output_of(options, info)
+    if any(r.action == Action.BEEP for r in options.ranges) and options.beep.frequency_hz > layout.sample_rate * 0.45:
+        detail = f"{options.beep.frequency_hz} Hz in audio at {layout.sample_rate} Hz"
+        raise MediaRefused("beep_too_high", detail)
     _check_room(run.workdir, pcm_cap(layout, run.secs), fmt.max_output_bytes(written_secs(run.secs)))
     fd, tool_secs = _decode(run, source, options.stream, layout)
     try:

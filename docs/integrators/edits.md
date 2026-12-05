@@ -92,7 +92,8 @@ start or end of the recording there is nothing to fade. `fade_ms: 0` switches fa
 
 - **`same`** (default) keeps the source's codec where the service writes it: an Opus source
   becomes `playback` (WebM from Matroska or WebM, else Ogg), an AAC source `playback-aac`.
-  Anything else becomes lossless `archive` FLAC, so an edit of a WAV, FLAC or MP3 file loses
+  Anything else becomes lossless `archive` FLAC (16-bit from 16-bit PCM and telephone codecs,
+  else 24-bit), so an edit of a WAV, FLAC or MP3 file loses
   nothing more.
 - **A preset** (`playback`, `playback-aac`, `recognition`, `archive`) picks the format as for a
   [conversion](conversions.md#presets). As an object, `container` (`webm` or `ogg`,
@@ -165,6 +166,8 @@ A succeeded job's `result`:
   It expires with the input (the input's `expires_at`).
 - **`applied`** lists the ranges as they ran: sorted, merged, padded and clamped.
 - **`source_deleted`** and **`deletion_receipt`**: see [Deleting the source](#deleting-the-source).
+  `deletion_receipt` is the receipt as the job succeeded (`completed_at` null: the contents are
+  being removed); `GET /v1/deletion-receipts/{id}` shows how many went, and when.
 
 Usage records of kind `edit` count the output's audio.
 
@@ -247,12 +250,19 @@ job's map to its output.
 
 ## Deleting the source
 
-With `delete_source: true`, the input file is deleted in the same step in which the job
+With `delete_source: true`, the input file is deleted in the same transaction in which the job
 succeeds, after the output passed every check. With it go the files that hold its audio: its
-recognition copy and its conversions (`role: converted`), and theirs. The edit's own output
-holds other audio and stays. Their contents are removed from the blob store before the job is
-marked succeeded; the rows stay as `deleted` tombstones without `filename`, `client_ref`,
-`metadata` and `sha256`.
+recognition copy and its conversions (`role: converted`), and theirs, however deep. The edit's
+own output holds other audio and stays. The rows stay as `deleted` tombstones without
+`filename`, `client_ref`, `metadata` and `sha256`; their contents are removed from the blob
+store right after the job's success is committed. A content that cannot be removed then belongs
+to no live file, and the blob sweep removes it within `BLOB_ORPHAN_GRACE_SECS`. A job that fails
+deletes nothing.
+
+`delete_source` is accepted only for an uploaded file (`role: source`). A file made from another
+one (a conversion, an edit's output) shares its audio with that upload, which would stay: such a
+request is refused with `422 invalid_params` on `delete_source`. Edit the upload instead, or
+delete it yourself.
 
 When another queued or running job reads one of those files, nothing is deleted: the job still
 succeeds, with `result.source_deleted: false` and the warning `source_in_use`. Delete the input
@@ -284,7 +294,12 @@ its outputs), `delete_source`, and a job's `retention.source: delete_on_success`
   `BLOB_ORPHAN_GRACE_SECS`.
 - The `204` of `DELETE /v1/files/{id}` and `DELETE /v1/jobs/{id}` names the receipt in a
   `Deletion-Receipt` header (absent when nothing was live to delete).
-- Receipts are kept when the files are gone. They say nothing about backups, copies you
+- `blobs_removed` counts what the deletion itself removed; contents the blob sweep removed later
+  are not added to it.
+- A job's `retention.source: delete_on_success` deletes the input and its recognition audio,
+  never a conversion of it: those are the client's own (`DELETE /v1/files/{id}` and
+  `delete_source` take them along).
+- Receipts are kept when the files are gone (this release does not expire them). They say nothing about backups, copies you
   downloaded, or blocks on the storage device.
 
 ## Deleting
@@ -307,6 +322,7 @@ A failed job's `error.code`:
 |---|---|
 | `range_out_of_bounds` | A range starts at or after the end of the recording |
 | `range_too_short` | A range is too short to verify in the output's codec |
+| `beep_too_high` | `beep.frequency_hz` is above 45 % of the output's sample rate (a telephone recording at 8 kHz edited to `archive` takes at most 3600 Hz) |
 | `media_check_failed` | The output did not pass its checks (format, silence, beep, length) |
 | `stream_not_found` | The `stream` does not exist in the file |
 | `unsupported_input`, `format_not_allowed`, `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` | As for [conversions](conversions.md#errors) |

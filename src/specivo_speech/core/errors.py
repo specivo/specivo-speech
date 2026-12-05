@@ -60,6 +60,7 @@ MEDIA_REFUSALS: dict[str, str] = {
     # Added in 0.2.0 with edits.
     "range_out_of_bounds": "An edit range starts after the end of the recording.",
     "range_too_short": "An edit range is too short to verify in the output's format.",
+    "beep_too_high": "The beep's frequency is too high for the output's sample rate.",
     # Not a refusal: the media stage failed (a tool killed twice, or no attempt left).
     "media_failed": "Preparing the media failed.",
 }

@@ -58,6 +58,7 @@ JOB_ERROR_CODES = (
     "too_many_channels",
     "range_out_of_bounds",
     "range_too_short",
+    "beep_too_high",
     "handover_limit",
     "invalid_request",
     "model_not_installed",

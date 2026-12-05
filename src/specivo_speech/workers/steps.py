@@ -6,7 +6,7 @@ import logging
 import shutil
 import tempfile
 import uuid
-from collections.abc import Collection, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -102,11 +102,9 @@ def remove_blobs(blobs: TenantBlobs, keys: list[str]) -> int:
     return removed
 
 
-def release_source(
-    blobs: TenantBlobs, job: JobRow, file: FileRow, retention: str, keep: Collection[uuid.UUID] = ()
-) -> None:
-    """After success: drop the input's content, and what holds the same audio (its
-    recognition audio and conversions, except ``keep``: the job's own outputs), when
+def release_source(blobs: TenantBlobs, job: JobRow, file: FileRow, retention: str) -> None:
+    """After success: drop the input's content, and its recognition audio (never a
+    conversion: those are the client's own, the job's outputs among them), when
     the request's retention is ``delete_on_success`` and no other queued or running job
     reads them (the last of them releases it, when its own retention says so). A
     deletion receipt (cause ``retention``) records it.
@@ -119,9 +117,7 @@ def release_source(
     tenant = blobs.tenant
     try:
         with begin(tenant) as conn:
-            deletion = deletions.delete_files(
-                conn, tenant, [file.id], deletions.Asked("retention", job_id=job.id), keep
-            )
+            deletion = deletions.delete_files(conn, tenant, [file.id], deletions.Asked("retention", job_id=job.id))
         removed = remove_blobs(blobs, deletion.keys)
         if deletion.receipt_id is not None:
             with begin(tenant) as conn:

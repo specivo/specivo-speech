@@ -153,17 +153,17 @@ sequenceDiagram
     M->>M: ffmpeg decodes the stream to raw PCM; the worker edits the samples
     M->>M: ffmpeg encodes from raw PCM; probe, decode and measure the output
     M->>B: store the output
-    M->>DB: one transaction: output file row (role edited), probe on the input, with delete_source the deletion and its receipt
-    M->>B: with delete_source: remove the deleted files' blobs (before the commit)
-    M->>DB: commit: job succeeded with result, usage, outbox job.succeeded
+    M->>DB: one transaction: job succeeded with result, output file row (role edited), probe on the input, usage, outbox job.succeeded; with delete_source the tombstones and their receipt
+    M->>B: with delete_source: remove the deleted files' blobs
+    M->>DB: complete the receipt (how many went, when)
 ```
 
 The edit itself never reaches ffmpeg: no filter graph is built from the request. ffmpeg only
 decodes to raw PCM and encodes from it; the ranges are applied in Python on the decoded samples
-(`media/edit_audio.py`). With `delete_source`, the blobs are removed inside the finishing
-transaction, after the job's row says succeeded and before the commit: when a removal fails the
-transaction rolls back and the attempt is retried, so a job never reports a source deleted whose
-content is still stored.
+(`media/edit_audio.py`). With `delete_source`, the files are marked deleted in the finishing
+transaction and their blobs removed right after it commits, as every deletion does: a blob that
+cannot be removed belongs to no live file, and the blob sweep removes it. A failed commit
+therefore never leaves a live file without its content.
 
 ## When something goes wrong
 

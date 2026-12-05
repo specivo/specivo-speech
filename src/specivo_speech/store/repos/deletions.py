@@ -8,7 +8,9 @@ transaction):
 1. locks the files ``FOR UPDATE`` (a job being created from one holds it ``FOR
    SHARE``, so the check below sees that job), with every live file that holds the
    same audio and goes with them (``files.cascade``: recognition audio and
-   conversions, and theirs; an edit's output holds other audio and stays);
+   conversions, and theirs; an edit's output holds other audio and stays). A job's
+   source retention takes only recognition audio along: the conversions a client
+   made of the source are its own;
 2. refuses with ``FileInUse`` while a queued or running job reads any of them (the job
    that asks excepted: an edit deleting its own source);
 3. marks them deleted (tombstones without name, client reference, metadata or
@@ -16,9 +18,9 @@ transaction):
 4. writes a receipt: the cause, who asked (key, job), the file ids (the ones asked for
    first), the number of blobs to remove, and the time.
 
-The caller removes the blobs and then records how many went (``complete``): an edit's
-worker before its finishing transaction commits, the API right after its own commit
-and before it answers. A blob that could not be removed belongs to no live file, so
+The caller commits, removes the blobs and then records how many went (``complete``):
+the API before it answers, a worker right after its finishing transaction. A blob
+that could not be removed belongs to no live file, so
 the blob sweep removes it after ``BLOB_ORPHAN_GRACE_SECS``; its receipt then shows
 fewer ``blobs_removed`` than ``blobs``.
 """
@@ -26,7 +28,7 @@ fewer ``blobs_removed`` than ``blobs``.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from sqlalchemy import Connection, insert, select, update
@@ -76,15 +78,14 @@ def delete_files(
     tenant: TenantContext,
     file_ids: Sequence[uuid.UUID],
     asked: Asked,
-    keep: Collection[uuid.UUID] = (),
 ) -> Deletion:
-    """Delete these files and what goes with them, as the module docstring says, except
-    ``keep`` (a conversion's own outputs when its source is released). Files that are
-    missing or deleted already are skipped; nothing live: no receipt."""
+    """Delete these files and what goes with them, as the module docstring says. Files
+    that are missing or deleted already are skipped; nothing live: no receipt."""
     roots = _live(conn, tenant, file_ids)
     if not roots:
         return _NOTHING
-    going = [*roots, *files.cascade(conn, tenant, [f.id for f in roots], lock="update", keep=keep)]
+    roles = files.RECOGNITION_ONLY if asked.cause == "retention" else files.SAME_AUDIO_ROLES
+    going = [*roots, *files.cascade(conn, tenant, [f.id for f in roots], roles)]
     for file in going:
         if jobs.reads_file(conn, tenant, file.id, except_job=asked.job_id):
             raise FileInUse(str(file.id))

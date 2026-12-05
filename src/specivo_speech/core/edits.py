@@ -230,7 +230,10 @@ def parse(given: Mapping[str, Any]) -> EditOptions:
     refuses them before this)."""
     problems: Problems = []
     ranges = _ranges(given.get("operations"), problems)
-    beep: Mapping[str, Any] = given.get("beep") or {}
+    beep = given.get("beep") or {}
+    if not isinstance(beep, Mapping):
+        problems.append(("beep", "An object with frequency_hz and level_db."))
+        beep = {}
     options = EditOptions(
         ranges=ranges,
         pad_ms=_int(given.get("pad_ms", 0), "pad_ms", (0, MAX_PAD_MS), problems),

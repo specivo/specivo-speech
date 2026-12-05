@@ -55,6 +55,10 @@ MAX_STREAM_INDEX = 255
 # ``split`` writes one file per channel, at most this many.
 MAX_SPLIT_CHANNELS = 8
 # The shortest clip.
+# Containers whose duration ffprobe estimates from a bit rate when the file has no
+# index or header that states it (raw AAC, MP3 without a Xing or VBRI header, ...).
+ESTIMATED_DURATION_CONTAINERS = ("aac", "mp3", "mpegts", "amr")
+
 MIN_CLIP_MS = 100
 # The latest a clip may start or end: longer than any deployment accepts.
 MAX_CLIP_MS = 7 * 24 * 3600 * 1000

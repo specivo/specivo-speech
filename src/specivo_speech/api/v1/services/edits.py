@@ -26,7 +26,7 @@ from specivo_speech.api.v1.services import forms
 from specivo_speech.api.v1.services.conversions import check_priority, field_error
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
-from specivo_speech.core import edits, pools
+from specivo_speech.core import conversions, edits, pools
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
@@ -65,6 +65,14 @@ def _stream_of(media: dict[str, Any], options: edits.EditOptions) -> dict[str, A
     return stream if isinstance(stream, dict) else None
 
 
+def _check_source(file: FileRow, options: edits.EditOptions) -> None:
+    """``delete_source`` deletes an upload with every copy made of it; a copy's own
+    upload would keep the audio, so it is refused for anything else."""
+    if options.delete_source and file.role != "source":
+        message = "Only an uploaded file can be deleted with its edit; this file was made from another one."
+        raise invalid_params([field_error("delete_source", message)])
+
+
 def _check_against_media(file: FileRow, options: edits.EditOptions) -> None:
     """What the file's probe already tells: the stream exists, the ranges start inside an
     audio-only recording, and each can be verified in the output's codec."""
@@ -72,7 +80,8 @@ def _check_against_media(file: FileRow, options: edits.EditOptions) -> None:
     stream = _stream_of(media, options)
     duration = media.get("duration_ms")
     # A video's or an estimated duration is its header's until decoded: the worker decides.
-    exact = isinstance(duration, int) and not media.get("has_video")
+    estimated = media.get("container") in conversions.ESTIMATED_DURATION_CONTAINERS
+    exact = isinstance(duration, int) and not media.get("has_video") and not estimated
     problems = edits.out_of_bounds(options.ranges, duration) if exact and isinstance(duration, int) else []
     if problems:
         raise invalid_ranges(problems)
@@ -99,6 +108,7 @@ class _Submit:
         check_priority(conn, tenant, self.body.priority)
         # FOR SHARE: a delete of the file waits until the job is in (and then refuses).
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
+        _check_source(file, self.options)
         _check_against_media(file, self.options)
         job = jobs.create(
             conn,
@@ -127,7 +137,9 @@ async def create(request: Request, tenant: TenantContext, key_id: uuid.UUID, ide
         raise forms.unsupported({forms.JSON})
     body = await forms.json_body(request, EditRequest)
     options = options_of(body)
-    request_hash = fingerprint(OPERATION, body.model_dump(mode="json"))
+    # What the request means, not how it was spelled (defaults filled in).
+    rest = body.model_dump(mode="json", exclude=set(_OPTION_FIELDS))
+    request_hash = fingerprint(OPERATION, {**rest, "edit": options.to_json()})
     submit = _Submit(key_id, body, options, idem, request_hash)
 
     async def create_job() -> Answer:
