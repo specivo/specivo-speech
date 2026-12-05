@@ -38,6 +38,12 @@ docker build --target cpu -t specivo/specivo-speech:0.2.0-cpu .
   development password.
 - Never put `HF_TOKEN` in a `.env` file the services share. Only `models install` of a gated model
   needs it: `docker compose run --rm -e HF_TOKEN models install ...`.
+- Set `SPEECH_SECRET_KEY` (`openssl rand -base64 48`) on the API and the housekeeper, as a secret
+  like `POSTGRES_PASSWORD`. Keep a copy: without it the stored webhook secrets cannot be opened,
+  and every endpoint's secret has to be rotated. Rotate it with `SPEECH_PREVIOUS_SECRET_KEYS`.
+- Decide the retention periods (`RETENTION_*`) before clients store data: the defaults delete
+  uploads 24 hours after their last job and transcripts after 30 days
+  ([Retention and deletion](retention.md)).
 - Settings: [Settings](settings.md).
 
 ## Database
@@ -127,6 +133,9 @@ bits or owners a network mount fakes; keep those in order yourself. See
 - Use S3-compatible storage once daemons run on more than one host.
 - Keep `BLOB_ORPHAN_GRACE_SECS` above your longest upload plus clock skew. See
   [Blob storage](blob-storage.md).
+- Use an unversioned S3 bucket, or a lifecycle rule that expires noncurrent versions; expire
+  backups on a schedule that matches the retention periods. A deletion cannot reach either
+  ([Retention and deletion](retention.md#what-a-deletion-cannot-reach)).
 
 ## Keys
 
@@ -141,14 +150,19 @@ bits or owners a network mount fakes; keep those in order yourself. See
   jobs back instead of killing them.
 - Give each HTTP service its own health check: `GET /healthz` on the API,
   `GET /readyz` on the realtime worker (every pinned model warm). The images declare none.
-- Keep at least one daemon running at all times: lease recovery and the blob sweep run in the
-  daemons.
+- Keep at least one daemon running at all times: lease recovery runs in the daemons.
+- Run a housekeeper (`specivo-speech housekeeper`): webhook delivery, expiry, tenant purges and
+  the blob sweep run only there. Give only it a way out to webhook receivers (outbound `443`);
+  keep the daemons on internal networks ([Outbound requests](../security/egress.md)). A stop
+  grace period of 30 s is enough for it.
 
 ## Watch
 
 - `GET /readyz` for load balancers; `GET /v1/admin/status` with the operator's key for the queue
   per pool and the live workers. `expired_leases` that stays above zero means no daemon is
   running the lease sweep; a worker with an older `version` than the API means a mixed release.
+  Alert on a housekeeper whose `state` is `error` (a retention run had a failure) or that is
+  missing from the list: without it nothing expires and no webhook is delivered.
 - The logs carry ids, sizes, timings and error codes, never audio, text or file names. Ask
   clients for the `request_id` of a failed answer.
 - `No free database connection (request <id>)` (a WARNING of the API or the realtime worker)

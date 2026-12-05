@@ -16,7 +16,7 @@ stateDiagram-v2
     running --> queued: hand-back on SIGTERM, no attempt spent
     running --> queued: lease expired, lease_losses + 1
     running --> queued: transient failure, attempts + 1, run_after = backoff
-    running --> succeeded: transcript stored
+    running --> succeeded: result stored (transcript or outputs)
     running --> failed: permanent error, attempts exhausted, or MAX_LEASE_LOSSES reached
     running --> cancelled: cancel seen at the next safe point
     queued --> cancelled: cancel

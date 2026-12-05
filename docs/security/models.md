@@ -97,8 +97,7 @@ without it is `unaccepted`: not loaded, not routed, and `verify` fails for it. `
 
 Workers make the cheap check at start and with their heartbeat: the manifest matches the
 catalogue entry (revision and pinned files) and every listed file is present with its size.
-Hashing every file again is left to `models verify`, which the operator runs. A memory budget
-that keeps a worker from advertising a model that cannot fit is not part of this release.
+Hashing every file again is left to `models verify`, which the operator runs.
 
 ## What's next
 

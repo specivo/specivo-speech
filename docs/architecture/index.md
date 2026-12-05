@@ -11,10 +11,12 @@ routing and the deployment profiles.
 | Command | Process | Talks to | Carries |
 |---|---|---|---|
 | `specivo-speech api` | The HTTP API (`/v1`) | PostgreSQL, blob store | Runs no model, ffmpeg or ffprobe |
-| `specivo-speech daemon` | Batch worker: claims jobs of its pools (`WORKER_POOLS`) | PostgreSQL, blob store, models directory (read only) | ffmpeg for the `media` pool (a transcription's prepare stage, conversion and edit jobs), the engines for the `inference` pool |
-| `specivo-speech realtime` | Synchronous recognition of short audio (`POST /v1/recognize`) with several pinned models | PostgreSQL (key lookup and usage records), models directory (read only) | One engine, ffmpeg for decoding through pipes |
+| `specivo-speech daemon` | Batch worker: claims jobs of its pools (`WORKER_POOLS`) | PostgreSQL, blob store, models directory (read only) | ffmpeg for the `media` pool (a transcription's prepare stage, conversion and edit jobs), the engines and the model pool for the `inference` pool |
+| `specivo-speech realtime` | Synchronous recognition of short audio (`POST /v1/recognize`) with several pinned models | PostgreSQL (key lookup and usage records), models directory (read only) | The engines of its pinned models, ffmpeg for decoding through pipes |
+| `specivo-speech housekeeper` | Added in 0.2.0. Webhook delivery, the retention sweep (expiry and tenant purges) and the blob sweep | PostgreSQL, blob store, webhook receivers (the only process that makes outbound requests) | No model, no ffmpeg |
 | `specivo-speech migrate` | Applies the database schema (Alembic) | PostgreSQL | |
-| `specivo-speech tenants`, `keys` | Operator commands for tenants and API keys | PostgreSQL | |
+| `specivo-speech tenants`, `keys` | Operator commands for tenants (including `tenants purge`) and API keys | PostgreSQL | |
+| `specivo-speech retention backfill` | Added in 0.2.0. Gives data stored before 0.2.0 an expiry | PostgreSQL | |
 | `specivo-speech models` | Lists, installs and verifies models | Models directory (the only writer), the model hub | |
 
 A daemon runs both pools by default (`WORKER_POOLS=inference,media`), so one daemon takes a
@@ -39,6 +41,9 @@ flowchart LR
   I --> MD[("Models directory<br/>read only")]
   R --> D
   R --> MD
+  H["housekeeper<br/>webhooks, expiry,<br/>purges, blob sweep"] --> D
+  H --> B
+  H -->|"signed HTTPS POST"| WR["Webhook receivers"]
   OP["specivo-speech models install"] -->|"the only writer"| MD
 ```
 
@@ -71,14 +76,15 @@ row in PostgreSQL:
 |---|---|
 | `jobs` | The queue: status, pool, plan, stage records, lease, attempts, hand-backs, lease losses, cancel flag, result or error |
 | `job_events` | A job's history (`created`, `claimed`, `prepared`, `handed_over`, `stage_finished`, `handed_back`, `lease_lost`, ...), shown by `GET /v1/jobs/{id}/events` |
-| `files` | Uploads, the prepared recognition copies derived from them and the outputs of conversion and edit jobs (added in 0.2.0), with the probe result; deleted files stay as tombstones without name, client reference, metadata or checksum |
-| `deletion_receipts` | Added in 0.2.0. One row per deletion of files: cause, key, job, the file ids, blobs to remove and removed |
-| `transcripts` | One row per transcript; the document itself is a zstd-compressed blob |
+| `files` | Uploads, the prepared recognition copies derived from them and the outputs of conversion and edit jobs (added in 0.2.0), with the probe result and the expiry; deleted files stay as tombstones without name, client reference, metadata or checksum |
+| `deletion_receipts` | Added in 0.2.0. One row per deletion: cause (`api`, `job_delete`, `delete_source`, `retention`, `expiry`, `purge`), key or job, the file, transcript and job ids, counts, blobs to remove and removed. The audit trail of deletions |
+| `transcripts` | One row per transcript, with its expiry; the document itself is a zstd-compressed blob. An expired or deleted transcript stays as a tombstone (`410`) until its job record goes |
+| `usage_records` | One row per succeeded job and per answered realtime call: key, model, audio and compute time. Kept when a tenant is purged |
 | `workers` | Live workers, their pools, state and models |
 | `idempotency_keys` | Responses of creates, replayed for 24 hours |
 | `outbox_events` | `job.succeeded`, `job.failed` and `job.cancelled`, written in the transaction that ends the job; the housekeeper's webhook dispatcher fans each one out (added in 0.2.0) |
 | `webhook_endpoints`, `webhook_deliveries` | Added in 0.2.0. Each tenant's receivers (URL, events, sealed secret, health) and one row per event and endpoint: status, attempts, next attempt, lease, last answer. See [The queue](queue.md#webhook-delivery) |
-| `tenants`, `api_keys` | Who may call, with which scopes |
+| `tenants`, `api_keys` | Who may call, with which scopes; a tenant's own retention periods, and its status (`deleting` while the housekeeper purges it) |
 
 ## Rules that hold everywhere
 
@@ -96,6 +102,9 @@ row in PostgreSQL:
 - **Every tenant's data is filtered by tenant.** Repository functions take a tenant context and
   a statement guard checks every query in the tests. See
   [Tenants, keys and scopes](../security/tenants-and-keys.md).
+- **Only the housekeeper reaches out.** Since 0.2.0 webhook deliveries are its only outbound
+  requests; the API, the daemons and the realtime worker make none, so the compose examples keep
+  the daemons on internal networks. See [Outbound requests](../security/egress.md).
 - **Every setting is read in one place** (`core/settings.py`), from the environment or `.env`.
   Secrets are never printed by a settings `repr()`.
 
@@ -111,10 +120,11 @@ row in PostgreSQL:
 | `media/` | The one path that starts ffmpeg and ffprobe, its policy and sandbox; probe, prepare, conversions with their output checks, edits on raw PCM with their measurements (added in 0.2.0) |
 | `stages/` | Stage protocols, their types and errors, the checkpoint codec |
 | `pipeline/` | The stage runner, the planner, the chunk planner, assembly into one timeline |
-| `engines/` | One adapter per module: voice activity, Whisper and GigaAM recognition, alignment, diarization |
+| `engines/` | One adapter per module: voice activity, Whisper and GigaAM recognition, alignment, diarization; the model pool with its memory budget (added in 0.2.0) |
 | `registry/` | The model catalogue, what is installed, `models install` and `verify` |
 | `transcript/` | Transcript format version 1, its storage and the VTT, SRT and text exports |
-| `housekeeper/` | Added in 0.2.0. The housekeeper process: retention sweep, tenant purges, the blob sweep and webhook delivery loops |
+| `housekeeper/` | Added in 0.2.0. The housekeeper process: retention sweep, tenant purges, the blob sweep and webhook delivery loops, and the retention backfill |
+| `webhooks/` | Added in 0.2.0. Event payloads, signing, the egress checks and the delivery dispatcher |
 | `workers/` | The batch daemon and the job steps: prepare, conversion and edit jobs in the media pool, transcription in the inference pool |
 | `realtime/` | The realtime recognize worker |
 | `cli/` | The `specivo-speech` command |

@@ -152,7 +152,7 @@ default of `--device`. See [Models](models.md).
 | `DEVICE` | `cuda` (daemon), `cpu` (realtime) | `cpu`, `cuda` or `mps`. The `cpu` and `cuda` images set it to their own device; `.env.example` leaves it unset so that one `.env` serves both. The compose examples set it per service |
 | `COMPUTE_TYPE` | `float16` (`int8` in the `cpu` image) | Daemon only. Quantization of CTranslate2 models. The realtime worker reads `REALTIME_COMPUTE_TYPE` instead |
 | `DIARIZE_DEVICE` | empty | Daemon only. Run diarization on another device. Empty means `DEVICE` |
-| `WORKER_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. Memory in MB the loaded models on the CPU or Apple MPS may take, counted by each model's catalogue `memory_mb`. `0` means 75 % of the container's memory limit, or of the machine's memory when there is none. See [Memory budget and warm models](models.md#memory-budget-and-warm-models) |
+| `WORKER_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. Memory in MB the loaded models on the CPU or Apple MPS may take: each loaded model's catalogue `memory_mb`, plus the largest `decode_mb` among the running job's models. `0` means 75 % of the container's memory limit, or of the machine's memory when there is none. See [Memory budget and warm models](models.md#memory-budget-and-warm-models) |
 | `WORKER_GPU_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. The same for models on a CUDA card. `0` means 90 % of the card's memory |
 | `WARM_MODELS` | empty | Daemon only. Added in 0.2.0. Catalogue ids, comma-separated, loaded at start and never unloaded. One that is unknown, cannot load on this worker or is larger than the budget stops the daemon at start (exit code 2) |
 | `ALIGNERS_KEPT` | `2` | Daemon only. Added in 0.2.0. Aligners (one per language) kept loaded at most, 1 to 16. Loading one more unloads another aligner first |
@@ -242,7 +242,7 @@ retention settings.
 | `REALTIME_PORT` | `8000` | Port to listen on |
 | `REALTIME_MODELS` | empty | Added in 0.2.0. The pinned models: catalogue ids, comma-separated (at most 8), each with the capability `recognize` (`gigaam-v4-ctc`, `whisper-base`, `whisper-small`). Loaded at start and kept warm; the first is the default of a request without `model` and `language`. Install them first. Empty means `REALTIME_MODEL` alone |
 | `REALTIME_MODEL` | `gigaam-v4-ctc` | Deprecated in 0.2.0: one pinned model, read only when `REALTIME_MODELS` is empty |
-| `REALTIME_MEMORY_BUDGET_MB` | `0` | Added in 0.2.0. Memory in MB the pinned models on the CPU may take together, by their catalogue `memory_mb`. `0` means no check (size the container instead). Pinned models that do not fit keep the worker not ready (`/readyz` 503) and the log says why |
+| `REALTIME_MEMORY_BUDGET_MB` | `0` | Added in 0.2.0. Memory in MB the pinned models on the CPU may take together: their catalogue `memory_mb`, plus the largest `decode_mb` among them (Whisper's for a batch of one window). `0` means no check (size the container instead). Pinned models that do not fit keep the worker not ready (`/readyz` 503) and the log says why |
 | `REALTIME_GPU_MEMORY_BUDGET_MB` | `0` | Added in 0.2.0. The same for pinned models on a CUDA card. `0` means 90 % of the card |
 | `REALTIME_COMPUTE_TYPE` | `int8` | Added in 0.2.0. Quantization of a pinned Whisper model (CTranslate2): `int8` on a CPU, `float16` on a GPU. GigaAM ignores it |
 | `RECOGNIZE_MAX_SECONDS` | `45` | Longest audio accepted (at most 60) |

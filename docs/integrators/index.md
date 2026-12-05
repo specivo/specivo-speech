@@ -2,8 +2,11 @@
 
 Specivo Speech is an HTTP API. A client uploads media, creates a transcription job, follows the
 job until it ends, and reads the transcript. Short audio can instead be recognised in one
-synchronous call to the [realtime worker](realtime.md). A [conversion job](conversions.md)
-(added in 0.2.0) turns a file into checked audio for playback, recognition or the archive.
+synchronous call to the [realtime worker](realtime.md). Added in 0.2.0: a
+[conversion job](conversions.md) turns a file into checked audio for playback, recognition or
+the archive; an [edit job](edits.md) silences, beeps or cuts time ranges and proves the result;
+[webhooks](webhooks.md) tell you when a job ends; and everything you store expires on a
+[schedule](retention.md) you can shorten or delete early, with a receipt.
 
 The examples use `curl`, with the API's base URL in `SPEECH_URL` and a key with the `batch`
 scope in `SPEECH_KEY` (see [Authentication](authentication.md)):
