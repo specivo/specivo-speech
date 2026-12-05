@@ -5,7 +5,7 @@ description = "Self-hosted speech-to-text HTTP service: batch transcription and 
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Specivo contributors" }]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",

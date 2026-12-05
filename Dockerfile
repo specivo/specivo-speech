@@ -48,7 +48,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     uv sync --frozen --no-install-project --extra server --extra s3 --extra media
-COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-editable --extra server --extra s3 --extra media
@@ -63,7 +63,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     uv sync --frozen --no-install-project --extra server --extra s3 --extra "${CPU_ENGINE_EXTRA}"
-COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-editable --extra server --extra s3 --extra "${CPU_ENGINE_EXTRA}"
@@ -73,7 +73,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     uv sync --frozen --no-install-project --extra daemon --extra s3
-COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-editable --extra daemon --extra s3
@@ -100,6 +100,9 @@ RUN python -m pip uninstall -y --no-input pip \
     && mkdir -p /data/blobs /data/scratch /models \
     && chown -R 10005:10005 /data /home/app /models \
     && chmod 0700 /data/scratch
+# The project's licence, notices and the third-party list (with ffmpeg's terms) ship in
+# every image.
+COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md MODELS.md /usr/share/doc/specivo-speech/
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     HOME=/home/app \
