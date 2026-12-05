@@ -36,7 +36,8 @@ plus an optional overlay directory of the deployment (`MODELS_OVERLAY_DIR`). An 
 - its `kind`, the stage it serves: `recognizer`, `aligner`, `diarizer`, `vad`;
 - its `adapter`, and the `languages` it covers, always listed (never a wildcard);
 - its `tier` (`fast`, `balanced`, `accurate`) and capabilities (word timings, punctuation,
-  language detection, window length, use on the realtime path);
+  language detection, window length (`max_chunk_ms`, which can only shorten the engine's
+  window), use on the realtime path);
 - the devices it runs on, with the memory it holds loaded (`memory_mb`) and the working memory a
   running job needs on top (`decode_mb`);
 - its licence (code, weights, attribution) and the licence class `use`;

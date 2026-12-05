@@ -73,6 +73,7 @@ from specivo_speech.stages.types import (
     DiarizeOptions,
     LanguageIdOptions,
     RecognizeOptions,
+    RecognizerCapabilities,
     RecSegment,
     Requirement,
     StageName,
@@ -167,6 +168,8 @@ class ModelPool(Protocol):
 
     def adapter(self, kind: Kind, model_id: str | None = None) -> Any: ...
 
+    def recognizer_capabilities(self, model_id: str) -> RecognizerCapabilities: ...
+
     def aligner(self, models: Mapping[str, str], *, skip_uncovered: bool = False) -> Any: ...
 
     def load(self, kind: Kind, model_id: str | None = None) -> None: ...
@@ -189,7 +192,7 @@ def stages(
     learns the job's models first, so it unloads others before them while the job runs."""
     pool.expect(job_plan.models())
     language = None if job_plan.language == planner.AUTO else job_plan.language
-    windows = [pool.adapter("recognizer", m).capabilities().max_chunk_ms for m in job_plan.recognizers()]
+    windows = [pool.recognizer_capabilities(m).max_chunk_ms for m in job_plan.recognizers()]
     join_ms = SWITCHING_JOIN_MS if job_plan.code_switching == "segments" else None
     max_chunk_ms = min(w or DEFAULT_MAX_CHUNK_MS for w in windows)
     chunk_policy = ChunkPolicy(max_chunk_ms=max_chunk_ms, language=language, join_ms=join_ms)

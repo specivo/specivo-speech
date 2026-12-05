@@ -27,6 +27,7 @@ import numpy as np
 
 from specivo_speech.pipeline import windowing
 from specivo_speech.pipeline.state import PipelineState
+from specivo_speech.registry.catalogue import MIN_CHUNK_MS
 from specivo_speech.stages.types import Chunk, Region
 
 # 16 kHz mono float32 samples of the prepared audio between two times (milliseconds).
@@ -50,7 +51,7 @@ class ChunkPolicy:
     join_ms: int | None = None
 
     def __post_init__(self) -> None:
-        if self.max_chunk_ms < 1000:
+        if self.max_chunk_ms < MIN_CHUNK_MS:
             raise ValueError("max_chunk_ms must be at least one second")
 
 

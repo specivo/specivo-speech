@@ -288,7 +288,9 @@ def test_whole_file_detection_routes_every_chunk_to_the_winner(audio: AudioRef, 
     detection = result.state.detection
     assert detection is not None and detection.language == "en"
     assert {c.language for c in result.state.chunks} == {"en"}
-    assert seen == {"whisper-small": [0]}, "one chunk (27 s) and one recogniser"
+    # The plan may route Thai to the Thai model, whose window (20 s) is the shortest: the
+    # 27 s of speech are two chunks, both recognised by the winner's recogniser.
+    assert seen == {"whisper-small": [0, 1]}, "two chunks and one recogniser"
 
 
 def test_whole_file_detection_of_a_mixed_recording_warns() -> None:

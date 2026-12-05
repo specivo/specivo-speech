@@ -50,6 +50,7 @@ def test_the_shipped_entries_the_owner_asked_for() -> None:
     cat = catalogue.load()
     thai = cat.require("whisper-th-large-v3-combined")
     assert (thai.languages, thai.tier, thai.detects_language) == (("th",), "accurate", False)
+    assert thai.capability("max_chunk_ms") == 20_000, "shorter than Whisper's 30 s window"
     (artifact,) = thai.artifacts
     assert artifact.repo == "biodatlab/whisper-th-large-v3-combined" and artifact.convert is not None
     assert artifact.convert.quantization == {"cpu": "int8", "cuda": "float16", "mps": "int8"}
@@ -95,6 +96,9 @@ models:
         (": : :", "not valid YAML"),
         (TINY.replace("languages: [en]", "languages: ['*']"), "'*' is not allowed"),
         (TINY.replace("punctuation: true", "speakers: true"), "capabilities a recognizer does not have"),
+        (TINY.replace("punctuation: true", "max_chunk_ms: 500"), "max_chunk_ms is whole milliseconds"),
+        (TINY.replace("punctuation: true", "max_chunk_ms: 20s"), "max_chunk_ms is whole milliseconds"),
+        (TINY.replace("punctuation: true", "max_chunk_ms: true"), "max_chunk_ms is whole milliseconds"),
         (TINY.replace("0123456789abcdef0123456789abcdef01234567", "main"), "40-digit commit revision"),
         (TINY.replace("path: model.bin", "path: ../model.bin"), "relative path"),
         (TINY + TINY.replace("models:\n", ""), "listed twice"),
