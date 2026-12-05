@@ -46,7 +46,7 @@ Every error of `/v1` has the same body:
 | 422 | `invalid_params` (with `fields`), `unsupported_language`, `language_detection_unavailable` (added in 0.2.0), `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed` | No |
 | 429 | `rate_limited`, `quota_exceeded`, `queue_full` (reserved; not raised in this release) | Yes, after `Retry-After` |
 | 500 | `internal_error` | Yes |
-| 503 | `not_ready` (no inference worker, the database unavailable; recognize: the pinned models are loading), `busy` (too many uploads or renderings at once; recognize: the model's waiting room is full), `webhooks_unavailable` (added in 0.2.0: the deployment has no secret key for webhooks) | Yes, after `Retry-After` |
+| 503 | `not_ready` (no inference worker, the database unavailable; recognize: the pinned models are loading), `busy` (too many uploads or renderings at once; no free database connection within the pool's wait; recognize: the model's waiting room is full), `webhooks_unavailable` (added in 0.2.0: the deployment has no secret key for webhooks) | Yes, after `Retry-After` |
 | 504 | `deadline_exceeded` (recognize, added in 0.2.0): no result within the deadline | Yes |
 
 `invalid_language` and `format_unavailable` are reserved codes, not raised in this release.

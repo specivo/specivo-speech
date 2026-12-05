@@ -91,7 +91,13 @@ Realtime recognition (added in 0.2.0):
 - **Usage records:** each answered recognize call now writes one row to `usage_records` (`kind`
   `recognize`); the table exists since 0.1.0, so there is no migration. The realtime worker's
   database role needs `INSERT` on `usage_records`, which the data-rights role of
-  [Production](operators/production.md) already has.
+  [Production](operators/production.md) already has. A call answered `504 deadline_exceeded`
+  writes one too, once the model has finished it.
+- **A saturated database pool is 503, not 500.** When no database connection is free within the
+  pool's wait, the API and the realtime worker answer `503 busy` with `Retry-After: 5` and log
+  `No free database connection (request <id>)`. Clients that retry on 503 need no change.
+- **IPv4 clients of a dual-stack listener** (`::ffff:a.b.c.d`) are now matched against a key's
+  IPv4 `allowed_cidrs`; before, they were refused.
 
 Webhooks (added in 0.2.0):
 

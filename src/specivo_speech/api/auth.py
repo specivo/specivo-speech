@@ -13,22 +13,39 @@ on and the peer in ``FORWARDED_ALLOW_IPS``, the address uvicorn takes from
 overwrite it (not append to what the client sent). A ``local_only`` key is stricter:
 the peer must be loopback **and** the request must carry no ``X-Forwarded-For`` or
 ``Forwarded`` header, so a request relayed by a proxy (or one that claims to be) never
-counts as local.
+counts as local. An IPv4-mapped IPv6 address (``::ffff:192.0.2.10``, what a dual-stack
+socket reports for an IPv4 client) is compared as the IPv4 address it carries, and so is a
+stored network written in that form.
+
+**Cost.** The lookup is one indexed SELECT outside a transaction (no BEGIN or COMMIT). A
+key's ``last_used_at`` is written by ``record_use`` only after the key passed every check,
+and at most once a minute: a key used within the last minute costs no write. There is no
+cache of keys, so a revoked or expired key, or one of a suspended tenant, is refused from
+the next request on.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import logging
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from specivo_speech.core import keys
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.engine import abegin
+from specivo_speech.store.engine import abegin, aread
 from specivo_speech.store.repos import keys as key_repo
+
+log = logging.getLogger("api.auth")
+
+# ``last_used_at`` is written at most this often per key (the repository checks it again).
+LAST_USED_EVERY = timedelta(seconds=key_repo.LAST_USED_EVERY_SECS)
 
 # Every route dependency that checks a scoped key. The route inventory tests assert that
 # each route except the health endpoints carries one of them.
@@ -45,6 +62,8 @@ class Principal:
     allowed_cidrs: tuple[str, ...] | None = None
     local_only: bool = False
     rate_limits: dict[str, Any] | None = field(default=None, hash=False, compare=False)
+    # As read at authentication: ``record_use`` skips the write while it is recent.
+    last_used_at: datetime | None = field(default=None, hash=False, compare=False)
 
     def allows(self, scope: str) -> bool:
         return keys.has_scope(self.scopes, scope)
@@ -53,25 +72,40 @@ class Principal:
 async def authenticate(token: str | None) -> Principal | None:
     """Resolve a bearer token to a principal, or None when it is not a usable key.
 
-    Opens its own short transaction: no connection is held while the request works.
+    One read on a pooled connection, outside a transaction; no connection is held while
+    the request works. Writes nothing: the caller runs ``record_use`` once the key passed
+    its restrictions and the scope.
     """
     if not token or not token.startswith(keys.KEY_PREFIX):
         return None
-    async with abegin() as conn:
+    async with aread() as conn:
         row = await conn.run_sync(key_repo.find_by_hash, keys.hash_key(token))
-        if row is None:
-            return None
-        tenant = TenantContext(row.tenant_id)
-        await conn.run_sync(key_repo.touch_last_used, tenant, row.id)
+    if row is None:
+        return None
     return Principal(
-        tenant=tenant,
+        tenant=TenantContext(row.tenant_id),
         key_id=row.id,
         key_prefix=row.prefix,
         scopes=frozenset(row.scopes),
         allowed_cidrs=tuple(row.allowed_cidrs) if row.allowed_cidrs is not None else None,
         local_only=row.local_only,
         rate_limits=row.rate_limits,
+        last_used_at=row.last_used_at,
     )
+
+
+async def record_use(principal: Principal) -> None:
+    """Set the key's ``last_used_at``, after every check passed; skipped while the value
+    read at authentication is under a minute old. Best effort: a failed write is logged
+    (the key prefix and the error type) and the request goes on."""
+    seen = principal.last_used_at
+    if seen is not None and datetime.now(UTC) - seen < LAST_USED_EVERY:
+        return
+    try:
+        async with abegin(principal.tenant) as conn:
+            await conn.run_sync(key_repo.touch_last_used, principal.tenant, principal.key_id)
+    except SQLAlchemyError as exc:
+        log.warning("last use of key %s not recorded: %s", principal.key_prefix, type(exc).__name__)
 
 
 class Restriction(StrEnum):
@@ -112,18 +146,40 @@ def address_allowed(principal: Principal, host: str | None, headers: Mapping[str
     return True
 
 
-def _address(host: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+type _Address = ipaddress.IPv4Address | ipaddress.IPv6Address
+type _Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+# IPv4-mapped IPv6 addresses (RFC 4291, section 2.5.5.2).
+_MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
+
+
+def _address(host: str | None) -> _Address | None:
+    """The client address; an IPv4-mapped IPv6 address as the IPv4 address it carries."""
     try:
-        return ipaddress.ip_address(host or "")
+        address = ipaddress.ip_address(host or "")
     except ValueError:
         return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
 
 
-def _inside(address: ipaddress.IPv4Address | ipaddress.IPv6Address, networks: tuple[str, ...]) -> bool:
-    for network in networks:
+def _network(value: str) -> _Network:
+    """A stored network; one inside ``::ffff:0:0/96`` as the IPv4 network it maps."""
+    network = ipaddress.ip_network(value, strict=False)
+    if isinstance(network, ipaddress.IPv6Network) and network.subnet_of(_MAPPED):
+        mapped = network.network_address.ipv4_mapped
+        assert mapped is not None  # inside ::ffff:0:0/96
+        return ipaddress.IPv4Network((mapped, network.prefixlen - 96))
+    return network
+
+
+def _inside(address: _Address, networks: tuple[str, ...]) -> bool:
+    for value in networks:
         try:
-            if address in ipaddress.ip_network(network, strict=False):
-                return True
+            network = _network(value)
         except ValueError:
             continue  # a malformed stored entry matches nothing
+        if address in network:
+            return True
     return False

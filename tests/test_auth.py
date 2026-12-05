@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 
 import pytest
@@ -273,3 +273,179 @@ def _upload_limits(app):
         layer = getattr(layer, "app", None)
     assert layer is not None
     return layer
+
+
+def _principal(**limits):
+    import uuid
+
+    from specivo_speech.api.auth import Principal
+    from specivo_speech.core.tenant import TenantContext
+
+    return Principal(TenantContext(uuid.uuid4()), uuid.uuid4(), "ssk_test", frozenset({"read"}), **limits)
+
+
+class TestMappedAddresses:
+    """A dual-stack socket reports an IPv4 client as ``::ffff:a.b.c.d``: it is matched as
+    the IPv4 address it carries, and a stored network in that form as an IPv4 network."""
+
+    @pytest.mark.parametrize(
+        ("host", "cidrs", "allowed"),
+        [
+            ("::ffff:192.0.2.10", ["192.0.2.0/24"], True),
+            ("::ffff:198.51.100.7", ["192.0.2.0/24"], False),
+            ("192.0.2.10", ["::ffff:192.0.2.0/120"], True),
+            ("::ffff:192.0.2.10", ["::ffff:192.0.2.0/120"], True),
+            ("198.51.100.7", ["::ffff:192.0.2.0/120"], False),
+            ("2001:db8::5", ["2001:db8::/32"], True),
+            ("::ffff:192.0.2.10", ["2001:db8::/32"], False),
+            ("::ffff:192.0.2.10", ["not-a-network", "192.0.2.0/24"], True),
+        ],
+    )
+    def test_networks(self, host: str, cidrs: list[str], allowed: bool) -> None:
+        from specivo_speech.api.auth import address_allowed
+
+        assert address_allowed(_principal(allowed_cidrs=tuple(cidrs)), host, {}) is allowed
+
+    @pytest.mark.parametrize(("host", "local"), [("::ffff:127.0.0.1", True), ("::ffff:192.0.2.10", False)])
+    def test_local_only(self, host: str, local: bool) -> None:
+        from specivo_speech.api.auth import address_allowed
+
+        assert address_allowed(_principal(local_only=True), host, {}) is local
+
+    async def test_a_mapped_peer_inside_the_keys_networks(self, north: Tenant, test_settings) -> None:
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        _set_key(north, key_id, allowed_cidrs=["192.0.2.0/24"])
+        async with _client_from(test_settings, ("::ffff:192.0.2.10", 40000)) as ac:
+            assert (await ac.get("/v1/models", headers=_h(NORTH_READ))).status_code == 200
+        async with _client_from(test_settings, ("::ffff:198.51.100.7", 40000)) as ac:
+            resp = await ac.get("/v1/models", headers=_h(NORTH_READ))
+        assert (resp.status_code, resp.json()["error"]["code"]) == (403, "address_not_allowed")
+
+
+def _last_used(key_id):
+    from sqlalchemy import select
+
+    from specivo_speech.store import guard
+    from specivo_speech.store.tables import api_keys
+
+    with guard.unguarded(), begin() as conn:
+        return conn.execute(select(api_keys.c.last_used_at).where(api_keys.c.id == key_id)).scalar_one()
+
+
+@contextmanager
+def _statements():
+    """The SQL statements of the async engine while the block runs, and whether the server
+    held a transaction open after each (psycopg's transaction status: ``IDLE`` when the
+    statement ran in autocommit, ``INTRANS`` inside a transaction)."""
+    from sqlalchemy import event
+
+    from specivo_speech.store.engine import async_engine
+
+    engine = async_engine().sync_engine
+    seen: list[tuple[str, str]] = []
+
+    def after(conn, cursor, statement, *args) -> None:
+        status = conn.connection.driver_connection.info.transaction_status.name
+        seen.append((statement.split(None, 1)[0].upper(), status))
+
+    event.listen(engine, "after_cursor_execute", after)
+    try:
+        yield seen
+    finally:
+        event.remove(engine, "after_cursor_execute", after)
+
+
+class TestLastUsed:
+    """``last_used_at`` changes only for a key that passed every check, at most once a minute."""
+
+    @pytest.mark.parametrize(
+        ("limits", "path", "code"),
+        [
+            ({"allowed_cidrs": ["192.0.2.0/24"]}, "/v1/models", "address_not_allowed"),
+            ({"rate_limits": {"requests_per_minute": 60}}, "/v1/models", "forbidden"),
+            ({}, "/v1/admin/status", "insufficient_scope"),
+        ],
+        ids=["address", "rate-limits", "scope"],
+    )
+    async def test_a_refused_key_is_not_marked_used(
+        self, client: AsyncClient, north: Tenant, limits, path: str, code: str
+    ) -> None:
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        if limits:
+            _set_key(north, key_id, **limits)
+        resp = await client.get(path, headers=_h(NORTH_READ))
+        assert (resp.status_code, resp.json()["error"]["code"]) == (403, code)
+        assert _last_used(key_id) is None
+
+    async def test_an_accepted_key_is_marked_used(self, client: AsyncClient, north: Tenant) -> None:
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        assert (await client.get("/v1/models", headers=_h(NORTH_READ))).status_code == 200
+        assert _last_used(key_id) is not None
+
+    async def test_a_key_used_within_the_minute_costs_one_read(self, client: AsyncClient, north: Tenant) -> None:
+        """No transaction and no write: the lookup is the only statement of the key check."""
+        from specivo_speech.api.auth import authenticate, record_use
+
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        _set_key(north, key_id, last_used_at=datetime.now(UTC))
+        with _statements() as seen:
+            principal = await authenticate(NORTH_READ)
+            assert principal is not None
+            await record_use(principal)
+        assert seen == [("SELECT", "IDLE")]
+
+    async def test_a_key_not_used_for_a_minute_is_written_once(self, client: AsyncClient, north: Tenant) -> None:
+        from datetime import timedelta
+
+        from specivo_speech.api.auth import authenticate, record_use
+
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        before = datetime.now(UTC) - timedelta(minutes=5)
+        _set_key(north, key_id, last_used_at=before)
+        with _statements() as seen:
+            principal = await authenticate(NORTH_READ)
+            assert principal is not None
+            await record_use(principal)
+        assert [statement for statement, _ in seen] == ["SELECT", "UPDATE"]
+        assert seen[0][1] == "IDLE"  # the lookup outside a transaction, the write inside one
+        assert _last_used(key_id) > before
+
+    async def test_a_failed_write_does_not_fail_the_request(
+        self, client: AsyncClient, north: Tenant, monkeypatch, caplog
+    ) -> None:
+        from sqlalchemy.exc import OperationalError
+
+        from specivo_speech.store.repos import keys as key_repo
+
+        def broken(*a, **k):
+            raise OperationalError("UPDATE", {}, RuntimeError("gone"))
+
+        monkeypatch.setattr(key_repo, "touch_last_used", broken)
+        store_key(north, NORTH_READ, ["read"], name="read")
+        with caplog.at_level("WARNING", logger="api.auth"):
+            assert (await client.get("/v1/models", headers=_h(NORTH_READ))).status_code == 200
+        assert "last use of key ssk_north-re not recorded: OperationalError" in caplog.text
+
+
+class TestPoolTimeout:
+    async def test_no_free_connection_is_503_busy(self, north: Tenant, test_settings, monkeypatch, caplog) -> None:
+        """A pool that hands out no connection in time: retry later, not an internal error."""
+        from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+        from specivo_speech.api import auth
+
+        @asynccontextmanager
+        async def exhausted():
+            raise PoolTimeout("QueuePool limit of size 10 overflow 20 reached, connection timed out")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(auth, "aread", exhausted)
+        with caplog.at_level("WARNING", logger="api"):
+            async with _client_from(test_settings, raise_errors=False) as ac:
+                resp = await ac.get("/v1/models", headers={**_h(NORTH_READ), "X-Request-Id": "trace-0503"})
+        body = error(resp, 503)
+        assert (body["code"], body["retryable"]) == ("busy", True)
+        assert resp.headers["retry-after"] == "5"
+        assert resp.headers["x-request-id"] == "trace-0503"
+        assert "No free database connection (request trace-0503)" in caplog.text
+        assert "QueuePool" not in resp.text
