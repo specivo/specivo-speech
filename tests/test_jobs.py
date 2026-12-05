@@ -80,6 +80,8 @@ class TestCreateFromAFile:
             },
             "conversion": None,  # the member of another job type (added in 0.2.0)
             "edit": None,
+            # The periods fixed at submit (added in 0.2.0): the deployment's defaults.
+            "expiry": {"job_days": 90, "output_days": 7, "transcript_days": 30},
         }
 
     async def test_the_tenants_default_language_applies(self, client: AsyncClient) -> None:
@@ -109,9 +111,9 @@ class TestCreateFromAFile:
 class TestCreateRefused:
     async def test_unknown_fields_name_their_path(self, client: AsyncClient) -> None:
         file = await upload(client)
-        resp = await transcribe(client, file["id"], retention={"source": "keep", "transcript_days": 3}, speed=2)
+        resp = await transcribe(client, file["id"], retention={"source": "keep", "audio_days": 3}, speed=2)
         assert sorted(field_codes(resp)) == [
-            ("body", "retention.transcript_days", "unknown_field"),
+            ("body", "retention.audio_days", "unknown_field"),
             ("body", "speed", "unknown_field"),
         ]
 
