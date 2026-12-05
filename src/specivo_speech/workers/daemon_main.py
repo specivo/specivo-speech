@@ -200,7 +200,9 @@ def _model_pool(settings: DaemonSettings) -> Any:
         warm=settings.warm_model_ids(),
         aligners_kept=settings.aligners_kept,
         whisper_batch_size=settings.whisper_batch_size,
-        gigaam_batch_size=settings.gigaam_batch_size or GIGAAM_DECODE_BATCH_SIZE,
+        gigaam_batch_size=settings.gigaam_batch_size
+        if settings.gigaam_batch_size is not None
+        else GIGAAM_DECODE_BATCH_SIZE,
     )
 
 

@@ -223,7 +223,9 @@ A worker also prefers jobs whose models it has loaded: see
 The CPU figures are measured, by model class, on an arm64 CPU (int8 CTranslate2 for Whisper,
 float32 torch for the rest) with real speech of 30 s up to 30 minutes, and carry a margin of about
 10 %. A Linux amd64 image differs a little, and after each job it also returns freed memory to the
-system, so its resident memory between jobs is lower. Each device of a model in
+system, so its resident memory between jobs is lower. An overlay that corrects the figures of a model others copy (`measured_as`) and leaves out
+`measured: true` turns those others into estimates (their `measured_as` is dropped); a
+`measured_as` the overlay writes itself must name a model measured on that device. Each device of a model in
 `GET /v1/capabilities` says where its figures come from: `measured` true for the model that was
 measured, `measured_as` (added in 0.3.0) naming that model for the others of its class, neither
 for an estimate. The CUDA figures are estimates. In MB, loaded plus decode (Whisper's decode is for a batch of 16):

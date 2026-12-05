@@ -320,7 +320,17 @@ def test_measured_as_resolves_after_the_overlay() -> None:
     cat = _one(SOURCE + COPY)
     device = cat.require("tiny-en").device("cpu")
     assert device is not None and (device.measured, device.measured_as) == (False, "tiny-src")
-    # An overlay that marks the source as an estimate leaves the copy without a source.
+    # An overlay that restates the source's figures in its own words (no `measured`) leaves the
+    # copies as estimates: the catalogue still loads.
     overlay = "models:\n  - id: tiny-src\n    devices:\n      - {device: cpu, compute_types: [int8], memory_mb: 120}\n"
+    copied = _one(SOURCE + COPY, overlay).require("tiny-en").device("cpu")
+    assert copied is not None and (copied.measured, copied.measured_as, copied.memory_mb) == (False, None, 100)
+    # A measured_as the overlay itself writes must hold.
+    own = (
+        "models:\n  - id: tiny-en\n    devices:\n"
+        "      - {device: cpu, compute_types: [int8], memory_mb: 90, measured_as: tiny-src}\n"
+    )
     with pytest.raises(CatalogueError, match="'tiny-src', which is not another model measured"):
-        _one(SOURCE + COPY, overlay)
+        _one(SOURCE + COPY, overlay + own.replace("models:\n", ""))
+    kept = _one(SOURCE + COPY, own).require("tiny-en").device("cpu")
+    assert kept is not None and kept.measured_as == "tiny-src"
