@@ -496,6 +496,13 @@ def test_budget_from_settings() -> None:
     assert Budget.from_settings(0, 0, limit=lambda: None).host_mb is None
 
 
+def test_budget_of_the_realtime_worker() -> None:
+    """``REALTIME_MEMORY_BUDGET_MB`` 0 is no check on the host, never a derived share."""
+    named = Budget.from_settings(2300, 0, limit=None, setting="REALTIME_MEMORY_BUDGET_MB")
+    assert named == Budget(2300, None, "REALTIME_MEMORY_BUDGET_MB")
+    assert Budget.from_settings(0, 7000, limit=None, setting="REALTIME_MEMORY_BUDGET_MB") == Budget(None, 7000)
+
+
 def test_memory_limit_reads_the_containers_limit(tmp_path: Path) -> None:
     v2, v1 = tmp_path / "memory.max", tmp_path / "limit_in_bytes"
     assert memory.memory_limit((v2, v1), host_mb=16384) == memory.MemoryLimit(16384, "host"), "no files"

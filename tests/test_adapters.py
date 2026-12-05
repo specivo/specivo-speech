@@ -461,3 +461,21 @@ def test_silero_unload_drops_the_cached_session(monkeypatch: pytest.MonkeyPatch)
     adapter.load()
     adapter.unload()
     assert cleared == [1]
+
+
+@pytest.mark.parametrize(
+    ("found", "candidates", "own", "expected"),
+    [
+        ([("en", 0.6), ("th", 0.3)], (), (), "en"),  # a model of every language: the best score
+        ([("en", 0.6), ("th", 0.3)], ("th",), (), "th"),  # held to the request's candidates
+        ([("en", 0.6), ("de", 0.3)], ("th", "lo"), (), "th"),  # no candidate scored: the first candidate
+        ([("en", 0.6), ("th", 0.3)], (), ("th",), "th"),  # a fine-tune: held to its own languages
+        ([("en", 0.6)], (), ("th", "lo"), "th"),  # its own not scored: its first language
+        ([("en", 0.6), ("lo", 0.2)], ("lo", "en"), ("th", "lo"), "lo"),  # both limits
+    ],
+)
+def test_whisper_language_choice(found, candidates, own, expected) -> None:
+    """One rule for the batch detection and the realtime path (``transcribe_pcm``)."""
+    from specivo_speech.engines.whisper import _best_language
+
+    assert _best_language(found, candidates, own) == expected
