@@ -69,6 +69,25 @@ From this release each process should connect as a role of its own
 Staying on the owner role works (the doctor warns), but then the processes can change the schema
 and the audit log.
 
+The deployment files changed too (the compose examples, `.env.example` and the `cpu` image):
+
+7. **Compose files.** Copy the new `deploy/` file you started from and re-apply your edits.
+   Every service now sets `METRICS_PORT=9400` (not published) and the daemons, the media worker
+   and the housekeeper have a health check on it. `gpu-vm`'s daemon drops its capabilities and
+   sets `no-new-privileges`. `MODELS_HOST_DIR` stays as it was; remove it from `.env` to follow
+   the new `SPEECH_DATA_DIR`.
+8. **Optional: a data directory.** Set `SPEECH_DATA_DIR` to keep blobs (and PostgreSQL's data in
+   `gpu-vm` and `local`) in one host folder instead of named volumes. Moving existing data is
+   shown on [The data directory](operators/data-directory.md#moving-existing-volumes-into-the-folder);
+   leaving it unset changes nothing.
+9. **Optional: idle exit and a remote GPU pool.** `IDLE_EXIT_AFTER_SECS` (default `0`, off) and
+   `deploy/gpu-vm/compose.pool.yml` are new ([The GPU machine](operators/gpu-machine.md)).
+10. **Rebuild the images.** The `api` image now carries numpy (the new `media` extra): the media
+    worker of `local` and `gpu-vm` runs from it and did not start without it. The `cpu` image sets `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072`;
+    a daemon run natively under systemd now finds its `MemoryMax=` for the model budget. Check
+    the budgets with the start-up log line `Model memory budget`
+    ([Memory sizing](operators/deployment-profiles.md#memory-sizing)).
+
 ## Upgrading to 0.2.0
 
 0.2.0 adds a process (the housekeeper), three migrations and settings whose defaults delete
