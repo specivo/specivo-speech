@@ -33,7 +33,7 @@ needs voice activity detection) and no Whisper model.
 The `local` and `gpu-vm` examples build the images themselves (`docker compose build`). The
 `cpu-server` example uses one image for every service, `${SPECIVO_SPEECH_IMAGE}:${IMAGE_TAG}`
 (`specivo/specivo-speech` by default), so tag the `cpu` build accordingly and set `IMAGE_TAG` in
-`.env`: for the image `specivo/specivo-speech:0.1.0-cpu`, `IMAGE_TAG=0.1.0-cpu`.
+`.env`: for the image `specivo/specivo-speech:0.2.0-cpu`, `IMAGE_TAG=0.2.0-cpu`.
 
 ## Every profile
 

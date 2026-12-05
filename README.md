@@ -4,7 +4,7 @@ A self-hosted speech-to-text HTTP service: batch transcription of audio and vide
 and realtime recognition of short phrases, on a CPU or a GPU, with the models running on
 your own hardware.
 
-**Status: 0.1.0, the first release.** The `/v1` API and the transcript format only gain
+**Status: 0.2.0.** Since 0.1.0, the first release, the `/v1` API and the transcript format only gain
 fields, endpoints and values from here on. Deployment and configuration may still change
 between releases. No container images are published: build them from a release tag.
 
