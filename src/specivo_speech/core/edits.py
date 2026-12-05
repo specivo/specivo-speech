@@ -35,7 +35,7 @@ refused (``range_too_short``).
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
@@ -90,13 +90,36 @@ class Range:
     start_ms: int
     end_ms: int
     action: Action = Action.SILENCE
+    # The request's operation it came from, for messages (not compared, not stored).
+    operation: int | None = field(default=None, compare=False)
 
     def to_json(self) -> dict[str, Any]:
         return {"action": str(self.action), "start_ms": self.start_ms, "end_ms": self.end_ms}
 
     @property
+    def name(self) -> str | None:
+        return f"operations[{self.operation}]" if self.operation is not None else None
+
+    @property
     def length_ms(self) -> int:
         return self.end_ms - self.start_ms
+
+
+@dataclass(frozen=True)
+class SegmentRef:
+    """An operation by transcript segment (added in 0.3.0): the ranges of these segments
+    of the service's transcript ``transcript_id``, which must be on the edited file's
+    timeline. The API resolves them into ranges at submission (``with_ranges``); the
+    stored request keeps them under ``segments`` as a record of where the ranges came
+    from. ``index``: the operation's position in the request."""
+
+    transcript_id: str
+    segment_ids: tuple[int, ...]
+    action: Action = Action.SILENCE
+    index: int = field(default=0, compare=False)
+
+    def to_json(self) -> dict[str, Any]:
+        return {"action": str(self.action), "transcript_id": self.transcript_id, "segment_ids": list(self.segment_ids)}
 
 
 @dataclass(frozen=True)
@@ -126,9 +149,11 @@ class EditOptions:
     output: Output = field(default_factory=Output)
     stream: int = 0
     delete_source: bool = False
+    segments: tuple[SegmentRef, ...] = ()  # operations by transcript segment (added in 0.3.0)
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        found = {"segments": [ref.to_json() for ref in self.segments]} if self.segments else {}
+        return found | {
             "operations": [r.to_json() for r in self.ranges],
             "pad_ms": self.pad_ms,
             "fade_ms": self.fade_ms,
@@ -179,26 +204,58 @@ def _choice[E: StrEnum](kind: type[E], value: object, name: str, problems: Probl
         return None
 
 
-def _range(given: object, index: int, problems: Problems) -> Range | None:
+def _segment_ref(given: Mapping[str, Any], index: int, action: Action, problems: Problems) -> SegmentRef | None:
+    name = f"operations[{index}]"
+    ids, transcript = given.get("segment_ids"), given.get("transcript_id")
+    if given.get("start_ms") is not None or given.get("end_ms") is not None:
+        problems.append((name, "Either `start_ms` and `end_ms`, or `segment_ids` with `transcript_id`."))
+        return None
+    if not isinstance(transcript, str) or not transcript:
+        problems.append((f"{name}.transcript_id", "The transcript the segments are of."))
+        return None
+    if not isinstance(ids, Sequence) or isinstance(ids, str | bytes) or not 1 <= len(ids) <= MAX_OPERATIONS:
+        problems.append((f"{name}.segment_ids", f"A list of 1 to {MAX_OPERATIONS} segment ids."))
+        return None
+    if any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in ids):
+        problems.append((f"{name}.segment_ids", "Segment ids are integers from 0."))
+        return None
+    return SegmentRef(transcript, tuple(sorted(set(ids))), action, index)
+
+
+def _operation(given: object, index: int, problems: Problems) -> Range | SegmentRef | None:
+    """A range, or (since 0.3.0) segments of a transcript."""
     name = f"operations[{index}]"
     if not isinstance(given, Mapping):
-        problems.append((name, "An object with `start_ms` and `end_ms`."))
+        problems.append((name, "An object with `start_ms` and `end_ms`, or `segment_ids` and `transcript_id`."))
         return None
-    action = _choice(Action, given.get("action") or Action.SILENCE, f"{name}.action", problems)
+    action = _choice(Action, given.get("action") or Action.SILENCE, f"{name}.action", problems) or Action.SILENCE
+    if given.get("segment_ids") is not None or given.get("transcript_id") is not None:
+        return _segment_ref(given, index, action, problems)
     start = _int(given.get("start_ms"), f"{name}.start_ms", (0, MAX_MS - 1), problems)
     end = _int(given.get("end_ms"), f"{name}.end_ms", (1, MAX_MS), problems)
     if end <= start:
         problems.append((f"{name}.end_ms", "After `start_ms`."))
         return None
-    return Range(start, end, action or Action.SILENCE)
+    return Range(start, end, action, index)
 
 
-def _ranges(given: object, problems: Problems) -> tuple[Range, ...]:
+def _operations(given: object, problems: Problems) -> tuple[tuple[Range, ...], tuple[SegmentRef, ...]]:
     if not isinstance(given, Sequence) or isinstance(given, str | bytes) or not 1 <= len(given) <= MAX_OPERATIONS:
         problems.append(("operations", f"A list of 1 to {MAX_OPERATIONS} ranges."))
+        return (), ()
+    found = [_operation(item, i, problems) for i, item in enumerate(given)]
+    return tuple(r for r in found if isinstance(r, Range)), tuple(r for r in found if isinstance(r, SegmentRef))
+
+
+def _stored_segments(given: object, problems: Problems) -> tuple[SegmentRef, ...]:
+    """A stored request's ``segments``: where its ranges came from (already resolved)."""
+    if not given:
         return ()
-    found = [_range(item, i, problems) for i, item in enumerate(given)]
-    return tuple(r for r in found if r is not None)
+    if not isinstance(given, Sequence) or isinstance(given, str | bytes):
+        problems.append(("segments", "A list of segment operations."))
+        return ()
+    found = [_operation(item, i, problems) for i, item in enumerate(given)]
+    return tuple(r for r in found if isinstance(r, SegmentRef))
 
 
 def _output(given: object, problems: Problems) -> Output:
@@ -229,7 +286,8 @@ def parse(given: Mapping[str, Any]) -> EditOptions:
     ``InvalidRanges`` when only the ranges conflict. Unknown keys are ignored (the API
     refuses them before this)."""
     problems: Problems = []
-    ranges = _ranges(given.get("operations"), problems)
+    ranges, segments = _operations(given.get("operations"), problems)
+    segments += _stored_segments(given.get("segments"), problems)
     beep = given.get("beep") or {}
     if not isinstance(beep, Mapping):
         problems.append(("beep", "An object with frequency_hz and level_db."))
@@ -247,6 +305,7 @@ def parse(given: Mapping[str, Any]) -> EditOptions:
         output=_output(given.get("output"), problems),
         stream=_int(given.get("stream", 0), "stream", (0, conversions.MAX_STREAM_INDEX), problems),
         delete_source=given.get("delete_source") is True,
+        segments=segments,
     )
     if problems:
         raise InvalidEdit(problems)
@@ -256,11 +315,29 @@ def parse(given: Mapping[str, Any]) -> EditOptions:
     return options
 
 
+def with_ranges(options: EditOptions, resolved: Sequence[tuple[SegmentRef, int, Range]]) -> EditOptions:
+    """``options`` with the ranges of its segment operations added (``resolved``: the
+    operation, the segment id, its range): ``InvalidEdit`` past ``MAX_OPERATIONS`` ranges
+    in all, ``InvalidRanges`` when ranges of different actions overlap (named by
+    operation, and segment)."""
+    ranges = (*options.ranges, *(r for _, _, r in resolved))
+    if len(ranges) > MAX_OPERATIONS:
+        raise InvalidEdit([("operations", f"At most {MAX_OPERATIONS} ranges, segments included.")])
+    names = [r.name or f"operations[{i}]" for i, r in enumerate(options.ranges)]
+    names += [f"operations[{ref.index}].segment_ids (segment {segment})" for ref, segment, _ in resolved]
+    conflicts = conflicting(ranges, names)
+    if conflicts:
+        raise InvalidRanges(conflicts)
+    return replace(options, ranges=ranges)
+
+
 # -- the ranges ---------------------------------------------------------------------------
 
 
-def conflicting(ranges: Sequence[Range]) -> Problems:
-    """Ranges of different actions that overlap (by their index in ``ranges``)."""
+def conflicting(ranges: Sequence[Range], names: Sequence[str] | None = None) -> Problems:
+    """Ranges of different actions that overlap, named by ``names`` (default: their
+    index in ``ranges``, ``operations[i]``)."""
+    called = list(names) if names is not None else [r.name or f"operations[{i}]" for i, r in enumerate(ranges)]
     order = sorted(range(len(ranges)), key=lambda i: ranges[i])
     problems: Problems = []
     furthest: dict[Action, int] = {}  # per action, the range seen so far that ends last
@@ -268,7 +345,7 @@ def conflicting(ranges: Sequence[Range]) -> Problems:
         current = ranges[i]
         for action, j in furthest.items():
             if action != current.action and ranges[j].end_ms > current.start_ms:
-                problems.append((f"operations[{i}]", f"Overlaps operations[{j}] ({ranges[j].action})."))
+                problems.append((called[i], f"Overlaps {called[j]} ({ranges[j].action})."))
         j = furthest.get(current.action, -1)
         if j < 0 or ranges[j].end_ms < current.end_ms:
             furthest[current.action] = i
@@ -278,7 +355,7 @@ def conflicting(ranges: Sequence[Range]) -> Problems:
 def out_of_bounds(ranges: Sequence[Range], duration_ms: int) -> Problems:
     """Ranges that start at or after the end of a recording ``duration_ms`` long."""
     return [
-        (f"operations[{i}].start_ms", f"The recording is {duration_ms} ms long; start before its end.")
+        (f"{r.name or f'operations[{i}]'}.start_ms", f"The recording is {duration_ms} ms long; start before its end.")
         for i, r in enumerate(ranges)
         if r.start_ms >= duration_ms
     ]

@@ -125,7 +125,7 @@ Rules:
   the daemon's own `<SCRATCH_DIR>/<worker id>/`, removed on every way out of the
   block; a daemon killed meanwhile leaves it, and the next daemon start removes the
   directories of workers that no longer run (`blob/scratch.py`). The media worker's room check
-  before a copy is per daemon, not a reservation: each media daemon gets a scratch volume
+  (`media/room.py`, one for every media step) is per daemon, not a reservation: each media daemon gets a scratch volume
   of its own (decided in 0.3.0; the compose examples give each its own volume), and
   `SCRATCH_DIR` is never shared between media daemons. Only
   `blob/local.py` touches blob files on disk and only `blob/s3.py` imports boto3 (the
@@ -241,10 +241,17 @@ Rules:
 - **Deleting files:** every deletion of a file's content goes through
   `store.repos.deletions.delete_files` (the file and what holds its audio, refused while a
   job reads one, tombstones without name or checksum, a receipt); the caller removes the
-  blobs and completes the receipt. An edit's ranges never reach ffmpeg: it decodes to raw
+  blobs (`TenantBlobs.remove`, best effort; the API through `blob_io`) and completes the
+  receipt (`workers.steps.finish_deletion` in the daemons). A receipt counts what its deletion
+  removed; content left to the blob sweep is never added to it. An edit's ranges never reach ffmpeg: it decodes to raw
   PCM, `media/edit_audio.py` edits the samples, and the encode reads raw PCM only
-  (`formats.PCM_INPUT`). One time-map format (`core/timemap.py`, schema
-  `schemas/speech-time-map-1.json`, `make time-map-schema`) serves conversions and edits.
+  (`formats.PCM_INPUT`); a check of an output decodes it under `formats.output_guard` (its own
+  demuxer and decoder only). One time-map format (`core/timemap.py`, schema
+  `schemas/speech-time-map-1.json`, `make time-map-schema`; `timemap.composed` for a chain)
+  serves conversions and edits. Edit ranges and transcripts share one timeline: the first
+  decoded sample of the audio stream (no shift for an audio stream that starts after the
+  picture). Segment operations are resolved to ranges by the API at submit
+  (`api/v1/services/edit_segments.py`); the worker never reads a transcript.
 - **Retention:** files, transcripts and jobs carry `expires_at`; periods are resolved at
   submit (`core/retention.py`, deployment defaults and caps, tenant values within the cap)
   and stored on the job (`request.expiry`). The housekeeper's retention sweep

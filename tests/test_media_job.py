@@ -661,12 +661,12 @@ async def test_a_full_scratch_directory_retries_the_job_later(
 ) -> None:
     import shutil as real_shutil
 
-    from specivo_speech.workers import media_job
+    from specivo_speech.media import room
 
     store = helpers.store_of(test_settings)
     _, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "t.wav")
     full = real_shutil.disk_usage(tmp_path)._replace(free=1024)
-    monkeypatch.setattr(media_job.shutil, "disk_usage", lambda _path: full)
+    monkeypatch.setattr(room.shutil, "disk_usage", lambda _path: full)
     scratch = tmp_path / "scratch"
     store.scratch_dir = scratch
     assert _worker(store, ("media",)).round(threading.Event())

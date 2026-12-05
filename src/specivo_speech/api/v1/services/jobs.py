@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
@@ -36,8 +35,6 @@ from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.repos.expiry import GoneJob
 from specivo_speech.store.repos.jobs import ScanBounds, ScannedJob
 from specivo_speech.store.rows import JobRow
-
-log = logging.getLogger("api.jobs")
 
 _OPEN = (JobStatus.QUEUED, JobStatus.RUNNING)
 
@@ -196,12 +193,7 @@ async def delete(
     (a resource of its own). The receipt: of the outputs' deletion, or else of the job's."""
     async with abegin(tenant) as conn:
         keys, deletion = await conn.run_sync(_delete, tenant, job_id, key_id)
-    blobs = store.for_tenant(tenant)
-    for key in keys:
-        try:
-            await blob_io(blobs.delete, key)
-        except Exception as exc:
-            log.warning("Could not remove a transcript of job %s: %s", job_id, str(exc).strip()[:200])
+    await blob_io(store.for_tenant(tenant).remove, keys)
     await remove_blobs(tenant, store, deletion)
     return deletion.receipt_id
 

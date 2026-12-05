@@ -2292,7 +2292,7 @@
           "edits"
         ],
         "summary": "Create an edit job",
-        "description": "Remove parts of an uploaded file (`file_id`) by time range: `silence` (default), `beep` or `cut`,\nwith `pad_ms` and `fade_ms`, into one audio output (`output`: `same` or a conversion preset). A media\nworker decodes the stream once, edits the samples, encodes, and checks the output before the job\nsucceeds: every silenced range measures silent (no sample above -80 dBFS, less a guard at each edge\nfor lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.\n`result.output_file_ids` names the output (`role: edited`), `result.time_map` maps the source's\ntimeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input\nis deleted when the job succeeds (`result.deletion_receipt`). `DELETE /v1/jobs/{id}` deletes the\noutput, never the input. Answers 202 with the job and its `Location`.",
+        "description": "Remove parts of an uploaded file (`file_id`) by time range: `silence` (default), `beep` or `cut`,\nwith `pad_ms` and `fade_ms`, into one audio output (`output`: `same` or a conversion preset). An\noperation may name segments of a transcript of the file instead of a range (`segment_ids` with\n`transcript_id`, added in 0.3.0). A media\nworker decodes the stream once, edits the samples, encodes, and checks the output before the job\nsucceeds: every silenced range measures silent (no sample above -80 dBFS, less a guard at each edge\nfor lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.\n`result.output_file_ids` names the output (`role: edited`), `result.time_map` maps the source's\ntimeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input\nis deleted when the job succeeds (`result.deletion_receipt`). `DELETE /v1/jobs/{id}` deletes the\noutput, never the input. `GET /v1/edits/{id}/time-map` returns the time map again, also from an\nearlier file of a chain of edits. Answers 202 with the job and its `Location`.",
         "operationId": "create_edit_v1_edits_post",
         "security": [
           {
@@ -2608,6 +2608,255 @@
             }
           }
         }
+      }
+    },
+    "/v1/edits/{job_id}/time-map": {
+      "get": {
+        "tags": [
+          "edits"
+        ],
+        "summary": "Get an edit's time map",
+        "description": "The edit's time map (format `speech-time-map` v1, as in `result.time_map`): from its input's\ntimeline onto its output's. With `relative_to=<file id>`, from that earlier file instead: when the\ninput was made from it by conversions and edits, their maps are composed in order (`job_ids` lists\nthem). A moment cut by any step maps to that step's cut point. 404 for a job that is not an edit or\nended without output; 409 `job_active` while it is queued or running. Added in 0.3.0.",
+        "operationId": "get_edit_time_map_v1_edits__job_id__time_map_get",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "relative_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A file this edit's input was made from by earlier conversions and edits (the input itself too): the map from that file's timeline onto this edit's output, composed from each step's map. 422 `invalid_params` when the service has no record of such a chain (an upload is where a chain starts; a job record deleted by retention or `DELETE /v1/jobs/{id}` ends it).",
+              "title": "Relative To"
+            },
+            "description": "A file this edit's input was made from by earlier conversions and edits (the input itself too): the map from that file's timeline onto this edit's output, composed from each step's map. 422 `invalid_params` when the service has no record of such a chain (an upload is where a chain starts; a job record deleted by retention or `DELETE /v1/jobs/{id}` ends it)."
+          },
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimeMap"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "409": {
+            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `job_active`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "x-required-scope": "read"
       }
     },
     "/v1/jobs": {
@@ -10218,6 +10467,40 @@
         ],
         "title": "EditRange"
       },
+      "EditSegments": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "description": "`silence` (default): the range becomes digital silence, the length is kept. `beep`: the range becomes a tone, the length is kept. `cut`: the range is removed; everything after it moves earlier. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "silence",
+              "beep",
+              "cut"
+            ]
+          },
+          "transcript_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Transcript Id"
+          },
+          "segment_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Segment Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action",
+          "transcript_id",
+          "segment_ids"
+        ],
+        "title": "EditSegments",
+        "description": "An operation by transcript segment, as submitted. Added in 0.3.0."
+      },
       "EditSettings": {
         "properties": {
           "operations": {
@@ -10226,7 +10509,22 @@
             },
             "type": "array",
             "title": "Operations",
-            "description": "The ranges as given (see `result.applied` for what ran)."
+            "description": "The ranges as given, then those of the segment operations, taken from their transcripts at submission (see `result.applied` for what ran)."
+          },
+          "segments": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/EditSegments"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segments",
+            "description": "The operations by transcript segment, when there were any. Added in 0.3.0."
           },
           "pad_ms": {
             "type": "integer",
@@ -13323,6 +13621,22 @@
             },
             "type": "array",
             "title": "Spans"
+          },
+          "job_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Ids",
+            "description": "Only in a composed map (`GET /v1/edits/{id}/time-map?relative_to=`): the jobs whose maps it is made of, from `source_file_id` onwards; the last is `job_id`. Added in 0.3.0."
           }
         },
         "type": "object",
@@ -14845,7 +15159,7 @@
       },
       "EditOperation": {
         "additionalProperties": false,
-        "description": "One range of the source, in milliseconds of the file given.",
+        "description": "One range of the source, in milliseconds of the file given; or (since 0.3.0) segments\nof a transcript of it.",
         "properties": {
           "action": {
             "$ref": "#/components/schemas/Action",
@@ -14853,24 +15167,53 @@
             "description": "`silence` (default): the range becomes digital silence, the length is kept. `beep`: the range becomes a tone, the length is kept. `cut`: the range is removed; everything after it moves earlier."
           },
           "start_ms": {
-            "description": "Start, inclusive.",
+            "description": "Start, inclusive. Required without `segment_ids`.",
             "maximum": 604799999,
             "minimum": 0,
             "title": "Start Ms",
             "type": "integer"
           },
           "end_ms": {
-            "description": "End, exclusive; after `start_ms`.",
+            "description": "End, exclusive; after `start_ms`. Required without `segment_ids`.",
             "maximum": 604800000,
             "minimum": 1,
             "title": "End Ms",
             "type": "integer"
+          },
+          "segment_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "maxItems": 1000,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Instead of `start_ms` and `end_ms` (added in 0.3.0): segment ids (`segments[].id`) of the service's transcript `transcript_id`, which must be a transcript of this file (its `source.timeline.file_id`). Each segment's `start_ms` to `end_ms` becomes a range of this operation's action, taken when the edit is submitted; `pad_ms` widens them like any range. 1 to 1000 ids; 1000 ranges at most in all.",
+            "title": "Segment Ids"
+          },
+          "transcript_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "With `segment_ids`: the transcript they are of. Added in 0.3.0.",
+            "title": "Transcript Id"
           }
         },
-        "required": [
-          "start_ms",
-          "end_ms"
-        ],
         "title": "EditOperation",
         "type": "object"
       },

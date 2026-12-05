@@ -49,15 +49,25 @@ from typing import Any
 from specivo_speech.core import edits, timemap
 from specivo_speech.core.conversions import Preset
 from specivo_speech.core.edits import Action, Applied, EditOptions, Range
-from specivo_speech.core.errors import MediaRefused, ScratchFull
+from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media import convert as media_convert
 from specivo_speech.media import edit_audio
 from specivo_speech.media import probe as media_probe
-from specivo_speech.media.convert import Expectation, OutputFormat, check_output, targets, written_secs
+from specivo_speech.media.convert import (
+    BITEXACT,
+    Expectation,
+    OutputFormat,
+    check_output,
+    encoder_args,
+    stream_args,
+    targets,
+    written_secs,
+)
 from specivo_speech.media.edit_audio import Layout, Window
 from specivo_speech.media.formats import FILE_DECODE, PCM_INPUT
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import MediaInfo
+from specivo_speech.media.room import require_room
 from specivo_speech.media.runner import (
     INPUT,
     OUTPUT,
@@ -73,54 +83,37 @@ from specivo_speech.media.runner import (
 
 log = logging.getLogger("media.edit")
 
-# Free room the scratch directory keeps besides the edit's files.
-_SCRATCH_SLACK_BYTES = 64 * 1024 * 1024
 _PCM_SLACK_BYTES = 1024 * 1024
 _VOIP = ("-application", "voip")
-
-
-def _secs(ms: int) -> str:
-    return f"{ms / 1000:.3f}"
 
 
 # -- the commands --------------------------------------------------------------------------
 
 
-def decode_template(stream: int, layout: Layout, longest_ms: int, threads: int) -> list[Arg]:
-    """One audio stream of the source to raw PCM of ``layout`` (the runner adds the input
-    guard and its flags)."""
+def _pcm_out(layout: Layout) -> list[Arg]:
     return [
-        "-threads", str(int(threads)), "-filter_threads", "1",
-        "-i", INPUT, "-map", f"0:a:{int(stream)}", "-vn", "-sn", "-dn",
-        "-map_metadata", "-1", "-map_chapters", "-1", "-t", _secs(longest_ms),
         "-ac", str(int(layout.channels)), "-ar", str(int(layout.sample_rate)),
         "-c:a", f"pcm_{layout.ffmpeg_format}", "-f", layout.ffmpeg_format, OUTPUT,
     ]  # fmt: skip
+
+
+def decode_template(stream: int, layout: Layout, longest_ms: int, threads: int) -> list[Arg]:
+    """One audio stream of the source to raw PCM of ``layout`` (the runner adds the input
+    guard and its flags)."""
+    head: list[Arg] = ["-threads", str(int(threads)), "-filter_threads", "1"]
+    return [*head, *stream_args(stream, longest_ms), *_pcm_out(layout)]
 
 
 def encode_template(fmt: OutputFormat, layout: Layout, threads: int) -> list[Arg]:
     """The edited PCM to the output format."""
-    args: list[Arg] = [
-        "-threads", str(int(threads)),
-        "-f", layout.ffmpeg_format, "-ar", str(int(layout.sample_rate)), "-ac", str(int(layout.channels)),
-        "-i", INPUT, "-map", "0:a:0", "-map_metadata", "-1",
-        "-fflags", "+bitexact", "-flags:a", "+bitexact",
-    ]  # fmt: skip
-    if fmt.sample_fmt is not None:
-        args += ["-sample_fmt", fmt.sample_fmt]
-    args += ["-c:a", fmt.encoder]
-    if fmt.bitrate_kbps is not None:
-        args += ["-b:a", f"{fmt.bitrate_kbps}k"]
-    return [*args, *fmt.encoder_options, *fmt.muxer_options, "-f", fmt.muxer, OUTPUT]
+    raw: list[Arg] = ["-f", layout.ffmpeg_format, "-ar", str(int(layout.sample_rate)), "-ac", str(int(layout.channels))]
+    head: list[Arg] = ["-threads", str(int(threads)), *raw, "-i", INPUT, "-map", "0:a:0", "-map_metadata", "-1"]
+    return [*head, *BITEXACT, *encoder_args(fmt)]
 
 
 def check_template(layout: Layout) -> list[Arg]:
     """The output decoded back to raw PCM of the same layout; the first error stops it."""
-    return [
-        "-threads", "1", "-xerror", "-i", INPUT, "-map", "0:a:0",
-        "-ac", str(int(layout.channels)), "-ar", str(int(layout.sample_rate)),
-        "-c:a", f"pcm_{layout.ffmpeg_format}", "-f", layout.ffmpeg_format, OUTPUT,
-    ]  # fmt: skip
+    return ["-threads", "1", "-xerror", "-i", INPUT, "-map", "0:a:0", *_pcm_out(layout)]
 
 
 # -- the output format ---------------------------------------------------------------------
@@ -188,11 +181,8 @@ def pcm_cap(layout: Layout, secs: float) -> int:
 
 def _check_room(workdir: Path, pcm_bytes: int, output_bytes: int) -> None:
     """Room for the working PCM, the output and its taken copy (the output's own decode
-    comes after the working PCM is gone), plus slack."""
-    needed = pcm_bytes + 2 * output_bytes + _SCRATCH_SLACK_BYTES
-    free = shutil.disk_usage(workdir).free
-    if free < needed:
-        raise ScratchFull(f"scratch has {free} bytes free, the edit needs {needed}")
+    comes after the working PCM is gone): ``media.room``."""
+    require_room(workdir, pcm_bytes + 2 * output_bytes, "the edit")
 
 
 # -- verification ----------------------------------------------------------------------------
@@ -314,7 +304,7 @@ def _verify(run: _Run, copy: Path, plan: _Plan, ranges: tuple[Applied, list[dict
     media_convert.check_format(fmt, info)
     decoded = copy.parent / "decoded.pcm"
     cap = pcm_cap(layout, run.secs)
-    call = ToolCall(Tool.FFMPEG, check_template(layout), FILE_DECODE, run.pcm_limits(cap))
+    call = ToolCall(Tool.FFMPEG, check_template(layout), fmt.guard, run.pcm_limits(cap))
     seconds = run.tool(call, (copy, decoded), "decode check")
     fd = edit_audio.adopt(decoded, cap, write=False)
     try:

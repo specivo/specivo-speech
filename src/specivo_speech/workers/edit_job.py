@@ -31,24 +31,30 @@ from typing import Any
 
 from sqlalchemy import Connection
 
-from specivo_speech.blob.base import BlobStore, TenantBlobs
+from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import edits, timemap
 from specivo_speech.core.errors import FileInUse, InvalidJobRequest, MediaRefused, SourceMissing
 from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.edit import Edited, edit
 from specivo_speech.media.policy import MediaPolicy
+from specivo_speech.media.room import require_room
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import deletions, files, job_events, jobs, outbox, usage
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import DeletionReceiptRow, FileRow, JobRow
-from specivo_speech.workers.media_steps import StoredOutput, copy_in, require_room, run_tools, store_output
-from specivo_speech.workers.steps import LostClaim, input_file, job_scratch, remove_blobs, remove_quietly, set_stage
+from specivo_speech.workers.media_steps import StoredOutput, copy_in, run_tools, store_output
+from specivo_speech.workers.steps import (
+    LostClaim,
+    finish_deletion,
+    input_file,
+    job_scratch,
+    remove_quietly,
+    set_stage,
+)
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.edit")
-
-_SCRATCH_SLACK_BYTES = 64 * 1024 * 1024
 
 EDITING = "editing"
 ROLE = "edited"
@@ -186,18 +192,6 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> deletions.Deletio
     return deletion
 
 
-def _remove_deleted(blobs: TenantBlobs, deletion: deletions.Deletion | None) -> None:
-    """After the commit: the deleted files' blobs, then the receipt's count and time."""
-    if deletion is None or deletion.receipt_id is None:
-        return
-    removed = remove_blobs(blobs, deletion.keys)
-    try:
-        with begin(blobs.tenant) as conn:
-            deletions.complete(conn, blobs.tenant, deletion.receipt_id, removed)
-    except Exception:  # the job succeeded; the receipt stays open, the sweep still runs
-        log.warning("Could not complete deletion receipt %s", deletion.receipt_id, exc_info=True)
-
-
 def _create_output(conn: Connection, job: JobRow, source: FileRow, edited: Edited, blob: StoredOutput) -> None:
     files.create_derived(
         conn,
@@ -240,7 +234,7 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     stop.check()
     set_stage(tenant, job, worker_id, EDITING, {"file_id": str(source.id)})
     with job_scratch(store.scratch_dir, job.id) as work:
-        require_room(work, (source.bytes or 0) + _SCRATCH_SLACK_BYTES)
+        require_room(work, source.bytes or 0)  # the PCM and the output: ``media.edit``, once probed
         copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
         options, edited = _run(job, source, work, policy, stop)
         # Finishing: a lost lease or a cancel stops it here, before anything is stored.
@@ -255,5 +249,6 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
             else:
                 remove_quietly(blobs, stored.key)
             raise
-    _remove_deleted(blobs, deletion)
+    if deletion is not None:
+        finish_deletion(blobs, deletion)
     log.info("Job %s edited (%d ranges, %.1fs of tools)", job.id, len(edited.applied.ranges), edited.tool_secs)

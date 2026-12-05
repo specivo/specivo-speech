@@ -32,7 +32,6 @@ Outcomes:
 from __future__ import annotations
 
 import logging
-import shutil
 import uuid
 from pathlib import Path
 
@@ -40,11 +39,12 @@ from sqlalchemy import Connection
 
 from specivo_speech.blob.base import BlobStore, TenantBlobs
 from specivo_speech.core import metrics, pools, quotas
-from specivo_speech.core.errors import MediaRefused, ScratchFull, SourceMissing
+from specivo_speech.core.errors import MediaRefused, SourceMissing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import Prepared, prepare_recognition
 from specivo_speech.media.presets import RECOGNITION
+from specivo_speech.media.room import require_room
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import consumption, files, job_events, jobs, tenants
 from specivo_speech.store.rows import FileRow, JobRow
@@ -58,23 +58,11 @@ log = logging.getLogger("daemon.media")
 
 PREPARING = "preparing"
 
-# Room the scratch directory keeps free besides the input and the output.
-_SCRATCH_SLACK_BYTES = 64 * 1024 * 1024
-
 
 def _room_needed(size: int, policy: MediaPolicy) -> int:
-    """The input, the largest recognition audio its size can hold, and some slack."""
+    """The input and the largest recognition audio its size can hold."""
     longest = min(policy.max_duration_secs, size / (policy.min_bitrate_kbps * 125))
-    return size + RECOGNITION.max_output_bytes(longest + 1) + _SCRATCH_SLACK_BYTES
-
-
-def _check_room(work: Path, size: int, policy: MediaPolicy) -> None:
-    """Enough free room for this file in this daemon's scratch. Not a reservation: two
-    daemons sharing a scratch volume could both pass and together fill it (their
-    conversions then fail and are retried), so each media daemon has a volume of its own."""
-    free = shutil.disk_usage(work).free
-    if free < _room_needed(size, policy):
-        raise ScratchFull(f"scratch has {free} bytes free, the file needs {_room_needed(size, policy)}")
+    return size + RECOGNITION.max_output_bytes(longest + 1)
 
 
 def _store(blobs: TenantBlobs, prepared: Prepared) -> StoredOutput:
@@ -178,7 +166,7 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     stop.check()
     set_stage(tenant, job, worker_id, PREPARING, {"file_id": str(source.id)})
     with job_scratch(store.scratch_dir, job.id) as work:
-        _check_room(work, source.bytes or 0, policy)
+        require_room(work, _room_needed(source.bytes or 0, policy), "the file")
         _copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
         prepared = _prepare(job, source, work, policy, stop)
         stop.check()

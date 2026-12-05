@@ -43,6 +43,7 @@ API_ROUTES = API_OPEN | {
     ("GET", "/v1/usage"),
     ("GET", "/v1/quotas"),
     ("GET", "/v1/admin/audit-log"),
+    ("GET", "/v1/edits/{job_id}/time-map"),
     # Added in 0.2.0.
     ("POST", "/v1/webhook-endpoints"),
     ("GET", "/v1/webhook-endpoints"),

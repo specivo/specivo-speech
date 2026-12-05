@@ -39,7 +39,7 @@ runs, the job's stage is `editing`.
 
 | Field | Values | Default |
 |---|---|---|
-| `operations` | 1 to 1000 ranges `{action, start_ms, end_ms}`, in any order | Required |
+| `operations` | 1 to 1000 ranges `{action, start_ms, end_ms}` or segment operations `{action, transcript_id, segment_ids}`, in any order | Required |
 | `operations[].action` | `silence`, `beep`, `cut` | `silence` |
 | `pad_ms` | 0 to 2000: widens every range on both sides | 0 |
 | `fade_ms` | 0 to 500: fades of the kept audio at each range | 20 |
@@ -52,6 +52,47 @@ runs, the job's stage is `editing`.
 
 Ranges are in milliseconds of the file you send: `start_ms` inclusive, `end_ms` exclusive and
 after `start_ms`.
+
+### The file's timeline
+
+A range's milliseconds count from the first sample of the edited audio stream, the same
+timeline as the service's transcripts of the file. Encoder priming is not counted: ffmpeg drops
+it where the container marks it (an MP4 edit list, Opus pre-skip, MP3's gapless header), so
+`start_ms` is where you hear the sound. Two cases differ from what a player shows:
+
+- **A video whose audio starts after its picture** (some screen and camera recordings): a player
+  shows a moment that much later than the edit and the transcript count it. Ranges taken from
+  the service's transcript land on the right words; ranges read off a video player are early by
+  that offset.
+- **AAC in MPEG-TS** carries no edit list: its priming (about 21 ms) stays at the start.
+
+`pad_ms` 100 to 200 covers both for ranges taken from word times.
+
+### Operations by transcript segment
+
+*Added in 0.3.0.*
+
+Instead of a range, an operation can name segments of a transcript the service made of this
+file:
+
+```json
+{"action": "beep", "transcript_id": "TRANSCRIPT_ID", "segment_ids": [4, 5, 9]}
+```
+
+- `segment_ids` are the transcript's `segments[].id` (1 to 1000 of them). Each segment's
+  `start_ms` to `end_ms` becomes a range of the operation's action; `pad_ms` widens it and every
+  range rule below applies.
+- The transcript must be of this file: its `source.timeline.file_id` is the edit's `file_id`.
+  Another file's transcript, an unknown or deleted transcript, or a segment id the transcript
+  does not have is refused with `422 invalid_params` naming the operation. A transcript larger
+  than `TRANSCRIPT_RENDER_MAX_MB` gets `413 too_large`.
+- The ranges are taken when you submit the edit: the job stores them in
+  `request.edit.operations` (after the ranges you gave) and the segment operations in
+  `request.edit.segments`. Deleting the transcript afterwards changes nothing.
+- 1000 ranges at most in all, segments included.
+- Mixing is fine: some operations as ranges, some as segments. A segment range that overlaps a
+  range of another action is refused with `422 invalid_ranges`, naming the operation and the
+  segment.
 
 ### Actions
 
@@ -245,8 +286,31 @@ def map_range(spans: list[dict], start: int, end: int) -> tuple[int, int] | None
     return out if out[0] < out[1] else None
 ```
 
-Edits on an output chain: map from the first source to the first output, then with the second
-job's map to its output.
+### A chain of edits
+
+*Added in 0.3.0.*
+
+`GET /v1/edits/{id}/time-map` (scope `read`) returns an edit's time map. With
+`?relative_to=<file id>` it returns the map from an earlier file instead: when the edit's input
+was made from that file by conversions and edits, their maps are composed in order. The answer
+has the same format, with `source_file_id` the file you named and `job_ids` the jobs it is made
+of, oldest first.
+
+```sh
+curl -s -H "Authorization: Bearer $SPEECH_KEY" \
+  "$SPEECH_URL/v1/edits/EDIT_ID/time-map?relative_to=UPLOAD_ID"
+```
+
+- A moment that any step cut maps to that step's cut point; a stretch silenced by one edit and
+  kept by the next stays `silence`.
+- The maps are kept with the job records, not the media: a chain stays known after its files
+  are deleted, and ends where a job record is gone (retention, `DELETE /v1/jobs/{id}`).
+- `404` for a job that is not an edit, or one that failed or was cancelled; `409 job_active`
+  while it is queued or running; `422 invalid_params` on `relative_to` when the service has no
+  record of a chain from that file.
+
+You can also compose the maps yourself: map from the first source to the first output, then
+with the second job's map to its output.
 
 ## Deleting the source
 
@@ -295,7 +359,9 @@ its outputs), `delete_source`, and a job's `retention.source: delete_on_success`
 - The `204` of `DELETE /v1/files/{id}` and `DELETE /v1/jobs/{id}` names the receipt in a
   `Deletion-Receipt` header (absent when nothing was live to delete).
 - `blobs_removed` counts what the deletion itself removed; contents the blob sweep removed later
-  are not added to it.
+  are not added to it. The receipt is the record of the deletion (what was marked deleted, by
+  whom, when); the sweep removes content that no live file refers to and keeps no list of what
+  each deletion left, so a receipt is never completed later.
 - A job's `retention.source: delete_on_success` deletes the input and its recognition audio,
   never a conversion of it: those are the client's own (`DELETE /v1/files/{id}` and
   `delete_source` take them along).
@@ -312,7 +378,8 @@ its outputs), `delete_source`, and a job's `retention.source: delete_on_success`
 
 At submit: `404` (no such file of your tenant), `409` `file_not_ready`, `file_deleted`,
 `file_failed`, `idempotency_key_reused`, `idempotency_key_in_progress`, `415` (not JSON), `422`
-`invalid_params` (a field out of its rules, a `stream` the probed file lacks), `invalid_ranges`
+`invalid_params` (a field out of its rules, a `stream` the probed file lacks, a segment operation
+that cannot be resolved), `413 too_large` (a transcript too large to take segments from), `invalid_ranges`
 (overlapping ranges of different actions; once the file was probed, a range after its end or too
 short to verify), `priority_not_allowed`.
 

@@ -220,6 +220,11 @@ class TimeMap(ResponseModel):
     output_duration_ms: int
     identity: bool = Field(description="True when no time moved: every source time maps to itself.")
     spans: list[TimeMapSpan]
+    job_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        description="Only in a composed map (`GET /v1/edits/{id}/time-map?relative_to=`): the jobs whose maps it is "
+        "made of, from `source_file_id` onwards; the last is `job_id`. Added in 0.3.0.",
+    )
 
 
 class JobResult(ResponseModel):

@@ -69,10 +69,7 @@ def set_stage(tenant: TenantContext, job: JobRow, worker_id: uuid.UUID, stage: s
 
 def remove_quietly(blobs: TenantBlobs, key: str) -> None:
     """Best effort: a blob left behind is an orphan the blob sweep removes."""
-    try:
-        blobs.delete(key)
-    except Exception as exc:
-        log.warning("Could not remove blob of tenant %s: %s", blobs.tenant.tenant_id, str(exc).strip()[:200])
+    blobs.remove([key])
 
 
 @contextmanager
@@ -89,16 +86,18 @@ def job_scratch(base: Path | None, job_id: uuid.UUID) -> Generator[Path]:
         shutil.rmtree(directory, ignore_errors=True)
 
 
-def remove_blobs(blobs: TenantBlobs, keys: list[str]) -> int:
-    """Remove these blobs; how many went. One that cannot be removed belongs to no live
-    file, so the blob sweep removes it later."""
-    removed = 0
-    for key in keys:
-        try:
-            blobs.delete(key)
-            removed += 1
-        except Exception as exc:
-            log.warning("Could not remove blob of tenant %s: %s", blobs.tenant.tenant_id, str(exc).strip()[:200])
+def finish_deletion(blobs: TenantBlobs, deletion: deletions.Deletion) -> int:
+    """After a deletion's commit: remove its blobs (``TenantBlobs.remove``, best effort),
+    then complete its receipt with how many went. The caller has committed already, so
+    a receipt left open is logged, never raised. Returns the blobs removed."""
+    removed = blobs.remove(deletion.keys)
+    if deletion.receipt_id is None:
+        return removed
+    try:
+        with begin(blobs.tenant) as conn:
+            deletions.complete(conn, blobs.tenant, deletion.receipt_id, removed)
+    except Exception:  # the receipt stays open; the sweep still removes what is left
+        log.warning("Could not complete deletion receipt %s", deletion.receipt_id, exc_info=True)
     return removed
 
 
@@ -118,10 +117,7 @@ def release_source(blobs: TenantBlobs, job: JobRow, file: FileRow, retention: st
     try:
         with begin(tenant) as conn:
             deletion = deletions.delete_files(conn, tenant, [file.id], deletions.Asked("retention", job_id=job.id))
-        removed = remove_blobs(blobs, deletion.keys)
-        if deletion.receipt_id is not None:
-            with begin(tenant) as conn:
-                deletions.complete(conn, tenant, deletion.receipt_id, removed)
+        finish_deletion(blobs, deletion)
     except FileInUse:
         log.info("Job %s succeeded; its source stays for the other jobs that read it", job.id)
     except Exception as exc:

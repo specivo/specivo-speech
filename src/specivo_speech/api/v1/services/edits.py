@@ -13,7 +13,9 @@ default filled in (``request.edit``).
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fastapi import Request
@@ -23,10 +25,11 @@ from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldError, invali
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.edits import EditRequest
-from specivo_speech.api.v1.services import admission, forms, retention, webhooks
+from specivo_speech.api.v1.services import admission, edit_segments, forms, retention, webhooks
 from specivo_speech.api.v1.services.conversions import check_against_media, check_preset, check_priority, field_error
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
+from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import conversions, edits, pools
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.retention import new_job_expiry
@@ -46,14 +49,30 @@ def invalid_ranges(problems: edits.Problems) -> ApiError:
     return ApiError(422, ErrorCode.INVALID_RANGES, "The edit's ranges cannot be applied.", fields=fields)
 
 
-def options_of(body: EditRequest) -> edits.EditOptions:
-    """The edit with its defaults, or 422 naming every field that breaks a rule."""
+@contextmanager
+def _refusing_bad_edits() -> Generator[None]:
+    """``InvalidRanges`` as 422 ``invalid_ranges``, any other ``InvalidEdit`` as
+    ``invalid_params``."""
     try:
-        return edits.parse(body.model_dump(mode="json", include=set(_OPTION_FIELDS)))
+        yield
     except edits.InvalidRanges as exc:
         raise invalid_ranges(exc.problems) from None
     except edits.InvalidEdit as exc:
         raise invalid_params(field_error(name, message) for name, message in exc.problems) from None
+
+
+def options_of(body: EditRequest) -> edits.EditOptions:
+    """The edit with its defaults, or 422 naming every field that breaks a rule."""
+    with _refusing_bad_edits():
+        return edits.parse(body.model_dump(mode="json", include=set(_OPTION_FIELDS)))
+
+
+async def with_segments(
+    source: edit_segments.Source, file_id: uuid.UUID, options: edits.EditOptions
+) -> edits.EditOptions:
+    """The ranges of the operations by transcript segment added, or 422."""
+    with _refusing_bad_edits():
+        return await edit_segments.resolve(source, file_id, options)
 
 
 def _stream_of(media: dict[str, Any], options: edits.EditOptions) -> dict[str, Any] | None:
@@ -143,7 +162,9 @@ class _Submit:
         return job
 
 
-async def create(request: Request, tenant: TenantContext, key_id: uuid.UUID, idem: IdempotentCreate) -> Answer:
+async def create(
+    request: Request, tenant: TenantContext, key_id: uuid.UUID, idem: IdempotentCreate, store: BlobStore
+) -> Answer:
     await idem.precheck()
     if forms.media_type(request) != forms.JSON:
         raise forms.unsupported({forms.JSON})
@@ -155,8 +176,10 @@ async def create(request: Request, tenant: TenantContext, key_id: uuid.UUID, ide
     submit = _Submit(key_id, body, options, idem, request_hash)
 
     async def create_job() -> Answer:
+        source = edit_segments.Source(tenant, store, idem.settings)
+        resolved = replace(submit, options=await with_segments(source, body.file_id, options))
         async with abegin(tenant) as conn:
-            job = await conn.run_sync(submit, tenant)
+            job = await conn.run_sync(resolved, tenant)
         return Answer(202, job_resource(job), job_location(job.id))
 
     async def known() -> str:

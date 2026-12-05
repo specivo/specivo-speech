@@ -5,8 +5,8 @@ tampered file can keep a header that claims more than the file holds. Before a
 conversion is reported done its output is decoded to nothing (``-f null``) once, with
 ``-xerror`` (the first decoding error stops it), and the decoded duration is read from
 ``-progress`` on standard output. The run goes through the runner like every other:
-audio decoders only, the plain containers, read access to that one file, the same
-limits as the conversion.
+only the output's own demuxer and decoder (``formats.output_guard``, since 0.3.0), read
+access to that one file, the same limits as the conversion.
 
 The duration counts decoded **samples**, not timestamps (since 0.3.0): ``asetpts=N/SR/TB``
 gives every frame the time of the samples before it, so ``out_time_us`` is the number
@@ -23,7 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from specivo_speech.core.errors import MediaRefused
-from specivo_speech.media.formats import FILE_DECODE
+from specivo_speech.media.formats import FILE_DECODE, InputGuard
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.runner import INPUT, LIMIT_REASONS, Arg, Tool, ToolCall, ToolFailed, ToolIO, run_media_tool
 
@@ -65,15 +65,22 @@ def parse_progress(stdout: bytes) -> int:
     return last // 1000
 
 
-def decoded_ms(path: Path, policy: MediaPolicy, media_secs: float, stop: Callable[[], bool] | None = None) -> int:
+def decoded_ms(
+    path: Path,
+    policy: MediaPolicy,
+    media_secs: float,
+    stop: Callable[[], bool] | None = None,
+    guard: InputGuard = FILE_DECODE,
+) -> int:
     """Decode ``path`` (inside its own directory, which becomes the run's working
     directory) and return how many milliseconds of audio it held. A file that does not
     decode is ``media_check_failed``; a run past the limits ``media_limit_exceeded``;
-    ``ToolFailed`` (``signal``) and ``ToolStopped`` pass through."""
+    ``ToolFailed`` (``signal``) and ``ToolStopped`` pass through. ``guard``: the
+    output's own (``formats.output_guard``) for an output the service wrote."""
     limits = policy.convert_limits(media_secs, _PROGRESS_BYTES)
     try:
         result = run_media_tool(
-            ToolCall(Tool.FFMPEG, _TEMPLATE, FILE_DECODE, limits),
+            ToolCall(Tool.FFMPEG, _TEMPLATE, guard, limits),
             ToolIO(workdir=path.parent, input_path=path),
             stop,
         )

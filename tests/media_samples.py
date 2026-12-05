@@ -144,3 +144,28 @@ def adts_aac(target: Path, secs: float = 3.0) -> Path:
 
 def has_encoder(name: str) -> bool:
     return _has_encoder(name)
+
+
+CLICK_MS = 1000
+
+
+def click(target: Path, fmt: str) -> Path:
+    """3 s of a faint noise floor at 48 kHz with a 10 ms tone burst at ``CLICK_MS`` of the
+    audio: where an edit and the recognition audio put that moment. ``m4a``: AAC in MP4
+    (encoder priming, trimmed by the MP4 edit list); ``mp3``: LAME (its priming, in the
+    gapless header); ``ogg``: Opus (its pre-skip); ``delayed``: an MPEG-4 video with the
+    AAC audio starting 500 ms after the picture."""
+    at = CLICK_MS / 1000
+    # A faint noise floor (-66 dBFS) keeps a lossy encoder's bit rate up: a near-empty file
+    # would make the size bound of the time budget shorter than the audio.
+    burst = f"aevalsrc='if(between(t,{at},{at + 0.01}),0.9*sin(2*PI*1000*t),0.0005*(2*random(0)-1))':s=48000:d=3"
+    if fmt == "delayed":
+        _ffmpeg(
+            "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=3.5",
+            "-itsoffset", "0.5", "-f", "lavfi", "-i", burst,
+            "-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-c:a", "aac", "-f", "mp4", str(target),
+        )  # fmt: skip
+        return target
+    codec, muxer = {"m4a": ("aac", "mp4"), "mp3": ("libmp3lame", "mp3"), "ogg": ("libopus", "ogg")}[fmt]
+    _ffmpeg("-f", "lavfi", "-i", burst, "-c:a", codec, "-f", muxer, str(target))
+    return target

@@ -132,6 +132,23 @@
       "minItems": 1,
       "title": "Spans",
       "type": "array"
+    },
+    "job_ids": {
+      "anyOf": [
+        {
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Only in a composed map (`GET /v1/edits/{id}/time-map?relative_to=`): the jobs whose maps it is made of, from `source_file_id` onwards; the last is `job_id`. Added in 0.3.0.",
+      "title": "Job Ids"
     }
   },
   "required": [

@@ -313,7 +313,7 @@ def test_releasing_the_source_never_fails_a_succeeded_job(
     job = _job(north, job_id)
     assert (job.status, job.error) == ("succeeded", None)
     # The source is deleted all the same; its content is left to the blob sweep.
-    assert any("Could not remove blob" in r.getMessage() for r in caplog.records)
+    assert any("Could not remove a blob" in r.getMessage() for r in caplog.records)
     with begin() as conn:
         source = files.get(conn, north.context, job.input_file_id)
     assert source is not None and source.status == "deleted"

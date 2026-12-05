@@ -227,7 +227,7 @@ class TestDelete:
         deleted = await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())
         assert deleted.status_code == 204
         assert (await client.get(f"/v1/files/{file['id']}", headers=auth_headers())).json()["status"] == "deleted"
-        assert any("Could not remove the content" in r.getMessage() for r in caplog.records)
+        assert any("Could not remove a blob" in r.getMessage() for r in caplog.records)
         receipt = await client.get(
             f"/v1/deletion-receipts/{deleted.headers['deletion-receipt']}", headers=auth_headers()
         )

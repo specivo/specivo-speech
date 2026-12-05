@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -41,8 +40,6 @@ from specivo_speech.store.repos import deletions, files
 from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.repos.idempotency import Created
 from specivo_speech.store.rows import FileRow
-
-log = logging.getLogger("api.files")
 
 OPERATION = "files.create"
 UPLOAD_PARTS = ("filename", "client_ref", "metadata", "ttl_seconds")
@@ -273,14 +270,7 @@ def _delete(
 async def remove_blobs(tenant: TenantContext, store: BlobStore, deletion: deletions.Deletion) -> None:
     """Remove a deletion's blobs, then record on its receipt how many went. A blob left
     behind belongs to no live file: the blob sweep removes it later."""
-    blobs = store.for_tenant(tenant)
-    removed = 0
-    for key in deletion.keys:
-        try:
-            await blob_io(blobs.delete, key)
-            removed += 1
-        except Exception as exc:
-            log.warning("Could not remove the content of a deleted file: %s", str(exc).strip()[:200])
+    removed = await blob_io(store.for_tenant(tenant).remove, deletion.keys)
     if deletion.receipt_id is not None:
         async with abegin(tenant) as conn:
             await conn.run_sync(deletions.complete, tenant, deletion.receipt_id, removed)

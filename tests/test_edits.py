@@ -126,6 +126,7 @@ async def test_silence_and_cut_come_out_measured_with_a_time_map(
         "output": {"preset": "playback", "container": None, "channels": None},
         "stream": 0,
         "delete_source": False,
+        "segments": None,
     }
 
     done = await _run(client, store, job["id"])
@@ -440,3 +441,234 @@ async def test_an_output_preset_the_media_workers_cannot_write_is_refused(client
     found = error(await _edit(client, source["id"], {"start_ms": 0, "end_ms": 200}, output="playback"), 422)
     assert (found["code"], found["details"]) == ("preset_unavailable", {"preset": "playback"})
     assert (await _edit(client, source["id"], {"start_ms": 0, "end_ms": 200}, output="archive")).status_code == 202
+
+
+# -- the finishing paths -------------------------------------------------------------------------
+
+
+def _receipts() -> list[dict[str, Any]]:
+    from specivo_speech.store.tables import deletion_receipts
+
+    return _rows(deletion_receipts)
+
+
+async def test_a_lost_claim_stores_nothing_and_deletes_nothing(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The claim is gone when the job would succeed (another worker took it): the finishing
+    transaction rolls back whole, the output's blob is removed, and ``delete_source``
+    deletes nothing."""
+    from specivo_speech.workers import edit_job
+
+    store = helpers.store_of(test_settings)
+    source = await _tone(client, tmp_path)
+    monkeypatch.setattr(edit_job.jobs, "succeed", lambda *a, **kw: False)
+    before = _file_keys(store, north)
+    resp = await _edit(client, source["id"], {"start_ms": 0, "end_ms": 1000}, delete_source=True, output="archive")
+    done = await _run(client, store, resp.json()["id"])
+    assert done["status"] != "succeeded" and done["result"] is None
+    assert _file_keys(store, north) == before, "the output's blob is removed"
+    assert (await _get(client, f"/v1/files/{source['id']}"))["status"] == "ready"
+    listed = await client.get("/v1/files", params={"role": "edited"}, headers=auth_headers())
+    assert listed.json()["data"] == []
+    assert _receipts() == []
+    assert [r for r in _rows(usage_records) if r["kind"] == "edit"] == []
+    assert [r for r in _rows(outbox_events) if r["event_type"] == "job.succeeded"] == []
+
+
+async def test_a_source_deleted_while_it_is_edited_keeps_no_output(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The input is deleted (``DELETE /v1/files``, retention) after the worker read it: the
+    job fails with ``source_missing`` and keeps no output, not even its blob."""
+    from specivo_speech.store.repos import files
+    from specivo_speech.workers import edit_job
+
+    store = helpers.store_of(test_settings)
+    source = await _tone(client, tmp_path)
+    real = edit_job.edit
+
+    def deleted_meanwhile(*args, **kwargs):
+        done = real(*args, **kwargs)
+        with begin() as conn:
+            files.mark_deleted(conn, north.context, uuid.UUID(source["id"]))
+        return done
+
+    monkeypatch.setattr(edit_job, "edit", deleted_meanwhile)
+    before = _file_keys(store, north)
+    resp = await _edit(client, source["id"], {"start_ms": 0, "end_ms": 1000}, delete_source=True, output="archive")
+    done = await _run(client, store, resp.json()["id"])
+    assert (done["status"], done["error"]["code"]) == ("failed", "source_missing")
+    assert _file_keys(store, north) == before
+    listed = await client.get("/v1/files", params={"role": "edited"}, headers=auth_headers())
+    assert listed.json()["data"] == []
+    assert _receipts() == []
+
+
+# -- the time map route ---------------------------------------------------------------------------
+
+
+async def _done(client: AsyncClient, store: BlobStore, resp) -> dict[str, Any]:
+    assert resp.status_code == 202, resp.text
+    done = await _run(client, store, resp.json()["id"])
+    assert done["status"] == "succeeded", done["error"]
+    return done
+
+
+async def test_the_time_map_of_an_edit_and_of_a_chain_of_edits(
+    client: AsyncClient, test_settings, tmp_path: Path
+) -> None:
+    store = helpers.store_of(test_settings)
+    source = await _tone(client, tmp_path)
+    converted = await _done(client, store, await client.post(
+        "/v1/conversions", json={"file_id": source["id"], "preset": "archive"}, headers=auth_headers()
+    ))  # fmt: skip
+    (archive,) = converted["result"]["output_file_ids"]
+    first = await _done(
+        client,
+        store,
+        await _edit(client, archive, {"action": "cut", "start_ms": 500, "end_ms": 1000}, output="archive"),
+    )
+    (middle,) = first["result"]["output_file_ids"]
+    queued = await _edit(
+        client, middle, {"start_ms": 200, "end_ms": 400}, {"action": "cut", "start_ms": 1500, "end_ms": 1700},
+        output="archive",
+    )  # fmt: skip
+    url = f"/v1/edits/{queued.json()['id']}/time-map"
+    assert error(await client.get(url, headers=auth_headers()), 409)["code"] == "job_active"
+    second = await _done(client, store, queued)
+
+    own = await _get(client, url)
+    assert own == second["result"]["time_map"] | {"job_ids": None}
+    assert await _get(client, f"{url}?relative_to={middle}") == own
+
+    composed = await _get(client, f"{url}?relative_to={source['id']}")
+    assert composed["job_ids"] == [converted["id"], first["id"], second["id"]]
+    assert (composed["source_file_id"], composed["output_file_id"], composed["job_id"]) == (
+        source["id"],
+        second["result"]["output_file_ids"][0],
+        second["id"],
+    )
+    assert composed["identity"] is False and composed["source_duration_ms"] == 3000
+    timemap.TimeMap.model_validate(composed)
+    # source 0..500 kept; 500..1000 cut by the first edit; 200..400 of its output (= source 200..400) silenced;
+    # 1500..1700 of the middle file (= source 2000..2200) cut by the second.
+    spans = composed["spans"]
+    assert [timemap.map_time(spans, t) for t in (100, 300, 700, 1200, 2100, 2500, 3000)] == [
+        100, 300, 500, 700, 1500, 1800, 2300,
+    ]  # fmt: skip
+    from_archive = await _get(client, f"{url}?relative_to={archive}")
+    assert from_archive["job_ids"] == [first["id"], second["id"]]
+
+    unknown = await client.get(f"{url}?relative_to={uuid.uuid4()}", headers=auth_headers())
+    assert field_codes(unknown) == [("query", "relative_to", "invalid_value")]
+    assert (await client.get(f"{url}?relative_to=x", headers=auth_headers())).status_code == 422
+    assert (await client.get(f"{url}?other=1", headers=auth_headers())).status_code == 422
+    assert (await client.get(url, headers=other_headers())).status_code == 404
+    assert (await client.get(f"/v1/edits/{converted['id']}/time-map", headers=auth_headers())).status_code == 404
+    assert (await client.get(f"/v1/edits/{uuid.uuid4()}/time-map", headers=auth_headers())).status_code == 404
+
+
+async def test_a_deleted_job_ends_the_chain(client: AsyncClient, test_settings, tmp_path: Path) -> None:
+    store = helpers.store_of(test_settings)
+    source = await _tone(client, tmp_path)
+    first = await _done(client, store, await _edit(client, source["id"], {"start_ms": 0, "end_ms": 500}))
+    (middle,) = first["result"]["output_file_ids"]
+    second = await _done(client, store, await _edit(client, middle, {"start_ms": 1000, "end_ms": 1500}))
+    url = f"/v1/edits/{second['id']}/time-map?relative_to={source['id']}"
+    assert (await _get(client, url))["job_ids"] == [first["id"], second["id"]]
+    assert (await client.delete(f"/v1/jobs/{first['id']}", headers=auth_headers())).status_code == 204
+    assert field_codes(await client.get(url, headers=auth_headers())) == [("query", "relative_to", "invalid_value")]
+
+
+# -- operations by transcript segment -------------------------------------------------------------
+
+
+async def _transcript(client: AsyncClient, test_settings, file_id: str, *times: tuple[int, int]) -> str:
+    """A transcript of the file with one segment per (start, end), as a worker stores it."""
+    from specivo_speech.stages.types import RecSegment
+    from tests.v1 import transcribe
+
+    resp = await transcribe(client, file_id)
+    assert resp.status_code == 202, resp.text
+    segments = [
+        RecSegment(chunk_index=0, start_ms=start, end_ms=end, text=" Hello there.", text_raw="hello there",
+                   language="en")
+        for start, end in times
+    ]  # fmt: skip
+    return str(helpers.succeed(helpers.claim(), helpers.store_of(test_settings), segments))
+
+
+async def test_segments_of_a_transcript_become_ranges(client: AsyncClient, test_settings, tmp_path: Path) -> None:
+    store = helpers.store_of(test_settings)
+    source = await _tone(client, tmp_path)
+    transcript_id = await _transcript(client, test_settings, source["id"], (500, 1200), (2000, 2400))
+    resp = await _edit(
+        client,
+        source["id"],
+        {"action": "cut", "transcript_id": transcript_id, "segment_ids": [1]},
+        {"start_ms": 100, "end_ms": 300},
+        {"transcript_id": transcript_id, "segment_ids": [0, 0]},
+        output="archive",
+    )
+    assert resp.status_code == 202, resp.text
+    stored = resp.json()["request"]["edit"]
+    assert stored["operations"] == [
+        {"action": "silence", "start_ms": 100, "end_ms": 300},
+        {"action": "cut", "start_ms": 2000, "end_ms": 2400},
+        {"action": "silence", "start_ms": 500, "end_ms": 1200},
+    ]
+    assert stored["segments"] == [
+        {"action": "cut", "transcript_id": transcript_id, "segment_ids": [1]},
+        {"action": "silence", "transcript_id": transcript_id, "segment_ids": [0]},
+    ]
+    done = await _run(client, store, resp.json()["id"])
+    assert done["status"] == "succeeded", done["error"]
+    assert done["result"]["applied"] == [
+        {"action": "silence", "start_ms": 100, "end_ms": 300},
+        {"action": "silence", "start_ms": 500, "end_ms": 1200},
+        {"action": "cut", "start_ms": 2000, "end_ms": 2400},
+    ]
+    assert "Hello" not in json.dumps(done)
+
+
+async def test_segment_operations_that_cannot_be_resolved_are_refused(
+    client: AsyncClient, test_settings, tmp_path: Path
+) -> None:
+    source = await _tone(client, tmp_path)
+    transcript_id = await _transcript(client, test_settings, source["id"], (500, 1200))
+    other = await upload(client, media_samples.tone(tmp_path / "o.wav", secs=2).read_bytes(), part_name="o.wav")
+    elsewhere = await _transcript(client, test_settings, other["id"], (100, 200))
+
+    async def refused(*operations: dict) -> list[tuple[str, str, str]]:
+        return field_codes(await _edit(client, source["id"], *operations))
+
+    unknown = {"transcript_id": str(uuid.uuid4()), "segment_ids": [0]}
+    assert await refused(unknown) == [("body", "operations[0].transcript_id", "invalid_value")]
+    assert await refused({"transcript_id": transcript_id, "segment_ids": [3]}) == [
+        ("body", "operations[0].segment_ids", "invalid_value")
+    ]
+    assert await refused({"start_ms": 0, "end_ms": 10}, {"transcript_id": elsewhere, "segment_ids": [0]}) == [
+        ("body", "operations[1].transcript_id", "invalid_value")
+    ]
+    assert await refused({"transcript_id": transcript_id, "segment_ids": [0], "start_ms": 0}) == [
+        ("body", "operations[0]", "invalid_value")
+    ]
+    assert await refused({"segment_ids": [0]}) == [("body", "operations[0].transcript_id", "invalid_value")]
+    assert ("body", "operations.0.segment_ids.0", "out_of_range") in await refused(
+        {"transcript_id": transcript_id, "segment_ids": [-1]}
+    )
+    overlap = await _edit(
+        client, source["id"], {"action": "cut", "start_ms": 1000, "end_ms": 1500},
+        {"transcript_id": transcript_id, "segment_ids": [0]},
+    )  # fmt: skip
+    found = error(overlap, 422)
+    assert found["code"] == "invalid_ranges"
+    # The later range is named; the message names the segment range it overlaps.
+    assert [(f["field"], f["message"]) for f in found["fields"]] == [
+        ("operations[0]", "Overlaps operations[1].segment_ids (segment 0) (silence).")
+    ]
+    assert (await client.delete(f"/v1/transcripts/{transcript_id}", headers=auth_headers())).status_code == 204
+    assert await refused({"transcript_id": transcript_id, "segment_ids": [0]}) == [
+        ("body", "operations[0].transcript_id", "invalid_value")
+    ]
