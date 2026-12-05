@@ -9,8 +9,8 @@ recognised and dropped. No audio and no text is written to disk, to the database
 The database gets only a usage record of each answered call (see [Usage](#usage)).
 
 *Added in 0.2.0:* the route is `POST /v1/recognize`, part of `/v1` and its OpenAPI document,
-with the `/v1` key check and error body; a worker can pin several models. The 0.1.0 routes under
-`/api/v1/recognize` still work and are deprecated (see [Deprecated routes](#deprecated-routes)).
+with the `/v1` key check and error body; a worker can pin several models. *Removed in 0.3.0:* the
+0.1.0 routes under `/api/v1/recognize` (see [Upgrading to 0.3.0](../upgrading.md#the-010-realtime-routes-are-removed)).
 
 ## Request
 
@@ -143,31 +143,6 @@ an error, since the model ran. A worker stopped before then writes none.
 
 Calls refused before the model write none: 401, 403, 408, 413, 415, 422, `400 bad_audio`, and
 `503` (`busy`, `not_ready`).
-
-## Deprecated routes
-
-*Deprecated in 0.2.0.* The 0.1.0 routes still work, with their 0.1.0 answers, and are removed in
-0.3.0. They send no `Sunset` header; this page and the upgrade notes are the announcement:
-
-| 0.1.0 route | Use instead |
-|---|---|
-| `POST /api/v1/recognize` | `POST /v1/recognize` |
-| `GET /api/v1/recognize/health` | `GET /readyz` |
-| `GET /api/v1/recognize/status` (scope `recognize`) | No successor yet; operators read the worker's log. Since 0.2.0 only a key with the `operator` scope sees `waiting`, `idle_secs` and `load_error` (others get `0`, `0`, `null`): they are the worker's, shared by every tenant |
-
-Their answers carry `Deprecation` (RFC 9745) and, where there is one, `Link: <successor>;
-rel="successor-version"`. They keep the 0.1.0 body `{"error": {"code", "message"},
-"request_id"}` and codes: `forbidden` (not `insufficient_scope`) for a missing scope, `internal`
-(not `internal_error`), and `invalid_params` for a model or language the worker cannot serve
-(not `model_unavailable` or `unsupported_language`). Unknown query parameters are ignored there,
-as in 0.1.0. They write usage records like the new route. To move a client:
-
-- change the path to `/v1/recognize`;
-- switch on `insufficient_scope`, `internal_error`, `model_unavailable` and
-  `unsupported_language` where it switched on the 0.1.0 codes;
-- send only the documented query parameters;
-- expect `words: null` when words were not asked for (0.1.0 left the field out), and
-  `text_raw: null` from a model without a plain form.
 
 ## What's next
 

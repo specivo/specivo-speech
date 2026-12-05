@@ -63,14 +63,10 @@ API_ROUTES = API_OPEN | {
 REALTIME_OPEN = {
     ("GET", "/healthz"),
     ("GET", "/readyz"),
-    ("GET", "/api/v1/recognize/health"),  # deprecated in 0.2.0
 }
 REALTIME_ROUTES = REALTIME_OPEN | {
     ("GET", "/metrics"),  # operator scope
     ("POST", "/v1/recognize"),
-    # Deprecated in 0.2.0.
-    ("GET", "/api/v1/recognize/status"),
-    ("POST", "/api/v1/recognize"),
 }
 
 

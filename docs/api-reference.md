@@ -8,8 +8,7 @@ fails when the checked-in document and the code disagree, and CI refuses a chang
 anything from it, so inside `/v1` fields, endpoints and values are only added.
 
 `POST /v1/recognize` (added in 0.2.0) is part of this document, but the realtime worker serves
-it, not the API process; see [Realtime recognition](integrators/realtime.md). The worker's
-deprecated 0.1.0 routes under `/api/v1/recognize` are not in the document. The guides in the
+it, not the API process; see [Realtime recognition](integrators/realtime.md). The guides in the
 [integrator section](integrators/index.md) explain how the operations fit together.
 
 <!-- openapi-reference -->

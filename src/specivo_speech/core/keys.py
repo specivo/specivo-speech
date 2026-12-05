@@ -7,7 +7,7 @@ The plain key is printed once, at creation (``specivo-speech keys create``, see
 
 Scopes of a tenant's key (``--scopes``):
 
-``recognize``  POST /api/v1/recognize only
+``recognize``  POST /v1/recognize only
 ``read``       GET on files, transcripts, events and models
 ``batch``      everything ``read`` allows, plus uploads and changes
 ``webhooks``   the tenant's webhook endpoints and deliveries (added in 0.2.0)
