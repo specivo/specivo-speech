@@ -25,8 +25,10 @@ planner after voice activity; `languages`, the language decision after identific
 recognition, `align`, `diarize`; `pool.py`, the model pool, makes and loads them by
 catalogue entry and keeps them loaded within the worker's memory budget),
 `media/`, `transcript/`, `realtime/` (the recognize worker: `pinned` models loaded through the
-model pool, `routing` by request, one `RecognizeService` gate per model, `usage` records; it
-serves only `/v1/recognize` and the probes since the 0.1.0 `/api/v1/recognize*` routes went in 0.3.0), `webhooks/`
+model pool, `routing` by request, one `RecognizeService` per model behind a `gate` (fair
+between tenants; one shared gate with `REALTIME_SHARED_GATE`), `usage` records, `status`; it
+serves only `/v1/recognize`, `/v1/recognize/status` and the probes since the 0.1.0
+`/api/v1/recognize*` routes went in 0.3.0), `webhooks/`
 (outbound calls: `events` the payloads, `signing` Standard Webhooks signatures and sealed
 secrets, `egress` the address checks and the one checked POST, `dispatch` the housekeeper's
 loop from the outbox to the receivers), `housekeeper/` (the housekeeper process: `retention`
@@ -37,7 +39,7 @@ runs a job's stages), `cli/`. Tests in
 Rules:
 
 - **Settings:** every environment variable is read in `core/settings.py` (with its parts
-  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py` and `core/settings_webhooks.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py`, `core/settings_webhooks.py` and `core/settings_database.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,

@@ -1,7 +1,7 @@
 """Typed settings for every process: API, realtime worker, batch daemon and the CLI.
 
 This module (with its parts ``core.settings_limits``, ``core.settings_observability``,
-``core.settings_webhooks`` and ``core.settings_base``) is the only
+``core.settings_webhooks``, ``core.settings_database`` and ``core.settings_base``) is the only
 place of the package that reads the environment. Variable names and
 defaults are the ones the processes used before they shared this module.
 
@@ -29,6 +29,8 @@ defaults are the ones the processes used before they shared this module.
 - ``QuotaSettings`` and ``MediaBudgetSettings`` (in ``core.settings_limits``, part of this
   module): the tenant quotas' defaults, the queue ceiling, the failed-key throttle, and
   the time budget of a file judged by its size.
+- ``ApiPoolSettings`` and ``RealtimePoolSettings`` (in ``core.settings_database``): the
+  database connection pools of the API and the realtime worker.
 - ``ObservabilitySettings`` (in ``core.settings_observability``, part of every process's
   settings): log format and level, the metrics and probe server, OpenTelemetry. The
   OpenTelemetry exporter reads its own ``OTEL_EXPORTER_OTLP_*`` variables.
@@ -63,6 +65,7 @@ from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
 from specivo_speech.core.retention import KINDS, Limits
 from specivo_speech.core.routing_rules import RoutingRule, parse_routing_rules
 from specivo_speech.core.settings_base import COMMON_CONFIG, ConfigurationError, EnvFlag, SettingsBase
+from specivo_speech.core.settings_database import ApiPoolSettings, RealtimePoolSettings
 from specivo_speech.core.settings_limits import (
     AudioQuotaSettings,
     MediaBudgetSettings,
@@ -299,6 +302,7 @@ class Settings(
     RetentionSettings,
     QuotaSettings,
     MediaBudgetSettings,
+    ApiPoolSettings,
     ObservabilitySettings,
     DatabaseSettings,
 ):
@@ -387,7 +391,7 @@ class SandboxSettings(SettingsBase):
     media_sandbox: SandboxMode = Field(default=_default_media_sandbox(), alias="MEDIA_SANDBOX")
 
 
-class RealtimeSettings(ProxySettings, SandboxSettings, ObservabilitySettings):
+class RealtimeSettings(ProxySettings, SandboxSettings, RealtimePoolSettings, ObservabilitySettings):
     """The realtime recognize worker (database and keys: ``Settings``)."""
 
     model_config = _COMMON
@@ -426,6 +430,15 @@ class RealtimeSettings(ProxySettings, SandboxSettings, ObservabilitySettings):
     # After this many seconds without a recognition run a short throw-away one, so the
     # host does not reclaim the model's idle memory (0 = off). See RecognizeService.keep_warm.
     keepwarm_secs: float = Field(default=60.0, ge=0, alias="RECOGNIZE_KEEPWARM_SECS")
+    # One gate for every pinned model: one recognition at a time on the worker, one waiting
+    # room of RECOGNIZE_MAX_WAITING for all of them (realtime.pinned). Off: a gate per model.
+    shared_gate: bool = Field(default=False, alias="REALTIME_SHARED_GATE")
+
+    @model_validator(mode="after")
+    def _pool_wait_within_deadline(self) -> RealtimeSettings:
+        if self.realtime_db_pool_timeout_secs >= self.deadline_secs:
+            raise ValueError("REALTIME_DB_POOL_TIMEOUT_SECS must be shorter than RECOGNIZE_DEADLINE_SECONDS")
+        return self
 
     @field_validator("max_seconds")
     @classmethod

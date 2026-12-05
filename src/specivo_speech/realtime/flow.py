@@ -14,7 +14,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Request
 
@@ -25,8 +25,9 @@ from specivo_speech.core import metrics, quotas
 from specivo_speech.core.settings import RealtimeSettings, get_settings
 from specivo_speech.realtime import audio, usage
 from specivo_speech.realtime.body import bad_audio, read_audio
+from specivo_speech.realtime.gate import Busy
 from specivo_speech.realtime.pinned import PinnedModels
-from specivo_speech.realtime.service import Busy, DeadlineExceeded, Recognition, RecognizeService
+from specivo_speech.realtime.service import DeadlineExceeded, Recognition, RecognizeService
 from specivo_speech.realtime.usage import RecognizeUsage
 from specivo_speech.registry.catalogue import ModelEntry
 from specivo_speech.store.engine import abegin
@@ -41,6 +42,24 @@ MAX_PARALLEL_BODIES = 16
 _DECODE_MARGIN_SECS = 1.0
 # The language of a detecting model's answer when it never ran (silence).
 UNDETERMINED = "und"
+
+
+class Slots(asyncio.Semaphore):
+    """A semaphore that knows its size and how many of its slots are taken (the status)."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(limit)
+        self.limit = limit
+        self.in_use = 0
+
+    async def acquire(self) -> Literal[True]:
+        await super().acquire()
+        self.in_use += 1
+        return True
+
+    def release(self) -> None:
+        self.in_use -= 1
+        super().release()
 
 
 @dataclass(frozen=True)
@@ -213,8 +232,14 @@ async def _infer(
 ) -> tuple[Recognition, int, int]:
     t_model = clock.loop.time()
     try:
+        state = clock.request.state
         return await service.recognize(
-            decoded.pcm, clock.params.words, clock.deadline, clock.request.state.request_id, language=language
+            decoded.pcm,
+            clock.params.words,
+            clock.deadline,
+            state.request_id,
+            language=language,
+            tenant=state.principal.tenant.tenant_id,
         )
     except Busy as exc:
         clock.timings["wait"] = clock.ms_since(t_model)

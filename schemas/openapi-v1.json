@@ -5714,7 +5714,7 @@
           "admin"
         ],
         "summary": "Deployment status",
-        "description": "The release, database and blob store health, the open jobs of every tenant by worker pool\n(depth, running, expired leases), and the live workers with the models each has installed.\nThe `operator` scope only: a tenant's `admin` key gets 403. A blob store that does not answer\nis reported as `unavailable`; a database that does not answer is 503 `not_ready`.",
+        "description": "The release, database and blob store health, the open jobs of every tenant by worker pool\n(depth, running, expired leases), and the live workers with the models each has installed.\nThe `operator` scope only: a tenant's `admin` key gets 403. A blob store that does not answer\nis reported as `unavailable`; a database that does not answer is 503 `not_ready`. The realtime\nworkers are not listed: each one answers `GET /v1/recognize/status` itself (added in 0.3.0).",
         "operationId": "admin_status_v1_admin_status_get",
         "responses": {
           "200": {
@@ -9207,7 +9207,7 @@
           "recognize"
         ],
         "summary": "Recognize a short phrase",
-        "description": "A short phrase in, its text out, nothing stored: no audio or text is written to disk, to the\ndatabase or to the logs. Served by the realtime worker (`specivo-speech realtime`), which keeps\nits pinned models loaded; a deployment's reverse proxy routes `/v1/recognize` to it. Added in\n0.2.0 (it replaces `POST /api/v1/recognize`, removed in 0.3.0).\n\n- **Routing:** `model` picks a pinned model; without it the pinned model covering `language`\n  serves the request, else the first pinned one.\n- **Backpressure:** one recognition per model at a time; at most `RECOGNIZE_MAX_WAITING` (2)\n  requests wait, each at most `RECOGNIZE_WAIT_SECONDS` (2 s); beyond that 503 `busy` with\n  `Retry-After`. Before the pinned models are warm: 503 `not_ready`.\n- **Deadline:** `RECOGNIZE_DEADLINE_SECONDS` (8 s), `RECOGNIZE_LONG_DEADLINE_SECONDS` (20 s) for\n  audio longer than one model window; then 504 `deadline_exceeded`.\n- Audio below the silence level answers at once with `no_speech: true`.\n- No side effects: no `Idempotency-Key`; a client may repeat the call. Each answered call writes\n  one usage record (`kind: recognize`, model, audio and compute milliseconds; no content).",
+        "description": "A short phrase in, its text out, nothing stored: no audio or text is written to disk, to the\ndatabase or to the logs. Served by the realtime worker (`specivo-speech realtime`), which keeps\nits pinned models loaded; a deployment's reverse proxy routes `/v1/recognize` to it. Added in\n0.2.0 (it replaces `POST /api/v1/recognize`, removed in 0.3.0).\n\n- **Routing:** `model` picks a pinned model; without it the pinned model covering `language`\n  serves the request, else the first pinned one.\n- **Backpressure:** one recognition per model at a time (with `REALTIME_SHARED_GATE`, one on\n  the worker); at most `RECOGNIZE_MAX_WAITING` (2) requests wait, each at most\n  `RECOGNIZE_WAIT_SECONDS` (2 s); beyond that 503 `busy` with `Retry-After`. Before the pinned\n  models are warm: 503 `not_ready`.\n- **Fairness between tenants** (added in 0.3.0): one tenant alone may fill the waiting room,\n  but a request of another tenant then takes the place of that tenant's newest waiting request\n  (which answers 503 `busy`) whenever that tenant holds at least two more places than the\n  newcomer's (the running request counts as one). The model passes to the tenants in turn\n  (the one served longest ago first), not in order of arrival.\n- **Deadline:** `RECOGNIZE_DEADLINE_SECONDS` (8 s), `RECOGNIZE_LONG_DEADLINE_SECONDS` (20 s) for\n  audio longer than one model window; then 504 `deadline_exceeded`.\n- Audio below the silence level answers at once with `no_speech: true`.\n- No side effects: no `Idempotency-Key`; a client may repeat the call. Each answered call writes\n  one usage record (`kind: recognize`, model, audio and compute milliseconds; no content).",
         "operationId": "recognize_v1_recognize_post",
         "security": [
           {
@@ -9655,6 +9655,160 @@
             }
           }
         }
+      }
+    },
+    "/v1/recognize/status": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Realtime worker status",
+        "description": "The answering realtime worker's own state: each pinned model's readiness, waiting requests,\nwhether it is recognising, its idle time and load error, and the decode and body slots in use.\nThe `operator` scope only: the numbers are the worker's, shared by every tenant. Behind a proxy\nwith several realtime workers, each call reaches one of them. Served by the realtime worker,\nlike `POST /v1/recognize`; the API process answers 404. Added in 0.3.0 (it replaces\n`GET /api/v1/recognize/status`, removed in 0.3.0).",
+        "operationId": "recognize_status_v1_recognize_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecognizeStatus"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": [
+              "operator"
+            ]
+          }
+        ],
+        "x-required-scope": "operator",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ]
       }
     }
   },
@@ -12536,6 +12690,58 @@
         ],
         "title": "Page[WebhookDelivery]"
       },
+      "PinnedModelStatus": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id",
+            "description": "The model's catalogue id (`GET /v1/models`)."
+          },
+          "ready": {
+            "type": "boolean",
+            "title": "Ready",
+            "description": "Loaded and warmed up."
+          },
+          "waiting": {
+            "type": "integer",
+            "title": "Waiting",
+            "description": "Requests for this model waiting for its gate now."
+          },
+          "busy": {
+            "type": "boolean",
+            "title": "Busy",
+            "description": "This model is recognising now (a request or a keep-warm round)."
+          },
+          "idle_secs": {
+            "type": "number",
+            "title": "Idle Secs",
+            "description": "Seconds since this model last finished a recognition (a request or a keep-warm round)."
+          },
+          "load_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Load Error",
+            "description": "Why loading or warming up failed (the exception's type and message); null when it did not."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "ready",
+          "waiting",
+          "busy",
+          "idle_secs",
+          "load_error"
+        ],
+        "title": "PinnedModelStatus",
+        "description": "One model the answering realtime worker pins."
+      },
       "PoolInfo": {
         "properties": {
           "name": {
@@ -12940,6 +13146,52 @@
         "title": "RecognizeResult",
         "description": "What ``POST /v1/recognize`` answers. A later streaming mode sends the same object."
       },
+      "RecognizeStatus": {
+        "properties": {
+          "ready": {
+            "type": "boolean",
+            "title": "Ready",
+            "description": "Every pinned model is loaded and warm (the model half of `GET /readyz`)."
+          },
+          "shared_gate": {
+            "type": "boolean",
+            "title": "Shared Gate",
+            "description": "`REALTIME_SHARED_GATE`: one gate for every pinned model, so one recognition runs at a time on the worker and `max_waiting` is one waiting room for all of them. False: a gate and a waiting room per model."
+          },
+          "max_waiting": {
+            "type": "integer",
+            "title": "Max Waiting",
+            "description": "`RECOGNIZE_MAX_WAITING`: the size of each waiting room."
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/PinnedModelStatus"
+            },
+            "type": "array",
+            "title": "Models",
+            "description": "The pinned models in `REALTIME_MODELS` order."
+          },
+          "decode_slots": {
+            "$ref": "#/components/schemas/SlotUsage",
+            "description": "Audio decodes running now (ffmpeg, before the gate)."
+          },
+          "body_slots": {
+            "$ref": "#/components/schemas/SlotUsage",
+            "description": "Request bodies being read into memory now."
+          }
+        },
+        "type": "object",
+        "required": [
+          "ready",
+          "shared_gate",
+          "max_waiting",
+          "models",
+          "decode_slots",
+          "body_slots"
+        ],
+        "title": "RecognizeStatus",
+        "description": "The answering realtime worker: its pinned models, gates and slots. Added in 0.3.0."
+      },
       "RecognizeTimings": {
         "properties": {
           "decode": {
@@ -13183,6 +13435,27 @@
           "word_timings"
         ],
         "title": "Segment"
+      },
+      "SlotUsage": {
+        "properties": {
+          "in_use": {
+            "type": "integer",
+            "title": "In Use",
+            "description": "Slots taken now."
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit",
+            "description": "Slots there are; one more request than that answers 503 `busy`."
+          }
+        },
+        "type": "object",
+        "required": [
+          "in_use",
+          "limit"
+        ],
+        "title": "SlotUsage",
+        "description": "A fixed number of slots of the answering worker, and how many are taken now."
       },
       "Source": {
         "properties": {

@@ -69,6 +69,7 @@ REALTIME_OPEN = {
 REALTIME_ROUTES = REALTIME_OPEN | {
     ("GET", "/metrics"),  # operator scope
     ("POST", "/v1/recognize"),
+    ("GET", "/v1/recognize/status"),  # operator scope; added in 0.3.0
 }
 
 

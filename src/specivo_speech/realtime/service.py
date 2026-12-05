@@ -1,10 +1,12 @@
 """Recognition service: one pinned model, one recognition at a time, bounded waiting.
 
 A worker pins several models (``realtime.pinned``), each with a service of its own. The
-service holds the loaded recogniser and a gate. The gate admits one request to
-the model at a time; at most ``max_waiting`` others may wait, each for at most
-``wait_secs``. Anything beyond that is refused at once (``busy``), so nothing queues
-without bound. The model runs in a worker thread so the event loop stays free.
+service holds the loaded recogniser and a gate (``realtime.gate``). The gate admits one
+request to the model at a time; at most ``max_waiting`` others may wait, each for at most
+``wait_secs``, and the tenants share that waiting room fairly. Anything beyond that is
+refused at once (``busy``), so nothing queues without bound. With ``REALTIME_SHARED_GATE``
+the pinned models share one gate. The model runs in a worker thread so the event loop
+stays free.
 """
 
 from __future__ import annotations
@@ -13,12 +15,14 @@ import asyncio
 import logging
 import threading
 import time
+from collections.abc import Hashable
 from dataclasses import dataclass, field
 from typing import Protocol
 
 import numpy as np
 
 from specivo_speech.pipeline import windowing
+from specivo_speech.realtime.gate import Gate
 from specivo_speech.registry import catalogue
 from specivo_speech.registry.catalogue import ModelEntry
 
@@ -73,10 +77,6 @@ def model_entry(model_id: str) -> ModelEntry:
     return spec
 
 
-class Busy(Exception):
-    pass
-
-
 class Abandoned(Exception):
     """The caller was already answered; the remaining windows were not recognised."""
 
@@ -129,52 +129,6 @@ def _abandoned_done(task: asyncio.Future, finished: asyncio.Future[int], ms: int
         return
     log.warning("request %s: abandoned recognition finished after %d ms", request_id or "-", ms)
     finished.set_result(ms)
-
-
-class Gate:
-    def __init__(self, max_waiting: int, wait_secs: float) -> None:
-        self._sem = asyncio.Semaphore(1)
-        self._max_waiting = max_waiting
-        self._wait_secs = wait_secs
-        self._waiting = 0
-
-    @property
-    def waiting(self) -> int:
-        return self._waiting
-
-    async def acquire(self, deadline: float) -> None:
-        """Take the model or raise Busy. ``deadline`` is a loop.time() value."""
-        if not self._sem.locked():
-            await self._sem.acquire()
-            return
-        if self._waiting >= self._max_waiting:
-            raise Busy()
-        self._waiting += 1
-        try:
-            timeout = min(self._wait_secs, max(0.0, deadline - asyncio.get_running_loop().time()))
-            await asyncio.wait_for(self._sem.acquire(), timeout)
-        except TimeoutError as exc:
-            raise Busy() from exc
-        finally:
-            self._waiting -= 1
-
-    @property
-    def busy(self) -> bool:
-        return self._sem.locked()
-
-    async def try_acquire(self) -> bool:
-        """Take the model only if it is free right now; never waits, never queues.
-
-        ``Semaphore.acquire`` returns without suspending when the semaphore is not
-        locked, so nothing can slip in between the check and the take.
-        """
-        if self._sem.locked():
-            return False
-        await self._sem.acquire()
-        return True
-
-    def release(self) -> None:
-        self._sem.release()
 
 
 # Warm-up input lengths (seconds), clipped to the request limit: typical short phrases
@@ -241,6 +195,10 @@ class RecognizeService:
         self.keep_warm_decode_lock = asyncio.Lock()
         self._ready = threading.Event()
         self.load_error: str | None = None
+        # This model's own requests waiting for the gate, and whether it holds the gate (a
+        # request or keep-warm): the gate may be shared by every pinned model.
+        self.waiting = 0
+        self.busy = False
         # time.monotonic() when the model last finished a recognition of any kind
         self._last_used = time.monotonic()
 
@@ -326,10 +284,12 @@ class RecognizeService:
         if not await self.gate.try_acquire():
             return False
         t0 = time.monotonic()
+        self.busy = True
         try:
             await asyncio.to_thread(self.recognizer.recognize, _keep_warm_signal(), False)
         finally:
             self._last_used = time.monotonic()
+            self.busy = False
             self.gate.release()
         log.debug("keep-warm round: decode %s, recognition %d ms", decode, int((time.monotonic() - t0) * 1000))
         return True
@@ -394,15 +354,22 @@ class RecognizeService:
         deadline: float,
         request_id: str | None = None,
         language: str | None = None,
+        tenant: Hashable | None = None,
     ) -> tuple[Recognition, int, int]:
         """Run one recognition. Returns (result, wait_ms, inference_ms).
 
         Audio longer than ``window_secs`` is recognised window by window under one
-        hold of the gate (see ``recognize_windows``).
+        hold of the gate (see ``recognize_windows``). ``tenant`` is the caller's tenant id:
+        the gate shares its waiting room and its turns between tenants.
         """
         loop = asyncio.get_running_loop()
         t_wait = loop.time()
-        await self.gate.acquire(deadline)
+        self.waiting += 1
+        try:
+            await self.gate.acquire(deadline, tenant)
+        finally:
+            self.waiting -= 1
+        self.busy = True
         wait_ms = int((loop.time() - t_wait) * 1000)
         abandoned = threading.Event()
         task = asyncio.ensure_future(
@@ -451,6 +418,7 @@ class RecognizeService:
 
     def _finished(self, task: asyncio.Future) -> None:
         self._last_used = time.monotonic()
+        self.busy = False
         self.gate.release()
         if not task.cancelled() and task.exception() is not None:
             # retrieved here so an abandoned (timed-out) task does not warn later

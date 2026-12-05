@@ -109,7 +109,8 @@ async def admin_status(settings: ApiSettings, store: Blobs) -> AdminStatus:
     """The release, database and blob store health, the open jobs of every tenant by worker pool
     (depth, running, expired leases), and the live workers with the models each has installed.
     The `operator` scope only: a tenant's `admin` key gets 403. A blob store that does not answer
-    is reported as `unavailable`; a database that does not answer is 503 `not_ready`."""
+    is reported as `unavailable`; a database that does not answer is 503 `not_ready`. The realtime
+    workers are not listed: each one answers `GET /v1/recognize/status` itself (added in 0.3.0)."""
     return await status.admin_status(settings, store)
 
 

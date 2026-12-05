@@ -24,6 +24,7 @@ from specivo_speech.api.v1.errors import ApiError, ErrorCode, field_errors, inva
 log = logging.getLogger("realtime")
 
 RECOGNIZE_PATH = "/v1/recognize"
+STATUS_PATH = "/v1/recognize/status"
 
 
 def render(request: Request, error: ApiError) -> JSONResponse:

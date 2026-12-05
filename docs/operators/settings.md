@@ -30,6 +30,23 @@ Read by every process and command except `models`.
 | `DB_ROLE_PREFIX` (added in 0.3.0) | `speech_` | Names of the process roles (`speech_api`, `speech_worker`, `speech_media`, `speech_realtime`, `speech_housekeeper`). Lower-case letters, digits and `_`. See [Database roles](../security/database-roles.md) |
 | `SPEECH_DB_PASSWORD_<ROLE>`, `SPEECH_DB_PASSWORD_<ROLE>_FILE` (added in 0.3.0) | unset | Read only by `specivo-speech roles grant`: the password it gives role `<ROLE>` (`API`, `WORKER`, `MEDIA`, `REALTIME`, `HOUSEKEEPER`) when it creates it, or with `--rotate` |
 
+### Connection pools
+
+Added in 0.3.0 (the values were fixed before). The API and the realtime worker each keep a pool:
+the size stays open, up to the overflow more open under load, and a request that finds no free
+connection within the wait answers `503 busy` with `Retry-After: 5`. Every process's size plus
+overflow counts against the server's `max_connections`. The batch daemon, the housekeeper and the
+commands keep a fixed pool of 2 + 4. A value out of range stops the process at start.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `API_DB_POOL_SIZE` | `10` | Connections the API process keeps open (1 to 200) |
+| `API_DB_POOL_MAX_OVERFLOW` | `20` | More connections it may open under load (0 to 400) |
+| `API_DB_POOL_TIMEOUT_SECS` | `10` | Seconds a request waits for a free connection (above 0, at most 120) |
+| `REALTIME_DB_POOL_SIZE` | `2` | The same for the realtime worker (key lookups and usage records) |
+| `REALTIME_DB_POOL_MAX_OVERFLOW` | `4` | |
+| `REALTIME_DB_POOL_TIMEOUT_SECS` | `3` | Must be shorter than `RECOGNIZE_DEADLINE_SECONDS` |
+
 ## API
 
 | Setting | Default | Meaning |
@@ -253,12 +270,14 @@ retention settings.
 | `RECOGNIZE_MAX_SECONDS` | `45` | Longest audio accepted (at most 60) |
 | `RECOGNIZE_WINDOW_SECONDS` | `22` | Audio longer than this (8 to 25) is cut at pauses and recognised window by window |
 | `RECOGNIZE_MAX_BYTES` | `2097152` | Largest request body |
-| `RECOGNIZE_MAX_WAITING` | `2` | Requests that may wait for each pinned model |
+| `RECOGNIZE_MAX_WAITING` | `2` | Requests that may wait for each pinned model (for all of them with `REALTIME_SHARED_GATE`). One tenant alone may fill the room; a request of another tenant then takes the place of the newest waiting request of the tenant holding at least two places more (the running request counts as one), and that request answers `503 busy`. The model passes to tenants in turn |
 | `RECOGNIZE_WAIT_SECONDS` | `2` | How long a request waits for the model |
 | `RECOGNIZE_DEADLINE_SECONDS` | `8` | Deadline for audio up to one window (504 `deadline_exceeded` after it) |
 | `RECOGNIZE_LONG_DEADLINE_SECONDS` | `20` | Deadline for longer audio |
 | `RECOGNIZE_SILENCE_DBFS` | `-55` | Level below which audio counts as silence |
 | `RECOGNIZE_KEEPWARM_SECS` | `60` | Seconds without a request before a short throw-away recognition keeps a pinned model resident (each model on its own). `0` turns it off |
+| `REALTIME_SHARED_GATE` | `false` | Added in 0.3.0. `true`: one gate for every pinned model, so one recognition runs at a time on the worker and `RECOGNIZE_MAX_WAITING` is one waiting room for all of them. For a CPU host where two models recognising at once both run slower and miss their deadline. Keep-warm runs only while nothing recognises or waits. `false`: a gate per model, as before |
+| `REALTIME_DB_POOL_*` | | See [Connection pools](#connection-pools) |
 
 ## Removed settings
 

@@ -26,9 +26,11 @@ from tests.conftest import TEST_API_KEY, Tenant, get_test_settings, store_key
 # (settings check, migrations) while pytest collects, before the test database is ready.
 # With ``app=app`` in the call below, requests still go to the app in-process, and the
 # lifespan starts on the first call, once the fixtures have prepared the database.
-# POST /v1/recognize is in the document but served by the realtime worker, not this app
-# (tests/test_realtime*.py check its answers).
-schema = schemathesis.openapi.from_dict(openapi.build()).exclude(path="/v1/recognize")
+# POST /v1/recognize and GET /v1/recognize/status are in the document but served by the
+# realtime worker, not this app (tests/test_realtime*.py check their answers).
+schema = (
+    schemathesis.openapi.from_dict(openapi.build()).exclude(path="/v1/recognize").exclude(path="/v1/recognize/status")
+)
 
 CHECKS = [
     not_a_server_error,

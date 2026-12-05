@@ -98,9 +98,15 @@ Audio quieter than the silence threshold answers at once with `no_speech: true` 
 
 One recognition runs at a time per pinned model; two pinned models recognise in parallel and
 share the worker's CPUs, so size the worker for all of them (CPUs, and memory: the catalogue's
-`memory_mb` of every pinned model together). The waiting room is shared by every tenant; there
-is no per-tenant share in this release, so one busy client can fill it (`503 busy` for the
-others).
+`memory_mb` of every pinned model together). With `REALTIME_SHARED_GATE=true` the operator makes
+it one recognition at a time on the worker, with one waiting room for every model.
+
+*Since 0.3.0* the waiting room is shared fairly between tenants. A tenant alone may fill it; when
+it is full, a request of another tenant takes the place of the newest waiting request of the
+tenant that holds at least two places more than the newcomer (its running request counts as one),
+and the displaced request answers `503 busy` with `Retry-After: 1`. The model then passes to the
+tenants in turn (the one served longest ago first), not in order of arrival. A client that sends
+requests back to back therefore gets `503 busy` more often than one that waits for its answers.
 Errors have the `/v1` body ([Errors](errors.md)):
 `{"error": {"code", "message", "retryable", "details", "fields"}, "request_id"}`.
 
@@ -126,6 +132,27 @@ Errors have the `/v1` body ([Errors](errors.md)):
 | `GET /readyz` | None | `{"status": "ready"}` once every pinned model is loaded and warmed up and the database answers; before that `503 not_ready` with `Retry-After` |
 
 *Added in 0.2.0.* Point load balancers and health checks at `/readyz`.
+
+`GET /v1/recognize/status` (*added in 0.3.0*) needs a key with the `operator` scope and shows the
+answering worker's own state:
+
+```json
+{
+  "ready": true,
+  "shared_gate": false,
+  "max_waiting": 2,
+  "models": [
+    {"id": "gigaam-v4-ctc", "ready": true, "waiting": 1, "busy": true, "idle_secs": 0.0, "load_error": null}
+  ],
+  "decode_slots": {"in_use": 0, "limit": 2},
+  "body_slots": {"in_use": 1, "limit": 16}
+}
+```
+
+`waiting` counts the model's own requests (also with a shared gate), `busy` is true while it
+recognises (a request or a keep-warm round), `idle_secs` is the time since its last recognition,
+and `load_error` says why loading failed. Behind a proxy with several realtime workers each call
+reaches one of them. `GET /v1/admin/status` on the API does not list realtime workers.
 
 ## Usage
 
