@@ -43,3 +43,13 @@ def test_a_preset_is_available_only_when_every_checked_worker_has_its_encoder() 
     unknown = conversions.availability([None])
     assert set(unknown.values()) == {conversions.Availability.UNKNOWN}  # nobody checked: jobs wait
     assert set(conversions.availability([]).values()) == {conversions.Availability.UNKNOWN}
+
+
+def test_each_preset_writes_with_the_encoder_the_check_looks_for() -> None:
+    from specivo_speech.media.convert import targets
+    from specivo_speech.media.probe import AudioStream
+
+    stream = AudioStream(index=0, codec="aac", sample_rate=44100, channels=2, duration_ms=1000)
+    for preset in conversions.Preset:
+        (target,) = targets(conversions.parse({"preset": str(preset)}), stream)
+        assert target.format.encoder == conversions.PRESET_ENCODERS[preset]

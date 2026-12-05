@@ -11,7 +11,9 @@ limits as the conversion.
 The duration counts decoded **samples**, not timestamps (since 0.3.0): ``asetpts=N/SR/TB``
 gives every frame the time of the samples before it, so ``out_time_us`` is the number
 of samples over the sample rate. A gap in the file's timestamps adds nothing; the
-usage record of a conversion is this duration.
+usage record of a conversion is this duration. It is used on the service's own outputs,
+whose sample rate is fixed (a rate change mid-stream restarts the count: see
+``media.convert.GAP_FILL``).
 """
 
 from __future__ import annotations
@@ -31,8 +33,7 @@ log = logging.getLogger("media.verify")
 _PROGRESS_BYTES = 1024 * 1024
 _OUT_TIME = b"out_time_us="
 # Each frame's time is the count of samples before it: the clock of the decoded audio,
-# whatever the container's timestamps say. Also the last filter of every conversion
-# (``media.convert``), so an output never carries a timestamp gap of its input.
+# whatever the container's timestamps say.
 SAMPLE_CLOCK = "asetpts=N/SR/TB"
 
 _TEMPLATE: tuple[Arg, ...] = (

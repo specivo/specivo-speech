@@ -9,14 +9,13 @@ checks every output before it is handed back:
 - **Format.** A probe of the output: one stream, audio, the preset's codec, sample
   rate and channel count.
 - **Decoded duration.** The output is decoded once (``media.verify``) and its samples
-  counted (not its timestamps; every output is written on the sample clock, so a gap in
-  the input's timestamps is closed); a file that does not decode fails. Its
+  counted (not its timestamps); a file that does not decode fails. Every output is
+  written with a gap in the input's timestamps filled with silence (``GAP_FILL``). Its
   container's duration and the decoded one must agree within the tolerance: a
   truncated file whose header still claims the whole length fails here.
 - **Expected duration.** For an audio-only input whose duration is exact, the
   output's decoded duration must match it (or the clip's length) within the
-  tolerance; a gap in such an input's timestamps is audio missing, like a
-  truncation. For a video file, or a duration that is only estimated, the output
+  tolerance. For a video file, or a duration that is only estimated, the output
   must hold at least half of what the header claims (the rule of the recognition
   copy), and a clip no more than its length. Never longer than the deployment's maximum
   (``duration_too_long``).
@@ -69,10 +68,18 @@ from specivo_speech.media.runner import (
     run_media_tool,
     take_output,
 )
-from specivo_speech.media.verify import SAMPLE_CLOCK, decoded_ms
+from specivo_speech.media.verify import decoded_ms
 
 log = logging.getLogger("media.convert")
 
+# The last filter of every conversion (since 0.3.0): a gap in the input's timestamps
+# becomes silence (and an overlap is trimmed), so every output's samples cover its
+# timeline: a WebM or M4A output never declares more than it holds, FLAC outputs keep the
+# input's timeline as the others do, and the decode check (which counts samples) agrees
+# with the output's declared length. Not ``asetpts=N/SR/TB``: ffmpeg rebuilds the filter
+# graph when the input's sample rate changes, which restarts its sample count and sends
+# the timestamps back (the muxer then drops or overwrites audio).
+GAP_FILL = "aresample=async=1"
 # Single-pass EBU R128 loudness normalisation for speech (``loudness: speech``).
 LOUDNORM = "loudnorm=I=-16:TP=-1.5:LRA=11"
 # The archive keeps the source's rate up to this; a source that states none gets 48 kHz.
@@ -219,15 +226,13 @@ def _secs(ms: int) -> str:
 
 
 def _filters(options: Options, target: Target) -> list[str]:
-    """The filter chain; it always ends on the sample clock (``verify.SAMPLE_CLOCK``), so
-    the output's timeline is its samples: a gap in the input's timestamps is closed
-    rather than carried into a WebM or M4A output (FLAC never kept one)."""
+    """The filter chain; it always ends with ``GAP_FILL``."""
     chain: list[str] = []
     if target.channel is not None:
         chain.append(f"pan=mono|c0=c{int(target.channel)}")
     if options.loudness == Loudness.SPEECH:
         chain.append(LOUDNORM)
-    chain.append(SAMPLE_CLOCK)
+    chain.append(GAP_FILL)
     return ["-af", ",".join(chain)]
 
 

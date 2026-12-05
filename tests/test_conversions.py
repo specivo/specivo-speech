@@ -643,9 +643,8 @@ async def test_the_operator_sees_each_workers_encoders(client: AsyncClient, test
 # -- usage from samples (added in 0.3.0) ------------------------------------------------------------
 
 
-async def test_usage_counts_the_decoded_samples_not_a_gap_in_the_timestamps(
-    client: AsyncClient, test_settings, tmp_path: Path
-) -> None:
+async def test_usage_is_the_audio_the_output_holds(client: AsyncClient, test_settings, tmp_path: Path) -> None:
+    """Counted in samples: a gap in the input is in the output as silence, so it counts."""
     store = helpers.store_of(test_settings)
     gapped = media_samples.gapped(tmp_path / "g.ts", secs=3, gap_secs=2, fmt="mpegts")  # a five-second timeline
     source = await upload(client, gapped.read_bytes(), part_name="g.ts")
@@ -654,4 +653,5 @@ async def test_usage_counts_the_decoded_samples_not_a_gap_in_the_timestamps(
     done = await _job(client, resp.json()["id"])
     assert done["status"] == "succeeded", done["error"]
     (used,) = [r for r in _rows(usage_records) if r["kind"] == "conversion"]
-    assert abs(used["audio_ms"] - 3000) < 250
+    assert used["audio_ms"] == done["result"]["outputs"][0]["duration_ms"]
+    assert abs(used["audio_ms"] - 5000) < 250

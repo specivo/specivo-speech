@@ -149,14 +149,14 @@ def test_the_command_is_built_from_fixed_strings_and_numbers_only() -> None:
     assert args[args.index("-ss") + 1] == "1.500" and args.index("-ss") < args.index("-i")
     assert args[args.index("-t") + 1] == "2.500"
     assert args[args.index("-map") + 1] == "0:a:1"
-    assert args[args.index("-af") + 1] == "pan=mono|c0=c1," + media_convert.LOUDNORM + ",asetpts=N/SR/TB"
+    assert args[args.index("-af") + 1] == "pan=mono|c0=c1," + media_convert.LOUDNORM + ",aresample=async=1"
     assert args[-1] is OUTPUT and INPUT in args
     for flag in ("-vn", "-sn", "-dn", "-map_metadata", "-map_chapters"):
         assert flag in args
     plain = template(
         conversions.parse({"preset": "archive"}), targets(conversions.parse({"preset": "archive"}), STEREO)[0], 10.0, 1
     )
-    assert plain[plain.index("-af") + 1] == "asetpts=N/SR/TB"  # the sample clock only
+    assert plain[plain.index("-af") + 1] == "aresample=async=1"  # the gap fill only
     assert "-ss" not in plain and plain[plain.index("-t") + 1] == "11.000"
 
 
@@ -470,28 +470,26 @@ def test_the_decode_check_counts_samples_not_timestamps(work: Path) -> None:
     assert abs(decoded_ms(gapped, POLICY, 10.0) - 3000) <= 25
 
 
+@pytest.mark.parametrize("fmt", ["matroska", "mpegts"])
 @pytest.mark.parametrize("preset", ["playback", "playback-aac", "archive"])
-def test_a_gap_in_the_input_is_closed_and_not_counted(work: Path, preset: str) -> None:
-    """Before 0.3.0 the decoded duration came from timestamps: a two-second gap made a
-    three-second recording count five, and a WebM or M4A output kept the gap. MPEG-TS:
-    its duration is an estimate, so only the output's own checks apply."""
-    source = _input(work, media_samples.gapped(work.parent / "g.ts", secs=3, gap_secs=2, fmt="mpegts"))
+def test_a_gap_in_the_input_becomes_silence_the_output_holds(work: Path, preset: str, fmt: str) -> None:
+    """Three seconds of audio over a five-second timeline: every output holds the five
+    seconds (the gap as silence) and declares what it holds. Before 0.3.0 a WebM or M4A
+    output kept the gap (declared five, held three) and the FLAC presets refused the file."""
+    made = media_samples.gapped(work.parent / f"g.{fmt}", secs=3, gap_secs=2, fmt=fmt)
+    done = convert(_input(work, made), work, conversions.parse({"preset": preset}), POLICY)
+    (out,) = done.outputs
+    assert abs((out.info.duration_ms or 0) - 5000) < 250
+    assert abs(float(_probe(out.path)["format"]["duration"]) * 1000 - (out.info.duration_ms or 0)) < 250
+
+
+@pytest.mark.parametrize("preset", ["playback", "playback-aac", "archive"])
+def test_a_sample_rate_change_keeps_every_sample(work: Path, preset: str) -> None:
+    """ffmpeg rebuilds its filters at the change; the output still holds all five seconds."""
+    source = _input(work, media_samples.rate_change(work.parent / "r.mp3"))
     done = convert(source, work, conversions.parse({"preset": preset}), POLICY)
     (out,) = done.outputs
-    assert abs((out.info.duration_ms or 0) - 3000) < 250
-    assert abs(float(_probe(out.path)["format"]["duration"]) * 1000 - 3000) < 250  # no gap in the output
-
-
-@pytest.mark.parametrize("preset", ["playback", "recognition"])
-def test_a_gap_in_an_input_of_exact_length_fails_its_length_check(work: Path, preset: str) -> None:
-    """An audio-only input whose header states an exact length must give that much audio:
-    a gap is audio missing, like a truncation (the FLAC presets refused it before 0.3.0;
-    the playback presets passed it by counting the gap)."""
-    source = _input(work, media_samples.gapped(work.parent / "g.mka", secs=3, gap_secs=2))
-    with pytest.raises(MediaRefused) as caught:
-        convert(source, work, conversions.parse({"preset": preset}), POLICY)
-    assert caught.value.code == "media_check_failed"
-    assert _left(work) == ["input"]
+    assert abs((out.info.duration_ms or 0) - 5000) < 250
 
 
 # -- preset availability ------------------------------------------------------------------------------

@@ -313,7 +313,7 @@ class Claimant:
             job = self.take(conn, lane, head.id)
             if job is not None:
                 return job
-            head = _best_head(conn, lane, self.policy)
+            head = self.head(conn, lane)  # taken meanwhile: read again, tenant turns included
         return self.strict(conn, lane)
 
 
