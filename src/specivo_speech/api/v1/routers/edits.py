@@ -47,6 +47,7 @@ REQUEST_BODY = {
                 "file_failed",
             ),
             422: ("invalid_params", "invalid_ranges", "priority_not_allowed", "preset_unavailable"),
+            503: ("busy",),
         },
         create_body=REQUEST_BODY,
         extra_responses={

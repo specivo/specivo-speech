@@ -85,7 +85,10 @@ file:
 - The transcript must be of this file: its `source.timeline.file_id` is the edit's `file_id`.
   Another file's transcript, an unknown or deleted transcript, or a segment id the transcript
   does not have is refused with `422 invalid_params` naming the operation. A transcript larger
-  than `TRANSCRIPT_RENDER_MAX_MB` gets `413 too_large`.
+  than `TRANSCRIPT_RENDER_MAX_MB` gets `413 too_large`; reading it takes one of the tenant's
+  render slots, like a transcript view (`503 busy` beyond them). The `batch` scope is enough:
+  the service reads only the segments' times, never their text, and only your tenant's
+  transcripts.
 - The ranges are taken when you submit the edit: the job stores them in
   `request.edit.operations` (after the ranges you gave) and the segment operations in
   `request.edit.segments`. Deleting the transcript afterwards changes nothing.

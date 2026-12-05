@@ -640,10 +640,24 @@ class TestComposedMaps:
             False,
         )
 
-    def test_an_output_a_little_longer_than_the_next_source_maps_to_its_end(self) -> None:
+    def test_an_output_a_few_ms_longer_than_the_next_source_stays_audio(self) -> None:
+        """Encoder drift: the first step's output is 10 ms longer than the second measured it."""
         first = [{"kind": "keep", "src_start_ms": 0, "src_end_ms": 1010, "out_start_ms": 0, "out_end_ms": 1010}]
         second = timemap.spans_for_ranges(1000, [("cut", 200, 300)])
         both = timemap.compose(first, second)
-        assert both[-1] == {"kind": "cut", "src_start_ms": 1000, "src_end_ms": 1010, "out_start_ms": 900,
+        assert both[-1] == {"kind": "keep", "src_start_ms": 300, "src_end_ms": 1010, "out_start_ms": 200,
+                            "out_end_ms": 910}  # fmt: skip
+        assert timemap.map_time(both, 1005) == 905
+        silenced = timemap.spans_for_ranges(1000, [("silence", 200, 300)])
+        whole = timemap.composed([
+            {**make_map(1010, []), "output_duration_ms": 1010},
+            {**make_map(1000, [("silence", 200, 300)]), "spans": silenced},
+        ])  # fmt: skip
+        assert whole["identity"] is True and whole["spans"][-1]["kind"] == "keep"
+
+    def test_an_output_far_longer_than_the_next_source_is_cut_at_its_end(self) -> None:
+        first = [{"kind": "keep", "src_start_ms": 0, "src_end_ms": 1200, "out_start_ms": 0, "out_end_ms": 1200}]
+        second = timemap.spans_for_ranges(1000, [("cut", 200, 300)])
+        both = timemap.compose(first, second)
+        assert both[-1] == {"kind": "cut", "src_start_ms": 1000, "src_end_ms": 1200, "out_start_ms": 900,
                             "out_end_ms": 900}  # fmt: skip
-        assert timemap.map_time(both, 1005) == 900

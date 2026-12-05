@@ -13,7 +13,9 @@ Every problem is a 422 ``invalid_params`` naming the operation: an unknown or de
 transcript, one on another file's timeline, a segment id it does not have, more than
 ``core.edits.MAX_OPERATIONS`` ranges in all; ranges that overlap ranges of another action
 are ``invalid_ranges``. A transcript too large to read for a view
-(``TRANSCRIPT_RENDER_MAX_MB``) is 413 ``too_large``.
+(``TRANSCRIPT_RENDER_MAX_MB``) is 413 ``too_large``; reading one takes a render slot of the
+tenant (``TRANSCRIPT_RENDERS_PER_TENANT``, 503 ``busy`` beyond them). An unknown file is 404
+before any transcript is read.
 """
 
 from __future__ import annotations
@@ -26,14 +28,15 @@ from typing import Any
 from sqlalchemy import Connection
 
 from specivo_speech.api.blobs import blob_io
-from specivo_speech.api.v1.errors import ApiError, ErrorCode, invalid_params
+from specivo_speech.api.v1.errors import ApiError, invalid_params, not_found
 from specivo_speech.api.v1.services.conversions import field_error
+from specivo_speech.api.v1.services.transcripts import RENDERS, check_size
 from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
 from specivo_speech.core import edits
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
-from specivo_speech.store.repos import transcripts
+from specivo_speech.store.repos import files, transcripts
 from specivo_speech.store.rows import TranscriptRow
 from specivo_speech.transcript import storage
 
@@ -82,11 +85,12 @@ async def _load(source: Source, ref: edits.SegmentRef, row: TranscriptRow | None
         raise _refused(ref, "No such transcript.")
     if row.deleted_at is not None:
         raise _refused(ref, "The transcript was deleted.")
-    limit = source.settings.transcript_render_max_mb * 1024 * 1024
-    if row.json_bytes > limit:
-        raise ApiError(413, ErrorCode.TOO_LARGE, "The transcript is too large to take segments from.")
+    settings = source.settings
+    check_size(row, settings)
     try:
-        times = await blob_io(_times, source.store.for_tenant(source.tenant), row.blob_key)
+        # Parsing a stored transcript takes a render slot, as a view or an export does.
+        async with RENDERS.slot(source.tenant, settings.transcript_renders_per_tenant, settings.render_slots()):
+            times = await blob_io(_times, source.store.for_tenant(source.tenant), row.blob_key)
     except BlobNotFound:
         raise _refused(ref, "The transcript was deleted.") from None
     if times.file_id != str(file_id):
@@ -101,6 +105,8 @@ async def resolve(source: Source, file_id: uuid.UUID, options: edits.EditOptions
     if not options.segments:
         return options
     async with abegin(source.tenant) as conn:
+        if await conn.run_sync(files.get, source.tenant, file_id) is None:
+            raise not_found("file")  # before any transcript is read
         rows = await conn.run_sync(_rows, source.tenant, options.segments)
     loaded: dict[str, _Times] = {}
     resolved: list[tuple[edits.SegmentRef, int, edits.Range]] = []
@@ -111,5 +117,7 @@ async def resolve(source: Source, file_id: uuid.UUID, options: edits.EditOptions
         missing = [i for i in ref.segment_ids if i not in times]
         if missing:
             raise _refused(ref, f"The transcript has no segment {missing[0]}.", "segment_ids")
-        resolved += [(ref, i, edits.Range(*times[i], ref.action, ref.index)) for i in ref.segment_ids]
+        resolved += [
+            (ref, i, edits.Range(*times[i], ref.action, ref.index, from_segments=True)) for i in ref.segment_ids
+        ]
     return edits.with_ranges(options, resolved)  # ``InvalidEdit`` / ``InvalidRanges``: the caller's 422

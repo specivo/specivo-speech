@@ -2572,7 +2572,7 @@
             }
           },
           "503": {
-            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`. Codes: `busy`.",
             "content": {
               "application/json": {
                 "schema": {

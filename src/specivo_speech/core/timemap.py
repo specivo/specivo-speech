@@ -245,6 +245,10 @@ def is_linear(kind: str) -> bool:
 
 # -- composing maps ----------------------------------------------------------------------
 
+# How much longer one step's output may be than the next step's measured source and still
+# be its audio (encoders add or drop a few milliseconds at the end).
+DRIFT_MS = 50
+
 
 def _merged(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Neighbouring spans of one kind that continue each other, as one span."""
@@ -286,9 +290,24 @@ def _through(span: dict[str, Any], second: Sequence[dict[str, Any]]) -> list[dic
         parts.append(_span(kind, src, (start + offset, end + offset)))
     end_of_second = second[-1]["src_end_ms"]
     if y1 > end_of_second:
-        last = second[-1]["out_end_ms"]
-        parts.append(_span(SpanKind.CUT, (src0 + max(y0, end_of_second) - y0, span["src_end_ms"]), (last, last)))
+        parts.append(_past_the_end(span, second[-1], max(y0, end_of_second)))
     return parts
+
+
+def _past_the_end(span: dict[str, Any], last: dict[str, Any], start: int) -> dict[str, Any]:
+    """The part of ``span`` whose output lies past the end of the next map's source:
+    within ``DRIFT_MS`` (an encoder's few milliseconds) it continues the next map's last
+    span when that one is linear; beyond, or after a cut, it is cut at the end."""
+    src = (span["src_start_ms"] + start - span["out_start_ms"], span["src_end_ms"])
+    end = last["out_end_ms"]
+    if (
+        span["out_end_ms"] - start <= DRIFT_MS
+        and last["kind"] != SpanKind.CUT
+        and last["out_end_ms"] > last["out_start_ms"]
+    ):
+        kind = span["kind"] if last["kind"] == SpanKind.KEEP else last["kind"]
+        return _span(kind, src, (end, end + src[1] - src[0]))
+    return _span(SpanKind.CUT, src, (end, end))
 
 
 def compose(first: Sequence[dict[str, Any]], second: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:

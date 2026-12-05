@@ -666,9 +666,53 @@ async def test_segment_operations_that_cannot_be_resolved_are_refused(
     assert found["code"] == "invalid_ranges"
     # The later range is named; the message names the segment range it overlaps.
     assert [(f["field"], f["message"]) for f in found["fields"]] == [
-        ("operations[0]", "Overlaps operations[1].segment_ids (segment 0) (silence).")
+        ("operations[0]", "Overlaps operations[1].segment_ids (silence).")
     ]
     assert (await client.delete(f"/v1/transcripts/{transcript_id}", headers=auth_headers())).status_code == 204
     assert await refused({"transcript_id": transcript_id, "segment_ids": [0]}) == [
         ("body", "operations[0].transcript_id", "invalid_value")
     ]
+
+
+async def test_segment_operations_of_another_tenant_or_file_and_their_limits(
+    client: AsyncClient, test_settings, tmp_path: Path
+) -> None:
+    source = await _tone(client, tmp_path)
+    transcript_id = await _transcript(client, test_settings, source["id"], (500, 1200))
+    theirs = await upload(client, media_samples.tone(tmp_path / "x.wav").read_bytes(), headers=other_headers())
+    # Another tenant's edit naming this tenant's transcript: as unknown.
+    resp = await _edit(
+        client, theirs["id"], {"transcript_id": transcript_id, "segment_ids": [0]}, headers=other_headers()
+    )
+    assert field_codes(resp) == [("body", "operations[0].transcript_id", "invalid_value")]
+    # An unknown file is 404 before any transcript is read.
+    missing = await _edit(client, str(uuid.uuid4()), {"transcript_id": transcript_id, "segment_ids": [0]})
+    assert missing.status_code == 404
+    # 1000 ranges at most once the segments are resolved: 999 ranges and two segments are 1001.
+    two = await _transcript(client, test_settings, source["id"], (500, 600), (700, 800))
+    many = [{"start_ms": 2000 + i, "end_ms": 2001 + i} for i in range(999)]
+    over = await _edit(client, source["id"], *many, {"transcript_id": two, "segment_ids": [0, 1]})
+    assert field_codes(over) == [("body", "operations", "invalid_value")]
+    fits = await _edit(client, source["id"], *many, {"transcript_id": two, "segment_ids": [1]})
+    assert fits.status_code == 202, fits.text
+
+
+async def test_a_segment_edit_is_idempotent_on_what_it_names(
+    client: AsyncClient, test_settings, tmp_path: Path
+) -> None:
+    source = await _tone(client, tmp_path)
+    transcript_id = await _transcript(client, test_settings, source["id"], (500, 1200), (2000, 2400))
+    headers = {**auth_headers(), "Idempotency-Key": "segments-1"}
+    first = await _edit(client, source["id"], {"transcript_id": transcript_id, "segment_ids": [0]}, headers=headers)
+    again = await _edit(client, source["id"], {"transcript_id": transcript_id, "segment_ids": [0]}, headers=headers)
+    assert first.status_code == 202 and again.json()["id"] == first.json()["id"]
+    other = await _edit(client, source["id"], {"transcript_id": transcript_id, "segment_ids": [1]}, headers=headers)
+    assert error(other, 409)["code"] == "idempotency_key_reused"
+
+
+async def test_a_cancelled_edit_has_no_time_map(client: AsyncClient, tmp_path: Path) -> None:
+    source = await _tone(client, tmp_path)
+    resp = await _edit(client, source["id"], {"start_ms": 0, "end_ms": 500})
+    job_id = resp.json()["id"]
+    assert (await client.post(f"/v1/jobs/{job_id}/cancel", headers=auth_headers())).status_code in (200, 202)
+    assert error(await client.get(f"/v1/edits/{job_id}/time-map", headers=auth_headers()), 404)["code"] == "not_found"

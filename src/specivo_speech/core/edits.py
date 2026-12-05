@@ -92,6 +92,7 @@ class Range:
     action: Action = Action.SILENCE
     # The request's operation it came from, for messages (not compared, not stored).
     operation: int | None = field(default=None, compare=False)
+    from_segments: bool = field(default=False, compare=False)  # an operation by transcript segment
 
     def to_json(self) -> dict[str, Any]:
         return {"action": str(self.action), "start_ms": self.start_ms, "end_ms": self.end_ms}
@@ -318,13 +319,13 @@ def parse(given: Mapping[str, Any]) -> EditOptions:
 def with_ranges(options: EditOptions, resolved: Sequence[tuple[SegmentRef, int, Range]]) -> EditOptions:
     """``options`` with the ranges of its segment operations added (``resolved``: the
     operation, the segment id, its range): ``InvalidEdit`` past ``MAX_OPERATIONS`` ranges
-    in all, ``InvalidRanges`` when ranges of different actions overlap (named by
-    operation, and segment)."""
+    in all, ``InvalidRanges`` when ranges of different actions overlap (a segment's range
+    named ``operations[i].segment_ids``)."""
     ranges = (*options.ranges, *(r for _, _, r in resolved))
     if len(ranges) > MAX_OPERATIONS:
         raise InvalidEdit([("operations", f"At most {MAX_OPERATIONS} ranges, segments included.")])
     names = [r.name or f"operations[{i}]" for i, r in enumerate(options.ranges)]
-    names += [f"operations[{ref.index}].segment_ids (segment {segment})" for ref, segment, _ in resolved]
+    names += [f"operations[{ref.index}].segment_ids" for ref, _, _ in resolved]
     conflicts = conflicting(ranges, names)
     if conflicts:
         raise InvalidRanges(conflicts)
@@ -355,7 +356,10 @@ def conflicting(ranges: Sequence[Range], names: Sequence[str] | None = None) -> 
 def out_of_bounds(ranges: Sequence[Range], duration_ms: int) -> Problems:
     """Ranges that start at or after the end of a recording ``duration_ms`` long."""
     return [
-        (f"{r.name or f'operations[{i}]'}.start_ms", f"The recording is {duration_ms} ms long; start before its end.")
+        (
+            f"{r.name or f'operations[{i}]'}.{'segment_ids' if r.from_segments else 'start_ms'}",
+            f"The recording is {duration_ms} ms long; start before its end.",
+        )
         for i, r in enumerate(ranges)
         if r.start_ms >= duration_ms
     ]
