@@ -100,7 +100,8 @@ def _passwords(args: argparse.Namespace, missing: set[str], prefix: str) -> tupl
     return chosen, printed
 
 
-def _grant(conn: Any, args: argparse.Namespace, prefix: str) -> int:
+def _grant(conn: Any, args: argparse.Namespace, prefix: str, shown: list[str]) -> int:
+    """Grant; the random passwords go to ``shown``, printed once the transaction commits."""
     role_matrix = _matrix()
     from specivo_speech.store.repos import audit
 
@@ -126,8 +127,7 @@ def _grant(conn: Any, args: argparse.Namespace, prefix: str) -> int:
         print(f"missing {name} (create it with --create)", file=sys.stderr)
     if not report.database_restricted and report.granted:
         print("note: not the database's owner: PUBLIC keeps CONNECT and TEMPORARY (see `roles sql`)", file=sys.stderr)
-    for role in printed:
-        print(f"{names[role]} password (shown once): {passwords[role]}")
+    shown += [f"{names[role]} password (shown once): {passwords[role]}" for role in printed]
     return 0
 
 
@@ -161,10 +161,14 @@ def main(argv: list[str] | None = None) -> int:
         load_database_settings().require_database_password()
         from specivo_speech.store.engine import begin
 
+        shown: list[str] = []
         with begin() as conn:
             if args.cmd == "list":
                 return _list(conn, prefix)
-            return _grant(conn, args, prefix)
+            code = _grant(conn, args, prefix, shown)
+        for line in shown:
+            print(line)
+        return code
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -131,6 +131,16 @@ def test_a_tenant_created_with_its_first_key_is_audited(db: Engine) -> None:
     assert _actions() == ["tenant.created", "key.created"]
 
 
+@pytest.mark.parametrize("value", ["2026-12-01T00:00:00", "yesterday"])
+def test_the_audit_command_wants_a_time_with_its_offset(value: str, capsys) -> None:
+    from specivo_speech.cli.audit import main
+
+    with pytest.raises(SystemExit) as stop:
+        main(["list", "--since", value])
+    assert stop.value.code == 2
+    assert "--since" in capsys.readouterr().err
+
+
 def test_the_audit_command_lists_rows_and_sets_the_retention(db: Engine, capsys) -> None:
     from specivo_speech.cli.audit import main
 
@@ -225,6 +235,39 @@ async def test_only_the_operator_reads_the_log_and_every_read_is_recorded(client
     older = await client.get(URL, params={"limit": 1, "cursor": newest["next_cursor"]}, headers=operator_headers())
     assert older.json()["data"][0]["id"] < newest["data"][0]["id"]
     assert v1.error(await client.get(URL, params={"action": "DROP TABLE"}, headers=operator_headers()), 422)
+
+
+async def test_a_naive_time_filter_is_refused(client: AsyncClient) -> None:
+    for name in ("since", "until"):
+        resp = await client.get(URL, params={name: "2026-12-01T00:00:00"}, headers=operator_headers())
+        assert v1.error(resp, 422), resp.text
+    aware = await client.get(URL, params={"since": "2026-12-01T00:00:00+07:00"}, headers=operator_headers())
+    assert aware.status_code == 200, aware.text
+
+
+async def test_an_audit_row_rolls_back_with_its_action(client: AsyncClient, monkeypatch) -> None:
+    """The row is written in the action's transaction: a failure after it leaves neither."""
+    import types
+
+    from specivo_speech.api.v1.services import audit_trail
+    from specivo_speech.api.v1.services import webhooks as service
+
+    def record_then_fail(*args: Any, **kwargs: Any) -> None:
+        audit_trail.record(*args, **kwargs)
+        raise RuntimeError("after the audit row")
+
+    monkeypatch.setattr(service, "audit_trail", types.SimpleNamespace(record=record_then_fail))
+    try:
+        resp = await client.post(
+            "/v1/webhook-endpoints", json={"url": RECEIVER, "events": ["job.succeeded"]}, headers=auth_headers()
+        )
+    except RuntimeError:
+        pass
+    else:
+        assert resp.status_code == 500
+    assert audit_rows() == []
+    with guard.unguarded(), begin() as conn:
+        assert conn.execute(text("SELECT count(*) FROM webhook_endpoints")).scalar_one() == 0
 
 
 async def test_throttled_key_lookups_are_audited_within_bounds(client: AsyncClient, test_settings, monkeypatch) -> None:

@@ -497,8 +497,9 @@ SELF_TEST = "--self-test"
 
 
 def self_test() -> int:
-    """Set up the sandbox of ``MEDIA_SANDBOX=required`` with no grants (Landlock and
-    seccomp), then try what the filter must refuse: print one JSON line and exit 0 when
+    """Set up the sandbox with no grants (Landlock where the kernel has it, whatever its
+    ABI: the Landlock check is separate; the seccomp filter always), then try what the
+    filter must refuse: print one JSON line and exit 0 when
     every refusal held, 1 when one did not, ``SETUP_FAILED`` when the setup failed. The
     start-up check (``media.sandbox.check``) and ``specivo-speech doctor`` run it in a
     child process, so the caller itself is never restricted."""
@@ -507,7 +508,8 @@ def self_test() -> int:
     result: dict[str, object] = {"landlock_abi": 0, "seccomp_arch": seccomp_arch()}
     libc = _libc()
     try:
-        _linux_setup({"ppid": os.getppid(), "sandbox": "required", "limits": {}, "exec_dirs": [], "grants": []})
+        _linux_setup({"ppid": os.getppid(), "sandbox": "best_effort", "limits": {}, "exec_dirs": [], "grants": []})
+        _apply_seccomp(libc, "required")  # again, strictly: the filter is what is tested
     except Exception as exc:
         result["error"] = str(exc)
         print(json.dumps(result), flush=True)

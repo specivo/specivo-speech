@@ -22,6 +22,17 @@ from datetime import datetime
 from typing import Any
 
 
+def _aware(value: str) -> datetime:
+    """An ISO time with its UTC offset (``Z`` or ``+07:00``)."""
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not an ISO time: {value!r}") from exc
+    if moment.tzinfo is None:
+        raise argparse.ArgumentTypeError(f"{value!r} has no UTC offset: add Z or +HH:MM")
+    return moment
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="specivo-speech audit", description="The audit log (run as the schema owner). Settings: POSTGRES_*."
@@ -30,8 +41,8 @@ def parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list", help="rows, newest first")
     p.add_argument("--tenant", type=uuid.UUID, help="a tenant's id")
     p.add_argument("--action", help="e.g. key.created")
-    p.add_argument("--since", type=datetime.fromisoformat, help="ISO time, e.g. 2026-12-01T00:00:00+00:00")
-    p.add_argument("--until", type=datetime.fromisoformat, help="ISO time")
+    p.add_argument("--since", type=_aware, help="ISO time, e.g. 2026-12-01T00:00:00+00:00")
+    p.add_argument("--until", type=_aware, help="ISO time")
     p.add_argument("--limit", type=int, default=50, help="at most this many rows (default 50, at most 1000)")
     p.add_argument("--json", action="store_true", help="one JSON object per line")
     p = sub.add_parser("retention", help="show or set how many days rows are kept")
@@ -69,6 +80,9 @@ def _retention(conn: Any, days: int | None) -> int:
 
     if days is None:
         current = audit.retention_days(conn)
+        if current is None:
+            print("error: the audit settings row is missing: run `specivo-speech migrate`", file=sys.stderr)
+            return 1
         print("audit rows kept for ever" if current == 0 else f"audit rows kept {current} days")
         return 0
     try:
@@ -76,6 +90,9 @@ def _retention(conn: Any, days: int | None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except LookupError as exc:
+        print(f"error: {exc.args[0]}", file=sys.stderr)
+        return 1
     audit.record(conn, audit.AuditEntry(audit.Action.AUDIT_RETENTION_CHANGED, "cli", details={"retention_days": days}))
     print("audit rows kept for ever" if days == 0 else f"audit rows kept {days} days")
     return 0

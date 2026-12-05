@@ -1,7 +1,10 @@
 # The audit log
 
 Added in 0.3.0. One row per change an operator, a key or the service itself made, written in the
-same transaction as the change: a change and its row commit together or not at all.
+same transaction as the change: a change and its row commit together or not at all. Four actions
+are written after the fact instead, in a transaction of their own: `schema.migrated` (once the
+migration committed), `retention.run` (a summary of one run), and `auth.throttled` and
+`auth.throttle_suppressed` (no change at all).
 
 ## What a row holds
 
@@ -31,7 +34,7 @@ tenant and key names (a purge scrubs a tenant's name; its audit rows must not ke
 | `tenant.created`, `tenant.suspended`, `tenant.activated` | `specivo-speech tenants` | `default_language` |
 | `tenant.settings_changed` | `tenants set` | `quotas`, `retention` (names and values) |
 | `tenant.purge_requested` | `tenants purge` | |
-| `tenant.purged` | housekeeper | `receipt_id`, `counts`, `blobs` |
+| `tenant.purged` | housekeeper | `receipt_id`, `counts`, `blobs`; a second row when a later sweep removed what the first left behind |
 | `key.created`, `key.revoked`, `key.limit_changed` | `specivo-speech keys` | `prefix`, `scopes`, `operator`, `expires_in_days`, `requests_per_minute` |
 | `webhook_endpoint.created`, `.updated`, `.deleted`, `.secret_rotated` | API | `events`, `fields` changed, `enabled` |
 | `webhook_endpoint.auto_disabled` | housekeeper | `failing_days` |

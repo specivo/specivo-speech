@@ -5712,10 +5712,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Entries recorded at or after this time.",
+              "description": "Entries recorded at or after this time (with a UTC offset).",
               "title": "Since"
             },
-            "description": "Entries recorded at or after this time."
+            "description": "Entries recorded at or after this time (with a UTC offset)."
           },
           {
             "name": "until",
@@ -5731,10 +5731,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Entries recorded before this time.",
+              "description": "Entries recorded before this time (with a UTC offset).",
               "title": "Until"
             },
-            "description": "Entries recorded before this time."
+            "description": "Entries recorded before this time (with a UTC offset)."
           },
           {
             "$ref": "#/components/parameters/XRequestId"

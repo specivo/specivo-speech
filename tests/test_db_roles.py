@@ -102,6 +102,16 @@ def test_a_process_role_starts_with_a_current_schema(granted: dict[str, str]) ->
         eng.dispose()
 
 
+def test_a_process_role_migrating_on_start_leaves_the_grants_to_the_owner(granted: dict[str, str]) -> None:
+    """MIGRATE_ON_START with a data role: at head nothing to do, and no REVOKE it may not run."""
+    eng = _engine_as(granted["api"])
+    try:
+        migrate.prepare_schema(True, eng)
+        assert migrate.refresh_grants(eng) == []
+    finally:
+        eng.dispose()
+
+
 # What each role may not do, and PostgreSQL refuses.
 FORBIDDEN = {
     "media": [
@@ -300,7 +310,9 @@ def test_a_membership_or_attribute_beyond_the_matrix_fails_the_check(granted: di
         eng = _engine_as(media)
         try:
             with guard.unguarded(), eng.connect() as conn:
-                result = checks.role(conn, "media", checks.who(conn), PREFIX)
+                me = checks.who(conn)
+                assert me is not None
+                result = checks.role(conn, "media", me, PREFIX)
         finally:
             eng.dispose()
         assert result.status == Status.FAIL and owner in result.detail

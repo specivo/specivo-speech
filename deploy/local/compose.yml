@@ -49,6 +49,7 @@
 # to change them (the migrate service gives a role its password when it creates it, or
 # with `roles grant --rotate`).
 x-db-env: &db-env
+  DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
   # The development database password is accepted only here.
   ENVIRONMENT: development
   POSTGRES_DB: ${POSTGRES_DB:-transcribe}
@@ -106,7 +107,7 @@ services:
     command: ["specivo-speech", "api"]
     environment:
       <<: *db-env
-      POSTGRES_USER: speech_api
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}api
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
       ROUTING_RULES: ${ROUTING_RULES:-}
@@ -133,7 +134,7 @@ services:
     command: ["specivo-speech", "realtime"]
     environment:
       <<: *db-env
-      POSTGRES_USER: speech_realtime
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}realtime
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
       REALTIME_PORT: "8000"
       MODELS_READ_ONLY: "true"
@@ -172,7 +173,7 @@ services:
     stop_grace_period: 50s
     environment:
       <<: *db-env
-      POSTGRES_USER: speech_worker
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
       DEVICE: cpu
       COMPUTE_TYPE: int8
@@ -217,7 +218,7 @@ services:
     stop_grace_period: 30s
     environment:
       <<: *db-env
-      POSTGRES_USER: speech_housekeeper
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
     read_only: true
     tmpfs:
@@ -251,7 +252,7 @@ services:
     stop_grace_period: 50s
     environment:
       <<: *db-env
-      POSTGRES_USER: speech_media
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}media
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch

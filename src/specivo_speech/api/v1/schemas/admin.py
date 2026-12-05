@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 
 from specivo_speech.api.v1.schemas.common import ListQuery, Page, ResponseModel, open_string
 
@@ -181,5 +181,9 @@ class AuditLogQuery(ListQuery):
 
     tenant_id: uuid.UUID | None = None
     action: str | None = Field(default=None, max_length=64, pattern=r"^[a-z][a-z_]*\.[a-z][a-z_]*$")
-    since: datetime | None = Field(default=None, description="Entries recorded at or after this time.")
-    until: datetime | None = Field(default=None, description="Entries recorded before this time.")
+    since: AwareDatetime | None = Field(
+        default=None, description="Entries recorded at or after this time (with a UTC offset)."
+    )
+    until: AwareDatetime | None = Field(
+        default=None, description="Entries recorded before this time (with a UTC offset)."
+    )

@@ -104,20 +104,32 @@ def media_checks(process: str, s: Any) -> list[Result]:
 
 
 def database_checks(process: str, s: Any) -> list[Result]:
+    from sqlalchemy.exc import OperationalError
+
+    from specivo_speech.doctor import database
+
+    try:
+        return _database_checks(process, s)
+    except OperationalError as exc:
+        return [database.unreachable(exc)]
+    except Exception as exc:  # a check that broke: report it, run the other groups
+        return [database.broken(exc)]
+
+
+def _database_checks(process: str, s: Any) -> list[Result]:
     from specivo_speech.core.settings_security import RoleSettings
     from specivo_speech.doctor import config, database
     from specivo_speech.store import migrate
     from specivo_speech.store.engine import begin
 
-    try:
-        with begin() as conn:
-            if conn.dialect.name != "postgresql":
-                return [database.not_postgresql()]
-            me = database.who(conn)
-            role = database.role(conn, process, me, RoleSettings().db_role_prefix)
-        current = migrate.current_revision()
-    except Exception as exc:
-        return [database.unreachable(exc)]
+    with begin() as conn:
+        if conn.dialect.name != "postgresql":
+            return [database.not_postgresql()]
+        me = database.who(conn)
+        if me is None:  # no alembic_version: never migrated
+            return [database.schema(None, migrate.head_revision())]
+        role = database.role(conn, process, me, RoleSettings().db_role_prefix)
+    current = migrate.current_revision()
     results = [database.schema(current, migrate.head_revision()), role, database.owner(me)]
     if hasattr(s, "migrate_on_start"):
         results.append(config.migrate_on_start(s.migrate_on_start, me.owns_schema or me.superuser))
@@ -143,11 +155,13 @@ def _print(results: list[Result], as_json: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    from pydantic import ValidationError
+
     from specivo_speech.core.settings_base import ConfigurationError
 
     try:
         s = _settings(args.process)
-    except ConfigurationError as exc:
+    except (ConfigurationError, ValidationError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     groups: list[Callable[[str, Any], list[Result]]] = [config_checks, host_checks, media_checks]

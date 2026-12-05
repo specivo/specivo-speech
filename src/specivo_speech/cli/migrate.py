@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import logging
 
+log = logging.getLogger(__name__)
+
 
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="specivo-speech migrate", description="Apply database schema migrations.")
@@ -45,7 +47,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     after = migrate.current_revision()
     if after is not None and after != before and after == migrate.head_revision():
-        _record(before, after)
+        try:
+            _record(before, after)
+        except Exception:  # the schema is migrated: the missing row must not say otherwise
+            log.exception("The schema is migrated, but its audit row could not be written")
     print(f"Schema at {after or 'base'}.")
     return 0
 

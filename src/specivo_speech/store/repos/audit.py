@@ -195,7 +195,7 @@ class AuditEntry:
 def record(conn: Connection, entry: AuditEntry) -> None:
     """Write ``entry`` in the caller's transaction, and log it."""
     values = entry.values()
-    # Inline: no RETURNING of the generated id (the service roles may not read the log).
+    # Inline: no RETURNING of the generated id (only the API's role may read the log).
     conn.execute(insert(audit_log).inline().values(**values))
     log.info(
         "audit action=%s actor=%s key=%s tenant=%s target=%s:%s request_id=%s",
@@ -260,10 +260,13 @@ def retention_days(conn: Connection) -> int | None:
 
 @cross_tenant
 def set_retention(conn: Connection, days: int) -> None:
-    """Keep audit rows ``days`` days (0: keep every row; else 30 to 36500). Schema owner only."""
+    """Keep audit rows ``days`` days (0: keep every row; else 30 to 36500). Schema owner
+    only. LookupError when the settings row is missing (a schema before 0007)."""
     if days != 0 and not 30 <= days <= 36500:
         raise ValueError("the audit log is kept 0 (for ever) or 30 to 36500 days")
-    conn.execute(update(audit_settings).where(audit_settings.c.id == 1).values(retention_days=days))
+    done = conn.execute(update(audit_settings).where(audit_settings.c.id == 1).values(retention_days=days))
+    if done.rowcount != 1:
+        raise LookupError("the audit settings row is missing: run `specivo-speech migrate`")
 
 
 @cross_tenant

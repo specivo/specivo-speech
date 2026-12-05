@@ -149,6 +149,31 @@ def test_the_database_checks_without_a_connection() -> None:
     assert database.owner(owner).status is PASS
     assert database.owner(database.Connected("x", False, True, True)).status is WARN
     assert database.unreachable(OSError()).status is FAIL
+    assert database.broken(ValueError("x")).status is FAIL
+
+
+def test_a_broken_database_check_is_named_and_the_rest_still_runs(monkeypatch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    def boom(process: str, s: object) -> list[Result]:
+        raise RuntimeError("drift query failed")
+
+    monkeypatch.setattr(cli, "_database_checks", boom)
+    [result] = cli.database_checks("api", object())
+    assert result.status is FAIL and "drift query failed" in result.detail and "connect" not in result.detail
+
+    def down(process: str, s: object) -> list[Result]:
+        raise OperationalError("SELECT 1", {}, Exception("refused"))
+
+    monkeypatch.setattr(cli, "_database_checks", down)
+    [result] = cli.database_checks("api", object())
+    assert "cannot connect" in result.detail
+
+
+def test_a_bad_setting_exits_2_without_a_traceback(environ, capsys) -> None:
+    environ.setenv("POSTGRES_PORT", "not-a-port")
+    assert cli.main(["--process", "api", "--no-database"]) == 2
+    assert "error:" in capsys.readouterr().err
 
 
 def test_the_database_role_checks(db, store_engines) -> None:
@@ -156,7 +181,7 @@ def test_the_database_role_checks(db, store_engines) -> None:
 
     with guard.unguarded(), store_engines.connect() as conn:
         me = database.who(conn)
-        assert me.superuser  # the test database's own user
+        assert me is not None and me.superuser  # the test database's own user
         assert database.role(conn, "api", me, "speech_").status is FAIL
         owner = database.Connected(me.user, False, True, False)
         assert database.role(conn, "api", owner, "speech_").status is WARN

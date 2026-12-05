@@ -41,6 +41,7 @@
 # speech_media, speech_housekeeper) with data rights only. Set SPEECH_DB_PASSWORD_API,
 # _WORKER, _MEDIA, _HOUSEKEEPER (and _REALTIME, unused here) in .env.
 x-db-env: &db-env
+  DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
   POSTGRES_DB: ${POSTGRES_DB:-transcribe}
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
@@ -93,7 +94,7 @@ services:
       target: api
     environment:
       <<: *db-env
-      POSTGRES_USER: speech_api
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}api
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
       ROUTING_RULES: ${ROUTING_RULES:-}
@@ -122,7 +123,7 @@ services:
     stop_grace_period: 50s
     environment:
       <<: *db-env
-      POSTGRES_USER: speech_worker
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
       DEVICE: ${DEVICE:-cuda}
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
@@ -173,7 +174,7 @@ services:
     stop_grace_period: 30s
     environment:
       <<: *db-env
-      POSTGRES_USER: speech_housekeeper
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:?set SPEECH_DB_PASSWORD_HOUSEKEEPER}
     read_only: true
     tmpfs:
@@ -206,7 +207,7 @@ services:
     stop_grace_period: 50s
     environment:
       <<: *db-env
-      POSTGRES_USER: speech_media
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}media
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch

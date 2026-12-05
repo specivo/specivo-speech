@@ -26,7 +26,8 @@ class Connected:
     owner_superuser: bool  # the tables' owner is a superuser
 
 
-def who(conn: Connection) -> Connected:
+def who(conn: Connection) -> Connected | None:
+    """None when the schema has no ``alembic_version`` (never migrated)."""
     row = conn.execute(
         text(
             "SELECT current_user, r.rolsuper, "
@@ -35,7 +36,9 @@ def who(conn: Connection) -> Connected:
             "JOIN pg_roles o ON o.oid = c.relowner "
             "WHERE r.rolname = current_user AND n.nspname = 'public' AND c.relname = 'alembic_version'"
         )
-    ).one()
+    ).one_or_none()
+    if row is None:
+        return None
     return Connected(row[0], bool(row[1]), bool(row[2]), bool(row[3]))
 
 
@@ -77,6 +80,10 @@ def owner(me: Connected) -> Result:
 
 def unreachable(exc: BaseException) -> Result:
     return failed("database", f"cannot connect: {type(exc).__name__}")
+
+
+def broken(exc: BaseException) -> Result:
+    return failed("database", f"a database check failed: {type(exc).__name__}: {str(exc)[:200]}")
 
 
 def not_postgresql() -> Result:
