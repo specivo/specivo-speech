@@ -13,6 +13,7 @@ on [Security model](../security/index.md#what-the-operator-must-provide).
 | Media worker | `specivo-speech daemon` with `WORKER_POOLS=media` | One per few cores |
 | Inference worker | `specivo-speech daemon` with `WORKER_POOLS=inference` | One per GPU, or per few CPU cores |
 | Realtime worker | `specivo-speech realtime` | Optional, for synchronous recognition |
+| Housekeeper | `specivo-speech housekeeper` (added in 0.2.0): webhook delivery, retention and blob sweeps, tenant purges ([Retention and deletion](retention.md)) | One (a second one is safe) |
 | PostgreSQL | Version 19 | One server, shared by all processes |
 | Blob store | A directory every process mounts (one host), or an S3-compatible bucket | |
 
@@ -97,7 +98,9 @@ older release than the API show it in `workers[].version`.
 The images declare no Docker health check, because each image runs more than one kind of
 process. Set the probe per service: `curl -fsS http://127.0.0.1:8000/healthz` for the API (as
 every compose example does) and `/readyz` for the realtime worker (as the `cpu-server` example
-does since 0.2.0). The daemons have no HTTP port and no probe.
+does since 0.2.0). The daemons and the housekeeper have no HTTP port and no probe; each keeps a
+heartbeat in its `workers` row, which `GET /v1/admin/status` shows (the housekeeper with
+`kind: housekeeper`).
 
 ## Logs
 
@@ -113,6 +116,7 @@ strings. When a client reports a problem, ask for the `request_id` of the answer
 - [Settings](settings.md)
 - [Models](models.md)
 - [Blob storage](blob-storage.md)
+- [Retention and deletion](retention.md) (added in 0.2.0)
 - [Tenants and keys](tenants-and-keys.md)
 - [Production checklist](production.md)
 - [Upgrading](../upgrading.md)

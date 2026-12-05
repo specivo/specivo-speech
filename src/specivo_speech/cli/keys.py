@@ -5,11 +5,19 @@
     specivo-speech tenants suspend NAME      # keys stop working, queued jobs wait
     specivo-speech tenants activate NAME
     specivo-speech tenants set NAME --max-priority 7   # quotas; "default" removes one
+    specivo-speech tenants set NAME --transcript-days 90 --source-hours 72   # retention
+    specivo-speech tenants purge NAME --yes  # delete every file, job, key of a tenant
 
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize [--create-tenant]
     specivo-speech keys create --tenant ops --name status --operator [--create-tenant]
     specivo-speech keys list [--tenant NAME]
     specivo-speech keys revoke PREFIX [--tenant NAME]
+
+Retention (added in 0.2.0): ``--source-hours``, ``--output-days``, ``--transcript-days`` and
+``--job-days`` set the tenant's own periods, each at most the deployment's cap
+(``RETENTION_*_MAX_*``); 0 keeps until deleted (only where the cap is 0); "default"
+removes the tenant's value. ``purge`` marks the tenant ``deleting``: its keys stop at
+once, and the housekeeper deletes its data and blobs, then leaves a scrubbed tombstone.
 
 ``--operator`` makes a key of the deployment's operator (``GET /v1/admin/status``: every
 tenant's open jobs by pool, the live workers, database and blob store health). Give it to
@@ -30,6 +38,7 @@ from typing import Any
 
 from specivo_speech.core import keys as keygen
 from specivo_speech.core import quotas
+from specivo_speech.core.retention import KINDS
 
 _STORE_HINT = "Store this key now; it is not shown again."
 
@@ -41,13 +50,23 @@ def tenants_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--default-language", default=None, help="language code used when a job names none")
     sub.add_parser("list", help="list tenants")
-    p = sub.add_parser("set", help="set a tenant's quotas")
+    p = sub.add_parser("set", help="set a tenant's quotas and retention")
     p.add_argument("name")
     p.add_argument(
         "--max-priority",
-        required=True,
+        default=None,
         help=f"highest job priority the tenant may ask for, 0 to 9, or 'default' ({quotas.DEFAULT_MAX_PRIORITY})",
     )
+    for kind in KINDS:
+        p.add_argument(
+            f"--{kind.replace('_', '-')}",
+            dest=kind,
+            default=None,
+            help=f"retention: {kind.replace('_', ' ')}, up to the deployment's cap; 0: keep; or 'default'",
+        )
+    p = sub.add_parser("purge", help="delete every file, transcript, job and key of a tenant (the housekeeper does it)")
+    p.add_argument("name")
+    p.add_argument("--yes", action="store_true", required=True, help="confirm: this cannot be undone")
     for cmd, text in (
         ("suspend", "stop every key of a tenant; its queued jobs wait (not claimed) until it is activated"),
         ("activate", "let a suspended tenant's keys work and its queued jobs run"),
@@ -107,7 +126,9 @@ def tenants_main(argv: list[str] | None = None) -> int:
             for row in tenants.list_all(conn):
                 print(f"{row.name:24} {row.status:10} max_priority={quotas.max_priority(row.quotas)} {row.id}")
         elif args.cmd == "set":
-            return _set_quotas(conn, args)
+            return _set(conn, args)
+        elif args.cmd == "purge":
+            return _purge(conn, args)
         else:
             row = tenants.get_by_name(conn, args.name)
             if row is None:
@@ -116,16 +137,57 @@ def tenants_main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _set_quotas(conn: Any, args: argparse.Namespace) -> int:
+def _set(conn: Any, args: argparse.Namespace) -> int:
     from specivo_speech.store.repos import tenants
 
-    raw = args.max_priority.strip().lower()
-    if raw != "default" and not (raw.isdigit() and int(raw) in quotas.PRIORITY_RANGE):
+    given = {kind: getattr(args, kind) for kind in KINDS if getattr(args, kind) is not None}
+    if args.max_priority is None and not given:
+        return _fail("give --max-priority or a retention period (--transcript-days, ...)")
+    try:
+        retention = _retention_values(given)
+    except ValueError as exc:
+        return _fail(str(exc))
+    raw = (args.max_priority or "").strip().lower()
+    if args.max_priority is not None and raw != "default" and not (raw.isdigit() and int(raw) in quotas.PRIORITY_RANGE):
         return _fail("--max-priority must be 0 to 9 or 'default'")
     row = tenants.get_by_name(conn, args.name)
     if row is None:
         return _fail(f"no tenant named {args.name!r}")
-    tenants.set_quota(conn, row.id, quotas.MAX_PRIORITY, None if raw == "default" else int(raw))
+    if args.max_priority is not None:
+        tenants.set_quota(conn, row.id, quotas.MAX_PRIORITY, None if raw == "default" else int(raw))
+    for kind, value in retention.items():
+        tenants.set_retention(conn, row.id, kind, value)
+    return 0
+
+
+def _retention_values(given: dict[str, str]) -> dict[str, int | None]:
+    """The retention flags as values to store (None: back to the default), each checked
+    against the deployment's cap (``RetentionTooLong``, a ``ValueError``)."""
+    from specivo_speech.core.retention import tenant_setting
+    from specivo_speech.core.settings import RetentionSettings
+
+    limits = RetentionSettings().retention_limits()
+    values: dict[str, int | None] = {}
+    for kind, raw in given.items():
+        text = raw.strip().lower()
+        if text == "default":
+            values[kind] = None
+        elif text.isdigit():
+            values[kind] = tenant_setting(limits, kind, int(text))
+        else:
+            raise ValueError(f"--{kind.replace('_', '-')} must be a whole number or 'default'")
+    return values
+
+
+def _purge(conn: Any, args: argparse.Namespace) -> int:
+    from specivo_speech.store.repos import tenants
+
+    row = tenants.get_by_name(conn, args.name)
+    if row is None:
+        return _fail(f"no tenant named {args.name!r}")
+    if not tenants.mark_deleting(conn, row.id):
+        return _fail(f"tenant {args.name!r} is being purged already")
+    print(f"tenant {args.name} ({row.id}) marked for purge; the housekeeper deletes its data")
     return 0
 
 

@@ -1,9 +1,16 @@
-"""Deleting files, and the receipts that say what was deleted. Added in 0.2.0.
+"""Deletions, and the receipts that say what was deleted. Added in 0.2.0.
+
+The receipt is the audit row of a deletion: every deletion of stored content or of a
+record writes one, with its cause (``DELETION_CAUSES``), who asked (key, job), the ids,
+and how many blobs went. Receipts are kept ``RETENTION_RECEIPT_DAYS`` from when they
+were written (``expire``, the housekeeper); a tenant purge deletes the tenant's
+receipts and writes one ``purge`` receipt with counts in their place.
 
 One way for every deletion of a file's content: ``DELETE /v1/files/{id}``, an edit's
-``delete_source``, a job's source retention (``delete_on_success``), and
-``DELETE /v1/jobs/{id}`` for a job's outputs. ``delete_files`` (in the caller's
-transaction):
+``delete_source``, a job's source retention (``delete_on_success``),
+``DELETE /v1/jobs/{id}`` for a job's outputs, and the housekeeper's expiry (cause
+``expiry``, which takes only recognition audio along: every other file expires on its
+own). ``delete_files`` (in the caller's transaction):
 
 1. locks the files ``FOR UPDATE`` (a job being created from one holds it ``FOR
    SHARE``, so the check below sees that job), with every live file that holds the
@@ -18,6 +25,10 @@ transaction):
 4. writes a receipt: the cause, who asked (key, job), the file ids (the ones asked for
    first), the number of blobs to remove, and the time.
 
+Transcripts (``delete_transcripts``: ``DELETE /v1/transcripts/{id}`` and expiry) become
+tombstones the same way; expired job records are deleted by ``expiry.delete_expired_jobs`` and
+recorded with ``record_jobs``.
+
 The caller commits, removes the blobs and then records how many went (``complete``):
 the API before it answers, a worker right after its finishing transaction. A blob
 that could not be removed belongs to no live file, so
@@ -29,17 +40,18 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
-from sqlalchemy import Connection, insert, select, update
+from sqlalchemy import Connection, delete, insert, select, update
 
 from specivo_speech.core.errors import FileInUse
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos import files, jobs
+from specivo_speech.store.repos import files, jobs, transcripts
 from specivo_speech.store.repos._rows import changed, identity, one_or_none
 from specivo_speech.store.rows import DeletionReceiptRow, FileRow
-from specivo_speech.store.scope import tenant_scoped
+from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import deletion_receipts
 from specivo_speech.store.types import utcnow
 
@@ -47,7 +59,7 @@ from specivo_speech.store.types import utcnow
 @dataclass(frozen=True)
 class Asked:
     """Why and for whom: ``cause`` (``api``, ``delete_source``, ``retention``,
-    ``job_delete``), the key that asked, the job that did it."""
+    ``job_delete``, ``expiry``, ``purge``), the key that asked, the job that did it."""
 
     cause: str
     key_id: uuid.UUID | None = None
@@ -62,9 +74,37 @@ class Deletion:
     receipt_id: uuid.UUID | None
     file_ids: list[uuid.UUID]
     keys: list[str]
+    transcript_ids: list[uuid.UUID] = field(default_factory=list)
 
 
 _NOTHING = Deletion(None, [], [])
+
+# What each cause takes along with a file.
+_ROLES_BY_CAUSE = {"retention": files.RECOGNITION_ONLY, "expiry": files.RECOGNITION_ONLY}
+
+
+def _receipt(conn: Connection, tenant: TenantContext, asked: Asked, **values: Any) -> uuid.UUID:
+    receipt_id = new_id()
+    conn.execute(
+        insert(deletion_receipts).values(
+            **identity(receipt_id),
+            tenant_id=tenant.tenant_id,
+            cause=asked.cause,
+            key_id=asked.key_id,
+            job_id=asked.job_id,
+            **{"file_ids": [], **values},
+        )
+    )
+    return receipt_id
+
+
+def _going(conn: Connection, tenant: TenantContext, root: FileRow, asked: Asked) -> list[FileRow] | None:
+    """The root and what goes with it; None when a job reads any of them."""
+    roles = _ROLES_BY_CAUSE.get(asked.cause, files.SAME_AUDIO_ROLES)
+    going = [root, *files.cascade(conn, tenant, [root.id], roles)]
+    if any(jobs.reads_file(conn, tenant, f.id, except_job=asked.job_id) for f in going):
+        return None
+    return going
 
 
 def _live(conn: Connection, tenant: TenantContext, file_ids: Sequence[uuid.UUID]) -> list[FileRow]:
@@ -78,33 +118,67 @@ def delete_files(
     tenant: TenantContext,
     file_ids: Sequence[uuid.UUID],
     asked: Asked,
+    *,
+    skip_in_use: bool = False,
 ) -> Deletion:
     """Delete these files and what goes with them, as the module docstring says. Files
-    that are missing or deleted already are skipped; nothing live: no receipt."""
-    roots = _live(conn, tenant, file_ids)
-    if not roots:
+    that are missing or deleted already are skipped; nothing live: no receipt. A file
+    a job reads raises ``FileInUse``, or with ``skip_in_use`` stays (with what goes
+    with it) while the others go."""
+    going: list[FileRow] = []
+    seen: set[uuid.UUID] = set()
+    for root in _live(conn, tenant, file_ids):
+        if root.id in seen:
+            continue
+        group = _going(conn, tenant, root, asked)
+        if group is None and not skip_in_use:
+            raise FileInUse(str(root.id))
+        for file in group or []:
+            if file.id not in seen:
+                seen.add(file.id)
+                going.append(file)
+    if not going:
         return _NOTHING
-    roles = files.RECOGNITION_ONLY if asked.cause == "retention" else files.SAME_AUDIO_ROLES
-    going = [*roots, *files.cascade(conn, tenant, [f.id for f in roots], roles)]
-    for file in going:
-        if jobs.reads_file(conn, tenant, file.id, except_job=asked.job_id):
-            raise FileInUse(str(file.id))
     for file in going:
         files.mark_deleted(conn, tenant, file.id)
     keys = [f.blob_key for f in going if f.blob_key]
-    receipt_id = new_id()
-    conn.execute(
-        insert(deletion_receipts).values(
-            **identity(receipt_id),
-            tenant_id=tenant.tenant_id,
-            cause=asked.cause,
-            key_id=asked.key_id,
-            job_id=asked.job_id,
-            file_ids=[str(f.id) for f in going],
-            blobs=len(keys),
-        )
-    )
+    receipt_id = _receipt(conn, tenant, asked, file_ids=[str(f.id) for f in going], blobs=len(keys))
     return Deletion(receipt_id, [f.id for f in going], keys)
+
+
+@tenant_scoped
+def delete_transcripts(
+    conn: Connection, tenant: TenantContext, transcript_ids: Sequence[uuid.UUID], asked: Asked
+) -> Deletion:
+    """Turn these live transcripts into tombstones with a receipt (cause ``expiry``:
+    only those whose expiry has passed). Nothing live: no receipt."""
+    by = "expiry" if asked.cause == "expiry" else "api"
+    gone = transcripts.mark_deleted(conn, tenant, transcript_ids, by=by)
+    if not gone:
+        return _NOTHING
+    ids = [g.id for g in gone]
+    keys = [g.blob_key for g in gone]
+    receipt_id = _receipt(conn, tenant, asked, transcript_ids=[str(i) for i in ids], blobs=len(keys))
+    return Deletion(receipt_id, [], keys, transcript_ids=ids)
+
+
+@tenant_scoped
+def record_jobs(
+    conn: Connection, tenant: TenantContext, job_ids: Sequence[uuid.UUID], asked: Asked
+) -> uuid.UUID | None:
+    """The receipt of deleted job records (no blobs: their content went before)."""
+    if not job_ids:
+        return None
+    return _receipt(conn, tenant, asked, job_ids=[str(i) for i in job_ids], completed_at=utcnow())
+
+
+@tenant_scoped
+def record_purge(conn: Connection, tenant: TenantContext, counts: dict[str, int], blobs: int) -> uuid.UUID:
+    """The one receipt a purged tenant keeps: how many rows of each table and how many
+    blobs went."""
+    return _receipt(
+        conn, tenant, Asked("purge"), counts=counts, blobs=blobs, blobs_removed=blobs, completed_at=utcnow()
+    )
 
 
 @tenant_scoped
@@ -124,3 +198,15 @@ def get(conn: Connection, tenant: TenantContext, receipt_id: uuid.UUID) -> Delet
         deletion_receipts.c.tenant_id == tenant.tenant_id, deletion_receipts.c.id == receipt_id
     )
     return one_or_none(conn, stmt, DeletionReceiptRow)
+
+
+@cross_tenant
+def expire(conn: Connection, before: uuid.UUID, limit: int) -> int:
+    """Delete up to ``limit`` receipts of every tenant written before ``before`` (an id
+    bound, ``core.ids.time_bound``: receipts are kept for a time from when they were
+    written); returns how many."""
+    oldest = select(deletion_receipts.c.id).where(deletion_receipts.c.id < before)
+    stmt = delete(deletion_receipts).where(
+        deletion_receipts.c.id.in_(oldest.order_by(deletion_receipts.c.id).limit(limit))
+    )
+    return conn.execute(stmt).rowcount

@@ -45,6 +45,7 @@ from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
 from specivo_speech.core import pools
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import id_time, new_id
+from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import recognition_audio
@@ -144,6 +145,7 @@ def _write_transcript(job: JobRow, blobs: TenantBlobs, document: dict[str, Any])
         languages=[lang["code"] for lang in document["languages"]],
         duration_ms=document["source"]["duration_ms"],
         segment_count=document["stats"]["segment_count"],
+        keep_secs=stored_secs(job.request, "transcript_days"),
     )
 
 

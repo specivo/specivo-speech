@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import Request
-from pydantic import TypeAdapter
+from pydantic import Field, TypeAdapter
 from sqlalchemy import Connection
 
 from specivo_speech.api.blobs import blob_io
@@ -20,7 +20,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import file_resource
 from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel
 from specivo_speech.api.v1.schemas.files import FileList, FileListQuery, FileName, FileResource, FileStatus
-from specivo_speech.api.v1.services import forms
+from specivo_speech.api.v1.services import forms, retention
 from specivo_speech.api.v1.services.creates import (
     FILE,
     Answer,
@@ -43,8 +43,11 @@ from specivo_speech.store.rows import FileRow
 log = logging.getLogger("api.files")
 
 OPERATION = "files.create"
-UPLOAD_PARTS = ("filename", "client_ref", "metadata")
+UPLOAD_PARTS = ("filename", "client_ref", "metadata", "ttl_seconds")
 METADATA = TypeAdapter(Metadata)
+# ``ttl_seconds`` of an upload (added in 0.2.0); the deployment's cap applies as well.
+TTL_MIN_SECS = 60
+TTL_MAX_SECS = 36500 * 86400
 # How long a presigned download URL is valid.
 PRESIGN_SECS = 900
 
@@ -53,6 +56,7 @@ class UploadFields(RequestModel):
     filename: FileName | None = None
     client_ref: ClientRef | None = None
     metadata: str | None = None
+    ttl_seconds: int | None = Field(default=None, ge=TTL_MIN_SECS, le=TTL_MAX_SECS)
 
 
 @dataclass(frozen=True)
@@ -60,14 +64,17 @@ class FileFields:
     filename: str | None
     client_ref: str | None
     metadata: dict[str, Any] | None
+    ttl_seconds: int | None = None
 
     def fingerprint(self, size: int, sha256: str) -> str:
-        return fingerprint(OPERATION, {**self.__dict__, "bytes": size, "sha256": sha256})
+        fields = {k: v for k, v in self.__dict__.items() if k != "ttl_seconds" or v is not None}
+        return fingerprint(OPERATION, {**fields, "bytes": size, "sha256": sha256})
 
 
 def file_fields(texts: dict[str, str]) -> FileFields:
     fields = forms.form_fields(UploadFields, texts)
-    return FileFields(fields.filename, fields.client_ref, forms.json_part(fields.metadata, METADATA, "metadata"))
+    metadata = forms.json_part(fields.metadata, METADATA, "metadata")
+    return FileFields(fields.filename, fields.client_ref, metadata, fields.ttl_seconds)
 
 
 # -- create ------------------------------------------------------------------------
@@ -94,6 +101,7 @@ class _Create:
     async def create(self) -> Answer:
         upload = await self.reader.read()
         fields = file_fields(upload.texts)
+        retention.check_ttl(self.settings, fields.ttl_seconds)
         stored = await store_upload(self.blobs, upload.file, self.settings.max_upload_bytes)
         request_hash = fields.fingerprint(stored.size, stored.sha256)
         tenant = self.blobs.tenant
@@ -108,12 +116,13 @@ class _Create:
     def _insert(
         self, conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, request_hash: str
     ) -> FileRow:
-        row = files.create(conn, tenant, new_file(stored, fields))
+        own = retention.periods(conn, tenant, self.settings)
+        row = files.create(conn, tenant, new_file(stored, fields, retention.source_expiry(own, fields.ttl_seconds)))
         self.idem.complete(conn, Created(FILE, row.id, 201, request_hash))
         return row
 
 
-def new_file(stored: StoredUpload, fields: FileFields) -> files.NewFile:
+def new_file(stored: StoredUpload, fields: FileFields, expiry: retention.SourceExpiry) -> files.NewFile:
     return files.NewFile(
         id=stored.file_id,
         blob_key=stored.key,
@@ -122,6 +131,8 @@ def new_file(stored: StoredUpload, fields: FileFields) -> files.NewFile:
         filename=fields.filename,
         client_ref=fields.client_ref,
         metadata=fields.metadata,
+        keep_secs=expiry.keep_secs,
+        after_use=expiry.after_use,
     )
 
 

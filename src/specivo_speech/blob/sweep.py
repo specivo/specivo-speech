@@ -5,8 +5,8 @@ young blob without a row may be an upload in flight: only blobs older than the g
 period (``BLOB_ORPHAN_GRACE_SECS``, 24 h; at least 1 h, and above the longest upload
 plus the clock skew between hosts and store) are orphans. They come from:
 
-- rows deleted by a cascade (a job's ``transcripts`` rows go with the job, and nothing
-  else deletes their blobs), a tenant purge, a retention sweep;
+- rows deleted by a cascade (a job's ``transcripts`` rows go with the job), a tenant
+  purge, a retention sweep whose blob removal failed;
 - a delete whose blob removal failed after the row was gone (the API and the worker
   only log that);
 - an upload whose row was never written (a crash between blob and row).
@@ -14,7 +14,8 @@ plus the clock skew between hosts and store) are orphans. They come from:
 What counts as wanted, per key kind (``blob.keys.parse``):
 
 - ``files/<id>/content``: the file row exists, names this key, and is not ``deleted``;
-- ``transcripts/<id>.json.zst``: the transcript row exists and names this key;
+- ``transcripts/<id>.json.zst``: the transcript row exists, names this key and is not a
+  tombstone (deleted);
 - ``work/<job_id>/...`` (stage checkpoints): the job is still queued or running. The
   worker removes them itself when the job ends; a job that failed for good starts from
   its first stage when retried, so its checkpoints are not kept.
@@ -35,10 +36,10 @@ store bound to the tenant). A database error skips one tenant's batch or one row
 the first store error (anything but "not found") ends the run, since the store is
 then likely down for every item. The stop event is checked between items.
 
-``SweepLoop`` runs it in a daemon thread of its own (never in the lease recovery loop,
-which a slow store must not delay) every ``BLOB_SWEEP_SECS``. Only one daemon of a
-deployment sweeps per interval: the run holds a PostgreSQL session advisory lock
-(``store.locks``), and a daemon that does not get it skips that interval. Two runs at
+``SweepLoop`` runs it in the housekeeper, in a thread of its own, every
+``BLOB_SWEEP_SECS``. Only one housekeeper of a deployment sweeps per interval: the run
+holds a PostgreSQL session advisory lock (``store.locks``), and a housekeeper that does
+not get it skips that interval. Two runs at
 once (a transaction pooler that breaks session locks) only repeat each other's work.
 """
 
@@ -52,6 +53,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import islice
+from typing import Any, Protocol
 
 from sqlalchemy import Connection
 
@@ -297,26 +299,33 @@ class BlobSweeper:
             return False
 
 
+class Sweeper(Protocol):
+    def run_once(self, stop: threading.Event | None = None) -> Any: ...
+
+
 class SweepLoop:
     """Run ``sweeper`` every ``every_secs`` (the first time ``first_after_secs`` after
     the start) in a daemon thread of its own, while this process holds the sweep lock.
-    ``stop()`` ends the current run between items and joins the thread."""
+    ``stop()`` ends the current run between items and joins the thread. The
+    housekeeper's retention sweep runs in one too, with a lock of its own."""
 
     def __init__(
         self,
-        sweeper: BlobSweeper,
+        sweeper: Sweeper,
         every_secs: float,
         first_after_secs: float = 0.0,
         lock: SessionLock | None = None,
+        name: str = "blob-sweep",
     ) -> None:
         self.sweeper = sweeper
         self.every_secs = every_secs
         self.first_after_secs = first_after_secs
         self.lock = lock or SessionLock(BLOB_SWEEP_LOCK, sync_engine)
+        self.name = name
         self.runs = 0
         self.skipped = 0
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="blob-sweep", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> SweepLoop:
         self._thread.start()
@@ -329,19 +338,19 @@ class SweepLoop:
         if self._thread.is_alive():
             self._thread.join(timeout)
         if self._thread.is_alive():
-            log.warning("The blob sweep did not stop within %.0fs; leaving it", timeout)
+            log.warning("The %s did not stop within %.0fs; leaving it", self.name, timeout)
             return False
         return True
 
-    def run_now(self) -> SweepReport | None:
+    def run_now(self) -> Any:
         """One run under the lock; None when another process holds it."""
         try:
             if not self.lock.try_hold():
                 self.skipped += 1
-                log.debug("Blob sweep: another daemon holds the lock; skipping this interval")
+                log.debug("%s: another process holds the lock; skipping this interval", self.name)
                 return None
         except Exception as exc:
-            log.warning("Blob sweep: could not take the lock: %s", _short(exc))
+            log.warning("%s: could not take the lock: %s", self.name, _short(exc))
             return None
         try:
             self.runs += 1
@@ -356,7 +365,7 @@ class SweepLoop:
             try:
                 self.run_now()
             except Exception as exc:
-                log.warning("Blob sweep failed: %s", _short(exc))
+                log.warning("%s failed: %s", self.name, _short(exc))
             self._stop.wait(self.every_secs)
 
 

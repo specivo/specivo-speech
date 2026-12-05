@@ -22,6 +22,7 @@ from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.conversions import ConversionRequest
 from specivo_speech.api.v1.schemas.transcriptions import SourceRetention
 from specivo_speech.api.v1.services import forms
+from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
 from specivo_speech.core import conversions, pools, quotas
@@ -92,13 +93,15 @@ class _Submit:
         _check_against_media(file, self.options)
         retention = self.body.retention.source if self.body.retention else SourceRetention.KEEP
         request = {"conversion": {**self.options.to_json(), "retention": {"source": str(retention)}}}
+        expiry = retention_service.job_expiry(retention_service.periods(conn, tenant, self.idem.settings))
         job = jobs.create(
             conn,
             tenant,
             jobs.NewJob(
                 id=new_id(),
                 type=TYPE,
-                request=request,
+                request={**request, "expiry": expiry.request},
+                retain_secs=expiry.retain_secs,
                 input_file_id=file.id,
                 key_id=self.key_id,
                 pool=pools.MEDIA,

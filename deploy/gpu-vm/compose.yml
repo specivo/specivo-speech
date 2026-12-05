@@ -1,5 +1,5 @@
-# GPU VM profile: PostgreSQL, the API, the CUDA batch daemon (inference pool) and the
-# media worker (media pool) on one rented GPU machine. Needs the NVIDIA container toolkit. An example; deployment is reworked later.
+# GPU VM profile: PostgreSQL, the API, the CUDA batch daemon (inference pool), the
+# media worker (media pool) and the housekeeper on one rented GPU machine. Needs the NVIDIA container toolkit. An example; deployment is reworked later.
 # Clients authenticate with scoped keys made by the key command, e.g.
 #   docker compose exec api specivo-speech keys create --tenant main --create-tenant --name uploader --scopes batch
 # PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
@@ -51,7 +51,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-transcribe}
     volumes:
       - postgres_data:/var/lib/postgresql
-    networks: [default, media_db]
+    networks: [default, media_db, daemon_db]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transcribe}"]
       interval: 5s
@@ -96,6 +96,10 @@ services:
     volumes:
       - blobs:/data/blobs
       - ${MODELS_HOST_DIR:-./models}:/models:ro
+    # An internal network with PostgreSQL only: the daemon makes no outbound calls
+    # (webhooks go out from the housekeeper). With S3, add a network that reaches the
+    # endpoint.
+    networks: [daemon_db]
     depends_on:
       postgres: {condition: service_healthy}
     deploy:
@@ -122,6 +126,32 @@ services:
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models
 
+  housekeeper:
+    # Webhook delivery, the retention and blob sweeps, tenant purges (added in 0.2.0).
+    # No model: the small `api` image is enough. The only service that reaches out (to
+    # webhook receivers): `default` is its way out. SIGTERM: attempts in flight finish
+    # (WEBHOOK_TIMEOUT_SECS), the sweeps stop between items.
+    build:
+      context: ../..
+      target: api
+    command: ["specivo-speech", "housekeeper"]
+    stop_grace_period: 30s
+    environment:
+      <<: *db-env
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    cpus: 0.5
+    mem_limit: 512m
+    memswap_limit: 512m
+    volumes:
+      - blobs:/data/blobs   # BLOB_STORE=local: it deletes expired content
+    depends_on:
+      api: {condition: service_healthy}   # schema migrated
+
   media:
     # The media pool: probes uploads and prepares the audio the daemon transcribes
     # (ffmpeg on untrusted files). No model: the small `api` image is enough. Read-only
@@ -140,8 +170,6 @@ services:
     environment:
       <<: *db-env
       WORKER_POOLS: media
-      # No way out of its network: webhooks are delivered by the inference daemon.
-      WEBHOOK_DELIVERY_ENABLED: "false"
       SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
     read_only: true
@@ -176,4 +204,6 @@ volumes:
 networks:
   default:
   media_db:
+    internal: true
+  daemon_db:
     internal: true

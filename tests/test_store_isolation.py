@@ -31,12 +31,14 @@ from specivo_speech.store import guard
 from specivo_speech.store.engine import abegin, async_engine, begin
 from specivo_speech.store.repos import (
     deletions,
+    expiry,
     files,
     idempotency,
     job_events,
     jobs,
     keys,
     outbox,
+    purges,
     tenants,
     transcripts,
     usage,
@@ -55,12 +57,14 @@ from tests.conftest import Tenant
 
 REPOSITORIES: tuple[ModuleType, ...] = (
     deletions,
+    expiry,
     files,
     idempotency,
     job_events,
     jobs,
     keys,
     outbox,
+    purges,
     tenants,
     transcripts,
     usage,
@@ -426,6 +430,7 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
         "failed": failed.id,
         "file_key": file.blob_key,
         "receipt": receipt.receipt_id,
+        "gone": gone.id,
         "transcript_key": _transcript_key(north, transcript_id),
     }
 
@@ -462,6 +467,20 @@ MATRIX = {
         None,
     ),
     "deletions.get": (lambda c, t, d: deletions.get(c, t, d["receipt"]), None),
+    "deletions.delete_transcripts": (
+        lambda c, t, d: deletions.delete_transcripts(c, t, [d["transcript"]], deletions.Asked("api")).receipt_id,
+        None,
+    ),
+    "files.last_use": (lambda c, t, d: files.last_use(c, t, d["file"]), None),
+    "files.extend_expiry": (
+        lambda c, t, d: files.extend_expiry(c, t, d["file"], datetime(2100, 1, 1, tzinfo=UTC)),
+        False,
+    ),
+    "files.delete_tombstones": (lambda c, t, d: files.delete_tombstones(c, t, [d["gone"]]), []),
+    "expiry.delete_expired_jobs": (lambda c, t, d: expiry.delete_expired_jobs(c, t, [d["job"], d["failed"]]), []),
+    "transcripts.mark_deleted": (lambda c, t, d: transcripts.mark_deleted(c, t, [d["transcript"]], by="api"), []),
+    "purges.stop_jobs": (lambda c, t, d: purges.stop_jobs(c, t), 0),
+    "purges.delete_data": (lambda c, t, d: purges.delete_data(c, t)["files"], 0),
     "deletions.complete": (lambda c, t, d: deletions.complete(c, t, d["receipt"], 0), False),
     "jobs.get": (lambda c, t, d: jobs.get(c, t, d["job"]), None),
     "jobs.list_recent": (lambda c, t, d: jobs.list_recent(c, t), []),
@@ -588,6 +607,8 @@ WRITERS = {
     "idempotency.claim",
     "webhook_endpoints.create",
     "webhook_deliveries.add",
+    "deletions.record_jobs",
+    "deletions.record_purge",
 }
 
 
@@ -614,11 +635,13 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
             MATRIX[name][0](conn, south.context, north_data)
     with begin() as conn:
         assert files.get(conn, north.context, north_data["file"]) is not None
+        assert files.get(conn, north.context, north_data["gone"]) is not None
         assert files.recognition_copy(conn, north.context, north_data["file"]) is not None
         job = jobs.get(conn, north.context, north_data["job"])
         assert job is not None and job.status == "succeeded"
         assert jobs.get(conn, north.context, north_data["failed"]) is not None
-        assert transcripts.get(conn, north.context, north_data["transcript"]) is not None
+        transcript = transcripts.get(conn, north.context, north_data["transcript"])
+        assert transcript is not None and transcript.deleted_at is None
         assert files.is_stored(conn, north.context, north_data["file"], north_data["file_key"])
         assert transcripts.blob_keys(conn, north.context, [north_data["transcript"]]) == {north_data["transcript_key"]}
         assert jobs.unfinished_ids(conn, north.context, [north_data["running"]]) == {north_data["running"]}

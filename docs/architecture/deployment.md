@@ -21,8 +21,8 @@ shows how the processes are placed.
 ## Local development
 
 `deploy/local/compose.yml`, started by `make dev-up`: PostgreSQL, the API, and on request the
-realtime worker (`--profile realtime`) and an inference daemon plus a media worker
-(`--profile daemon`). Every port is bound to `127.0.0.1` only.
+realtime worker (`--profile realtime`) and an inference daemon, a media worker and the
+housekeeper (`--profile daemon`). Every port is bound to `127.0.0.1` only.
 
 ## CPU server
 
@@ -39,6 +39,7 @@ flowchart LR
     R["speech-realtime<br/>(pinned models)"]
     I["speech-daemon<br/>WORKER_POOLS=inference<br/>low CPU weight"]
     M["speech-media<br/>WORKER_POOLS=media<br/>ffmpeg only"]
+    H["speech-housekeeper<br/>webhooks, retention"]
     MO["models<br/>(one-off, profile tools)"]
   end
   CL --> A
@@ -47,9 +48,12 @@ flowchart LR
   R --> DB
   I --> DB
   M --> DBM[("PostgreSQL<br/>network speech_media_db<br/>(database only)")]
+  H --> DB
+  H -->|"internet: webhook receivers"| WH["Receivers"]
   A --- BL[("blobs volume<br/>or S3")]
   I --- BL
   M --- BL
+  H --- BL
   I --- MD[("models dir :ro")]
   R --- MD
   MO -->|"writes"| MD
@@ -62,13 +66,16 @@ flowchart LR
   `speech-media` runs only the media pool and loads no model. The media worker is on a network
   that holds only the database (`MEDIA_DB_NETWORK`, `speech_media_db` by default, created by the
   operator), so a file that took over a media tool cannot reach anything else.
+- **The housekeeper** (added in 0.2.0) delivers webhooks and deletes what has expired. It is the
+  only service with a way out (`default`); `speech-daemon` is on `db_net` alone.
 - **Limits.** Hard memory limits with swap equal to memory, a raised out-of-memory score, no
   capabilities, `no-new-privileges`, and the batch daemon at a low CPU weight, so realtime
   requests and the host's other services keep their latency while a long file runs.
 - **Models.** The one-off `models` service is the only one that mounts the models directory
   writable and the only one meant to reach the internet. Keep `db_net` and `speech_net`
   without an outside route if the other services should stay offline.
-- **Blobs** are a named volume shared by the API and both daemons, or S3-compatible storage.
+- **Blobs** are a named volume shared by the API, both daemons and the housekeeper, or
+  S3-compatible storage.
 - **PostgreSQL** is an existing server. A direct connection and a transaction pooler both work;
   behind a transaction pooler set `QUEUE_LISTEN=false`.
 
@@ -84,12 +91,15 @@ flowchart LR
     A
     I["daemon<br/>(cuda image)<br/>WORKER_POOLS=inference"]
     M["media<br/>(api image)<br/>WORKER_POOLS=media"]
+    H["housekeeper<br/>(api image)"]
     PG[("postgres")]
     MO["models<br/>(one-off, cuda image)"]
   end
   A --> PG
-  I --> PG
+  I -->|"internal network daemon_db"| PG
   M -->|"internal network media_db"| PG
+  H --> PG
+  H -->|"webhook receivers"| WH["Receivers"]
   A --- BL[("blobs volume")]
   I --- BL
   M --- BL
@@ -98,7 +108,8 @@ flowchart LR
 ```
 
 - The API publishes one port (`HTTP_PORT`, 8000 by default); put TLS in front of it.
-- The media worker reaches only PostgreSQL, over an `internal` network.
+- The media worker and the inference daemon reach only PostgreSQL, each over an `internal`
+  network. The housekeeper is the only service that reaches out (webhooks).
 - No realtime worker in this profile.
 - The queue lives on the machine: while it is switched off, nothing is accepted.
 
@@ -115,9 +126,9 @@ and the blob store:
   workers on several hosts cannot share a local directory safely.
 - Rolling restarts are safe: a daemon that receives SIGTERM hands its job back without spending
   an attempt.
-- Webhook delivery (added in 0.2.0) runs in every daemon unless `WEBHOOK_DELIVERY_ENABLED=false`;
-  the daemons share the work through the database. Only daemons that deliver need outbound
-  internet access.
+- Webhook delivery and the retention sweeps (added in 0.2.0) run in the housekeeper. One is
+  enough; more share deliveries through the database and take turns at the sweeps. Only the
+  housekeeper needs outbound internet access.
 
 A deployment that runs several tenants migrates the schema as a separate step with the schema
 owner's role (`specivo-speech migrate`) and runs the services with `MIGRATE_ON_START=false` and

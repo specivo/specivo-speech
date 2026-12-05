@@ -13,6 +13,7 @@ from specivo_speech.api.v1.routers._contract import BATCH, READ, route
 from specivo_speech.api.v1.routers.deletion_receipts import RECEIPT_HEADER
 from specivo_speech.api.v1.routers.transcripts import (
     TRANSCRIPT_200,
+    TRANSCRIPT_410,
     TRANSCRIPT_422,
     TRANSCRIPT_RENDER_ERRORS,
     TranscriptOptions,
@@ -129,6 +130,7 @@ async def list_job_events(
         errors={
             404: (),
             409: ("transcript_not_ready", "transcript_unavailable"),
+            410: TRANSCRIPT_410,
             422: TRANSCRIPT_422,
             **TRANSCRIPT_RENDER_ERRORS,
         },
@@ -141,6 +143,7 @@ async def get_job_transcript(
 ) -> Response:
     """The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the
     job is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it
-    failed or was cancelled."""
+    failed or was cancelled; 410 `transcript_expired` or `transcript_deleted` once the transcript was
+    deleted (added in 0.2.0)."""
     reading = transcripts.Reading(principal.tenant, store, settings)
     return send(await transcripts.of_job(reading, job_id, options))

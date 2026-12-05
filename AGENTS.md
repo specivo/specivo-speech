@@ -28,8 +28,9 @@ catalogue entry and keeps them loaded within the worker's memory budget),
 model pool, `routing` by request, one `RecognizeService` gate per model, `usage` records; the
 0.1.0 `/api/v1/recognize*` routes stay as deprecated aliases with their old answers), `webhooks/`
 (outbound calls: `events` the payloads, `signing` Standard Webhooks signatures and sealed
-secrets, `egress` the address checks and the one checked POST, `dispatch` the daemon's loop
-from the outbox to the receivers), `workers/` (batch daemon; `workers/inference.py`
+secrets, `egress` the address checks and the one checked POST, `dispatch` the housekeeper's
+loop from the outbox to the receivers), `housekeeper/` (the housekeeper process: `retention`
+sweep, tenant `purge`, the blob sweep and webhook delivery), `workers/` (batch daemon; `workers/inference.py`
 runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
 
@@ -101,8 +102,8 @@ Rules:
   reader's own size cap. The API and the workers use
   `store.for_tenant(tenant)`, which refuses keys of another tenant; only the sweep
   lists across tenants. A blob is stored before its row is committed; the row is the
-  truth, and the sweep (`blob/sweep.py`, a daemon thread of its own, never in the lease
-  recovery loop; one daemon per interval by an advisory lock; bounded in items and
+  truth, and the sweep (`blob/sweep.py`, a housekeeper thread; one housekeeper per
+  interval by an advisory lock; bounded in items and
   time) deletes blobs without a row after `BLOB_ORPHAN_GRACE_SECS`. A worker that needs
   a file for ffmpeg or an engine uses `materialise(key, stop.check)`: a copy for S3 in
   the daemon's own `<SCRATCH_DIR>/<worker id>/`, removed on every way out of the
@@ -194,8 +195,9 @@ Rules:
   deadline, a bounded answer). Endpoint secrets are sealed with `core.secrets.SecretBox`
   (key from `SPEECH_SECRET_KEY`), shown once at create or rotation, never logged or
   returned again. Payloads carry ids and statuses, never transcript text. A job's end
-  writes its outbox event in the same transaction; the daemon's `Dispatcher` fans events
-  out to `webhook_deliveries` and sends them with leases, like the job queue.
+  writes its outbox event in the same transaction; the housekeeper's `Dispatcher` fans
+  events out to `webhook_deliveries` and sends them with leases, like the job queue. The
+  daemons make no outbound requests.
 - **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
   (argument templates with slots, no shell, whitelists of protocols, containers and
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,
@@ -209,6 +211,14 @@ Rules:
   PCM, `media/edit_audio.py` edits the samples, and the encode reads raw PCM only
   (`formats.PCM_INPUT`). One time-map format (`core/timemap.py`, schema
   `schemas/speech-time-map-1.json`, `make time-map-schema`) serves conversions and edits.
+- **Retention:** files, transcripts and jobs carry `expires_at`; periods are resolved at
+  submit (`core/retention.py`, deployment defaults and caps, tenant values within the cap)
+  and stored on the job (`request.expiry`). The housekeeper's retention sweep
+  (`housekeeper/retention.py`) finds due rows with `@cross_tenant` queries and deletes per
+  tenant through `deletions`, re-checking the expiry under the row lock. Receipts are the
+  audit row of every deletion (causes `api`, `delete_source`, `retention`, `job_delete`,
+  `expiry`, `purge`). A tenant purge (`tenants purge`, then `housekeeper/purge.py`) deletes
+  every row and blob of the tenant except `usage_records`.
 
 ## Build and test
 

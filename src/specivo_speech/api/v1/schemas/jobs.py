@@ -152,12 +152,26 @@ class TranscriptionSettings(ResponseModel):
     retention: RetentionSettings
 
 
+class JobExpiry(ResponseModel):
+    """How long what the job makes is kept, fixed when it was submitted (the tenant's periods,
+    or the request's `retention.transcript_days`). Null: kept until deleted. Added in 0.2.0."""
+
+    transcript_days: int | None = Field(default=None, description="The transcript, from when it is stored.")
+    output_days: int | None = Field(
+        default=None, description="A conversion's or an edit's output files, from when they are made."
+    )
+    job_days: int | None = Field(default=None, description="This job's record, from when the job ends.")
+
+
 class JobRequest(ResponseModel):
     """The job's request, one member per job type (the member of the job's `type` is set)."""
 
     transcription: TranscriptionSettings | None = None
     conversion: ConversionSettings | None = Field(default=None, description="Conversions. Added in 0.2.0.")
     edit: EditSettings | None = Field(default=None, description="Edits. Added in 0.2.0.")
+    expiry: JobExpiry | None = Field(
+        default=None, description="Retention of what the job makes; absent on jobs submitted before 0.2.0."
+    )
 
 
 class JobOutput(ResponseModel):
@@ -327,6 +341,12 @@ class JobResource(ResponseModel):
     )
     started_at: datetime | None
     finished_at: datetime | None
+    expires_at: datetime | None = Field(
+        default=None,
+        description="When the job's record is deleted (`request.expiry.job_days` after `finished_at`; then 404). "
+        "Null while the job is open, and when it is kept until deleted. A record whose transcript is still kept "
+        "stays until the transcript goes. Added in 0.2.0.",
+    )
     result: JobResult | None = Field(description="Set when `succeeded`.")
     error: JobError | None = Field(description="Set when `failed`.")
     warnings: list[JobWarning]

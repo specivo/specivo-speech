@@ -23,6 +23,8 @@ log = logging.getLogger("store.locks")
 
 # Lock keys of the service (the migration lock is 7211934001, in store.alembic.env).
 BLOB_SWEEP_LOCK = 7211934002
+# The housekeeper's retention sweep and tenant purges (added in 0.2.0).
+RETENTION_LOCK = 7211934003
 
 
 class SessionLock:

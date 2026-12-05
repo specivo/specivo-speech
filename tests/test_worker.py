@@ -376,12 +376,12 @@ def test_a_job_of_a_dead_worker_runs_again_and_spends_no_attempt(north: Tenant, 
     ]
 
 
-def test_the_housekeeper_sweeps_in_the_background(north: Tenant, blobs: BlobStore) -> None:
+def test_lease_recovery_sweeps_in_the_background(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs)
     gone = _worker(blobs)
     assert claims.claim(gone.worker_id, gone.config) is not None
     _expire_all_leases()
-    keeper = recovery.Housekeeper(QueueConfig(sweep_secs=0.05)).start()
+    keeper = recovery.LeaseRecovery(QueueConfig(sweep_secs=0.05)).start()
     try:
         deadline = time.monotonic() + 5
         while _job(north, job_id).status != "queued" and time.monotonic() < deadline:

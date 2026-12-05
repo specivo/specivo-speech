@@ -12,6 +12,10 @@ render is done); a transcript larger than ``TRANSCRIPT_RENDER_MAX_MB`` is not re
 is kept in a bounded in-memory cache (``TRANSCRIPT_RENDER_CACHE_MB``), so repeating a
 request costs no render. A cached rendering is used only after the transcript's row was
 found for the tenant.
+
+A deleted transcript (added in 0.2.0: by retention, or by ``DELETE /v1/transcripts/{id}``)
+keeps its row as a tombstone: reading it answers 410 ``transcript_expired`` or
+``transcript_deleted``. Deleting goes through ``store.repos.deletions`` with a receipt.
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
-from specivo_speech.store.repos import jobs, transcripts
+from specivo_speech.store.repos import deletions, jobs, transcripts
 from specivo_speech.store.rows import TranscriptRow
 from specivo_speech.transcript import storage, v1
 from specivo_speech.transcript.export import EXPORTS, Options, View
@@ -87,14 +91,44 @@ def _for_job(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> Tran
     row = transcripts.get(conn, tenant, uuid.UUID(transcript_id)) if transcript_id else None
     if row is None:
         raise ApiError(409, ErrorCode.TRANSCRIPT_UNAVAILABLE, f"The job {job.status} without a transcript.")
-    return row
+    return _live(row)
 
 
 def _by_id(conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID) -> TranscriptRow:
     row = transcripts.get(conn, tenant, transcript_id)
     if row is None:
         raise not_found("transcript")
-    return row
+    return _live(row)
+
+
+def _live(row: TranscriptRow) -> TranscriptRow:
+    """The row of a transcript that still has its content; 410 for a tombstone."""
+    if row.deleted_at is None:
+        return row
+    if row.deleted_by == "expiry":
+        raise ApiError(410, ErrorCode.TRANSCRIPT_EXPIRED, "The transcript was deleted by retention.")
+    raise ApiError(410, ErrorCode.TRANSCRIPT_DELETED, "The transcript was deleted.")
+
+
+def _delete(
+    conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID, key_id: uuid.UUID | None
+) -> deletions.Deletion:
+    if transcripts.get(conn, tenant, transcript_id) is None:
+        raise not_found("transcript")
+    return deletions.delete_transcripts(conn, tenant, [transcript_id], deletions.Asked("api", key_id=key_id))
+
+
+async def delete(
+    tenant: TenantContext, transcript_id: uuid.UUID, store: BlobStore, key_id: uuid.UUID | None = None
+) -> uuid.UUID | None:
+    """Delete the transcript's content now (its row stays as a tombstone); the receipt's
+    id (None: it was deleted already). 404 when unknown."""
+    from specivo_speech.api.v1.services.files import remove_blobs
+
+    async with abegin(tenant) as conn:
+        deletion = await conn.run_sync(_delete, tenant, transcript_id, key_id)
+    await remove_blobs(tenant, store, deletion)
+    return deletion.receipt_id
 
 
 @dataclass(frozen=True)

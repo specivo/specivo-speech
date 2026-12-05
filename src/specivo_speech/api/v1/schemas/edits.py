@@ -144,13 +144,16 @@ class EditVerification(ResponseModel):
 
 
 class DeletionReceipt(ResponseModel):
-    """What a deletion removed. Added in 0.2.0."""
+    """What a deletion removed. Added in 0.2.0. Every deletion writes one: the audit record
+    of what went, why, and who asked."""
 
     id: uuid.UUID
     cause: str = open_string(
-        ("api", "delete_source", "retention", "job_delete"),
-        "`api`: `DELETE /v1/files/{id}`; `delete_source`: an edit; `retention`: a job's "
-        "`retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` (its outputs).",
+        ("api", "delete_source", "retention", "job_delete", "expiry", "purge"),
+        "`api`: `DELETE /v1/files/{id}` or `DELETE /v1/transcripts/{id}`; `delete_source`: an edit; "
+        "`retention`: a job's `retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` "
+        "(its outputs); `expiry`: the housekeeper, at the expiry (`expires_at`) of files, transcripts or job "
+        "records; `purge`: the tenant's purge by the operator.",
     )
     file_ids: list[uuid.UUID] = Field(
         description="The files marked deleted: the one asked for first, then those that held the same audio."
@@ -164,3 +167,15 @@ class DeletionReceipt(ResponseModel):
     )
     deleted_at: datetime = Field(description="When the files were marked deleted.")
     completed_at: datetime | None = Field(description="When the blob removal ended; null while it runs.")
+    transcript_ids: list[uuid.UUID] = Field(
+        default_factory=list, description="The transcripts deleted (their rows stay as tombstones)."
+    )
+    job_ids: list[uuid.UUID] = Field(default_factory=list, description="The job records deleted by expiry.")
+    counts: dict[str, int] | None = Field(
+        default=None, description="A purge: the rows deleted, by kind. Null for every other cause."
+    )
+    expires_at: datetime | None = Field(
+        default=None,
+        description="When the receipt itself is deleted (the deployment's `RETENTION_RECEIPT_DAYS` after "
+        "`deleted_at`); null: kept until deleted. Added in 0.2.0.",
+    )

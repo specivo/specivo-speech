@@ -2,9 +2,9 @@
 
 Only options the service can honour are accepted; unknown fields are refused with
 ``422 invalid_params``, so a client never believes an option took effect when it did
-not. ``language_candidates`` and ``code_switching`` were added in 0.2.0. Later releases add fields
-(``hints``, ``processing``, ``fallback``, ``audio``, ``webhook``, ``url``,
-``retention.transcript_days``, speaker bounds, per-language model pins) without changing
+not. ``language_candidates``, ``code_switching`` and ``retention.transcript_days`` were
+added in 0.2.0. Later releases add fields (``hints``, ``processing``, ``fallback``,
+``audio``, ``webhook``, ``url``, speaker bounds, per-language model pins) without changing
 these; until then each of them is refused like any unknown field.
 """
 
@@ -52,6 +52,18 @@ RETENTION_SOURCE_TEXT = (
 
 class Retention(RequestModel):
     source: SourceRetention = Field(default=SourceRetention.KEEP, description=RETENTION_SOURCE_TEXT)
+
+
+TRANSCRIPT_DAYS_TEXT = (
+    "Days the transcript is kept after it is stored; then it is deleted (410 `transcript_expired`). "
+    "Default: the tenant's period (the deployment's `RETENTION_TRANSCRIPT_DAYS` unless the tenant has its own). "
+    "At most the deployment's cap (`RETENTION_TRANSCRIPT_MAX_DAYS`; above it: 422 `invalid_params`, "
+    "`out_of_range`). Added in 0.2.0."
+)
+
+
+class TranscriptionRetention(Retention):
+    transcript_days: int | None = Field(default=None, ge=1, le=36500, description=TRANSCRIPT_DAYS_TEXT)
 
 
 ModelId = Annotated[str, StringConstraints(min_length=1, max_length=100)]
@@ -144,7 +156,7 @@ class TranscriptionOptions(RequestModel):
         description="0 to 9; higher runs first. Above the tenant's `max_priority` (5 unless the operator "
         "set another): 422 `priority_not_allowed` with `details.max_priority`.",
     )
-    retention: Retention | None = None
+    retention: TranscriptionRetention | None = None
     client_ref: ClientRef | None = None
     metadata: Metadata | None = None
 

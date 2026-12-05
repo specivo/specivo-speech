@@ -22,7 +22,7 @@ from specivo_speech.store.tables import metadata
 from tests.conftest import database_settings, reset_schema
 
 # The newest revision.
-HEAD = "0003_deletion_receipts"
+HEAD = "0004_retention"
 
 CATALOG = {
     "constraints": """
@@ -296,7 +296,7 @@ def test_the_deletion_receipts_revision_upgrades_and_downgrades_with_data(store_
                     ),
                     {"id": new_id(), "t": tenant_id, "s": status, "h": "0" * 64},
                 )
-        migrate.move_to(HEAD, store_engines)
+        migrate.move_to("0003_deletion_receipts", store_engines)
         assert "deletion_receipts" in _tables(store_engines)
         with guard.unguarded(), store_engines.connect() as conn:
             found = conn.execute(
@@ -327,6 +327,80 @@ def test_the_deletion_receipts_revision_upgrades_and_downgrades_with_data(store_
         assert "deletion_receipts" not in _tables(store_engines)
         with guard.unguarded(), store_engines.connect() as conn:
             assert conn.execute(text("SELECT count(*) FROM tenants")).scalar() == 1
+        migrate.move_to(HEAD, store_engines)
+        assert migrate.current_revision(store_engines) == HEAD
+    finally:
+        reset_schema(store_engines)
+
+
+def test_the_retention_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0004 on a database of 0003 with a file, a finished job, a transcript and a receipt:
+    nothing is backfilled (null: kept until deleted), the receipt gets empty lists; the
+    downgrade drops what 0003 cannot hold (receipts of the new causes, transcript
+    tombstones) and keeps the rest; the upgrade runs again."""
+    from specivo_speech.core.ids import new_id
+
+    ids = {name: new_id() for name in ("tenant", "file", "job", "transcript", "gone", "receipt", "new_receipt")}
+    try:
+        migrate.downgrade(store_engines, "0003_deletion_receipts")
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text("INSERT INTO tenants (id, name, created_at) VALUES (:tenant, 'north', now())"), ids)
+            conn.execute(
+                text(
+                    "INSERT INTO files (id, tenant_id, status, role, blob_key, created_at, updated_at) "
+                    "VALUES (:file, :tenant, 'ready', 'source', 'k', now(), now())"
+                ),
+                ids,
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO jobs (id, tenant_id, type, status, pool, request, input_file_id, created_at, "
+                    "updated_at, started_at, finished_at) VALUES (:job, :tenant, 'transcription', 'succeeded', "
+                    "'inference', '{}', :file, now(), now(), now(), now())"
+                ),
+                ids,
+            )
+            for transcript in ("transcript", "gone"):
+                conn.execute(
+                    text(
+                        "INSERT INTO transcripts (id, tenant_id, job_id, blob_key, bytes, sha256, json_bytes, "
+                        "format_version, created_at) VALUES (:id, :tenant, :job, :key, 1, :h, 1, 1, now())"
+                    ),
+                    {**ids, "id": ids[transcript], "key": f"t-{transcript}", "h": "0" * 64},
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO deletion_receipts (id, tenant_id, cause, file_ids, created_at) "
+                    "VALUES (:receipt, :tenant, 'api', '[]', now())"
+                ),
+                ids,
+            )
+        migrate.move_to(HEAD, store_engines)
+        with guard.unguarded(), store_engines.begin() as conn:
+            file = conn.execute(text("SELECT expires_at, keep_after_use_secs FROM files")).one()
+            job = conn.execute(text("SELECT expires_at, retain_secs FROM jobs")).one()
+            transcript = conn.execute(
+                text("SELECT expires_at, deleted_at FROM transcripts WHERE id = :transcript"), ids
+            ).one()
+            receipt = conn.execute(text("SELECT transcript_ids, job_ids, counts FROM deletion_receipts")).one()
+            assert tuple(file) == (None, None) and tuple(job) == (None, None) and tuple(transcript) == (None, None)
+            assert tuple(receipt) == ([], [], None)
+            conn.execute(text("UPDATE transcripts SET deleted_at = now(), deleted_by = 'expiry' WHERE id = :gone"), ids)
+            conn.execute(
+                text(
+                    "INSERT INTO deletion_receipts (id, tenant_id, cause, file_ids, transcript_ids, created_at) "
+                    "VALUES (:new_receipt, :tenant, 'expiry', '[]', '[]', now())"
+                ),
+                ids,
+            )
+        for bad in ("deleted_by = 'expiry'", "deleted_at = now()", "deleted_at = now(), deleted_by = 'other'"):
+            with pytest.raises(Exception), guard.unguarded(), store_engines.begin() as conn:  # noqa: B017, PT011
+                conn.execute(text(f"UPDATE transcripts SET {bad} WHERE id = :transcript"), ids)
+        migrate.downgrade(store_engines, "0003_deletion_receipts")
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert [r[0] for r in conn.execute(text("SELECT id FROM transcripts"))] == [ids["transcript"]]
+            assert [r[0] for r in conn.execute(text("SELECT id FROM deletion_receipts"))] == [ids["receipt"]]
+            assert conn.execute(text("SELECT count(*) FROM jobs")).scalar() == 1
         migrate.move_to(HEAD, store_engines)
         assert migrate.current_revision(store_engines) == HEAD
     finally:

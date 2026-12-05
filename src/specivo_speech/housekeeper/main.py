@@ -1,0 +1,200 @@
+"""The housekeeper process: ``specivo-speech housekeeper``. Added in 0.2.0.
+
+The one process of a deployment that makes outbound calls and deletes by time:
+
+- **webhook delivery** (``webhooks.dispatch``; off with ``WEBHOOK_DELIVERY_ENABLED=false``,
+  or when ``SPEECH_SECRET_KEY`` is not set);
+- the **retention sweep** (``housekeeper.retention``: expiry, receipts, idempotency keys,
+  old deliveries, tenant purges) every ``HOUSEKEEPER_SWEEP_SECS``;
+- the **blob sweep** (``blob.sweep``: orphaned blobs) every ``BLOB_SWEEP_SECS``.
+
+It loads no model and runs no job; it needs the database, the blob store and (for
+webhooks) a way out to the receivers. Run one or more: each sweep holds an advisory lock
+per run (one housekeeper sweeps per interval), and the delivery claims are leased.
+Lease recovery of jobs stays in the daemons, so jobs come back without a housekeeper.
+
+Like the daemons it registers a row in ``workers`` (``kind = housekeeper``) and keeps
+its heartbeat; the operator status (``GET /v1/admin/status``) lists it. SIGTERM and SIGINT stop it: the sweeps
+end between items, attempts in flight finish (each bounded by ``WEBHOOK_TIMEOUT_SECS``),
+the row is marked stopped, exit code 0. A signal during the start (waiting for the
+database) stops it the same way.
+"""
+
+from __future__ import annotations
+
+import logging
+import signal
+import socket
+import threading
+import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import Any
+
+from specivo_speech.core.ids import new_id
+from specivo_speech.core.release import release_version
+from specivo_speech.core.settings import HousekeeperSettings
+
+log = logging.getLogger("housekeeper")
+
+shutdown_flag = threading.Event()
+
+# Worker row heartbeat.
+HEARTBEAT_SECS = 30.0
+# The first sweeps wait this long after the start: a housekeeper in a restart loop does
+# not sweep each time.
+FIRST_SWEEP_SECS = 60.0
+# How long shutdown waits for a sweep to end its current item.
+SWEEP_STOP_SECS = 15.0
+
+
+def _handle_signal(signum: int, _frame: object) -> None:
+    log.info("Received %s; stopping", signal.Signals(signum).name)
+    shutdown_flag.set()
+
+
+@contextmanager
+def _shutdown_on_signals() -> Generator[None]:
+    previous = {sig: signal.signal(sig, _handle_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def main() -> None:
+    """Run the housekeeper until SIGTERM or SIGINT."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    with _shutdown_on_signals():
+        run(HousekeeperSettings(), shutdown_flag)
+
+
+def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
+    """Start, serve until ``stop`` is set, stop."""
+    from specivo_speech.blob.factory import open_store
+    from specivo_speech.store.engine import dispose_sync
+    from specivo_speech.store.migrate import wait_for_schema
+
+    settings.require_database_password()
+    log.info("Housekeeper starting")
+    if not wait_for_schema(settings.migrate_on_start, stop):
+        log.info("Stopped while starting")
+        dispose_sync()
+        return
+    worker_id = _register()
+    loops = [
+        loop
+        for loop in (
+            _retention_sweep(settings, open_store(settings)),
+            _blob_sweep(settings, open_store(settings)),
+        )
+        if loop is not None
+    ]
+    webhooks = webhook_loop(settings)
+    for loop in loops:
+        loop.start()
+    _set_state(worker_id, "idle")
+    try:
+        while not stop.wait(HEARTBEAT_SECS):
+            _heartbeat(worker_id)
+    finally:
+        if webhooks is not None:
+            webhooks.stop()
+        for loop in loops:
+            loop.stop(SWEEP_STOP_SECS)
+        _set_state(worker_id, "stopped")
+        dispose_sync()
+    log.info("Housekeeper stopped")
+
+
+def _register() -> uuid.UUID:
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import workers
+
+    worker_id = new_id()
+    with begin() as conn:
+        workers.register(
+            conn,
+            workers.NewWorker(id=worker_id, kind="housekeeper", host=socket.gethostname(), version=release_version()),
+        )
+    return worker_id
+
+
+def _set_state(worker_id: uuid.UUID, state: str) -> None:
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import workers
+
+    try:
+        with begin() as conn:
+            workers.update_state(conn, worker_id, state=state)
+    except Exception as exc:
+        log.warning("Could not mark the housekeeper %s: %s", state, str(exc).strip()[:200])
+
+
+def _heartbeat(worker_id: uuid.UUID) -> None:
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import workers
+
+    try:
+        with begin() as conn:
+            workers.heartbeat(conn, worker_id)
+    except Exception as exc:
+        log.warning("Heartbeat failed: %s", str(exc).strip()[:200])
+
+
+def _retention_sweep(settings: HousekeeperSettings, store: Any) -> Any:
+    """The retention sweep loop (not started)."""
+    from specivo_speech.blob.sweep import SweepLoop
+    from specivo_speech.housekeeper.retention import RetentionSweeper
+    from specivo_speech.store.engine import sync_engine
+    from specivo_speech.store.locks import RETENTION_LOCK, SessionLock
+
+    sweeper = RetentionSweeper(
+        store,
+        settings.retention_limits(),
+        batch=settings.housekeeper_sweep_batch,
+        max_secs=settings.housekeeper_sweep_max_secs,
+        webhook_keep_secs=settings.webhook_deliveries_keep_days * 86400,
+    )
+    every = settings.housekeeper_sweep_secs
+    return SweepLoop(
+        sweeper,
+        every,
+        first_after_secs=min(FIRST_SWEEP_SECS, every),
+        lock=SessionLock(RETENTION_LOCK, sync_engine),
+        name="retention-sweep",
+    )
+
+
+def _blob_sweep(settings: HousekeeperSettings, store: Any) -> Any:
+    """The blob sweep loop (not started), or None when ``BLOB_SWEEP_SECS`` is 0."""
+    from specivo_speech.blob.sweep import BlobSweeper, SweepLoop
+
+    if settings.blob_sweep_secs <= 0:
+        return None
+    sweeper = BlobSweeper(
+        store,
+        grace_secs=settings.blob_orphan_grace_secs,
+        batch=settings.blob_sweep_batch,
+        max_secs=settings.blob_sweep_max_secs,
+    )
+    return SweepLoop(
+        sweeper, settings.blob_sweep_secs, first_after_secs=min(FIRST_SWEEP_SECS, settings.blob_sweep_secs)
+    )
+
+
+def webhook_loop(settings: HousekeeperSettings) -> Any:
+    """The webhook loop, started (``webhooks.dispatch``), unless
+    WEBHOOK_DELIVERY_ENABLED=false or SPEECH_SECRET_KEY is not set (it could sign
+    nothing: it leaves the deliveries pending instead of spending their attempts)."""
+    if not settings.webhook_delivery_enabled:
+        log.info("Webhook delivery is off (WEBHOOK_DELIVERY_ENABLED=false)")
+        return None
+    from specivo_speech.webhooks.dispatch import DeliveryConfig, Dispatcher
+
+    config = DeliveryConfig.from_settings(settings)
+    if config.box is None:
+        log.warning("Webhook delivery is off: SPEECH_SECRET_KEY is not set")
+        return None
+    return Dispatcher(config).start()

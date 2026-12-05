@@ -3,7 +3,8 @@
 The Alembic revisions (``store/alembic/versions/``) create exactly these tables; a test
 compares the catalogue of both and fails on any difference. Since 0.1.0 was published,
 an applied revision is never edited: a schema change edits this module and adds a new
-revision (``0002_webhooks`` added the webhook tables).
+revision (``0002_webhooks`` added the webhook tables, ``0004_retention`` the expiry
+columns).
 
 Rules:
 
@@ -167,6 +168,9 @@ files = Table(
     Column("deleted_at", UTCDateTime(), nullable=True),
     _created_at(),
     _updated_at(),
+    # An upload kept this long after its last job ended (added in 0.2.0): the expiry
+    # sweep moves expires_at on while jobs read it. Null: expires_at is fixed.
+    Column("keep_after_use_secs", BigInt, nullable=True),
     UniqueConstraint("tenant_id", "id"),
     ForeignKeyConstraint(
         ["tenant_id", "derived_from_id"],
@@ -195,6 +199,20 @@ files = Table(
         unique=True,
         postgresql_where=text("role = 'recognition' AND status <> 'deleted'"),
         sqlite_where=text("role = 'recognition' AND status <> 'deleted'"),
+    ),
+    # The expiry sweep (added in 0.2.0): live files by expiry.
+    Index(
+        "ix_files_expires_at",
+        "expires_at",
+        postgresql_where=text("status <> 'deleted' AND expires_at IS NOT NULL"),
+        sqlite_where=text("status <> 'deleted' AND expires_at IS NOT NULL"),
+    ),
+    # The tombstone sweep (added in 0.2.0): deleted files by when.
+    Index(
+        "ix_files_deleted_at",
+        "deleted_at",
+        postgresql_where=text("status = 'deleted'"),
+        sqlite_where=text("status = 'deleted'"),
     ),
     # The list filter ?client_ref=, newest first.
     Index(
@@ -248,6 +266,10 @@ jobs = Table(
     _updated_at(),
     Column("started_at", UTCDateTime(), nullable=True),
     Column("finished_at", UTCDateTime(), nullable=True),
+    # The record is kept this long after the job ended (added in 0.2.0; null: until
+    # deleted); expires_at is set with finished_at and cleared by a retry.
+    Column("retain_secs", BigInt, nullable=True),
+    Column("expires_at", UTCDateTime(), nullable=True),
     UniqueConstraint("tenant_id", "id"),
     # Purge deletes a tenant's jobs before its keys: NO ACTION, no index on key_id.
     ForeignKeyConstraint(
@@ -294,6 +316,14 @@ jobs = Table(
         "id",
         postgresql_where=text("client_ref IS NOT NULL"),
         sqlite_where=text("client_ref IS NOT NULL"),
+    ),
+    # The expiry sweep (added in 0.2.0): ended jobs by expiry. Set once, when the job
+    # ends (never on a heartbeat).
+    Index(
+        "ix_jobs_expires_at",
+        "expires_at",
+        postgresql_where=text("expires_at IS NOT NULL"),
+        sqlite_where=text("expires_at IS NOT NULL"),
     ),
     # A tenant's open jobs (?status=queued|running), newest first. Small: open jobs only.
     Index(
@@ -371,7 +401,14 @@ transcripts = Table(
     Column("complete", Boolean, nullable=False, server_default=text("true")),
     Column("expires_at", UTCDateTime(), nullable=True),
     _created_at(),
+    # A deleted transcript stays as a tombstone with its job (added in 0.2.0): its
+    # content is gone; ``expiry`` (410 transcript_expired) or ``api`` (410
+    # transcript_deleted).
+    Column("deleted_at", UTCDateTime(), nullable=True),
+    Column("deleted_by", Text, nullable=True),
     UniqueConstraint("tenant_id", "id"),
+    CheckConstraint("deleted_by IS NULL OR deleted_by IN ('expiry', 'api')", name="deleted_by"),
+    CheckConstraint("(deleted_at IS NULL) = (deleted_by IS NULL)", name="deleted_at"),
     ForeignKeyConstraint(
         ["tenant_id", "job_id"],
         ["jobs.tenant_id", "jobs.id"],
@@ -379,6 +416,13 @@ transcripts = Table(
         name="fk_transcripts_tenant_id_job_id_jobs",
     ),
     Index("ix_transcripts_tenant_id_job_id", "tenant_id", "job_id"),
+    # The expiry sweep (added in 0.2.0): live transcripts by expiry.
+    Index(
+        "ix_transcripts_expires_at",
+        "expires_at",
+        postgresql_where=text("deleted_at IS NULL AND expires_at IS NOT NULL"),
+        sqlite_where=text("deleted_at IS NULL AND expires_at IS NOT NULL"),
+    ),
     info=TENANT,
 )
 
@@ -604,7 +648,8 @@ idempotency_keys = Table(
     info=TENANT,
 )
 
-DELETION_CAUSES = ("api", "delete_source", "retention", "job_delete")
+# ``expiry`` (the housekeeper's sweeps) and ``purge`` (a tenant purge) added with 0004.
+DELETION_CAUSES = ("api", "delete_source", "retention", "job_delete", "expiry", "purge")
 
 # What a deletion removed, kept after the content is gone (added in 0.2.0). Ids and
 # counts only, never a name or a checksum.
@@ -623,6 +668,10 @@ deletion_receipts = Table(
     Column("blobs_removed", Integer, nullable=False, server_default=text("0")),
     _created_at(),
     Column("completed_at", UTCDateTime(), nullable=True),
+    # Added with 0004: transcripts and job records deleted, and a purge's counts.
+    Column("transcript_ids", JSONType, nullable=False, server_default=text("'[]'")),
+    Column("job_ids", JSONType, nullable=False, server_default=text("'[]'")),
+    Column("counts", JSONType, nullable=True),
     UniqueConstraint("tenant_id", "id"),
     CheckConstraint(_in("cause", DELETION_CAUSES), name="cause"),
     CheckConstraint("blobs >= 0 AND blobs_removed >= 0 AND blobs_removed <= blobs", name="blobs"),

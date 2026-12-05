@@ -20,7 +20,9 @@ defaults are the ones the processes used before they shared this module.
 - ``SandboxSettings``: ``MEDIA_SANDBOX`` (daemon and realtime worker).
 - ``BlobSettings``: the blob store (local directory or S3) and its sweep (API and daemon).
 - ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
-- ``WebhookSettings``: the secret key, the egress rules and webhook delivery (API and daemon).
+- ``WebhookSettings``: the secret key, the egress rules and webhook delivery (API and housekeeper).
+- ``RetentionSettings``: retention defaults and caps (API, housekeeper, ``tenants set``).
+- ``HousekeeperSettings``: the housekeeper process (sweeps, purges, webhook delivery).
 
 Rules shared by every class:
 
@@ -47,6 +49,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, f
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
+from specivo_speech.core.retention import KINDS, Limits
 
 if TYPE_CHECKING:
     from sqlalchemy import URL
@@ -141,7 +144,7 @@ class BlobSettings(BaseSettings):
 
     ``BLOB_STORE=local`` keeps them under ``BLOB_LOCAL_DIR`` (one host, or a volume all
     processes mount); ``s3`` in an S3-compatible bucket (required when workers run on
-    several hosts). The orphan sweep runs in the daemon's housekeeping loop.
+    several hosts). The orphan sweep runs in the housekeeper.
     """
 
     model_config = _COMMON
@@ -167,7 +170,7 @@ class BlobSettings(BaseSettings):
     # A CA bundle file for an endpoint whose certificate a private authority signed.
     s3_ca_bundle: str | None = Field(default=None, alias="S3_CA_BUNDLE")
 
-    # The orphan sweep (one daemon at a time, in a thread of its own): every
+    # The orphan sweep (housekeeper; one at a time, in a thread of its own): every
     # BLOB_SWEEP_SECS (0: off), at most BLOB_SWEEP_BATCH blobs and rows and
     # BLOB_SWEEP_MAX_SECS per run. A blob without a row is deleted once it is older than
     # BLOB_ORPHAN_GRACE_SECS: keep that above the longest upload plus clock skew between
@@ -305,8 +308,8 @@ class WebhookSettings(BaseSettings):
     """Webhooks (``webhooks``): secrets at rest, the egress rules, and delivery.
 
     The API reads the secret key (to seal a new endpoint's signing secret), the egress
-    rules (to check a URL at registration) and the per-tenant limit; the daemon reads all
-    of it (its housekeeping delivers).
+    rules (to check a URL at registration) and the per-tenant limit; the housekeeper reads
+    all of it (it delivers).
     """
 
     model_config = _COMMON
@@ -327,8 +330,7 @@ class WebhookSettings(BaseSettings):
     # host loopback, and loopback allowed in EGRESS_ALLOW_CIDRS). Local development.
     webhook_allow_http_loopback: EnvFlag = Field(default=False, alias="WEBHOOK_ALLOW_HTTP_LOOPBACK")
     webhook_max_endpoints_per_tenant: int = Field(default=20, ge=1, le=1000, alias="WEBHOOK_MAX_ENDPOINTS_PER_TENANT")
-    # Daemon: deliver webhooks from this daemon's housekeeping. Turn it off on workers
-    # that must not make outbound calls; keep it on in at least one daemon.
+    # Housekeeper: deliver webhooks (the only process that does since 0.2.0).
     webhook_delivery_enabled: EnvFlag = Field(default=True, alias="WEBHOOK_DELIVERY_ENABLED")
     # One attempt: connect, send and the answer's status, all within this time.
     webhook_timeout_secs: float = Field(default=10.0, ge=1, le=60, alias="WEBHOOK_TIMEOUT_SECS")
@@ -336,7 +338,7 @@ class WebhookSettings(BaseSettings):
         default=tuple(float(s) for s in DEFAULT_WEBHOOK_RETRY_SCHEDULE.split(",")),
         alias="WEBHOOK_RETRY_SCHEDULE",
     )
-    # Deliveries in flight per daemon, and per endpoint over every daemon.
+    # Deliveries in flight per housekeeper, and per endpoint over every housekeeper.
     webhook_concurrency: int = Field(default=8, ge=1, le=64, alias="WEBHOOK_CONCURRENCY")
     webhook_max_in_flight_per_endpoint: int = Field(default=4, ge=1, le=64, alias="WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT")
     # How often the housekeeping looks for new events and due deliveries.
@@ -378,7 +380,38 @@ class WebhookSettings(BaseSettings):
         return current, tuple(k.strip() for k in previous.split(",") if k.strip())
 
 
-class Settings(ProxySettings, BlobSettings, JobSettings, WebhookSettings, DatabaseSettings):
+def _days(name: str, default: int) -> Any:
+    return Field(default=default, ge=0, le=36500, alias=name)
+
+
+class RetentionSettings(BaseSettings):
+    """Retention (``core.retention``): a default and a cap per kind; 0 = keep until
+    deleted (a default of 0 needs a cap of 0; a cap of 0 is no cap). Added in 0.2.0."""
+
+    model_config = _COMMON
+
+    retention_source_hours: int = _days("RETENTION_SOURCE_HOURS", 24)
+    retention_source_max_hours: int = _days("RETENTION_SOURCE_MAX_HOURS", 720)
+    retention_output_days: int = _days("RETENTION_OUTPUT_DAYS", 7)
+    retention_output_max_days: int = _days("RETENTION_OUTPUT_MAX_DAYS", 90)
+    retention_transcript_days: int = _days("RETENTION_TRANSCRIPT_DAYS", 30)
+    retention_transcript_max_days: int = _days("RETENTION_TRANSCRIPT_MAX_DAYS", 365)
+    retention_job_days: int = _days("RETENTION_JOB_DAYS", 90)
+    retention_job_max_days: int = _days("RETENTION_JOB_MAX_DAYS", 365)
+    retention_receipt_days: int = _days("RETENTION_RECEIPT_DAYS", 365)
+
+    @model_validator(mode="after")
+    def _defaults_within_caps(self) -> RetentionSettings:
+        self.retention_limits()  # a default beyond its cap: ValueError
+        return self
+
+    def retention_limits(self) -> Limits:
+        caps = {k: "retention_{}_max_{}".format(*k.rsplit("_", 1)) for k in KINDS}
+        pairs = {k: (getattr(self, f"retention_{k}"), getattr(self, caps[k])) for k in KINDS}
+        return Limits.configured(pairs, self.retention_receipt_days)
+
+
+class Settings(ProxySettings, BlobSettings, JobSettings, WebhookSettings, RetentionSettings, DatabaseSettings):
     """The API process."""
 
     model_config = _COMMON
@@ -737,6 +770,19 @@ class DaemonSettings(
 
     def warm_model_ids(self) -> tuple[str, ...]:
         return tuple(self.warm_models.split(",")) if self.warm_models else ()
+
+
+class HousekeeperSettings(RetentionSettings, BlobSettings, WebhookSettings, DatabaseSettings):
+    """The housekeeper process (``specivo_speech.housekeeper``). Added in 0.2.0."""
+
+    model_config = _COMMON
+
+    # The retention sweep: every HOUSEKEEPER_SWEEP_SECS, at most HOUSEKEEPER_SWEEP_BATCH
+    # rows per step and HOUSEKEEPER_SWEEP_MAX_SECS per run (the rest in the next run).
+    housekeeper_sweep_secs: float = Field(default=300.0, gt=0, le=86400, alias="HOUSEKEEPER_SWEEP_SECS")
+    housekeeper_sweep_batch: int = Field(default=500, ge=1, le=10_000, alias="HOUSEKEEPER_SWEEP_BATCH")
+    housekeeper_sweep_max_secs: float = Field(default=120.0, gt=0, alias="HOUSEKEEPER_SWEEP_MAX_SECS")
+    migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")
 
 
 def load_daemon_settings() -> DaemonSettings:

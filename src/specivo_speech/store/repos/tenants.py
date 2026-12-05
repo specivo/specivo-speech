@@ -69,6 +69,47 @@ def set_quota(conn: Connection, tenant_id: uuid.UUID, name: str, value: Any) -> 
 
 
 @cross_tenant
+def set_retention(conn: Connection, tenant_id: uuid.UUID, kind: str, value: int | None) -> bool:
+    """Set one retention period of a tenant (``core.retention``; checked by the caller);
+    None removes it (the deployment's default applies)."""
+    row = get(conn, tenant_id)
+    if row is None or row.status == "deleted":
+        return False
+    retention = {k: v for k, v in row.retention.items() if k != kind}
+    if value is not None:
+        retention[kind] = value
+    stmt = update(tenants).where(tenants.c.id == tenant_id).values(retention=retention, updated_at=utcnow())
+    return changed(conn.execute(stmt))
+
+
+@cross_tenant
+def mark_deleting(conn: Connection, tenant_id: uuid.UUID) -> bool:
+    """Start a purge: the tenant's keys stop at once and its queued jobs are no longer
+    claimed; the housekeeper deletes its data, then ``mark_deleted``."""
+    stmt = (
+        update(tenants)
+        .where(tenants.c.id == tenant_id, tenants.c.status.in_(_SETTABLE_STATUSES))
+        .values(status="deleting", updated_at=utcnow())
+    )
+    return changed(conn.execute(stmt))
+
+
+@cross_tenant
+def deleting(conn: Connection) -> list[uuid.UUID]:
+    """The tenants being purged."""
+    stmt = select(tenants.c.id).where(tenants.c.status == "deleting").order_by(tenants.c.updated_at)
+    return [uuid.UUID(str(i)) for i in conn.execute(stmt).scalars()]
+
+
+@cross_tenant
+def lock_deleting(conn: Connection, tenant_id: uuid.UUID) -> bool:
+    """Lock the tenant's row while it is being purged (False: not ``deleting`` any more:
+    another housekeeper finished the purge)."""
+    stmt = select(tenants.c.id).where(tenants.c.id == tenant_id, tenants.c.status == "deleting").with_for_update()
+    return conn.execute(stmt).first() is not None
+
+
+@cross_tenant
 def mark_deleted(conn: Connection, tenant_id: uuid.UUID) -> bool:
     """Turn a purged tenant into a scrubbed tombstone (the row stays for usage and audit).
 
@@ -77,7 +118,7 @@ def mark_deleted(conn: Connection, tenant_id: uuid.UUID) -> bool:
     """
     stmt = (
         update(tenants)
-        .where(tenants.c.id == tenant_id, tenants.c.status != "deleted")
+        .where(tenants.c.id == tenant_id, tenants.c.status == "deleting")
         .values(
             status="deleted",
             name=f"deleted-{tenant_id}",

@@ -1,0 +1,261 @@
+"""The retention sweep: delete what has expired, with a receipt for every deletion.
+
+One run, every ``HOUSEKEEPER_SWEEP_SECS``, takes these steps in order, each at most
+``HOUSEKEEPER_SWEEP_BATCH`` rows at a time, and stops after ``HOUSEKEEPER_SWEEP_MAX_SECS``
+(the rest waits for the next run):
+
+1. **Files** whose ``expires_at`` has passed. An upload kept "after use"
+   (``keep_after_use_secs``) whose last job ended less than that long ago gets a later
+   expiry instead. A file a queued or running job reads stays (its expiry moves on by
+   ``IN_USE_DELAY_SECS``). The others are deleted through ``store.repos.deletions``
+   (cause ``expiry``), with their recognition audio; then their blobs go.
+2. **Transcripts** whose ``expires_at`` has passed become tombstones (cause ``expiry``:
+   410 ``transcript_expired``); their blobs go.
+3. **Job records** whose ``expires_at`` has passed, unless a live transcript still
+   belongs to the job; their events and transcript tombstones go with them; one receipt
+   per tenant and batch lists the job ids.
+4. **File tombstones** older than the deployment's longest job retention that no job
+   reads and no file was made from (no content and no receipt: the receipt of the
+   deletion stays).
+5. **Receipts** older than ``RETENTION_RECEIPT_DAYS``.
+6. Expired ``Idempotency-Key`` records.
+7. **Webhook deliveries** and outbox events older than ``WEBHOOK_DELIVERIES_KEEP_DAYS``.
+8. **Tenant purges** (``housekeeper.purge``).
+
+Every step finds its rows across tenants (``@cross_tenant``, through a partial index on
+the expiry) and deletes each tenant's rows in a transaction of that tenant, checking the
+expiry again under the row lock: two housekeepers running at once delete each row once.
+The sweep also holds a session advisory lock (``RETENTION_LOCK``), so normally only one
+runs it per interval.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from itertools import groupby
+from typing import Any
+
+from specivo_speech.blob.base import BlobStore
+from specivo_speech.core.ids import time_bound
+from specivo_speech.core.retention import DAY, Limits
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.housekeeper import purge
+from specivo_speech.store.engine import begin
+from specivo_speech.store.repos import deletions, expiry, files, idempotency, transcripts
+from specivo_speech.webhooks import dispatch
+
+log = logging.getLogger("housekeeper.retention")
+
+# A file a job reads when it expires is looked at again this much later.
+IN_USE_DELAY_SECS = 3600
+# File tombstones are kept at least this long (a receipt names them, a job may still).
+MIN_TOMBSTONE_SECS = 7 * DAY
+
+
+@dataclass
+class RetentionReport:
+    """What one run deleted, by step."""
+
+    files: int = 0
+    files_kept: int = 0  # expiry moved on: used recently, or in use
+    transcripts: int = 0
+    jobs: int = 0
+    tombstones: int = 0
+    receipts: int = 0
+    idempotency_keys: int = 0
+    webhook_deliveries: int = 0
+    tenants_purged: int = 0
+    blobs_removed: int = 0
+    failed_steps: list[str] = field(default_factory=list)
+    complete: bool = True  # False: stopped (deadline or shutdown) before the last step
+
+
+def _by_tenant(rows: Iterable[Any]) -> list[tuple[uuid.UUID, list[uuid.UUID]]]:
+    ordered = sorted(rows, key=lambda r: str(r.tenant_id))
+    return [(tenant_id, [r.id for r in group]) for tenant_id, group in groupby(ordered, key=lambda r: r.tenant_id)]
+
+
+def remove_blobs(store: BlobStore, tenant: TenantContext, keys: Sequence[str]) -> int:
+    """Remove a deletion's blobs; how many went. One left behind belongs to no live row,
+    so the blob sweep removes it later."""
+    blobs = store.for_tenant(tenant)
+    removed = 0
+    for key in keys:
+        try:
+            blobs.delete(key)
+            removed += 1
+        except Exception as exc:
+            log.warning("Could not remove a blob of tenant %s: %s", tenant.tenant_id, str(exc).strip()[:200])
+    return removed
+
+
+def _finish(store: BlobStore, tenant: TenantContext, deletion: deletions.Deletion) -> int:
+    removed = remove_blobs(store, tenant, deletion.keys)
+    if deletion.receipt_id is not None:
+        with begin(tenant) as conn:
+            deletions.complete(conn, tenant, deletion.receipt_id, removed)
+    return removed
+
+
+class RetentionSweeper:
+    """One retention run (``run_once``); ``blob.sweep.SweepLoop`` runs it periodically."""
+
+    def __init__(
+        self,
+        store: BlobStore,
+        limits: Limits,
+        *,
+        batch: int = 500,
+        max_secs: float = 120.0,
+        webhook_keep_secs: float | None = None,
+    ) -> None:
+        self.store = store
+        self.limits = limits
+        self.batch = batch
+        self.max_secs = max_secs
+        self.webhook_keep_secs = webhook_keep_secs
+
+    @property
+    def tombstone_secs(self) -> int:
+        """How long a file tombstone stays: the longest a job record may be kept (a job
+        names its input), at least ``MIN_TOMBSTONE_SECS``; without a cap, never removed."""
+        cap = self.limits.cap_secs("job_days")
+        return 0 if cap is None else max(cap, MIN_TOMBSTONE_SECS)
+
+    def steps(self) -> list[tuple[str, Callable[[RetentionReport], None]]]:
+        return [
+            ("files", self._files),
+            ("transcripts", self._transcripts),
+            ("jobs", self._jobs),
+            ("tombstones", self._tombstones),
+            ("receipts", self._receipts),
+            ("idempotency_keys", self._idempotency_keys),
+            ("webhook_deliveries", self._webhook_deliveries),
+            ("purges", self._purges),
+        ]
+
+    def run_once(self, stop: threading.Event | None = None) -> RetentionReport:
+        report = RetentionReport()
+        deadline = time.monotonic() + self.max_secs
+        for name, step in self.steps():
+            if (stop is not None and stop.is_set()) or time.monotonic() > deadline:
+                report.complete = False
+                break
+            try:
+                step(report)
+            except Exception as exc:
+                report.failed_steps.append(name)
+                log.warning("Retention sweep, %s: %s", name, str(exc).strip()[:200])
+        log.info("Retention sweep: %s", report)
+        return report
+
+    # -- 1. files --------------------------------------------------------------------
+
+    def _files(self, report: RetentionReport) -> None:
+        with begin() as conn:
+            due = files.expired(conn, self.batch)
+        for tenant_id, file_ids in _by_tenant(due):
+            tenant = TenantContext(tenant_id)
+            for file_id in file_ids:
+                deletion = self._expire_file(tenant, file_id)
+                if deletion is None:
+                    report.files_kept += 1
+                elif deletion.receipt_id is not None:
+                    report.files += len(deletion.file_ids)
+                    report.blobs_removed += _finish(self.store, tenant, deletion)
+
+    def _expire_file(self, tenant: TenantContext, file_id: uuid.UUID) -> deletions.Deletion | None:
+        """Delete one expired file (and its recognition audio); None when it stays."""
+        now = datetime.now(UTC)
+        with begin(tenant) as conn:
+            file = files.get(conn, tenant, file_id, lock="update")
+            if file is None or file.status == "deleted" or file.expires_at is None or file.expires_at > now:
+                return deletions.Deletion(None, [], [])
+            if file.keep_after_use_secs:
+                used = files.last_use(conn, tenant, file_id)
+                until = used + timedelta(seconds=file.keep_after_use_secs) if used is not None else None
+                if until is not None and until > now:
+                    files.extend_expiry(conn, tenant, file_id, until)
+                    return None
+            deletion = deletions.delete_files(conn, tenant, [file_id], deletions.Asked("expiry"), skip_in_use=True)
+            if deletion.receipt_id is None:  # a queued or running job reads it
+                files.extend_expiry(conn, tenant, file_id, now + timedelta(seconds=IN_USE_DELAY_SECS))
+                return None
+            return deletion
+
+    # -- 2. transcripts --------------------------------------------------------------
+
+    def _transcripts(self, report: RetentionReport) -> None:
+        with begin() as conn:
+            due = transcripts.expired(conn, self.batch)
+        for tenant_id, ids in _by_tenant(due):
+            tenant = TenantContext(tenant_id)
+            with begin(tenant) as conn:
+                deletion = deletions.delete_transcripts(conn, tenant, ids, deletions.Asked("expiry"))
+            report.transcripts += len(deletion.transcript_ids)
+            report.blobs_removed += _finish(self.store, tenant, deletion)
+
+    # -- 3. job records --------------------------------------------------------------
+
+    def _jobs(self, report: RetentionReport) -> None:
+        with begin() as conn:
+            due = expiry.expired_jobs(conn, self.batch)
+        for tenant_id, ids in _by_tenant(due):
+            tenant = TenantContext(tenant_id)
+            with begin(tenant) as conn:
+                gone = expiry.delete_expired_jobs(conn, tenant, ids)
+                deletions.record_jobs(conn, tenant, gone, deletions.Asked("expiry"))
+            report.jobs += len(gone)
+
+    # -- 4. file tombstones ----------------------------------------------------------
+
+    def _tombstones(self, report: RetentionReport) -> None:
+        keep = self.tombstone_secs
+        if keep <= 0:
+            return
+        with begin() as conn:
+            due = files.tombstones(conn, keep, self.batch)
+        for tenant_id, ids in _by_tenant(due):
+            tenant = TenantContext(tenant_id)
+            with begin(tenant) as conn:
+                report.tombstones += len(files.delete_tombstones(conn, tenant, ids))
+
+    # -- 5 to 7. receipts, idempotency keys, webhook deliveries ----------------------
+
+    def _receipts(self, report: RetentionReport) -> None:
+        days = self.limits.receipt_days
+        if days is None:
+            return
+        before = time_bound(datetime.now(UTC) - timedelta(days=days), after=False)
+        while True:
+            with begin() as conn:
+                gone = deletions.expire(conn, before, self.batch)
+            report.receipts += gone
+            if gone < self.batch:
+                return
+
+    def _idempotency_keys(self, report: RetentionReport) -> None:
+        while True:
+            with begin() as conn:
+                gone = idempotency.delete_expired(conn, self.batch)
+            report.idempotency_keys += gone
+            if gone < self.batch:
+                return
+
+    def _webhook_deliveries(self, report: RetentionReport) -> None:
+        if self.webhook_keep_secs is not None:
+            report.webhook_deliveries += dispatch.prune(self.webhook_keep_secs, batch=self.batch)
+
+    # -- 8. tenant purges ------------------------------------------------------------
+
+    def _purges(self, report: RetentionReport) -> None:
+        for result in purge.purge_pending(self.store):
+            if result.done:
+                report.tenants_purged += 1
+                report.blobs_removed += result.blobs

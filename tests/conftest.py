@@ -40,6 +40,8 @@ def _ignore_dotenv() -> None:
         _settings_module.MediaSettings,
         _settings_module.SandboxSettings,
         _settings_module.DaemonSettings,
+        _settings_module.RetentionSettings,
+        _settings_module.HousekeeperSettings,
     ):
         cls.model_config["env_file"] = None
 

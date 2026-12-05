@@ -60,7 +60,7 @@ main options:
 | `word_timings` | `required`, `preferred`, `off` | `preferred` |
 | `diarization` | `required`, `preferred`, `off` | `preferred` |
 | `priority` | 0 to 9, up to the tenant's maximum | 5 |
-| `retention` | `{"source": "keep"}` or `{"source": "delete_on_success"}` | `keep` |
+| `retention` | `source`: `keep` or `delete_on_success`; `transcript_days`: how long the transcript is kept (added in 0.2.0, see [Retention](retention.md)) | `{"source": "keep"}`, the tenant's period |
 | `client_ref`, `metadata` | Your own reference and JSON, returned unchanged | None |
 
 Everything that cannot run on this deployment is refused here with `422` (for example
@@ -126,6 +126,7 @@ The complete contract is the [API reference](../api-reference.md), generated fro
 - [Following a job](polling.md)
 - [Webhooks](webhooks.md): be told when a job ends
 - [Conversions](conversions.md): playback copies, recognition audio, archive copies (added in 0.2.0)
+- [Retention](retention.md): how long uploads, outputs and transcripts are kept; deleting early (added in 0.2.0)
 - [Edits](edits.md): silence, beep or cut time ranges, verified; time maps; deleting the source
   with a receipt (added in 0.2.0)
 - [Languages](languages.md): detection, candidate lists, recordings that switch language

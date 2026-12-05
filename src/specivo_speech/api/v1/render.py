@@ -72,6 +72,7 @@ def job_resource(row: JobRow) -> JobResource:
         created_at=row.created_at,
         started_at=row.started_at,
         finished_at=row.finished_at,
+        expires_at=row.expires_at,
         result=_result(row),
         error=_error(row.error) if row.status == "failed" else None,
         warnings=[JobWarning.model_validate(w) for w in row.warnings or []],

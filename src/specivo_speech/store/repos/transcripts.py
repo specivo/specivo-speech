@@ -1,4 +1,10 @@
-"""Transcripts: the row of a stored transcript document (the content is a blob)."""
+"""Transcripts: the row of a stored transcript document (the content is a blob).
+
+A transcript expires ``keep_secs`` after it was stored (added in 0.2.0). A deleted one
+(by expiry or ``DELETE /v1/transcripts/{id}``) stays as a tombstone with its job:
+``deleted_at`` and ``deleted_by`` set, its blob gone; it goes when the job's record goes.
+Only live rows count as stored for the blob sweep.
+"""
 
 from __future__ import annotations
 
@@ -6,13 +12,14 @@ import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
 
-from sqlalchemy import Connection, insert, select
+from sqlalchemy import Connection, insert, select, update
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import all_rows, identity, one, one_or_none
 from specivo_speech.store.rows import BlobRef, TranscriptRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import transcripts
+from specivo_speech.store.types import utc_after, utcnow
 
 _COLUMNS = tuple(transcripts.c[f] for f in TranscriptRow.__dataclass_fields__)
 
@@ -29,6 +36,8 @@ class NewTranscript:
     languages: list[str] | None = None
     duration_ms: int | None = None
     segment_count: int | None = None
+    # Seconds until it expires; None: kept until deleted.
+    keep_secs: int | None = None
 
 
 @tenant_scoped
@@ -47,6 +56,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewTranscript) -> Trans
             languages=new.languages,
             duration_ms=new.duration_ms,
             segment_count=new.segment_count,
+            expires_at=None if new.keep_secs is None else utc_after(new.keep_secs),
         )
         .returning(*_COLUMNS)
     )
@@ -61,11 +71,13 @@ def get(conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID) -> Tr
 
 @tenant_scoped
 def blob_keys(conn: Connection, tenant: TenantContext, transcript_ids: Collection[uuid.UUID]) -> set[str]:
-    """The blob keys of those of these transcripts that still have a row."""
+    """The blob keys of those of these transcripts that still have a live row."""
     if not transcript_ids:
         return set()
     stmt = select(transcripts.c.blob_key).where(
-        transcripts.c.tenant_id == tenant.tenant_id, transcripts.c.id.in_(list(transcript_ids))
+        transcripts.c.tenant_id == tenant.tenant_id,
+        transcripts.c.id.in_(list(transcript_ids)),
+        transcripts.c.deleted_at.is_(None),
     )
     return set(conn.execute(stmt).scalars())
 
@@ -74,7 +86,9 @@ def blob_keys(conn: Connection, tenant: TenantContext, transcript_ids: Collectio
 def stored_after(conn: Connection, after: uuid.UUID | None, limit: int) -> list[BlobRef]:
     """Transcripts of every tenant in id order after ``after`` (the blob sweep's check
     for missing blobs; reads the primary key)."""
-    stmt = select(transcripts.c.tenant_id, transcripts.c.id, transcripts.c.blob_key)
+    stmt = select(transcripts.c.tenant_id, transcripts.c.id, transcripts.c.blob_key).where(
+        transcripts.c.deleted_at.is_(None)
+    )
     if after is not None:
         stmt = stmt.where(transcripts.c.id > after)
     return all_rows(conn, stmt.order_by(transcripts.c.id).limit(limit), BlobRef)
@@ -82,10 +96,59 @@ def stored_after(conn: Connection, after: uuid.UUID | None, limit: int) -> list[
 
 @tenant_scoped
 def is_stored(conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID, blob_key: str) -> bool:
-    """The transcript's row still exists and names ``blob_key``."""
+    """The transcript's row is still live and names ``blob_key``."""
     stmt = select(transcripts.c.id).where(
         transcripts.c.tenant_id == tenant.tenant_id,
         transcripts.c.id == transcript_id,
         transcripts.c.blob_key == blob_key,
+        transcripts.c.deleted_at.is_(None),
     )
     return conn.execute(stmt).first() is not None
+
+
+@dataclass(frozen=True)
+class Due:
+    tenant_id: uuid.UUID
+    id: uuid.UUID
+
+
+@cross_tenant
+def expired(conn: Connection, limit: int) -> list[Due]:
+    """Live transcripts of every tenant whose ``expires_at`` has passed, the oldest
+    first (``ix_transcripts_expires_at``)."""
+    stmt = (
+        select(transcripts.c.tenant_id, transcripts.c.id)
+        .where(
+            transcripts.c.deleted_at.is_(None),
+            transcripts.c.expires_at.is_not(None),
+            transcripts.c.expires_at <= utcnow(),
+        )
+        .order_by(transcripts.c.expires_at)
+        .limit(limit)
+    )
+    return all_rows(conn, stmt, Due)
+
+
+@dataclass(frozen=True)
+class Gone:
+    id: uuid.UUID
+    blob_key: str
+
+
+@tenant_scoped
+def mark_deleted(
+    conn: Connection, tenant: TenantContext, transcript_ids: Collection[uuid.UUID], *, by: str
+) -> list[Gone]:
+    """Turn these live transcripts into tombstones; ``by="expiry"`` only those whose
+    expiry has passed. Returns what changed (the caller removes the blobs)."""
+    if not transcript_ids:
+        return []
+    stmt = update(transcripts).where(
+        transcripts.c.tenant_id == tenant.tenant_id,
+        transcripts.c.id.in_(list(transcript_ids)),
+        transcripts.c.deleted_at.is_(None),
+    )
+    if by == "expiry":
+        stmt = stmt.where(transcripts.c.expires_at <= utcnow())
+    stmt = stmt.values(deleted_at=utcnow(), deleted_by=by).returning(transcripts.c.id, transcripts.c.blob_key)
+    return all_rows(conn, stmt, Gone)

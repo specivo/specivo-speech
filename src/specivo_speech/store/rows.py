@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from typing import Any
 
@@ -89,6 +89,8 @@ class FileRow:
     # The file this one was made from (the recognition audio of an upload, later
     # conversions and edits).
     derived_from_id: uuid.UUID | None = None
+    # An upload kept this long after its last job ended; None: ``expires_at`` is fixed.
+    keep_after_use_secs: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +105,9 @@ class DeletionReceiptRow:
     blobs_removed: int
     created_at: datetime
     completed_at: datetime | None
+    transcript_ids: list[str] = field(default_factory=list)
+    job_ids: list[str] = field(default_factory=list)
+    counts: dict[str, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +144,8 @@ class JobRow:
     updated_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    # When the record is deleted (set when the job ends; null: open, or kept).
+    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +168,10 @@ class TranscriptRow:
     json_bytes: int  # size of the JSON document
     format_version: int
     created_at: datetime
+    expires_at: datetime | None = None
+    # A tombstone: the content is gone (``expiry`` or ``api``).
+    deleted_at: datetime | None = None
+    deleted_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

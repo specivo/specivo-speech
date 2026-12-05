@@ -172,7 +172,9 @@ def test_a_transcription_request_refuses_unknown_fields():
     with pytest.raises(ValidationError):
         TranscriptionRequest.model_validate({"file_id": file_id, "language": "English"})
     with pytest.raises(ValidationError):
-        TranscriptionRequest.model_validate({"file_id": file_id, "retention": {"transcript_days": 3}})
+        TranscriptionRequest.model_validate({"file_id": file_id, "retention": {"audio_days": 3}})
+    # Added in 0.2.0.
+    TranscriptionRequest.model_validate({"file_id": file_id, "retention": {"transcript_days": 3}})
 
 
 SAMPLE_TRANSCRIPT = {
