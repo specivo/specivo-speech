@@ -265,8 +265,9 @@ def register_inference_worker(
 def skew_app_clock(monkeypatch: Any, module: Any, offset: timedelta) -> None:
     """Make ``datetime.now`` in ``module`` run ``offset`` off the database's clock, as a
     process on another host or in a VM may. Code that compares a stored time with "now"
-    must not notice: it reads "now" from the database. A module that no longer reads the
-    process's clock is left as it is."""
+    must not notice: it reads "now" from the database. Only the name ``datetime`` of the
+    module is replaced (``from datetime import datetime``); a module that no longer reads
+    the process's clock is left as it is."""
     real = datetime
 
     class _Skewed(real):

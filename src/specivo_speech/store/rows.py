@@ -54,7 +54,7 @@ class KeyRow:
     revoked_at: datetime | None
     # ``last_used_at`` is under ``keys.LAST_USED_EVERY_SECS`` old, on the database's clock
     # when the row was read: no new write is due.
-    used_recently: bool = False
+    used_recently: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +70,7 @@ class KeyListing:
     revoked_at: datetime | None
     expires_at: datetime | None
     # ``expires_at`` had passed when listed, on the database's clock.
-    expired: bool = False
+    expired: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +89,9 @@ class FileRow:
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    # ``expires_at`` had passed when the row was read, on the database's clock (the one
+    # the expiry sweep goes by), never the reading process's own.
+    expired: bool
     # The probe of the content (container, streams, duration); null until probed.
     media: dict[str, Any] | None = None
     # The file this one was made from (the recognition audio of an upload, later
@@ -97,9 +100,6 @@ class FileRow:
     # An upload kept this long after its last job ended; None: ``expires_at`` is fixed;
     # 0 (``files.KEPT``) with no ``expires_at``: kept until deleted by its period.
     keep_after_use_secs: int | None = None
-    # ``expires_at`` had passed when the row was read, on the database's clock (the one
-    # the expiry sweep goes by), never the reading process's own.
-    expired: bool = False
 
 
 @dataclass(frozen=True, slots=True)

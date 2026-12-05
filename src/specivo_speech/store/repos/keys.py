@@ -19,8 +19,8 @@ from specivo_speech.store.types import utc_after, utcnow
 # ``last_used_at`` changes at most this often per key.
 LAST_USED_EVERY_SECS = 60
 
-# ``KeyRow.used_recently``: the exact opposite of ``touch_last_used``'s condition, so the
-# API skips the write precisely when the repository would skip it.
+# ``KeyRow.used_recently``: the opposite of ``touch_last_used``'s condition at lookup time
+# (the write runs a moment later and checks again).
 _USED_RECENTLY = and_(
     api_keys.c.last_used_at.is_not(None), api_keys.c.last_used_at >= utc_after(-LAST_USED_EVERY_SECS)
 ).label("used_recently")

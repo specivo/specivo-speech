@@ -239,6 +239,8 @@ def run(
     if batch < 1:
         raise ValueError("batch: 1 or more")
     report = into or BackfillReport(dry_run=dry_run)
+    # The process's clock: it only sorts rows into the report's tallies (the sweep decides
+    # what is due in SQL) and bounds receipts by their UUID v7 ids, which carry it too.
     at = now or datetime.now(UTC)
     with begin() as conn:
         rows = [t for t in tenants.list_all(conn) if t.status in LIVE_TENANTS]
