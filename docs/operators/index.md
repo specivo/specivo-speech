@@ -39,7 +39,10 @@ development password is accepted only with `ENVIRONMENT=development`.
 | Media | `MEDIA_SANDBOX`, `MEDIA_MAX_INPUT_BYTES`, `MEDIA_MAX_DURATION_SECS`, `MEDIA_TOOL_MEMORY_MB`, `MEDIA_THREADS` |
 | Models and engines | `MODELS_DIR`, `MODELS_HOST_DIR` (compose), `MODELS_OVERLAY_DIR`, `MODELS_READ_ONLY`, `ROUTING_RULES`, `DEVICE`, `COMPUTE_TYPE`, `DIARIZE_DEVICE`, `WORKER_MEMORY_BUDGET_MB`, `WORKER_GPU_MEMORY_BUDGET_MB`, `WARM_MODELS`, `ALIGNERS_KEPT`, `MODEL_IDLE_UNLOAD_SECS` |
 | Transcripts | `TRANSCRIPT_RENDERS_PER_TENANT`, `TRANSCRIPT_RENDER_CACHE_MB`, `TRANSCRIPT_RENDER_MAX_MB` |
-| Realtime | `REALTIME_MODELS`, `RECOGNIZE_MAX_SECONDS`, `RECOGNIZE_MAX_BYTES`, `RECOGNIZE_DEADLINE_SECONDS` |
+| Languages | `LANGUAGE_UNCERTAIN_SHARE`, `LANGUAGE_MIXED_SHARE`, `LANGUAGE_MIN_RUN_MS`, `LANGUAGE_MIN_CONFIDENCE`, `LANGUAGE_ISLAND_MS`, `LANGUAGE_ISLAND_CONFIDENCE`, `MAX_LANGUAGES` (added in 0.2.0) |
+| Webhooks | `SPEECH_SECRET_KEY`, `SPEECH_PREVIOUS_SECRET_KEYS`, `EGRESS_ALLOW_CIDRS`, `WEBHOOK_DELIVERY_ENABLED`, `WEBHOOK_TIMEOUT_SECS`, `WEBHOOK_RETRY_SCHEDULE`, `WEBHOOK_CONCURRENCY`, `WEBHOOK_MAX_ENDPOINTS_PER_TENANT`, `WEBHOOK_DISABLE_AFTER_DAYS`, `WEBHOOK_DELIVERIES_KEEP_DAYS` (added in 0.2.0) |
+| Retention and the housekeeper | `RETENTION_SOURCE_HOURS`, `RETENTION_OUTPUT_DAYS`, `RETENTION_TRANSCRIPT_DAYS`, `RETENTION_JOB_DAYS`, `RETENTION_RECEIPT_DAYS` and their `_MAX_` caps, `HOUSEKEEPER_SWEEP_SECS`, `HOUSEKEEPER_SWEEP_BATCH`, `HOUSEKEEPER_SWEEP_MAX_SECS`, `BLOB_SWEEP_SECS` (added in 0.2.0) |
+| Realtime | `REALTIME_MODELS`, `REALTIME_MEMORY_BUDGET_MB`, `REALTIME_GPU_MEMORY_BUDGET_MB`, `REALTIME_COMPUTE_TYPE`, `RECOGNIZE_MAX_SECONDS`, `RECOGNIZE_MAX_BYTES`, `RECOGNIZE_DEADLINE_SECONDS` |
 | Reverse proxy | `ROOT_PATH`, `PROXY_HEADERS`, `FORWARDED_ALLOW_IPS` |
 
 Secrets are never printed by the processes. Keys are not configured in `.env` at all: they are
@@ -89,7 +92,7 @@ Put TLS in front of the API and the realtime worker. Then:
 | `GET /healthz` | None | The API process answers |
 | `GET /readyz` | None | The database and the blob store answer; otherwise `503 not_ready`, without saying which |
 | `GET /healthz` (realtime) | None | The realtime process answers |
-| `GET /readyz` (realtime) | None | Every pinned model is loaded and warm, and the database answers (added in 0.2.0; replaces the deprecated `GET /api/v1/recognize/health`) |
+| `GET /readyz` (realtime) | None | Every pinned model is loaded and warm, and the database answers (added in 0.2.0) |
 | `GET /v1/admin/status` | `operator` scope | Database and blob store latency, open jobs per pool (queued, running, expired leases), and the live workers with their state, version and models |
 
 `expired_leases` staying above zero means no daemon is running the lease sweep. Workers on an
@@ -113,6 +116,9 @@ strings. When a client reports a problem, ask for the `request_id` of the answer
 
 - [Installation](installation.md)
 - [Deployment profiles](deployment-profiles.md)
+- [The data directory](data-directory.md)
+- [The GPU machine](gpu-machine.md)
+- [Hardening checklist](hardening.md)
 - [Settings](settings.md)
 - [Models](models.md)
 - [Blob storage](blob-storage.md)

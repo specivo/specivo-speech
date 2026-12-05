@@ -75,14 +75,21 @@ async def cancel_job(principal: Writer, job_id: uuid.UUID) -> JSONResponse:
     summary="Retry a failed job",
     **route(
         scope=BATCH,
-        errors={404: (), 409: ("job_not_retryable",), 422: ()},
+        errors={
+            404: (),
+            409: ("job_not_retryable",),
+            413: ("too_large",),
+            422: (),
+            429: ("queue_full", "quota_exceeded", "rate_limited"),
+        },
         extra_responses={200: {"description": "The job, `queued` again.", "headers": _LOCATION}},
     ),
 )
-async def retry_job(principal: Writer, job_id: uuid.UUID) -> JSONResponse:
+async def retry_job(principal: Writer, settings: ApiSettings, job_id: uuid.UUID) -> JSONResponse:
     """Back to `queued` with the same request and fresh attempts. Only a `failed` job whose input
-    file still exists; else 409 `job_not_retryable`."""
-    return (await jobs.retry(principal.tenant, job_id)).response()
+    file still exists; else 409 `job_not_retryable`. Admitted again like a new job (added in 0.3.0):
+    the tenant's queue limits and audio quotas apply."""
+    return (await jobs.retry(principal.tenant, job_id, settings)).response()
 
 
 @router.delete(
@@ -100,8 +107,9 @@ async def delete_job(principal: Writer, store: Blobs, job_id: uuid.UUID) -> Resp
     """Delete the job, its events, its transcript and its output files (a conversion's or an edit's
     `result.output_file_ids`: marked `deleted`, their content removed, with their recognition audio). The
     input file is a resource of its own and stays. A queued or running job: 409 `job_active` (cancel it
-    first). An output that a queued or running job reads: 409 `file_in_use` (added in 0.2.0). When outputs
-    were deleted, `Deletion-Receipt` names the receipt (added in 0.2.0)."""
+    first). An output that a queued or running job reads: 409 `file_in_use` (added in 0.2.0).
+    `Deletion-Receipt` names the receipt (added in 0.2.0; since 0.3.0 also when no outputs went with the
+    job: the receipt then lists the job)."""
     receipt_id = await jobs.delete(principal.tenant, job_id, store, principal.key_id)
     headers = {"Deletion-Receipt": str(receipt_id)} if receipt_id else None
     return Response(status_code=status.HTTP_204_NO_CONTENT, headers=headers)

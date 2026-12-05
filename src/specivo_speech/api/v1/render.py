@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import uuid
+from collections.abc import Iterable, Mapping
+from datetime import datetime
 from typing import Any
 
 from pydantic import ValidationError
@@ -54,7 +57,20 @@ def _stages(stored: list[dict[str, Any]] | None) -> list[JobStage]:
     return shown
 
 
-def job_resource(row: JobRow) -> JobResource:
+def transcript_ids(rows: Iterable[JobRow]) -> list[uuid.UUID]:
+    """The transcripts of these jobs' results (succeeded transcriptions), for the lookup of
+    their expiry (``store.repos.transcripts.expiries``) that ``job_resource`` shows."""
+    found = []
+    for row in rows:
+        stored = (row.result or {}).get("transcript_id") if row.status == "succeeded" else None
+        if stored:
+            found.append(uuid.UUID(str(stored)))
+    return found
+
+
+def job_resource(row: JobRow, transcript_expiries: Mapping[uuid.UUID, datetime] | None = None) -> JobResource:
+    """``transcript_expiries``: when the live transcripts of ``transcript_ids`` expire; one
+    missing there shows ``result.transcript_expires_at`` null (kept until deleted, or gone)."""
     return JobResource(
         id=row.id,
         type=row.type,
@@ -73,21 +89,24 @@ def job_resource(row: JobRow) -> JobResource:
         started_at=row.started_at,
         finished_at=row.finished_at,
         expires_at=row.expires_at,
-        result=_result(row),
+        result=_result(row, transcript_expiries or {}),
         error=_error(row.error) if row.status == "failed" else None,
         warnings=[JobWarning.model_validate(w) for w in row.warnings or []],
         client_ref=row.client_ref,
         metadata=row.metadata,
+        webhook_endpoint_id=row.webhook_endpoint_id,
     )
 
 
-def _result(row: JobRow) -> JobResult | None:
+def _result(row: JobRow, transcript_expiries: Mapping[uuid.UUID, datetime]) -> JobResult | None:
     if row.status != "succeeded" or not row.result:
         return None
     result = row.result
     keys = _RESULT_KEYS.get(row.type)
     if keys is None:
-        return JobResult(transcript_id=result.get("transcript_id"))
+        stored = result.get("transcript_id")
+        expires = transcript_expiries.get(uuid.UUID(str(stored))) if stored else None
+        return JobResult(transcript_id=stored, transcript_expires_at=expires)
     return JobResult.model_validate({k: result.get(k) for k in keys})
 
 
@@ -123,6 +142,7 @@ def webhook_endpoint(row: WebhookEndpointRow) -> WebhookEndpoint:
         disabled_reason=row.disabled_reason,
         previous_secret_expires_at=row.previous_secret_expires_at,
         failing_since=row.failing_since,
+        default=row.is_default,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -134,7 +154,8 @@ def webhook_delivery(row: WebhookDeliveryRow) -> WebhookDelivery:
         endpoint_id=row.endpoint_id,
         event_id=row.event_id,
         event_type=row.event_type,
-        job_id=row.subject_id,
+        job_id=row.subject_id if row.event_type.startswith("job.") else None,
+        file_id=row.subject_id if row.event_type.startswith("file.") else None,
         status=row.status,
         attempts=row.attempts,
         next_attempt_at=row.next_attempt_at if row.status == "pending" else None,

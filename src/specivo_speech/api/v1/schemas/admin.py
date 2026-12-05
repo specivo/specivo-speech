@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Any
 
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 
-from specivo_speech.api.v1.schemas.common import ResponseModel, open_string
+from specivo_speech.api.v1.schemas.common import ListQuery, Page, ResponseModel, open_string
 
 WORKER_KINDS = ("inference", "media", "housekeeper")
 WORKER_STATES = ("starting", "loading", "idle", "busy", "draining", "error")
@@ -63,6 +64,15 @@ class PoolStatus(ResponseModel):
         description="Running jobs whose lease ran out (their worker stopped answering) and that the lease sweep "
         "has not put back yet. Above zero for long: no daemon runs the sweep."
     )
+    queued_audio_secs: float = Field(
+        description="Added in 0.3.0. Audio of the queued jobs in seconds: the probed duration, or before the probe "
+        "the input's size at `ADMISSION_AUDIO_KBPS`; jobs queued before 0.3.0 count 0."
+    )
+    oldest_wait_secs: float = Field(
+        description="Added in 0.3.0. How long the pool's longest-waiting claimable job has waited, in seconds, by "
+        "the database's clock (since it became claimable in this pool: submitted, handed over, or its retry's "
+        "backoff over); 0 when no job waits. Growing while `workers` is above zero: the pool is short of capacity."
+    )
     workers: int = Field(
         description="The entries of `workers` that claim from the pool, in any state (`starting`, `draining` and "
         "`error` included) and of any kind. `GET /v1/capabilities` counts differently: there `pools` lists only "
@@ -89,6 +99,12 @@ class WorkerStatus(ResponseModel):
     current_job_id: uuid.UUID | None = Field(description="The job it runs now, of any tenant.")
     started_at: datetime
     heartbeat_at: datetime = Field(description="Its last sign of life.")
+    encoders: list[str] | None = Field(
+        default=None,
+        description="The conversion presets' encoders its ffmpeg has (`libopus`, `aac`, `flac`), checked at its "
+        "start; null when it did not check (no `media` pool, an older release, or the check failed). "
+        "Added in 0.3.0.",
+    )
 
 
 class AdminStatus(ResponseModel):
@@ -103,3 +119,78 @@ class AdminStatus(ResponseModel):
         description="`media`, then `inference`, then any other pool that has open jobs or live workers, by name."
     )
     workers: list[WorkerStatus] = Field(description="Oldest first.")
+
+
+# -- the audit log (added in 0.3.0) -----------------------------------------------------------------
+
+AUDIT_ACTIONS = (
+    "key.created",
+    "key.revoked",
+    "key.limit_changed",
+    "tenant.created",
+    "tenant.suspended",
+    "tenant.activated",
+    "tenant.settings_changed",
+    "tenant.purge_requested",
+    "tenant.purged",
+    "webhook_endpoint.created",
+    "webhook_endpoint.updated",
+    "webhook_endpoint.deleted",
+    "webhook_endpoint.secret_rotated",
+    "webhook_endpoint.auto_disabled",
+    "webhook_endpoint.previous_secret_revoked",
+    "file.deleted",
+    "transcript.deleted",
+    "job.deleted",
+    "auth.throttled",
+    "auth.throttle_suppressed",
+    "audit_log.read",
+    "audit_log.expired",
+    "audit_log.retention_changed",
+    "retention.run",
+    "schema.migrated",
+    "roles.granted",
+)
+AUDIT_ACTORS = ("key", "cli", "system")
+
+
+class AuditEntry(ResponseModel):
+    """One audited action. Holds ids, counts and setting names, never content: no transcript text, file
+    names, URLs, client references, metadata, or tenant and key names."""
+
+    id: int = Field(description="Increases with every entry; the order of the log.")
+    at: datetime = Field(description="When the action was recorded, on the database's clock.")
+    action: str = open_string(AUDIT_ACTIONS, "What happened, `<object>.<verb>`.")
+    actor_kind: str = open_string(
+        AUDIT_ACTORS,
+        "`key`: an API request (`actor_key_id`, `ip`, `request_id`); `cli`: an operator's `specivo-speech` "
+        "command; `system`: the service itself (the housekeeper, the key check's throttle).",
+    )
+    actor_key_id: uuid.UUID | None = Field(description="The API key of the request, for `key`.")
+    tenant_id: uuid.UUID | None = Field(description="The tenant the action concerns; null for deployment-wide ones.")
+    target_kind: str | None = Field(description="What the action concerns: `key`, `tenant`, `file`, ...")
+    target_id: str | None = Field(description="Its id (a key's public prefix for `key_prefix`).")
+    ip: str | None = Field(
+        description="The client address as the API saw it (after a trusted proxy's forwarding header)."
+    )
+    request_id: str | None = Field(
+        description="The request's id (`X-Request-Id`). A client may choose it: use it to find log lines, not as proof."
+    )
+    db_role: str = Field(description="The database role that wrote the entry: which process did it.")
+    details: dict[str, Any] = Field(description="Per action: ids, counts and setting names.")
+
+
+AuditLogPage = Page[AuditEntry]
+
+
+class AuditLogQuery(ListQuery):
+    """Filters of `GET /v1/admin/audit-log`; all optional, combined with AND."""
+
+    tenant_id: uuid.UUID | None = None
+    action: str | None = Field(default=None, max_length=64, pattern=r"^[a-z][a-z_]*\.[a-z][a-z_]*$")
+    since: AwareDatetime | None = Field(
+        default=None, description="Entries recorded at or after this time (with a UTC offset)."
+    )
+    until: AwareDatetime | None = Field(
+        default=None, description="Entries recorded before this time (with a UTC offset)."
+    )

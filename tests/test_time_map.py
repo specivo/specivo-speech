@@ -564,3 +564,100 @@ class TestComposition:
 def edit_case_on(source: int) -> st.SearchStrategy[Ranges]:
     """Sorted ranges inside a fixed source length."""
     return edit_case().map(lambda case: [r for r in case[1] if r[2] <= source])
+
+
+# -- composed maps --------------------------------------------------------------------------------
+
+
+def _ranges_within(draw: st.DrawFn, source: int) -> Ranges:
+    steps = draw(st.lists(st.tuples(st.integers(0, 3000), st.integers(1, 3000), KINDS), max_size=8))
+    ranges: Ranges = []
+    pos = 0
+    for gap, length, kind in steps:
+        start, end = pos + gap, pos + gap + length
+        if end > source:
+            break
+        ranges.append((kind, start, end))
+        pos = end
+    return ranges
+
+
+@st.composite
+def chain_case(draw: st.DrawFn) -> tuple[int, Ranges, Ranges]:
+    """Two edits in a row: the second edits the first one's output."""
+    source, first = draw(edit_case())
+    middle = out_length(source, first)
+    assume(middle > 0)
+    return source, first, _ranges_within(draw, middle)
+
+
+class TestComposedMaps:
+    @PROPS
+    @given(case=chain_case(), extra=st.lists(st.integers(0, 100_000), max_size=10))
+    def test_mapping_through_the_composed_map_is_mapping_through_both(self, case, extra) -> None:
+        source, first, second = case
+        a, b = spans_of(source, first), spans_of(out_length(source, first), second)
+        both = timemap.compose(a, b)
+        assert_spans_cover(source, both)
+        points = interesting_points(a) + [p for p in extra if p <= source]
+        for t in points:
+            assert timemap.map_time(both, t) == timemap.map_time(b, timemap.map_time(a, t)), t
+
+    @PROPS
+    @given(case=chain_case())
+    def test_a_composed_map_moves_no_time_only_without_cuts(self, case) -> None:
+        source, first, second = case
+        middle = out_length(source, first)
+        document = timemap.composed([make_map(source, first), make_map(middle, second)])
+        assert document["identity"] == all(kind != "cut" for kind, _, _ in [*first, *second])
+        TimeMap.model_validate(document)
+
+    def test_a_silence_then_a_cut_of_part_of_it(self) -> None:
+        first = make_map(10_000, [("silence", 1000, 3000)])
+        second = timemap.for_edit(
+            Ids(uuid.UUID(int=4), uuid.UUID(int=3), uuid.UUID(int=5)),
+            source_duration_ms=10_000,
+            output_duration_ms=9000,
+            ranges=[("cut", 2000, 3000)],
+        )
+        document = timemap.composed([first, second])
+        assert [(s["kind"], s["src_start_ms"], s["src_end_ms"], s["out_start_ms"], s["out_end_ms"]) for s in
+                document["spans"]] == [
+            ("keep", 0, 1000, 0, 1000),
+            ("silence", 1000, 2000, 1000, 2000),
+            ("cut", 2000, 3000, 2000, 2000),
+            ("keep", 3000, 10_000, 2000, 9000),
+        ]  # fmt: skip
+        assert (document["job_id"], document["source_file_id"], document["output_file_id"]) == (
+            str(uuid.UUID(int=4)),
+            str(uuid.UUID(int=2)),
+            str(uuid.UUID(int=5)),
+        )
+        assert document["job_ids"] == [str(uuid.UUID(int=1)), str(uuid.UUID(int=4))]
+        assert (document["source_duration_ms"], document["output_duration_ms"], document["identity"]) == (
+            10_000,
+            9000,
+            False,
+        )
+
+    def test_an_output_a_few_ms_longer_than_the_next_source_stays_audio(self) -> None:
+        """Encoder drift: the first step's output is 10 ms longer than the second measured it."""
+        first = [{"kind": "keep", "src_start_ms": 0, "src_end_ms": 1010, "out_start_ms": 0, "out_end_ms": 1010}]
+        second = timemap.spans_for_ranges(1000, [("cut", 200, 300)])
+        both = timemap.compose(first, second)
+        assert both[-1] == {"kind": "keep", "src_start_ms": 300, "src_end_ms": 1010, "out_start_ms": 200,
+                            "out_end_ms": 910}  # fmt: skip
+        assert timemap.map_time(both, 1005) == 905
+        silenced = timemap.spans_for_ranges(1000, [("silence", 200, 300)])
+        whole = timemap.composed([
+            {**make_map(1010, []), "output_duration_ms": 1010},
+            {**make_map(1000, [("silence", 200, 300)]), "spans": silenced},
+        ])  # fmt: skip
+        assert whole["identity"] is True and whole["spans"][-1]["kind"] == "keep"
+
+    def test_an_output_far_longer_than_the_next_source_is_cut_at_its_end(self) -> None:
+        first = [{"kind": "keep", "src_start_ms": 0, "src_end_ms": 1200, "out_start_ms": 0, "out_end_ms": 1200}]
+        second = timemap.spans_for_ranges(1000, [("cut", 200, 300)])
+        both = timemap.compose(first, second)
+        assert both[-1] == {"kind": "cut", "src_start_ms": 1000, "src_end_ms": 1200, "out_start_ms": 900,
+                            "out_end_ms": 900}  # fmt: skip

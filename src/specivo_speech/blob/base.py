@@ -27,10 +27,11 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import sys
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -39,6 +40,8 @@ from typing import BinaryIO
 
 from specivo_speech.blob import keys
 from specivo_speech.core.tenant import TenantContext
+
+_log = logging.getLogger("blob")
 
 CHUNK = 1024 * 1024
 # The longest a presigned URL is valid; longer requests are cut to it.
@@ -258,6 +261,20 @@ class TenantBlobs:
 
     def delete(self, key: str) -> None:
         self.store.delete(self._own(key))
+
+    def remove(self, keys: Iterable[str]) -> int:
+        """Delete these blobs, best effort; how many went. One that cannot be deleted is
+        logged and left: it belongs to no live row once its deletion is committed, so the
+        blob sweep removes it later. The one removal of a deletion's blobs, for the API
+        (through its blob thread pool), the workers and the housekeeper."""
+        removed = 0
+        for key in keys:
+            try:
+                self.delete(key)
+                removed += 1
+            except Exception as exc:
+                _log.warning("Could not remove a blob of tenant %s: %s", self.tenant.tenant_id, str(exc).strip()[:200])
+        return removed
 
     def presign_get(self, key: str, ttl_secs: int, download_name: str = "download") -> str | None:
         return self.store.presign_get(self._own(key), ttl_secs, download_name)

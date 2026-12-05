@@ -36,19 +36,16 @@ from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.convert import Converted, convert
 from specivo_speech.media.policy import MediaPolicy
+from specivo_speech.media.room import require_room
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, outbox, usage
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
-from specivo_speech.workers.media_steps import StoredOutput, copy_in, require_room, run_tools, store_output
+from specivo_speech.workers.media_steps import StoredOutput, copy_in, run_tools, store_output
 from specivo_speech.workers.steps import LostClaim, input_file, job_scratch, release_source, remove_quietly, set_stage
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.conversion")
-
-# Room the scratch directory keeps free besides the input; the outputs are counted by
-# ``media.convert`` once the input is probed.
-_SCRATCH_SLACK_BYTES = 64 * 1024 * 1024
 
 CONVERTING = "converting"
 ROLE = "converted"
@@ -198,7 +195,7 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     stop.check()
     set_stage(tenant, job, worker_id, CONVERTING, {"file_id": str(source.id)})
     with job_scratch(store.scratch_dir, job.id) as work:
-        require_room(work, (source.bytes or 0) + _SCRATCH_SLACK_BYTES)
+        require_room(work, source.bytes or 0)  # the outputs: ``media.convert``, once probed
         copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
         converted = _Work(job, source, work, request).convert(policy, stop)
         # Finishing: a lost lease or a cancel stops it here, before anything is stored.

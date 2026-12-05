@@ -13,6 +13,7 @@ signal (``hurry``) gives up at once.
 
 from __future__ import annotations
 
+import contextvars
 import enum
 import threading
 import time
@@ -72,17 +73,20 @@ class StopSignal:
 
 
 class JobThread:
-    """``target(stop)`` in a daemon thread; ``error`` holds what it raised, if anything."""
+    """``target(stop)`` in a daemon thread; ``error`` holds what it raised, if anything.
+    The thread runs in a copy of the creating thread's context, so the job's log context
+    and span (``core.logs.bind_job``, ``core.tracing.span``) reach the job's own lines."""
 
     def __init__(self, target: Callable[[StopSignal], None], name: str) -> None:
         self.stop = StopSignal()
         self.error: BaseException | None = None
         self._target = target
+        self._context = contextvars.copy_context()
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def _run(self) -> None:
         try:
-            self._target(self.stop)
+            self._context.run(self._target, self.stop)
         except BaseException as exc:
             self.error = exc
 

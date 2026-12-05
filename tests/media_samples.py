@@ -42,6 +42,32 @@ def tone(target: Path, secs: float = 1.0, fmt: str = "wav") -> Path:
     return target
 
 
+def gapped(target: Path, secs: float = 3.0, gap_secs: float = 2.0, fmt: str = "matroska") -> Path:
+    """A tone of ``secs`` seconds at 48 kHz whose timestamps jump ``gap_secs`` after the
+    first second: its timeline is longer than its samples. ``matroska``: FLAC in
+    Matroska (an exact duration); ``mpegts``: AAC in MPEG-TS (an estimated one)."""
+    codec = {"matroska": "flac", "mpegts": "aac"}[fmt]
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={secs}",
+        "-af", f"asetpts='if(gte(N,48000),PTS+{gap_secs}/TB,PTS)'",
+        "-c:a", codec, "-f", fmt, str(target),
+    )  # fmt: skip
+    return target
+
+
+def rate_change(target: Path) -> Path:
+    """MP3 whose sample rate changes mid-stream: 3 s at 44.1 kHz, then 2 s at 22.05 kHz
+    (two files joined byte for byte). ffmpeg rebuilds its filter graph at the change."""
+    first, second = target.with_suffix(".a.mp3"), target.with_suffix(".b.mp3")
+    for made, rate, secs in ((first, 44100, 3), (second, 22050, 2)):
+        _ffmpeg(
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={rate}:duration={secs}",
+            "-c:a", "libmp3lame", "-write_xing", "0", "-f", "mp3", str(made),
+        )  # fmt: skip
+    target.write_bytes(first.read_bytes() + second.read_bytes())
+    return target
+
+
 def _has_encoder(name: str) -> bool:
     found = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, check=True)
     return f" {name} " in found.stdout
@@ -118,3 +144,28 @@ def adts_aac(target: Path, secs: float = 3.0) -> Path:
 
 def has_encoder(name: str) -> bool:
     return _has_encoder(name)
+
+
+CLICK_MS = 1000
+
+
+def click(target: Path, fmt: str) -> Path:
+    """3 s of a faint noise floor at 48 kHz with a 10 ms tone burst at ``CLICK_MS`` of the
+    audio: where an edit and the recognition audio put that moment. ``m4a``: AAC in MP4
+    (encoder priming, trimmed by the MP4 edit list); ``mp3``: LAME (its priming, in the
+    gapless header); ``ogg``: Opus (its pre-skip); ``delayed``: an MPEG-4 video with the
+    AAC audio starting 500 ms after the picture."""
+    at = CLICK_MS / 1000
+    # A faint noise floor (-66 dBFS) keeps a lossy encoder's bit rate up: a near-empty file
+    # would make the size bound of the time budget shorter than the audio.
+    burst = f"aevalsrc='if(between(t,{at},{at + 0.01}),0.9*sin(2*PI*1000*t),0.0005*(2*random(0)-1))':s=48000:d=3"
+    if fmt == "delayed":
+        _ffmpeg(
+            "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=3.5",
+            "-itsoffset", "0.5", "-f", "lavfi", "-i", burst,
+            "-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-c:a", "aac", "-f", "mp4", str(target),
+        )  # fmt: skip
+        return target
+    codec, muxer = {"m4a": ("aac", "mp4"), "mp3": ("libmp3lame", "mp3"), "ogg": ("libopus", "ogg")}[fmt]
+    _ffmpeg("-f", "lavfi", "-i", burst, "-c:a", codec, "-f", muxer, str(target))
+    return target

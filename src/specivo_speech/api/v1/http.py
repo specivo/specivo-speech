@@ -9,6 +9,10 @@ an unexpected 500 gets the same headers as every other answer:
   jobs change, content and transcripts are private.
 - ``X-Content-Type-Options: nosniff`` and ``X-Robots-Tag: noindex, nofollow`` on every
   response.
+- ``RateLimit-Policy`` and ``RateLimit`` on every answer to a key with a rate limit
+  (the key check leaves them in the request's state, ``api.v1.security``).
+- Its metrics, its span and its log context (``api.v1.observe``); every error answer
+  counts in ``speech_http_errors_total`` by status, code and quota.
 
 Paths are matched on the route path (``route_path``): without ``ROOT_PATH``'s prefix, so
 a deployment under a path prefix gets the same headers and limits.
@@ -33,6 +37,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, bad_request, field_errors, invalid_params, retry_later
+from specivo_speech.api.v1.observe import header, observed
+from specivo_speech.core import metrics
 from specivo_speech.core.ids import new_id
 
 log = logging.getLogger("api")
@@ -79,34 +85,43 @@ class RequestContext:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        given = _header(scope, b"x-request-id")
+        given = header(scope, b"x-request-id")
         rid = given if given and _VALID_ID.match(given) else str(new_id())
         scope.setdefault("state", {})["request_id"] = rid
         no_store = route_path(scope).startswith("/v1/")
+        with observed(scope, rid) as exchange:
 
-        async def send_with_headers(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                headers = list(message.get("headers", []))
-                names = {name.lower() for name, _ in headers}
-                if b"x-request-id" not in names:
-                    headers.append((b"x-request-id", rid.encode()))
-                if no_store and b"cache-control" not in names:
-                    headers.append((b"cache-control", b"no-store"))
-                headers += [(name, value) for name, value in _ALWAYS if name not in names]
-                message = {**message, "headers": headers}
-            await send(message)
+            async def send_with_headers(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    exchange.status = int(message["status"])
+                    message = _with_headers(message, scope, rid, no_store)
+                await send(message)
 
-        await self.app(scope, receive, send_with_headers)
+            await self.app(scope, receive, send_with_headers)
 
 
-def _header(scope: Scope, name: bytes) -> str | None:
-    for key, value in scope.get("headers", ()):
-        if key == name:
-            return value.decode("latin-1")
-    return None
+def _with_headers(message: Message, scope: Scope, rid: str, no_store: bool) -> Message:
+    """The response start with the headers every answer carries."""
+    headers = list(message.get("headers", []))
+    names = {name.lower() for name, _ in headers}
+    if b"x-request-id" not in names:
+        headers.append((b"x-request-id", rid.encode()))
+    if no_store and b"cache-control" not in names:
+        headers.append((b"cache-control", b"no-store"))
+    headers += [(name, value) for name, value in _ALWAYS if name not in names]
+    headers += _rate_limit_headers(scope, names)
+    return {**message, "headers": headers}
+
+
+def _rate_limit_headers(scope: Scope, present: set[bytes]) -> list[tuple[bytes, bytes]]:
+    """``RateLimit-Policy`` and ``RateLimit`` of a rate-limited key (``api.v1.security``)."""
+    found: dict[str, str] = scope.get("state", {}).get("rate_limit_headers") or {}
+    return [(k.lower().encode(), v.encode()) for k, v in found.items() if k.lower().encode() not in present]
 
 
 def error_response(error: ApiError, request_id: str) -> JSONResponse:
+    quota = (error.details or {}).get("quota")
+    metrics.HTTP_ERRORS.labels(str(error.status), metrics.label(error.code), metrics.label(quota)).inc()
     headers = {**error.headers, REQUEST_ID_HEADER: request_id}
     body = error.body(request_id).model_dump(mode="json", exclude_none=False)
     return JSONResponse(body, status_code=error.status, headers=headers)

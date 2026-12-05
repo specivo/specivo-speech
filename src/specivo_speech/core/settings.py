@@ -1,6 +1,8 @@
 """Typed settings for every process: API, realtime worker, batch daemon and the CLI.
 
-This is the only module of the package that reads the environment. Variable names and
+This module (with its parts ``core.settings_limits``, ``core.settings_observability``,
+``core.settings_webhooks``, ``core.settings_database`` and ``core.settings_base``) is the only
+place of the package that reads the environment. Variable names and
 defaults are the ones the processes used before they shared this module.
 
 - ``Settings``: the API (and the database and keys the realtime worker shares with it).
@@ -13,16 +15,27 @@ defaults are the ones the processes used before they shared this module.
 - ``EngineSettings``: what the engines read when they load a model, and where the models
   live (``MODELS_DIR``, ``MODELS_READ_ONLY``; see ``core.models_dir``).
 - ``DatabaseSettings``: the connection alone, for the migration and key commands.
-- ``JobSettings``: routing rules and retries of jobs (API and daemon).
+- ``JobSettings``: routing rules and retries of jobs (API).
 - ``CatalogueSettings``: the model catalogue's deployment overlay (``MODELS_OVERLAY_DIR``).
 - ``QueueSettings``: leases, sweeps, retries, pools, shutdown and wake-ups (daemon).
 - ``MediaSettings``: what the media worker accepts, and the limits of ffmpeg and ffprobe.
 - ``SandboxSettings``: ``MEDIA_SANDBOX`` (daemon and realtime worker).
-- ``BlobSettings``: the blob store (local directory or S3) and its sweep (API and daemon).
+- ``BlobSettings``: the blob store, a local directory or S3 (API, daemons, housekeeper).
+- ``BlobSweepSettings``: the orphan sweep of the blob store (housekeeper only).
 - ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
-- ``WebhookSettings``: the secret key, the egress rules and webhook delivery (API and housekeeper).
+- ``WebhookSettings`` (in ``core.settings_webhooks``): the secret key, the egress rules,
+  the per-tenant webhook limits and webhook delivery (API and housekeeper; never the
+  daemons or the realtime worker).
 - ``RetentionSettings``: retention defaults and caps (API, housekeeper, ``tenants set``).
 - ``HousekeeperSettings``: the housekeeper process (sweeps, purges, webhook delivery).
+- ``QuotaSettings`` and ``MediaBudgetSettings`` (in ``core.settings_limits``, part of this
+  module): the tenant quotas' defaults, the queue ceiling, the failed-key throttle, and
+  the time budget of a file judged by its size.
+- ``ApiPoolSettings`` and ``RealtimePoolSettings`` (in ``core.settings_database``): the
+  database connection pools of the API and the realtime worker.
+- ``ObservabilitySettings`` (in ``core.settings_observability``, part of every process's
+  settings): log format and level, the metrics and probe server, OpenTelemetry. The
+  OpenTelemetry exporter reads its own ``OTEL_EXPORTER_OTLP_*`` variables.
 
 Rules shared by every class:
 
@@ -47,12 +60,22 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import NoDecode, SettingsConfigDict
+from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import NoDecode
 
 from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
 from specivo_speech.core.retention import KINDS, Limits
-from specivo_speech.core.settings_base import ConfigurationError, SettingsBase
+from specivo_speech.core.routing_rules import RoutingRule, parse_routing_rules
+from specivo_speech.core.settings_base import COMMON_CONFIG, ConfigurationError, EnvFlag, SettingsBase
+from specivo_speech.core.settings_database import ApiPoolSettings, RealtimePoolSettings
+from specivo_speech.core.settings_limits import (
+    AudioQuotaSettings,
+    MediaBudgetSettings,
+    QuotaSettings,
+    RunningLimitSettings,
+)
+from specivo_speech.core.settings_observability import ObservabilitySettings
+from specivo_speech.core.settings_webhooks import WebhookSettings
 
 if TYPE_CHECKING:
     from sqlalchemy import URL
@@ -69,25 +92,7 @@ RECOGNIZE_HARD_MAX_SECONDS = 60.0
 # The most models one realtime worker pins (REALTIME_MODELS).
 MAX_PINNED_MODELS = 8
 
-_FALSE = ("0", "false", "no", "off")
-
-
-def _env_flag(value: Any) -> Any:
-    """The daemon's flag rule: anything but 0/false/no/off (any case) is true."""
-    if isinstance(value, str):
-        return value.strip().lower() not in _FALSE
-    return value
-
-
-# A boolean read with the daemon's lenient rule (see ``_env_flag``).
-EnvFlag = Annotated[bool, BeforeValidator(_env_flag)]
-
-_COMMON = SettingsConfigDict(
-    env_file=".env",
-    env_file_encoding="utf-8",
-    extra="ignore",
-    env_ignore_empty=True,
-)
+_COMMON = COMMON_CONFIG
 
 
 class DatabaseSettings(SettingsBase):
@@ -139,11 +144,12 @@ class DatabaseSettings(SettingsBase):
 
 
 class BlobSettings(SettingsBase):
-    """Where blobs live (uploads, transcripts): the API and the daemon share one store.
+    """Where blobs live (uploads, transcripts): the API, the daemons and the housekeeper
+    share one store.
 
     ``BLOB_STORE=local`` keeps them under ``BLOB_LOCAL_DIR`` (one host, or a volume all
     processes mount); ``s3`` in an S3-compatible bucket (required when workers run on
-    several hosts). The orphan sweep runs in the housekeeper.
+    several hosts). The orphan sweep's settings are ``BlobSweepSettings`` (housekeeper).
     """
 
     model_config = _COMMON
@@ -169,16 +175,6 @@ class BlobSettings(SettingsBase):
     # A CA bundle file for an endpoint whose certificate a private authority signed.
     s3_ca_bundle: str | None = Field(default=None, alias="S3_CA_BUNDLE")
 
-    # The orphan sweep (housekeeper; one at a time, in a thread of its own): every
-    # BLOB_SWEEP_SECS (0: off), at most BLOB_SWEEP_BATCH blobs and rows and
-    # BLOB_SWEEP_MAX_SECS per run. A blob without a row is deleted once it is older than
-    # BLOB_ORPHAN_GRACE_SECS: keep that above the longest upload plus clock skew between
-    # the hosts and the store (an S3 multipart object's time is when its upload began).
-    blob_sweep_secs: float = Field(default=3600.0, ge=0, alias="BLOB_SWEEP_SECS")
-    blob_orphan_grace_secs: float = Field(default=86400.0, ge=3600, alias="BLOB_ORPHAN_GRACE_SECS")
-    blob_sweep_batch: int = Field(default=1000, ge=1, le=100_000, alias="BLOB_SWEEP_BATCH")
-    blob_sweep_max_secs: float = Field(default=300.0, gt=0, alias="BLOB_SWEEP_MAX_SECS")
-
     @field_validator("s3_key_prefix")
     @classmethod
     def _prefix_shape(cls, v: str) -> str:
@@ -202,6 +198,23 @@ class BlobSettings(SettingsBase):
         import tempfile
 
         return os.path.join(tempfile.gettempdir(), "specivo-speech-scratch")
+
+
+class BlobSweepSettings(SettingsBase):
+    """The orphan sweep of the blob store: read by the housekeeper only (it runs the sweep
+    since 0.2.0; before 0.3.0 the API and the daemons checked these values too)."""
+
+    model_config = _COMMON
+
+    # One sweep at a time per deployment, in a thread of its own: every BLOB_SWEEP_SECS
+    # (0: off), at most BLOB_SWEEP_BATCH blobs and rows and BLOB_SWEEP_MAX_SECS per run. A
+    # blob without a row is deleted once it is older than BLOB_ORPHAN_GRACE_SECS: keep that
+    # above the longest upload plus clock skew between the hosts and the store (an S3
+    # multipart object's time is when its upload began).
+    blob_sweep_secs: float = Field(default=3600.0, ge=0, alias="BLOB_SWEEP_SECS")
+    blob_orphan_grace_secs: float = Field(default=86400.0, ge=3600, alias="BLOB_ORPHAN_GRACE_SECS")
+    blob_sweep_batch: int = Field(default=1000, ge=1, le=100_000, alias="BLOB_SWEEP_BATCH")
+    blob_sweep_max_secs: float = Field(default=300.0, gt=0, alias="BLOB_SWEEP_MAX_SECS")
 
 
 class ProxySettings(SettingsBase):
@@ -247,136 +260,17 @@ class CatalogueSettings(SettingsBase):
     models_overlay_dir: Path | None = Field(default=None, alias="MODELS_OVERLAY_DIR")
 
 
-class RoutingRule(BaseModel):
-    """One deployment routing rule: when the request's language (and tier, when given)
-    match, ``use`` is the recogniser. First match wins (pipeline.planner)."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    language: tuple[str, ...] | None = None
-    tier: Literal["fast", "balanced", "accurate"] | None = None
-    use: str = Field(min_length=1, max_length=100)
-
-    @field_validator("language", mode="before")
-    @classmethod
-    def _one_or_many(cls, v: Any) -> Any:
-        return (v,) if isinstance(v, str) else v
-
-
-def _routing_rules(value: Any) -> Any:
-    """``ROUTING_RULES`` is YAML (flow style fits one line), e.g.
-    ``[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]``."""
-    if not isinstance(value, str):
-        return value
-    import yaml
-
-    try:
-        parsed = yaml.safe_load(value)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"ROUTING_RULES is not valid YAML: {exc}") from exc
-    return [] if parsed is None else parsed
-
-
 class JobSettings(CatalogueSettings):
     """How transcription jobs are made and retried: read by the API (at submit) and the daemon."""
 
     model_config = _COMMON
 
     # Ordered routing rules (YAML list of {language, tier, use}); empty: the built-in order.
-    routing_rules: Annotated[tuple[RoutingRule, ...], BeforeValidator(_routing_rules), NoDecode] = Field(
+    routing_rules: Annotated[tuple[RoutingRule, ...], BeforeValidator(parse_routing_rules), NoDecode] = Field(
         default=(), alias="ROUTING_RULES"
     )
     # Automatic retries of a failed or interrupted job: it gets 1 + MAX_FILE_RETRIES attempts.
     max_file_retries: int = Field(default=2, ge=0, alias="MAX_FILE_RETRIES")
-
-
-# The retry schedule of a webhook delivery: seconds after each failed attempt (10 s,
-# 1 min, 5 min, 30 min, 2 h, 6 h, 12 h; about 21 hours in all). Then it is `failed`.
-DEFAULT_WEBHOOK_RETRY_SCHEDULE = "10,60,300,1800,7200,21600,43200"
-# Shortest SPEECH_SECRET_KEY accepted (characters): `openssl rand -base64 32` gives 44.
-SECRET_KEY_MIN_CHARS = 32
-
-
-def _comma_list(value: Any) -> Any:
-    if isinstance(value, str):
-        return tuple(part.strip() for part in value.split(",") if part.strip())
-    return value
-
-
-class WebhookSettings(SettingsBase):
-    """Webhooks (``webhooks``): secrets at rest, the egress rules, and delivery.
-
-    The API reads the secret key (to seal a new endpoint's signing secret), the egress
-    rules (to check a URL at registration) and the per-tenant limit; the housekeeper reads
-    all of it (it delivers).
-    """
-
-    model_config = _COMMON
-
-    # The key that seals secrets stored in the database (webhook signing secrets) with
-    # AES-256-GCM. At least 32 characters; unset: webhook endpoints cannot be created
-    # (503 `webhooks_unavailable`) and none is delivered.
-    speech_secret_key: SecretStr | None = Field(default=None, alias="SPEECH_SECRET_KEY")
-    # Earlier keys (comma-separated) still opened, so the key can be rotated: set the new
-    # key, list the old one here, and secrets sealed with it keep working.
-    speech_previous_secret_keys: SecretStr | None = Field(default=None, alias="SPEECH_PREVIOUS_SECRET_KEYS")
-    # Networks a webhook may call although they are private, loopback or link-local
-    # (comma-separated CIDRs, e.g. 10.20.0.0/16). Only a deployment can allow them.
-    egress_allow_cidrs: Annotated[tuple[str, ...], BeforeValidator(_comma_list), NoDecode] = Field(
-        default=(), alias="EGRESS_ALLOW_CIDRS"
-    )
-    # Plain http:// endpoints, for a receiver on this machine only (every address of the
-    # host loopback, and loopback allowed in EGRESS_ALLOW_CIDRS). Local development.
-    webhook_allow_http_loopback: EnvFlag = Field(default=False, alias="WEBHOOK_ALLOW_HTTP_LOOPBACK")
-    webhook_max_endpoints_per_tenant: int = Field(default=20, ge=1, le=1000, alias="WEBHOOK_MAX_ENDPOINTS_PER_TENANT")
-    # Housekeeper: deliver webhooks (the only process that does since 0.2.0).
-    webhook_delivery_enabled: EnvFlag = Field(default=True, alias="WEBHOOK_DELIVERY_ENABLED")
-    # One attempt: connect, send and the answer's status, all within this time.
-    webhook_timeout_secs: float = Field(default=10.0, ge=1, le=60, alias="WEBHOOK_TIMEOUT_SECS")
-    webhook_retry_schedule: Annotated[tuple[float, ...], BeforeValidator(_comma_list), NoDecode] = Field(
-        default=tuple(float(s) for s in DEFAULT_WEBHOOK_RETRY_SCHEDULE.split(",")),
-        alias="WEBHOOK_RETRY_SCHEDULE",
-    )
-    # Deliveries in flight per housekeeper, and per endpoint over every housekeeper.
-    webhook_concurrency: int = Field(default=8, ge=1, le=64, alias="WEBHOOK_CONCURRENCY")
-    webhook_max_in_flight_per_endpoint: int = Field(default=4, ge=1, le=64, alias="WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT")
-    # How often the housekeeping looks for new events and due deliveries.
-    webhook_poll_secs: float = Field(default=2.0, gt=0, le=60, alias="WEBHOOK_POLL_SECS")
-    # An endpoint with nothing but failures for this long is turned off (`failing`).
-    webhook_disable_after_days: float = Field(default=3.0, gt=0, alias="WEBHOOK_DISABLE_AFTER_DAYS")
-    # Delivery rows are deleted this long after they were made.
-    webhook_deliveries_keep_days: float = Field(default=30.0, gt=0, alias="WEBHOOK_DELIVERIES_KEEP_DAYS")
-
-    @field_validator("speech_secret_key")
-    @classmethod
-    def _long_key(cls, v: SecretStr | None) -> SecretStr | None:
-        if v is not None and len(v.get_secret_value().strip()) < SECRET_KEY_MIN_CHARS:
-            raise ValueError(f"SPEECH_SECRET_KEY must be at least {SECRET_KEY_MIN_CHARS} characters")
-        return v
-
-    @field_validator("egress_allow_cidrs")
-    @classmethod
-    def _networks(cls, v: tuple[str, ...]) -> tuple[str, ...]:
-        import ipaddress
-
-        try:
-            return tuple(str(ipaddress.ip_network(cidr, strict=False)) for cidr in v)
-        except ValueError as exc:
-            raise ValueError(f"EGRESS_ALLOW_CIDRS: {exc}") from exc
-
-    @field_validator("webhook_retry_schedule")
-    @classmethod
-    def _schedule(cls, v: tuple[Any, ...]) -> tuple[float, ...]:
-        delays = tuple(float(d) for d in v)
-        if not delays or len(delays) > 20 or any(d < 0 or d > 7 * 86400 for d in delays):
-            raise ValueError("WEBHOOK_RETRY_SCHEDULE: 1 to 20 comma-separated delays in seconds, each up to 7 days")
-        return delays
-
-    def secret_keys(self) -> tuple[str | None, tuple[str, ...]]:
-        """The current secret key (None when unset) and the earlier ones."""
-        current = self.speech_secret_key.get_secret_value().strip() if self.speech_secret_key else None
-        previous = self.speech_previous_secret_keys.get_secret_value() if self.speech_previous_secret_keys else ""
-        return current, tuple(k.strip() for k in previous.split(",") if k.strip())
 
 
 def _days(name: str, default: int) -> Any:
@@ -410,7 +304,18 @@ class RetentionSettings(SettingsBase):
         return Limits.configured(pairs, self.retention_receipt_days)
 
 
-class Settings(ProxySettings, BlobSettings, JobSettings, WebhookSettings, RetentionSettings, DatabaseSettings):
+class Settings(
+    ProxySettings,
+    BlobSettings,
+    JobSettings,
+    WebhookSettings,
+    RetentionSettings,
+    QuotaSettings,
+    MediaBudgetSettings,
+    ApiPoolSettings,
+    ObservabilitySettings,
+    DatabaseSettings,
+):
     """The API process."""
 
     model_config = _COMMON
@@ -496,7 +401,7 @@ class SandboxSettings(SettingsBase):
     media_sandbox: SandboxMode = Field(default=_default_media_sandbox(), alias="MEDIA_SANDBOX")
 
 
-class RealtimeSettings(ProxySettings, SandboxSettings):
+class RealtimeSettings(ProxySettings, SandboxSettings, RealtimePoolSettings, ObservabilitySettings):
     """The realtime recognize worker (database and keys: ``Settings``)."""
 
     model_config = _COMMON
@@ -535,6 +440,15 @@ class RealtimeSettings(ProxySettings, SandboxSettings):
     # After this many seconds without a recognition run a short throw-away one, so the
     # host does not reclaim the model's idle memory (0 = off). See RecognizeService.keep_warm.
     keepwarm_secs: float = Field(default=60.0, ge=0, alias="RECOGNIZE_KEEPWARM_SECS")
+    # One gate for every pinned model: one recognition at a time on the worker, one waiting
+    # room of RECOGNIZE_MAX_WAITING for all of them (realtime.pinned). Off: a gate per model.
+    shared_gate: bool = Field(default=False, alias="REALTIME_SHARED_GATE")
+
+    @model_validator(mode="after")
+    def _pool_wait_within_deadline(self) -> RealtimeSettings:
+        if self.realtime_db_pool_timeout_secs >= self.deadline_secs:
+            raise ValueError("REALTIME_DB_POOL_TIMEOUT_SECS must be shorter than RECOGNIZE_DEADLINE_SECONDS")
+        return self
 
     @field_validator("max_seconds")
     @classmethod
@@ -599,9 +513,9 @@ class EngineSettings(CatalogueSettings):
     # The model hub `models install` downloads from (a mirror for an air-gapped site).
     hf_endpoint: str = Field(default="https://huggingface.co", alias="HF_ENDPOINT")
     whisper_threads: int = Field(default=8, alias="WHISPER_THREADS")
-    # Unset: the engine's own default.
+    # Unset or 0: torch's default (the host's cores) for the whole process.
     torch_num_threads: int | None = Field(default=None, alias="TORCH_NUM_THREADS")
-    gigaam_batch_size: int | None = Field(default=None, alias="GIGAAM_BATCH_SIZE")
+    gigaam_batch_size: int | None = Field(default=None, ge=1, le=256, alias="GIGAAM_BATCH_SIZE")
     # Chunks a Whisper recogniser decodes at once (each padded to 30 s).
     whisper_batch_size: int = Field(default=16, ge=1, le=256, alias="WHISPER_BATCH_SIZE")
     # Voice activity (silero-vad), the one pass the chunk planner cuts at.
@@ -656,7 +570,7 @@ def load_engine_settings() -> EngineSettings:
 POOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,39}$"
 
 
-class QueueSettings(SettingsBase):
+class QueueSettings(RunningLimitSettings):
     """The job queue as a worker sees it (see ``queue.config.QueueConfig``).
 
     A claimed job holds a lease of ``JOB_LEASE_SECS``, extended every
@@ -692,6 +606,14 @@ class QueueSettings(SettingsBase):
     claim_affinity_max_skip_secs: float = Field(default=120.0, ge=0, alias="CLAIM_AFFINITY_MAX_SKIP_SECS")
     # How many of the best claimable jobs a claim looks at for one whose models are held.
     claim_affinity_window: int = Field(default=32, ge=1, le=1000, alias="CLAIM_AFFINITY_WINDOW")
+    # Tenant turns in the media pool (added in 0.3.0): a worker remembers the last this many
+    # tenants it served there, and a tenant it served yields its turn to another tenant's job
+    # of the same effective priority, so one tenant's conversions cannot hold every other
+    # tenant's media work behind them on a small media pool (0: off, strict queue order).
+    claim_tenant_turns: int = Field(default=8, ge=0, le=64, alias="CLAIM_TENANT_TURNS")
+    # Ageing: a queued job's priority counts one higher for every PRIORITY_AGING_MINUTES it
+    # has been claimable, up to 9, so low priorities are delayed but never stuck (0: off).
+    priority_aging_minutes: float = Field(default=30.0, ge=0, le=10_000, alias="PRIORITY_AGING_MINUTES")
 
     @field_validator("worker_pools")
     @classmethod
@@ -711,7 +633,7 @@ class QueueSettings(SettingsBase):
         return tuple(self.worker_pools.split(","))
 
 
-class MediaSettings(SandboxSettings):
+class MediaSettings(SandboxSettings, MediaBudgetSettings, AudioQuotaSettings):
     """What the media worker accepts and how ffmpeg and ffprobe are limited (``media``).
 
     Every tool run gets a wall-clock limit of ``MEDIA_TOOL_TIMEOUT_SECS`` plus
@@ -725,24 +647,34 @@ class MediaSettings(SandboxSettings):
     model_config = _COMMON
 
     media_max_input_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=1024, alias="MEDIA_MAX_INPUT_BYTES")
-    media_max_duration_secs: float = Field(default=6 * 3600.0, gt=0, alias="MEDIA_MAX_DURATION_SECS")
     media_max_streams: int = Field(default=16, ge=1, le=256, alias="MEDIA_MAX_STREAMS")
     media_probe_timeout_secs: float = Field(default=30.0, gt=0, alias="MEDIA_PROBE_TIMEOUT_SECS")
     media_tool_timeout_secs: float = Field(default=60.0, gt=0, alias="MEDIA_TOOL_TIMEOUT_SECS")
     media_tool_timeout_factor: float = Field(default=0.5, ge=0, alias="MEDIA_TOOL_TIMEOUT_FACTOR")
     media_tool_memory_mb: int = Field(default=1024, ge=0, alias="MEDIA_TOOL_MEMORY_MB")
     media_threads: int = Field(default=2, ge=1, le=64, alias="MEDIA_THREADS")
-    # The lowest bit rate a real recording has (kbit/s): bounds the time given to a
-    # file whose duration is unknown or only estimated (its size at this rate).
-    media_min_bitrate_kbps: int = Field(default=16, ge=1, le=1024, alias="MEDIA_MIN_BITRATE_KBPS")
     # All outputs of one conversion job together, in bytes (added in 0.2.0).
     media_max_output_bytes: int = Field(default=4 * 1024 * 1024 * 1024, ge=1024 * 1024, alias="MEDIA_MAX_OUTPUT_BYTES")
 
 
 class DaemonSettings(
-    QueueSettings, MediaSettings, EngineSettings, BlobSettings, JobSettings, WebhookSettings, DatabaseSettings
+    QueueSettings,
+    MediaSettings,
+    EngineSettings,
+    BlobSettings,
+    ObservabilitySettings,
+    DatabaseSettings,
 ):
-    """The batch daemon."""
+    """The batch daemon (inference and media workers).
+
+    No webhook, egress or blob sweep settings (``WebhookSettings``, ``BlobSweepSettings``):
+    since 0.2.0 only the housekeeper delivers webhooks and sweeps blobs, and since 0.3.0 a
+    daemon neither reads nor checks those variables, so an invalid value there does not stop
+    it. A daemon makes no outbound request and seals nothing: it writes job events to the
+    outbox, which the housekeeper renders and signs. Nor ``JobSettings`` (``ROUTING_RULES``,
+    ``MAX_FILE_RETRIES``): the API plans a job and fixes its attempts at submit; the daemon
+    reads the catalogue overlay through ``EngineSettings``.
+    """
 
     model_config = _COMMON
 
@@ -760,6 +692,10 @@ class DaemonSettings(
     aligners_kept: int = Field(default=2, ge=1, le=16, alias="ALIGNERS_KEPT")
     # Unload a model (warm ones excepted) not used for this many seconds; 0 keeps it.
     model_idle_unload_secs: float = Field(default=0.0, ge=0, alias="MODEL_IDLE_UNLOAD_SECS")
+    # Exit with code 0 after this many seconds without a job (from the start or the last
+    # job's end); 0 never exits. The service never powers a host off: a host unit reacts
+    # to the exit (deploy/gpu-vm/systemd).
+    idle_exit_after_secs: float = Field(default=0.0, ge=0, alias="IDLE_EXIT_AFTER_SECS")
     migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")
 
     @field_validator("warm_models")
@@ -771,7 +707,9 @@ class DaemonSettings(
         return tuple(self.warm_models.split(",")) if self.warm_models else ()
 
 
-class HousekeeperSettings(RetentionSettings, BlobSettings, WebhookSettings, DatabaseSettings):
+class HousekeeperSettings(
+    RetentionSettings, BlobSweepSettings, BlobSettings, WebhookSettings, ObservabilitySettings, DatabaseSettings
+):
     """The housekeeper process (``specivo_speech.housekeeper``). Added in 0.2.0."""
 
     model_config = _COMMON

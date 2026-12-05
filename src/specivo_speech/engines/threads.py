@@ -17,8 +17,8 @@ log = logging.getLogger("daemon.engines")
 
 def apply_torch_threads(threads: int | None) -> int | None:
     """Limit torch's intra-op and inter-op threads to ``threads``. None or 0 leaves
-    torch's default (each engine may still set its own: GigaAM defaults to 2); a process
-    without torch is left alone. Returns the limit applied, or None."""
+    torch's default (the host's cores; no engine sets its own); a process without torch is
+    left alone. Returns the limit applied, or None."""
     if not threads or threads < 0 or importlib.util.find_spec("torch") is None:
         return None
     import torch

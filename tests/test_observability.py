@@ -1,0 +1,457 @@
+"""Metrics, probes, log lines and tracing of every process (``core.metrics``, ``core.probe_server``,
+``core.logs``, ``core.tracing``), and what the API, the workers and the housekeeper export."""
+
+from __future__ import annotations
+
+import builtins
+import json
+import logging
+import threading
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from httpx import AsyncClient
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from prometheus_client.parser import text_string_to_metric_families
+
+from specivo_speech.api import rate_limit
+from specivo_speech.blob.base import BlobStore
+from specivo_speech.blob.local import LocalBlobStore
+from specivo_speech.core import keys, logs, metrics, observability, probe_server, tracing
+from specivo_speech.core.settings import ConfigurationError, DaemonSettings
+from specivo_speech.housekeeper.gauges import QueueGauges
+from specivo_speech.queue.config import QueueConfig
+from specivo_speech.store.engine import begin
+from specivo_speech.store.repos import job_events, jobs
+from specivo_speech.store.repos import keys as key_repo
+from tests import helpers, v1
+from tests.conftest import Tenant, auth_headers, operator_headers
+from tests.test_realtime import _client, _h, _make, _wav, create_key
+from tests.test_worker import _submit, _worker
+
+TRACEPARENT = f"00-{'a1' * 16}-{'b2' * 8}-01"
+
+
+def _value(name: str, **labels: str) -> float:
+    """A sample's value in this process's registry (0 when it has none)."""
+    found = metrics.REGISTRY.get_sample_value(name, labels)
+    return found or 0.0
+
+
+@pytest.fixture
+def spans() -> Iterator[InMemorySpanExporter]:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracing.use_provider(provider)
+    try:
+        yield exporter
+    finally:
+        tracing.shutdown()
+
+
+@pytest.fixture
+def blobs(tmp_path: Path) -> BlobStore:
+    return LocalBlobStore(tmp_path / "blobs")
+
+
+# -- labels and the text format --------------------------------------------------------
+
+
+def test_label_values_are_bounded() -> None:
+    assert metrics.label("whisper-small") == "whisper-small"
+    assert metrics.label("/v1/jobs/{job_id}") == "/v1/jobs/{job_id}"
+    assert metrics.label(None) == "" and metrics.label("") == ""
+    assert metrics.label("a file name.wav") == metrics.OTHER  # a space: never an id
+    assert metrics.label("x" * 101) == metrics.OTHER
+
+
+def test_the_tenant_label_is_empty_unless_turned_on() -> None:
+    tenant_id = uuid.UUID(int=5)
+    assert metrics.tenant(tenant_id) == ""
+    metrics.configure(tenant_label=True)
+    try:
+        assert metrics.tenant(tenant_id) == str(tenant_id)
+    finally:
+        metrics.configure(tenant_label=False)
+
+
+def test_every_metric_parses_and_is_named_speech_or_process() -> None:
+    families = list(text_string_to_metric_families(metrics.render().decode()))
+    names = {f.name for f in families}
+    assert {"speech_job_queue_wait_seconds", "speech_stage_rtf", "speech_http_requests"} <= names
+    assert all(n.startswith(("speech_", "process_")) for n in names)
+    assert not any(n.endswith("_created") for n in names)
+
+
+# -- the probe server ------------------------------------------------------------------
+
+
+def _get(url: str, method: str = "GET") -> tuple[int, str, str]:
+    request = urllib.request.Request(url, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=5) as answer:
+            return answer.status, answer.headers["Content-Type"], answer.read().decode()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers["Content-Type"], exc.read().decode()
+
+
+def test_the_probe_server_serves_metrics_health_and_readiness() -> None:
+    ready = threading.Event()
+    server = probe_server.ProbeServer("127.0.0.1", 0, ready.is_set).start()
+    base = f"http://127.0.0.1:{server.port}"
+    try:
+        status, ctype, body = _get(f"{base}/metrics")
+        assert status == 200 and ctype.startswith("text/plain") and "speech_build_info" in body
+        assert _get(f"{base}/healthz")[:1] == (200,)
+        assert _get(f"{base}/readyz")[0] == 503
+        ready.set()
+        assert _get(f"{base}/readyz")[0] == 200
+        assert _get(f"{base}/nothing")[0] == 404
+        assert _get(f"{base}/metrics", "POST")[0] == 405
+    finally:
+        server.stop()
+
+
+def test_a_readiness_check_that_raises_is_not_ready() -> None:
+    def broken() -> bool:
+        raise RuntimeError("down")
+
+    server = probe_server.ProbeServer("127.0.0.1", 0, broken).start()
+    try:
+        assert _get(f"http://127.0.0.1:{server.port}/readyz")[0] == 503
+    finally:
+        server.stop()
+
+
+def test_port_zero_starts_no_server() -> None:
+    assert probe_server.start("127.0.0.1", 0, lambda: True) is None
+
+
+def test_liveness_needs_a_recent_heartbeat() -> None:
+    now = [100.0]
+    live = observability.Liveness(30, clock=lambda: now[0])
+    assert not live.ready()
+    live.beat()
+    assert live.ready()
+    now[0] += 31
+    assert not live.ready()
+    live.beat()
+    live.stopped()
+    assert not live.ready()
+
+
+# -- log lines -------------------------------------------------------------------------
+
+
+def _record(message: str = "hello", **extra: Any) -> logging.LogRecord:
+    record = logging.LogRecord("daemon.job", logging.INFO, __file__, 1, message, (), None)
+    for key, value in extra.items():
+        setattr(record, key, value)
+    return record
+
+
+def test_text_lines_end_with_the_request_and_job() -> None:
+    line = logs.TextFormatter().format(_record(request_id="r-1", job_id="j-1"))
+    assert line.endswith("daemon.job: hello request_id=r-1 job_id=j-1")
+    assert logs.TextFormatter().format(_record()).endswith("daemon.job: hello")
+
+
+def test_json_lines_are_one_object_each() -> None:
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        import sys
+
+        record = _record(request_id=None, job_id="j-2")
+        record.exc_info = sys.exc_info()
+    event = json.loads(logs.JsonFormatter("daemon").format(record))
+    assert event["level"] == "INFO" and event["process"] == "daemon" and event["job_id"] == "j-2"
+    assert "request_id" not in event and event["exc_type"] == "ValueError"
+
+
+def test_configure_replaces_its_own_handler_and_keeps_others() -> None:
+    root = logging.getLogger()
+    before, level = list(root.handlers), root.level
+    settings = DaemonSettings(LOG_FORMAT="json", LOG_LEVEL="warning")
+    try:
+        logs.configure("daemon", settings)
+        logs.configure("daemon", settings)
+        ours = [h for h in root.handlers if h not in before]
+        assert len(ours) == 1 and isinstance(ours[0].formatter, logs.JsonFormatter)
+        assert root.level == logging.WARNING
+    finally:
+        for handler in [h for h in root.handlers if h not in before]:
+            root.removeHandler(handler)
+        root.setLevel(level)
+
+
+def test_a_failure_is_logged_with_its_stack_and_types_but_no_message() -> None:
+    spoken = "".join(["zeb", "ra4410"])  # not in any source line the stack quotes
+    try:
+        try:
+            raise RuntimeError(spoken)
+        except RuntimeError as inner:
+            raise ValueError(f"after {spoken}") from inner
+    except ValueError as exc:
+        stack = logs.stack_without_messages(exc)
+    assert "zebra4410" not in stack
+    assert "builtins.RuntimeError" in stack and "builtins.ValueError" in stack
+    assert stack.index("RuntimeError") < stack.index("which led to") < stack.index("ValueError")
+    assert "test_a_failure_is_logged_with_its_stack" in stack  # the frames stay
+
+
+def test_a_bad_log_setting_stops_the_start() -> None:
+    with pytest.raises(ConfigurationError, match="LOG_FORMAT"):
+        DaemonSettings(LOG_FORMAT="xml")  # ty: ignore[invalid-argument-type]
+
+
+# -- tracing ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [
+        (TRACEPARENT, True),
+        (f"00-{'0' * 32}-{'b2' * 8}-01", False),  # zero trace id
+        (f"00-{'a1' * 16}-{'0' * 16}-01", False),  # zero span id
+        (f"01-{'a1' * 16}-{'b2' * 8}-01", False),  # unknown version
+        (TRACEPARENT.upper(), False),
+        ("garbage", False),
+        (None, False),
+    ],
+)
+def test_traceparent_validation(value: str | None, valid: bool) -> None:
+    assert (tracing.valid_traceparent(value) is not None) is valid
+
+
+def test_without_tracing_spans_are_no_ops_and_the_incoming_traceparent_is_kept() -> None:
+    assert not tracing.enabled()
+    with tracing.span("job", job_id="x") as span:
+        span.set("job.id", "x")
+    token = tracing.with_incoming(TRACEPARENT)
+    try:
+        assert tracing.current_traceparent() == TRACEPARENT
+    finally:
+        tracing.reset_incoming(token)
+    assert tracing.current_traceparent() is None
+
+
+def test_span_attributes_are_only_allowed_ids(spans: InMemorySpanExporter) -> None:
+    with tracing.span("stage", stage="recognition", model_id="whisper-small") as span:
+        span.set("file.name", "notes.wav")  # not an allowed key
+        span.set("error.code", "words with spaces")  # not id-shaped
+        span.set("audio.ms", 1500)
+    (finished,) = spans.get_finished_spans()
+    assert dict(finished.attributes or {}) == {"stage": "recognition", "model.id": "whisper-small", "audio.ms": 1500}
+
+
+def test_a_span_continues_a_traceparent_and_records_errors_by_type(spans: InMemorySpanExporter) -> None:
+    with pytest.raises(KeyError), tracing.span("job", parent=TRACEPARENT):
+        raise KeyError("secret words")
+    (finished,) = spans.get_finished_spans()
+    assert format(finished.context.trace_id, "032x") == "a1" * 16
+    assert finished.parent is not None and format(finished.parent.span_id, "016x") == "b2" * 8
+    assert finished.attributes is not None and finished.attributes["error.type"] == "KeyError"
+    assert finished.events == ()  # no exception event: its message could carry content
+    assert finished.status.description == "KeyError"  # the type, never the message
+
+
+def test_tracing_on_without_the_extra_stops_the_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_import = builtins.__import__
+
+    def no_otel(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.startswith("opentelemetry"):
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_otel)
+    with pytest.raises(ConfigurationError, match="otel"):
+        tracing.setup("daemon", DaemonSettings(OTEL_ENABLED=True))
+    assert not tracing.enabled()
+    assert tracing.setup("daemon", DaemonSettings()) is False
+
+
+# -- the API ---------------------------------------------------------------------------
+
+
+async def test_metrics_need_the_operator_scope(client: AsyncClient) -> None:
+    assert (await client.get("/metrics")).status_code == 401
+    assert (await client.get("/metrics", headers=auth_headers())).status_code == 403
+    resp = await client.get("/metrics", headers=operator_headers())
+    assert resp.status_code == 200 and resp.headers["Content-Type"].startswith("text/plain")
+    assert "speech_http_requests_total" in resp.text
+
+
+async def test_requests_count_by_route_template_never_by_path(client: AsyncClient) -> None:
+    job = await v1.create_job(client)
+    before = _value("speech_http_requests_total", route="/v1/jobs/{job_id}", method="GET", status="200")
+    assert (await client.get(f"/v1/jobs/{job['id']}", headers=auth_headers())).status_code == 200
+    after = _value("speech_http_requests_total", route="/v1/jobs/{job_id}", method="GET", status="200")
+    assert after == before + 1
+    assert (await client.get("/v1/no-such-thing", headers=auth_headers())).status_code == 404
+    text = metrics.render().decode()
+    assert job["id"] not in text and 'route="unmatched"' in text
+
+
+async def test_error_answers_count_by_code_and_quota(client: AsyncClient) -> None:
+    before = _value("speech_http_errors_total", status="404", code="not_found", quota="")
+    await client.get(f"/v1/jobs/{uuid.UUID(int=9)}", headers=auth_headers())
+    assert _value("speech_http_errors_total", status="404", code="not_found", quota="") == before + 1
+
+
+async def test_rate_limit_refusals_count_by_limit(client: AsyncClient, north: Tenant) -> None:
+    limited = create_key(north, "limited", ["read"])
+    with begin() as conn:
+        key_repo.set_rate_limits(conn, keys.key_prefix(limited), {rate_limit.KEY_REQUESTS_PER_MINUTE: 1})
+    before = _value("speech_rate_limit_refusals_total", limit="key")
+    headers = {"Authorization": f"Bearer {limited}"}
+    statuses = [(await client.get("/v1/jobs", headers=headers)).status_code for _ in range(3)]
+    assert 429 in statuses
+    assert _value("speech_rate_limit_refusals_total", limit="key") > before
+    rate_limit.clear()
+
+
+async def test_a_job_keeps_the_clients_traceparent(client: AsyncClient, north: Tenant) -> None:
+    file = await v1.upload(client)
+    resp = await client.post(
+        "/v1/transcriptions", json={"file_id": file["id"]}, headers={**auth_headers(), "traceparent": TRACEPARENT}
+    )
+    assert resp.status_code == 202, resp.text
+    with begin() as conn:
+        job = jobs.get(conn, north.context, uuid.UUID(resp.json()["id"]))
+    assert job is not None and job.trace_parent == TRACEPARENT
+    # an invalid header is ignored
+    resp = await client.post(
+        "/v1/transcriptions", json={"file_id": file["id"]}, headers={**auth_headers(), "traceparent": "00-zz"}
+    )
+    with begin() as conn:
+        job = jobs.get(conn, north.context, uuid.UUID(resp.json()["id"]))
+    assert job is not None and job.trace_parent is None
+
+
+def test_with_tracing_the_jobs_spans_continue_its_stored_traceparent(
+    north: Tenant, blobs: BlobStore, spans: InMemorySpanExporter
+) -> None:
+    token = tracing.with_incoming(TRACEPARENT)
+    try:
+        job_id = _submit(north, blobs)  # created inside a request's trace
+    finally:
+        tracing.reset_incoming(token)
+    with begin() as conn:
+        job = jobs.get(conn, north.context, job_id)
+    assert job is not None and job.trace_parent == TRACEPARENT
+    assert _worker(blobs).round(threading.Event())
+    finished = spans.get_finished_spans()
+    (job_span,) = [s for s in finished if s.name == "job"]
+    assert format(job_span.context.trace_id, "032x") == "a1" * 16
+    assert job_span.parent is not None and format(job_span.parent.span_id, "016x") == "b2" * 8
+    assert job_span.attributes is not None and job_span.attributes["outcome"] == "succeeded"
+    stages = [s for s in finished if s.name == "stage"]
+    assert stages and all(s.parent is not None and s.parent.span_id == job_span.context.span_id for s in stages)
+
+
+# -- the workers -----------------------------------------------------------------------
+
+
+def test_a_job_leaves_its_wait_stage_speed_and_end_in_the_metrics(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    helpers.set_run_after(job_id, 12)
+    labels = {"type": "transcription", "pool": "inference"}
+    waits = _value("speech_job_queue_wait_seconds_count", **labels)
+    wait_sum = _value("speech_job_queue_wait_seconds_sum", **labels)
+    done = _value("speech_jobs_finished_total", status="succeeded", **labels)
+    rtf = _value("speech_stage_rtf_count", stage="recognition", model="whisper-small", device="cpu")
+    assert _worker(blobs).round(threading.Event())
+    assert _value("speech_job_queue_wait_seconds_count", **labels) == waits + 1
+    assert 11 <= _value("speech_job_queue_wait_seconds_sum", **labels) - wait_sum < 60
+    assert _value("speech_jobs_finished_total", status="succeeded", **labels) == done + 1
+    assert _value("speech_stage_rtf_count", stage="recognition", model="whisper-small", device="cpu") == rtf + 1
+    with begin() as conn:
+        (claimed,) = [e for e in job_events.list_for_job(conn, north.context, job_id) if e.kind == "claimed"]
+    assert claimed.data is not None and claimed.data["wait_ms"] >= 11_000
+
+
+def test_an_aged_claim_is_counted(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    helpers.set_run_after(job_id, 7200)
+    before = _value("speech_job_claims_total", pool="inference", aged="true")
+    worker = _worker(blobs, config=QueueConfig(pools=("inference",), aging_secs=1800, poll_secs=0.01))
+    assert worker.round(threading.Event())
+    assert _value("speech_job_claims_total", pool="inference", aged="true") == before + 1
+
+
+def test_a_failed_attempt_counts_by_code(north: Tenant, blobs: BlobStore) -> None:
+    from tests.fake_host import FakeHost
+
+    job_id = _submit(north, blobs)
+    before = _value("speech_job_retries_total", pool="inference")
+    assert _worker(blobs, FakeHost(fail=RuntimeError("engine broke"))).round(threading.Event())
+    with begin() as conn:
+        job = jobs.get(conn, north.context, job_id)
+    assert job is not None and job.status == "queued"
+    assert _value("speech_job_retries_total", pool="inference") == before + 1
+
+
+def test_a_job_ended_by_the_lease_sweep_is_counted(north: Tenant, blobs: BlobStore) -> None:
+    from specivo_speech.queue import recovery
+    from tests.test_worker import _expire_all_leases
+
+    _submit(north, blobs)
+    helpers.claim(pools=("inference",))
+    labels = {"type": "transcription", "pool": "inference"}
+    before = _value("speech_jobs_finished_total", status="failed", **labels)
+    crashed = _value("speech_job_failures_total", code="worker_crashed", outcome="failed", **labels)
+    _expire_all_leases()
+    assert recovery.recover_expired_leases(max_lease_losses=1)
+    assert _value("speech_jobs_finished_total", status="failed", **labels) == before + 1
+    assert _value("speech_job_failures_total", code="worker_crashed", outcome="failed", **labels) == crashed + 1
+
+
+# -- the housekeeper and the operator's status ----------------------------------------
+
+
+def test_the_queue_gauges_read_the_deployment(north: Tenant, blobs: BlobStore) -> None:
+    job_id = _submit(north, blobs)
+    helpers.set_run_after(job_id, 30)
+    helpers.register_inference_worker()
+    assert QueueGauges().refresh()
+    assert _value("speech_jobs_queued", pool="inference") == 1
+    assert _value("speech_jobs_running", pool="media") == 0
+    assert 29 <= _value("speech_queue_oldest_wait_seconds", pool="inference") < 120
+    assert _value("speech_workers_alive", pool="inference", kind="inference") >= 1
+    assert _value("speech_webhook_pending") == 0
+
+
+async def test_admin_status_shows_each_pools_wait_and_audio(client: AsyncClient, north: Tenant) -> None:
+    job = await v1.create_job(client)
+    helpers.set_run_after(uuid.UUID(job["id"]), 45)
+    status = (await client.get("/v1/admin/status", headers=operator_headers())).json()
+    pools = {p["name"]: p for p in status["pools"]}
+    media = pools["media"]
+    assert media["queued"] == 1 and 44 <= media["oldest_wait_secs"] < 120
+    assert media["queued_audio_secs"] == 0  # not probed yet
+    assert pools["inference"]["oldest_wait_secs"] == 0
+
+
+# -- realtime --------------------------------------------------------------------------
+
+
+async def test_recognize_calls_count_by_model_and_outcome(db, north: Tenant) -> None:
+    key = create_key(north, "phone", ["recognize"])
+    operator = create_key(north, "ops", ["recognize"])
+    app, _ = _make(db)
+    before = _value("speech_recognize_requests_total", model="gigaam-v4-ctc", code="ok")
+    async with _client(app) as c:
+        assert (await c.post("/v1/recognize", content=_wav(), headers=_h(key))).status_code == 200
+        assert (await c.post("/v1/recognize", content=b"not audio", headers=_h(key))).status_code == 400
+        assert (await c.get("/metrics", headers=_h(operator))).status_code == 403
+    assert _value("speech_recognize_requests_total", model="gigaam-v4-ctc", code="ok") == before + 1
+    assert _value("speech_recognize_wait_seconds_count", model="gigaam-v4-ctc") >= 1

@@ -139,7 +139,8 @@ def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
     assert transcript["segment_count"] == 1 and transcript["duration_ms"] == 1500
     (usage,) = _table(usage_records)
     assert (usage["kind"], usage["audio_ms"], usage["model_id"]) == ("transcription", 1500, "whisper-small")
-    assert [e["type"] for e in _table(outbox_events)] == ["job.succeeded"]
+    # job.succeeded, then file.deleted of the source the job's retention removed
+    assert [e["type"] for e in _table(outbox_events)] == ["job.succeeded", "file.deleted"]
     # retention delete_on_success: the source content is gone, its row is a tombstone
     with begin() as conn:
         source = files.get(conn, north.context, job.input_file_id)
@@ -312,7 +313,7 @@ def test_releasing_the_source_never_fails_a_succeeded_job(
     job = _job(north, job_id)
     assert (job.status, job.error) == ("succeeded", None)
     # The source is deleted all the same; its content is left to the blob sweep.
-    assert any("Could not remove blob" in r.getMessage() for r in caplog.records)
+    assert any("Could not remove a blob" in r.getMessage() for r in caplog.records)
     with begin() as conn:
         source = files.get(conn, north.context, job.input_file_id)
     assert source is not None and source.status == "deleted"
@@ -468,7 +469,7 @@ def test_the_claim_carries_the_loaded_models(blobs: BlobStore, monkeypatch: pyte
     manager = FakeHost()
     manager.loaded = "gigaam-v4-ctc"
     seen: list[Any] = []
-    monkeypatch.setattr("specivo_speech.queue.claims.claim", lambda wid, config, held=(): seen.append(held))
+    monkeypatch.setattr("specivo_speech.queue.claims.claim", lambda wid, config, held=(), turns=None: seen.append(held))
     _worker(blobs, manager).round(threading.Event())
     assert seen == [["gigaam-v4-ctc"]]
 

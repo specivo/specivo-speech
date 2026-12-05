@@ -94,6 +94,11 @@ class TimeMap(BaseModel):
     )
     identity: bool = Field(description="True when no time moved: every source time maps to itself.")
     spans: list[Span] = Field(min_length=1, description="In source order, without gaps, from 0.")
+    job_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        description="Only in a composed map (`GET /v1/edits/{id}/time-map?relative_to=`): the jobs whose maps "
+        "it is made of, from `source_file_id` onwards; the last is `job_id`. Added in 0.3.0.",
+    )
 
 
 def _span(kind: str, src: tuple[int, int], out: tuple[int, int]) -> dict[str, Any]:
@@ -236,3 +241,101 @@ def map_range(spans: Sequence[dict[str, Any]], start: int, end: int) -> tuple[in
 def is_linear(kind: str) -> bool:
     """A span kind whose source time is in the output moment for moment."""
     return kind in _LINEAR
+
+
+# -- composing maps ----------------------------------------------------------------------
+
+# How much longer one step's output may be than the next step's measured source and still
+# be its audio (encoders add or drop a few milliseconds at the end).
+DRIFT_MS = 50
+
+
+def _merged(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Neighbouring spans of one kind that continue each other, as one span."""
+    merged: list[dict[str, Any]] = []
+    for span in spans:
+        last = merged[-1] if merged else None
+        if (
+            last is not None
+            and last["kind"] == span["kind"]
+            and last["src_end_ms"] == span["src_start_ms"]
+            and last["out_end_ms"] == span["out_start_ms"]
+        ):
+            last["src_end_ms"], last["out_end_ms"] = span["src_end_ms"], span["out_end_ms"]
+        elif span["src_end_ms"] > span["src_start_ms"]:
+            merged.append(dict(span))
+    return merged
+
+
+def _through(span: dict[str, Any], second: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A span of the first map carried through the second: split where the second's
+    spans meet. Its output stretch ``[out_start, out_end)`` is a stretch of the second
+    map's source; past the second map's end it maps to that end (encoders differ by a
+    few milliseconds)."""
+    src0, y0, y1 = span["src_start_ms"], span["out_start_ms"], span["out_end_ms"]
+    if span["kind"] == SpanKind.CUT or y1 <= y0:
+        point = map_time(second, min(y0, second[-1]["src_end_ms"]))
+        return [_span(SpanKind.CUT, (src0, span["src_end_ms"]), (point, point))]
+    parts: list[dict[str, Any]] = []
+    for b in second:
+        start, end = max(y0, b["src_start_ms"]), min(y1, b["src_end_ms"])
+        if end <= start:
+            continue
+        src = (src0 + start - y0, src0 + end - y0)
+        if b["kind"] == SpanKind.CUT or b["out_end_ms"] == b["out_start_ms"]:
+            parts.append(_span(SpanKind.CUT, src, (b["out_start_ms"], b["out_start_ms"])))
+            continue
+        kind = span["kind"] if b["kind"] == SpanKind.KEEP else b["kind"]
+        offset = b["out_start_ms"] - b["src_start_ms"]
+        parts.append(_span(kind, src, (start + offset, end + offset)))
+    end_of_second = second[-1]["src_end_ms"]
+    if y1 > end_of_second:
+        parts.append(_past_the_end(span, second[-1], max(y0, end_of_second)))
+    return parts
+
+
+def _past_the_end(span: dict[str, Any], last: dict[str, Any], start: int) -> dict[str, Any]:
+    """The part of ``span`` whose output lies past the end of the next map's source:
+    within ``DRIFT_MS`` (an encoder's few milliseconds) it continues the next map's last
+    span when that one is linear; beyond, or after a cut, it is cut at the end."""
+    src = (span["src_start_ms"] + start - span["out_start_ms"], span["src_end_ms"])
+    end = last["out_end_ms"]
+    if (
+        span["out_end_ms"] - start <= DRIFT_MS
+        and last["kind"] != SpanKind.CUT
+        and last["out_end_ms"] > last["out_start_ms"]
+    ):
+        kind = span["kind"] if last["kind"] == SpanKind.KEEP else last["kind"]
+        return _span(kind, src, (end, end + src[1] - src[0]))
+    return _span(SpanKind.CUT, src, (end, end))
+
+
+def compose(first: Sequence[dict[str, Any]], second: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The spans of ``first`` (A onto B) followed by ``second`` (B onto C): A onto C.
+    A stretch is ``cut`` when either map cuts it; otherwise it keeps the second map's
+    kind, or the first's where the second keeps it (silenced, then kept, stays
+    ``silence``)."""
+    if not first or not second:
+        raise ValueError("a map has no spans")
+    return _merged([part for span in first for part in _through(span, second)])
+
+
+def composed(maps: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """One map from a chain of maps, oldest first, each one's source the previous one's
+    output: from the first's source to the last's output, with ``job_ids``."""
+    if not maps:
+        raise ValueError("no maps")
+    spans = list(maps[0]["spans"])
+    for later in maps[1:]:
+        spans = compose(spans, later["spans"])
+    last = maps[-1]
+    document = _document(
+        Ids(uuid.UUID(last["job_id"]), _uuid(maps[0]["source_file_id"]), _uuid(last["output_file_id"])),
+        (maps[0]["source_duration_ms"], last["output_duration_ms"]),
+        spans,
+    )
+    return {**document, "job_ids": [m["job_id"] for m in maps]}
+
+
+def _uuid(value: object) -> uuid.UUID | None:
+    return uuid.UUID(str(value)) if value else None

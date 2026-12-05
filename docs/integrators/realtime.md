@@ -9,8 +9,8 @@ recognised and dropped. No audio and no text is written to disk, to the database
 The database gets only a usage record of each answered call (see [Usage](#usage)).
 
 *Added in 0.2.0:* the route is `POST /v1/recognize`, part of `/v1` and its OpenAPI document,
-with the `/v1` key check and error body; a worker can pin several models. The 0.1.0 routes under
-`/api/v1/recognize` still work and are deprecated (see [Deprecated routes](#deprecated-routes)).
+with the `/v1` key check and error body; a worker can pin several models. *Removed in 0.3.0:* the
+0.1.0 routes under `/api/v1/recognize` (see [Upgrading to 0.3.0](../upgrading.md#the-010-realtime-routes-are-removed)).
 
 ## Request
 
@@ -98,9 +98,15 @@ Audio quieter than the silence threshold answers at once with `no_speech: true` 
 
 One recognition runs at a time per pinned model; two pinned models recognise in parallel and
 share the worker's CPUs, so size the worker for all of them (CPUs, and memory: the catalogue's
-`memory_mb` of every pinned model together). The waiting room is shared by every tenant; there
-is no per-tenant share in this release, so one busy client can fill it (`503 busy` for the
-others).
+`memory_mb` of every pinned model together). With `REALTIME_SHARED_GATE=true` the operator makes
+it one recognition at a time on the worker, with one waiting room for every model.
+
+*Since 0.3.0* the waiting room is shared fairly between tenants. A tenant alone may fill it; when
+it is full, a request of another tenant takes the place of the newest waiting request of the
+tenant that holds at least two places more than the newcomer (its running request counts as one),
+and the displaced request answers `503 busy` with `Retry-After: 1`. The model then passes to the
+tenants in turn (the one served longest ago first), not in order of arrival. A client that sends
+requests back to back therefore gets `503 busy` more often than one that waits for its answers.
 Errors have the `/v1` body ([Errors](errors.md)):
 `{"error": {"code", "message", "retryable", "details", "fields"}, "request_id"}`.
 
@@ -127,6 +133,27 @@ Errors have the `/v1` body ([Errors](errors.md)):
 
 *Added in 0.2.0.* Point load balancers and health checks at `/readyz`.
 
+`GET /v1/recognize/status` (*added in 0.3.0*) needs a key with the `operator` scope and shows the
+answering worker's own state:
+
+```json
+{
+  "ready": true,
+  "shared_gate": false,
+  "max_waiting": 2,
+  "models": [
+    {"id": "gigaam-v4-ctc", "ready": true, "waiting": 1, "busy": true, "idle_secs": 0.0, "load_error": null}
+  ],
+  "decode_slots": {"in_use": 0, "limit": 2},
+  "body_slots": {"in_use": 1, "limit": 16}
+}
+```
+
+`waiting` counts the model's own requests (also with a shared gate), `busy` is true while it
+recognises (a request or a keep-warm round), `idle_secs` is the time since its last recognition,
+and `load_error` says why loading failed. Behind a proxy with several realtime workers each call
+reaches one of them. `GET /v1/admin/status` on the API does not list realtime workers.
+
 ## Usage
 
 *Added in 0.2.0.* Each answered call (status 200, silence included) writes one usage record for
@@ -143,31 +170,6 @@ an error, since the model ran. A worker stopped before then writes none.
 
 Calls refused before the model write none: 401, 403, 408, 413, 415, 422, `400 bad_audio`, and
 `503` (`busy`, `not_ready`).
-
-## Deprecated routes
-
-*Deprecated in 0.2.0.* The 0.1.0 routes still work, with their 0.1.0 answers, and will be removed
-in a later minor release:
-
-| 0.1.0 route | Use instead |
-|---|---|
-| `POST /api/v1/recognize` | `POST /v1/recognize` |
-| `GET /api/v1/recognize/health` | `GET /readyz` |
-| `GET /api/v1/recognize/status` (scope `recognize`) | No successor yet; operators read the worker's log. Since 0.2.0 only a key with the `operator` scope sees `waiting`, `idle_secs` and `load_error` (others get `0`, `0`, `null`): they are the worker's, shared by every tenant |
-
-Their answers carry `Deprecation` (RFC 9745) and, where there is one, `Link: <successor>;
-rel="successor-version"`. They keep the 0.1.0 body `{"error": {"code", "message"},
-"request_id"}` and codes: `forbidden` (not `insufficient_scope`) for a missing scope, `internal`
-(not `internal_error`), and `invalid_params` for a model or language the worker cannot serve
-(not `model_unavailable` or `unsupported_language`). Unknown query parameters are ignored there,
-as in 0.1.0. They write usage records like the new route. To move a client:
-
-- change the path to `/v1/recognize`;
-- switch on `insufficient_scope`, `internal_error`, `model_unavailable` and
-  `unsupported_language` where it switched on the 0.1.0 codes;
-- send only the documented query parameters;
-- expect `words: null` when words were not asked for (0.1.0 left the field out), and
-  `text_raw: null` from a model without a plain form.
 
 ## What's next
 

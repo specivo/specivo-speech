@@ -54,6 +54,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from specivo_speech.core import metrics, tracing
 from specivo_speech.engines import memory
 from specivo_speech.registry import installed
 from specivo_speech.registry.catalogue import Catalogue, ModelEntry, UnknownModel, primary
@@ -76,6 +77,11 @@ ESTIMATED_LOAD_MB_PER_SEC = 500.0
 # was measured at: its decode memory grows in step with the batch, so the pool scales it by
 # ``WHISPER_BATCH_SIZE`` over this.
 DECODE_BATCH_SIZE = 16
+# The GigaAM batch its catalogue ``decode_mb`` was measured at: the engine's default
+# (``gigaam_asr.DEFAULT_BATCH_SIZE``). Up to it the decode memory follows the recording's
+# length more than the batch (a batch of 1 needed as much as 4), so the figure stays; a
+# larger ``GIGAAM_BATCH_SIZE`` scales it in proportion (measured: 8 and 16 stay below that).
+GIGAAM_DECODE_BATCH_SIZE = 4
 # Memory domains: what a model's memory counts against.
 HOST, GPU = "host", "gpu"
 # The order ``loaded_ids`` lists kinds in (the recogniser first: the worker's main model).
@@ -126,6 +132,11 @@ class ModelDoesNotFit(RuntimeError):
     """A model needs more memory than the budget leaves beside the warm models."""
 
 
+def _labels(slot: _Slot) -> tuple[str, str]:
+    """``model`` and ``device`` of the ``speech_model_*`` metrics."""
+    return metrics.label(slot.entry.id), metrics.label(slot.device)
+
+
 def domain_of(device: str) -> str:
     """What a model on ``device`` counts against: a CUDA card, or the host's memory
     (the CPU, and Apple's MPS, which shares it)."""
@@ -139,13 +150,21 @@ def need_mb(entry: ModelEntry, device: str) -> int:
     return listed.memory_mb if listed is not None else entry.cost()
 
 
-def decode_mb(entry: ModelEntry, device: str, whisper_batch_size: int = DECODE_BATCH_SIZE) -> int:
+def decode_mb(
+    entry: ModelEntry,
+    device: str,
+    whisper_batch_size: int = DECODE_BATCH_SIZE,
+    gigaam_batch_size: int = GIGAAM_DECODE_BATCH_SIZE,
+) -> int:
     """The decode working memory for ``device`` (0: the catalogue states none). A Whisper
-    model's grows with the batch: the catalogue's figure is for ``DECODE_BATCH_SIZE`` chunks."""
+    model's grows with the batch: the catalogue's figure is for ``DECODE_BATCH_SIZE`` chunks.
+    GigaAM's is for ``GIGAAM_DECODE_BATCH_SIZE`` and grows only above it."""
     listed = entry.device(device.split(":", 1)[0])
     mb = (listed.decode_mb or 0) if listed is not None else 0
     if entry.adapter == "faster-whisper":
-        mb = -(-mb * whisper_batch_size // DECODE_BATCH_SIZE)
+        return -(-mb * whisper_batch_size // DECODE_BATCH_SIZE)
+    if entry.adapter == "gigaam" and gigaam_batch_size > GIGAAM_DECODE_BATCH_SIZE:
+        return -(-mb * gigaam_batch_size // GIGAAM_DECODE_BATCH_SIZE)
     return mb
 
 
@@ -231,6 +250,9 @@ class ModelPool:
     # Chunks a Whisper recogniser decodes at once (``WHISPER_BATCH_SIZE``; the realtime
     # worker decodes one window): its decode memory is counted in proportion.
     whisper_batch_size: int = DECODE_BATCH_SIZE
+    # GigaAM's batch (``GIGAAM_BATCH_SIZE``, else the engine's default): a larger one than
+    # the catalogue's figure was measured at counts more decode memory.
+    gigaam_batch_size: int = GIGAAM_DECODE_BATCH_SIZE
     adapters: Mapping[str, Callable[[], Any]] = field(default_factory=lambda: dict(ADAPTERS))
     clock: Callable[[], float] = time.monotonic
     gpu_probe: Callable[[str], int | None] = memory.gpu_memory_mb
@@ -309,6 +331,7 @@ class ModelPool:
             for slot in idle:
                 self._unload(slot)
                 self.stats.idle_unloads[slot.entry.id] += 1
+                metrics.MODEL_EVICTIONS.labels(*_labels(slot), "idle").inc()
                 log.info("Model %s unloaded after %.0fs without use; %s", slot.entry.id, now - slot.last_used, self)
             if idle:
                 memory.trim_process_memory()
@@ -455,7 +478,7 @@ class ModelPool:
         return room is None or need_mb(entry, device) + reserve <= room
 
     def _decode_of(self, entry: ModelEntry, device: str) -> int:
-        return decode_mb(entry, device, self.whisper_batch_size)
+        return decode_mb(entry, device, self.whisper_batch_size, self.gigaam_batch_size)
 
     def _decode_reserve(self, wanted: _Slot) -> int:
         """The decode working memory to leave free in ``wanted``'s domain: the largest
@@ -536,6 +559,7 @@ class ModelPool:
         self._inflation = max(self._inflation, victim.credit)
         self._unload(victim)
         self.stats.evictions[victim.entry.id] += 1
+        metrics.MODEL_EVICTIONS.labels(*_labels(victim), "room").inc()
         log.info("Model %s unloaded to make room for %s (%s); %s", victim.entry.id, wanted.entry.id, why, self)
 
     def _unload(self, slot: _Slot) -> None:
@@ -544,12 +568,14 @@ class ModelPool:
         except Exception as exc:
             log.warning("Unloading %s failed: %s", slot.entry.id, exc)
         slot.loaded = False
+        metrics.MODEL_LOADED.labels(*_labels(slot)).set(0)
 
     def _load(self, slot: _Slot) -> None:
         log.info("Loading %s %s on %s (%d MB)", slot.kind, slot.entry.id, slot.device, slot.need_mb)
         started = self.clock()
         try:
-            slot.adapter.load(slot.entry, slot.device, self.compute_type)
+            with tracing.span("model.load", model_id=slot.entry.id, device=slot.device):
+                slot.adapter.load(slot.entry, slot.device, self.compute_type)
         except BaseException as exc:
             # A load that failed half way may hold memory the budget does not count. The
             # traceback's frames still reference the partial model: clear their locals
@@ -564,6 +590,8 @@ class ModelPool:
         slot.load_secs = max(took, slot.load_secs or 0.0)
         slot.loaded = True
         self.stats.loads[slot.entry.id] += 1
+        metrics.MODEL_LOADED.labels(*_labels(slot)).set(1)
+        metrics.MODEL_LOAD_SECONDS.labels(*_labels(slot)).observe(took)
         log.info("Model %s loaded in %.1fs; %s", slot.entry.id, took, self)
 
     def _use(self, slot: _Slot) -> None:

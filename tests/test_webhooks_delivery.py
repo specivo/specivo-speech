@@ -33,7 +33,8 @@ from tests.webhooks_kit import config, local_settings, make_all_due, register, s
 
 @pytest.fixture
 def test_settings(tmp_path):
-    return local_settings(tmp_path)
+    # Many pings make the backlogs here: the limit of `test` (tests/test_webhooks_routing.py) is off.
+    return local_settings(tmp_path, webhook_sends_per_minute=0)
 
 
 @pytest.fixture
@@ -51,15 +52,14 @@ async def _succeeded_job(client: AsyncClient, test_settings) -> str:
 
 
 def _fail_for_good(job) -> None:
-    """As ``queue.failures.record_failure`` does: the failure and its outbox event in one transaction."""
-    from specivo_speech.queue.failures import job_failed
-    from specivo_speech.store.repos import jobs
+    """Through ``queue.failures.record_failure``, as a worker records a failure no retry can
+    fix: the failure and its ``job.failed`` outbox event in one transaction."""
+    from specivo_speech.queue.config import QueueConfig
+    from specivo_speech.queue.failures import record_failure
+    from specivo_speech.stages.errors import PermanentStageError
 
-    tenant = TenantContext(job.tenant_id)
-    failure = jobs.Failure(error={"code": "Boom", "message": "boom"}, retryable=False, backoff=lambda _: 0)
-    with begin(tenant) as conn:
-        assert jobs.record_failure(conn, tenant, job.id, worker_id=helpers.WORKER, failure=failure) is not None
-        job_failed(conn, tenant, job.id, failure.error)
+    outcome = record_failure(job, PermanentStageError("no_speech"), helpers.WORKER, QueueConfig())
+    assert outcome is not None and outcome.status == "failed"
 
 
 def _verified(endpoint: dict[str, Any], received) -> dict[str, Any]:
@@ -95,6 +95,7 @@ async def test_a_receiver_gets_one_signed_event_per_job(client, receiver, test_s
     shown = (await client.get(f"/v1/jobs/{job_id}", headers=auth_headers())).json()
     assert body["data"] == {"job": shown}  # the job as GET /v1/jobs/{id} renders it
     assert shown["status"] == "succeeded" and shown["result"]["transcript_id"]
+    assert shown["result"]["transcript_expires_at"], "the transcript's expiry, as the API shows it (added in 0.3.0)"
 
     [delivery] = await _deliveries(client, job_id=job_id)
     assert (delivery["status"], delivery["attempts"], delivery["last_status_code"]) == ("succeeded", 1, 200)
@@ -135,7 +136,7 @@ async def test_a_failed_job_sends_job_failed(client, receiver):
     body = _verified(endpoint, receiver.received[0])
     assert body["type"] == "job.failed"
     assert body["data"]["job"]["id"] == job["id"] and body["data"]["job"]["status"] == "failed"
-    assert body["data"]["job"]["error"]["code"] == "Boom"
+    assert body["data"]["job"]["error"]["code"] == "no_speech"
 
 
 async def test_a_cancelled_job_sends_job_cancelled(client, receiver):
@@ -251,6 +252,15 @@ async def test_an_endpoint_failing_for_three_days_is_turned_off(client, receiver
     resp = await client.patch(f"/v1/webhook-endpoints/{endpoint['id']}", json={"enabled": True}, headers=auth_headers())
     assert resp.json()["enabled"] and resp.json()["failing_since"] is None and resp.json()["disabled_reason"] is None
     assert [o.ok for o in dispatch.deliver_due(config())] == [True]
+    from tests.test_audit_log import audit_rows
+
+    [disabled] = audit_rows("webhook_endpoint.auto_disabled")
+    assert (disabled.actor_kind, disabled.target_id, disabled.details) == (
+        "system",
+        endpoint["id"],
+        {"failing_days": 3.0},
+    )
+    assert [r.details["enabled"] for r in audit_rows("webhook_endpoint.updated")] == [True]
 
 
 async def test_a_success_clears_the_failure_run(client, receiver, test_settings):

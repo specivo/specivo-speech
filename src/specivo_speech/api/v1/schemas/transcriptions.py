@@ -16,7 +16,14 @@ from typing import Annotated
 
 from pydantic import Field, StringConstraints
 
-from specivo_speech.api.v1.schemas.common import LANGUAGE_PATTERN, ClientRef, LanguageCode, Metadata, RequestModel
+from specivo_speech.api.v1.schemas.common import (
+    LANGUAGE_PATTERN,
+    ClientRef,
+    LanguageCode,
+    Metadata,
+    RequestModel,
+    WebhookEndpointId,
+)
 from specivo_speech.api.v1.schemas.files import FileName
 
 
@@ -163,6 +170,7 @@ class TranscriptionOptions(RequestModel):
     retention: Retention | None = None
     client_ref: ClientRef | None = None
     metadata: Metadata | None = None
+    webhook_endpoint_id: WebhookEndpointId | None = None
 
 
 class TranscriptionRequest(TranscriptionOptions):

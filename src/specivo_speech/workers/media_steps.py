@@ -13,7 +13,6 @@ outcomes, an output into the blob store.
 from __future__ import annotations
 
 import logging
-import shutil
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,7 +20,7 @@ from pathlib import Path
 
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, StoredBlob, TenantBlobs
-from specivo_speech.core.errors import MediaRefused, ScratchFull, SourceMissing, ToolKilled
+from specivo_speech.core.errors import MediaRefused, SourceMissing, ToolKilled
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.runner import ToolFailed, ToolStopped
@@ -33,13 +32,6 @@ from specivo_speech.workers.supervisor import StopSignal
 log = logging.getLogger("daemon.media")
 
 _COPY_CHUNK = 1024 * 1024
-
-
-def require_room(work: Path, needed: int) -> None:
-    """``ScratchFull`` (retried later) unless ``work``'s file system has ``needed`` bytes free."""
-    free = shutil.disk_usage(work).free
-    if free < needed:
-        raise ScratchFull(f"scratch has {free} bytes free, the job needs {needed}")
 
 
 def copy_in(blobs: TenantBlobs, file: FileRow, target: Path, max_bytes: int, stop: StopSignal) -> None:

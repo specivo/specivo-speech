@@ -14,6 +14,38 @@ group, with their defaults. Each section names the processes that read it: the A
 housekeeper (`specivo-speech housekeeper`, added in 0.2.0), the realtime worker
 (`specivo-speech realtime`) and the commands (`migrate`, `tenants`, `keys`, `models`).
 
+## Which process reads what
+
+A process checks the settings of the groups it reads, and a value it does not read, valid or
+not, never stops it. So one `.env` can serve every service. Since 0.3.0 the daemons no longer
+check the webhook, egress, blob sweep and job routing settings (`ROUTING_RULES`,
+`MAX_FILE_RETRIES`); before, an invalid value there stopped a daemon with exit code 2 although
+it never used it. The API checks the whole webhook group, the delivery settings too, although
+only the housekeeper delivers. The realtime worker loads the API's settings (for the database,
+the keys and the quotas), so it checks every group the API checks, besides its own; the table
+marks those "checked".
+
+| Group | API | Daemons | Housekeeper | Realtime worker | Commands |
+|---|---|---|---|---|---|
+| [Database](#database) | yes | yes | yes | yes | all but `models` |
+| [Connection pools](#connection-pools) | `API_DB_POOL_*` | | | `REALTIME_DB_POOL_*` (checks `API_DB_POOL_*`) | |
+| [API](#api) | yes | `MODELS_OVERLAY_DIR` | | checked; uses `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
+| [Behind a reverse proxy](#behind-a-reverse-proxy) | yes | | | yes | |
+| [Blob store](#blob-store) | yes | yes | yes | checked | |
+| [Blob sweep](#blob-sweep) | | | yes | | |
+| [Job queue](#job-queue) | | yes | | | |
+| [Media](#media) | | media pool | | `MEDIA_SANDBOX` | |
+| [Models and engines](#models-and-engines) | | inference pool | | yes | `models` |
+| [Webhooks](#webhooks) | yes (uses the key, egress rules and per-tenant limits) | | yes | checked | `tenants set --egress-allow`: `EGRESS_ALLOW_CIDRS` |
+| [Retention](#retention) | yes | | yes | checked | `tenants set` |
+| [Housekeeper](#housekeeper) | | | yes | | |
+| [Realtime worker](#realtime-worker) | | | | yes | |
+
+The log, metrics and tracing settings (`LOG_FORMAT`, `LOG_LEVEL`, `METRICS_PORT`, `OTEL_*`) are
+read by every process. The tenant quotas' defaults are read by the API and the realtime worker;
+the daemons read the running limit and the batch audio quotas among them (the media worker
+checks a file's audio once it is probed).
+
 ## Database
 
 Read by every process and command except `models`.
@@ -26,7 +58,26 @@ Read by every process and command except `models`.
 | `POSTGRES_USER` | `transcribe` | Database role |
 | `POSTGRES_PASSWORD` | empty | Required. Any character works. Unset, empty or `devpassword` stops the process unless `ENVIRONMENT=development` |
 | `ENVIRONMENT` | `production` | `development` accepts the development password. Use it only for the local stack and tests |
-| `MIGRATE_ON_START` | `true` | Migrate the schema at start, under an advisory lock. With `false` a process refuses to start unless the schema is current. See [Database and migrations](index.md#database-and-migrations) |
+| `MIGRATE_ON_START` | `true` | Migrate the schema at start, under an advisory lock. With `false` a process refuses to start unless the schema is current. See [Database and migrations](index.md#database-and-migrations). A process that connects as its own role (below) needs `false` |
+| `DB_ROLE_PREFIX` (added in 0.3.0) | `speech_` | Names of the process roles (`speech_api`, `speech_worker`, `speech_media`, `speech_realtime`, `speech_housekeeper`). Lower-case letters, digits and `_`. See [Database roles](../security/database-roles.md) |
+| `SPEECH_DB_PASSWORD_<ROLE>`, `SPEECH_DB_PASSWORD_<ROLE>_FILE` (added in 0.3.0) | unset | Read only by `specivo-speech roles grant`: the password it gives role `<ROLE>` (`API`, `WORKER`, `MEDIA`, `REALTIME`, `HOUSEKEEPER`) when it creates it, or with `--rotate` |
+
+### Connection pools
+
+Added in 0.3.0 (the values were fixed before). The API and the realtime worker each keep a pool:
+the size stays open, up to the overflow more open under load, and a request that finds no free
+connection within the wait answers `503 busy` with `Retry-After: 5`. Every process's size plus
+overflow counts against the server's `max_connections`. The batch daemon, the housekeeper and the
+commands keep a fixed pool of 2 + 4. A value out of range stops the process at start.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `API_DB_POOL_SIZE` | `10` | Connections the API process keeps open (1 to 200) |
+| `API_DB_POOL_MAX_OVERFLOW` | `20` | More connections it may open under load (0 to 400) |
+| `API_DB_POOL_TIMEOUT_SECS` | `10` | Seconds a request waits for a free connection (above 0, at most 120) |
+| `REALTIME_DB_POOL_SIZE` | `2` | The same for the realtime worker (key lookups and usage records) |
+| `REALTIME_DB_POOL_MAX_OVERFLOW` | `4` | |
+| `REALTIME_DB_POOL_TIMEOUT_SECS` | `3` | Must be shorter than `RECOGNIZE_DEADLINE_SECONDS` |
 
 ## API
 
@@ -61,13 +112,11 @@ Read by the API and the realtime worker. The flags `--root-path`, `--proxy-heade
 |---|---|---|
 | `ROOT_PATH` | empty | Path prefix the proxy serves the server under, for example `/speech` |
 | `PROXY_HEADERS` | `true` | Trust `X-Forwarded-For` and `X-Forwarded-Proto` from `FORWARDED_ALLOW_IPS` |
-| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Comma-separated proxy addresses or networks. `*` trusts every peer: only safe when nothing but the proxy reaches the server and the proxy overwrites `X-Forwarded-For` |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Comma-separated proxy addresses or networks. `*` trusts every peer: only safe when nothing but the proxy reaches the server and the proxy overwrites `X-Forwarded-For`. The client address also keys the throttle of failed keys (`AUTH_FAILURES_PER_MINUTE`): when the proxy is not listed here every client shares the proxy's address and one bucket; when the header can be forged a client can pick another's address |
 
 ## Blob store
 
-Read by the API, the daemons and the housekeeper. See [Blob storage](blob-storage.md). The
-`BLOB_SWEEP_*` settings are read by the housekeeper only (since 0.2.0; the daemons ran the
-sweep before).
+Read by the API, the daemons and the housekeeper. See [Blob storage](blob-storage.md).
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -82,6 +131,14 @@ sweep before).
 | `S3_KEY_PREFIX` | empty | Puts every key under a prefix such as `speech/`. Must end with `/` |
 | `S3_PART_SIZE_MB` | `16` | Multipart part size (5 to 512) |
 | `S3_CA_BUNDLE` | empty | CA file for an endpoint signed by a private certificate authority |
+
+### Blob sweep
+
+Read by the housekeeper only, which runs the orphan sweep (since 0.2.0; the daemons ran it
+before). Since 0.3.0 the API and the daemons no longer check these values either.
+
+| Setting | Default | Meaning |
+|---|---|---|
 | `BLOB_SWEEP_SECS` | `3600` | How often the orphan sweep runs. `0` turns it off |
 | `BLOB_ORPHAN_GRACE_SECS` | `86400` | Age before a blob without a row is deleted. At least 3600 |
 | `BLOB_SWEEP_BATCH` | `1000` | Blobs, file rows, transcript rows and unfinished writes checked per run (1 to 100000) |
@@ -152,15 +209,16 @@ default of `--device`. See [Models](models.md).
 | `DEVICE` | `cuda` (daemon), `cpu` (realtime) | `cpu`, `cuda` or `mps`. The `cpu` and `cuda` images set it to their own device; `.env.example` leaves it unset so that one `.env` serves both. The compose examples set it per service |
 | `COMPUTE_TYPE` | `float16` (`int8` in the `cpu` image) | Daemon only. Quantization of CTranslate2 models. The realtime worker reads `REALTIME_COMPUTE_TYPE` instead |
 | `DIARIZE_DEVICE` | empty | Daemon only. Run diarization on another device. Empty means `DEVICE` |
-| `WORKER_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. Memory in MB the loaded models on the CPU or Apple MPS may take, counted by each model's catalogue `memory_mb`. `0` means 75 % of the container's memory limit, or of the machine's memory when there is none. See [Memory budget and warm models](models.md#memory-budget-and-warm-models) |
+| `WORKER_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. Memory in MB the loaded models on the CPU or Apple MPS may take: each loaded model's catalogue `memory_mb`, plus the largest `decode_mb` among the running job's models. `0` means 75 % of the smallest memory limit of the process's cgroup and its parents (a container's limit, or since 0.3.0 a systemd unit's `MemoryMax=`), or of the machine's memory when there is none. See [Memory budget and warm models](models.md#memory-budget-and-warm-models) |
 | `WORKER_GPU_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. The same for models on a CUDA card. `0` means 90 % of the card's memory |
 | `WARM_MODELS` | empty | Daemon only. Added in 0.2.0. Catalogue ids, comma-separated, loaded at start and never unloaded. One that is unknown, cannot load on this worker or is larger than the budget stops the daemon at start (exit code 2) |
 | `ALIGNERS_KEPT` | `2` | Daemon only. Added in 0.2.0. Aligners (one per language) kept loaded at most, 1 to 16. Loading one more unloads another aligner first |
+| `IDLE_EXIT_AFTER_SECS` | `0` | Daemon only. Added in 0.3.0. Exit with code 0 after this many seconds without a job, counted from the start and from the end of each job; `0` never exits. The service never powers a host off: a host unit reacts to the exit ([The GPU machine](gpu-machine.md#idle-exit)) |
 | `MODEL_IDLE_UNLOAD_SECS` | `0` | Daemon only. When the worker finds no job, unload each model not used for this long; warm models stay. `0` keeps them loaded. Changed in 0.2.0: counted per model, no longer from the worker's last job |
 | `WHISPER_THREADS` | `8` | CPU threads of faster-whisper. Keep it at most the container's CPUs (the `cpu-server` example sets `2` on the realtime worker and the daemon): more threads than CPUs make Whisper slower |
 | `WHISPER_BATCH_SIZE` | `16` | Chunks Whisper decodes at once. This is the memory peak: a CPU decode needs about 0.5 GB (whisper-small) to 0.65 GB (large) per chunk of the batch, and the model pool reserves it in proportion (the catalogue's `decode_mb` is for 16). It is also the most a job decodes at once, so a decode never needs more than the pool reserved. When a decode runs out of memory, the retry halves the batch in use (with a batch of 4: 4, then 2, then 1); after the last try the job fails or is retried as usual. Lower it when memory runs out; a CPU gains no speed from more than a few |
-| `TORCH_NUM_THREADS` | empty | Torch threads of the whole process (intra-op and inter-op), applied when the daemon or the realtime worker starts, before any model loads: GigaAM, the aligners and pyannote all obey it. Set it to the container's `cpus`. Empty: torch's default (the host's cores) for the aligners and pyannote, and 2 for GigaAM (which sets it for the whole process when it loads). `0` leaves torch's default for all. Changed in 0.2.0: before, only GigaAM obeyed it |
-| `GIGAAM_BATCH_SIZE` | empty | GigaAM batch size, and the most it decodes at once. Empty leaves the engine's default (4). Running out of memory halves the batch in use for the retry, down to 1 |
+| `TORCH_NUM_THREADS` | empty | Torch threads of the whole process (intra-op and inter-op), applied when the daemon or the realtime worker starts, before any model loads: GigaAM, the aligners and pyannote all obey it. Set it to the container's `cpus`. Empty or `0`: torch's default (the host's cores, not the container's allowance) for every model. Changed in 0.2.0: before, only GigaAM obeyed it. Changed in 0.3.0: GigaAM no longer sets 2 threads for the whole process when it loads and this is empty |
+| `GIGAAM_BATCH_SIZE` | empty | GigaAM batch size, and the most it decodes at once. Empty leaves the engine's default (4); 1 to 256 (since 0.3.0 a value outside is refused at start). Running out of memory halves the batch in use for the retry, down to 1. The catalogue's `decode_mb` of GigaAM is for a batch of 4; since 0.3.0 the daemon's model pool counts it in proportion for a larger batch (8: twice) and unchanged for a smaller one |
 | `VAD_THRESHOLD` | `0.5` | Speech probability a frame needs |
 | `VAD_MIN_SPEECH_MS` | `250` | Shortest speech kept |
 | `VAD_MIN_SILENCE_MS` | `500` | Shortest pause that ends speech |
@@ -179,25 +237,32 @@ turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 
 ## Webhooks
 
-Added in 0.2.0. Read by the API (registration checks) and the housekeeper (delivery). Give both
-the same values. The daemons make no outbound requests. See [Webhooks](../integrators/webhooks.md) for what clients see and
-[Outbound requests](../security/egress.md) for the egress rules.
+Added in 0.2.0. Read by the API (it seals a new endpoint's signing secret, checks a URL at
+registration and limits each tenant) and the housekeeper (it delivers, so it reads all of them).
+Give both the same values. The daemons make no outbound requests and seal nothing: they neither
+read nor check these settings (since 0.3.0). The realtime worker uses none of them either, but
+it loads the API's settings and so still checks them. Give the secret key to the API and the
+housekeeper only. The "Read by" column names the processes. See [Webhooks](../integrators/webhooks.md)
+for what clients see and [Outbound requests](../security/egress.md) for the egress rules.
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `SPEECH_SECRET_KEY` | empty | The deployment's key that encrypts webhook signing secrets in the database (AES-256-GCM with a key derived from it). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a housekeeper without it does not deliver (it logs a warning at start) |
-| `SPEECH_PREVIOUS_SECRET_KEYS` | empty | Earlier keys, comma-separated, still used to open secrets, so the key can be rotated: put the old key here, set the new one, then rotate each endpoint's secret |
-| `EGRESS_ALLOW_CIDRS` | empty | Networks (comma-separated CIDRs) a webhook may reach although they are not public, for example `10.20.0.0/16` for a receiver on your own network. Cloud metadata addresses stay refused |
-| `WEBHOOK_ALLOW_HTTP_LOOPBACK` | `false` | Accept plain `http` URLs whose host resolves only to loopback addresses (that also need `EGRESS_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |
-| `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` | `20` | Endpoints one tenant may register (1 to 1000) |
-| `WEBHOOK_DELIVERY_ENABLED` | `true` | Housekeeper: deliver webhooks. Since 0.2.0 only the housekeeper reads it; `false` turns delivery off for the deployment (deliveries wait) |
-| `WEBHOOK_TIMEOUT_SECS` | `10` | One attempt: resolve, connect, send and read the answer, at most this long (1 to 60) |
-| `WEBHOOK_RETRY_SCHEDULE` | `10,60,300,1800,7200,21600,43200` | Seconds before each retry; one attempt more than delays. 1 to 20 delays, each at most 7 days |
-| `WEBHOOK_CONCURRENCY` | `8` | Requests one housekeeper sends at once; one tenant gets at most half of them |
-| `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` | `4` | Requests in flight to one endpoint across all housekeepers |
-| `WEBHOOK_POLL_SECS` | `2` | How often the housekeeper looks for new events and due deliveries |
-| `WEBHOOK_DISABLE_AFTER_DAYS` | `3` | An endpoint whose attempts have all failed this long is turned off (`disabled_reason: failing`) |
-| `WEBHOOK_DELIVERIES_KEEP_DAYS` | `30` | Finished deliveries and dispatched outbox events older than this are deleted by the housekeeper's retention sweep. Pending deliveries are kept |
+| Setting | Default | Read by | Meaning |
+|---|---|---|---|
+| `SPEECH_SECRET_KEY` | empty | API, housekeeper | The deployment's key that encrypts webhook signing secrets in the database (AES-256-GCM with a key derived from it). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a housekeeper without it does not deliver (it logs a warning at start) |
+| `SPEECH_PREVIOUS_SECRET_KEYS` | empty | API, housekeeper | Earlier keys, comma-separated, still used to open secrets, so the key can be rotated: put the old key here, set the new one, then rotate each endpoint's secret |
+| `EGRESS_ALLOW_CIDRS` | empty | API, housekeeper, `tenants set` | Networks (comma-separated CIDRs) a webhook may reach although they are not public, for example `10.20.0.0/16` for a receiver on your own network. Cloud metadata addresses stay refused |
+| `EGRESS_TENANT_DEFAULT` | `inherit` | API, housekeeper | Added in 0.3.0. What a tenant without its own egress allowance (`tenants set --egress-allow`) may reach of `EGRESS_ALLOW_CIDRS`: `inherit` all of it (as before 0.3.0) or `none` (public addresses only). A tenant's own allowance only narrows the deployment's |
+| `WEBHOOK_ALLOW_HTTP_LOOPBACK` | `false` | API, housekeeper | Accept plain `http` URLs whose host resolves only to loopback addresses (that also need `EGRESS_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |
+| `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` | `20` | API | Endpoints one tenant may register (1 to 1000) |
+| `WEBHOOK_SENDS_PER_MINUTE` | `10` | API | Added in 0.3.0. `POST .../test` and `POST .../redeliver` calls of one tenant together, per minute and API process (0 to 100000; `0`: no limit of its own besides the general request limits) |
+| `WEBHOOK_DELIVERY_ENABLED` | `true` | housekeeper | Housekeeper: deliver webhooks. Since 0.2.0 only the housekeeper reads it; `false` turns delivery off for the deployment (deliveries wait) |
+| `WEBHOOK_FILE_EXPIRING_HOURS` | `24` | housekeeper | Added in 0.3.0. Send `file.expiring` this many hours before a file's `expires_at`, to endpoints subscribed to it (0 to 720; `0`: never) |
+| `WEBHOOK_TIMEOUT_SECS` | `10` | housekeeper | One attempt: resolve, connect, send and read the answer, at most this long (1 to 60) |
+| `WEBHOOK_RETRY_SCHEDULE` | `10,60,300,1800,7200,21600,43200` | housekeeper | Seconds before each retry; one attempt more than delays. 1 to 20 delays, each at most 7 days |
+| `WEBHOOK_CONCURRENCY` | `8` | housekeeper | Requests one housekeeper sends at once; one tenant gets at most half of them |
+| `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` | `4` | housekeeper | Requests in flight to one endpoint across all housekeepers |
+| `WEBHOOK_POLL_SECS` | `2` | housekeeper | How often the housekeeper looks for new events and due deliveries |
+| `WEBHOOK_DISABLE_AFTER_DAYS` | `3` | housekeeper | An endpoint whose attempts have all failed this long is turned off (`disabled_reason: failing`) |
+| `WEBHOOK_DELIVERIES_KEEP_DAYS` | `30` | housekeeper | Finished deliveries and dispatched outbox events older than this are deleted by the housekeeper's retention sweep. Pending deliveries are kept |
 
 The secret key is a secret: give it like `POSTGRES_PASSWORD`, never in an image. Losing it makes
 the stored signing secrets unreadable: set a new key and rotate every endpoint's secret.
@@ -224,8 +289,8 @@ at start.
 
 ## Housekeeper
 
-Added in 0.2.0. Read by `specivo-speech housekeeper`, with the database, blob store, webhook and
-retention settings.
+Added in 0.2.0. Read by `specivo-speech housekeeper`, with the database, blob store, blob sweep,
+webhook and retention settings.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -242,18 +307,20 @@ retention settings.
 | `REALTIME_PORT` | `8000` | Port to listen on |
 | `REALTIME_MODELS` | empty | Added in 0.2.0. The pinned models: catalogue ids, comma-separated (at most 8), each with the capability `recognize` (`gigaam-v4-ctc`, `whisper-base`, `whisper-small`). Loaded at start and kept warm; the first is the default of a request without `model` and `language`. Install them first. Empty means `REALTIME_MODEL` alone |
 | `REALTIME_MODEL` | `gigaam-v4-ctc` | Deprecated in 0.2.0: one pinned model, read only when `REALTIME_MODELS` is empty |
-| `REALTIME_MEMORY_BUDGET_MB` | `0` | Added in 0.2.0. Memory in MB the pinned models on the CPU may take together, by their catalogue `memory_mb`. `0` means no check (size the container instead). Pinned models that do not fit keep the worker not ready (`/readyz` 503) and the log says why |
+| `REALTIME_MEMORY_BUDGET_MB` | `0` | Added in 0.2.0. Memory in MB the pinned models on the CPU may take together: their catalogue `memory_mb`, plus the largest `decode_mb` among them (Whisper's for a batch of one window). `0` means no check (size the container instead). Pinned models that do not fit keep the worker not ready (`/readyz` 503) and the log says why |
 | `REALTIME_GPU_MEMORY_BUDGET_MB` | `0` | Added in 0.2.0. The same for pinned models on a CUDA card. `0` means 90 % of the card |
 | `REALTIME_COMPUTE_TYPE` | `int8` | Added in 0.2.0. Quantization of a pinned Whisper model (CTranslate2): `int8` on a CPU, `float16` on a GPU. GigaAM ignores it |
 | `RECOGNIZE_MAX_SECONDS` | `45` | Longest audio accepted (at most 60) |
 | `RECOGNIZE_WINDOW_SECONDS` | `22` | Audio longer than this (8 to 25) is cut at pauses and recognised window by window |
 | `RECOGNIZE_MAX_BYTES` | `2097152` | Largest request body |
-| `RECOGNIZE_MAX_WAITING` | `2` | Requests that may wait for each pinned model |
+| `RECOGNIZE_MAX_WAITING` | `2` | Requests that may wait for each pinned model (for all of them with `REALTIME_SHARED_GATE`). One tenant alone may fill the room; a request of another tenant then takes the place of the newest waiting request of the tenant holding at least two places more (the running request counts as one), and that request answers `503 busy`. The model passes to tenants in turn |
 | `RECOGNIZE_WAIT_SECONDS` | `2` | How long a request waits for the model |
 | `RECOGNIZE_DEADLINE_SECONDS` | `8` | Deadline for audio up to one window (504 `deadline_exceeded` after it) |
 | `RECOGNIZE_LONG_DEADLINE_SECONDS` | `20` | Deadline for longer audio |
 | `RECOGNIZE_SILENCE_DBFS` | `-55` | Level below which audio counts as silence |
 | `RECOGNIZE_KEEPWARM_SECS` | `60` | Seconds without a request before a short throw-away recognition keeps a pinned model resident (each model on its own). `0` turns it off |
+| `REALTIME_SHARED_GATE` | `false` | Added in 0.3.0. `true`: one gate for every pinned model, so one recognition runs at a time on the worker and `RECOGNIZE_MAX_WAITING` is one waiting room for all of them. For a CPU host where two models recognising at once both run slower and miss their deadline. Keep-warm runs only while nothing recognises or waits. `false`: a gate per model, as before |
+| `REALTIME_DB_POOL_*` | | See [Connection pools](#connection-pools) |
 
 ## Removed settings
 

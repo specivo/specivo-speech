@@ -661,12 +661,12 @@ async def test_a_full_scratch_directory_retries_the_job_later(
 ) -> None:
     import shutil as real_shutil
 
-    from specivo_speech.workers import media_job
+    from specivo_speech.media import room
 
     store = helpers.store_of(test_settings)
     _, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "t.wav")
     full = real_shutil.disk_usage(tmp_path)._replace(free=1024)
-    monkeypatch.setattr(media_job.shutil, "disk_usage", lambda _path: full)
+    monkeypatch.setattr(room.shutil, "disk_usage", lambda _path: full)
     scratch = tmp_path / "scratch"
     store.scratch_dir = scratch
     assert _worker(store, ("media",)).round(threading.Event())
@@ -760,3 +760,47 @@ async def test_missing_content_raised_by_an_engine_is_not_taken_for_a_lost_copy(
     assert job.error["code"] == "transcription_failed"
     with begin() as conn:
         assert files.recognition_copy(conn, north.context, uuid.UUID(file_id)) is not None
+
+
+async def test_the_probe_replaces_the_size_estimate(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    store = helpers.store_of(test_settings)
+    _, job_id = await _submit(client, media_samples.video(tmp_path / "clip.mp4").read_bytes())
+    estimate = _job(north, job_id).audio_ms
+    assert estimate is not None
+    assert _worker(store, ("media",)).round(threading.Event())
+    assert abs((_job(north, job_id).audio_ms or 0) - 2000) < 100  # the probed two seconds
+
+
+async def test_a_probe_past_the_audio_quota_fails_the_job(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    from specivo_speech.store.repos import tenants, usage
+
+    store = helpers.store_of(test_settings)
+    _, job_id = await _submit(client, media_samples.video(tmp_path / "clip.mp4").read_bytes())
+    with begin() as conn:  # the day is used up but for one second; the submit's estimate fit
+        tenants.set_quota(conn, north.id, "audio_hours_per_day", 1)
+    with begin(north.context) as conn:
+        usage.add(conn, north.context, usage.Usage(kind="transcription", audio_ms=3_600_000 - 1000))
+    assert _worker(store, ("media",)).round(threading.Event())
+    job = _job(north, job_id)
+    assert job.status == "failed"
+    assert job.error["code"] == "quota_exceeded" and job.error["message"] == MEDIA_REFUSALS["quota_exceeded"]
+    with begin() as conn:
+        assert files.recognition_copy(conn, north.context, job.input_file_id) is None
+
+
+async def test_the_deployment_default_applies_in_the_media_worker(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    from specivo_speech.store.repos import usage
+
+    store = helpers.store_of(test_settings)
+    _, job_id = await _submit(client, media_samples.video(tmp_path / "clip.mp4").read_bytes())
+    with begin(north.context) as conn:
+        usage.add(conn, north.context, usage.Usage(kind="transcription", audio_ms=3_600_000))
+    policy = MediaPolicy(tenant_audio_hours_per_month=1)
+    assert _worker(store, ("media",), policy=policy).round(threading.Event())
+    assert _job(north, job_id).error["code"] == "quota_exceeded"

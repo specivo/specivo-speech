@@ -2,7 +2,7 @@
 #
 # One image definition, three targets:
 #
-#   api   the HTTP API alone: no ML libraries          docker build --target api  .
+#   api   the HTTP API and the media worker: no ML libraries   docker build --target api  .
 #   cpu   API, realtime worker and batch daemon with CPU torch: every engine (Whisper,
 #         GigaAM, the aligners, pyannote, Silero VAD)  docker build --target cpu  .
 #         A smaller realtime-only image (GigaAM, no Whisper and no voice activity, so
@@ -47,11 +47,11 @@ FROM build-base AS build-api
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra server --extra s3
-COPY pyproject.toml uv.lock README.md LICENSE ./
+    uv sync --frozen --no-install-project --extra server --extra s3 --extra media
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra server --extra s3
+    uv sync --frozen --no-editable --extra server --extra s3 --extra media
 
 FROM build-base AS build-cpu
 # The engine extra of the CPU image: daemon-cpu (the default: WhisperX, pyannote,
@@ -63,7 +63,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     uv sync --frozen --no-install-project --extra server --extra s3 --extra "${CPU_ENGINE_EXTRA}"
-COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-editable --extra server --extra s3 --extra "${CPU_ENGINE_EXTRA}"
@@ -73,7 +73,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     uv sync --frozen --no-install-project --extra daemon --extra s3
-COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-editable --extra daemon --extra s3
@@ -111,6 +111,9 @@ EXPOSE 8000
 
 FROM runtime AS api
 COPY --from=build-api /opt/venv /opt/venv
+# The project's licence, notices and the third-party list (with ffmpeg's terms); after the
+# venv, so a change to them does not copy the venv layer again.
+COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md MODELS.md /usr/share/doc/specivo-speech/
 USER 10005:10005
 # No image-level probe in any target: the process is chosen by the command, and each
 # image runs more than one kind (this one also runs the media daemon, which has no HTTP
@@ -122,6 +125,8 @@ CMD ["specivo-speech", "api"]
 
 FROM runtime AS cuda
 COPY --from=build-cuda /opt/venv /opt/venv
+# Licence and notices: see the api target.
+COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md MODELS.md /usr/share/doc/specivo-speech/
 ENV DEVICE=cuda \
     COMPUTE_TYPE=float16
 USER 10005:10005
@@ -132,8 +137,15 @@ CMD ["specivo-speech", "daemon"]
 # Last, so a plain `docker build .` gives the CPU image.
 FROM runtime AS cpu
 COPY --from=build-cpu /opt/venv /opt/venv
+# Licence and notices: see the api target.
+COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md MODELS.md /usr/share/doc/specivo-speech/
+# glibc's allocator: at most two arenas and a low trim threshold, so the freed memory of
+# an unloaded model goes back to the system instead of staying in per-thread arenas (the
+# container's memory limit counts it). Override in the compose environment to tune.
 ENV DEVICE=cpu \
-    COMPUTE_TYPE=int8
+    COMPUTE_TYPE=int8 \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=131072
 USER 10005:10005
 # No image-level probe (see the api target).
 HEALTHCHECK NONE

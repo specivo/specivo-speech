@@ -1,11 +1,11 @@
 [project]
 name = "specivo-speech"
-version = "0.2.0"
+version = "0.3.0"
 description = "Self-hosted speech-to-text HTTP service: batch transcription and realtime recognition"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Specivo contributors" }]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
@@ -21,6 +21,7 @@ dependencies = [
     "zstandard==0.25.0",        # transcripts are stored as zstd-compressed JSON
     "pyyaml==6.0.3",            # the model catalogue and ROUTING_RULES
     "cryptography==51.0.1",     # AES-GCM for secrets at rest (webhook signing secrets, SPEECH_SECRET_KEY)
+    "prometheus-client==0.26.0", # /metrics of every process (core.metrics); pure Python, no dependencies
 ]
 
 [project.urls]
@@ -44,6 +45,14 @@ server = [
     "sqlalchemy[asyncio]==2.0.36",
     "alembic==1.18.4",
     "python-multipart==0.0.34",
+]
+
+# --------------------------------------------------------------------------
+# The media pool (ffmpeg jobs; no model): the edit jobs decode audio into arrays. The `api`
+# image target installs it next to `server`, so it also runs the media worker.
+# --------------------------------------------------------------------------
+media = [
+    "numpy==2.4.4",
 ]
 
 # --------------------------------------------------------------------------
@@ -111,6 +120,7 @@ dev = [
     "ty>=1.1",
     "import-linter>=2.17",
     "complexipy>=9",
+    "packaging==26.1",           # scripts/third_party.py evaluates uv.lock's markers
     "openapi-spec-validator==0.9.0",
     "schemathesis==4.35.0",
     "jsonschema==4.26.0",        # the transcript documents of the tests against schemas/speech-transcript-1.json
@@ -124,6 +134,17 @@ dev = [
 # --------------------------------------------------------------------------
 s3 = [
     "boto3==1.44.18",
+]
+
+# --------------------------------------------------------------------------
+# OpenTelemetry tracing (core.tracing). Optional: without it, or with OTEL_ENABLED=false,
+# no span is made and nothing is exported. Spans go over OTLP/HTTP to
+# OTEL_EXPORTER_OTLP_ENDPOINT (read by the exporter itself).
+# --------------------------------------------------------------------------
+otel = [
+    "opentelemetry-api==1.46.1",
+    "opentelemetry-sdk==1.46.1",
+    "opentelemetry-exporter-otlp-proto-http==1.46.1",
 ]
 
 # --------------------------------------------------------------------------

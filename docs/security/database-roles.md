@@ -1,0 +1,62 @@
+# Database roles
+
+Added in 0.3.0. Each process connects to PostgreSQL as a role of its own, with only the rights it
+needs. A media worker taken over through a hostile file can then read neither API keys nor
+transcripts, and no process can change the schema or the audit log.
+
+## The roles
+
+The schema owner (the role that runs `specivo-speech migrate`) owns the tables and runs the
+operator's commands (`keys`, `tenants`, `retention`, `audit`, `roles`). The services connect as:
+
+| Role | Process | May |
+|---|---|---|
+| `speech_api` | the API | read keys and record their use (`last_used_at` only); tenants read only; files, jobs, job events, deletion receipts, idempotency keys, webhook endpoints and deliveries; read and append the audit log |
+| `speech_worker` | a daemon with the inference pool (or both pools) | jobs (update), files, job events, transcripts (insert), deletion receipts, usage records, outbox events (insert), workers |
+| `speech_media` | a daemon with the media pool only | the same as `speech_worker` without transcripts |
+| `speech_realtime` | the realtime worker | read keys and record their use; tenants read only; usage records; append to the audit log |
+| `speech_housekeeper` | the housekeeper | expiry and purges (delete on the tenant tables but usage records), webhook delivery, the blob sweep, workers; append to the audit log; run `audit_log_expire` |
+
+The exact matrix, column by column, is `MATRIX` in `src/specivo_speech/store/roles.py`. None of
+the roles has DDL, `TRUNCATE`, `REFERENCES` or `TRIGGER` rights; each is created `LOGIN
+NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT`. The test suite checks
+the matrix both ways: every statement each process runs in the tests is within its role's
+rights, and PostgreSQL refuses each role what the matrix leaves out.
+
+`DB_ROLE_PREFIX` (default `speech_`) names them; roles are cluster-wide, so two deployments on one
+PostgreSQL server need different prefixes.
+
+## Creating and granting
+
+```
+# As the schema owner (CREATEROLE needed for --create):
+SPEECH_DB_PASSWORD_API=... SPEECH_DB_PASSWORD_WORKER=... SPEECH_DB_PASSWORD_MEDIA=... \
+SPEECH_DB_PASSWORD_REALTIME=... SPEECH_DB_PASSWORD_HOUSEKEEPER=... \
+  specivo-speech roles grant --create
+specivo-speech roles list          # each role: ok, missing, or how its rights differ
+specivo-speech roles grant --rotate  # new passwords (from the same variables)
+specivo-speech roles sql           # the SQL for a DBA, without passwords
+```
+
+A password comes from `SPEECH_DB_PASSWORD_<ROLE>` or `SPEECH_DB_PASSWORD_<ROLE>_FILE`; on a
+terminal, a role without one gets a random password, printed once. The command turns a password
+into a SCRAM-SHA-256 verifier itself: the server, its statement log and `pg_stat_statements`
+never see the password.
+
+`grant` revokes everything a role holds on the schema, then grants the matrix, in one
+transaction. When the connected role owns the database it also revokes `CONNECT` and
+`TEMPORARY` on it from `PUBLIC` and grants `CONNECT` to the roles. `specivo-speech migrate` grants
+again after every upgrade to the roles that exist, so a new table gets its rights with the
+migration that adds it.
+
+## Running the services
+
+Give each service its role in `POSTGRES_USER` and `POSTGRES_PASSWORD`, and set
+`MIGRATE_ON_START=false`: a data role cannot migrate. The compose examples do this, with a
+one-off `migrate` service that holds the owner's password. `specivo-speech doctor` checks that a
+process connects as its own role with exactly its rights.
+
+## What's next
+
+- [The audit log](audit-log.md)
+- [Settings: Database](../operators/settings.md#database)

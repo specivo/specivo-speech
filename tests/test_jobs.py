@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -404,10 +404,10 @@ class TestCancel:
 
 
 def _claimable() -> bool:
-    from specivo_speech.store.repos import jobs as job_repo
+    from specivo_speech.store.repos import claiming
 
     with begin() as conn:
-        return job_repo.claim_next(conn, pools=("inference",), worker_id=helpers.WORKER, lease_secs=60) is not None
+        return claiming.claim_next(conn, ("inference",), claiming.Claimant(helpers.WORKER, 60)) is not None
 
 
 class TestRetry:
@@ -515,6 +515,31 @@ class TestTranscript:
         assert by_job.content == by_id.content
         document = Transcript.model_validate_json(by_job.content)
         assert document.segments[0].text == "Good evening."
+
+    async def test_the_result_shows_when_the_transcript_expires(self, client: AsyncClient, test_settings) -> None:
+        """``result.transcript_expires_at`` (added in 0.3.0): the transcript row's expiry while
+        it is live, on the job, in the list and on a replayed create; null once it is gone."""
+        file = await upload(client)
+        options = {"retention": {"source": "keep", "transcript_days": 3}}
+        once = {**auth_headers(), "Idempotency-Key": "transcript-expiry-1"}
+        resp = await transcribe(client, file["id"], headers=once, **options)
+        assert resp.status_code == 202, resp.text
+        job = resp.json()
+        transcript_id = _succeed(test_settings)
+        [row] = _rows(transcripts, id=transcript_id)
+        done = await _get(client, job["id"])
+        shown = datetime.fromisoformat(done["result"]["transcript_expires_at"])
+        assert shown == row["expires_at"]
+        # created_at is the time in the id (whole milliseconds); expires_at the clock's
+        assert abs(shown - row["created_at"] - timedelta(days=3)) < timedelta(minutes=5)
+        listed = (await client.get("/v1/jobs", headers=auth_headers())).json()["data"]
+        assert [j["result"] for j in listed if j["id"] == job["id"]] == [done["result"]]
+        replayed = await transcribe(client, file["id"], headers=once, **options)
+        assert replayed.json()["result"] == done["result"]
+
+        assert (await client.delete(f"/v1/transcripts/{transcript_id}", headers=auth_headers())).status_code == 204
+        gone = await _get(client, job["id"])
+        assert (gone["result"]["transcript_id"], gone["result"]["transcript_expires_at"]) == (str(transcript_id), None)
 
     async def test_views(self, client: AsyncClient, test_settings) -> None:
         await create_job(client)

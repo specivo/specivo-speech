@@ -52,6 +52,16 @@ class KeyRow:
     created_at: datetime
     last_used_at: datetime | None
     revoked_at: datetime | None
+    # ``last_used_at`` is under ``keys.LAST_USED_EVERY_SECS`` old, on the database's clock
+    # when the row was read: no new write is due.
+    used_recently: bool
+
+
+@dataclass(frozen=True, slots=True)
+class KeyAuth(KeyRow):
+    """A key as authentication reads it: with its tenant's quotas (the rate limits)."""
+
+    tenant_quotas: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +76,8 @@ class KeyListing:
     last_used_at: datetime | None
     revoked_at: datetime | None
     expires_at: datetime | None
+    # ``expires_at`` had passed when listed, on the database's clock.
+    expired: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +96,9 @@ class FileRow:
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    # ``expires_at`` had passed when the row was read, on the database's clock (the one
+    # the expiry sweep goes by), never the reading process's own.
+    expired: bool
     # The probe of the content (container, streams, duration); null until probed.
     media: dict[str, Any] | None = None
     # The file this one was made from (the recognition audio of an upload, later
@@ -147,6 +162,12 @@ class JobRow:
     finished_at: datetime | None
     # When the record is deleted (set when the job ends; null: open, or kept).
     expires_at: datetime | None = None
+    # The job's audio for the quotas: estimated at submit, probed by the media worker.
+    audio_ms: int | None = None
+    # The W3C traceparent its spans continue (core.tracing).
+    trace_parent: str | None = None
+    # The webhook endpoint its events go to; None: the tenant's default, else every subscribed one.
+    webhook_endpoint_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +210,8 @@ class WorkerRow:
     current_job_id: uuid.UUID | None
     started_at: datetime
     heartbeat_at: datetime
+    # The preset encoders its ffmpeg has (a media worker); None: not checked.
+    encoders: list[str] | None = None
 
     @property
     def pools(self) -> list[str]:
@@ -226,6 +249,8 @@ class WebhookEndpointRow:
     failing_since: datetime | None
     created_at: datetime
     updated_at: datetime
+    # The tenant's default endpoint (events of jobs that name none, and of files).
+    is_default: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,3 +283,5 @@ class OutboxEventRow:
     subject_id: uuid.UUID | None
     payload: dict[str, Any]
     created_at: datetime
+    # The endpoint it goes to when its writer knew it (``job.deleted``).
+    endpoint_id: uuid.UUID | None = None

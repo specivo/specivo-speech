@@ -21,6 +21,7 @@ API_OPEN = {
     ("GET", "/v1/openapi.json"),
 }
 API_ROUTES = API_OPEN | {
+    ("GET", "/metrics"),  # operator scope
     ("POST", "/v1/files"),
     ("GET", "/v1/files"),
     ("GET", "/v1/files/{file_id}"),
@@ -38,6 +39,11 @@ API_ROUTES = API_OPEN | {
     ("GET", "/v1/capabilities"),
     ("GET", "/v1/models"),
     ("GET", "/v1/admin/status"),
+    # Added in 0.3.0.
+    ("GET", "/v1/usage"),
+    ("GET", "/v1/quotas"),
+    ("GET", "/v1/admin/audit-log"),
+    ("GET", "/v1/edits/{job_id}/time-map"),
     # Added in 0.2.0.
     ("POST", "/v1/webhook-endpoints"),
     ("GET", "/v1/webhook-endpoints"),
@@ -45,6 +51,7 @@ API_ROUTES = API_OPEN | {
     ("PATCH", "/v1/webhook-endpoints/{endpoint_id}"),
     ("DELETE", "/v1/webhook-endpoints/{endpoint_id}"),
     ("POST", "/v1/webhook-endpoints/{endpoint_id}/rotate-secret"),
+    ("POST", "/v1/webhook-endpoints/{endpoint_id}/revoke-previous-secret"),
     ("POST", "/v1/webhook-endpoints/{endpoint_id}/test"),
     ("GET", "/v1/webhook-deliveries"),
     ("GET", "/v1/webhook-deliveries/{delivery_id}"),
@@ -58,13 +65,11 @@ API_ROUTES = API_OPEN | {
 REALTIME_OPEN = {
     ("GET", "/healthz"),
     ("GET", "/readyz"),
-    ("GET", "/api/v1/recognize/health"),  # deprecated in 0.2.0
 }
 REALTIME_ROUTES = REALTIME_OPEN | {
+    ("GET", "/metrics"),  # operator scope
     ("POST", "/v1/recognize"),
-    # Deprecated in 0.2.0.
-    ("GET", "/api/v1/recognize/status"),
-    ("POST", "/api/v1/recognize"),
+    ("GET", "/v1/recognize/status"),  # operator scope; added in 0.3.0
 }
 
 

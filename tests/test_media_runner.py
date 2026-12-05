@@ -161,6 +161,8 @@ def test_a_file_in_the_working_directory_is_probed(work: Path) -> None:
         ["-i", INPUT, "-f", "wav", "file:///tmp/x"],
         ["-show_format", INPUT],
         ["-i", INPUT, "-i", INPUT],
+        ["-encoders", "-version"],  # only one build query alone runs without an input
+        ["-encoders", "-f", "null", "-"],
     ],
 )
 def test_templates_with_paths_urls_or_without_one_input_are_refused(work: Path, args: list) -> None:
@@ -534,3 +536,38 @@ def test_the_watch_looks_often_at_first_then_every_tick() -> None:
     waits = list(islice(runner._waits(), 60))
     assert max(waits[:50]) <= 0.002 and sum(waits[:50]) <= 0.1
     assert waits == sorted(waits) and waits[-1] == runner._TICK_SECS
+
+
+def test_the_sweep_never_blocks_on_a_killed_process_that_does_not_die(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A leftover stuck in uninterruptible sleep (a hung file system) survives SIGKILL for a
+    while: the sweep waits with WNOHANG until its deadline, logs it and returns, instead of
+    blocking the job's thread in ``waitpid``."""
+    killed: list[int] = []
+    waits: list[tuple[int, int]] = []
+
+    def waitpid(pid: int, options: int) -> tuple[int, int]:
+        waits.append((pid, options))
+        return (0, 0)  # still there
+
+    monkeypatch.setattr(runner, "_LINUX", True)
+    monkeypatch.setattr(runner, "_REAP_DEADLINE_SECS", 0.2)
+    monkeypatch.setattr(runner, "_reap_own_zombies", lambda own: None)
+    monkeypatch.setattr(runner, "_children", lambda: [4242])
+    monkeypatch.setattr(runner, "_session", lambda pid: 99)
+    monkeypatch.setattr(runner.os, "getsid", lambda pid: 1)
+    monkeypatch.setattr(runner.os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(runner.os, "waitpid", waitpid)
+    started = time.monotonic()
+    with caplog.at_level("ERROR", logger="media.runner"):
+        assert runner.sweep_orphans() == 1
+    assert time.monotonic() - started < 2
+    assert killed == [4242] and waits and all(options == os.WNOHANG for _, options in waits)
+    assert "did not die after SIGKILL" in caplog.text
+
+
+def test_the_sweep_reaps_killed_processes_as_soon_as_they_die(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers = iter([(0, 0), (0, 0), (4242, 9)])
+    monkeypatch.setattr(runner.os, "waitpid", lambda pid, options: next(answers))
+    assert runner._reap_killed([4242], time.monotonic() + 5) == []

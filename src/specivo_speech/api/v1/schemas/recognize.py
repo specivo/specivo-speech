@@ -119,3 +119,43 @@ def request_body() -> dict[str, Any]:
         "`too_large` above them. Another content type: 415 `unsupported_media_type`.",
         "content": content,
     }
+
+
+# -- GET /v1/recognize/status (added in 0.3.0) ---------------------------------------
+
+
+class PinnedModelStatus(ResponseModel):
+    """One model the answering realtime worker pins."""
+
+    id: str = Field(description="The model's catalogue id (`GET /v1/models`).")
+    ready: bool = Field(description="Loaded and warmed up.")
+    waiting: int = Field(description="Requests for this model waiting for its gate now.")
+    busy: bool = Field(description="This model is recognising now (a request or a keep-warm round).")
+    idle_secs: float = Field(
+        description="Seconds since this model last finished a recognition (a request or a keep-warm round)."
+    )
+    load_error: str | None = Field(
+        description="Why loading or warming up failed (the exception's type and message); null when it did not."
+    )
+
+
+class SlotUsage(ResponseModel):
+    """A fixed number of slots of the answering worker, and how many are taken now."""
+
+    in_use: int = Field(description="Slots taken now.")
+    limit: int = Field(description="Slots there are; one more request than that answers 503 `busy`.")
+
+
+class RecognizeStatus(ResponseModel):
+    """The answering realtime worker: its pinned models, gates and slots. Added in 0.3.0."""
+
+    ready: bool = Field(description="Every pinned model is loaded and warm (the model half of `GET /readyz`).")
+    shared_gate: bool = Field(
+        description="`REALTIME_SHARED_GATE`: one gate for every pinned model, so one recognition runs at a time "
+        "on the worker and `max_waiting` is one waiting room for all of them. False: a gate and a waiting room "
+        "per model."
+    )
+    max_waiting: int = Field(description="`RECOGNIZE_MAX_WAITING`: the size of each waiting room.")
+    models: list[PinnedModelStatus] = Field(description="The pinned models in `REALTIME_MODELS` order.")
+    decode_slots: SlotUsage = Field(description="Audio decodes running now (ffmpeg, before the gate).")
+    body_slots: SlotUsage = Field(description="Request bodies being read into memory now.")

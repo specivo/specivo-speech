@@ -25,8 +25,10 @@ planner after voice activity; `languages`, the language decision after identific
 recognition, `align`, `diarize`; `pool.py`, the model pool, makes and loads them by
 catalogue entry and keeps them loaded within the worker's memory budget),
 `media/`, `transcript/`, `realtime/` (the recognize worker: `pinned` models loaded through the
-model pool, `routing` by request, one `RecognizeService` gate per model, `usage` records; the
-0.1.0 `/api/v1/recognize*` routes stay as deprecated aliases with their old answers), `webhooks/`
+model pool, `routing` by request, one `RecognizeService` per model behind a `gate` (fair
+between tenants; one shared gate with `REALTIME_SHARED_GATE`), `usage` records, `status`; it
+serves only `/v1/recognize`, `/v1/recognize/status` and the probes since the 0.1.0
+`/api/v1/recognize*` routes went in 0.3.0), `webhooks/`
 (outbound calls: `events` the payloads, `signing` Standard Webhooks signatures and sealed
 secrets, `egress` the address checks and the one checked POST, `dispatch` the housekeeper's
 loop from the outbox to the receivers), `housekeeper/` (the housekeeper process: `retention`
@@ -36,8 +38,8 @@ runs a job's stages), `cli/`. Tests in
 
 Rules:
 
-- **Settings:** every environment variable is read in `core/settings.py` and nowhere
-  else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+- **Settings:** every environment variable is read in `core/settings.py` (with its parts
+  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py`, `core/settings_webhooks.py` and `core/settings_database.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
@@ -51,7 +53,8 @@ Rules:
   (`RequestModel`); responses are open (`ResponseModel`), and enumerations that grow are
   strings with `x-known-values` (the enum policy in the document's description). Every
   error is the one `ErrorBody`, raised as `ApiError`. Creates take an `Idempotency-Key`
-  (`api/v1/idempotency.py`). Only fields, endpoints and values are added inside `/v1`.
+  (`api/v1/idempotency.py`). Only fields, endpoints and values are added inside `/v1`;
+  `make openapi-compat` (also the last step of `make lint`) checks that against the last release tag.
 - **Command:** each `specivo-speech` subcommand has its own argparse parser; `--help`
   must not start a process or connect to the database.
 - **Store:** SQLAlchemy Core, no ORM. `store/tables.py` is the schema; only the
@@ -86,6 +89,20 @@ Rules:
   watched by `workers/supervisor.py`; it checks `stop.check()` before each slow step.
   Never index lease or heartbeat columns; sweeps find expired leases through
   `ix_jobs_running`.
+  The claim (`store/repos/claiming.py`) orders by effective priority (ageing,
+  `PRIORITY_AGING_MINUTES`), then `run_after`, then id, and skips jobs of a tenant at its
+  running limit per pool; every filter is per row (correlated `EXISTS`), so each read keeps
+  the index-ordered plan of `ix_jobs_claim` (`Limit -> LockRows -> Index Scan`). In the
+  `media` pool tenants take turns (`claiming.Turns`, `CLAIM_TENANT_TURNS`): a tenant the
+  worker served recently yields to another tenant's job of the same effective priority.
+- **Limits:** tenant quotas live in `tenants.quotas` (names and defaults in
+  `core/quotas.py`; a tenant's own value wins over the `TENANT_*` setting; 0 is no
+  limit). Request rate limits and the throttle of failed key lookups are in-process token
+  buckets (`api/rate_limit.py`), applied by the key check (`api/v1/security.py`), which
+  leaves the `RateLimit` headers for `api/v1/http.py`. Admission control and the audio and
+  storage quotas run in the inserting transaction with the tenant's row locked
+  (`api/v1/services/admission.py`); a new create calls `admission.admit` before
+  `jobs.create`. Compare periods on the database's clock (`store/repos/clock.py`).
 - **Blobs:** uploads and transcripts live in the blob store (`blob/`), never in paths
   the code builds. `blob/keys.py` is the only place keys are made (`t/<tenant_id>/...`,
   ids only, never a client file name). The interface is synchronous; the API calls it
@@ -109,7 +126,10 @@ Rules:
   a file for ffmpeg or an engine uses `materialise(key, stop.check)`: a copy for S3 in
   the daemon's own `<SCRATCH_DIR>/<worker id>/`, removed on every way out of the
   block; a daemon killed meanwhile leaves it, and the next daemon start removes the
-  directories of workers that no longer run (`blob/scratch.py`). Only
+  directories of workers that no longer run (`blob/scratch.py`). The media worker's room check
+  (`media/room.py`, one for every media step) is per daemon, not a reservation: each media daemon gets a scratch volume
+  of its own (decided in 0.3.0; the compose examples give each its own volume), and
+  `SCRATCH_DIR` is never shared between media daemons. Only
   `blob/local.py` touches blob files on disk and only `blob/s3.py` imports boto3 (the
   optional extra `s3`, installed in every image). Both stores pass the same contract
   tests (`tests/test_blob_contract.py`).
@@ -191,27 +211,49 @@ Rules:
   owned by uid 10005). `tests/test_models_dir_escape.py` checks that loading writes
   nothing elsewhere and downloads nothing.
 - **Webhooks:** every outbound request goes through `webhooks.egress.post` after
-  `egress.check` (https only, every resolved address public or in `EGRESS_ALLOW_CIDRS`,
-  metadata addresses always refused, connect to the checked address, no redirects, one
+  `egress.check` (https only, every resolved address public or in the tenant's allowance:
+  `EGRESS_ALLOW_CIDRS` narrowed by its own `tenants.policy` list, `EgressPolicy.for_tenant`,
+  which never widens it; metadata addresses always refused, connect to the checked address, no redirects, one
   deadline, a bounded answer). Endpoint secrets are sealed with `core.secrets.SecretBox`
   (key from `SPEECH_SECRET_KEY`), shown once at create or rotation, never logged or
   returned again. Payloads carry ids and statuses, never transcript text. A job's end
-  writes its outbox event in the same transaction; the housekeeper's `Dispatcher` fans
-  events out to `webhook_deliveries` and sends them with leases, like the job queue. The
-  daemons make no outbound requests.
+  writes its outbox event in the same transaction, and so does every deletion through
+  `deletions` (`file.deleted`, `job.deleted`); the housekeeper's `Dispatcher` fans
+  events out to `webhook_deliveries` (to the job's own endpoint, else the tenant's default,
+  else every subscribed one: `webhook_endpoints.targets`) and sends them with leases, like
+  the job queue. The daemons make no outbound requests.
+- **Database roles and the audit log:** each process connects as its own role
+  (`store/roles.py`: `MATRIX`, every right of every role; `specivo-speech roles grant`;
+  `migrate` grants again after an upgrade). A new query that needs a right a role lacks fails
+  its test (`tests/role_guard.py`, installed on every test engine; it attributes a statement to
+  a process by the calling module, `process_of`): add the right to `MATRIX` only when the
+  process really needs it, and a new table gets its rows in `MATRIX`. Audited changes write
+  `store.repos.audit.record` in the change's transaction (the API through
+  `api/v1/services/audit_trail.py`); details are ids, counts and setting names from the
+  action's allow-list, never content. Inserts into `audit_log` stay `inline()` (no RETURNING:
+  the service roles may not read it). Rows go only through the owner's `audit_log_expire`.
 - **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
   (argument templates with slots, no shell, whitelists of protocols, containers and
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,
   memory, output and stderr, a scrubbed environment, the process group killed on
-  every way out). No other module starts a process (`tests/test_media_runner.py`
-  checks the source).
+  every way out; on Linux under Landlock and the launcher's seccomp filter: no socket, no new
+  process). Only `-version` and `-encoders` run without an input (`runner.INFO_QUERIES`); a
+  media daemon lists the preset encoders at start (`media/encoders.py`, `workers.encoders`).
+  No other module starts a process (`tests/test_media_runner.py` checks the source).
 - **Deleting files:** every deletion of a file's content goes through
   `store.repos.deletions.delete_files` (the file and what holds its audio, refused while a
   job reads one, tombstones without name or checksum, a receipt); the caller removes the
-  blobs and completes the receipt. An edit's ranges never reach ffmpeg: it decodes to raw
+  blobs (`TenantBlobs.remove`, best effort; the API through `blob_io`) and completes the
+  receipt (`workers.steps.finish_deletion` in the daemons). A receipt counts what its deletion
+  removed; content left to the blob sweep is never added to it. An edit's ranges never reach ffmpeg: it decodes to raw
   PCM, `media/edit_audio.py` edits the samples, and the encode reads raw PCM only
-  (`formats.PCM_INPUT`). One time-map format (`core/timemap.py`, schema
-  `schemas/speech-time-map-1.json`, `make time-map-schema`) serves conversions and edits.
+  (`formats.PCM_INPUT`); a check of an output decodes it under `formats.output_guard` (its own
+  demuxer and decoder only). One time-map format (`core/timemap.py`, schema
+  `schemas/speech-time-map-1.json`, `make time-map-schema`; `timemap.composed` for a chain)
+  serves conversions and edits. Edit ranges and transcripts share one timeline: the first
+  decoded sample of the audio stream (no shift for an audio stream that starts after the
+  picture). Segment operations are resolved to ranges by the API at submit
+  (`api/v1/services/edit_segments.py`); the worker never reads a transcript.
 - **Retention:** files, transcripts and jobs carry `expires_at`; periods are resolved at
   submit (`core/retention.py`, deployment defaults and caps, tenant values within the cap)
   and stored on the job (`request.expiry`). The housekeeper's retention sweep
@@ -223,6 +265,19 @@ Rules:
   Rows stored before 0.2.0 get a date only from the operator's `retention backfill`
   (`housekeeper/backfill.py`), by the same rules as new rows (`core.retention.source_expiry`,
   `new_job_expiry`, `job_periods`); never date old rows on their own (that deletes data).
+- **Observability:** log lines, metrics and spans carry ids, codes, counts, sizes and
+  durations, never transcript text, file names, client references, metadata or audio
+  (`tests/test_no_content_in_logs.py` runs a marked file through every process and fails on
+  any trace of it). Each command's entry point calls `core.logs.configure` (`LOG_FORMAT`,
+  `LOG_LEVEL`; the request id and job id are on every line through context variables), and
+  each process calls `core.observability.start` (metrics, tracing, the probe server on
+  `METRICS_PORT`). Every metric is declared in `core/metrics.py` with fixed label names;
+  label values pass `metrics.label()` and are never ids of a job, file or key; the tenant id
+  only through `metrics.tenant()` (`METRICS_TENANT_LABEL`). HTTP routes are counted by
+  template. Deployment-wide gauges come from the housekeeper only (`housekeeper/gauges.py`).
+  Spans (`core.tracing`, the optional `otel` extra) take only the keys of
+  `tracing.ATTRIBUTES` with id-shaped values and record exceptions by type; a job carries
+  its creator's `traceparent` (`jobs.trace_parent`) so the workers' spans join that trace.
 
 ## Build and test
 
@@ -230,8 +285,9 @@ Python 3.13 (`.python-version`; 3.14 is blocked by WhisperX and GigaAM pins), `u
 PostgreSQL 19 (`SPECIVO_SPEECH_PG_IMAGE` overrides the image of the test and dev stacks).
 
 ```
-make install                  # .venv with server, s3, daemon-cpu and dev extras
-make lint                     # ruff check, ruff format --check, ty check, lint-imports, OpenAPI and transcript schema current
+make install                  # .venv with server, s3, daemon-cpu, otel and dev extras
+make lint                     # ruff check, ruff format --check, ty check, lint-imports, OpenAPI and transcript schema current, openapi-compat
+make openapi-compat           # /v1 only grew since the last release tag (oasdiff; skips without it)
 make format                   # ruff --fix and ruff format
 make test-db-up               # test PostgreSQL :5455 and S3 server :9455 (tmpfs, project specivo-speech-test)
 make test                     # the whole suite (starts the S3 server); ARGS="tests/test_x.py" for a part
@@ -240,6 +296,8 @@ make dev-up / dev-down        # dev stack (project specivo-speech-dev); PROFILES
 make dev-key [NAME=..]        # a new admin + operator key of tenant "dev" (created when missing); keys only via `specivo-speech keys`
 make complexity               # cognitive complexity of the whole package (complexipy)
 make complexity-diff          # structure check of this change against the base branch
+make supply-chain             # lock hashes, action pins, image digests, uv.lock current (part of lint)
+make sandbox-test [SECCOMP=unconfined]  # the media sandbox tests inside the api image (Docker)
 make trivy-fs                 # Trivy: lockfile, Dockerfile, secrets
 make trivy-image [TARGET=api] # build the image and scan it, as the release gate does (large)
 make sbom [TARGET=..] [IMAGE=..]  # CycloneDX SBOM of a local image
@@ -261,7 +319,8 @@ make sbom [TARGET=..] [IMAGE=..]  # CycloneDX SBOM of a local image
   `deploy/test/compose.yml`). They fail, not skip, when it is down; deselect them on
   purpose with `-m "not s3"`.
 - Docker: one `Dockerfile` with targets `api`, `cpu`, `cuda`; compose examples in
-  `deploy/` (`local`, `cpu-server`, `gpu-vm`, `test`). No weights at build time, no
+  `deploy/` (`local`, `cpu-server`, `gpu-vm`, `test`; `observability` holds an example
+  Prometheus configuration, alert rules and Grafana dashboard). No weights at build time, no
   tokens as build arguments.
 
 Ports on a development machine: dev API 8037, dev realtime 8038, dev PostgreSQL 5454,

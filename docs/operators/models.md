@@ -223,8 +223,12 @@ A worker also prefers jobs whose models it has loaded: see
 The CPU figures are measured, by model class, on an arm64 CPU (int8 CTranslate2 for Whisper,
 float32 torch for the rest) with real speech of 30 s up to 30 minutes, and carry a margin of about
 10 %. A Linux amd64 image differs a little, and after each job it also returns freed memory to the
-system, so its resident memory between jobs is lower. The CUDA figures are estimates
-(`measured` false). In MB, loaded plus decode (Whisper's decode is for a batch of 16):
+system, so its resident memory between jobs is lower. An overlay that corrects the figures of a model others copy (`measured_as`) and leaves out
+`measured: true` turns those others into estimates (their `measured_as` is dropped); a
+`measured_as` the overlay writes itself must name a model measured on that device. Each device of a model in
+`GET /v1/capabilities` says where its figures come from: `measured` true for the model that was
+measured, `measured_as` (added in 0.3.0) naming that model for the others of its class, neither
+for an estimate. The CUDA figures are estimates. In MB, loaded plus decode (Whisper's decode is for a batch of 16):
 
 | Model class | Entries | Loaded | Decode |
 |---|---|---|---|
@@ -233,16 +237,23 @@ system, so its resident memory between jobs is lower. The CUDA figures are estim
 | `whisper-medium` | | 1950 | 8900 |
 | `whisper-large-v3-turbo` | | 2050 | 8700 |
 | `whisper-large-v3` | also `whisper-th-large-v3-combined` (same architecture) | 2900 | 10200 |
-| `gigaam-v4-ctc` | | 1450 | 800 |
+| `gigaam-v4-ctc` | | 1450 | 950 |
 | `silero-vad-v6` | | 50 | 520 |
 | `pyannote-community-1` | | 150 | 5200 |
 | base wav2vec2 aligner (378 MB) | English and the VoxPopuli languages, Vietnamese | 1150 | 650 |
 | large and XLS-R 300M aligners (1.26 GB) | most languages | 1850 | 900 |
 | 1B aligners (3.85 GB) | the two Norwegian ones | 4600 | 900 |
 
-Decode figures grow with the input: GigaAM's and the voice activity model's reach a plateau
-within half an hour of audio (800 and 520 MB), pyannote's grows slowly (3.1 GB for 30 s, 4.3 GB
-for 10 minutes, 4.8 GB for 20 minutes; the figure is for 20 minutes). A recogniser's decode
+Decode figures grow with the input and are for recordings of up to about 20 minutes. The voice
+activity model's reaches a plateau within half an hour (520 MB). GigaAM's figure is for its
+default batch of 4 (`GIGAAM_BATCH_SIZE`); the pool counts a larger batch in proportion (a batch
+of 8: 1900 MB) and a smaller one as 4, because below 4 the recording's length, not the batch,
+drives it. Measured (synthetic Russian speech, 20 minutes): about 850 MB at a batch of 1 to 4,
+1.6 GB at 8, 2.0 GB at 16; a half-hour recording took up to 1.6 GB at a batch of 4. Pyannote's
+grows slowly: 3.1 GB for 30 s, 4.3 GB for 10 minutes and 4.8 GB for 20 minutes of real speech;
+on synthetic dialogue it grew 6 % from 20 to 40 minutes and 9 % from 20 to 60 minutes, which
+uses up the figure's margin at an hour. For longer recordings with speakers, add room to the
+budget. A recogniser's decode
 figure includes the voice activity pass before it. How to measure a model of your own:
 [Measuring a model's memory](../development/measuring-model-memory.md).
 

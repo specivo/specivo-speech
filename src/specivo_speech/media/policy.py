@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.settings import MediaSettings
 from specivo_speech.media.runner import ToolLimits
 
@@ -30,6 +31,13 @@ class MediaPolicy:
     min_bitrate_kbps: int = 16
     # All outputs of one conversion job together (added in 0.2.0).
     max_output_bytes: int = 4 * 1024 * 1024 * 1024
+    # The deployment's batch audio quotas (``core.quotas``; 0: none), checked again
+    # with the probed duration (added in 0.3.0).
+    tenant_audio_hours_per_day: float = 0.0
+    tenant_audio_hours_per_month: float = 0.0
+    # The preset encoders this worker's ffmpeg has (``media.encoders``, found at the
+    # daemon's start; added in 0.3.0). None: not checked, every encoder is tried.
+    encoders: frozenset[str] | None = None
 
     @classmethod
     def from_settings(cls, s: MediaSettings) -> MediaPolicy:
@@ -44,7 +52,15 @@ class MediaPolicy:
             threads=s.media_threads,
             min_bitrate_kbps=s.media_min_bitrate_kbps,
             max_output_bytes=s.media_max_output_bytes,
+            tenant_audio_hours_per_day=s.tenant_audio_hours_per_day,
+            tenant_audio_hours_per_month=s.tenant_audio_hours_per_month,
         )
+
+    def require_encoder(self, encoder: str) -> None:
+        """``preset_unavailable`` when this worker's ffmpeg was checked and lacks
+        ``encoder``: the deployment cannot write the preset, the file is not to blame."""
+        if self.encoders is not None and encoder not in self.encoders:
+            raise MediaRefused("preset_unavailable", f"ffmpeg has no {encoder} encoder")
 
     def probe_limits(self) -> ToolLimits:
         wall = self.probe_timeout_secs

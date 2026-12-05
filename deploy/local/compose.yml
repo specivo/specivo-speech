@@ -21,6 +21,17 @@
 #   S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
 #   S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
 #
+# Data directory (SPEECH_DATA_DIR): unset, the stored data lives in named Docker volumes
+# (blobs, postgres_data). Set it to an absolute host path (or one starting with ./, relative to this
+# file) and every service that shares data mounts a fixed layout under it instead:
+#   $SPEECH_DATA_DIR/blobs     uploads and transcripts (BLOB_STORE=local), /data/blobs
+#   $SPEECH_DATA_DIR/models    the models directory, /models (MODELS_HOST_DIR overrides it)
+#   $SPEECH_DATA_DIR/postgres  PostgreSQL's data (the postgres image sets its owner itself)
+# The folder must belong to the container user: create blobs and models in it (docker would
+# create them as root), then chown -R 10005:10005 on those two
+# (see docs/operators/data-directory.md, which also moves existing volumes into it and
+# overrides a single mount in compose.override.yml). The media worker's scratch stays a
+# named volume: it holds nothing worth keeping.
 # - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
 #   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
 #   (the default), never download, and load only installed models. Install them first
@@ -28,7 +39,7 @@
 #     docker compose -p specivo-speech-dev -f deploy/local/compose.yml run --rm models install MODEL_ID... [--device cpu|cuda]
 #     docker compose -p specivo-speech-dev -f deploy/local/compose.yml run --rm models list
 #     docker compose -p specivo-speech-dev -f deploy/local/compose.yml run --rm models verify
-#   The directory (${MODELS_HOST_DIR:-./models}, relative to this file) must belong to
+#   The directory (${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}, relative to this file) must belong to
 #   uid 10005, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR. Gated models
 #   (pyannote-community-1) need their terms accepted on the hub, `--accept-terms ID` and
 #   HF_TOKEN for that one command (`run --rm -e HF_TOKEN models install ...`). Models whose
@@ -42,14 +53,33 @@
 #   Only the operator may be able to change it or the models directory: owned by
 #   10005 or root, no group or other write (sudo chmod -R go-w DIR), else the
 #   services refuse to start and name the paths.
+# Database roles (added in 0.3.0): the one-off `migrate` service connects as the schema
+# owner (POSTGRES_USER), migrates and grants each process its role (`specivo-speech roles
+# grant --create`); every other service connects as its own role with data rights only
+# and MIGRATE_ON_START=false. Development passwords below; set SPEECH_DB_PASSWORD_<ROLE>
+# to change them (the migrate service gives a role its password when it creates it, or
+# with `roles grant --rotate`).
 x-db-env: &db-env
+  DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
   # The development database password is accepted only here.
   ENVIRONMENT: development
-  POSTGRES_USER: ${POSTGRES_USER:-transcribe}
-  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpassword}
   POSTGRES_DB: ${POSTGRES_DB:-transcribe}
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
+  MIGRATE_ON_START: "false"
+  # The probe port of every process (/metrics, /healthz, /readyz; no key): never published.
+  METRICS_PORT: "9400"
+  METRICS_HOST: 0.0.0.0
+
+x-owner-env: &owner-env
+  <<: *db-env
+  POSTGRES_USER: ${POSTGRES_USER:-transcribe}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpassword}
+  SPEECH_DB_PASSWORD_API: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
+  SPEECH_DB_PASSWORD_WORKER: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
+  SPEECH_DB_PASSWORD_MEDIA: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
+  SPEECH_DB_PASSWORD_REALTIME: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
+  SPEECH_DB_PASSWORD_HOUSEKEEPER: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
 
 services:
   postgres:
@@ -59,7 +89,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpassword}
       POSTGRES_DB: ${POSTGRES_DB:-transcribe}
     volumes:
-      - postgres_data:/var/lib/postgresql
+      - ${SPEECH_DATA_DIR:-postgres_data}${SPEECH_DATA_DIR:+/postgres}:/var/lib/postgresql
     ports:
       - "127.0.0.1:${DEV_POSTGRES_PORT:-5454}:5432"
     networks: [default, media_db, daemon_db]
@@ -69,6 +99,21 @@ services:
       timeout: 5s
       retries: 10
 
+  migrate:
+    # One-off at every `up`: the schema to this version, then the roles and their rights.
+    # Also the operator's commands: `run --rm migrate specivo-speech keys ...`.
+    build:
+      context: ../..
+      target: api
+    command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
+    environment:
+      <<: *owner-env
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
   api:
     build:
       context: ../..
@@ -76,14 +121,18 @@ services:
     command: ["specivo-speech", "api"]
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}api
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
       ROUTING_RULES: ${ROUTING_RULES:-}
     volumes:
-      - blobs:/data/blobs
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
       - "127.0.0.1:${DEV_HTTP_PORT:-8037}:8000"
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
       interval: 30s
@@ -99,10 +148,12 @@ services:
     command: ["specivo-speech", "realtime"]
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}realtime
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
       REALTIME_PORT: "8000"
       MODELS_READ_ONLY: "true"
     volumes:
-      - ${MODELS_HOST_DIR:-./models}:/models:ro
+      - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
     # ffmpeg decodes uploaded phrases here too (under Landlock): a read-only root and a
     # small private /tmp. Landlock does not block UDP, Unix sockets with a path, or
     # netlink: never mount a socket (docker.sock, the PostgreSQL socket directory) here.
@@ -115,7 +166,7 @@ services:
     ports:
       - "127.0.0.1:${DEV_REALTIME_PORT:-8038}:8000"
     depends_on:
-      api: {condition: service_healthy}   # schema migrated before keys are read
+      migrate: {condition: service_completed_successfully}
     healthcheck:
       # Ready: every pinned model (REALTIME_MODELS) loaded and warm, the database answering.
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
@@ -136,20 +187,22 @@ services:
     stop_grace_period: 50s
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
       DEVICE: cpu
       COMPUTE_TYPE: int8
       TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
       MODELS_READ_ONLY: "true"
     volumes:
-      - blobs:/data/blobs
-      - ${MODELS_HOST_DIR:-./models}:/models:ro
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
+      - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
     # An internal network with PostgreSQL only: the daemon makes no outbound calls
     # (webhooks go out from the housekeeper). With S3, add a network that reaches the
     # endpoint.
     networks: [daemon_db]
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
 
   models:
     # One-off: installs models into the models directory (the only service that writes
@@ -164,7 +217,7 @@ services:
       DEVICE: cpu
       HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
     volumes:
-      - ${MODELS_HOST_DIR:-./models}:/models
+      - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models
 
   housekeeper:
     # Webhook delivery, the retention and blob sweeps, tenant purges (added in 0.2.0).
@@ -179,6 +232,8 @@ services:
     stop_grace_period: 30s
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=10005,gid=10005
@@ -189,9 +244,9 @@ services:
     mem_limit: 512m
     memswap_limit: 512m
     volumes:
-      - blobs:/data/blobs   # BLOB_STORE=local: it deletes expired content
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs   # BLOB_STORE=local: it deletes expired content
     depends_on:
-      api: {condition: service_healthy}   # schema migrated
+      migrate: {condition: service_completed_successfully}
 
   media:
     profiles: [daemon]
@@ -211,6 +266,8 @@ services:
     stop_grace_period: 50s
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}media
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
@@ -232,11 +289,11 @@ services:
       - media-scratch:/data/scratch
       # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
       # (read-write). With S3, drop this mount and add a network that reaches the endpoint.
-      - blobs:/data/blobs
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     # An internal network with PostgreSQL only: nothing else, no way out.
     networks: [media_db]
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
 
 volumes:
   postgres_data:

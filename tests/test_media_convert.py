@@ -20,7 +20,7 @@ from specivo_speech.media.convert import Expectation, Target, check_output, conv
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import AudioStream, MediaInfo
 from specivo_speech.media.runner import INPUT, OUTPUT
-from specivo_speech.media.verify import parse_progress
+from specivo_speech.media.verify import decoded_ms, parse_progress
 from tests import media_samples
 
 POLICY = MediaPolicy(threads=1)
@@ -149,14 +149,15 @@ def test_the_command_is_built_from_fixed_strings_and_numbers_only() -> None:
     assert args[args.index("-ss") + 1] == "1.500" and args.index("-ss") < args.index("-i")
     assert args[args.index("-t") + 1] == "2.500"
     assert args[args.index("-map") + 1] == "0:a:1"
-    assert args[args.index("-af") + 1] == "pan=mono|c0=c1," + media_convert.LOUDNORM
+    assert args[args.index("-af") + 1] == "pan=mono|c0=c1," + media_convert.LOUDNORM + ",aresample=async=1"
     assert args[-1] is OUTPUT and INPUT in args
     for flag in ("-vn", "-sn", "-dn", "-map_metadata", "-map_chapters"):
         assert flag in args
     plain = template(
         conversions.parse({"preset": "archive"}), targets(conversions.parse({"preset": "archive"}), STEREO)[0], 10.0, 1
     )
-    assert "-af" not in plain and "-ss" not in plain and plain[plain.index("-t") + 1] == "11.000"
+    assert plain[plain.index("-af") + 1] == "aresample=async=1"  # the gap fill only
+    assert "-ss" not in plain and plain[plain.index("-t") + 1] == "11.000"
 
 
 # -- the checks --------------------------------------------------------------------------------
@@ -458,3 +459,87 @@ def test_a_clip_maps_with_cuts_before_and_after() -> None:
 def test_target_is_hashable_and_presets_are_listed() -> None:
     assert {Target(FMT), Target(FMT)} == {Target(FMT)}
     assert [p.value for p in Preset] == ["playback", "playback-aac", "recognition", "archive"]
+
+
+# -- the sample clock (usage counts samples, not timestamps) ---------------------------------------
+
+
+def test_the_decode_check_counts_samples_not_timestamps(work: Path) -> None:
+    gapped = _input(work, media_samples.gapped(work.parent / "g.mka", secs=3, gap_secs=2))
+    assert _probe(gapped)["format"]["duration"].startswith("5.")  # the timeline claims five seconds
+    assert abs(decoded_ms(gapped, POLICY, 10.0) - 3000) <= 25
+
+
+@pytest.mark.parametrize("fmt", ["matroska", "mpegts"])
+@pytest.mark.parametrize("preset", ["playback", "playback-aac", "archive"])
+def test_a_gap_in_the_input_becomes_silence_the_output_holds(work: Path, preset: str, fmt: str) -> None:
+    """Three seconds of audio over a five-second timeline: every output holds the five
+    seconds (the gap as silence) and declares what it holds. Before 0.3.0 a WebM or M4A
+    output kept the gap (declared five, held three) and the FLAC presets refused the file."""
+    made = media_samples.gapped(work.parent / f"g.{fmt}", secs=3, gap_secs=2, fmt=fmt)
+    done = convert(_input(work, made), work, conversions.parse({"preset": preset}), POLICY)
+    (out,) = done.outputs
+    assert abs((out.info.duration_ms or 0) - 5000) < 250
+    assert abs(float(_probe(out.path)["format"]["duration"]) * 1000 - (out.info.duration_ms or 0)) < 250
+
+
+@pytest.mark.parametrize("preset", ["playback", "playback-aac", "archive"])
+def test_a_sample_rate_change_keeps_every_sample(work: Path, preset: str) -> None:
+    """ffmpeg rebuilds its filters at the change; the output still holds all five seconds."""
+    source = _input(work, media_samples.rate_change(work.parent / "r.mp3"))
+    done = convert(source, work, conversions.parse({"preset": preset}), POLICY)
+    (out,) = done.outputs
+    assert abs((out.info.duration_ms or 0) - 5000) < 250
+
+
+# -- preset availability ------------------------------------------------------------------------------
+
+
+def test_a_preset_whose_encoder_the_worker_lacks_is_refused_before_ffmpeg_runs(work: Path) -> None:
+    source = _input(work, media_samples.tone(work.parent / "t.wav"))
+    flac_only = MediaPolicy(threads=1, encoders=frozenset({"flac"}))
+    for given in ({"preset": "playback"}, {"preset": "playback-aac"}):
+        with pytest.raises(MediaRefused) as caught:
+            convert(source, work, conversions.parse(given), flac_only)
+        assert caught.value.code == "preset_unavailable"  # not unsupported_input: the file is fine
+    assert _left(work) == ["input"]
+    assert convert(source, work, conversions.parse({"preset": "archive"}), flac_only).outputs
+
+
+def test_an_unchecked_worker_tries_every_preset(work: Path) -> None:
+    MediaPolicy().require_encoder("libopus")  # encoders None: not checked
+    with pytest.raises(MediaRefused):
+        MediaPolicy(encoders=frozenset()).require_encoder("libopus")
+
+
+# -- the checks shared with the API -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("media", "stream", "start_ms", "codes"),
+    [
+        ({"audio_streams": [{}], "duration_ms": 1000, "container": "wav"}, 0, 500, []),
+        ({"audio_streams": [{}], "duration_ms": 1000, "container": "wav"}, 1, None, ["stream_not_found"]),
+        ({"audio_streams": [{}], "duration_ms": 1000, "container": "wav"}, 0, 1000, ["clip_out_of_range"]),
+        (
+            {"audio_streams": [{}], "duration_ms": 1000, "container": "wav"},
+            2,
+            1000,
+            ["stream_not_found", "clip_out_of_range"],
+        ),
+        ({"audio_streams": [{}], "duration_ms": 1000, "container": "mp3"}, 0, 5000, []),  # an estimate: not held
+        ({"audio_streams": [{}], "duration_ms": 1000, "has_video": True}, 0, 5000, []),  # a video's header
+        (None, 3, 5000, []),  # never probed: the worker decides
+    ],
+)
+def test_the_api_and_the_worker_share_one_source_check(media, stream, start_ms, codes) -> None:
+    known = conversions.KnownMedia.of_json(media)
+    assert [p.code for p in conversions.source_problems(known, stream, start_ms)] == codes
+
+
+def test_the_worker_builds_the_same_known_media_from_its_probe() -> None:
+    probed = MediaInfo(container="wav", duration_ms=1000, stream_count=1, audio=(STEREO,), has_video=False)
+    stored = conversions.KnownMedia.of_json(probed.to_json())
+    assert media_convert.known_media(probed) == stored
+    estimated = MediaInfo("mp3", 1000, 1, (STEREO,), False, duration_estimated=True)
+    assert media_convert.known_media(estimated) == conversions.KnownMedia.of_json(estimated.to_json())

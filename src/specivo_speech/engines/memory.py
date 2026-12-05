@@ -78,6 +78,8 @@ CGROUP_LIMIT_FILES = (
     Path("/sys/fs/cgroup/memory.max"),
     Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
 )
+PROC_CGROUP = Path("/proc/self/cgroup")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 _MB = 1024 * 1024
 
 
@@ -86,7 +88,7 @@ class MemoryLimit:
     """The memory this process may use, in MB, and where that figure came from."""
 
     mb: int
-    source: str  # "cgroup" (the container's limit) or "host" (the machine's memory)
+    source: str  # "cgroup" (the container's or the unit's limit) or "host" (the machine's memory)
 
 
 def host_memory_mb() -> int | None:
@@ -97,23 +99,58 @@ def host_memory_mb() -> int | None:
         return None
 
 
+def own_cgroup_files(proc_cgroup: Path = PROC_CGROUP, root: Path = CGROUP_ROOT) -> list[Path]:
+    """The memory limit files of this process's own cgroup and every ancestor of it.
+
+    In a container with its own cgroup namespace the path is ``/`` and the list is the
+    root's file. A native process under systemd (``MemoryMax=`` on its unit or on a slice
+    above it) has a path such as ``/system.slice/speech.service``, which the root files do
+    not show.
+    """
+    try:
+        lines = proc_cgroup.read_text().splitlines()
+    except OSError:
+        return []
+    files: list[Path] = []
+    for line in lines:
+        _, _, rest = line.partition(":")  # hierarchy id
+        controllers, _, path = rest.partition(":")
+        if controllers == "":  # cgroup v2
+            leaf = "memory.max"
+            base = root
+        elif "memory" in controllers.split(","):  # cgroup v1
+            leaf = "memory.limit_in_bytes"
+            base = root / "memory"
+        else:
+            continue
+        parts = [p for p in path.split("/") if p]
+        if ".." in parts:  # outside this cgroup namespace: the path says nothing we can read
+            continue
+        files.extend(base.joinpath(*parts[:depth], leaf) for depth in range(len(parts), 0, -1))
+    return files
+
+
 def _cgroup_limit_mb(files: Sequence[Path]) -> int | None:
+    """The smallest limit any of ``files`` holds ("max" and unreadable files count as none)."""
+    limits = []
     for file in files:
         try:
             text = file.read_text().strip()
         except OSError:
             continue
         if text.isdigit():
-            return int(text) // _MB
-    return None  # no file, or "max" (no limit)
+            limits.append(int(text) // _MB)
+    return min(limits) if limits else None
 
 
-def memory_limit(files: Sequence[Path] = CGROUP_LIMIT_FILES, host_mb: int | None = None) -> MemoryLimit | None:
-    """The container's memory limit when one is set and below the machine's memory,
-    else the machine's memory. cgroup v1 reports "no limit" as a huge number, which the
-    comparison with the machine's memory filters out."""
+def memory_limit(files: Sequence[Path] | None = None, host_mb: int | None = None) -> MemoryLimit | None:
+    """The memory limit of the process's cgroup (the container's, or a systemd unit's
+    ``MemoryMax=``) when one is set and below the machine's memory, else the machine's
+    memory. ``files`` None: the root files and those of the process's own cgroup and its
+    ancestors; the smallest limit counts. cgroup v1 reports "no limit" as a huge number,
+    which the comparison with the machine's memory filters out."""
     host = host_mb if host_mb is not None else host_memory_mb()
-    limit = _cgroup_limit_mb(files)
+    limit = _cgroup_limit_mb(CGROUP_LIMIT_FILES + tuple(own_cgroup_files()) if files is None else files)
     if limit is not None and (host is None or limit < host):
         return MemoryLimit(limit, "cgroup")
     return MemoryLimit(host, "host") if host is not None else None

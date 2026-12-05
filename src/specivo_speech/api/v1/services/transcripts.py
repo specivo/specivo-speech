@@ -40,12 +40,14 @@ from specivo_speech.api.v1.errors import (
 )
 from specivo_speech.api.v1.schemas.jobs import JobStatus
 from specivo_speech.api.v1.schemas.transcripts import TranscriptFormat, TranscriptQuery
+from specivo_speech.api.v1.services import audit_trail
 from specivo_speech.api.v1.services.render_cache import RenderCache
 from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import deletions, jobs, transcripts
+from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.rows import TranscriptRow
 from specivo_speech.transcript import storage, v1
 from specivo_speech.transcript.export import EXPORTS, Options, View
@@ -115,7 +117,12 @@ def _delete(
 ) -> deletions.Deletion:
     if transcripts.get(conn, tenant, transcript_id) is None:
         raise not_found("transcript")
-    return deletions.delete_transcripts(conn, tenant, [transcript_id], deletions.Asked("api", key_id=key_id))
+    deletion = deletions.delete_transcripts(conn, tenant, [transcript_id], deletions.Asked("api", key_id=key_id))
+    if deletion.receipt_id is not None:
+        audit_trail.record(
+            conn, Action.TRANSCRIPT_DELETED, tenant, ("transcript", transcript_id), receipt_id=deletion.receipt_id
+        )
+    return deletion
 
 
 async def delete(
@@ -165,7 +172,7 @@ async def _read(reading: Reading, row: TranscriptRow, query: TranscriptQuery) ->
         key = (row.id, row.sha256, _options_key(query))
         content = CACHE.get(key)
         if content is None:
-            _check_size(row, settings)
+            check_size(row, settings)
             content = await _render_bounded(reading, blobs, row, query)
             CACHE.put(key, content, settings.transcript_render_cache_mb * 1024 * 1024)
         return Document(media_type=media_type, content=content)
@@ -186,7 +193,7 @@ def _options_key(query: TranscriptQuery) -> tuple[Any, ...]:
     return (str(query.format), *(getattr(query, name) for name in _OPTIONS[query.format]))
 
 
-def _check_size(row: TranscriptRow, settings: Settings) -> None:
+def check_size(row: TranscriptRow, settings: Settings) -> None:
     limit = settings.transcript_render_max_mb * 1024 * 1024
     if row.json_bytes > limit:
         raise ApiError(

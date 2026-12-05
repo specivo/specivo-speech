@@ -59,6 +59,7 @@ JOB_ERROR_CODES = (
     "range_out_of_bounds",
     "range_too_short",
     "beep_too_high",
+    "preset_unavailable",
     "handover_limit",
     "invalid_request",
     "model_not_installed",
@@ -219,10 +220,21 @@ class TimeMap(ResponseModel):
     output_duration_ms: int
     identity: bool = Field(description="True when no time moved: every source time maps to itself.")
     spans: list[TimeMapSpan]
+    job_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        description="Only in a composed map (`GET /v1/edits/{id}/time-map?relative_to=`): the jobs whose maps it is "
+        "made of, from `source_file_id` onwards; the last is `job_id`. Added in 0.3.0.",
+    )
 
 
 class JobResult(ResponseModel):
     transcript_id: uuid.UUID | None = Field(default=None, description="Transcriptions: the transcript.")
+    transcript_expires_at: datetime | None = Field(
+        default=None,
+        description="Transcriptions: when retention deletes the transcript (`request.expiry.transcript_days` after "
+        "it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript "
+        "is kept until deleted, or is already gone. Added in 0.3.0.",
+    )
     output_file_ids: list[uuid.UUID] | None = Field(
         default=None,
         description="Conversions: the output files (`role: converted`), one, or one per channel in channel order "
@@ -352,6 +364,11 @@ class JobResource(ResponseModel):
     warnings: list[JobWarning]
     client_ref: ClientRef | None
     metadata: Metadata | None
+    webhook_endpoint_id: uuid.UUID | None = Field(
+        default=None,
+        description="The webhook endpoint the job's events go to, as the request named it (null: the tenant's "
+        "default, else every endpoint). Added in 0.3.0.",
+    )
 
 
 class JobEvent(ResponseModel):

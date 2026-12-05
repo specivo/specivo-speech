@@ -64,6 +64,18 @@ def _assert_v1_error(resp, status: int, code: str, *, retryable: bool = False) -
 # --- the /v1 key check and error body ----------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("POST", "/api/v1/recognize"), ("GET", "/api/v1/recognize/health"), ("GET", "/api/v1/recognize/status")],
+)
+async def test_the_0_1_0_routes_are_gone(db, recognize_key, method, path):
+    """Removed in 0.3.0: 404 in the ``/v1`` body, whatever the key."""
+    app, _ = _make(db)
+    async with _client(app) as c:
+        resp = await c.request(method, path, content=_wav(), headers=_h(recognize_key))
+    _assert_v1_error(resp, 404, "not_found")
+
+
 async def test_key_refusals_in_the_v1_order_and_body(db, north, recognize_key):
     batch = create_key(north, "uploader", ["batch"])
     app, _ = _make(db)
@@ -83,13 +95,30 @@ async def test_key_refusals_in_the_v1_order_and_body(db, north, recognize_key):
         # The networks come before the rate limits, the rate limits before the scope.
         _restrict(batch, allowed_cidrs=["192.0.2.0/24"], rate_limits={"requests_per_minute": 60})
         _assert_v1_error(await c.post(URL, content=_wav(), headers=_h(batch)), 403, "address_not_allowed")
-        _restrict(batch, allowed_cidrs=None)
-        _assert_v1_error(await c.post(URL, content=_wav(), headers=_h(batch)), 403, "forbidden")
+        _restrict(batch, allowed_cidrs=None, rate_limits={"requests_per_minute": 1})
+        _assert_v1_error(await c.post(URL, content=_wav(), headers=_h(batch)), 403, "insufficient_scope")
+        _assert_v1_error(await c.post(URL, content=_wav(), headers=_h(batch)), 429, "rate_limited", retryable=True)
 
         _restrict(recognize_key, allowed_cidrs=None, local_only=True)
         assert (await c.post(URL, content=_wav(), headers=_h(recognize_key))).status_code == 200
         forwarded = _h(recognize_key, **{"X-Forwarded-For": "127.0.0.1"})
         _assert_v1_error(await c.post(URL, content=_wav(), headers=forwarded), 403, "address_not_allowed")
+
+
+async def test_the_daily_recognize_quota(db, north, recognize_key):
+    from specivo_speech.store.repos import tenants, usage
+
+    with begin_db() as conn:
+        tenants.set_quota(conn, north.id, "recognize_seconds_per_day", 2)
+    app, _ = _make(db, FakeRecognizer())
+    async with _client(app) as c:
+        assert (await c.post(URL, content=_wav(), headers=_h(recognize_key))).status_code == 200
+        with begin_db(north.context) as conn:
+            usage.add(conn, north.context, usage.Usage(kind="recognize", audio_ms=2000))
+        resp = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+        error = _assert_v1_error(resp, 429, "quota_exceeded", retryable=True)
+        assert error["details"]["quota"] == "recognize_seconds_per_day"
+        assert 1 <= int(resp.headers["Retry-After"]) <= 86400
 
 
 async def test_refusals_before_the_model_never_reach_it(db, recognize_key):
@@ -268,10 +297,8 @@ async def test_a_pinned_model_that_fails_to_load_keeps_the_worker_not_ready(db, 
     async with _client(app) as c:
         await asyncio.to_thread(models.load_and_warm_up)
         resp = await c.get("/readyz")
-        status = await c.get("/api/v1/recognize/status", headers=_h(recognize_key))
     _assert_v1_error(resp, 503, "not_ready", retryable=True)
     assert "private path" not in resp.text
-    assert status.json()["status"] == "not_ready" and status.json()["load_error"] is None  # operator only
     assert "RuntimeError" in (models.load_error or "")
 
 
@@ -387,15 +414,13 @@ async def test_each_answered_call_writes_one_usage_record(db, north, recognize_k
     async with _client(app) as c:
         ok = await c.post(URL, content=_wav(seconds=2), headers=_h(recognize_key))
         silent = await c.post(URL, content=_wav(seconds=1, amplitude=0.0), headers=_h(recognize_key))
-        legacy = await c.post("/api/v1/recognize", content=_wav(seconds=3), headers=_h(recognize_key))
         await c.post(URL, content=b"not audio", headers=_h(recognize_key))
         await c.post(URL, content=_wav(), headers={"Content-Type": "audio/wav"})
-    assert ok.status_code == silent.status_code == legacy.status_code == 200
+    assert ok.status_code == silent.status_code == 200
     rows = _usage_rows()
     assert [(r.kind, r.model_id, r.audio_ms) for r in rows] == [
         ("recognize", "gigaam-v4-ctc", 2000),
         ("recognize", "gigaam-v4-ctc", 1000),
-        ("recognize", "gigaam-v4-ctc", 3000),
     ]
     [key_row] = {r.key_id for r in rows}
     assert key_row is not None
@@ -436,22 +461,18 @@ class HeldRecognizer(FakeRecognizer):
 async def test_a_deadline_exceeded_call_writes_its_row_when_the_model_is_done(db, north, recognize_key):
     """504: the model went on after the answer, so the call has a row, written once the
     recognition ends, with the compute it really took (not the part before the answer)."""
-    for path, seconds in ((URL, 2), ("/api/v1/recognize", 3)):
-        rec = HeldRecognizer()
-        app, _ = _make(db, rec, deadline_secs=0.1)
-        async with _client(app) as c:
-            resp = await c.post(path, content=_wav(seconds=seconds), headers=_h(recognize_key))
-            assert resp.status_code == 504
-            await asyncio.sleep(0.3)
-            rows_before = len(_usage_rows())
-            rec.release.set()
-            await _until(lambda n=rows_before: len(_usage_rows()) == n + 1, secs=5.0)
-        assert rows_before == (0 if path == URL else 1)  # nothing while the model still runs
+    rec = HeldRecognizer()
+    app, _ = _make(db, rec, deadline_secs=0.1)
+    async with _client(app) as c:
+        resp = await c.post(URL, content=_wav(seconds=2), headers=_h(recognize_key))
+        assert resp.status_code == 504
+        await asyncio.sleep(0.3)
+        rows_before = len(_usage_rows())
+        rec.release.set()
+        await _until(lambda: len(_usage_rows()) == 1, secs=5.0)
+    assert rows_before == 0  # nothing while the model still runs
     rows = _usage_rows()
-    assert [(r.kind, r.model_id, r.audio_ms) for r in rows] == [
-        ("recognize", "gigaam-v4-ctc", 2000),
-        ("recognize", "gigaam-v4-ctc", 3000),
-    ]
+    assert [(r.kind, r.model_id, r.audio_ms) for r in rows] == [("recognize", "gigaam-v4-ctc", 2000)]
     assert all(r.tenant_id == north.id and r.compute_ms >= 300 for r in rows)
 
 
@@ -500,12 +521,8 @@ async def test_a_call_refused_as_busy_writes_no_row(db, recognize_key):
     assert len(_usage_rows()) == 1
 
 
-@pytest.mark.parametrize(
-    ("path", "body_keys"),
-    [(URL, {"code", "message", "retryable", "details", "fields"}), ("/api/v1/recognize", {"code", "message"})],
-)
-async def test_no_free_database_connection_is_503_busy(db, recognize_key, monkeypatch, path, body_keys):
-    """Both routes answer a pool timeout as busy, each in its own error body."""
+async def test_no_free_database_connection_is_503_busy(db, recognize_key, monkeypatch):
+    """A pool timeout is answered as busy, in the ``/v1`` error body."""
     from contextlib import asynccontextmanager
 
     from sqlalchemy.exc import TimeoutError as PoolTimeout
@@ -520,9 +537,9 @@ async def test_no_free_database_connection_is_503_busy(db, recognize_key, monkey
     monkeypatch.setattr(auth, "aread", exhausted)
     app, _ = _make(db)
     async with _client(app) as c:
-        resp = await c.post(path, content=_wav(), headers=_h(recognize_key))
+        resp = await c.post(URL, content=_wav(), headers=_h(recognize_key))
     assert resp.status_code == 503
-    assert set(resp.json()["error"]) == body_keys
+    assert set(resp.json()["error"]) == {"code", "message", "retryable", "details", "fields"}
     assert resp.json()["error"]["code"] == "busy"
     assert resp.headers["Retry-After"] == "5"
 

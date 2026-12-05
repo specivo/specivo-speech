@@ -33,10 +33,10 @@ Check out the release tag and build the three targets of the one `Dockerfile`:
 ```sh
 git clone https://github.com/specivo/specivo-speech.git
 cd specivo-speech
-git checkout v0.2.0
-docker build --target api  -t specivo/specivo-speech:0.2.0-api  .
-docker build --target cpu  -t specivo/specivo-speech:0.2.0-cpu  .
-docker build --target cuda -t specivo/specivo-speech:0.2.0-cuda .   # GPU hosts only
+git checkout v0.3.0
+docker build --target api  -t specivo/specivo-speech:0.3.0-api  .
+docker build --target cpu  -t specivo/specivo-speech:0.3.0-cpu  .
+docker build --target cuda -t specivo/specivo-speech:0.3.0-cuda .   # GPU hosts only
 ```
 
 | Target | Contains | Runs |
@@ -73,7 +73,7 @@ and ffmpeg on the `PATH`:
 ```sh
 git clone https://github.com/specivo/specivo-speech.git
 cd specivo-speech
-git checkout v0.2.0
+git checkout v0.3.0
 uv sync --frozen --extra server --extra s3 --extra daemon-cpu
 uv run specivo-speech --help
 ```
@@ -111,18 +111,21 @@ Every process is one command, `specivo-speech` (or `python -m specivo_speech`):
 |---|---|
 | `api [--host H] [--port P] [--access-log] [proxy flags]` | The HTTP API |
 | `daemon` | A batch worker: the pools in `WORKER_POOLS` |
+| `housekeeper` | Webhook delivery, the retention and blob sweeps, tenant purges (added in 0.2.0) |
 | `realtime [proxy flags]` | The realtime worker (host and port from `REALTIME_HOST`, `REALTIME_PORT`) |
 | `migrate [--status \| --to REV]` | Migrate the database schema |
-| `tenants create \| list \| set \| suspend \| activate` | Manage tenants ([Tenants and keys](tenants-and-keys.md)) |
+| `tenants create \| list \| set \| suspend \| activate \| purge` | Manage tenants ([Tenants and keys](tenants-and-keys.md)); `purge` added in 0.2.0 |
 | `keys create \| list \| revoke` | Manage keys |
 | `models list \| install \| verify` | Manage models ([Models](models.md)) |
+| `retention backfill [--dry-run] [--batch N]` | Give data stored before 0.2.0 an expiry ([Retention and deletion](retention.md#dating-data-from-before-020)); added in 0.2.0 |
 
 The proxy flags are `--root-path`, `--proxy-headers` / `--no-proxy-headers` and
 `--forwarded-allow-ips`. `specivo-speech COMMAND --help` prints a command's usage without
 starting anything or connecting to the database. A usage error exits with code 2, and so does a
-configuration error the service checks itself (the database password, the models directory, the
-overlay or the catalogue). Other start-up failures, such as a setting with an invalid value or a
-missing media sandbox, exit with code 1.
+configuration error: a setting with an invalid value (since 0.2.0; 0.1.0 printed a traceback and
+exited with 1), or one the service checks itself (the database password, the models directory,
+the overlay or the catalogue). Other start-up failures, such as a missing media sandbox, exit
+with code 1.
 
 ## What's next
 

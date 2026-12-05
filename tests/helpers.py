@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Self
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.blob.factory import open_store
@@ -14,7 +14,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.pipeline.records import StageRecord
 from specivo_speech.stages.types import RecSegment, Word
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import jobs
+from specivo_speech.store.repos import claiming, jobs
 from specivo_speech.store.rows import JobRow
 from specivo_speech.transcript import build
 from specivo_speech.workers.transcribe_job import _finish, _write_transcript
@@ -35,7 +35,7 @@ def claim(
     worker_id: uuid.UUID = WORKER, lease_secs: float = 300, pools: tuple[str, ...] = ("inference", "media")
 ) -> JobRow:
     with begin() as conn:
-        job = jobs.claim_next(conn, pools=pools, worker_id=worker_id, lease_secs=lease_secs)
+        job = claiming.claim_next(conn, pools, claiming.Claimant(worker_id, lease_secs))
     assert job is not None, "nothing to claim"
     return job
 
@@ -260,3 +260,19 @@ def register_inference_worker(
             ),
         )
     return worker_id
+
+
+def skew_app_clock(monkeypatch: Any, module: Any, offset: timedelta) -> None:
+    """Make ``datetime.now`` in ``module`` run ``offset`` off the database's clock, as a
+    process on another host or in a VM may. Code that compares a stored time with "now"
+    must not notice: it reads "now" from the database. Only the name ``datetime`` of the
+    module is replaced (``from datetime import datetime``); a module that no longer reads
+    the process's clock is left as it is."""
+    real = datetime
+
+    class _Skewed(real):
+        @classmethod
+        def now(cls, tz: Any = None) -> Self:
+            return cls.fromtimestamp(real.now(UTC).timestamp() + offset.total_seconds(), tz)
+
+    monkeypatch.setattr(module, "datetime", _Skewed, raising=False)

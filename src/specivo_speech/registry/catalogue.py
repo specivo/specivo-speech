@@ -100,7 +100,10 @@ class Device(_Frozen):
     loaded model holds (weights and runtime, resident). ``decode_mb`` is the working
     memory a running job needs on top of it (None: not stated, counts as 0); the model
     pool reserves it for the running job's models only. ``memory_mb``, ``decode_mb`` and
-    ``rtf`` (processing time over audio time) are estimates unless ``measured``."""
+    ``rtf`` (processing time over audio time) are estimates unless ``measured`` (this
+    model was measured on this device) or ``measured_as`` (the id of another model of the
+    same architecture and size whose measurement on this device the figures copy: applied
+    by class, not measured on this model). An entry sets at most one of the two."""
 
     device: DeviceName
     compute_types: tuple[str, ...]
@@ -108,6 +111,13 @@ class Device(_Frozen):
     decode_mb: int | None = Field(default=None, ge=0)
     rtf: float | None = Field(default=None, gt=0)
     measured: bool = False
+    measured_as: str | None = Field(default=None, pattern=ID_PATTERN)
+
+    @model_validator(mode="after")
+    def _one_source(self) -> Device:
+        if self.measured and self.measured_as is not None:
+            raise ValueError("set measured (this model was measured) or measured_as (another one was), not both")
+        return self
 
 
 class ArtifactFile(_Frozen):
@@ -444,10 +454,14 @@ def _add_builtin(entries: dict[str, ModelEntry], name: str, text: str) -> None:
         entries[entry.id] = entry
 
 
-def _apply_overlay(entries: dict[str, ModelEntry], added: set[str], name: str, text: str) -> None:
+def _apply_overlay(
+    entries: dict[str, ModelEntry], added: set[str], name: str, text: str, touched: set[str] | None = None
+) -> None:
     """An overlay item changes the built-in entry of its id, or adds a model."""
     for raw in _documents(name, text):
         model_id = str(raw.get("id"))
+        if touched is not None:
+            touched.add(model_id)
         if model_id in added:
             raise CatalogueError(f"{name}: model '{model_id}' is added twice by the overlay")
         base = entries.get(model_id)
@@ -463,10 +477,40 @@ def build(builtin: Sequence[tuple[str, str]], overlay: Sequence[tuple[str, str]]
     entries: dict[str, ModelEntry] = {}
     for name, text in builtin:
         _add_builtin(entries, name, text)
+    _check_measured_as(entries, set(entries))  # the shipped files are consistent
     added: set[str] = set()
+    touched: set[str] = set()
     for name, text in overlay:
-        _apply_overlay(entries, added, name, text)
+        _apply_overlay(entries, added, name, text, touched)
+    _check_measured_as(entries, touched)
     return Catalogue(entries)
+
+
+def _measured_source(entries: Mapping[str, ModelEntry], entry: ModelEntry, device: Device) -> bool:
+    """``device.measured_as`` names another entry measured on the same device."""
+    other = entries.get(device.measured_as or "")
+    measured = other.device(device.device) if other is not None and other.id != entry.id else None
+    return measured is not None and measured.measured
+
+
+def _check_measured_as(entries: dict[str, ModelEntry], strict: set[str]) -> None:
+    """Every ``measured_as`` names another entry that was measured on the same device. An
+    entry of ``strict`` (the shipped files, or one an overlay names) that breaks it is an
+    error. Any other entry loses its marker instead: an overlay that corrected the measured
+    model's figures in its own words (``measured`` left out) leaves the rest of its class
+    as estimates, not a catalogue that cannot load."""
+    for model_id, entry in list(entries.items()):
+        broken = [d for d in entry.devices if d.measured_as is not None and not _measured_source(entries, entry, d)]
+        if not broken:
+            continue
+        if model_id in strict:
+            d = broken[0]
+            raise CatalogueError(
+                f"model '{model_id}': devices.{d.device}.measured_as names '{d.measured_as}', "
+                f"which is not another model measured on {d.device}"
+            )
+        devices = tuple(d.model_copy(update={"measured_as": None}) if d in broken else d for d in entry.devices)
+        entries[model_id] = entry.model_copy(update={"devices": devices})
 
 
 def load(overlay_dir: Path | None = None) -> Catalogue:

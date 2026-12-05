@@ -1,0 +1,112 @@
+# GPU machine as a remote inference pool: only the CUDA batch daemon, joining a deployment
+# that is always on elsewhere (for example deploy/cpu-server). That deployment keeps the
+# API, the database, the blob store, the media worker and the housekeeper; this machine
+# claims inference jobs from the same queue and can be switched off when it has none
+# (IDLE_EXIT_AFTER_SECS and the units in systemd/). Needs the NVIDIA container toolkit.
+#
+# Run it from this directory with its own .env (see .env.example in the repository root):
+#   docker compose -f compose.pool.yml up -d
+#   docker compose -f compose.pool.yml run --rm models install MODEL_ID... --device cuda
+#
+# What the always-on deployment must provide
+# - PostgreSQL reachable from this machine over a private link (VPN, private network or a
+#   tunnel), as POSTGRES_HOST / POSTGRES_PORT / POSTGRES_DB below. Never the public
+#   internet without TLS: libpq reads PGSSLMODE and PGSSLROOTCERT from the environment
+#   (verify-full against the system's certificate authorities by default below), so TLS
+#   needs no setting of the service itself.
+# - The role `speech_worker` (DB_ROLE_PREFIX) with its password in SPEECH_DB_PASSWORD_WORKER,
+#   made by `specivo-speech roles grant --create` on the always-on side. This file never
+#   holds the schema owner's password or any other role's.
+# - S3-compatible object storage as the blob store (BLOB_STORE=s3 and the S3_* values in
+#   .env): a local directory cannot be shared between two hosts. The always-on side must
+#   use the same bucket.
+# - The same models installed here as on the CPU workers. The API routes a job only to
+#   models that every live inference worker has, and sets pools by workload, not by
+#   hardware: while both a CPU daemon and this daemon run, either may claim a job. To make
+#   the GPU the only inference worker while it is up, stop the CPU daemon (see
+#   docs/operators/gpu-machine.md).
+#
+# Data directory: SPEECH_DATA_DIR/models holds the models, as in the other profiles
+# (MODELS_HOST_DIR overrides it); no blobs and no database live here.
+x-daemon-env: &daemon-env
+  DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+  POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
+  POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
+  POSTGRES_DB: ${POSTGRES_DB:-transcribe}
+  POSTGRES_HOST: ${POSTGRES_HOST:?set POSTGRES_HOST to the database of the always-on deployment}
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  MIGRATE_ON_START: "false"
+  # The probe port (/metrics, /healthz, /readyz; no key) is not published: only containers
+  # on this Docker network reach it (the health check). To scrape it from another host,
+  # add `ports: ["<private-link-address>:9400:9400"]` bound to the private interface only,
+  # never to 0.0.0.0.
+  METRICS_PORT: "9400"
+  METRICS_HOST: 0.0.0.0
+
+services:
+  daemon:
+    build:
+      context: ../..
+      target: cuda
+    # SIGTERM: the daemon hands its job back within WORKER_SHUTDOWN_GRACE_SECS (30 s by
+    # default), plus WORKER_FINISH_GRACE_SECS (10 s) for a job storing its result; the
+    # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
+    stop_grace_period: 50s
+    restart: "no"   # an idle exit must stay an exit
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    environment:
+      <<: *daemon-env
+      DEVICE: ${DEVICE:-cuda}
+      COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
+      WORKER_POOLS: inference
+      MODELS_READ_ONLY: "true"
+      # Object storage of the always-on deployment (required: a local directory is not shared).
+      BLOB_STORE: s3
+      S3_BUCKET: ${S3_BUCKET:?set S3_BUCKET}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-path}
+      S3_KEY_PREFIX: ${S3_KEY_PREFIX:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY}
+      # Exit with code 0 after this many seconds without a job (0: never); what the exit
+      # means for the machine is the host unit's decision (systemd/).
+      IDLE_EXIT_AFTER_SECS: ${IDLE_EXIT_AFTER_SECS:-0}
+      # TLS to the database (libpq): verified against the system's certificate authorities
+      # by default. For a private authority mount its file and set PGSSLROOTCERT to its
+      # path; for a link that is private and already encrypted, PGSSLMODE=disable.
+      PGSSLMODE: ${PGSSLMODE:-verify-full}
+      PGSSLROOTCERT: ${PGSSLROOTCERT:-system}
+    volumes:
+      - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  models:
+    # One-off: installs models into the models directory (the only service that writes
+    # it). Never started by `up`. Install with `--device cuda`.
+    profiles: [tools]
+    build:
+      context: ../..
+      target: cuda
+    entrypoint: ["specivo-speech", "models"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      DEVICE: ${DEVICE:-cuda}
+      HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
+    volumes:
+      - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models

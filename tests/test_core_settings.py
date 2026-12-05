@@ -11,10 +11,12 @@ from pydantic import Field
 
 from specivo_speech.core.settings import (
     BlobSettings,
+    BlobSweepSettings,
     ConfigurationError,
     DaemonSettings,
     DatabaseSettings,
     EngineSettings,
+    HousekeeperSettings,
     MediaSettings,
     ProxySettings,
     QueueSettings,
@@ -27,6 +29,7 @@ from specivo_speech.core.settings import (
 _ALL_CLASSES = (
     DatabaseSettings,
     BlobSettings,
+    BlobSweepSettings,
     ProxySettings,
     Settings,
     RealtimeSettings,
@@ -34,6 +37,7 @@ _ALL_CLASSES = (
     QueueSettings,
     MediaSettings,
     DaemonSettings,
+    HousekeeperSettings,
 )
 
 _DAEMON_VARS = (
@@ -41,6 +45,7 @@ _DAEMON_VARS = (
     "COMPUTE_TYPE",
     "DIARIZE_DEVICE",
     "MODEL_IDLE_UNLOAD_SECS",
+    "IDLE_EXIT_AFTER_SECS",
     "WORKER_MEMORY_BUDGET_MB",
     "WORKER_GPU_MEMORY_BUDGET_MB",
     "WARM_MODELS",
@@ -115,12 +120,21 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
 # --- defaults ------------------------------------------------------------------
 
 
+def test_idle_exit_setting(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("IDLE_EXIT_AFTER_SECS", "900")
+    assert DaemonSettings().idle_exit_after_secs == 900
+    clean_env.setenv("IDLE_EXIT_AFTER_SECS", "-1")
+    with pytest.raises(ConfigurationError):
+        DaemonSettings()
+
+
 def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     s = DaemonSettings()
     assert (s.device, s.compute_type, s.diarize_device) == ("cuda", "float16", None)
     assert s.models_read_only is True, "workers only read MODELS_DIR"
     assert s.models_overlay_dir is None
     assert s.model_idle_unload_secs == 0.0
+    assert s.idle_exit_after_secs == 0.0, "a worker never exits for idleness unless asked"
     assert (s.worker_memory_budget_mb, s.worker_gpu_memory_budget_mb, s.warm_model_ids(), s.aligners_kept) == (
         0,
         0,
@@ -130,7 +144,8 @@ def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     assert (s.claim_affinity_max_skip_secs, s.claim_affinity_window) == (120, 32)
     assert s.migrate_on_start is True
     assert (s.pools(), s.job_lease_secs, s.job_heartbeat_secs, s.job_sweep_secs) == (("inference", "media"), 90, 30, 15)
-    assert (s.max_lease_losses, s.max_file_retries) == (3, 2)
+    assert s.max_lease_losses == 3
+    assert not hasattr(s, "max_file_retries"), "the API fixes a job's attempts at submit"
     assert (s.retry_backoff_secs, s.retry_backoff_max_secs, s.retry_backoff_jitter) == (60, 1800, 0.2)
     assert (s.worker_shutdown_grace_secs, s.queue_listen, s.queue_poll_secs) == (30, True, 5)
     assert (s.hf_token, s.whisper_threads, s.torch_num_threads, s.gigaam_batch_size) == (None, 8, None, None)
@@ -498,18 +513,20 @@ def test_psycopg_params_are_gone() -> None:
 # --- blob store ----------------------------------------------------------------------------
 
 
-def test_api_and_daemon_read_the_same_blob_variables(clean_env: pytest.MonkeyPatch) -> None:
-    for settings in (Settings(), DaemonSettings()):
+def test_api_daemon_and_housekeeper_read_the_same_blob_variables(clean_env: pytest.MonkeyPatch) -> None:
+    for settings in (Settings(), DaemonSettings(), HousekeeperSettings()):
         assert (settings.blob_store, settings.blob_local_dir) == ("local", "/data/blobs")
-        assert (settings.blob_sweep_secs, settings.blob_orphan_grace_secs, settings.blob_sweep_batch) == (
-            3600,
-            86400,
-            1000,
-        )
     clean_env.setenv("BLOB_LOCAL_DIR", "/srv/speech/blobs")
-    for settings in (Settings(), DaemonSettings()):
+    for settings in (Settings(), DaemonSettings(), HousekeeperSettings()):
         assert settings.blob_local_dir == "/srv/speech/blobs"
-        assert settings.blob_sweep_max_secs == 300
+
+
+def test_only_the_housekeeper_reads_the_blob_sweep(clean_env: pytest.MonkeyPatch) -> None:
+    settings = HousekeeperSettings()
+    assert (settings.blob_sweep_secs, settings.blob_orphan_grace_secs, settings.blob_sweep_batch) == (3600, 86400, 1000)
+    assert settings.blob_sweep_max_secs == 300
+    for other in (Settings(), DaemonSettings()):
+        assert not hasattr(other, "blob_sweep_secs") and not hasattr(other, "blob_orphan_grace_secs")
 
 
 def test_api_blob_io_settings(clean_env: pytest.MonkeyPatch) -> None:
@@ -561,8 +578,6 @@ def test_s3_settings(clean_env: pytest.MonkeyPatch) -> None:
         ({"S3_KEY_PREFIX": "../speech/"}, "S3_KEY_PREFIX"),
         ({"S3_PART_SIZE_MB": "4"}, "S3_PART_SIZE_MB"),
         ({"BLOB_STORE": "nfs"}, "BLOB_STORE"),
-        ({"BLOB_ORPHAN_GRACE_SECS": "3599"}, "BLOB_ORPHAN_GRACE_SECS"),
-        ({"BLOB_SWEEP_MAX_SECS": "0"}, "BLOB_SWEEP_MAX_SECS"),
     ],
 )
 def test_bad_blob_settings_are_refused(clean_env: pytest.MonkeyPatch, env: dict[str, str], message: str) -> None:
@@ -570,6 +585,84 @@ def test_bad_blob_settings_are_refused(clean_env: pytest.MonkeyPatch, env: dict[
         clean_env.setenv(name, value)
     with pytest.raises(ConfigurationError, match=message):
         BlobSettings()
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("BLOB_ORPHAN_GRACE_SECS", "3599"), ("BLOB_SWEEP_MAX_SECS", "0"), ("BLOB_SWEEP_BATCH", "0")],
+)
+def test_bad_blob_sweep_settings_are_refused(clean_env: pytest.MonkeyPatch, name: str, value: str) -> None:
+    clean_env.setenv(name, value)
+    with pytest.raises(ConfigurationError, match=name):
+        BlobSweepSettings()
+
+
+# --- settings a process does not use: the daemons ignore the housekeeper's ---------------------
+
+# An invalid value of each setting the housekeeper (and partly the API) reads but no daemon
+# does: the webhook secret key, the egress rules, the webhook limits and delivery, the blob
+# sweep. (WEBHOOK_ALLOW_HTTP_LOOPBACK and WEBHOOK_DELIVERY_ENABLED are flags: every value is valid.)
+_HOUSEKEEPER_ONLY_INVALID = {
+    "SPEECH_SECRET_KEY": "too-short",
+    "EGRESS_ALLOW_CIDRS": "not-a-network",
+    "EGRESS_TENANT_DEFAULT": "everything",
+    "WEBHOOK_MAX_ENDPOINTS_PER_TENANT": "0",
+    "WEBHOOK_SENDS_PER_MINUTE": "-1",
+    "WEBHOOK_FILE_EXPIRING_HOURS": "-1",
+    "WEBHOOK_TIMEOUT_SECS": "0",
+    "WEBHOOK_RETRY_SCHEDULE": "soon",
+    "WEBHOOK_CONCURRENCY": "0",
+    "WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT": "0",
+    "WEBHOOK_POLL_SECS": "0",
+    "WEBHOOK_DISABLE_AFTER_DAYS": "0",
+    "WEBHOOK_DELIVERIES_KEEP_DAYS": "0",
+    "BLOB_SWEEP_SECS": "-1",
+    "BLOB_ORPHAN_GRACE_SECS": "60",
+    "BLOB_SWEEP_BATCH": "0",
+    "BLOB_SWEEP_MAX_SECS": "0",
+}
+
+
+# The API's own job settings, which no daemon reads either (it plans and fixes the attempts).
+_API_ONLY_INVALID = {"ROUTING_RULES": "[unclosed", "MAX_FILE_RETRIES": "-1"}
+
+
+@pytest.mark.parametrize(("name", "value"), sorted({**_HOUSEKEEPER_ONLY_INVALID, **_API_ONLY_INVALID}.items()))
+def test_a_daemon_starts_with_an_invalid_setting_it_does_not_read(
+    clean_env: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    """A daemon neither reads nor checks the webhook, egress, blob sweep and job routing
+    settings (since 0.3.0), so a value only the housekeeper or the API would refuse does not
+    stop it."""
+    from specivo_speech.cli import doctor
+    from specivo_speech.core.settings import load_daemon_settings
+
+    clean_env.setenv(name, value)
+    settings = load_daemon_settings()
+    assert settings.job_lease_secs == 90
+    assert not hasattr(settings, name.lower()), f"{name} is not a daemon setting"
+    assert isinstance(doctor._settings("media"), DaemonSettings)
+
+
+@pytest.mark.parametrize(("name", "value"), sorted(_HOUSEKEEPER_ONLY_INVALID.items()))
+def test_the_housekeeper_refuses_an_invalid_value(clean_env: pytest.MonkeyPatch, name: str, value: str) -> None:
+    clean_env.setenv(name, value)
+    with pytest.raises(ConfigurationError, match=name):
+        HousekeeperSettings()
+
+
+@pytest.mark.parametrize(("name", "value"), sorted(_API_ONLY_INVALID.items()))
+def test_the_api_still_refuses_an_invalid_job_setting(clean_env: pytest.MonkeyPatch, name: str, value: str) -> None:
+    clean_env.setenv(name, value)
+    with pytest.raises(ConfigurationError, match=name):
+        Settings()
+
+
+def test_the_daemons_hold_no_webhook_secret(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("SPEECH_SECRET_KEY", "a-valid-key-of-at-least-32-characters-0001")
+    assert not hasattr(DaemonSettings(), "speech_secret_key")
+    assert "speech_secret_key" not in DaemonSettings.model_fields
+    assert HousekeeperSettings().speech_secret_key is not None
 
 
 # --- reverse proxy -------------------------------------------------------------------------
@@ -636,3 +729,10 @@ def test_media_limits_have_safe_defaults_and_bounds(clean_env: pytest.MonkeyPatc
     clean_env.setenv("MEDIA_MAX_STREAMS", "0")
     with pytest.raises(ConfigurationError, match="MEDIA_MAX_STREAMS"):
         DaemonSettings()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "257"])
+def test_gigaam_batch_size_is_1_to_256(clean_env, value: str) -> None:
+    clean_env.setenv("GIGAAM_BATCH_SIZE", value)
+    with pytest.raises(ConfigurationError, match="GIGAAM_BATCH_SIZE"):
+        EngineSettings()

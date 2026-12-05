@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import logging
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 
 from sqlalchemy import Connection
 
 from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.v1 import paging
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, bad_request, not_found
-from specivo_speech.api.v1.render import job_event, job_resource
+from specivo_speech.api.v1.render import job_event, job_resource, transcript_ids
 from specivo_speech.api.v1.schemas.jobs import (
     JobEventList,
     JobEventQuery,
@@ -20,6 +20,7 @@ from specivo_speech.api.v1.schemas.jobs import (
     JobResource,
     JobStatus,
 )
+from specivo_speech.api.v1.services import admission, audit_trail
 from specivo_speech.api.v1.services.creates import Answer, job_location
 from specivo_speech.api.v1.services.files import remove_blobs
 from specivo_speech.blob.base import BlobStore
@@ -30,10 +31,10 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.failures import job_cancelled
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import deletions, files, job_events, jobs, transcripts
+from specivo_speech.store.repos.audit import Action
+from specivo_speech.store.repos.expiry import GoneJob
 from specivo_speech.store.repos.jobs import ScanBounds, ScannedJob
 from specivo_speech.store.rows import JobRow
-
-log = logging.getLogger("api.jobs")
 
 _OPEN = (JobStatus.QUEUED, JobStatus.RUNNING)
 
@@ -47,7 +48,8 @@ def _found(job: JobRow | None) -> JobRow:
 async def get(tenant: TenantContext, job_id: uuid.UUID) -> JobResource:
     async with abegin(tenant) as conn:
         job = _found(await conn.run_sync(jobs.get, tenant, job_id))
-    return job_resource(job)
+        expiries = await conn.run_sync(transcripts.expiries, tenant, transcript_ids([job]))
+    return job_resource(job, expiries)
 
 
 # -- list --------------------------------------------------------------------------
@@ -82,8 +84,9 @@ async def list_jobs(tenant: TenantContext, query: JobListQuery, settings: Settin
         scanned = await conn.run_sync(jobs.scan, tenant, bounds, budget)
         page = paging.select_page(scanned, limit=query.limit, read=budget, matches=_matches(query), key=lambda r: r.id)
         rows = await conn.run_sync(jobs.get_many, tenant, [r.id for r in page.rows])
+        expiries = await conn.run_sync(transcripts.expiries, tenant, transcript_ids(rows))
     cursor = paging.encode(page.next_position, filters) if page.next_position else None
-    return JobList(data=[job_resource(r) for r in rows], next_cursor=cursor)
+    return JobList(data=[job_resource(r, expiries) for r in rows], next_cursor=cursor)
 
 
 # -- cancel and retry --------------------------------------------------------------
@@ -111,7 +114,8 @@ async def cancel(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
     return Answer(status, job_resource(job), job_location(job.id))
 
 
-def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow:
+def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -> JobRow:
+    admission.lock_tenant(conn, tenant)  # tenant, then job and file: the order every submit locks in
     job = _found(jobs.get(conn, tenant, job_id, lock="update"))
     if job.status != JobStatus.FAILED:
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, f"Only a failed job can be retried; this one is {job.status}.")
@@ -119,6 +123,7 @@ def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow
     source = files.get(conn, tenant, job.input_file_id, lock="share") if job.input_file_id else None
     if source is None or source.status != "ready":
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, "The job's input file is no longer available.")
+    admission.admit(conn, tenant, settings, pools=(job.pool,), audio_ms=job.audio_ms)
     previous = {"attempts": job.attempts, "error_code": (job.error or {}).get("code")}
     retried = jobs.retry(conn, tenant, job_id)
     if retried is None:  # changed meanwhile
@@ -127,9 +132,9 @@ def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow
     return retried
 
 
-async def retry(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
+async def retry(tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -> Answer:
     async with abegin(tenant) as conn:
-        job = await conn.run_sync(_retry, tenant, job_id)
+        job = await conn.run_sync(_retry, tenant, job_id, settings)
     return Answer(200, job_resource(job), job_location(job.id))
 
 
@@ -172,6 +177,14 @@ def _delete(
         raise ApiError(409, ErrorCode.FILE_IN_USE, message) from None
     if not jobs.delete(conn, tenant, job_id):  # conditional on status: never an open job
         raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
+    gone, by_api = [GoneJob(job_id, job.webhook_endpoint_id)], deletions.Asked("api", key_id=key_id)
+    if deletion.receipt_id is None:  # no outputs went with it: the job's own receipt
+        deletion = replace(deletion, receipt_id=deletions.record_jobs(conn, tenant, gone, by_api))
+    else:
+        deletions.announce_jobs(conn, tenant, gone, by_api, deletion.receipt_id)
+    audit_trail.record(
+        conn, Action.JOB_DELETED, tenant, ("job", job_id), receipt_id=deletion.receipt_id, files=len(deletion.file_ids)
+    )
     return keys, deletion
 
 
@@ -179,15 +192,10 @@ async def delete(
     tenant: TenantContext, job_id: uuid.UUID, store: BlobStore, key_id: uuid.UUID | None = None
 ) -> uuid.UUID | None:
     """The job, its events, its transcript and its output files go; the input file stays
-    (a resource of its own). The receipt of the outputs' deletion, when there were any."""
+    (a resource of its own). The receipt: of the outputs' deletion, or else of the job's."""
     async with abegin(tenant) as conn:
         keys, deletion = await conn.run_sync(_delete, tenant, job_id, key_id)
-    blobs = store.for_tenant(tenant)
-    for key in keys:
-        try:
-            await blob_io(blobs.delete, key)
-        except Exception as exc:
-            log.warning("Could not remove a transcript of job %s: %s", job_id, str(exc).strip()[:200])
+    await blob_io(store.for_tenant(tenant).remove, keys)
     await remove_blobs(tenant, store, deletion)
     return deletion.receipt_id
 

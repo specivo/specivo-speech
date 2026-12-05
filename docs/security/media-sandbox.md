@@ -83,8 +83,9 @@ new directory that no call was granted, probed and checked again, and uploaded. 
 behind cannot change the output after it was checked.
 
 A conversion job's outputs (added in 0.2.0) are also decoded once from start to end before
-they count: one more ffmpeg run through the same runner, with the audio decoders and plain
-containers only, read access to that one copy, `-xerror`, and the decoded duration read from
+they count: one more ffmpeg run through the same runner, with only the demuxer of the output's
+container and the decoder of its codec (since 0.3.0; before, every whitelisted audio decoder and
+container), read access to that one copy, `-xerror`, and the decoded duration read from
 `-progress` on standard output (no file written). An output that does not decode, whose header
 claims more than it holds, or that does not hold what the request asked for fails the job with
 `media_check_failed` ([Conversions](../integrators/conversions.md#verification)).
@@ -104,11 +105,14 @@ output from raw PCM. That encode allows only the raw `s16le` and `s32le` demuxer
 matching PCM decoders, and the file protocol: whatever the client's file holds never reaches
 it. The PCM files are adopted without following links (`O_NOFOLLOW`, a regular file with one
 link, within the size cap) before the worker reads or writes them. The output is then decoded
-once more to PCM (`-xerror`) and measured: silence, beep and length
+once more to PCM (`-xerror`, under the same narrow list as a conversion's check: the output's
+own demuxer and decoder) and measured: silence, beep and length
 ([Edits](../integrators/edits.md#verification)). The decoded PCM of one edit is capped by
 `MEDIA_MAX_OUTPUT_BYTES` (a source whose decoded audio would be larger fails with
 `media_limit_exceeded`), and the scratch room for it, the output and its checked copy is
-checked before the first run.
+checked before the first run. The room checks of every media step are one check
+(`media/room.py`), not a reservation: a media daemon runs one job at a time on a scratch volume
+of its own.
 
 The processes that start tools are non-dumpable: a process of the same user cannot read their
 memory or environment through `/proc` or attach to them.
@@ -177,10 +181,45 @@ Landlock does not block UDP, Unix sockets with a path, or netlink. Do not mount 
 Docker socket, the PostgreSQL socket directory) into the media or realtime containers, and keep
 the media worker on a network with the database only (and the S3 endpoint when you use S3).
 
-## What is not built yet
+## Per run on Linux: the seccomp filter
 
-A seccomp filter for the media tools (no new sockets, no new processes) and a check of the
-sandbox by a `doctor` command are not part of this release.
+Added in 0.3.0. After Landlock, the launcher installs a seccomp filter of its own (a short
+classic BPF program, no library) with `no_new_privs`, then runs the tool. Landlock does not cover
+UDP, Unix sockets with a path or netlink; the filter closes them, and every way to a new process:
+
+- `socket` and `socketpair`: `EACCES`. A tool opens no socket of any family.
+- `clone3` and `io_uring_*`: `ENOSYS` (glibc then uses `clone`, which the filter can check).
+- `clone`: only a thread (`CLONE_THREAD` and nothing beyond a thread's flags); a process,
+  `vfork` or new namespace is `EPERM`. ffmpeg's decoder threads work.
+- `fork`, `vfork`; `ptrace`, `process_vm_readv`/`writev`, `kcmp`, `pidfd_*`, `tkill`;
+  `setpriority`, `sched_set*`, `ioprio_set`, `migrate_pages`, `move_pages`; `unshare`, `setns`,
+  `mount` and the new mount API, `chroot`, `pivot_root`; `bpf`, `perf_event_open`,
+  `userfaultfd`, the keyring calls, module and `kexec` calls, `open_by_handle_at`;
+  `memfd_create`, `memfd_secret`: `EPERM`.
+- `kill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` only to the tool itself;
+  `prlimit64` only on itself; `personality` only to read it; `fcntl` not with `F_SETOWN`,
+  `F_SETSIG` or `F_SETOWN_EX` (a signal to another process when a pipe becomes ready): else
+  `EPERM`.
+- Another architecture's calls (32-bit compat, x32) kill the process.
+- Everything else is allowed (`execve` of the tool itself included: it comes after the filter).
+
+Filters exist for x86_64 and aarch64. With `MEDIA_SANDBOX=required`, a machine of another
+architecture, or a filter the kernel refuses (a container profile that blocks `seccomp(2)`),
+stops the run before the tool starts; a process that runs tools checks this at start with the
+launcher's self-test (`python -I -S media/launcher.py --self-test`: a Unix and a UDP socket,
+`clone3`, `fork` and a queued signal to its parent must all be refused) and refuses to start.
+`best_effort` warns and goes on without it.
+
+`make sandbox-test` runs the sandbox tests inside the `api` image (Docker's default seccomp
+profile; `SECCOMP=unconfined` without it), as CI does: UDP, Unix and netlink sockets fail, `fork`
+and `posix_spawn` fail, and ffmpeg decodes with `-threads 2`.
+
+## Checking a deployment
+
+`specivo-speech doctor --process media` (in the media worker's container) reports the sandbox
+mode, the kernel's Landlock ABI, the filter's self-test, the ffmpeg version, the network the
+process can reach, mounted sockets and the container's own hardening. See
+[The doctor command](../operators/doctor.md).
 
 ## What's next
 

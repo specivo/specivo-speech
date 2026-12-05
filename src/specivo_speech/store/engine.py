@@ -27,6 +27,7 @@ from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
+from specivo_speech.core import settings as core_settings
 from specivo_speech.core.settings import DatabaseSettings, load_database_settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.scope import transaction_tenant
@@ -111,9 +112,11 @@ def sync_engine() -> Engine:
 
 
 def async_engine() -> AsyncEngine:
+    """The configured async engine, else one with the API's pool (``API_DB_POOL_*``); the
+    realtime worker configures its own (``REALTIME_DB_POOL_*``)."""
     global _async
     if _async is None:
-        _async = make_async_engine(pool_size=10, max_overflow=20, pool_timeout=10)
+        _async = make_async_engine(**core_settings.get_settings().api_pool_options())
     return _async
 
 

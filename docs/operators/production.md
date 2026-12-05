@@ -8,8 +8,8 @@ explains it. The reasons behind the rules are on [Security model](../security/in
 No images are published. Build them from a release tag, never from a branch:
 
 ```sh
-git checkout v0.2.0
-docker build --target cpu -t specivo/specivo-speech:0.2.0-cpu .
+git checkout v0.3.0
+docker build --target cpu -t specivo/specivo-speech:0.3.0-cpu .
 ```
 
 - **Check the release.** Each GitHub release carries signed CycloneDX SBOMs with build
@@ -23,7 +23,7 @@ docker build --target cpu -t specivo/specivo-speech:0.2.0-cpu .
 
     ```sh
     trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
-      --exit-code 1 specivo/specivo-speech:0.2.0-cpu
+      --exit-code 1 specivo/specivo-speech:0.3.0-cpu
     ```
 
     `make trivy-image TARGET=api` (or `cpu`, or `cuda`) builds one target with its default
@@ -38,6 +38,12 @@ docker build --target cpu -t specivo/specivo-speech:0.2.0-cpu .
   development password.
 - Never put `HF_TOKEN` in a `.env` file the services share. Only `models install` of a gated model
   needs it: `docker compose run --rm -e HF_TOKEN models install ...`.
+- Set `SPEECH_SECRET_KEY` (`openssl rand -base64 48`) on the API and the housekeeper, as a secret
+  like `POSTGRES_PASSWORD`. Keep a copy: without it the stored webhook secrets cannot be opened,
+  and every endpoint's secret has to be rotated. Rotate it with `SPEECH_PREVIOUS_SECRET_KEYS`.
+- Decide the retention periods (`RETENTION_*`) before clients store data: the defaults delete
+  uploads 24 hours after their last job and transcripts after 30 days
+  ([Retention and deletion](retention.md)).
 - Settings: [Settings](settings.md).
 
 ## Database
@@ -56,7 +62,8 @@ docker build --target cpu -t specivo/specivo-speech:0.2.0-cpu .
 - **Behind PgBouncer in transaction mode**, set `QUEUE_LISTEN=false` on the daemons.
 - The services connect with a 10 s connect timeout and TCP keepalives. They set no statement
   timeout.
-- Back up the database and the blob store together: the rows point at the blobs.
+- Back up the database and the blob store together: the rows point at the blobs. With
+  [`SPEECH_DATA_DIR`](data-directory.md) the blobs are one folder on the host.
 
 ## Network and TLS
 
@@ -82,13 +89,22 @@ sandbox. Keep its container as locked down as the compose examples have it:
   model daemons with `WORKER_POOLS=inference`, so ffmpeg never runs next to the models.
 - **Container:** non-root, a read-only root file system, `cap_drop: ALL`,
   `no-new-privileges`, a low `pids_limit` (64), a memory limit with no extra swap.
-- **Scratch:** a disk-backed volume for `SCRATCH_DIR`, not tmpfs; a small private `/tmp`.
+- **Scratch:** a disk-backed volume for `SCRATCH_DIR`, not tmpfs, with room for
+  `MEDIA_MAX_OUTPUT_BYTES` (an edit's decoded audio sits there); a small private `/tmp`.
 - **Network:** one that holds only the database, or its pooler, and the S3 endpoint when you use
   S3. Landlock does not block UDP, Unix sockets with a path, or netlink, so nothing else may be
   reachable from there.
 - **No sockets:** never mount the Docker socket, the PostgreSQL socket directory or any other
   socket into the media or realtime containers.
 - See [The media sandbox](../security/media-sandbox.md).
+- Each process connects as its own database role with data rights only, and the services run
+  with `MIGRATE_ON_START=false` ([Database roles](../security/database-roles.md)).
+- Run `specivo-speech doctor --process <name> --strict` in every container after a deployment
+  or an upgrade ([The doctor command](doctor.md)); the audit log records operator and API
+  changes ([The audit log](../security/audit-log.md)).
+
+The [Hardening checklist](hardening.md) maps every item of this section, and the container and
+network items, to the `doctor` check that verifies it.
 
 ## Operator-only directories
 
@@ -127,6 +143,9 @@ bits or owners a network mount fakes; keep those in order yourself. See
 - Use S3-compatible storage once daemons run on more than one host.
 - Keep `BLOB_ORPHAN_GRACE_SECS` above your longest upload plus clock skew. See
   [Blob storage](blob-storage.md).
+- Use an unversioned S3 bucket, or a lifecycle rule that expires noncurrent versions; expire
+  backups on a schedule that matches the retention periods. A deletion cannot reach either
+  ([Retention and deletion](retention.md#what-a-deletion-cannot-reach)).
 
 ## Keys
 
@@ -141,14 +160,21 @@ bits or owners a network mount fakes; keep those in order yourself. See
   jobs back instead of killing them.
 - Give each HTTP service its own health check: `GET /healthz` on the API,
   `GET /readyz` on the realtime worker (every pinned model warm). The images declare none.
-- Keep at least one daemon running at all times: lease recovery and the blob sweep run in the
-  daemons.
+- Keep at least one daemon running at all times: lease recovery runs in the daemons.
+- With a read-only root file system, give every container a small writable `/tmp`: the images
+  point matplotlib's cache there (`MPLCONFIGDIR=/tmp/matplotlib`), as the compose examples do.
+- Run a housekeeper (`specivo-speech housekeeper`): webhook delivery, expiry, tenant purges and
+  the blob sweep run only there. Give only it a way out to webhook receivers (outbound `443`);
+  keep the daemons on internal networks ([Outbound requests](../security/egress.md)). A stop
+  grace period of 30 s is enough for it.
 
 ## Watch
 
 - `GET /readyz` for load balancers; `GET /v1/admin/status` with the operator's key for the queue
   per pool and the live workers. `expired_leases` that stays above zero means no daemon is
   running the lease sweep; a worker with an older `version` than the API means a mixed release.
+  Alert on a housekeeper whose `state` is `error` (a retention run had a failure) or that is
+  missing from the list: without it nothing expires and no webhook is delivered.
 - The logs carry ids, sizes, timings and error codes, never audio, text or file names. Ask
   clients for the `request_id` of a failed answer.
 - `No free database connection (request <id>)` (a WARNING of the API or the realtime worker)

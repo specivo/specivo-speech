@@ -3,19 +3,28 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from typing import Any
 
-from sqlalchemy import Connection, insert, or_, select, update
+from sqlalchemy import Connection, and_, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from specivo_speech.core import keys as keygen
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none
-from specivo_speech.store.rows import KeyListing, KeyRow
+from specivo_speech.store.rows import KeyAuth, KeyListing, KeyRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import api_keys, tenants
 from specivo_speech.store.types import utc_after, utcnow
+
+# ``last_used_at`` changes at most this often per key.
+LAST_USED_EVERY_SECS = 60
+
+# ``KeyRow.used_recently``: the opposite of ``touch_last_used``'s condition at lookup time
+# (the write runs a moment later and checks again).
+_USED_RECENTLY = and_(
+    api_keys.c.last_used_at.is_not(None), api_keys.c.last_used_at >= utc_after(-LAST_USED_EVERY_SECS)
+).label("used_recently")
 
 _KEY_COLUMNS = (
     api_keys.c.id,
@@ -30,14 +39,12 @@ _KEY_COLUMNS = (
     api_keys.c.created_at,
     api_keys.c.last_used_at,
     api_keys.c.revoked_at,
+    _USED_RECENTLY,
 )
 
 # A new key whose 8-character prefix is taken is made again; after this many tries
 # something is wrong with the random source.
 _PREFIX_ATTEMPTS = 5
-
-# ``last_used_at`` changes at most this often per key.
-LAST_USED_EVERY_SECS = 60
 
 
 class PrefixCollision(RuntimeError):
@@ -51,9 +58,11 @@ def create(
     *,
     name: str,
     scopes: list[str],
-    expires_at: datetime | None = None,
+    expires_in_secs: float | None = None,
 ) -> tuple[KeyRow, str]:
-    """Store a new key. Returns the row and the plain key (shown once, never stored)."""
+    """Store a new key; ``expires_in_secs``: it stops working that long from now, on the
+    database's clock (the one authentication compares with). Returns the row and the
+    plain key (shown once, never stored)."""
     for _ in range(_PREFIX_ATTEMPTS):
         key = keygen.generate_key()
         stmt = (
@@ -65,7 +74,7 @@ def create(
                 prefix=keygen.key_prefix(key),
                 key_hash=keygen.hash_key(key),
                 scopes=sorted(set(scopes)),
-                expires_at=expires_at,
+                expires_at=None if expires_in_secs is None else utc_after(expires_in_secs),
             )
             .returning(*_KEY_COLUMNS)
         )
@@ -104,13 +113,14 @@ def touch_last_used(conn: Connection, tenant: TenantContext, key_id: uuid.UUID) 
 
 
 @cross_tenant
-def find_by_hash(conn: Connection, key_hash: str) -> KeyRow | None:
-    """The usable key with this hash: not revoked, not expired, of an active tenant.
+def find_by_hash(conn: Connection, key_hash: str) -> KeyAuth | None:
+    """The usable key with this hash: not revoked, not expired, of an active tenant, with
+    its tenant's quotas.
 
     Authentication: the one lookup that runs before the tenant is known.
     """
     stmt = (
-        select(*_KEY_COLUMNS)
+        select(*_KEY_COLUMNS, tenants.c.quotas.label("tenant_quotas"))
         .join(tenants, tenants.c.id == api_keys.c.tenant_id)
         .where(
             api_keys.c.key_hash == key_hash,
@@ -119,7 +129,7 @@ def find_by_hash(conn: Connection, key_hash: str) -> KeyRow | None:
             tenants.c.status == "active",
         )
     )
-    return one_or_none(conn, stmt, KeyRow)
+    return one_or_none(conn, stmt, KeyAuth)
 
 
 @cross_tenant
@@ -131,6 +141,17 @@ def owner_of_prefix(conn: Connection, prefix: str) -> str | None:
         .where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None))
     )
     return conn.execute(stmt).scalar_one_or_none()
+
+
+@cross_tenant
+def set_rate_limits(conn: Connection, prefix: str, rate_limits: dict[str, Any] | None) -> bool:
+    """Set the rate limits of the active key with this prefix (None or empty: none)."""
+    stmt = (
+        update(api_keys)
+        .where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None))
+        .values(rate_limits=rate_limits or None)
+    )
+    return changed(conn.execute(stmt))
 
 
 @cross_tenant
@@ -154,6 +175,7 @@ def list_all(conn: Connection, tenant_name: str | None = None) -> list[KeyListin
             api_keys.c.last_used_at,
             api_keys.c.revoked_at,
             api_keys.c.expires_at,
+            and_(api_keys.c.expires_at.is_not(None), api_keys.c.expires_at <= utcnow()).label("expired"),
         )
         .join(tenants, tenants.c.id == api_keys.c.tenant_id)
         .where(tenants.c.status != "deleted")

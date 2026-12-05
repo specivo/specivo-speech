@@ -35,13 +35,15 @@ import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from functools import partial
+
+from sqlalchemy import Connection
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import deletions, purges, tenants
+from specivo_speech.store.repos import audit, clock, deletions, purges, tenants
 
 log = logging.getLogger("housekeeper.purge")
 
@@ -61,6 +63,18 @@ class PurgeResult:
     counts: dict[str, int] = field(default_factory=dict)
 
 
+def _audit(conn: Connection, tenant_id: uuid.UUID, receipt_id: uuid.UUID, result: PurgeResult) -> None:
+    entry = audit.AuditEntry(
+        audit.Action.TENANT_PURGED,
+        "system",
+        tenant_id=tenant_id,
+        target_kind="tenant",
+        target_id=str(tenant_id),
+        details={"receipt_id": receipt_id, "counts": result.counts, "blobs": result.blobs},
+    )
+    audit.record(conn, entry)
+
+
 def purge_tenant(store: BlobStore, tenant_id: uuid.UUID) -> PurgeResult:
     """Purge one tenant marked ``deleting``; ``done`` False while its jobs still run."""
     tenant = TenantContext(tenant_id)
@@ -78,8 +92,9 @@ def purge_tenant(store: BlobStore, tenant_id: uuid.UUID) -> PurgeResult:
         if not tenants.lock_deleting(conn, tenant_id):
             return result
         result.counts = purges.delete_data(conn, tenant)
-        deletions.record_purge(conn, tenant, result.counts, result.blobs)
+        receipt_id = deletions.record_purge(conn, tenant, result.counts, result.blobs)
         tenants.mark_deleted(conn, tenant_id)
+        _audit(conn, tenant_id, receipt_id, result)
     late = blobs.delete_all()  # anything stored while the rows went
     if late:
         log.info("Purge of tenant %s: %d more blobs removed after the rows", tenant_id, late)
@@ -92,10 +107,10 @@ def purge_leftovers(store: BlobStore, purged: tenants.Purged) -> PurgeResult:
     """Delete what a request in flight wrote after the tenant was purged (nothing when
     nothing is left); settle the tenant once a check ran ``LEFTOVER_SECS`` after it."""
     tenant_id = purged.id
-    checked_at = datetime.now(UTC)
     tenant = TenantContext(tenant_id)
     result = PurgeResult(tenant_id, leftover=True)
     with begin(tenant) as conn:
+        checked_at = clock.now(conn)  # the clock ``purged_at`` was set by
         left = purges.has_data(conn, tenant)
     blobs = store.for_tenant(tenant)
     result.blobs = blobs.delete_all()
@@ -105,7 +120,8 @@ def purge_leftovers(store: BlobStore, purged: tenants.Purged) -> PurgeResult:
                 return result
             purges.stop_jobs(conn, tenant)  # the tenant is not active: none runs
             result.counts = purges.delete_data(conn, tenant)
-            deletions.record_purge(conn, tenant, result.counts, result.blobs)
+            receipt_id = deletions.record_purge(conn, tenant, result.counts, result.blobs)
+            _audit(conn, tenant_id, receipt_id, result)
         result.blobs += blobs.delete_all()
         log.warning("Purged tenant %s again: rows written after its purge %s", tenant_id, result.counts)
     result.done = bool(left or result.blobs)

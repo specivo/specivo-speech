@@ -31,6 +31,7 @@ def _ignore_dotenv() -> None:
     for cls in (
         _settings_module.DatabaseSettings,
         _settings_module.BlobSettings,
+        _settings_module.BlobSweepSettings,
         _settings_module.ProxySettings,
         _settings_module.JobSettings,
         _settings_module.Settings,
@@ -189,6 +190,15 @@ def _stored_transcripts_are_valid(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _fresh_rate_limits() -> None:
+    """The in-process token buckets and the failed-key throttle start empty for every test."""
+    from specivo_speech.api import rate_limit, throttle_audit
+
+    rate_limit.clear()
+    throttle_audit.THROTTLE_AUDIT.clear()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_readiness() -> None:
     """``/readyz`` (API and realtime) reuses its result for two seconds: every test probes afresh."""
     from specivo_speech.api.v1.services.status import READY
@@ -201,7 +211,10 @@ def _fresh_readiness() -> None:
 @pytest.fixture(scope="session")
 def store_engines() -> Iterator[Engine]:
     """Guarded engines for the store (async without a pool: each test has its own loop)."""
+    from tests import role_guard
+
     store_engine.add_engine_hook(guard.install)
+    store_engine.add_engine_hook(role_guard.install)
     sync = store_engine.make_sync_engine(database_settings(), pool_size=2, max_overflow=4)
     async_ = store_engine.make_async_engine(database_settings(), poolclass=NullPool)
     store_engine.configure(sync=sync, async_=async_)
@@ -210,8 +223,12 @@ def store_engines() -> Iterator[Engine]:
     sync.dispose()
 
 
+# Rows the migrations write and the tests keep: the audit log's one settings row.
+_KEPT_TABLES = {"audit_settings"}
+
+
 def truncate_all(eng: Engine) -> None:
-    names = ", ".join(t.name for t in reversed(metadata.sorted_tables))
+    names = ", ".join(t.name for t in reversed(metadata.sorted_tables) if t.name not in _KEPT_TABLES)
     with guard.unguarded(), eng.begin() as conn:
         conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
 

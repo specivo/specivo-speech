@@ -33,14 +33,15 @@ sequenceDiagram
     I->>DB: claim, lease starts
     I->>B: materialise the recognition audio
     loop each planned stage
-        I->>I: run the stage (vad, recognition, alignment, diarization)
+        I->>I: run the stage (vad, language_id, recognition, alignment, diarization)
         I->>B: write the stage checkpoint
         I->>DB: record the stage, progress
     end
     I->>B: store the transcript (zstd JSON)
     I->>DB: transcript row, job succeeded, outbox job.succeeded
     I->>B: delete the checkpoints
-    loop until a final status
+    Note over C,I: the housekeeper sends job.succeeded to the tenant's webhooks
+    loop until a final status, or the webhook arrives
         C->>A: GET /v1/jobs/{id}
         A-->>C: status, stage, progress
     end
@@ -83,7 +84,8 @@ with `handover_limit`.
 
 **4. The inference pool runs the stages.** An inference worker claims the job, materialises
 the FLAC (a scratch copy when the store is S3) and runs the planned stages in order: voice
-activity, recognition, alignment, diarization. After each stage it writes a checkpoint blob and
+activity, language identification (when the language is not given), recognition, alignment,
+diarization. After each stage it writes a checkpoint blob and
 records the stage on the job. A later attempt of the same job restores finished stages from
 their checkpoints instead of running them again. See [The stage pipeline](pipeline.md).
 
@@ -91,12 +93,14 @@ their checkpoints instead of running them again. See [The stage pipeline](pipeli
 [transcript document](../integrators/transcript-format.md), stores it as zstd-compressed
 canonical JSON at `t/<tenant>/transcripts/<id>.json.zst`, and in one transaction inserts the
 transcript row, marks the job `succeeded`, adds the `succeeded` event and writes the
-`job.succeeded` outbox event. The checkpoints are deleted. When the job's request asked for
-`retention.source=delete_on_success`, the source file and its recognition copy are deleted
-after the job succeeded.
+`job.succeeded` outbox event. The transcript and the job record get their expiry from the
+periods stored on the job at submit. The checkpoints are deleted. When the job's request asked
+for `retention.source=delete_on_success`, the source file and its recognition copy are deleted
+after the job succeeded, with a receipt of cause `retention`.
 
 **6. Reading the result.** The client follows the job at its `Location` until it reaches a
-final status, then reads `GET /v1/jobs/{id}/transcript` (or `GET /v1/transcripts/{id}`). The
+final status, or waits for its [webhook](../integrators/webhooks.md), then reads
+`GET /v1/jobs/{id}/transcript` (or `GET /v1/transcripts/{id}`). The
 full JSON is streamed as stored; views (a time range, without words) and the VTT, SRT and text
 exports are rendered on request in a bounded thread pool and cached. See
 [Following a job](../integrators/polling.md).
@@ -164,6 +168,35 @@ decodes to raw PCM and encodes from it; the ranges are applied in Python on the 
 transaction and their blobs removed right after it commits, as every deletion does: a blob that
 cannot be removed belongs to no live file, and the blob sweep removes it. A failed commit
 therefore never leaves a live file without its content.
+
+## After the job: webhooks and expiry
+
+*Added in 0.2.0.* What happens after a job ends is the housekeeper's work, never a worker's. The
+outbox event the job wrote in its last transaction becomes one delivery per subscribed endpoint,
+and the data the job left behind is deleted when its time comes.
+
+```mermaid
+sequenceDiagram
+    participant DB as PostgreSQL
+    participant H as Housekeeper
+    participant W as Tenant's receiver
+    participant B as Blob store
+
+    H->>DB: fan out outbox events: one delivery per subscribed endpoint
+    H->>W: signed POST {type, data.job} (egress checked)
+    W-->>H: 2xx, or a failure: retried on the schedule
+    H->>DB: record the attempt
+    Note over H,DB: every HOUSEKEEPER_SWEEP_SECS
+    H->>DB: expired files, transcripts, job records: tombstone or delete, write a receipt (cause expiry)
+    H->>B: remove their blobs
+```
+
+- **Webhooks:** at least once, signed, retried for about 21 hours; see
+  [The queue](queue.md#webhook-delivery) and [Webhooks](../integrators/webhooks.md).
+- **Expiry:** the upload goes a set time after its last job, outputs and the transcript a set
+  time after they were made (the transcript leaves a tombstone that answers `410`), and the job
+  record once its own period has passed and its transcript is gone. See
+  [Retention and deletion](../operators/retention.md).
 
 ## When something goes wrong
 

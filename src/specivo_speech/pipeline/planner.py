@@ -38,7 +38,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from specivo_speech.core.settings import ConfigurationError, RoutingRule
+from specivo_speech.core.routing_rules import RoutingRule
+from specivo_speech.core.settings import ConfigurationError
 from specivo_speech.registry.catalogue import TIERS, ModelEntry, primary
 
 PLAN_VERSION = 1

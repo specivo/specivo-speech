@@ -32,19 +32,21 @@ Outcomes:
 from __future__ import annotations
 
 import logging
-import shutil
 import uuid
 from pathlib import Path
 
+from sqlalchemy import Connection
+
 from specivo_speech.blob.base import BlobStore, TenantBlobs
-from specivo_speech.core import pools
-from specivo_speech.core.errors import MediaRefused, ScratchFull, SourceMissing
+from specivo_speech.core import metrics, pools, quotas
+from specivo_speech.core.errors import MediaRefused, SourceMissing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import Prepared, prepare_recognition
 from specivo_speech.media.presets import RECOGNITION
+from specivo_speech.media.room import require_room
 from specivo_speech.store.engine import begin, commit_outcome_unknown
-from specivo_speech.store.repos import files, job_events
+from specivo_speech.store.repos import consumption, files, job_events, jobs, tenants
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.workers.media_steps import StoredOutput, copy_in, run_tools, store_output
 from specivo_speech.workers.steps import HandedOver, hand_over, input_file, job_scratch, remove_quietly, set_stage
@@ -56,36 +58,51 @@ log = logging.getLogger("daemon.media")
 
 PREPARING = "preparing"
 
-# Room the scratch directory keeps free besides the input and the output.
-_SCRATCH_SLACK_BYTES = 64 * 1024 * 1024
-
 
 def _room_needed(size: int, policy: MediaPolicy) -> int:
-    """The input, the largest recognition audio its size can hold, and some slack."""
+    """The input and the largest recognition audio its size can hold."""
     longest = min(policy.max_duration_secs, size / (policy.min_bitrate_kbps * 125))
-    return size + RECOGNITION.max_output_bytes(longest + 1) + _SCRATCH_SLACK_BYTES
-
-
-def _check_room(work: Path, size: int, policy: MediaPolicy) -> None:
-    free = shutil.disk_usage(work).free
-    if free < _room_needed(size, policy):
-        raise ScratchFull(f"scratch has {free} bytes free, the file needs {_room_needed(size, policy)}")
+    return size + RECOGNITION.max_output_bytes(longest + 1)
 
 
 def _store(blobs: TenantBlobs, prepared: Prepared) -> StoredOutput:
     return store_output(blobs, prepared.path)
 
 
-def _record(job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: StoredOutput) -> tuple[HandedOver, bool]:
+def _over_audio_quota(conn: Connection, tenant: TenantContext, policy: MediaPolicy) -> bool:
+    """With the job's probed audio recorded: the tenant's batch audio of the UTC day or
+    month (usage plus every open job) is past its quota. The submit counted an estimate
+    from the size; a low bit rate holds more than it, so the real length is checked here.
+    The tenant's row is locked by the caller."""
+    own = tenants.get_own(conn, tenant, lock=True)
+    held = own.quotas if own else None
+    open_ms: int | None = None
+    for name, period in ((quotas.AUDIO_HOURS_PER_DAY, "day"), (quotas.AUDIO_HOURS_PER_MONTH, "month")):
+        hours = quotas.limit(held, name, policy)
+        if not hours:
+            continue
+        if open_ms is None:
+            open_ms = consumption.open_jobs(conn, tenant).open_audio_ms
+        if consumption.used_audio_ms(conn, tenant, period, recognize=False) + open_ms > hours * 3_600_000:
+            return True
+    return False
+
+
+def _record(
+    job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: StoredOutput, policy: MediaPolicy
+) -> tuple[HandedOver, bool]:
     """One transaction: the probe on the input, the derived file, the event, and the
     hand-over to the inference pool; the outcome, and whether an existing copy was used.
     The input is locked (``FOR UPDATE``: against a delete, and against another job of
     the same file recording at the same time, which waits here and then sees this
     copy) and must still be ``ready``. When another job stored the file's recognition
     audio meanwhile, that copy is used and ``stored`` is not recorded (the caller
-    removes it). Rolled back when the job is no longer ours."""
+    removes it). Rolled back when the job is no longer ours, or when the probed audio
+    takes the tenant past its audio quota (``MediaRefused("quota_exceeded")``). The
+    tenant's row is locked first (tenant, then file: the order of every submit)."""
     tenant = TenantContext(job.tenant_id)
     with begin(tenant) as conn:
+        tenants.get_own(conn, tenant, lock=True)
         source = files.get(conn, tenant, job.input_file_id, lock="update") if job.input_file_id else None
         if source is None or source.status != "ready":
             raise SourceMissing("the job's input file was deleted while it was prepared")
@@ -106,6 +123,10 @@ def _record(job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: Store
                 ),
             )
         copy_id = stored.file_id if existing is None else existing.id
+        if prepared.output.duration_ms is not None:  # the quotas count it from now on
+            jobs.set_audio_ms(conn, tenant, job.id, worker_id=worker_id, audio_ms=prepared.output.duration_ms)
+            if _over_audio_quota(conn, tenant, policy):
+                raise MediaRefused("quota_exceeded")
         job_events.add(
             conn,
             tenant,
@@ -145,13 +166,13 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     stop.check()
     set_stage(tenant, job, worker_id, PREPARING, {"file_id": str(source.id)})
     with job_scratch(store.scratch_dir, job.id) as work:
-        _check_room(work, source.bytes or 0, policy)
+        require_room(work, _room_needed(source.bytes or 0, policy), "the file")
         _copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
         prepared = _prepare(job, source, work, policy, stop)
         stop.check()
         stored = _store(blobs, prepared)
         try:
-            outcome, reused = _record(job, worker_id, prepared, stored)
+            outcome, reused = _record(job, worker_id, prepared, stored, policy)
         except BaseException as exc:
             if not commit_outcome_unknown(exc):
                 remove_quietly(blobs, stored.key)
@@ -159,4 +180,6 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
         if reused:
             remove_quietly(blobs, stored.key)  # another job's copy holds the same audio
     log.info("Job %s prepared (%s ms of audio)", job.id, prepared.output.duration_ms)
+    if prepared.output.duration_ms:
+        metrics.MEDIA_SECONDS.labels("prepare", metrics.tenant(job.tenant_id)).inc(prepared.output.duration_ms / 1000)
     raise outcome

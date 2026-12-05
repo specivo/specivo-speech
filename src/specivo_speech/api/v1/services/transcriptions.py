@@ -38,7 +38,7 @@ from specivo_speech.api.v1.schemas.transcriptions import (
     TranscriptionOptions,
     TranscriptionRequest,
 )
-from specivo_speech.api.v1.services import capabilities, forms
+from specivo_speech.api.v1.services import admission, capabilities, forms, webhooks
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.api.v1.services.creates import (
@@ -177,15 +177,20 @@ class _Submit:
 
     def __call__(self, conn: Connection, tenant: TenantContext, file: FileRow) -> JobRow:
         """``file``: the input's row as the caller read it (locked, or just created)."""
+        file_id = file.id
+        # The media pool prepares the recognition audio first, unless it exists (a copy
+        # made for an earlier job, or the file is recognition audio itself).
+        copy = files.recognition_copy(conn, tenant, file_id) if file.role != "recognition" else file
+        prepared = copy is not None
+        audio_ms = admission.estimated_audio_ms(copy or file, self.settings)
+        route = (pools.INFERENCE,) if prepared else (pools.MEDIA, pools.INFERENCE)
+        webhooks.check_job_endpoint(conn, tenant, self.options.webhook_endpoint_id)
+        admission.admit(conn, tenant, self.settings, pools=route, audio_ms=audio_ms)
         _own, job_plan = _plan_now(conn, tenant, self.options, self.settings)
         retention = self.options.retention
         expiry = new_job_expiry(
             retention_service.periods(conn, tenant, self.settings), retention.transcript_days if retention else None
         )
-        file_id = file.id
-        # The media pool prepares the recognition audio first, unless it exists (a copy
-        # made for an earlier job, or the file is recognition audio itself).
-        prepared = file.role == "recognition" or files.recognition_copy(conn, tenant, file_id) is not None
         job = jobs.create(
             conn,
             tenant,
@@ -201,7 +206,9 @@ class _Submit:
                 primary_model_id=job_plan.model_id,
                 max_attempts=self.settings.max_file_retries + 1,
                 client_ref=self.options.client_ref,
+                webhook_endpoint_id=self.options.webhook_endpoint_id,
                 metadata=self.options.metadata,
+                audio_ms=audio_ms,
             ),
         )
         job_events.add(conn, tenant, job.id, "created", {"input_file_id": str(file_id)})
@@ -218,6 +225,7 @@ def _answer(job: JobRow) -> Answer:
 
 def _for_file(conn: Connection, tenant: TenantContext, body: TranscriptionRequest, submit: _Submit) -> JobRow:
     # FOR SHARE: a delete of the file waits until the job is in (and then refuses).
+    admission.lock_tenant(conn, tenant)  # tenant, then file: the order every submit locks in
     file = readable(files.get(conn, tenant, body.file_id, lock="share"))
     return submit(conn, tenant, file)
 
@@ -271,11 +279,15 @@ class _Multipart:
         return self._hash(filename, options, size, sha256)
 
     async def create(self) -> Answer:
-        filename, options = await self._fields()
         settings = self.idem.settings
-        # Refuse what cannot run before the upload is stored.
+        # The queue and the storage quota, before the body is read; the request's own
+        # options before the upload is stored.
+        async with abegin(self.tenant) as conn:
+            await conn.run_sync(_room_for_one_more, self.tenant, settings)
+        filename, options = await self._fields()
         async with abegin(self.tenant) as conn:
             await conn.run_sync(_plan_now, self.tenant, options, settings)
+            await conn.run_sync(webhooks.check_job_endpoint, self.tenant, options.webhook_endpoint_id)
         stored = await store_upload(self.blobs, (await self.reader.read()).file, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
         submit = _Submit(self.key_id, options, settings, self.idem, request_hash)
@@ -289,9 +301,17 @@ class _Multipart:
         return _answer(job)
 
 
+def _room_for_one_more(conn: Connection, tenant: TenantContext, settings: Settings) -> None:
+    """Before an upload is received: the queue takes a job, and the tenant has room for a
+    byte more (the job is admitted again with its size once stored)."""
+    admission.admit(conn, tenant, settings, pools=(pools.MEDIA, pools.INFERENCE), audio_ms=None)
+    admission.check_storage(conn, tenant, settings, 1)
+
+
 def _upload_and_submit(
     conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, submit: _Submit
 ) -> JobRow:
+    admission.check_storage(conn, tenant, submit.settings, stored.size)
     own = retention_service.periods(conn, tenant, submit.settings)
     file = files.create(conn, tenant, new_file(stored, fields, source_expiry(own, None)))
     return submit(conn, tenant, file)

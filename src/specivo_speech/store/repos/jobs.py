@@ -21,6 +21,8 @@ Every update by a worker is conditional on ``claimed_by``: a worker that lost it
 job claimable now also wakes the pool's workers (``store.notify``), in the same
 transaction.
 
+The claim (which job a worker takes next) is ``store.repos.claiming``.
+
 A job's record expires ``retain_secs`` after it ended (added in 0.2.0): every statement
 that ends a job sets ``expires_at`` with ``finished_at`` (``_ended``), a retry clears it.
 The housekeeper deletes expired records (``store.repos.expiry``), never one whose
@@ -32,22 +34,22 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, Select, case, func, insert, literal_column, select, union_all, update
+from sqlalchemy import Connection, case, func, insert, literal_column, select, union_all, update
 from sqlalchemy import delete as sql_delete
 
-from specivo_speech.core import pools
-from specivo_speech.core.pools import MEDIA as MEDIA_POOL
+from specivo_speech.core import metrics, pools, tracing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.notify import wake
 from specivo_speech.store.repos._rows import RowLock, all_rows, changed, identity, locked, one, one_or_none
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
-from specivo_speech.store.tables import files, jobs, tenants
-from specivo_speech.store.types import utc_after, utcnow
+from specivo_speech.store.tables import files, jobs
+from specivo_speech.store.types import UTCDateTime, utc_after, utcnow
 
-_COLUMNS = tuple(jobs.c[f] for f in JobRow.__dataclass_fields__)
+COLUMNS = tuple(jobs.c[f] for f in JobRow.__dataclass_fields__)
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,13 @@ class NewJob:
     metadata: dict[str, Any] | None = field(default=None)
     # The record is kept this long after the job ends; None: until deleted.
     retain_secs: int | None = None
+    # The job's audio (milliseconds) as known at submit: the probed duration, or the
+    # input's size at ADMISSION_AUDIO_KBPS; None: unknown (the quotas count 0).
+    audio_ms: int | None = None
+    # The trace the job's spans continue: the creating request's (core.tracing).
+    trace_parent: str | None = field(default_factory=tracing.current_traceparent)
+    # The webhook endpoint the job's events go to (the request's ``webhook_endpoint_id``).
+    webhook_endpoint_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -124,6 +133,8 @@ class Beat:
 class ExpiredLease:
     id: uuid.UUID
     tenant_id: uuid.UUID
+    pool: str = pools.MEDIA
+    type: str = "transcription"
 
 
 @dataclass(frozen=True)
@@ -163,7 +174,6 @@ _REQUEUE_OR_CANCEL = {
 # them: a bound parameter would not match the index predicate in a generic plan.
 _QUEUED = literal_column("'queued'")
 _RUNNING = literal_column("'running'")
-_ACTIVE = literal_column("'active'")
 
 
 @tenant_scoped
@@ -185,17 +195,21 @@ def create(conn: Connection, tenant: TenantContext, new: NewJob) -> JobRow:
             client_ref=new.client_ref,
             metadata=new.metadata,
             retain_secs=new.retain_secs,
+            audio_ms=new.audio_ms,
+            trace_parent=tracing.valid_traceparent(new.trace_parent),
+            webhook_endpoint_id=new.webhook_endpoint_id,
         )
-        .returning(*_COLUMNS)
+        .returning(*COLUMNS)
     )
     job = one(conn, stmt, JobRow)
     wake(conn, job.pool)
+    metrics.JOBS_SUBMITTED.labels(metrics.label(job.type), metrics.label(job.pool)).inc()
     return job
 
 
 @tenant_scoped
 def get(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, lock: RowLock = None) -> JobRow | None:
-    stmt = locked(select(*_COLUMNS).where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id), lock)
+    stmt = locked(select(*COLUMNS).where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id), lock)
     return one_or_none(conn, stmt, JobRow)
 
 
@@ -205,7 +219,7 @@ def get_many(conn: Connection, tenant: TenantContext, job_ids: Sequence[uuid.UUI
     if not job_ids:
         return []
     stmt = (
-        select(*_COLUMNS)
+        select(*COLUMNS)
         .where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id.in_(list(job_ids)))
         .order_by(jobs.c.id.desc())
     )
@@ -266,6 +280,34 @@ def reads_file(
     return conn.execute(stmt.limit(1)).first() is not None
 
 
+# The most media jobs of one input a time map's chain looks through (``producer``).
+_MAX_PRODUCERS = 1000
+
+
+@tenant_scoped
+def producer(conn: Connection, tenant: TenantContext, output: uuid.UUID, input_file_id: uuid.UUID) -> JobRow | None:
+    """The succeeded conversion or edit of ``input_file_id`` that wrote the file
+    ``output`` (one of its ``result.output_file_ids``), or None. Added in 0.3.0 for a
+    time map's chain. Reads the input's jobs through ix_jobs_tenant_id_input_file_id and
+    picks in Python (no JSON operator: the store stays portable)."""
+    stmt = (
+        select(*COLUMNS)
+        .where(
+            jobs.c.tenant_id == tenant.tenant_id,
+            jobs.c.input_file_id == input_file_id,
+            jobs.c.type.in_(["conversion", "edit"]),
+            jobs.c.status == "succeeded",
+        )
+        .order_by(jobs.c.id.desc())
+        .limit(_MAX_PRODUCERS)
+    )
+    wanted = str(output)
+    for job in all_rows(conn, stmt, JobRow):
+        if wanted in ((job.result or {}).get("output_file_ids") or []):
+            return job
+    return None
+
+
 @tenant_scoped
 def cancel(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> tuple[str, JobRow] | None:
     """Cancel a job. Returns what happened and the job after it, or None when unknown:
@@ -295,7 +337,7 @@ def cancel(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> tuple[
         job = get(conn, tenant, job_id)
         assert job is not None
         return ("already" if status == "cancelled" else "finished"), job
-    job = one(conn, update(jobs).where(*mine).values(updated_at=utcnow(), **values).returning(*_COLUMNS), JobRow)
+    job = one(conn, update(jobs).where(*mine).values(updated_at=utcnow(), **values).returning(*COLUMNS), JobRow)
     return outcome, job
 
 
@@ -313,7 +355,7 @@ def end_cancelled(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *,
 @tenant_scoped
 def list_recent(conn: Connection, tenant: TenantContext, limit: int = 50) -> list[JobRow]:
     """The tenant's jobs, newest first (UUID v7 ids sort by creation)."""
-    stmt = select(*_COLUMNS).where(jobs.c.tenant_id == tenant.tenant_id).order_by(jobs.c.id.desc()).limit(limit)
+    stmt = select(*COLUMNS).where(jobs.c.tenant_id == tenant.tenant_id).order_by(jobs.c.id.desc()).limit(limit)
     return all_rows(conn, stmt, JobRow)
 
 
@@ -352,7 +394,7 @@ def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow 
             expires_at=None,
             updated_at=utcnow(),
         )
-        .returning(*_COLUMNS)
+        .returning(*COLUMNS)
     )
     job = one_or_none(conn, stmt, JobRow)
     if job is not None:
@@ -529,6 +571,15 @@ def hand_over(
 
 
 @tenant_scoped
+def set_audio_ms(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID, audio_ms: int
+) -> bool:
+    """The job's audio length as probed (it replaces the estimate made at submit)."""
+    stmt = update(jobs).where(*_mine(tenant, job_id, worker_id)).values(audio_ms=audio_ms)
+    return changed(conn.execute(stmt))
+
+
+@tenant_scoped
 def recover_lease(
     conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, max_lease_losses: int, error: dict[str, Any]
 ) -> LeaseOutcome | None:
@@ -568,146 +619,6 @@ def recover_lease(
     return outcome
 
 
-def _claimable(pool: str) -> Select:
-    """The claimable jobs of one pool, best first: the order of ``ix_jobs_claim``.
-
-    Priority (high first), then the time the job became claimable (``run_after``: its
-    submission, or the end of a retry's backoff), then age (UUID v7 id). With one pool
-    as an equality, PostgreSQL reads the index in this order and stops at the first row
-    that passes (``Limit -> LockRows -> Index Scan``), however many jobs wait. The
-    tenant check is a correlated subquery (a per-row filter), not a join, so the index
-    order survives: a suspended tenant's jobs stay queued and run once it is active.
-    """
-    tenant_status = select(tenants.c.status).where(tenants.c.id == jobs.c.tenant_id).scalar_subquery()
-    return (
-        select(jobs.c.id, jobs.c.priority, jobs.c.run_after)
-        .where(jobs.c.status == _QUEUED, jobs.c.pool == pool, jobs.c.run_after <= utcnow(), tenant_status == _ACTIVE)
-        .order_by(jobs.c.priority.desc(), jobs.c.run_after, jobs.c.id)
-        .limit(1)
-    )
-
-
-def _claim_in_pool(
-    conn: Connection, pool: str, worker_id: uuid.UUID, lease_secs: float, job_id: uuid.UUID | None = None
-) -> JobRow | None:
-    """Claim the pool's best claimable job, or ``job_id`` when it is still claimable."""
-    candidate = _claimable(pool).with_only_columns(jobs.c.id)
-    if job_id is not None:
-        candidate = candidate.where(jobs.c.id == job_id)
-    candidate = candidate.with_for_update(skip_locked=True, of=jobs)
-    stmt = (
-        update(jobs)
-        .where(jobs.c.id == candidate.scalar_subquery(), jobs.c.status == _QUEUED)
-        .values(
-            status="running",
-            claimed_by=worker_id,
-            lease_expires_at=utc_after(lease_secs),
-            started_at=utcnow(),
-            updated_at=utcnow(),
-        )
-        .returning(*_COLUMNS)
-    )
-    return one_or_none(conn, stmt, JobRow)
-
-
-@dataclass(frozen=True)
-class Affinity:
-    """What makes a job cheaper for this worker: the models it holds loaded.
-
-    Within the priority of the pool's best job, the claim takes the job whose plan uses
-    the most of ``held`` (its recogniser counts double, each aligner once), the earliest
-    of equals, among the ``window`` best claimable jobs. It never reorders priorities,
-    and it never passes over a job claimable for ``max_skip_secs`` or longer: when the
-    pool's best job has waited that long, it is taken as without affinity, so no job
-    waits more than ``max_skip_secs`` beyond its turn for affinity's sake."""
-
-    held: frozenset[str]
-    max_skip_secs: float
-    window: int = 32
-
-    def score(self, recognizer: str | None, aligners: Any) -> int:
-        found = 2 if recognizer in self.held else 0
-        if isinstance(aligners, dict):
-            found += sum(1 for model_id in set(aligners.values()) if model_id in self.held)
-        return found
-
-
-def _affine_choice(conn: Connection, pool: str, affinity: Affinity) -> uuid.UUID | None:
-    """The job affinity prefers over the pool's best one, or None (take the best)."""
-    recognizer = jobs.c.primary_model_id  # the plan's recogniser
-    aligners = jobs.c.plan[("stages", "alignment", "models")]
-    overdue = jobs.c.run_after <= utc_after(-affinity.max_skip_secs)
-    stmt = (
-        _claimable(pool)
-        .with_only_columns(
-            jobs.c.id, jobs.c.priority, recognizer.label("recognizer"), aligners.label("aligners"), overdue.label("due")
-        )
-        .limit(affinity.window)
-    )
-    rows = conn.execute(stmt).all()
-    if not rows or rows[0].due:
-        return None
-    head = rows[0]
-    best, best_score = None, affinity.score(head.recognizer, head.aligners)
-    for row in rows[1:]:
-        if row.priority != head.priority:
-            break
-        score = affinity.score(row.recognizer, row.aligners)
-        if score > best_score:
-            best, best_score = row.id, score
-    return best
-
-
-@cross_tenant
-def claim_next(
-    conn: Connection,
-    *,
-    pools: Sequence[str],
-    worker_id: uuid.UUID,
-    lease_secs: float,
-    affinity: Affinity | None = None,
-) -> JobRow | None:
-    """Take the best claimable job of ``pools`` (see ``_claimable``) in one statement.
-
-    ``SKIP LOCKED``: concurrent workers never wait for or take the same row. With
-    several pools, each pool's best job is looked at first (one index-ordered read per
-    pool, no lock); the pools are then tried best head first, each with its own claim
-    statement, so priority still decides across pools. With ``affinity`` (an inference
-    worker holding models), a pool other than ``media`` is read once more for a job of
-    the same priority that uses those models (``Affinity``); when another worker took it
-    meanwhile, the pool's best job is claimed instead.
-    """
-    order = _pools_best_head_first(conn, pools)
-    if affinity is not None and (not affinity.held or affinity.max_skip_secs <= 0):
-        affinity = None
-    for pool in order:
-        job = _claim_affine(conn, pool, worker_id, lease_secs, affinity) if pool != MEDIA_POOL else None
-        job = job or _claim_in_pool(conn, pool, worker_id, lease_secs)
-        if job is not None:
-            return job
-    return None
-
-
-def _pools_best_head_first(conn: Connection, pools: Sequence[str]) -> list[str]:
-    order = list(pools)
-    if len(order) > 1:
-        heads = []
-        for pool in order:
-            head = conn.execute(_claimable(pool)).first()
-            if head is not None:
-                heads.append((-head.priority, head.run_after, head.id, pool))
-        order = [pool for *_, pool in sorted(heads)]
-    return order
-
-
-def _claim_affine(
-    conn: Connection, pool: str, worker_id: uuid.UUID, lease_secs: float, affinity: Affinity | None
-) -> JobRow | None:
-    """The job affinity prefers, claimed; None when there is none or it was taken."""
-    chosen = _affine_choice(conn, pool, affinity) if affinity is not None else None
-    return _claim_in_pool(conn, pool, worker_id, lease_secs, chosen) if chosen is not None else None
-
-
 @cross_tenant
 def expired_leases(conn: Connection, limit: int = 100) -> list[ExpiredLease]:
     """Running jobs of every tenant whose lease ran out (read through ``ix_jobs_running``).
@@ -717,7 +628,7 @@ def expired_leases(conn: Connection, limit: int = 100) -> list[ExpiredLease]:
     left alone.
     """
     stmt = (
-        select(jobs.c.id, jobs.c.tenant_id)
+        select(jobs.c.id, jobs.c.tenant_id, jobs.c.pool, jobs.c.type)
         .where(jobs.c.status == _RUNNING, jobs.c.lease_expires_at < utcnow())
         .order_by(jobs.c.lease_expires_at)
         .limit(limit)
@@ -727,11 +638,23 @@ def expired_leases(conn: Connection, limit: int = 100) -> list[ExpiredLease]:
 
 @dataclass(frozen=True)
 class PoolLoad:
-    """One pool's open jobs over every tenant (the operator's status)."""
+    """One pool's open jobs over every tenant (the operator's status, the queue gauges)."""
 
     queued: int = 0
     running: int = 0
     expired_leases: int = 0  # running, lease run out, not yet recovered by the sweep
+    # The queued jobs' audio (probed, or estimated at submit; unknown counts 0).
+    queued_audio_ms: int = 0
+    # The earliest ``run_after`` of the claimable queued jobs (None: none is claimable now):
+    # how long the pool's longest-waiting job has waited is the database's now minus it.
+    oldest_claimable: datetime | None = None
+
+    def oldest_wait_secs(self, now: datetime) -> float:
+        """How long the longest-waiting claimable job has waited at ``now`` (the
+        database's clock, ``clock.now``); 0 when none waits."""
+        if self.oldest_claimable is None:
+            return 0.0
+        return max(0.0, round((now - self.oldest_claimable).total_seconds(), 3))
 
 
 @cross_tenant
@@ -741,17 +664,20 @@ def load_by_pool(conn: Connection) -> dict[str, PoolLoad]:
     # One statement, so one snapshot: a job claimed meanwhile is never counted twice or
     # not at all. Each branch keeps its own partial index.
     expired = func.count().filter(jobs.c.lease_expires_at < utcnow())
-    queued = select(_QUEUED.label("status"), jobs.c.pool, func.count(), literal_column("0"))
-    running = select(_RUNNING.label("status"), jobs.c.pool, func.count(), expired)
+    audio = func.coalesce(func.sum(jobs.c.audio_ms), 0)
+    oldest = func.min(jobs.c.run_after).filter(jobs.c.run_after <= utcnow())
+    none = literal_column("NULL", UTCDateTime())
+    queued = select(_QUEUED.label("status"), jobs.c.pool, func.count(), literal_column("0"), audio, oldest)
+    running = select(_RUNNING.label("status"), jobs.c.pool, func.count(), expired, literal_column("0"), none)
     stmt = union_all(
         queued.where(jobs.c.status == _QUEUED).group_by(jobs.c.pool),
         running.where(jobs.c.status == _RUNNING).group_by(jobs.c.pool),
     )
     load: dict[str, PoolLoad] = {}
-    for status, pool, count, lost in conn.execute(stmt):
+    for status, pool, count, lost, audio_ms, first in conn.execute(stmt):
         now = load.get(pool, PoolLoad())
         if status == "queued":
-            load[pool] = replace(now, queued=count)
+            load[pool] = replace(now, queued=count, queued_audio_ms=int(audio_ms), oldest_claimable=first)
         else:
             load[pool] = replace(now, running=count, expired_leases=lost)
     return load

@@ -1,0 +1,86 @@
+# Hardening checklist
+
+Added in 0.3.0. One list for a deployment you run for others, each item tied to the setting that
+does it, the compose files that already do it, and the `specivo-speech doctor` check that tells
+you whether it holds. Run the doctor in every container after each deployment and upgrade:
+
+```sh
+docker compose exec speech-api specivo-speech doctor --process api --strict
+docker compose exec speech-media specivo-speech doctor --process media --strict
+```
+
+`doctor` exits 1 on a failure, and with `--strict` on a warning too. See
+[The doctor command](doctor.md) for every check and exit code. The compose examples under
+`deploy/` pass the checks of their container section; the items marked "yours" depend on your host
+and network and are what the doctor catches when you change an example.
+
+## The container
+
+| Item | How the examples do it | Doctor check |
+|---|---|---|
+| Not root | The images run as uid 10005 | `user` |
+| No new privileges | `security_opt: no-new-privileges:true` on every service | `no_new_privs` |
+| No capabilities | `cap_drop: [ALL]` on every service | `capabilities` |
+| Docker's default seccomp profile or stricter | Docker's default; never `seccomp:unconfined` | `seccomp_profile` |
+| Read-only root | `read_only: true` on the migrate, media, housekeeper and (cpu-server) realtime services, each with a small private `/tmp`. The API and the inference daemons keep a writable root | `read_only_root` |
+| No sockets mounted in | Never mount `docker.sock` or the PostgreSQL socket directory | `mounted_sockets` |
+| Hard limits | `mem_limit` with `memswap_limit` equal, `cpus`, `pids_limit`, a raised OOM score (cpu-server) | none |
+| A scratch folder only the worker can use | `SCRATCH_DIR` on a volume, mode `0700` | `scratch_dir` |
+
+## The network
+
+| Item | How the examples do it | Doctor check |
+|---|---|---|
+| The media worker reaches the database and nothing else | An internal network that holds only the database (and the S3 endpoint) | `network_reach` |
+| Only the housekeeper has a way out | The `default` network is its alone; the daemons sit on internal networks | `egress_allow_cidrs` |
+| TLS in front of the API and the realtime worker | Yours: a reverse proxy | none |
+| The proxy's address is the only one trusted for `X-Forwarded-For` | `FORWARDED_ALLOW_IPS` set to it, never `*` | `forwarded_allow_ips` |
+| The probe port (`METRICS_PORT`, 9400) is never published | No `ports:` entry for it; Prometheus joins the network | none |
+| TLS to PostgreSQL and the object store off the private network | libpq's `PGSSLMODE`; `verify-full` by default in `compose.pool.yml` | none |
+
+## The media worker
+
+| Item | Setting | Doctor check |
+|---|---|---|
+| Kernel 6.7 or later (6.12 for signal scoping) | host | `landlock` |
+| Landlock and the seccomp filter required | `MEDIA_SANDBOX=required` (the default) | `sandbox_mode`, `landlock`, `seccomp_filter` |
+| ffmpeg 7.1 or later | the image's | `ffmpeg_version` |
+| Its own process, apart from the models | `WORKER_POOLS=media` and `WORKER_POOLS=inference` | none |
+
+## The database
+
+| Item | How | Doctor check |
+|---|---|---|
+| A role per process with data rights only | The one-off `migrate` / `speech-migrate` service runs `roles grant --create`; every other service uses its own role (`DB_ROLE_PREFIX`, `SPEECH_DB_PASSWORD_<ROLE>`) | `db_role` |
+| The schema is current | `migrate` at every `up` | `schema` |
+| Services never migrate | `MIGRATE_ON_START=false` | `migrate_on_start` |
+| The tables' owner is not a superuser | Yours: a role of its own | `schema_owner` |
+| Secrets are not shared | cpu-server blanks the owner's and every other role's password in each service | `db_role` |
+
+In the cpu-server example one `.env` reaches every container, so each service blanks the
+passwords it must not hold (`x-no-db-secrets`). Keep the owner's `POSTGRES_PASSWORD` out of `.env`
+where you can, and export it only for the `speech-migrate` run.
+
+## Configuration
+
+| Item | Setting | Doctor check |
+|---|---|---|
+| Production mode | `ENVIRONMENT=production` (the default) | `environment` |
+| Webhook secrets sealed | `SPEECH_SECRET_KEY` on the API and the housekeeper | `secret_key` |
+| No interactive API docs | `API_DOCS_ENABLED=false` (the default is `true`) | `api_docs` |
+| Models and overlay owned by the operator | uid 10005 or root, no group or other write | checked at start |
+| Retention decided before data arrives | `RETENTION_*` | none |
+
+## Data on the host
+
+If you set [`SPEECH_DATA_DIR`](data-directory.md), the folder is as sensitive as the blob store:
+recordings and transcripts sit in `blobs` as files. Give it to uid 10005 with no group or other
+access (`chmod 0700` on the data directory itself is fine: the containers reach it as 10005),
+encrypt the disk, and back it up as you would the database. `models` must not be writable by
+group or others, or the workers refuse to start.
+
+## What's next
+
+- [Production checklist](production.md)
+- [The doctor command](doctor.md)
+- [The data directory](data-directory.md)

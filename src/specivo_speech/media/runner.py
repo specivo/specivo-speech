@@ -12,7 +12,8 @@ process (``tests/test_media_runner.py``). Rules:
   ``-y`` (overwrite) is added only for an output inside that directory. In memory,
   ``PIPE_IN`` and ``PIPE_OUT`` read standard input and write standard output.
 - **Input guard:** the protocol, container and decoder lists (``formats.InputGuard``)
-  go right before ``-i``; a template without exactly one ``-i`` is refused.
+  go right before ``-i``; a template without exactly one ``-i`` is refused, except the
+  build queries ``-version`` and ``-encoders`` alone (``INFO_QUERIES``), which read no file.
 - **Flags:** ``-nostdin`` (files), ``-hide_banner``, ``-nostats``, ``-loglevel error``.
 - **Limits:** wall clock (the process group is killed), CPU time (``RLIMIT_CPU``),
   address space (``RLIMIT_AS``, Linux; macOS ignores it), output file size
@@ -66,6 +67,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from specivo_speech.core import metrics, tracing
 from specivo_speech.media import launcher
 from specivo_speech.media.formats import InputGuard
 
@@ -294,12 +296,40 @@ def sweep_orphans() -> int:
                     os.kill(pid, signal.SIGKILL)
         if not strays:
             return swept
-        for pid in strays:
-            with contextlib.suppress(ChildProcessError):
-                os.waitpid(pid, 0)
+        stuck = _reap_killed(strays, time.monotonic() + _REAP_DEADLINE_SECS)
         swept += len(strays)
+        if stuck:
+            # Killed but not dead yet (uninterruptible sleep, e.g. on a hung file system):
+            # never block the job's thread on them; a later sweep reaps them.
+            log.error("%d processes a media tool left behind did not die after SIGKILL; reaped later", len(stuck))
+            return swept
     log.error("Processes left behind by a media tool are still being started after %d rounds", _SWEEP_ROUNDS)
     return swept
+
+
+# How long one sweep waits for the processes it killed to die before it goes on.
+_REAP_DEADLINE_SECS = 5.0
+_REAP_POLL_SECS = 0.01
+
+
+def _reap_killed(pids: list[int], deadline: float) -> list[int]:
+    """Reap ``pids`` (already sent SIGKILL) without blocking: ``WNOHANG`` until each is
+    collected or ``deadline`` (``time.monotonic``) passes; the ones still not reaped."""
+    waiting = list(pids)
+    while waiting:
+        left = []
+        for pid in waiting:
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                continue  # reaped elsewhere, or not our child any more
+            if done == 0:
+                left.append(pid)
+        waiting = left
+        if not waiting or time.monotonic() >= deadline:
+            break
+        time.sleep(_REAP_POLL_SECS)
+    return waiting
 
 
 def _inside(workdir: Path, candidate: Path, *, must_exist: bool) -> Path:
@@ -320,8 +350,16 @@ class _Paths:
     output_path: Path | None
 
 
+# The templates that read no file: ffmpeg's own build information (the version for
+# ``doctor``, the encoders a media worker checks at its start). Nothing else runs without
+# an input.
+INFO_QUERIES: frozenset[tuple[str, ...]] = frozenset({("-version",), ("-encoders",)})
+
+
 def _fill(args: Sequence[Arg], paths: _Paths, guard: InputGuard) -> list[str]:
     """The argument list with the guard before ``-i`` and the slots filled in."""
+    if tuple(args) in INFO_QUERIES:
+        return [str(a) for a in args]
     if sum(1 for a in args if a == "-i") != 1:
         raise UnsafeInvocation("a tool template needs exactly one -i")
     out: list[str] = []
@@ -409,7 +447,27 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
     paths = _Paths(base, io.input_path, io.output_path)
     argv = [_executable(call.program), *_common_flags(call.program, call.args), *_fill(call.args, paths, call.guard)]
     command = _Command(argv, base, _grants(call.args, paths, rereads=call.rereads_output))
-    return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
+    operation = str(call.program)
+    started, result = time.monotonic(), "ok"
+    with tracing.span("media.tool", media_operation=operation) as span:
+        try:
+            return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
+        except ToolFailed as exc:
+            result = exc.reason
+            raise
+        except ToolStopped:
+            result = "stopped"
+            raise
+        except SandboxFailed:
+            result = "sandbox"
+            raise
+        except BaseException:
+            result = "error"
+            raise
+        finally:
+            span.set("media.result", result)
+            metrics.MEDIA_TOOL_RUNS.labels(operation, metrics.label(result)).inc()
+            metrics.MEDIA_TOOL_SECONDS.labels(operation, metrics.label(result)).observe(time.monotonic() - started)
 
 
 def _grants(args: Sequence[Arg], paths: _Paths, *, rereads: bool = False) -> list[list[str]]:

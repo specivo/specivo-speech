@@ -9,6 +9,12 @@ diagrams, is on the architecture page [Deployment profiles](../architecture/depl
 | `deploy/local` | Development on your machine (`make dev-up`) | Its own PostgreSQL container | Optional profile |
 | `deploy/cpu-server` | One always-on server shared with other services | An existing PostgreSQL server | Yes |
 | `deploy/gpu-vm` | One GPU machine running the whole stack | Its own PostgreSQL container | No |
+| `deploy/gpu-vm/compose.pool.yml` | A GPU machine that joins an always-on deployment as an inference worker | The always-on deployment's, over a private link | No |
+
+Every example takes `SPEECH_DATA_DIR`, one host folder for the stored data
+([The data directory](data-directory.md)). The GPU machine, its remote-pool variant and the idle
+exit are on [The GPU machine](gpu-machine.md); what to check on any of them is the
+[Hardening checklist](hardening.md).
 
 ## Images
 
@@ -17,7 +23,7 @@ No images are published. Build them from a release tag as shown on
 every CPU engine (Whisper, GigaAM, the aligners, pyannote, Silero VAD) and runs every process,
 which is what the `cpu-server` and `local` examples need. Which image runs what:
 
-| Service | `cpu-server` | `local` | `gpu-vm` |
+| Service | `cpu-server` | `local` | `gpu-vm` (and its pool file) |
 |---|---|---|---|
 | API | `cpu` | `api` | `api` |
 | Realtime worker | `cpu` | `cpu` | none |
@@ -33,7 +39,7 @@ needs voice activity detection) and no Whisper model.
 The `local` and `gpu-vm` examples build the images themselves (`docker compose build`). The
 `cpu-server` example uses one image for every service, `${SPECIVO_SPEECH_IMAGE}:${IMAGE_TAG}`
 (`specivo/specivo-speech` by default), so tag the `cpu` build accordingly and set `IMAGE_TAG` in
-`.env`: for the image `specivo/specivo-speech:0.2.0-cpu`, `IMAGE_TAG=0.2.0-cpu`.
+`.env`: for the image `specivo/specivo-speech:0.3.0-cpu`, `IMAGE_TAG=0.3.0-cpu`.
 
 ## Every profile
 
@@ -108,7 +114,10 @@ live inference worker has.
 - **Resources.** Hard memory limits (swap equal to memory), a raised out-of-memory score, and a
   low CPU weight for the batch daemon, so realtime requests and the host's other services keep
   priority. Adjust the `cpus` and `mem_limit` values to your server; see the memory sizing below.
-- **Blobs** are the named volume `blobs`. For S3-compatible storage set `BLOB_STORE=s3` and the
+- **Probes.** Every service sets `METRICS_PORT=9400` (never published) for Prometheus and its
+  health check; `deploy/observability` scrapes those ports.
+- **Blobs** are the named volume `blobs`, or `$SPEECH_DATA_DIR/blobs` when you set
+  [`SPEECH_DATA_DIR`](data-directory.md). For S3-compatible storage set `BLOB_STORE=s3` and the
   `S3_*` settings in `.env` and drop the `blobs` mounts; the media worker then also needs the S3
   endpoint on its network.
 - **Transaction pooler:** set `QUEUE_LISTEN=false` when PostgreSQL is reached through PgBouncer
@@ -135,13 +144,22 @@ model_unavailable`. Size each worker for the models it runs:
   `3200` and `mem_limit: 5g` (`7300` and `9g` when jobs ask for speakers). With speakers, at a batch of 4,
   `whisper-medium` needs `8500` and `mem_limit: 10g`, `whisper-large-v3-turbo` `8600` and `10g`,
   `whisper-large-v3` `9500` and `11g`; without speakers, `whisper-large-v3` needs `6700` and `8g`.
-  When the models do not all fit at once, the pool unloads one before it loads the next; the job still runs, but slower. With `0`, the budget is 75 % of `mem_limit`.
+  When the models do not all fit at once, the pool unloads one before it loads the next; the job still runs, but slower. With `0`, the budget is 75 % of the memory limit (see below). That is too little on a small container: on a limit of 2560 MB it is 1920 MB, less than `gigaam-v4-ctc` needs (1450 loaded and 950 decode), so that worker does not register it at all. Set the budget yourself, as the example does, when you size a container for particular models.
 - **`speech-realtime`.** `REALTIME_MEMORY_BUDGET_MB` must hold every pinned model
   (`REALTIME_MODELS`) together plus the largest `decode_mb` among them, and `mem_limit` the
-  budget plus about 1 GB. The example pins `gigaam-v4-ctc` in a budget of `2300` (1450 loaded, 800
+  budget plus about 1 GB. The example pins `gigaam-v4-ctc` in a budget of `2400` (1450 loaded, 950
   decode) and `mem_limit: 3500m`; it decodes windows of at most 30 s, which need far less than the
-  800 MB of a half-hour file. A pinned Whisper model counts its decode for one window. A pinned
+  950 MB of a 20-minute file. A pinned Whisper model counts its decode for one window. A pinned
   model that does not fit keeps the worker not ready (`/readyz` 503) with a log line that says why.
+- **Where the limit comes from.** With `0`, the daemon reads the memory limit of its own cgroup
+  and of every cgroup above it, and takes the smallest: a container's `mem_limit`, and since
+  0.3.0 also the `MemoryMax=` of a systemd unit running the daemon natively (found through
+  `/proc/self/cgroup`) or of the slice above it. The start-up log says which: `75% of the
+  container's limit (N MB)`. Without any limit it is 75 % of the machine's memory.
+- **The allocator.** The `cpu` image sets `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072`
+  (since 0.3.0): glibc keeps freed memory in per-thread arenas by default, which the container's
+  limit counts, so an unloaded model gave little memory back. Override both in the service's
+  `environment:` to tune them.
 - **Threads.** Keep `WHISPER_THREADS` and `TORCH_NUM_THREADS` at most the container's `cpus` (the
   example sets `2` on both workers). `TORCH_NUM_THREADS` limits every torch model of the process
   (GigaAM, the aligners, pyannote); without it they follow the host's cores, not the
@@ -165,7 +183,11 @@ and the housekeeper on one machine. It needs the NVIDIA container toolkit.
 - Gated models such as `pyannote-community-1` need their terms accepted on the model hub and a
   token for the install command only:
   `docker compose run --rm -e HF_TOKEN models install pyannote-community-1 --accept-terms pyannote-community-1`.
-- Blobs are a named volume; for daemons on several hosts use S3-compatible storage.
+- Blobs are a named volume, or `$SPEECH_DATA_DIR/blobs`; for daemons on several hosts use
+  S3-compatible storage.
+- `IDLE_EXIT_AFTER_SECS` makes the daemon exit when it has no work, for a machine you start on
+  demand; `deploy/gpu-vm/compose.pool.yml` runs only the daemon against an always-on deployment.
+  Both are described on [The GPU machine](gpu-machine.md).
 
 ## Local development
 

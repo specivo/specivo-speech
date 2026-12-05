@@ -3,9 +3,10 @@
 ``MEDIA_SANDBOX`` says what the launcher (``media/launcher.py``) must do on Linux:
 
 - ``required`` (the default on Linux): every tool runs under Landlock with its file
-  system and network rules; a process that runs tools refuses to start when the
-  kernel's Landlock ABI is below 4 (Linux 6.7), and warns when it is below 6 (no
-  signal and abstract-socket scoping) (``check``).
+  system and network rules and under the launcher's seccomp filter (no socket, no new
+  process); a process that runs tools refuses to start when the kernel's Landlock ABI
+  is below 4 (Linux 6.7) or the filter cannot be installed (``self_test``), and warns
+  when the ABI is below 6 (no signal and abstract-socket scoping) (``check``).
 - ``best_effort``: what the kernel offers; a warning at start naming each missing
   protection.
 - ``off``: limits only (the default elsewhere: macOS has no Landlock; development only).
@@ -20,8 +21,12 @@ behind becomes its child, and ``runner.sweep_orphans`` kills it after the run.
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
+import subprocess
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 
 from specivo_speech.media import launcher, runner
 
@@ -80,8 +85,59 @@ def check(mode: str) -> int:
         log.warning("MEDIA_SANDBOX=%s with Landlock ABI %d: media tools run without %s", mode, abi, "; ".join(gaps))
     if mode != "off" and abi >= 1:
         log.info("Media tools run under Landlock (ABI %d)", abi)
+    if mode != "off" and sys.platform.startswith("linux"):
+        _check_seccomp(mode)
     runner.configure(mode)
     return abi
+
+
+@dataclass(frozen=True)
+class SelfTest:
+    """What ``launcher --self-test`` reported: ``ok`` when the sandbox was set up and the
+    seccomp filter refused a socket and a fork; ``detail`` says why not."""
+
+    ok: bool
+    detail: str
+    landlock_abi: int = 0
+
+
+def self_test(timeout: float = 20.0) -> SelfTest:
+    """Run the launcher's self-test in a child process (Linux; the caller stays unrestricted)."""
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-S", str(Path(launcher.__file__)), launcher.SELF_TEST],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return SelfTest(False, f"the self-test did not run: {type(exc).__name__}")
+    try:
+        report = json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return SelfTest(False, f"the self-test exited {done.returncode} without a report")
+    abi = int(report.get("landlock_abi") or 0)
+    if done.returncode == 0:
+        return SelfTest(True, f"seccomp filter ({report.get('seccomp_arch')}) refuses sockets and fork", abi)
+    if done.returncode == launcher.SETUP_FAILED:
+        return SelfTest(False, f"the sandbox could not be set up: {str(report.get('error', ''))[:200]}", abi)
+    return SelfTest(False, "the seccomp filter let a socket or a fork through", abi)
+
+
+def _check_seccomp(mode: str) -> None:
+    result = self_test()
+    if result.ok:
+        log.info("Media tools run under a seccomp filter")
+        return
+    if mode == "required":
+        raise SandboxUnavailable(
+            f"MEDIA_SANDBOX=required needs the media tools' seccomp filter, but {result.detail}. The "
+            "container's seccomp profile must allow seccomp(2)/prctl(PR_SET_SECCOMP) (Docker's default does). "
+            "Set MEDIA_SANDBOX=best_effort to run the media tools without it."
+        )
+    log.warning("MEDIA_SANDBOX=%s: media tools run without the seccomp filter (%s)", mode, result.detail)
 
 
 def harden_process(*, runs_tools: bool = True) -> None:

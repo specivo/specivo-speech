@@ -4,7 +4,7 @@ The Alembic revisions (``store/alembic/versions/``) create exactly these tables;
 compares the catalogue of both and fails on any difference. Since 0.1.0 was published,
 an applied revision is never edited: a schema change edits this module and adds a new
 revision (``0002_webhooks`` added the webhook tables, ``0004_retention`` the expiry
-columns).
+columns, ``0005_quotas`` the jobs' audio length).
 
 Rules:
 
@@ -176,6 +176,9 @@ files = Table(
     # null expires_at: an upload or output kept until deleted by its period (null with a
     # null expires_at: stored before 0.2.0, for ``retention backfill``).
     Column("keep_after_use_secs", BigInt, nullable=True),
+    # The ``expires_at`` a ``file.expiring`` event was written for (added in 0.3.0): an
+    # expiry moved later gets a new notice.
+    Column("expiry_notice_for", UTCDateTime(), nullable=True),
     UniqueConstraint("tenant_id", "id"),
     ForeignKeyConstraint(
         ["tenant_id", "derived_from_id"],
@@ -275,6 +278,17 @@ jobs = Table(
     # deleted); expires_at is set with finished_at and cleared by a retry.
     Column("retain_secs", BigInt, nullable=True),
     Column("expires_at", UTCDateTime(), nullable=True),
+    # The job's audio in milliseconds, for the admission control and the quotas (added in
+    # 0.3.0): at submit the input's probed duration, or its size at ADMISSION_AUDIO_KBPS
+    # (an estimate); the probe of the prepare stage replaces it. Null: not known
+    # (jobs queued before 0.3.0 count 0).
+    Column("audio_ms", BigInt, nullable=True),
+    # The W3C traceparent the job's spans continue (added in 0.3.0; core.tracing). Null: none.
+    Column("trace_parent", Text, nullable=True),
+    # The webhook endpoint the job's events go to (added in 0.3.0); null: the tenant's
+    # default endpoint, else every subscribed one. No foreign key: a deleted endpoint
+    # leaves the id, and the job's events then go nowhere. Never queried: no index.
+    _uuid("webhook_endpoint_id"),
     UniqueConstraint("tenant_id", "id"),
     # Purge deletes a tenant's jobs before its keys: NO ACTION, no index on key_id.
     ForeignKeyConstraint(
@@ -453,6 +467,10 @@ workers = Table(
     _uuid("current_job_id"),
     Column("started_at", UTCDateTime(), nullable=False, server_default=utcnow()),
     Column("heartbeat_at", UTCDateTime(), nullable=False, server_default=utcnow()),
+    # The audio encoders of the conversion presets that this worker's ffmpeg has, found
+    # at its start (``core.conversions.PRESET_ENCODERS``); null: not checked (no media
+    # pool, an older release, or the check failed). Added in 0.3.0.
+    Column("encoders", JSONType, nullable=True),
     CheckConstraint(_in("kind", ("inference", "media", "housekeeper", "realtime", "local")), name="kind"),
     CheckConstraint(
         _in("state", ("starting", "loading", "idle", "busy", "draining", "stopped", "error")), name="state"
@@ -499,6 +517,9 @@ outbox_events = Table(
     Column("payload", JSONType, nullable=False),
     _created_at(),
     Column("dispatched_at", UTCDateTime(), nullable=True),
+    # The webhook endpoint the event goes to, when its writer knows it (added in 0.3.0:
+    # ``job.deleted``, whose job is gone at fan-out). No foreign key.
+    _uuid("endpoint_id"),
     UniqueConstraint("tenant_id", "id"),
     Index(
         "ix_outbox_events_undispatched",
@@ -531,12 +552,22 @@ webhook_endpoints = Table(
     Column("failing_since", UTCDateTime(), nullable=True),
     _created_at(),
     _updated_at(),
+    # The tenant's default endpoint (added in 0.3.0): the events of jobs that name no
+    # endpoint, and of files, go to it alone. At most one per tenant.
+    Column("is_default", Boolean, nullable=False, server_default=text("false")),
     UniqueConstraint("tenant_id", "id"),
     CheckConstraint("length(url) BETWEEN 1 AND 2048", name="url_length"),
     CheckConstraint("description IS NULL OR length(description) <= 200", name="description_length"),
     CheckConstraint("disabled_reason IS NULL OR disabled_reason IN ('api', 'failing')", name="disabled_reason"),
     CheckConstraint("enabled = (disabled_reason IS NULL)", name="enabled_reason"),
     CheckConstraint("(previous_secret IS NULL) = (previous_secret_expires_at IS NULL)", name="previous_secret"),
+    Index(
+        "uq_webhook_endpoints_default",
+        "tenant_id",
+        unique=True,
+        postgresql_where=text("is_default"),
+        sqlite_where=text("is_default"),
+    ),
     info=TENANT,
 )
 
@@ -684,6 +715,58 @@ deletion_receipts = Table(
     CheckConstraint(_in("cause", DELETION_CAUSES), name="cause"),
     CheckConstraint("blobs >= 0 AND blobs_removed >= 0 AND blobs_removed <= blobs", name="blobs"),
     info=TENANT,
+)
+
+# The audit log (added in 0.3.0): who changed what, append-only for every process. Not
+# a tenant table: ``tenant_id`` is the tenant acted on (null: deployment-wide), and the
+# rows outlive the tenant (a purge leaves them). No foreign keys, so nothing cascades
+# into it. Ids, counts and setting names only: never text, names, URLs or metadata.
+# ``id`` and ``at`` come from the database and ``db_role`` is the connected role
+# (``current_user``): the service roles may insert every other column only, so they
+# cannot backdate a row or claim another role's rows (``store.roles``). Rows are deleted
+# only by ``audit_log_expire()`` (``0007_audit_log``), after ``audit_settings``.
+AUDIT_ACTOR_KINDS = ("key", "cli", "system")
+
+audit_log = Table(
+    "audit_log",
+    metadata,
+    Column("id", BigInt, Identity(always=True), primary_key=True),
+    Column("at", UTCDateTime(), nullable=False, server_default=utcnow()),
+    Column("db_role", Text, nullable=False, server_default=text("CURRENT_USER")),
+    _uuid("tenant_id"),
+    Column("actor_kind", Text, nullable=False),
+    # The key that acted (``api_keys.id``; kind ``key``).
+    _uuid("actor_key_id"),
+    Column("action", Text, nullable=False),
+    Column("target_kind", Text, nullable=True),
+    Column("target_id", Text, nullable=True),
+    # The client address as the API saw it (after trusted proxy headers).
+    Column("ip", Text, nullable=True),
+    # The request id: the client's ``X-Request-ID`` when it sent a valid one.
+    Column("request_id", Text, nullable=True),
+    Column("details", JSONType, nullable=False, server_default=text("'{}'")),
+    CheckConstraint(_in("actor_kind", AUDIT_ACTOR_KINDS), name="actor_kind"),
+    # Actions grow: named in code (``store.repos.audit.Action``); here only their shape.
+    CheckConstraint("action ~ '^[a-z][a-z_]*\\.[a-z][a-z_]*$'", name="action_format"),
+    CheckConstraint(
+        "length(coalesce(target_kind, '')) <= 40 AND length(coalesce(target_id, '')) <= 100 "
+        "AND length(coalesce(ip, '')) <= 64 AND length(coalesce(request_id, '')) <= 128",
+        name="lengths",
+    ),
+    Index("ix_audit_log_at", "at"),
+    Index("ix_audit_log_tenant_id_id", "tenant_id", "id"),
+)
+
+# The audit log's own policy, one row, written only by the schema owner
+# (``specivo-speech audit retention``): rows older than ``retention_days`` (0: keep
+# them all, else at least 30) go. The service roles cannot read or change it.
+audit_settings = Table(
+    "audit_settings",
+    metadata,
+    Column("id", SmallInteger, primary_key=True, autoincrement=False),
+    Column("retention_days", Integer, nullable=False, server_default=text("365")),
+    CheckConstraint("id = 1", name="one_row"),
+    CheckConstraint("retention_days = 0 OR retention_days BETWEEN 30 AND 36500", name="retention_days"),
 )
 
 TENANT_TABLES = tuple(t for t in metadata.sorted_tables if t.info.get("tenant_scoped"))

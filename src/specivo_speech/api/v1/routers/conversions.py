@@ -30,7 +30,8 @@ REQUEST_BODY = {
         errors={
             400: (),
             404: (),
-            413: (),
+            413: ("too_large",),
+            429: ("queue_full", "quota_exceeded", "rate_limited"),
             415: (),
             409: (
                 "idempotency_key_reused",
@@ -39,7 +40,7 @@ REQUEST_BODY = {
                 "file_deleted",
                 "file_failed",
             ),
-            422: ("invalid_params", "priority_not_allowed"),
+            422: ("invalid_params", "priority_not_allowed", "preset_unavailable"),
         },
         create_body=REQUEST_BODY,
         extra_responses={

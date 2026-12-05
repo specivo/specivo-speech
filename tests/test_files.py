@@ -227,7 +227,7 @@ class TestDelete:
         deleted = await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())
         assert deleted.status_code == 204
         assert (await client.get(f"/v1/files/{file['id']}", headers=auth_headers())).json()["status"] == "deleted"
-        assert any("Could not remove the content" in r.getMessage() for r in caplog.records)
+        assert any("Could not remove a blob" in r.getMessage() for r in caplog.records)
         receipt = await client.get(
             f"/v1/deletion-receipts/{deleted.headers['deletion-receipt']}", headers=auth_headers()
         )
@@ -285,14 +285,14 @@ class TestDeleteRaces:
             file_repo.mark_deleted(deleting, north.context, file_id)
         assert _outcome(creating) == "file_deleted"
 
-    async def test_a_delete_waits_for_a_retry_and_then_refuses(self, client: AsyncClient, north) -> None:
+    async def test_a_delete_waits_for_a_retry_and_then_refuses(self, client: AsyncClient, north, test_settings) -> None:
         from specivo_speech.api.v1.services.files import _delete
         from specivo_speech.api.v1.services.jobs import _retry
 
         job = await create_job(client)
         helpers.fail(helpers.claim())
         with begin() as retrying:
-            assert _retry(retrying, north.context, uuid.UUID(job["id"])).status == "queued"
+            assert _retry(retrying, north.context, uuid.UUID(job["id"]), test_settings).status == "queued"
             deleting = _in_thread(_delete, north.context, uuid.UUID(job["input_file_id"]))
             await asyncio.sleep(0.3)
             assert not deleting.done()

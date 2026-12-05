@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from specivo_speech.store.engine import begin
+from tests import helpers
 from tests.conftest import Tenant, auth_headers, store_key
 from tests.v1 import error
 
@@ -97,11 +98,13 @@ class TestForbidden:
         finally:
             app.dependency_overrides.clear()
 
-    async def test_a_key_with_rate_limits_is_refused(self, client: AsyncClient, north: Tenant) -> None:
+    async def test_a_key_with_rate_limits_is_served_with_the_headers(self, client: AsyncClient, north: Tenant) -> None:
         key_id = store_key(north, NORTH_READ, ["read"], name="read")
         _set_key(north, key_id, rate_limits={"requests_per_minute": 60})
         resp = await client.get("/v1/models", headers=_h(NORTH_READ))
-        assert (resp.status_code, resp.json()["error"]["code"]) == (403, "forbidden")
+        assert resp.status_code == 200
+        assert resp.headers["RateLimit-Policy"] == '"key";q=60;w=60'
+        assert resp.headers["RateLimit"].startswith('"key";r=59;')
 
     async def test_a_local_only_key_from_loopback(self, client: AsyncClient, north: Tenant) -> None:
         key_id = store_key(north, NORTH_READ, ["read"], name="read")
@@ -386,10 +389,9 @@ class TestLastUsed:
         ("limits", "path", "code"),
         [
             ({"allowed_cidrs": ["192.0.2.0/24"]}, "/v1/models", "address_not_allowed"),
-            ({"rate_limits": {"requests_per_minute": 60}}, "/v1/models", "forbidden"),
             ({}, "/v1/admin/status", "insufficient_scope"),
         ],
-        ids=["address", "rate-limits", "scope"],
+        ids=["address", "scope"],
     )
     async def test_a_refused_key_is_not_marked_used(
         self, client: AsyncClient, north: Tenant, limits, path: str, code: str
@@ -432,6 +434,31 @@ class TestLastUsed:
             await record_use(principal)
         assert seen == [("SELECT", "IDLE"), ("UPDATE", "INTRANS")]  # the lookup outside a transaction
         assert _last_used(key_id) > before
+
+    @pytest.mark.parametrize(
+        ("used_secs_ago", "app_clock_off", "statements"),
+        [
+            (30, timedelta(minutes=5), [("SELECT", "IDLE")]),
+            (300, -timedelta(minutes=5), [("SELECT", "IDLE"), ("UPDATE", "INTRANS")]),
+        ],
+        ids=["recent-app-clock-ahead", "old-app-clock-behind"],
+    )
+    async def test_the_minute_is_judged_on_the_database_clock(
+        self, client: AsyncClient, north: Tenant, monkeypatch, used_secs_ago, app_clock_off, statements
+    ) -> None:
+        """An API host whose clock is off the database's neither writes on every request
+        nor skips a write that is due."""
+        from specivo_speech.api import auth
+        from specivo_speech.store.types import utc_after
+
+        helpers.skew_app_clock(monkeypatch, auth, app_clock_off)
+        key_id = store_key(north, NORTH_READ, ["read"], name="read")
+        _set_key(north, key_id, last_used_at=utc_after(-used_secs_ago))
+        with _statements() as seen:
+            principal = await auth.authenticate(NORTH_READ)
+            assert principal is not None
+            await auth.record_use(principal)
+        assert seen == statements
 
     async def test_a_failed_write_does_not_fail_the_request(
         self, client: AsyncClient, north: Tenant, monkeypatch, caplog

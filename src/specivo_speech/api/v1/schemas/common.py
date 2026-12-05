@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Iterable
 from enum import StrEnum
 from typing import Annotated, Any
@@ -97,6 +98,15 @@ Metadata = Annotated[
     Field(
         description="Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON, no NUL "
         "characters), returned unchanged. Not searchable."
+    ),
+]
+
+WebhookEndpointId = Annotated[
+    uuid.UUID,
+    Field(
+        description="A webhook endpoint of the tenant (`POST /v1/webhook-endpoints`) that receives this job's "
+        "events instead of the tenant's default endpoint (or, without a default, every endpoint). Its event "
+        "list still applies; a deleted endpoint gets nothing. Unknown id: 422 `invalid_params`. Added in 0.3.0."
     ),
 ]
 

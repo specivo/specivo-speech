@@ -6,7 +6,9 @@ The one process of a deployment that makes outbound calls and deletes by time:
   or when ``SPEECH_SECRET_KEY`` is not set);
 - the **retention sweep** (``housekeeper.retention``: expiry, receipts, idempotency keys,
   old deliveries, tenant purges) every ``HOUSEKEEPER_SWEEP_SECS``;
-- the **blob sweep** (``blob.sweep``: orphaned blobs) every ``BLOB_SWEEP_SECS``.
+- the **blob sweep** (``blob.sweep``: orphaned blobs) every ``BLOB_SWEEP_SECS``;
+- the **deployment-wide gauges** of the queue, the workers and the webhook backlog
+  (``housekeeper.gauges``), read with its heartbeat every 15 seconds.
 
 It loads no model and runs no job; it needs the database, the blob store and (for
 webhooks) a way out to the receivers. Run one or more: each sweep holds an advisory lock
@@ -32,16 +34,18 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any
 
+from specivo_speech.core import logs, observability
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import HousekeeperSettings
+from specivo_speech.housekeeper.gauges import QUEUE_GAUGES_SECS, QueueGauges
 
 log = logging.getLogger("housekeeper")
 
 shutdown_flag = threading.Event()
 
-# Worker row heartbeat.
-HEARTBEAT_SECS = 30.0
+# Worker row heartbeat, and the deployment-wide gauges read with it (housekeeper.gauges).
+HEARTBEAT_SECS = QUEUE_GAUGES_SECS
 # The first sweeps wait this long after the start: a housekeeper in a restart loop does
 # not sweep each time.
 FIRST_SWEEP_SECS = 60.0
@@ -66,9 +70,10 @@ def _shutdown_on_signals() -> Generator[None]:
 
 def main() -> None:
     """Run the housekeeper until SIGTERM or SIGINT."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    settings = HousekeeperSettings()
+    logs.configure("housekeeper", settings)
     with _shutdown_on_signals():
-        run(HousekeeperSettings(), shutdown_flag)
+        run(settings, shutdown_flag)
 
 
 def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
@@ -84,6 +89,9 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
         dispose_sync()
         return
     worker_id = _register()
+    observability.HEARTBEATS.beat()
+    observed = observability.start("housekeeper", settings, observability.HEARTBEATS.ready)
+    gauges = QueueGauges()
     running: list[Any] = []
     try:
         loops = [
@@ -100,11 +108,15 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
         if webhooks is not None:
             running.append(webhooks)
         _set_state(worker_id, "idle")
+        gauges.refresh()
         while not stop.wait(HEARTBEAT_SECS):
             _heartbeat(worker_id)
+            gauges.refresh()
     finally:
         _stop_all(running)
         _set_state(worker_id, "stopped")
+        observability.HEARTBEATS.stopped()
+        observed.stop()
         dispose_sync()
     log.info("Housekeeper stopped")
 
@@ -159,6 +171,7 @@ def _heartbeat(worker_id: uuid.UUID) -> None:
     try:
         with begin() as conn:
             workers.heartbeat(conn, worker_id)
+        observability.HEARTBEATS.beat()
     except Exception as exc:
         log.warning("Heartbeat failed: %s", str(exc).strip()[:200])
 
@@ -167,7 +180,7 @@ def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Calla
     """The retention sweep loop (not started); ``on_result`` learns after each run
     whether every step succeeded."""
     from specivo_speech.blob.sweep import SweepLoop
-    from specivo_speech.housekeeper.retention import RetentionSweeper
+    from specivo_speech.housekeeper.retention import RetentionSweeper, WebhookRetention
     from specivo_speech.store.engine import sync_engine
     from specivo_speech.store.locks import RETENTION_LOCK, SessionLock
 
@@ -176,7 +189,10 @@ def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Calla
         settings.retention_limits(),
         batch=settings.housekeeper_sweep_batch,
         max_secs=settings.housekeeper_sweep_max_secs,
-        webhook_keep_secs=settings.webhook_deliveries_keep_days * 86400,
+        webhooks=WebhookRetention(
+            keep_secs=settings.webhook_deliveries_keep_days * 86400,
+            expiring_notice_secs=settings.webhook_file_expiring_hours * 3600,
+        ),
     )
     sweeper.on_result = on_result
     every = settings.housekeeper_sweep_secs

@@ -11,6 +11,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy import Connection, insert, select, update
 
@@ -67,6 +68,23 @@ def create(conn: Connection, tenant: TenantContext, new: NewTranscript) -> Trans
 def get(conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID) -> TranscriptRow | None:
     stmt = select(*_COLUMNS).where(transcripts.c.tenant_id == tenant.tenant_id, transcripts.c.id == transcript_id)
     return one_or_none(conn, stmt, TranscriptRow)
+
+
+@tenant_scoped
+def expiries(
+    conn: Connection, tenant: TenantContext, transcript_ids: Collection[uuid.UUID]
+) -> dict[uuid.UUID, datetime]:
+    """When each of these transcripts expires, for those still live that expire (a deleted
+    one, or one kept until deleted, is left out). Added in 0.3.0, for a job's ``result``."""
+    if not transcript_ids:
+        return {}
+    stmt = select(transcripts.c.id, transcripts.c.expires_at).where(
+        transcripts.c.tenant_id == tenant.tenant_id,
+        transcripts.c.id.in_(list(transcript_ids)),
+        transcripts.c.deleted_at.is_(None),
+        transcripts.c.expires_at.is_not(None),
+    )
+    return {row.id: row.expires_at for row in conn.execute(stmt)}
 
 
 @tenant_scoped

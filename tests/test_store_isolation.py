@@ -30,6 +30,9 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store import guard
 from specivo_speech.store.engine import abegin, async_engine, begin
 from specivo_speech.store.repos import (
+    claiming,
+    clock,
+    consumption,
     deletions,
     expiry,
     files,
@@ -56,6 +59,9 @@ from tests import helpers
 from tests.conftest import Tenant
 
 REPOSITORIES: tuple[ModuleType, ...] = (
+    claiming,
+    clock,
+    consumption,
     deletions,
     expiry,
     files,
@@ -472,6 +478,11 @@ MATRIX = {
         None,
     ),
     "files.last_use": (lambda c, t, d: files.last_use(c, t, d["file"]), None),
+    "files.expiring": (lambda c, t, d: files.expiring(c, t, 10 * 365 * 86400, 10), []),
+    "files.mark_expiry_noticed": (
+        lambda c, t, d: files.mark_expiry_noticed(c, t, d["file"], datetime(2100, 1, 1, tzinfo=UTC)),
+        False,
+    ),
     "files.extend_expiry": (
         lambda c, t, d: files.extend_expiry(c, t, d["file"], datetime(2100, 1, 1, tzinfo=UTC)),
         False,
@@ -506,6 +517,7 @@ MATRIX = {
     "jobs.get_many": (lambda c, t, d: jobs.get_many(c, t, [d["job"], d["running"]]), []),
     "jobs.scan": (lambda c, t, d: jobs.scan(c, t, jobs.ScanBounds(), 100), []),
     "jobs.reads_file": (lambda c, t, d: jobs.reads_file(c, t, d["file"]), False),
+    "jobs.producer": (lambda c, t, d: jobs.producer(c, t, d["file"], d["file"]), None),
     "jobs.cancel": (lambda c, t, d: jobs.cancel(c, t, d["running"]), None),
     "jobs.end_cancelled": (lambda c, t, d: jobs.end_cancelled(c, t, d["running"], worker_id=helpers.WORKER), False),
     "jobs.set_warnings": (lambda c, t, d: jobs.set_warnings(c, t, d["job"], [{"code": "x", "message": "x"}]), None),
@@ -544,15 +556,32 @@ MATRIX = {
     "job_events.list_for_job": (lambda c, t, d: job_events.list_for_job(c, t, d["job"]), []),
     "transcripts.get": (lambda c, t, d: transcripts.get(c, t, d["transcript"]), None),
     "transcripts.blob_keys": (lambda c, t, d: transcripts.blob_keys(c, t, [d["transcript"]]), set()),
+    "transcripts.expiries": (lambda c, t, d: transcripts.expiries(c, t, [d["transcript"]]), {}),
     "transcripts.is_stored": (
         lambda c, t, d: transcripts.is_stored(c, t, d["transcript"], d["transcript_key"]),
         False,
     ),
     "jobs.unfinished_ids": (lambda c, t, d: jobs.unfinished_ids(c, t, [d["running"], d["failed"]]), set()),
     "keys.list_for_tenant": (lambda c, t, d: keys.list_for_tenant(c, t), []),
+    "jobs.set_audio_ms": (
+        lambda c, t, d: jobs.set_audio_ms(c, t, d["running"], worker_id=helpers.WORKER, audio_ms=1),
+        False,
+    ),
+    "usage.sums": (
+        lambda c, t, d: usage.sums(c, t, datetime(2000, 1, 1, tzinfo=UTC), datetime(2100, 1, 1, tzinfo=UTC), ["kind"]),
+        [],
+    ),
+    "consumption.open_jobs": (lambda c, t, d: consumption.open_jobs(c, t), consumption.OpenJobs()),
+    "consumption.used_audio_ms": (lambda c, t, d: consumption.used_audio_ms(c, t, "month", recognize=False), 0),
+    "consumption.storage_bytes": (lambda c, t, d: consumption.storage_bytes(c, t), 0),
     "tenants.get_own": (lambda c, t, d: tenants.get_own(c, t).name, "south"),  # ty: ignore[missing-union-attribute]
     "outbox.take": (lambda c, t, d: outbox.take(c, t, d["event"]), None),
     "outbox.mark_dispatched": (lambda c, t, d: outbox.mark_dispatched(c, t, d["event"]), False),
+    "webhook_endpoints.clear_default": (lambda c, t, d: webhook_endpoints.clear_default(c, t), 0),
+    "webhook_endpoints.revoke_previous_secret": (
+        lambda c, t, d: webhook_endpoints.revoke_previous_secret(c, t, d["endpoint"]),
+        None,
+    ),
     "webhook_endpoints.get": (lambda c, t, d: webhook_endpoints.get(c, t, d["endpoint"]), None),
     "webhook_endpoints.list_for_tenant": (lambda c, t, d: webhook_endpoints.list_for_tenant(c, t), []),
     "webhook_endpoints.count": (lambda c, t, d: webhook_endpoints.count(c, t), 0),
@@ -570,8 +599,8 @@ MATRIX = {
         ),
         None,
     ),
-    "webhook_endpoints.subscribed": (
-        lambda c, t, d: webhook_endpoints.subscribed(c, t, "job.succeeded", datetime.now(UTC)),
+    "webhook_endpoints.targets": (
+        lambda c, t, d: webhook_endpoints.targets(c, t, "job.succeeded", datetime.now(UTC)),
         [],
     ),
     "webhook_endpoints.record_health": (
@@ -604,12 +633,14 @@ WRITERS = {
     "transcripts.create",
     "usage.add",
     "outbox.add",
+    "outbox.write",
     "keys.create",
     "keys.touch_last_used",
     "idempotency.claim",
     "webhook_endpoints.create",
     "webhook_deliveries.add",
     "deletions.record_jobs",
+    "deletions.announce_jobs",
     "deletions.record_purge",
 }
 
@@ -644,6 +675,8 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
         assert jobs.get(conn, north.context, north_data["failed"]) is not None
         transcript = transcripts.get(conn, north.context, north_data["transcript"])
         assert transcript is not None and transcript.deleted_at is None
+        expected = {north_data["transcript"]: transcript.expires_at} if transcript.expires_at else {}
+        assert transcripts.expiries(conn, north.context, [north_data["transcript"]]) == expected
         assert files.is_stored(conn, north.context, north_data["file"], north_data["file_key"])
         assert transcripts.blob_keys(conn, north.context, [north_data["transcript"]]) == {north_data["transcript_key"]}
         assert jobs.unfinished_ids(conn, north.context, [north_data["running"]]) == {north_data["running"]}

@@ -24,16 +24,19 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 
 from sqlalchemy import Connection
 
-from specivo_speech.core import pools
+from specivo_speech.core import metrics, pools
 from specivo_speech.core.errors import HandOverLimit
+from specivo_speech.core.observability import HEARTBEATS
+from specivo_speech.core.quotas import aged_priority
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.failures import job_cancelled
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import job_events, jobs, workers
+from specivo_speech.store.repos import claiming, job_events, jobs, workers
 from specivo_speech.store.rows import JobRow
 
 log = logging.getLogger("daemon.claims")
@@ -51,21 +54,77 @@ def report_state(
     given = {k: v for k, v in (("models", models), ("installed", installed)) if v is not None}
     with begin() as conn:
         workers.update_state(conn, worker_id, state=state, current_job_id=None, **given)
+    if state == "stopped":
+        HEARTBEATS.stopped()
+    else:
+        HEARTBEATS.beat()
 
 
-def claim(worker_id: uuid.UUID, config: QueueConfig, held: Sequence[str] = ()) -> JobRow | None:
+# The pools whose tenants take turns (``claiming.Turns``): conversions, edits and the
+# prepare stage share the media pool, often with one worker.
+TURN_POOLS = (pools.MEDIA,)
+
+
+@dataclass
+class TenantTurns:
+    """The tenants this worker served last in each pool of ``TURN_POOLS``, at most
+    ``size`` per pool, the most recent last. In memory: a restart forgets them, and each
+    worker keeps its own (with several workers, the running limit spreads tenants too)."""
+
+    size: int
+    recent: dict[str, tuple[uuid.UUID, ...]] = field(default_factory=dict)
+
+    def served(self, pool: str, tenant_id: uuid.UUID) -> None:
+        if self.size <= 0 or pool not in TURN_POOLS:
+            return
+        kept = tuple(t for t in self.recent.get(pool, ()) if t != tenant_id)
+        self.recent[pool] = (*kept, tenant_id)[-self.size :]
+
+    def snapshot(self) -> claiming.Turns | None:
+        return claiming.Turns(dict(self.recent)) if self.size > 0 and self.recent else None
+
+
+def claim(
+    worker_id: uuid.UUID, config: QueueConfig, held: Sequence[str] = (), turns: TenantTurns | None = None
+) -> JobRow | None:
     """Claim the best job of the worker's pools, with its event and the worker's state.
-    ``held``: the models the worker has loaded, for affinity (``jobs.Affinity``)."""
-    affinity = jobs.Affinity(frozenset(held), config.affinity_max_skip_secs, config.affinity_window)
+    ``held``: the models the worker has loaded, for affinity (``claiming.Affinity``);
+    ``turns``: the tenants it served last, which yield their turn (``claiming.Turns``)."""
+    claimant = claiming.Claimant(
+        worker_id,
+        config.lease_secs,
+        claiming.Affinity(frozenset(held), config.affinity_max_skip_secs, config.affinity_window),
+        claiming.ClaimPolicy(config.aging_secs, config.max_running_per_tenant),
+        turns.snapshot() if turns is not None else None,
+    )
     with begin() as conn:
-        job = jobs.claim_next(
-            conn, pools=config.pools, worker_id=worker_id, lease_secs=config.lease_secs, affinity=affinity
-        )
+        job = claiming.claim_next(conn, config.pools, claimant)
         if job is not None:
             tenant = TenantContext(job.tenant_id)
-            job_events.add(conn, tenant, job.id, "claimed", {"worker_id": str(worker_id), "pool": job.pool})
+            waited = queue_wait_secs(job)
+            data = {"worker_id": str(worker_id), "pool": job.pool, "wait_ms": round(waited * 1000)}
+            job_events.add(conn, tenant, job.id, "claimed", data)
             workers.update_state(conn, worker_id, state="busy", current_job_id=job.id)
+    if job is not None:
+        _count_claim(job, waited, config.aging_secs)
+        if turns is not None:
+            turns.served(job.pool, job.tenant_id)
     return job
+
+
+def queue_wait_secs(job: JobRow) -> float:
+    """How long the claimed job waited in its pool: from ``run_after`` (it became
+    claimable there) to its claim (``started_at``), both from the database's clock."""
+    if job.started_at is None:
+        return 0.0
+    return max(0.0, (job.started_at - job.run_after).total_seconds())
+
+
+def _count_claim(job: JobRow, waited: float, aging_secs: float) -> None:
+    pool, kind = metrics.label(job.pool), metrics.label(job.type)
+    metrics.QUEUE_WAIT.labels(kind, pool).observe(waited)
+    aged = aging_secs > 0 and aged_priority(job.priority, waited, aging_secs) > job.priority
+    metrics.JOB_CLAIMS.labels(pool, "true" if aged else "false").inc()
 
 
 def hand_back(job: JobRow, worker_id: uuid.UUID) -> bool:
@@ -79,6 +138,9 @@ def hand_back(job: JobRow, worker_id: uuid.UUID) -> bool:
             if outcome.status == "cancelled":
                 job_cancelled(conn, tenant, job.id, "hand_back")
     if outcome is not None:
+        metrics.HANDBACKS.labels(metrics.label(job.pool)).inc()
+        if outcome.status == "cancelled":
+            metrics.JOBS_FINISHED.labels(metrics.label(job.type), "cancelled", metrics.label(job.pool)).inc()
         log.info("Job %s handed back (now %s)", job.id, outcome.status)
     return outcome is not None
 
@@ -109,6 +171,7 @@ def end_cancelled(job: JobRow, worker_id: uuid.UUID) -> bool:
         if ours:
             job_cancelled(conn, tenant, job.id, "worker")
     if ours:
+        metrics.JOBS_FINISHED.labels(metrics.label(job.type), "cancelled", metrics.label(job.pool)).inc()
         log.info("Job %s cancelled", job.id)
     return ours
 
@@ -185,6 +248,7 @@ class Heartbeat:
         try:
             with begin() as conn:
                 workers.heartbeat(conn, self._worker_id)
+            HEARTBEATS.beat()
         except Exception as exc:
             log.warning("Worker heartbeat failed: %s", str(exc).strip()[:200])
         self._call_on_beat()
@@ -217,6 +281,7 @@ class Heartbeat:
         else:
             self.beats += 1
             self._last_ok = time.monotonic()
+            HEARTBEATS.beat()
             self._call_on_beat()
             if ours:
                 return True

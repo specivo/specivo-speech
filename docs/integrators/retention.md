@@ -12,12 +12,13 @@ and when, how you choose a period, and what you get when you read something that
 | An upload with `ttl_seconds` | Exactly `ttl_seconds` after the upload, whether jobs used it or not | `expires_at` of the file |
 | A conversion's or an edit's output file | The job's `request.expiry.output_days` (7 days unless set otherwise) after it was made | `expires_at` of the file |
 | Recognition audio (`role: recognition`) | As long as the file it was made from | `expires_at` is null |
-| A transcript | The job's `request.expiry.transcript_days` (30 days unless set otherwise) after it was stored | `request.expiry.transcript_days` of the job |
+| A transcript | The job's `request.expiry.transcript_days` (30 days unless set otherwise) after it was stored | `result.transcript_expires_at` of the job (added in 0.3.0; null once the transcript is gone; a past time: expired, deletion pending) |
 | A job's record | The job's `request.expiry.job_days` (90 days unless set otherwise) after it ended, and never before its transcript is gone | `expires_at` of the job |
 
-A null `expires_at` means the item is kept until it is deleted. Files and jobs created before
-0.2.0 have no expiry, and neither have the jobs submitted before it (their `request.expiry` is
-absent), nor their transcripts and outputs.
+A null `expires_at` (or `transcript_expires_at` while the transcript is still there) means the
+item is kept until it is deleted. Files and jobs created before 0.2.0 have no expiry, and neither
+have the jobs submitted before it (their `request.expiry` is absent), nor their transcripts and
+outputs.
 
 The operator sets the defaults, and can give your tenant longer or shorter periods up to the
 deployment's cap ([Retention and deletion](../operators/retention.md)). Deletion runs a few
@@ -85,8 +86,9 @@ tenant, answers `404`.
 | `GET /v1/files/{id}/content` | `409 file_deleted` | The same |
 | `GET /v1/jobs/{id}` | `404` once the record has expired | `404` |
 
-`410` is final: do not retry. A deleted file's tombstone and a transcript's tombstone go when
-their job's record goes, and a file's tombstone goes once no job refers to it.
+`410` is final: do not retry. A transcript's tombstone goes with its job's record. A deleted
+file's tombstone goes once no job or other file refers to it and it is older than the
+deployment's longest job retention (at least 7 days); a deployment without that cap keeps it.
 
 ## Receipts
 

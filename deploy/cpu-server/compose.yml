@@ -21,7 +21,17 @@
 #   jobs every QUEUE_POLL_SECS instead of waiting for a notification.
 # - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
 #   CPU weight, so the host's other services keep priority.
-# - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
+# - Database roles (0.3.0): POSTGRES_USER and POSTGRES_PASSWORD in .env are the schema
+#   owner's, used only by the one-off `speech-migrate` service (run at every `up`): it
+#   migrates and grants each process its own role (`specivo-speech roles grant
+#   --create`). Every other service connects as its role (DB_ROLE_PREFIX, default
+#   speech_: speech_api, speech_realtime, speech_worker, speech_media,
+#   speech_housekeeper) with data rights only and MIGRATE_ON_START=false. Set the
+#   roles' passwords in .env: SPEECH_DB_PASSWORD_API, _REALTIME, _WORKER, _MEDIA,
+#   _HOUSEKEEPER. The owner needs CREATEROLE for --create (or a DBA runs the output of
+#   `specivo-speech roles sql`). env_file hands the whole .env to every container:
+#   x-no-db-secrets blanks the owner's and every role's password in each service but
+#   speech-migrate, and each service sets only its own role's password.
 # - Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
 #   daemon, the media worker and the housekeeper (BLOB_STORE=local). For S3-compatible object storage
 #   instead, set in .env (see .env.example) and drop the `blobs` mounts:
@@ -29,6 +39,16 @@
 #     S3_BUCKET=speech-blobs
 #     S3_ENDPOINT_URL=https://s3.example.test   (empty for AWS)
 #     S3_ACCESS_KEY_ID=...  S3_SECRET_ACCESS_KEY=...
+# Data directory (SPEECH_DATA_DIR): unset, the stored data lives in named Docker volumes
+# (blobs). Set it to an absolute host path (or one starting with ./, relative to this
+# file) and every service that shares data mounts a fixed layout under it instead:
+#   $SPEECH_DATA_DIR/blobs     uploads and transcripts (BLOB_STORE=local), /data/blobs
+#   $SPEECH_DATA_DIR/models    the models directory, /models (MODELS_HOST_DIR overrides it)
+# The folder must belong to the container user: create blobs and models in it (docker would
+# create them as root), then chown -R 10005:10005 on those two
+# (see docs/operators/data-directory.md, which also moves existing volumes into it and
+# overrides a single mount in compose.override.yml). The media worker's scratch stays a
+# named volume: it holds nothing worth keeping.
 # - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
 #   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
 #   (the default), never download, and load only installed models. Install them first
@@ -36,7 +56,7 @@
 #     docker compose run --rm models install MODEL_ID... [--device cpu|cuda]
 #     docker compose run --rm models list
 #     docker compose run --rm models verify
-#   The directory (${MODELS_HOST_DIR:-./models}, relative to this file) must belong to
+#   The directory (${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}, relative to this file) must belong to
 #   uid 10005, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR. Gated models
 #   (pyannote-community-1) need their terms accepted on the hub, `--accept-terms ID` and
 #   HF_TOKEN for that one command (`run --rm -e HF_TOKEN models install ...`). Models whose
@@ -64,17 +84,57 @@ x-common: &common
     driver: json-file
     options: {max-size: 10m, max-file: "3", compress: "true"}
 
+# env_file passes every line of .env; these blank the database passwords a service must
+# not hold (an empty value is "not set").
+x-no-db-secrets: &no-db-secrets
+  POSTGRES_PASSWORD: ""
+  POSTGRES_PASSWORD_FILE: ""
+  SPEECH_DB_PASSWORD_API: ""
+  SPEECH_DB_PASSWORD_WORKER: ""
+  SPEECH_DB_PASSWORD_MEDIA: ""
+  SPEECH_DB_PASSWORD_REALTIME: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
+
+# The webhook key (SPEECH_SECRET_KEY, and the earlier keys of a rotation) seals and opens the
+# endpoints' signing secrets: only speech-api and speech-housekeeper use it (the daemons no
+# longer read it since 0.3.0; the realtime worker loads it unused), so the other services get it
+# blanked like the passwords above.
+x-no-webhook-secrets: &no-webhook-secrets
+  SPEECH_SECRET_KEY: ""
+  SPEECH_PREVIOUS_SECRET_KEYS: ""
+
+# Every process serves /metrics, /healthz and /readyz on its own probe port (METRICS_PORT),
+# apart from its API port and with no key, so it is never published: Prometheus and the
+# health checks below reach it inside the network (deploy/observability scrapes :9400).
+x-role-env: &role-env
+  <<: *no-db-secrets
+  MIGRATE_ON_START: "false"
+  METRICS_PORT: "9400"
+  METRICS_HOST: 0.0.0.0
+
 services:
+  speech-migrate:
+    <<: *common
+    restart: "no"
+    command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
+    environment: *no-webhook-secrets
+    read_only: true
+    networks: [db_net]
+
   speech-api:
     <<: *common
     command: ["specivo-speech", "api"]
     environment:
-      MIGRATE_ON_START: "true"
+      <<: *role-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}api
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
+    depends_on:
+      speech-migrate: {condition: service_completed_successfully}
     cpus: 0.5
     mem_limit: 512m
     memswap_limit: 512m
     volumes:
-      - blobs:/data/blobs
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     networks: [db_net, speech_net]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
@@ -87,6 +147,9 @@ services:
     <<: *common
     command: ["specivo-speech", "realtime"]
     environment:
+      <<: [*role-env, *no-webhook-secrets]
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}realtime
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:?set SPEECH_DB_PASSWORD_REALTIME}
       REALTIME_PORT: "8000"
       DEVICE: cpu   # here, not in .env: environment wins over env_file
       MODELS_DIR: /models
@@ -96,18 +159,18 @@ services:
       # mem_limit: the catalogue's memory_mb of every pinned model together, plus the
       # largest decode_mb among them.
       WHISPER_THREADS: "2"
-      # Torch threads (GigaAM): the CPUs below.
+      # Torch threads of the whole process (GigaAM): the CPUs below.
       TORCH_NUM_THREADS: "2"
       # Pinned models that do not fit this (MB: memory_mb of all of them plus the largest
       # decode_mb) keep the worker not ready with a clear log line, instead of being
-      # killed at mem_limit. gigaam-v4-ctc: 1450 + 800.
-      REALTIME_MEMORY_BUDGET_MB: "2300"
+      # killed at mem_limit. gigaam-v4-ctc: 1450 + 950.
+      REALTIME_MEMORY_BUDGET_MB: "2400"
     cpus: 2
     mem_limit: 3500m
     memswap_limit: 3500m
     cpu_shares: 1024
     volumes:
-      - ${MODELS_HOST_DIR:-./models}:/models:ro
+      - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
     # Audio is decoded here too (ffmpeg on short phrases, under the same Landlock
     # sandbox and limits): a read-only root, and its scratch is a small private /tmp.
     # Landlock does not block UDP, Unix sockets with a path, or netlink: never mount a
@@ -117,7 +180,7 @@ services:
       - /tmp:size=64m,mode=0700,uid=10005,gid=10005
     networks: [db_net, speech_net]
     depends_on:
-      speech-api: {condition: service_healthy}   # schema migrated before keys are read
+      speech-migrate: {condition: service_completed_successfully}
     healthcheck:
       # Ready: every pinned model (REALTIME_MODELS) loaded and warm, the database answering.
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
@@ -136,6 +199,9 @@ services:
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
     environment:
+      <<: [*role-env, *no-webhook-secrets]
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in speech-media
       DEVICE: cpu
       COMPUTE_TYPE: int8
@@ -165,15 +231,21 @@ services:
     memswap_limit: 10g
     cpu_shares: 256
     volumes:
-      - blobs:/data/blobs
-      - ${MODELS_HOST_DIR:-./models}:/models:ro
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
+      - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
     # No way out: webhooks are delivered by speech-housekeeper (since 0.2.0). The internal
     # database network of the workers (see speech-media), not db_net, which carries other
     # services of the host and may route out. With BLOB_STORE=s3, attach the endpoint to
     # it as for speech-media.
     networks: [media_db_net]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     depends_on:
-      speech-api: {condition: service_healthy}
+      speech-migrate: {condition: service_completed_successfully}
 
   models:
     <<: *common
@@ -185,10 +257,11 @@ services:
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
     environment:
+      <<: [*no-db-secrets, *no-webhook-secrets]
       MODELS_DIR: /models
       DEVICE: cpu
     volumes:
-      - ${MODELS_HOST_DIR:-./models}:/models
+      - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models
     networks: [default]   # the internet; no database needed
 
   speech-housekeeper:
@@ -199,6 +272,10 @@ services:
     # deliveries are leased). SIGTERM: attempts in flight finish (WEBHOOK_TIMEOUT_SECS),
     # the sweeps stop between items.
     command: ["specivo-speech", "housekeeper"]
+    environment:
+      <<: *role-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:?set SPEECH_DB_PASSWORD_HOUSEKEEPER}
     stop_grace_period: 30s
     cpus: 0.5
     mem_limit: 512m
@@ -208,10 +285,16 @@ services:
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=10005,gid=10005
     volumes:
-      - blobs:/data/blobs   # BLOB_STORE=local: it deletes expired content
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs   # BLOB_STORE=local: it deletes expired content
     networks: [db_net, default]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     depends_on:
-      speech-api: {condition: service_healthy}   # schema migrated
+      speech-migrate: {condition: service_completed_successfully}
 
   speech-media:
     <<: *common
@@ -227,6 +310,9 @@ services:
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
     environment:
+      <<: [*role-env, *no-webhook-secrets]
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}media
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
@@ -247,7 +333,7 @@ services:
       - media-scratch:/data/scratch
       # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
       # (read-write). With S3, drop this mount.
-      - blobs:/data/blobs
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     # A network of its own that holds only the database (or its pooler): not db_net,
     # which carries other services of the host. Create it once, internal (no way out),
     # and attach the database to it:
@@ -257,8 +343,14 @@ services:
     # BLOB_STORE=s3 the worker also needs the endpoint: attach the endpoint (or a proxy
     # that forwards only to it) to this network as well, never a network with a way out.
     networks: [media_db_net]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     depends_on:
-      speech-api: {condition: service_healthy}
+      speech-migrate: {condition: service_completed_successfully}
 
 volumes:
   blobs:

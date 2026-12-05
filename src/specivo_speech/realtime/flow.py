@@ -1,4 +1,4 @@
-"""One recognize request, from the checked key to the answer (both routes run it).
+"""One recognize request, from the checked key to the answer.
 
 Ready check, routing, the body read into memory, the in-memory decode (at most
 ``_MAX_PARALLEL_DECODES`` at once, refused as ``busy`` beyond), the length check, the
@@ -14,18 +14,23 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Request
 
+from specivo_speech.api.auth import Principal
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
-from specivo_speech.core.settings import RealtimeSettings
+from specivo_speech.api.v1.services import admission
+from specivo_speech.core import metrics, quotas
+from specivo_speech.core.settings import RealtimeSettings, get_settings
 from specivo_speech.realtime import audio, usage
 from specivo_speech.realtime.body import bad_audio, read_audio
+from specivo_speech.realtime.gate import Busy
 from specivo_speech.realtime.pinned import PinnedModels
-from specivo_speech.realtime.service import Busy, DeadlineExceeded, Recognition, RecognizeService
+from specivo_speech.realtime.service import DeadlineExceeded, Recognition, RecognizeService
 from specivo_speech.realtime.usage import RecognizeUsage
 from specivo_speech.registry.catalogue import ModelEntry
+from specivo_speech.store.engine import abegin
 
 log = logging.getLogger("realtime")
 
@@ -37,6 +42,24 @@ MAX_PARALLEL_BODIES = 16
 _DECODE_MARGIN_SECS = 1.0
 # The language of a detecting model's answer when it never ran (silence).
 UNDETERMINED = "und"
+
+
+class Slots(asyncio.Semaphore):
+    """A semaphore that knows its size and how many of its slots are taken (the status)."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(limit)
+        self.limit = limit
+        self.in_use = 0
+
+    async def acquire(self) -> Literal[True]:
+        await super().acquire()
+        self.in_use += 1
+        return True
+
+    def release(self) -> None:
+        self.in_use -= 1
+        super().release()
 
 
 @dataclass(frozen=True)
@@ -53,6 +76,16 @@ class Answer:
     usage: RecognizeUsage
 
 
+async def _within_quota(principal: Principal) -> None:
+    """429 ``quota_exceeded`` once the tenant's recognize audio of the UTC day reached its
+    ``recognize_seconds_per_day`` (``api.v1.services.admission``); no query without one."""
+    settings = get_settings()
+    if not quotas.limit(principal.tenant_quotas, quotas.RECOGNIZE_SECONDS_PER_DAY, settings):
+        return
+    async with abegin(principal.tenant) as conn:
+        await conn.run_sync(admission.check_recognize, principal.tenant, principal.tenant_quotas, settings)
+
+
 def _busy() -> ApiError:
     return retry_later(503, ErrorCode.BUSY, "The recogniser is busy; retry shortly.", 1)
 
@@ -64,7 +97,6 @@ class _Clock:
 
     request: Request
     params: Params
-    legacy: bool
     loop: asyncio.AbstractEventLoop
     start: float
     deadline: float
@@ -75,17 +107,43 @@ class _Clock:
         return int((self.loop.time() - t) * 1000)
 
 
-async def run(request: Request, params: Params, *, legacy: bool = False) -> Answer:
+async def run(request: Request, params: Params) -> Answer:
+    """One recognize call, counted in ``speech_recognize_*`` by model and outcome."""
+    started = time.monotonic()
+    code = "error"
+    try:
+        answer = await _run(request, params)
+        code = "ok"
+        return answer
+    except ApiError as exc:
+        code = str(exc.code)
+        raise
+    finally:
+        _observe(request, code, time.monotonic() - started)
+
+
+def _observe(request: Request, code: str, seconds: float) -> None:
+    model = metrics.label(getattr(request.state, "model_id", None)) or "none"
+    metrics.RECOGNIZE_REQUESTS.labels(model, metrics.label(code)).inc()
+    metrics.RECOGNIZE_SECONDS.labels(model, metrics.label(code)).observe(seconds)
+    timings = getattr(request.state, "timings", None) or {}
+    if "wait" in timings:
+        metrics.RECOGNIZE_WAIT.labels(model).observe(timings["wait"] / 1000)
+
+
+async def _run(request: Request, params: Params) -> Answer:
     cfg: RealtimeSettings = request.app.state.settings
     models: PinnedModels | None = request.app.state.models
     loop = asyncio.get_running_loop()
     start = loop.time()
-    clock = _Clock(request, params, legacy, loop, start, start + cfg.deadline_secs, cfg.deadline_secs, {})
+    clock = _Clock(request, params, loop, start, start + cfg.deadline_secs, cfg.deadline_secs, {})
     request.state.timings = clock.timings  # read by the failure log line
 
     if models is None or not models.ready:
         raise retry_later(503, ErrorCode.NOT_READY, "The models are loading.", 5)
-    service, entry, language = models.route(params.model, params.language, legacy=legacy)
+    await _within_quota(request.state.principal)
+    service, entry, language = models.route(params.model, params.language)
+    request.state.model_id = entry.id
 
     decoded = await _decode(request, cfg, clock)
     request.state.audio_ms = decoded.duration_ms
@@ -107,6 +165,7 @@ async def run(request: Request, params: Params, *, legacy: bool = False) -> Answ
     else:
         result, wait_ms, inference_ms = await _infer(clock, service, decoded, language, usage_of)
 
+    clock.timings["wait"] = wait_ms  # read by the metrics too
     timings = {**clock.timings, "wait": wait_ms, "inference": inference_ms, "total": clock.ms_since(start)}
     log.info(
         "request %s key=%s model=%s audio_ms=%d decode=%d wait=%d inference=%d total=%d",
@@ -173,8 +232,14 @@ async def _infer(
 ) -> tuple[Recognition, int, int]:
     t_model = clock.loop.time()
     try:
+        state = clock.request.state
         return await service.recognize(
-            decoded.pcm, clock.params.words, clock.deadline, clock.request.state.request_id, language=language
+            decoded.pcm,
+            clock.params.words,
+            clock.deadline,
+            state.request_id,
+            language=language,
+            tenant=state.principal.tenant.tenant_id,
         )
     except Busy as exc:
         clock.timings["wait"] = clock.ms_since(t_model)
@@ -192,10 +257,7 @@ async def _infer(
 def _body(
     clock: _Clock, entry: ModelEntry, decoded: audio.DecodedAudio, result: Recognition, timings: dict[str, int]
 ) -> dict[str, Any]:
-    params, legacy = clock.params, clock.legacy
-    text_raw = result.text_raw
-    if text_raw is None and legacy:
-        text_raw = result.text  # 0.1.0 answered both fields
+    params = clock.params
     body: dict[str, Any] = {
         "request_id": clock.request.state.request_id,
         "model": entry.id,
@@ -208,11 +270,11 @@ def _body(
         },
         "no_speech": not (result.text or result.text_raw),
         "text": result.text if params.text in ("both", "punctuated") else None,
-        "text_raw": text_raw if params.text in ("both", "raw") else None,
+        "text_raw": result.text_raw if params.text in ("both", "raw") else None,
         "timings_ms": timings,
     }
     if params.words:
-        body["words"] = _words(result, params.text) if entry.native_word_timings or legacy else None
+        body["words"] = _words(result, params.text) if entry.native_word_timings else None
     return body
 
 

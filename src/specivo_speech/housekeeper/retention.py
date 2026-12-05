@@ -24,6 +24,8 @@ waits for the next run). A row that fails is logged and skipped; the others go o
 5. **Receipts** older than ``RETENTION_RECEIPT_DAYS``.
 6. Expired ``Idempotency-Key`` records.
 7. **Webhook deliveries** and outbox events older than ``WEBHOOK_DELIVERIES_KEEP_DAYS``.
+8. **Expiry notices** (added in 0.3.0, ``housekeeper.notices``): ``file.expiring`` events
+   for files that expire within ``WEBHOOK_FILE_EXPIRING_HOURS``.
 
 Every step finds its rows across tenants (``@cross_tenant``, through a partial index on
 the expiry) and deletes each tenant's rows in a transaction of that tenant, checking the
@@ -45,12 +47,13 @@ from itertools import groupby
 from typing import Any
 
 from specivo_speech.blob.base import BlobStore
+from specivo_speech.core import metrics
 from specivo_speech.core.ids import time_bound
 from specivo_speech.core.retention import DAY, Limits
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.housekeeper import purge
+from specivo_speech.housekeeper import notices, purge
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import deletions, expiry, files, idempotency, transcripts
+from specivo_speech.store.repos import audit, clock, deletions, expiry, files, idempotency, transcripts
 from specivo_speech.webhooks import dispatch
 
 log = logging.getLogger("housekeeper.retention")
@@ -73,12 +76,41 @@ class RetentionReport:
     receipts: int = 0
     idempotency_keys: int = 0
     webhook_deliveries: int = 0
+    expiry_notices: int = 0  # file.expiring events written
     tenants_purged: int = 0
     leftovers: int = 0  # purged tenants with rows or blobs of requests that were in flight
     blobs_removed: int = 0
+    audit_rows: int = 0  # audit rows past their retention
     errors: int = 0  # rows, tenants or blobs that failed (logged and skipped)
     failed_steps: list[str] = field(default_factory=list)
     complete: bool = True  # False: stopped (deadline or shutdown) before the last step
+
+
+_AUDITED = (
+    "files",
+    "transcripts",
+    "jobs",
+    "tombstones",
+    "receipts",
+    "idempotency_keys",
+    "webhook_deliveries",
+    "tenants_purged",
+    "blobs_removed",
+    "errors",
+)
+
+
+def _audit(report: RetentionReport) -> None:
+    """One ``retention.run`` row for a run that deleted something or failed somewhere
+    (a run with nothing to do writes none)."""
+    counts = {name: getattr(report, name) for name in _AUDITED}
+    if not any(counts.values()) and not report.failed_steps:
+        return
+    try:
+        with begin() as conn:
+            audit.record(conn, audit.AuditEntry(audit.Action.RETENTION_RUN, "system", details=counts))
+    except Exception as exc:
+        log.warning("Retention sweep: could not write its audit row: %s", type(exc).__name__)
 
 
 def _by_tenant(rows: Iterable[Any]) -> list[tuple[uuid.UUID, list[uuid.UUID]]]:
@@ -86,27 +118,33 @@ def _by_tenant(rows: Iterable[Any]) -> list[tuple[uuid.UUID, list[uuid.UUID]]]:
     return [(tenant_id, [r.id for r in group]) for tenant_id, group in groupby(ordered, key=lambda r: r.tenant_id)]
 
 
-def remove_blobs(store: BlobStore, tenant: TenantContext, keys: Sequence[str]) -> int:
-    """Remove a deletion's blobs; how many went. One left behind belongs to no live row,
-    so the blob sweep removes it later."""
-    blobs = store.for_tenant(tenant)
-    removed = 0
-    for key in keys:
-        try:
-            blobs.delete(key)
-            removed += 1
-        except Exception as exc:
-            log.warning("Could not remove a blob of tenant %s: %s", tenant.tenant_id, str(exc).strip()[:200])
-    return removed
-
-
 def _finish(store: BlobStore, tenant: TenantContext, deletion: deletions.Deletion, report: RetentionReport) -> None:
-    removed = remove_blobs(store, tenant, deletion.keys)
+    removed = store.for_tenant(tenant).remove(deletion.keys)
     report.blobs_removed += removed
     report.errors += len(deletion.keys) - removed
     if deletion.receipt_id is not None:
         with begin(tenant) as conn:
             deletions.complete(conn, tenant, deletion.receipt_id, removed)
+
+
+# The rows of a run counted in ``speech_retention_deleted_total``, by kind.
+_DELETED_KINDS = (
+    "files",
+    "transcripts",
+    "jobs",
+    "tombstones",
+    "receipts",
+    "idempotency_keys",
+    "webhook_deliveries",
+    "tenants_purged",
+    "blobs_removed",
+)
+
+
+def _count(report: RetentionReport) -> None:
+    for kind in _DELETED_KINDS:
+        if amount := getattr(report, kind):
+            metrics.RETENTION_DELETED.labels(kind).inc(amount)
 
 
 class _Budget:
@@ -120,6 +158,15 @@ class _Budget:
         return (self.stop is not None and self.stop.is_set()) or time.monotonic() > self.deadline
 
 
+@dataclass(frozen=True)
+class WebhookRetention:
+    """The sweep's webhook steps: deliveries kept ``keep_secs`` (None: not pruned), and
+    ``file.expiring`` notices ``expiring_notice_secs`` before an expiry (0: none)."""
+
+    keep_secs: float | None = None
+    expiring_notice_secs: float = 0.0
+
+
 class RetentionSweeper:
     """One retention run (``run_once``); ``blob.sweep.SweepLoop`` runs it periodically."""
 
@@ -130,13 +177,13 @@ class RetentionSweeper:
         *,
         batch: int = 500,
         max_secs: float = 120.0,
-        webhook_keep_secs: float | None = None,
+        webhooks: WebhookRetention | None = None,
     ) -> None:
         self.store = store
         self.limits = limits
         self.batch = batch
         self.max_secs = max_secs
-        self.webhook_keep_secs = webhook_keep_secs
+        self.webhooks = webhooks or WebhookRetention()
         # Told after each run whether every step succeeded (the worker row's health).
         self.on_result: Callable[[bool], None] | None = None
 
@@ -157,6 +204,8 @@ class RetentionSweeper:
             ("receipts", self._receipts),
             ("idempotency_keys", self._idempotency_keys),
             ("webhook_deliveries", self._webhook_deliveries),
+            ("expiry_notices", self._expiry_notices),
+            ("audit_log", self._audit_log),
         ]
 
     def run_once(self, stop: threading.Event | None = None) -> RetentionReport:
@@ -174,9 +223,21 @@ class RetentionSweeper:
         if budget.spent():
             report.complete = False
         log.info("Retention sweep: %s", report)
+        _count(report)
+        _audit(report)
         if self.on_result is not None:
             self.on_result(not report.failed_steps and not report.errors)
         return report
+
+    def _audit_log(self, report: RetentionReport, budget: _Budget) -> None:
+        """Audit rows past ``audit_settings.retention_days``, through the owner's
+        ``audit_log_expire`` (which writes its own ``audit_log.expired`` row)."""
+        while not budget.spent():
+            with begin() as conn:
+                removed = audit.expire(conn, self.batch)
+            report.audit_rows += removed
+            if removed < self.batch:
+                return
 
     def _batches(
         self,
@@ -260,8 +321,8 @@ class RetentionSweeper:
 
     def _expire_file(self, tenant: TenantContext, file_id: uuid.UUID) -> deletions.Deletion | None:
         """Delete one expired file (and its recognition audio); None when it stays."""
-        now = datetime.now(UTC)
         with begin(tenant) as conn:
+            now = clock.now(conn)  # the clock ``expires_at`` and ``finished_at`` were set by
             file = files.get(conn, tenant, file_id, lock="update")
             if file is None or file.status == "deleted" or file.expires_at is None or file.expires_at > now:
                 return deletions.Deletion(None, [], [])
@@ -334,6 +395,8 @@ class RetentionSweeper:
         days = self.limits.receipt_days
         if days is None:
             return
+        # Receipts are compared by their UUID v7 id, whose time is the writing process's
+        # clock, not the database's (``dispatch.prune`` does the same).
         before = time_bound(datetime.now(UTC) - timedelta(days=days), after=False)
         while not budget.spent():
             with begin() as conn:
@@ -351,5 +414,12 @@ class RetentionSweeper:
                 return
 
     def _webhook_deliveries(self, report: RetentionReport, budget: _Budget) -> None:
-        if self.webhook_keep_secs is not None:
-            report.webhook_deliveries += dispatch.prune(self.webhook_keep_secs, batch=self.batch)
+        if self.webhooks.keep_secs is not None:
+            report.webhook_deliveries += dispatch.prune(self.webhooks.keep_secs, batch=self.batch)
+
+    # -- 8. expiry notices -----------------------------------------------------------
+
+    def _expiry_notices(self, report: RetentionReport, budget: _Budget) -> None:
+        written, failed = notices.notify_expiring(self.webhooks.expiring_notice_secs, self.batch, budget.spent)
+        report.expiry_notices += written
+        report.errors += failed
