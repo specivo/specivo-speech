@@ -4,8 +4,8 @@ Revision ID: 0005_quotas
 Revises: 0004_retention
 
 - ``jobs.audio_ms``: the job's audio in milliseconds, set at submit (the input's probed
-  duration, or its size at the lowest bit rate) and replaced by the probe of the prepare
-  stage. No index: it is summed over a tenant's open jobs, which
+  duration, or its size at ``ADMISSION_AUDIO_KBPS``) and replaced by the probe of the
+  prepare stage. No index: it is summed over a tenant's open jobs, which
   ``ix_jobs_tenant_id_id_open`` finds, and over a pool's queued jobs (``ix_jobs_claim``).
 
 Existing rows: nothing is backfilled. Jobs queued before the upgrade have no audio length

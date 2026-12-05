@@ -75,58 +75,90 @@ class TestBuckets:
         assert rate_limit.key_per_minute(limits) == expected
 
 
+BUDGET = rate_limit.Budget(30, 3)
+
+
+def _try(address: str | None, key_hash: str = "h", prefix: str = "ssk_aaaaaaaa") -> rate_limit.Attempt:
+    return rate_limit.Attempt(address, key_hash, prefix)
+
+
 class TestAuthThrottle:
     def test_an_address_past_its_failures_waits(self) -> None:
         clock = FakeClock()
         throttle = rate_limit.AuthThrottle(clock)
         for _ in range(3):
-            assert throttle.refused("198.51.100.7", "h", 30, 3) is None
-            throttle.failed("198.51.100.7", "h", 30, 3)
-        assert throttle.refused("198.51.100.7", "h", 30, 3) == 2
-        assert throttle.refused("198.51.100.8", "h", 30, 3) is None  # another address
+            assert throttle.refused(_try("198.51.100.7"), BUDGET) is None
+            throttle.failed(_try("198.51.100.7"), BUDGET)
+        assert throttle.refused(_try("198.51.100.7"), BUDGET) == 2
+        assert throttle.refused(_try("198.51.100.8"), BUDGET) is None  # another address
         clock.now += 2
-        assert throttle.refused("198.51.100.7", "h", 30, 3) is None
+        assert throttle.refused(_try("198.51.100.7"), BUDGET) is None
 
     def test_failures_beyond_an_empty_bucket_do_not_lengthen_the_wait(self) -> None:
         throttle = rate_limit.AuthThrottle(FakeClock())
         for _ in range(50):
-            throttle.failed("198.51.100.7", "h", 30, 3)
-        assert throttle.refused("198.51.100.7", "h", 30, 3) == 2
+            throttle.failed(_try("198.51.100.7"), BUDGET)
+        assert throttle.refused(_try("198.51.100.7"), BUDGET) == 2
+
+    def test_another_prefix_from_the_same_address_keeps_its_budget(self) -> None:
+        throttle = rate_limit.AuthThrottle(FakeClock())
+        for _ in range(3):
+            throttle.failed(_try("198.51.100.7", prefix="ssk_attacker"), BUDGET)
+        assert throttle.refused(_try("198.51.100.7", prefix="ssk_attacker"), BUDGET) is not None
+        assert throttle.refused(_try("198.51.100.7", prefix="ssk_customer"), BUDGET) is None
+
+    def test_the_address_backstop_across_prefixes(self) -> None:
+        throttle = rate_limit.AuthThrottle(FakeClock())
+        for n in range(3 * rate_limit.ADDRESS_FACTOR):
+            throttle.failed(_try("198.51.100.7", prefix=f"ssk_{n:08d}"), BUDGET)
+        assert throttle.refused(_try("198.51.100.7", prefix="ssk_customer"), BUDGET) is not None
 
     def test_a_key_that_authenticated_lately_passes(self) -> None:
         clock = FakeClock()
         throttle = rate_limit.AuthThrottle(clock)
         throttle.succeeded("good-hash")
         for _ in range(3):
-            throttle.failed("198.51.100.7", "bad-hash", 30, 3)
-        assert throttle.refused("198.51.100.7", "good-hash", 30, 3) is None
-        assert throttle.refused("198.51.100.7", "other-hash", 30, 3) is not None
+            throttle.failed(_try("198.51.100.7", "bad-hash"), BUDGET)
+        assert throttle.refused(_try("198.51.100.7", "good-hash"), BUDGET) is None
+        assert throttle.refused(_try("198.51.100.7", "other-hash"), BUDGET) is not None
         clock.now += rate_limit.KNOWN_GOOD_SECS + 1
         for _ in range(3):
-            throttle.failed("198.51.100.7", "bad-hash", 30, 3)
-        assert throttle.refused("198.51.100.7", "good-hash", 30, 3) is not None  # no longer known
+            throttle.failed(_try("198.51.100.7", "bad-hash"), BUDGET)
+        assert throttle.refused(_try("198.51.100.7", "good-hash"), BUDGET) is not None  # no longer known
 
     def test_a_revoked_key_loses_its_pass(self) -> None:
         throttle = rate_limit.AuthThrottle(FakeClock())
         throttle.succeeded("revoked")
         for _ in range(3):
-            throttle.failed("198.51.100.7", "revoked", 30, 3)
-        assert throttle.refused("198.51.100.7", "revoked", 30, 3) is not None
+            throttle.failed(_try("198.51.100.7", "revoked"), BUDGET)
+        assert throttle.refused(_try("198.51.100.7", "revoked"), BUDGET) is not None
 
     def test_ipv6_counts_by_its_64(self) -> None:
         throttle = rate_limit.AuthThrottle(FakeClock())
         for host in ("2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2:ffff::9"):
-            throttle.failed(host, "h", 30, 3)
-        assert throttle.refused("2001:db8:1:2::77", "h", 30, 3) is not None
-        assert throttle.refused("2001:db8:1:3::1", "h", 30, 3) is None
-        assert rate_limit.address_key("2001:db8:1:2::1") == "2001:db8:1:2::/64"
-        assert rate_limit.address_key("198.51.100.7") == "198.51.100.7"
+            throttle.failed(_try(host), BUDGET)
+        assert throttle.refused(_try("2001:db8:1:2::77"), BUDGET) is not None
+        assert throttle.refused(_try("2001:db8:1:3::1"), BUDGET) is None
+
+    @pytest.mark.parametrize(
+        ("address", "expected"),
+        [
+            ("2001:db8:1:2::1", "2001:db8:1:2::/64"),
+            ("198.51.100.7", "198.51.100.7"),
+            (None, "unknown"),
+            ("", "unknown"),
+            ("x" * 5000, "unknown"),  # a spoofed header never becomes a key of its own
+        ],
+    )
+    def test_address_keys(self, address, expected: str) -> None:
+        assert rate_limit.address_key(address) == expected
 
     def test_off(self) -> None:
         throttle = rate_limit.AuthThrottle(FakeClock())
+        off = rate_limit.Budget(0, 3)
         for _ in range(100):
-            throttle.failed("198.51.100.7", "h", 0, 3)
-        assert throttle.refused("198.51.100.7", "h", 0, 3) is None
+            throttle.failed(_try("198.51.100.7"), off)
+        assert throttle.refused(_try("198.51.100.7"), off) is None
 
 
 def _limit_key(tenant: Tenant, per_minute: int) -> None:
@@ -200,7 +232,9 @@ class TestFailedLookups:
         for _ in range(3):
             await client.get("/v1/models", headers=bad)
         assert (await client.get("/v1/models", headers=auth_headers())).status_code == 200
-        assert error(await client.get("/v1/models", headers=other_headers()), 429)["code"] == "rate_limited"
+        assert error(await client.get("/v1/models", headers=bad), 429)["code"] == "rate_limited"
+        # another key, never used here, has a budget of its own prefix
+        assert (await client.get("/v1/models", headers=other_headers())).status_code == 200
 
     async def test_other_addresses_are_not_held_back(self, client: AsyncClient, tight: None, test_settings) -> None:
         from specivo_speech.api.main import app

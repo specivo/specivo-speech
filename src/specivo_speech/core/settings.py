@@ -58,7 +58,12 @@ from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
 from specivo_speech.core.retention import KINDS, Limits
 from specivo_speech.core.routing_rules import RoutingRule, parse_routing_rules
 from specivo_speech.core.settings_base import COMMON_CONFIG, ConfigurationError, SettingsBase
-from specivo_speech.core.settings_limits import MediaBudgetSettings, QuotaSettings, RunningLimitSettings
+from specivo_speech.core.settings_limits import (
+    AudioQuotaSettings,
+    MediaBudgetSettings,
+    QuotaSettings,
+    RunningLimitSettings,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy import URL
@@ -694,7 +699,7 @@ class QueueSettings(RunningLimitSettings):
         return tuple(self.worker_pools.split(","))
 
 
-class MediaSettings(SandboxSettings, MediaBudgetSettings):
+class MediaSettings(SandboxSettings, MediaBudgetSettings, AudioQuotaSettings):
     """What the media worker accepts and how ffmpeg and ffprobe are limited (``media``).
 
     Every tool run gets a wall-clock limit of ``MEDIA_TOOL_TIMEOUT_SECS`` plus

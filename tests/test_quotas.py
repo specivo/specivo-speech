@@ -126,6 +126,7 @@ class TestQueueLimits:
         _set_audio(job["id"], HOUR_MS)
         found = error(await transcribe(client, (await upload(client))["id"]), 429)
         assert (found["code"], found["details"]["quota"]) == ("queue_full", "pool_max_queued_hours")
+        assert "used" not in found["details"]  # other tenants' queue stays private
 
     async def test_conversions_and_edits_are_admitted_too(self, client: AsyncClient, north) -> None:
         _quota(north, "max_queued_jobs", 1)

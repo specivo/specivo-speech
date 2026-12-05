@@ -24,7 +24,8 @@ the input's size at ``ADMISSION_AUDIO_KBPS`` (at most ``MEDIA_MAX_DURATION_SECS`
 estimate that the media worker's probe replaces with the real duration. 429s carry
 ``Retry-After``: ``QUEUE_FULL_RETRY_AFTER_SECS`` for ``queue_full``, the seconds until the
 next UTC day or month for ``quota_exceeded``. ``details`` names the quota, its limit and
-what is used (``quota``, ``limit``, ``used``, ``unit``). A retried job is admitted again.
+what the tenant used (``quota``, ``limit``, ``used``, ``unit``; no ``used`` for the pool
+ceiling, which counts other tenants' jobs). A retried job is admitted again.
 """
 
 from __future__ import annotations
@@ -60,11 +61,12 @@ class Exceeded:
 
     quota: str
     limit: float
-    used: float
+    used: float | None  # None: not the tenant's own use (a pool every tenant shares)
     unit: str
 
     def details(self) -> dict[str, Any]:
-        return {"quota": self.quota, "limit": self.limit, "used": self.used, "unit": self.unit}
+        found = {"quota": self.quota, "limit": self.limit, "used": self.used, "unit": self.unit}
+        return {k: v for k, v in found.items() if v is not None}
 
 
 def _over(used_ms: int, audio_ms: int, limit_hours: float) -> bool:
@@ -160,7 +162,7 @@ def _pool_ceiling(conn: Connection, settings: Settings, pools: Sequence[str], au
     for pool in pools:
         queued = consumption.pool_queued_audio_ms(conn, pool)
         if _over(queued, audio_ms, ceiling):
-            return Exceeded("pool_max_queued_hours", ceiling, _hours(queued), "hours")
+            return Exceeded("pool_max_queued_hours", ceiling, None, "hours")  # others' queue stays private
     return None
 
 

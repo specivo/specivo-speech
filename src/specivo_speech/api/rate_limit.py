@@ -17,12 +17,15 @@ seconds until the bucket is full again.
 
 **Failed lookups.** A key-shaped bearer token (``ssk_...``) that is not a usable key
 costs one database lookup; a missing or other token costs none and is never counted.
-Each client address (an IPv6 one by its /64) may fail ``AUTH_FAILURE_BURST`` times at
-once, refilled at ``AUTH_FAILURES_PER_MINUTE``; beyond that its key lookups are answered
-429 before the database is asked. A token that authenticated in the last
-``KNOWN_GOOD_SECS`` passes the throttle (and is still looked up, so a revoked key stops at
-once and loses its pass), so clients behind one proxy address keep working while someone
-there sends bad keys.
+Each client address (an IPv6 one by its /64; one shared bucket for a missing or
+non-IP address) may fail ``AUTH_FAILURE_BURST`` times at once per key prefix (the
+public first characters of a token), refilled at ``AUTH_FAILURES_PER_MINUTE``, and ten
+times that across all prefixes; beyond that its key lookups are answered 429 before the
+database is asked. A bad token so spends its own prefix's budget first: someone behind
+a shared proxy address sending bad keys does not lock out the others' keys at once.
+A token that authenticated in the last ``KNOWN_GOOD_SECS`` passes the throttle (and is
+still looked up, so a revoked key stops at once and loses its pass), so clients behind
+one proxy address keep working while someone there sends bad keys.
 
 Buckets live in each process (each API replica and the realtime worker): a deployment
 with several replicas allows up to that many times the limit. The tables are bounded
@@ -192,62 +195,95 @@ def limits_of(
     return found
 
 
+# An address's budget across all key prefixes: this many times the budget of one prefix.
+ADDRESS_FACTOR = 10
+# The one bucket of every client address that is missing or not an IP address.
+UNKNOWN_ADDRESS = "unknown"
+
+
 def address_key(address: str | None) -> str:
     """The bucket of a client address: an IPv6 address counts by its /64 (one host's
-    usual allocation), so rotating within it gains nothing."""
-    if not address:
-        return ""
+    usual allocation), so rotating within it gains nothing; anything that is not an IP
+    address shares one bucket (never a key of the client's choosing)."""
     try:
-        parsed = ipaddress.ip_address(address)
+        parsed = ipaddress.ip_address(address or "")
     except ValueError:
-        return address
+        return UNKNOWN_ADDRESS
     if parsed.version == 6:
         return str(ipaddress.ip_network(f"{parsed}/64", strict=False))
     return str(parsed)
 
 
+@dataclass(frozen=True)
+class Attempt:
+    """One key lookup: the client address, the token's hash and its public prefix."""
+
+    address: str | None
+    key_hash: str
+    prefix: str
+
+
+@dataclass(frozen=True)
+class Budget:
+    """``AUTH_FAILURES_PER_MINUTE`` and ``AUTH_FAILURE_BURST`` (0 per minute: off)."""
+
+    per_minute: int
+    burst: int
+
+
 class AuthThrottle:
-    """Failed key lookups per client address, and the keys that authenticated lately."""
+    """Failed key lookups per client address and key prefix (a bad token spends the
+    budget of its own prefix, so it cannot lock out the other keys used from the same
+    proxy address), with a larger budget per address across prefixes as a backstop;
+    and the keys that authenticated lately."""
 
     def __init__(self, clock: Clock = time.monotonic) -> None:
         self._clock = clock
-        self._addresses: Table[str, TokenBucket] = Table()
+        self._buckets: Table[tuple[str, str], TokenBucket] = Table()
         self._good: Table[str, float] = Table()
 
-    def refused(self, address: str | None, key_hash: str, per_minute: int, burst: int) -> int | None:
-        """Seconds to wait when this address has used up its failures (and the token is
-        not a key that authenticated lately); None: look the token up."""
-        if per_minute <= 0:
+    @staticmethod
+    def _keys(attempt: Attempt) -> list[tuple[tuple[str, str], int]]:
+        address = address_key(attempt.address)
+        return [((address, attempt.prefix), 1), ((address, ""), ADDRESS_FACTOR)]
+
+    def refused(self, attempt: Attempt, budget: Budget) -> int | None:
+        """Seconds to wait when this address (and prefix) has used up its failures and
+        the token is not a key that authenticated lately; None: look the token up."""
+        if budget.per_minute <= 0:
             return None
         now = self._clock()
-        if (self._good.get(key_hash) or 0) > now:
+        if (self._good.get(attempt.key_hash) or 0) > now:
             return None
-        bucket = self._addresses.get(address_key(address))
-        if bucket is None or bucket.available(now):
-            return None
-        return bucket.wait_secs()
+        waits = []
+        for key, _ in self._keys(attempt):
+            bucket = self._buckets.get(key)
+            if bucket is not None and not bucket.available(now):
+                waits.append(bucket.wait_secs())
+        return max(waits) if waits else None
 
-    def failed(self, address: str | None, key_hash: str, per_minute: int, burst: int) -> None:
-        """A lookup found no usable key: one failure for the address (never below an empty
-        bucket, so the wait stays at most one token's time), and the token is no longer
-        known good (a revoked key)."""
-        self._good.pop(key_hash)
-        if per_minute <= 0:
+    def failed(self, attempt: Attempt, budget: Budget) -> None:
+        """A lookup found no usable key: one failure for the prefix and the address
+        (never below an empty bucket, so the wait stays at most one token's time), and
+        the token is no longer known good (a revoked key)."""
+        self._good.pop(attempt.key_hash)
+        if budget.per_minute <= 0:
             return
         now = self._clock()
-        key = address_key(address)
-        bucket = self._addresses.get(key)
-        if bucket is None or bucket.capacity != burst:
-            bucket = TokenBucket(burst, per_minute / WINDOW_SECS, now)
-            self._addresses.put(key, bucket)
-        bucket.refill(now)
-        bucket.tokens = max(0.0, bucket.tokens - 1)
+        for key, factor in self._keys(attempt):
+            capacity = budget.burst * factor
+            bucket = self._buckets.get(key)
+            if bucket is None or bucket.capacity != capacity:
+                bucket = TokenBucket(capacity, budget.per_minute * factor / WINDOW_SECS, now)
+                self._buckets.put(key, bucket)
+            bucket.refill(now)
+            bucket.tokens = max(0.0, bucket.tokens - 1)
 
     def succeeded(self, key_hash: str) -> None:
         self._good.put(key_hash, self._clock() + KNOWN_GOOD_SECS)
 
     def clear(self) -> None:
-        self._addresses.clear()
+        self._buckets.clear()
         self._good.clear()
 
 

@@ -276,8 +276,8 @@ jobs = Table(
     Column("retain_secs", BigInt, nullable=True),
     Column("expires_at", UTCDateTime(), nullable=True),
     # The job's audio in milliseconds, for the admission control and the quotas (added in
-    # 0.3.0): at submit the input's probed duration, or its size at the lowest bit rate
-    # (an upper bound); the probe of the prepare stage replaces it. Null: not known
+    # 0.3.0): at submit the input's probed duration, or its size at ADMISSION_AUDIO_KBPS
+    # (an estimate); the probe of the prepare stage replaces it. Null: not known
     # (jobs queued before 0.3.0 count 0).
     Column("audio_ms", BigInt, nullable=True),
     UniqueConstraint("tenant_id", "id"),

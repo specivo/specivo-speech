@@ -3,6 +3,8 @@
 - ``MediaBudgetSettings``: how long a file may take, judged by its size before it is
   probed (the media worker's time budget, the admission control's queued audio).
 - ``RunningLimitSettings``: running jobs per tenant and pool (the claim; part of both).
+- ``AudioQuotaSettings``: the batch audio quotas per day and month (part of both: the
+  media worker checks them again with the probed duration).
 - ``QuotaSettings``: the deployment's defaults of the tenant quotas (``core.quotas``),
   the deployment-wide queue ceiling and the throttle of failed key lookups.
 """
@@ -46,7 +48,18 @@ class RunningLimitSettings(SettingsBase):
     tenant_max_running_jobs: int = Field(default=0, ge=0, le=100_000, alias="TENANT_MAX_RUNNING_JOBS")
 
 
-class QuotaSettings(RunningLimitSettings):
+class AudioQuotaSettings(SettingsBase):
+    """The batch audio quotas' defaults: checked at submit (API) and again by the media
+    worker once its probe knows the real duration (daemon)."""
+
+    model_config = _COMMON
+
+    # Audio of batch jobs per UTC day and month: what ran plus what is queued or running.
+    tenant_audio_hours_per_day: float = _limit("TENANT_AUDIO_HOURS_PER_DAY")
+    tenant_audio_hours_per_month: float = _limit("TENANT_AUDIO_HOURS_PER_MONTH")
+
+
+class QuotaSettings(RunningLimitSettings, AudioQuotaSettings):
     """The deployment's defaults of the tenant quotas (``core.quotas``): a tenant's own
     value (``tenants set NAME --quota``) wins, 0 is no limit. Also the deployment-wide
     queue ceiling and the throttle of failed key lookups. Added in 0.3.0."""
@@ -56,12 +69,9 @@ class QuotaSettings(RunningLimitSettings):
     # Requests per minute of one tenant (all its keys together), per API process.
     tenant_requests_per_minute: int = _limit("TENANT_REQUESTS_PER_MINUTE", integer=True)
     # Admission at submit: the tenant's queued jobs, and their audio (hours, the probed
-    # duration or, before the probe, the size at MEDIA_MIN_BITRATE_KBPS).
+    # duration or, before the probe, the size at ADMISSION_AUDIO_KBPS).
     tenant_max_queued_jobs: int = _limit("TENANT_MAX_QUEUED_JOBS", 1000, integer=True)
     tenant_max_queued_audio_hours: float = _limit("TENANT_MAX_QUEUED_AUDIO_HOURS")
-    # Audio of batch jobs per UTC day and month: what ran plus what is queued or running.
-    tenant_audio_hours_per_day: float = _limit("TENANT_AUDIO_HOURS_PER_DAY")
-    tenant_audio_hours_per_month: float = _limit("TENANT_AUDIO_HOURS_PER_MONTH")
     # Audio of POST /v1/recognize per UTC day (the realtime worker).
     tenant_recognize_seconds_per_day: int = _limit("TENANT_RECOGNIZE_SECONDS_PER_DAY", integer=True)
     # The bit rate an unprobed input counts at for the audio quotas, until the media

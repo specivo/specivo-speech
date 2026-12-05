@@ -59,13 +59,14 @@ async def _authenticated(token: str | None, host: str | None, settings: Settings
     if not token or not token.startswith(keys.KEY_PREFIX):
         raise _unauthorized()
     key_hash = keys.hash_key(token)
-    per_minute, burst = settings.auth_failures_per_minute, settings.auth_failure_burst
-    wait = rate_limit.AUTH_FAILURES.refused(host, key_hash, per_minute, burst)
+    attempt = rate_limit.Attempt(host, key_hash, keys.key_prefix(token))
+    budget = rate_limit.Budget(settings.auth_failures_per_minute, settings.auth_failure_burst)
+    wait = rate_limit.AUTH_FAILURES.refused(attempt, budget)
     if wait is not None:
         raise _rate_limited(wait)
     principal = await authenticate(token)
     if principal is None:
-        rate_limit.AUTH_FAILURES.failed(host, key_hash, per_minute, burst)
+        rate_limit.AUTH_FAILURES.failed(attempt, budget)
         raise _unauthorized()
     rate_limit.AUTH_FAILURES.succeeded(key_hash)
     return principal

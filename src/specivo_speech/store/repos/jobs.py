@@ -69,7 +69,7 @@ class NewJob:
     # The record is kept this long after the job ends; None: until deleted.
     retain_secs: int | None = None
     # The job's audio (milliseconds) as known at submit: the probed duration, or the
-    # input's size at the lowest bit rate; None: unknown (the quotas count 0).
+    # input's size at ADMISSION_AUDIO_KBPS; None: unknown (the quotas count 0).
     audio_ms: int | None = None
 
 
