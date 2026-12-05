@@ -95,6 +95,13 @@ x-no-db-secrets: &no-db-secrets
   SPEECH_DB_PASSWORD_REALTIME: ""
   SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
 
+# The webhook key (SPEECH_SECRET_KEY, and the earlier keys of a rotation) seals and opens the
+# endpoints' signing secrets: only speech-api and speech-housekeeper use it. The other services
+# neither read nor check it (since 0.3.0), and these blank it there like the passwords above.
+x-no-webhook-secrets: &no-webhook-secrets
+  SPEECH_SECRET_KEY: ""
+  SPEECH_PREVIOUS_SECRET_KEYS: ""
+
 # Every process serves /metrics, /healthz and /readyz on its own probe port (METRICS_PORT),
 # apart from its API port and with no key, so it is never published: Prometheus and the
 # health checks below reach it inside the network (deploy/observability scrapes :9400).
@@ -109,6 +116,7 @@ services:
     <<: *common
     restart: "no"
     command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
+    environment: *no-webhook-secrets
     read_only: true
     networks: [db_net]
 
@@ -138,7 +146,7 @@ services:
     <<: *common
     command: ["specivo-speech", "realtime"]
     environment:
-      <<: *role-env
+      <<: [*role-env, *no-webhook-secrets]
       POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}realtime
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:?set SPEECH_DB_PASSWORD_REALTIME}
       REALTIME_PORT: "8000"
@@ -190,7 +198,7 @@ services:
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
     environment:
-      <<: *role-env
+      <<: [*role-env, *no-webhook-secrets]
       POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in speech-media
@@ -248,7 +256,7 @@ services:
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
     environment:
-      <<: *no-db-secrets
+      <<: [*no-db-secrets, *no-webhook-secrets]
       MODELS_DIR: /models
       DEVICE: cpu
     volumes:
@@ -301,7 +309,7 @@ services:
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
     environment:
-      <<: *role-env
+      <<: [*role-env, *no-webhook-secrets]
       POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}media
       POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}
       WORKER_POOLS: media

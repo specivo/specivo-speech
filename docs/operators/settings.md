@@ -14,6 +14,36 @@ group, with their defaults. Each section names the processes that read it: the A
 housekeeper (`specivo-speech housekeeper`, added in 0.2.0), the realtime worker
 (`specivo-speech realtime`) and the commands (`migrate`, `tenants`, `keys`, `models`).
 
+## Which process reads what
+
+A process checks the settings of the groups it reads, and a value it does not read, valid or
+not, never stops it. So one `.env` can serve every service. Since 0.3.0 the daemons no longer
+check the webhook, egress, blob sweep and job routing settings (`ROUTING_RULES`,
+`MAX_FILE_RETRIES`); before, an invalid value there stopped a daemon with exit code 2 although
+it never used it. The API checks the whole webhook group, the delivery settings too, although
+only the housekeeper delivers.
+
+| Group | API | Daemons | Housekeeper | Realtime worker | Commands |
+|---|---|---|---|---|---|
+| [Database](#database) | yes | yes | yes | yes | all but `models` |
+| [Connection pools](#connection-pools) | `API_DB_POOL_*` | | | `REALTIME_DB_POOL_*` | |
+| [API](#api) | yes | `MODELS_OVERLAY_DIR` | | `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
+| [Behind a reverse proxy](#behind-a-reverse-proxy) | yes | | | yes | |
+| [Blob store](#blob-store) | yes | yes | yes | | |
+| [Blob sweep](#blob-sweep) | | | yes | | |
+| [Job queue](#job-queue) | | yes | | | |
+| [Media](#media) | | media pool | | `MEDIA_SANDBOX` | |
+| [Models and engines](#models-and-engines) | | inference pool | | yes | `models` |
+| [Webhooks](#webhooks) | yes (uses the key, egress rules and per-tenant limits) | | yes | | `tenants set --egress-allow`: `EGRESS_ALLOW_CIDRS` |
+| [Retention](#retention) | yes | | yes | | `tenants set` |
+| [Housekeeper](#housekeeper) | | | yes | | |
+| [Realtime worker](#realtime-worker) | | | | yes | |
+
+The log, metrics and tracing settings (`LOG_FORMAT`, `LOG_LEVEL`, `METRICS_PORT`, `OTEL_*`) are
+read by every process. The tenant quotas' defaults are read by the API; the daemons read the
+running limit and the batch audio quotas among them (the media worker checks a file's audio
+once it is probed).
+
 ## Database
 
 Read by every process and command except `models`.
@@ -84,9 +114,7 @@ Read by the API and the realtime worker. The flags `--root-path`, `--proxy-heade
 
 ## Blob store
 
-Read by the API, the daemons and the housekeeper. See [Blob storage](blob-storage.md). The
-`BLOB_SWEEP_*` settings are read by the housekeeper only (since 0.2.0; the daemons ran the
-sweep before).
+Read by the API, the daemons and the housekeeper. See [Blob storage](blob-storage.md).
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -101,6 +129,14 @@ sweep before).
 | `S3_KEY_PREFIX` | empty | Puts every key under a prefix such as `speech/`. Must end with `/` |
 | `S3_PART_SIZE_MB` | `16` | Multipart part size (5 to 512) |
 | `S3_CA_BUNDLE` | empty | CA file for an endpoint signed by a private certificate authority |
+
+### Blob sweep
+
+Read by the housekeeper only, which runs the orphan sweep (since 0.2.0; the daemons ran it
+before). Since 0.3.0 the API and the daemons no longer check these values either.
+
+| Setting | Default | Meaning |
+|---|---|---|
 | `BLOB_SWEEP_SECS` | `3600` | How often the orphan sweep runs. `0` turns it off |
 | `BLOB_ORPHAN_GRACE_SECS` | `86400` | Age before a blob without a row is deleted. At least 3600 |
 | `BLOB_SWEEP_BATCH` | `1000` | Blobs, file rows, transcript rows and unfinished writes checked per run (1 to 100000) |
@@ -199,27 +235,31 @@ turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 
 ## Webhooks
 
-Added in 0.2.0. Read by the API (registration checks) and the housekeeper (delivery). Give both
-the same values. The daemons make no outbound requests; they still check these values at
-start (an invalid one stops them with exit code 2), so leave the settings out of their
-environment. See [Webhooks](../integrators/webhooks.md) for what clients see and
-[Outbound requests](../security/egress.md) for the egress rules.
+Added in 0.2.0. Read by the API (it seals a new endpoint's signing secret, checks a URL at
+registration and limits each tenant) and the housekeeper (it delivers, so it reads all of them).
+Give both the same values. The daemons and the realtime worker make no outbound requests and
+seal nothing: they neither read nor check these settings (since 0.3.0), so do not give them the
+secret key. The "Read by" column names the processes. See [Webhooks](../integrators/webhooks.md)
+for what clients see and [Outbound requests](../security/egress.md) for the egress rules.
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `SPEECH_SECRET_KEY` | empty | The deployment's key that encrypts webhook signing secrets in the database (AES-256-GCM with a key derived from it). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a housekeeper without it does not deliver (it logs a warning at start) |
-| `SPEECH_PREVIOUS_SECRET_KEYS` | empty | Earlier keys, comma-separated, still used to open secrets, so the key can be rotated: put the old key here, set the new one, then rotate each endpoint's secret |
-| `EGRESS_ALLOW_CIDRS` | empty | Networks (comma-separated CIDRs) a webhook may reach although they are not public, for example `10.20.0.0/16` for a receiver on your own network. Cloud metadata addresses stay refused |
-| `WEBHOOK_ALLOW_HTTP_LOOPBACK` | `false` | Accept plain `http` URLs whose host resolves only to loopback addresses (that also need `EGRESS_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |
-| `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` | `20` | Endpoints one tenant may register (1 to 1000) |
-| `WEBHOOK_DELIVERY_ENABLED` | `true` | Housekeeper: deliver webhooks. Since 0.2.0 only the housekeeper reads it; `false` turns delivery off for the deployment (deliveries wait) |
-| `WEBHOOK_TIMEOUT_SECS` | `10` | One attempt: resolve, connect, send and read the answer, at most this long (1 to 60) |
-| `WEBHOOK_RETRY_SCHEDULE` | `10,60,300,1800,7200,21600,43200` | Seconds before each retry; one attempt more than delays. 1 to 20 delays, each at most 7 days |
-| `WEBHOOK_CONCURRENCY` | `8` | Requests one housekeeper sends at once; one tenant gets at most half of them |
-| `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` | `4` | Requests in flight to one endpoint across all housekeepers |
-| `WEBHOOK_POLL_SECS` | `2` | How often the housekeeper looks for new events and due deliveries |
-| `WEBHOOK_DISABLE_AFTER_DAYS` | `3` | An endpoint whose attempts have all failed this long is turned off (`disabled_reason: failing`) |
-| `WEBHOOK_DELIVERIES_KEEP_DAYS` | `30` | Finished deliveries and dispatched outbox events older than this are deleted by the housekeeper's retention sweep. Pending deliveries are kept |
+| Setting | Default | Read by | Meaning |
+|---|---|---|---|
+| `SPEECH_SECRET_KEY` | empty | API, housekeeper | The deployment's key that encrypts webhook signing secrets in the database (AES-256-GCM with a key derived from it). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a housekeeper without it does not deliver (it logs a warning at start) |
+| `SPEECH_PREVIOUS_SECRET_KEYS` | empty | API, housekeeper | Earlier keys, comma-separated, still used to open secrets, so the key can be rotated: put the old key here, set the new one, then rotate each endpoint's secret |
+| `EGRESS_ALLOW_CIDRS` | empty | API, housekeeper, `tenants set` | Networks (comma-separated CIDRs) a webhook may reach although they are not public, for example `10.20.0.0/16` for a receiver on your own network. Cloud metadata addresses stay refused |
+| `EGRESS_TENANT_DEFAULT` | `inherit` | API, housekeeper | Added in 0.3.0. What a tenant without its own egress allowance (`tenants set --egress-allow`) may reach of `EGRESS_ALLOW_CIDRS`: `inherit` all of it (as before 0.3.0) or `none` (public addresses only). A tenant's own allowance only narrows the deployment's |
+| `WEBHOOK_ALLOW_HTTP_LOOPBACK` | `false` | API, housekeeper | Accept plain `http` URLs whose host resolves only to loopback addresses (that also need `EGRESS_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |
+| `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` | `20` | API | Endpoints one tenant may register (1 to 1000) |
+| `WEBHOOK_SENDS_PER_MINUTE` | `10` | API | Added in 0.3.0. `POST .../test` and `POST .../redeliver` calls of one tenant together, per minute and API process (0 to 100000; `0`: no limit of its own besides the general request limits) |
+| `WEBHOOK_DELIVERY_ENABLED` | `true` | housekeeper | Housekeeper: deliver webhooks. Since 0.2.0 only the housekeeper reads it; `false` turns delivery off for the deployment (deliveries wait) |
+| `WEBHOOK_FILE_EXPIRING_HOURS` | `24` | housekeeper | Added in 0.3.0. Send `file.expiring` this many hours before a file's `expires_at`, to endpoints subscribed to it (0 to 720; `0`: never) |
+| `WEBHOOK_TIMEOUT_SECS` | `10` | housekeeper | One attempt: resolve, connect, send and read the answer, at most this long (1 to 60) |
+| `WEBHOOK_RETRY_SCHEDULE` | `10,60,300,1800,7200,21600,43200` | housekeeper | Seconds before each retry; one attempt more than delays. 1 to 20 delays, each at most 7 days |
+| `WEBHOOK_CONCURRENCY` | `8` | housekeeper | Requests one housekeeper sends at once; one tenant gets at most half of them |
+| `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` | `4` | housekeeper | Requests in flight to one endpoint across all housekeepers |
+| `WEBHOOK_POLL_SECS` | `2` | housekeeper | How often the housekeeper looks for new events and due deliveries |
+| `WEBHOOK_DISABLE_AFTER_DAYS` | `3` | housekeeper | An endpoint whose attempts have all failed this long is turned off (`disabled_reason: failing`) |
+| `WEBHOOK_DELIVERIES_KEEP_DAYS` | `30` | housekeeper | Finished deliveries and dispatched outbox events older than this are deleted by the housekeeper's retention sweep. Pending deliveries are kept |
 
 The secret key is a secret: give it like `POSTGRES_PASSWORD`, never in an image. Losing it makes
 the stored signing secrets unreadable: set a new key and rotate every endpoint's secret.
@@ -246,8 +286,8 @@ at start.
 
 ## Housekeeper
 
-Added in 0.2.0. Read by `specivo-speech housekeeper`, with the database, blob store, webhook and
-retention settings.
+Added in 0.2.0. Read by `specivo-speech housekeeper`, with the database, blob store, blob sweep,
+webhook and retention settings.
 
 | Setting | Default | Meaning |
 |---|---|---|
