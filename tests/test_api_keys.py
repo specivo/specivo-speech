@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
@@ -25,9 +25,9 @@ def _h(key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {key}"}
 
 
-def _new_key(tenant: Tenant, scopes: list[str], name: str = "k", expires_at: datetime | None = None) -> str:
+def _new_key(tenant: Tenant, scopes: list[str], name: str = "k", expires_in_secs: float | None = None) -> str:
     with begin() as conn:
-        _, key = key_repo.create(conn, tenant.context, name=name, scopes=scopes, expires_at=expires_at)
+        _, key = key_repo.create(conn, tenant.context, name=name, scopes=scopes, expires_in_secs=expires_in_secs)
     return key
 
 
@@ -119,7 +119,7 @@ async def test_revoked_key_stops_working_and_another_key_keeps_the_tenant(unauth
 
 
 async def test_expired_key_is_refused(unauth_client, north: Tenant) -> None:
-    key = _new_key(north, ["read"], expires_at=helpers.db_now() - timedelta(seconds=1))
+    key = _new_key(north, ["read"], expires_in_secs=-1)
     assert (await unauth_client.get("/v1/models", headers=_h(key))).status_code == 401
 
 
@@ -205,6 +205,27 @@ def test_key_commands_create_list_revoke(db, capsys) -> None:
     assert keys_main(["revoke", keys.key_prefix(key)]) == 0
     assert keys_main(["revoke", keys.key_prefix(key)]) == 1  # already revoked
     assert keys_main(["create", "--tenant", "lakeside", "--name", "x", "--scopes", "nope"]) == 1
+
+
+def test_key_expiry_and_its_listing_go_by_the_database_clock(db, capsys, monkeypatch) -> None:
+    """The command's own clock two days ahead changes neither the expiry it sets nor the
+    state it lists."""
+    from specivo_speech.cli import keys as cli_keys
+
+    helpers.skew_app_clock(monkeypatch, cli_keys, timedelta(days=2))
+    lakeside = make_tenant("lakeside")
+    assert (
+        keys_main(["create", "--tenant", "lakeside", "--name", "day", "--scopes", "read", "--expires-in-days", "1"])
+        == 0
+    )
+    capsys.readouterr()
+    with guard.unguarded(), begin() as conn:
+        expires_at = conn.execute(select(api_keys.c.expires_at).where(api_keys.c.name == "day")).scalar_one()
+    assert abs(expires_at - (helpers.db_now() + timedelta(days=1))) < timedelta(minutes=1)
+    _new_key(lakeside, ["read"], "gone", expires_in_secs=-1)
+    assert keys_main(["list", "--tenant", "lakeside"]) == 0
+    states = {line.split()[1]: line.split()[4] for line in capsys.readouterr().out.splitlines()}
+    assert states == {"day": "active", "gone": "expired"}
 
 
 def test_operator_keys_only_through_the_operator_flag(db, capsys) -> None:

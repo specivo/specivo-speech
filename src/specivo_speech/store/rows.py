@@ -52,6 +52,9 @@ class KeyRow:
     created_at: datetime
     last_used_at: datetime | None
     revoked_at: datetime | None
+    # ``last_used_at`` is under ``keys.LAST_USED_EVERY_SECS`` old, on the database's clock
+    # when the row was read: no new write is due.
+    used_recently: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +69,8 @@ class KeyListing:
     last_used_at: datetime | None
     revoked_at: datetime | None
     expires_at: datetime | None
+    # ``expires_at`` had passed when listed, on the database's clock.
+    expired: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +89,9 @@ class FileRow:
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    # ``expires_at`` had passed when the row was read, on the database's clock (the one
+    # the expiry sweep goes by), never the reading process's own.
+    expired: bool
     # The probe of the content (container, streams, duration); null until probed.
     media: dict[str, Any] | None = None
     # The file this one was made from (the recognition audio of an upload, later

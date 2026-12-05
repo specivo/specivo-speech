@@ -50,7 +50,7 @@ from specivo_speech.core.retention import DAY, Limits
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.housekeeper import purge
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import deletions, expiry, files, idempotency, transcripts
+from specivo_speech.store.repos import clock, deletions, expiry, files, idempotency, transcripts
 from specivo_speech.webhooks import dispatch
 
 log = logging.getLogger("housekeeper.retention")
@@ -260,8 +260,8 @@ class RetentionSweeper:
 
     def _expire_file(self, tenant: TenantContext, file_id: uuid.UUID) -> deletions.Deletion | None:
         """Delete one expired file (and its recognition audio); None when it stays."""
-        now = datetime.now(UTC)
         with begin(tenant) as conn:
+            now = clock.now(conn)  # the clock ``expires_at`` and ``finished_at`` were set by
             file = files.get(conn, tenant, file_id, lock="update")
             if file is None or file.status == "deleted" or file.expires_at is None or file.expires_at > now:
                 return deletions.Deletion(None, [], [])
@@ -334,6 +334,8 @@ class RetentionSweeper:
         days = self.limits.receipt_days
         if days is None:
             return
+        # Receipts are compared by their UUID v7 id, whose time is the writing process's
+        # clock, not the database's (``dispatch.prune`` does the same).
         before = time_bound(datetime.now(UTC) - timedelta(days=days), after=False)
         while not budget.spent():
             with begin() as conn:
