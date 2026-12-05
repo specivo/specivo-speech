@@ -122,7 +122,7 @@ A rule whose model no running worker has is passed over. Pins (`models.recogniti
 | `wav2vec2-large-xlsr-53-basque` | eu | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/stefan-it/wav2vec2-large-xlsr-53-basque |
 | `wav2vec2-large-xlsr-53-persian` | fa | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-persian |
 | `wav2vec2-large-xlsr-53-finnish` | fi | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-finnish |
-| `wav2vec2-large-xlsr-galician` | gl | 1.26 GB | not stated | unknown (opt-in) | https://huggingface.co/ifrz/wav2vec2-large-xlsr-galician |
+| `wav2vec2-large-xlsr-galician` | gl | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/ifrz/wav2vec2-large-xlsr-galician |
 | `wav2vec2-xls-r-300m-hebrew` | he | 1.26 GB | not stated | unknown (opt-in) | https://huggingface.co/imvladikon/wav2vec2-xls-r-300m-hebrew |
 | `wav2vec2-large-xlsr-hindi` | hi | 1.26 GB | not stated | unknown (opt-in) | https://huggingface.co/theainerd/Wav2Vec2-large-xlsr-hindi |
 | `wav2vec2-xls-r-parlaspeech-hr` | hr | 1.26 GB | not stated | unknown (opt-in) | https://huggingface.co/classla/wav2vec2-xls-r-parlaspeech-hr |
@@ -134,7 +134,7 @@ A rule whose model no running worker has is passed over. Pins (`models.recogniti
 | `wav2vec2-large-xlsr-malayalam` | ml | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/gvs/wav2vec2-large-xlsr-malayalam |
 | `wav2vec2-large-xlsr-53-dutch` | nl | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-dutch |
 | `nb-wav2vec2-1b-nynorsk` | nn | 3.85 GB | Apache-2.0 | commercial | https://huggingface.co/NbAiLab/nb-wav2vec2-1b-nynorsk |
-| `nb-wav2vec2-1b-bokmaal-v2` | non-commercial (opt-in) | 3.85 GB | Apache-2.0 | commercial | https://huggingface.co/NbAiLab/nb-wav2vec2-1b-bokmaal-v2 |
+| `nb-wav2vec2-1b-bokmaal-v2` | no | 3.85 GB | Apache-2.0 | commercial | https://huggingface.co/NbAiLab/nb-wav2vec2-1b-bokmaal-v2 |
 | `wav2vec2-large-xlsr-53-polish` | pl | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-polish |
 | `wav2vec2-large-xlsr-53-portuguese` | pt | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-portuguese |
 | `romanian-wav2vec2` | ro | 1.26 GB | Apache-2.0 | commercial | https://huggingface.co/gigant/romanian-wav2vec2 |
@@ -151,6 +151,12 @@ A rule whose model no running worker has is passed over. Pins (`models.recogniti
 | `wav2vec2-base-vi-vlsp2020` | vi | 385 MB | CC-BY-NC-4.0 | non-commercial (opt-in) | https://huggingface.co/nguyenvulebinh/wav2vec2-base-vi-vlsp2020 |
 | `wav2vec2-large-xlsr-53-chinese-zh-cn` | zh | 1.28 GB | Apache-2.0 | commercial | https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn |
 
+Four aligners have the catalogue status `experimental` because their weights' licence is
+unknown: `wav2vec2-xls-r-300m-ftspeech-da` (the Danish Parliament's terms, not a licence the
+catalogue classifies), and `wav2vec2-xls-r-300m-hebrew`, `wav2vec2-large-xlsr-hindi` and
+`wav2vec2-xls-r-parlaspeech-hr` (no licence stated by the publisher). They install only with
+`--accept-licence`, like every `unknown` model; `GET /v1/models` shows the status.
+
 Sizes are the pinned downloads. Memory is what the loaded model holds, plus the working memory
 a running job needs on top of it (`decode`; for Whisper it is for the default batch of 16 chunks).
 The CPU figures marked measured come from an arm64 CPU with int8 CTranslate2 or float32 torch,
@@ -162,6 +168,34 @@ wav2vec2 aligners: 1.15 GB loaded + 0.65 GB decode; the 1.26 GB large and XLS-R 
 The CUDA figures are estimates.
 [Measuring a model's memory](docs/development/measuring-model-memory.md) says how. A deployment changes
 or adds entries with a catalogue overlay (`MODELS_OVERLAY_DIR`).
+
+## Where the licences come from
+
+Each licence above was read on 2026-12-05 from the source named here (no weights were
+downloaded to check them):
+
+- **Hugging Face Hub models:** the `license` field of the model card at the pinned repository,
+  as the hub's API reports it (`https://huggingface.co/api/models/<repo>`), and the repository's
+  files. Two need a note:
+  - `wav2vec2-large-xlsr-galician`: the card's metadata block says `license: apache-2.0`, but a
+    heading above the block keeps the hub from reading it, so the hub shows no licence. The
+    catalogue records Apache-2.0 from the card.
+  - `wav2vec2-xls-r-300m-hebrew`, `wav2vec2-large-xlsr-hindi`, `wav2vec2-xls-r-parlaspeech-hr`:
+    neither the card nor any file of the repository states a licence: unknown, `experimental`.
+- **Whisper:** OpenAI's repository states that the code and the model weights are released under
+  the MIT licence (https://github.com/openai/whisper/blob/main/LICENSE); the CTranslate2
+  conversions the catalogue pins carry the hub tag `license: mit`. The repository of
+  `whisper-large-v3-turbo`'s conversion has moved on the hub (the old name redirects).
+- **GigaAM v4:** the publisher's repository is MIT (https://github.com/salute-developers/GigaAM)
+  and its README lists the `v4_ctc` checkpoint; the publisher's hub card for the same weights,
+  `ai-sage/GigaAM-v4`, says `license: mit`.
+- **pyannote community-1:** CC-BY-4.0 on the hub card; the speaker-embedding and segmentation
+  weights are files of the same repository, under the same licence. Gated: accept its
+  conditions on the hub first.
+- **Silero VAD:** the repository's `LICENSE` file is MIT (https://github.com/snakers4/silero-vad);
+  the weights ship inside the faster-whisper wheel (MIT).
+- **torchaudio bundles:** wav2vec 2.0 base 960h (fairseq, MIT) and VoxPopuli ASR (CC-BY-NC-4.0)
+  as torchaudio's pipeline documentation lists them.
 
 ## Attributions
 
@@ -178,7 +212,7 @@ or adds entries with a catalogue overlay (`MODELS_OVERLAY_DIR`).
 - `wav2vec2-large-xlsr-53-basque`: stefan-it/wav2vec2-large-xlsr-53-basque on the Hugging Face Hub (Apache-2.0). https://huggingface.co/stefan-it/wav2vec2-large-xlsr-53-basque
 - `wav2vec2-large-xlsr-53-persian`: jonatasgrosman/wav2vec2-large-xlsr-53-persian on the Hugging Face Hub (Apache-2.0). https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-persian
 - `wav2vec2-large-xlsr-53-finnish`: jonatasgrosman/wav2vec2-large-xlsr-53-finnish on the Hugging Face Hub (Apache-2.0). https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-finnish
-- `wav2vec2-large-xlsr-galician`: ifrz/wav2vec2-large-xlsr-galician on the Hugging Face Hub (licence not stated). https://huggingface.co/ifrz/wav2vec2-large-xlsr-galician
+- `wav2vec2-large-xlsr-galician`: ifrz/wav2vec2-large-xlsr-galician on the Hugging Face Hub (Apache-2.0). https://huggingface.co/ifrz/wav2vec2-large-xlsr-galician
 - `wav2vec2-xls-r-300m-hebrew`: imvladikon/wav2vec2-xls-r-300m-hebrew on the Hugging Face Hub (licence not stated). https://huggingface.co/imvladikon/wav2vec2-xls-r-300m-hebrew
 - `wav2vec2-large-xlsr-hindi`: theainerd/Wav2Vec2-large-xlsr-hindi on the Hugging Face Hub (licence not stated). https://huggingface.co/theainerd/Wav2Vec2-large-xlsr-hindi
 - `wav2vec2-xls-r-parlaspeech-hr`: classla/wav2vec2-xls-r-parlaspeech-hr on the Hugging Face Hub (licence not stated). https://huggingface.co/classla/wav2vec2-xls-r-parlaspeech-hr

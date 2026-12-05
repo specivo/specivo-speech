@@ -230,6 +230,15 @@ def test_models_md_states_the_class_of_every_entry() -> None:
         row = next((line for line in text.splitlines() if line.startswith(f"| `{entry.id}` |")), None)
         assert row is not None, f"{entry.id} has no row in MODELS.md"
         assert words[entry.licence.use] in row, f"{entry.id}: MODELS.md shows another class"
+        if entry.kind == "aligner":
+            language = row.split("|")[2].strip()
+            assert [language] == list(entry.languages), f"{entry.id}: MODELS.md shows another language"
+
+
+def test_a_shipped_model_with_an_unknown_licence_is_experimental() -> None:
+    for entry in catalogue.load():
+        if entry.licence.use == "unknown":
+            assert entry.status == "experimental", f"{entry.id}: unknown licence, status {entry.status}"
 
 
 def test_an_entry_or_overlay_sets_the_class_where_the_id_does_not_tell() -> None:
