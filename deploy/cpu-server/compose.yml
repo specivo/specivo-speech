@@ -96,8 +96,9 @@ x-no-db-secrets: &no-db-secrets
   SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
 
 # The webhook key (SPEECH_SECRET_KEY, and the earlier keys of a rotation) seals and opens the
-# endpoints' signing secrets: only speech-api and speech-housekeeper use it. The other services
-# neither read nor check it (since 0.3.0), and these blank it there like the passwords above.
+# endpoints' signing secrets: only speech-api and speech-housekeeper use it (the daemons no
+# longer read it since 0.3.0; the realtime worker loads it unused), so the other services get it
+# blanked like the passwords above.
 x-no-webhook-secrets: &no-webhook-secrets
   SPEECH_SECRET_KEY: ""
   SPEECH_PREVIOUS_SECRET_KEYS: ""

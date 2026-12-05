@@ -115,13 +115,15 @@ The deployment files changed too (the compose examples, `.env.example` and the `
     ([Settings](operators/settings.md#realtime-worker)).
 14. **Settings the daemons no longer check.** No step is needed. A daemon (inference or media)
     no longer reads `SPEECH_SECRET_KEY`, `SPEECH_PREVIOUS_SECRET_KEYS`, `EGRESS_*`, `WEBHOOK_*`,
-    `BLOB_SWEEP_*`, `BLOB_ORPHAN_GRACE_SECS`, `ROUTING_RULES` or `MAX_FILE_RETRIES`, so an invalid
-    value there no longer stops it with exit code 2; the housekeeper (or, for the last two, the
-    API) still refuses one. The API no longer reads the `BLOB_SWEEP_*` settings either. A `.env` shared by every service may keep them. In
-    `cpu-server` the daemon, the media worker, the realtime worker, `models` and
-    `speech-migrate` now blank `SPEECH_SECRET_KEY` and `SPEECH_PREVIOUS_SECRET_KEYS` (as they
-    blank the database passwords they must not hold), so only the API and the housekeeper get
-    the key ([Settings](operators/settings.md#which-process-reads-what)).
+    `BLOB_SWEEP_*`, `BLOB_ORPHAN_GRACE_SECS`, `ROUTING_RULES` or `MAX_FILE_RETRIES`, so an
+    invalid value there no longer stops it with exit code 2; the housekeeper (or, for the last
+    two, the API) still refuses one. The API no longer reads the `BLOB_SWEEP_*` settings
+    either. The realtime worker loads the API's settings, so it still checks the webhook, egress
+    and job settings. A `.env` shared by every service may keep them all. In `cpu-server` the
+    daemon, the media worker, the realtime worker, `models` and `speech-migrate` now blank
+    `SPEECH_SECRET_KEY` and `SPEECH_PREVIOUS_SECRET_KEYS` (as they blank the database passwords
+    they must not hold), so only the API and the housekeeper get the key
+    ([Settings](operators/settings.md#which-process-reads-what)).
 
 ### The 0.1.0 realtime routes are removed
 
@@ -165,6 +167,10 @@ realtime routes are deprecated and go in 0.3.0. The steps, in order:
 3. **Change the environment:**
    - remove `DEVICE` and `COMPUTE_TYPE` from a `.env` copied from the 0.1.0 example on CPU hosts;
    - set `SPEECH_SECRET_KEY` on the API and the housekeeper ([Webhooks](#webhooks));
+   - when you stay on 0.2.0, remove the `WEBHOOK_*`, `EGRESS_*`, `SPEECH_SECRET_KEY`,
+     `SPEECH_PREVIOUS_SECRET_KEYS` and `BLOB_SWEEP_*` settings from the daemons: a 0.2.0 daemon
+     no longer uses them but still checks their values, and stops with exit code 2 on an invalid
+     one (not needed when you go on to 0.3.0, whose daemons ignore them);
    - check the memory budgets, `WHISPER_BATCH_SIZE`, `TORCH_NUM_THREADS` and the containers'
      memory limits ([The model pool and memory](#the-model-pool-and-memory));
    - on the realtime worker, give it the API's `FORWARDED_ALLOW_IPS`, and set `REALTIME_MODELS`
@@ -288,8 +294,8 @@ The sections below give the details of each change.
   Without it jobs still run, but no webhook is delivered and nothing expires
   ([Retention and deletion](operators/retention.md)).
 - **The daemons no longer deliver webhooks or sweep blobs.** `WEBHOOK_DELIVERY_ENABLED` and the
-  `BLOB_SWEEP_*` settings are read by the housekeeper only. The daemons need no way out any more: the compose examples took the inference
-  daemon off the `default` network (`deploy/local` and `gpu-vm` put it on a new internal
+  `BLOB_SWEEP_*` settings are read by the housekeeper only. The daemons need no way out any
+  more: the compose examples took the inference daemon off the `default` network (`deploy/local` and `gpu-vm` put it on a new internal
   network, `daemon_db`, with PostgreSQL; `cpu-server` puts it on the media worker's internal
   network, `MEDIA_DB_NETWORK`, instead of `db_net`: `POSTGRES_HOST` must name the database on
   that network, as for the media worker). With S3, give

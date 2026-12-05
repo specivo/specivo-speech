@@ -21,28 +21,30 @@ not, never stops it. So one `.env` can serve every service. Since 0.3.0 the daem
 check the webhook, egress, blob sweep and job routing settings (`ROUTING_RULES`,
 `MAX_FILE_RETRIES`); before, an invalid value there stopped a daemon with exit code 2 although
 it never used it. The API checks the whole webhook group, the delivery settings too, although
-only the housekeeper delivers.
+only the housekeeper delivers. The realtime worker loads the API's settings (for the database,
+the keys and the quotas), so it checks every group the API checks, besides its own; the table
+marks those "checked".
 
 | Group | API | Daemons | Housekeeper | Realtime worker | Commands |
 |---|---|---|---|---|---|
 | [Database](#database) | yes | yes | yes | yes | all but `models` |
-| [Connection pools](#connection-pools) | `API_DB_POOL_*` | | | `REALTIME_DB_POOL_*` | |
-| [API](#api) | yes | `MODELS_OVERLAY_DIR` | | `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
+| [Connection pools](#connection-pools) | `API_DB_POOL_*` | | | `REALTIME_DB_POOL_*` (checks `API_DB_POOL_*`) | |
+| [API](#api) | yes | `MODELS_OVERLAY_DIR` | | checked; uses `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
 | [Behind a reverse proxy](#behind-a-reverse-proxy) | yes | | | yes | |
-| [Blob store](#blob-store) | yes | yes | yes | | |
+| [Blob store](#blob-store) | yes | yes | yes | checked | |
 | [Blob sweep](#blob-sweep) | | | yes | | |
 | [Job queue](#job-queue) | | yes | | | |
 | [Media](#media) | | media pool | | `MEDIA_SANDBOX` | |
 | [Models and engines](#models-and-engines) | | inference pool | | yes | `models` |
-| [Webhooks](#webhooks) | yes (uses the key, egress rules and per-tenant limits) | | yes | | `tenants set --egress-allow`: `EGRESS_ALLOW_CIDRS` |
-| [Retention](#retention) | yes | | yes | | `tenants set` |
+| [Webhooks](#webhooks) | yes (uses the key, egress rules and per-tenant limits) | | yes | checked | `tenants set --egress-allow`: `EGRESS_ALLOW_CIDRS` |
+| [Retention](#retention) | yes | | yes | checked | `tenants set` |
 | [Housekeeper](#housekeeper) | | | yes | | |
 | [Realtime worker](#realtime-worker) | | | | yes | |
 
 The log, metrics and tracing settings (`LOG_FORMAT`, `LOG_LEVEL`, `METRICS_PORT`, `OTEL_*`) are
-read by every process. The tenant quotas' defaults are read by the API; the daemons read the
-running limit and the batch audio quotas among them (the media worker checks a file's audio
-once it is probed).
+read by every process. The tenant quotas' defaults are read by the API and the realtime worker;
+the daemons read the running limit and the batch audio quotas among them (the media worker
+checks a file's audio once it is probed).
 
 ## Database
 
@@ -237,9 +239,10 @@ turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 
 Added in 0.2.0. Read by the API (it seals a new endpoint's signing secret, checks a URL at
 registration and limits each tenant) and the housekeeper (it delivers, so it reads all of them).
-Give both the same values. The daemons and the realtime worker make no outbound requests and
-seal nothing: they neither read nor check these settings (since 0.3.0), so do not give them the
-secret key. The "Read by" column names the processes. See [Webhooks](../integrators/webhooks.md)
+Give both the same values. The daemons make no outbound requests and seal nothing: they neither
+read nor check these settings (since 0.3.0). The realtime worker uses none of them either, but
+it loads the API's settings and so still checks them. Give the secret key to the API and the
+housekeeper only. The "Read by" column names the processes. See [Webhooks](../integrators/webhooks.md)
 for what clients see and [Outbound requests](../security/egress.md) for the egress rules.
 
 | Setting | Default | Read by | Meaning |

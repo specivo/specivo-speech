@@ -12,7 +12,7 @@ and when, how you choose a period, and what you get when you read something that
 | An upload with `ttl_seconds` | Exactly `ttl_seconds` after the upload, whether jobs used it or not | `expires_at` of the file |
 | A conversion's or an edit's output file | The job's `request.expiry.output_days` (7 days unless set otherwise) after it was made | `expires_at` of the file |
 | Recognition audio (`role: recognition`) | As long as the file it was made from | `expires_at` is null |
-| A transcript | The job's `request.expiry.transcript_days` (30 days unless set otherwise) after it was stored | `result.transcript_expires_at` of the job (added in 0.3.0; null once the transcript is gone) |
+| A transcript | The job's `request.expiry.transcript_days` (30 days unless set otherwise) after it was stored | `result.transcript_expires_at` of the job (added in 0.3.0; null once the transcript is gone; a past time: expired, deletion pending) |
 | A job's record | The job's `request.expiry.job_days` (90 days unless set otherwise) after it ended, and never before its transcript is gone | `expires_at` of the job |
 
 A null `expires_at` (or `transcript_expires_at` while the transcript is still there) means the
