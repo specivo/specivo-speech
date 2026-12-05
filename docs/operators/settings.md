@@ -180,7 +180,9 @@ turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 ## Webhooks
 
 Added in 0.2.0. Read by the API (registration checks) and the housekeeper (delivery). Give both
-the same values. The daemons make no outbound requests. See [Webhooks](../integrators/webhooks.md) for what clients see and
+the same values. The daemons make no outbound requests; they still check these values at
+start (an invalid one stops them with exit code 2), so leave the settings out of their
+environment. See [Webhooks](../integrators/webhooks.md) for what clients see and
 [Outbound requests](../security/egress.md) for the egress rules.
 
 | Setting | Default | Meaning |

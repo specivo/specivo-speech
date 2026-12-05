@@ -12,8 +12,10 @@ left for the operator. The operator's settings and commands are on
 Every upload, conversion or edit output, transcript and job record gets an expiry when it is
 stored, from periods the operator sets (`RETENTION_*`) and may raise or lower per tenant, up to
 a cap. The defaults are short: an upload goes 24 hours after its last job, outputs after 7
-days, transcripts after 30 days, job records after 90 days. A client can ask for less, or for
-more up to the cap, but never past it.
+days, transcripts after 30 days, job records after 90 days. A client can set two of them per
+request, up to the cap: an upload's `ttl_seconds` and a transcription's
+`retention.transcript_days`. Output and job-record periods change only through the operator's
+per-tenant values.
 
 - **The periods are fixed at submit.** A job stores the periods it was submitted with
   (`request.expiry`), so a later change of the settings does not lengthen what is already
@@ -73,8 +75,8 @@ with `GET /v1/deletion-receipts/{id}` (its own tenant only). Receipts expire too
 
 1. The tenant is marked `deleting`: its keys stop working at once, and its queued jobs are no
    longer claimed.
-2. The housekeeper cancels the queued jobs, waits for running ones, and deletes every blob under
-   the tenant's prefix.
+2. The housekeeper cancels the queued jobs, asks running ones to stop and waits for them, and
+   deletes every blob under the tenant's prefix.
 3. In one transaction it deletes every row of the tenant (files, transcripts, jobs and their
    events, webhook endpoints and deliveries, outbox events, idempotency records, receipts and
    keys), writes one `purge` receipt with the counts, and turns the tenant into a tombstone with

@@ -51,14 +51,23 @@ realtime routes are deprecated and go in 0.3.0. The steps, in order:
 3. **Change the environment:**
    - remove `DEVICE` and `COMPUTE_TYPE` from a `.env` copied from the 0.1.0 example on CPU hosts;
    - set `SPEECH_SECRET_KEY` on the API and the housekeeper ([Webhooks](#webhooks));
-   - remove `WEBHOOK_DELIVERY_ENABLED` and `BLOB_SWEEP_*` from the daemons;
+   - remove the `WEBHOOK_*`, `EGRESS_*`, `SPEECH_SECRET_KEY`, `SPEECH_PREVIOUS_SECRET_KEYS` and
+     `BLOB_SWEEP_*` settings from the daemons: they no longer use them, but a 0.2.0 daemon still
+     checks their values and stops with exit code 2 on an invalid one;
    - check the memory budgets, `WHISPER_BATCH_SIZE`, `TORCH_NUM_THREADS` and the containers'
      memory limits ([The model pool and memory](#the-model-pool-and-memory));
-   - on the realtime worker, set `REALTIME_MODELS` and give it the API's `FORWARDED_ALLOW_IPS`
-     ([Realtime recognition](#realtime-recognition));
+   - on the realtime worker, give it the API's `FORWARDED_ALLOW_IPS`, and set `REALTIME_MODELS`
+     to pin several models (`REALTIME_MODEL` still works); its database role needs `INSERT` on
+     `usage_records` ([Realtime recognition](#realtime-recognition));
+   - with your own ffmpeg build, check it has the `libopus` and `aac` encoders, and give the
+     media worker's scratch volume room for `MEDIA_MAX_OUTPUT_BYTES`
+     ([Conversions](#conversions), [Edits and deletion](#edits-and-deletion));
    - add `0.0.0.0/0` to any key whose `allowed_cidrs` holds `::/0` meaning every client.
 4. **Add the housekeeper service** and give only it a way out to webhook receivers; take the
-   inference daemon off networks with egress.
+   inference daemon off networks with egress. In `cpu-server` it moves to the media worker's
+   network (`MEDIA_DB_NETWORK`), so its `POSTGRES_HOST` must name the database on that network;
+   with S3, the daemons still need a network that reaches the store. Use an unversioned bucket,
+   or a lifecycle rule that expires noncurrent versions.
 5. **Install the models** the realtime worker pins, if they are new to it.
 6. **Stop every 0.1.x daemon and the realtime worker.** A 0.1.x worker must not claim jobs the
    0.2.0 API plans: it would fail conversion and edit jobs and ignore language routing.

@@ -85,8 +85,9 @@ tenant, answers `404`.
 | `GET /v1/files/{id}/content` | `409 file_deleted` | The same |
 | `GET /v1/jobs/{id}` | `404` once the record has expired | `404` |
 
-`410` is final: do not retry. A deleted file's tombstone and a transcript's tombstone go when
-their job's record goes, and a file's tombstone goes once no job refers to it.
+`410` is final: do not retry. A transcript's tombstone goes with its job's record. A deleted
+file's tombstone goes once no job or other file refers to it and it is older than the
+deployment's longest job retention (at least 7 days); a deployment without that cap keeps it.
 
 ## Receipts
 

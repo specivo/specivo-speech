@@ -13,7 +13,7 @@ routing and the deployment profiles.
 | `specivo-speech api` | The HTTP API (`/v1`) | PostgreSQL, blob store | Runs no model, ffmpeg or ffprobe |
 | `specivo-speech daemon` | Batch worker: claims jobs of its pools (`WORKER_POOLS`) | PostgreSQL, blob store, models directory (read only) | ffmpeg for the `media` pool (a transcription's prepare stage, conversion and edit jobs), the engines and the model pool for the `inference` pool |
 | `specivo-speech realtime` | Synchronous recognition of short audio (`POST /v1/recognize`) with several pinned models | PostgreSQL (key lookup and usage records), models directory (read only) | The engines of its pinned models, ffmpeg for decoding through pipes |
-| `specivo-speech housekeeper` | Added in 0.2.0. Webhook delivery, the retention sweep (expiry and tenant purges) and the blob sweep | PostgreSQL, blob store, webhook receivers (the only process that makes outbound requests) | No model, no ffmpeg |
+| `specivo-speech housekeeper` | Added in 0.2.0. Webhook delivery, the retention sweep (expiry and tenant purges) and the blob sweep | PostgreSQL, blob store, webhook receivers (the only process that calls addresses chosen by tenants) | No model, no ffmpeg |
 | `specivo-speech migrate` | Applies the database schema (Alembic) | PostgreSQL | |
 | `specivo-speech tenants`, `keys` | Operator commands for tenants (including `tenants purge`) and API keys | PostgreSQL | |
 | `specivo-speech retention backfill` | Added in 0.2.0. Gives data stored before 0.2.0 an expiry | PostgreSQL | |
@@ -102,9 +102,11 @@ row in PostgreSQL:
 - **Every tenant's data is filtered by tenant.** Repository functions take a tenant context and
   a statement guard checks every query in the tests. See
   [Tenants, keys and scopes](../security/tenants-and-keys.md).
-- **Only the housekeeper reaches out.** Since 0.2.0 webhook deliveries are its only outbound
-  requests; the API, the daemons and the realtime worker make none, so the compose examples keep
-  the daemons on internal networks. See [Outbound requests](../security/egress.md).
+- **Only the housekeeper calls addresses tenants choose.** Since 0.2.0 webhook deliveries go out
+  from the housekeeper alone; the API, the daemons and the realtime worker reach only PostgreSQL
+  and the blob store (an S3 endpoint when `BLOB_STORE=s3`), and only `models install` reaches the
+  model hub. So the compose examples keep the daemons on internal networks. See
+  [Outbound requests](../security/egress.md).
 - **Every setting is read in one place** (`core/settings.py`), from the environment or `.env`.
   Secrets are never printed by a settings `repr()`.
 

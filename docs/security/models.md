@@ -93,7 +93,7 @@ SPDX id: `commercial`, `non_commercial` (any `CC-BY-NC*`) or `unknown` (no id or
 without it is `unaccepted`: not loaded, not routed, and `verify` fails for it. `models list`,
 `GET /v1/models` and `GET /v1/capabilities` show every model's licence.
 
-## What is not built yet
+## Checks at start
 
 Workers make the cheap check at start and with their heartbeat: the manifest matches the
 catalogue entry (revision and pinned files) and every listed file is present with its size.

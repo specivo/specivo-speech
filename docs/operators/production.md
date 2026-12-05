@@ -88,7 +88,8 @@ sandbox. Keep its container as locked down as the compose examples have it:
   model daemons with `WORKER_POOLS=inference`, so ffmpeg never runs next to the models.
 - **Container:** non-root, a read-only root file system, `cap_drop: ALL`,
   `no-new-privileges`, a low `pids_limit` (64), a memory limit with no extra swap.
-- **Scratch:** a disk-backed volume for `SCRATCH_DIR`, not tmpfs; a small private `/tmp`.
+- **Scratch:** a disk-backed volume for `SCRATCH_DIR`, not tmpfs, with room for
+  `MEDIA_MAX_OUTPUT_BYTES` (an edit's decoded audio sits there); a small private `/tmp`.
 - **Network:** one that holds only the database, or its pooler, and the S3 endpoint when you use
   S3. Landlock does not block UDP, Unix sockets with a path, or netlink, so nothing else may be
   reachable from there.
@@ -151,6 +152,8 @@ bits or owners a network mount fakes; keep those in order yourself. See
 - Give each HTTP service its own health check: `GET /healthz` on the API,
   `GET /readyz` on the realtime worker (every pinned model warm). The images declare none.
 - Keep at least one daemon running at all times: lease recovery runs in the daemons.
+- With a read-only root file system, give every container a small writable `/tmp`: the images
+  point matplotlib's cache there (`MPLCONFIGDIR=/tmp/matplotlib`), as the compose examples do.
 - Run a housekeeper (`specivo-speech housekeeper`): webhook delivery, expiry, tenant purges and
   the blob sweep run only there. Give only it a way out to webhook receivers (outbound `443`);
   keep the daemons on internal networks ([Outbound requests](../security/egress.md)). A stop
