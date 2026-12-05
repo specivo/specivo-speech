@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from specivo_speech.core.settings import RoutingRule
+from specivo_speech.core.routing_rules import RoutingRule
 from specivo_speech.pipeline import planner
 from specivo_speech.pipeline.planner import Available, InvalidPlan, Plan, PlanRefused, Request
 from specivo_speech.registry.catalogue import ModelEntry

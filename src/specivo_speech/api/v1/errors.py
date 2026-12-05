@@ -77,7 +77,7 @@ class ErrorCode(StrEnum):
     FORMAT_UNAVAILABLE = "format_unavailable"
     PRIORITY_NOT_ALLOWED = "priority_not_allowed"
     INVALID_RANGES = "invalid_ranges"  # edits: ranges that conflict, or with the recording (added in 0.2.0)
-    # 429 (quotas and rate limits come later; the codes are reserved now)
+    # 429 (added in 0.3.0: rate limits, quotas, admission control)
     RATE_LIMITED = "rate_limited"
     QUOTA_EXCEEDED = "quota_exceeded"
     QUEUE_FULL = "queue_full"
@@ -153,8 +153,8 @@ class ErrorBody(ResponseModel):
 STATUS_DESCRIPTIONS: dict[int, str] = {
     400: "Malformed request (`bad_request`): unparsable JSON or multipart, a bad cursor.",
     401: "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
-    403: "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address "
-    "is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
+    403: "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client "
+    "address is outside the key's networks (`address_not_allowed`).",
     404: "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
     405: "The path exists, the method does not (`method_not_allowed`); `Allow` lists the methods.",
     408: "An upload arrived too slowly (`request_timeout`): below the deployment's minimum rate after a grace "
@@ -162,10 +162,14 @@ STATUS_DESCRIPTIONS: dict[int, str] = {
     409: "A conflict with the state of a resource or of an idempotency key.",
     410: "Gone for good: a transcript deleted by retention (`transcript_expired`) or by "
     "`DELETE /v1/transcripts/{id}` (`transcript_deleted`).",
-    413: "Body, file or transcript to render above the deployment's limit (`too_large`).",
+    413: "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` "
+    "(added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself.",
     415: "Content type not accepted by this route (`unsupported_media_type`).",
     422: "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
-    429: "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",
+    429: "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. "
+    "`rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from "
+    "this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, "
+    "`unit`).",
     500: "Unexpected server error (`internal_error`); retryable.",
     503: "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured "
     "(`webhooks_unavailable`); always with `Retry-After`.",

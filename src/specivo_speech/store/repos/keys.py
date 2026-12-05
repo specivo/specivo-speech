@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from sqlalchemy import Connection, and_, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -11,7 +12,7 @@ from specivo_speech.core import keys as keygen
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none
-from specivo_speech.store.rows import KeyListing, KeyRow
+from specivo_speech.store.rows import KeyAuth, KeyListing, KeyRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import api_keys, tenants
 from specivo_speech.store.types import utc_after, utcnow
@@ -112,13 +113,14 @@ def touch_last_used(conn: Connection, tenant: TenantContext, key_id: uuid.UUID) 
 
 
 @cross_tenant
-def find_by_hash(conn: Connection, key_hash: str) -> KeyRow | None:
-    """The usable key with this hash: not revoked, not expired, of an active tenant.
+def find_by_hash(conn: Connection, key_hash: str) -> KeyAuth | None:
+    """The usable key with this hash: not revoked, not expired, of an active tenant, with
+    its tenant's quotas.
 
     Authentication: the one lookup that runs before the tenant is known.
     """
     stmt = (
-        select(*_KEY_COLUMNS)
+        select(*_KEY_COLUMNS, tenants.c.quotas.label("tenant_quotas"))
         .join(tenants, tenants.c.id == api_keys.c.tenant_id)
         .where(
             api_keys.c.key_hash == key_hash,
@@ -127,7 +129,7 @@ def find_by_hash(conn: Connection, key_hash: str) -> KeyRow | None:
             tenants.c.status == "active",
         )
     )
-    return one_or_none(conn, stmt, KeyRow)
+    return one_or_none(conn, stmt, KeyAuth)
 
 
 @cross_tenant
@@ -139,6 +141,17 @@ def owner_of_prefix(conn: Connection, prefix: str) -> str | None:
         .where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None))
     )
     return conn.execute(stmt).scalar_one_or_none()
+
+
+@cross_tenant
+def set_rate_limits(conn: Connection, prefix: str, rate_limits: dict[str, Any] | None) -> bool:
+    """Set the rate limits of the active key with this prefix (None or empty: none)."""
+    stmt = (
+        update(api_keys)
+        .where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None))
+        .values(rate_limits=rate_limits or None)
+    )
+    return changed(conn.execute(stmt))
 
 
 @cross_tenant

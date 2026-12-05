@@ -7,7 +7,8 @@ the failure log line, and the deprecation headers.
 for them sees no change: the body ``{"error": {"code", "message"}, "request_id"}`` and the
 0.1.0 codes (``forbidden`` for a missing scope, ``internal``, ``invalid_params`` for a
 model or language the worker cannot serve); every answer adds ``Deprecation`` and a
-``Link`` to its successor.
+``Link`` to its successor. The limits added in 0.3.0 reach them too: 429 ``rate_limited``
+and ``quota_exceeded`` in the same old body.
 """
 
 from __future__ import annotations

@@ -12,7 +12,16 @@ from __future__ import annotations
 from typing import Any
 
 from pydantic import ValidationError
-from pydantic_settings import BaseSettings, SettingsError
+from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
+
+# The configuration of every settings class: .env read, unknown variables ignored, an
+# empty variable counts as unset.
+COMMON_CONFIG = SettingsConfigDict(
+    env_file=".env",
+    env_file_encoding="utf-8",
+    extra="ignore",
+    env_ignore_empty=True,
+)
 
 _INVALID = "invalid settings (environment or .env):"
 

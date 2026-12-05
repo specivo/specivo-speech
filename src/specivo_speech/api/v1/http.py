@@ -9,6 +9,8 @@ an unexpected 500 gets the same headers as every other answer:
   jobs change, content and transcripts are private.
 - ``X-Content-Type-Options: nosniff`` and ``X-Robots-Tag: noindex, nofollow`` on every
   response.
+- ``RateLimit-Policy`` and ``RateLimit`` on every answer to a key with a rate limit
+  (the key check leaves them in the request's state, ``api.v1.security``).
 
 Paths are matched on the route path (``route_path``): without ``ROOT_PATH``'s prefix, so
 a deployment under a path prefix gets the same headers and limits.
@@ -93,10 +95,17 @@ class RequestContext:
                 if no_store and b"cache-control" not in names:
                     headers.append((b"cache-control", b"no-store"))
                 headers += [(name, value) for name, value in _ALWAYS if name not in names]
+                headers += _rate_limit_headers(scope, names)
                 message = {**message, "headers": headers}
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
+
+
+def _rate_limit_headers(scope: Scope, present: set[bytes]) -> list[tuple[bytes, bytes]]:
+    """``RateLimit-Policy`` and ``RateLimit`` of a rate-limited key (``api.v1.security``)."""
+    found: dict[str, str] = scope.get("state", {}).get("rate_limit_headers") or {}
+    return [(k.lower().encode(), v.encode()) for k, v in found.items() if k.lower().encode() not in present]
 
 
 def _header(scope: Scope, name: bytes) -> str | None:

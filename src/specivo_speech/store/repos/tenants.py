@@ -171,6 +171,12 @@ def mark_deleted(conn: Connection, tenant_id: uuid.UUID) -> bool:
 
 
 @tenant_scoped
-def get_own(conn: Connection, tenant: TenantContext) -> TenantRow | None:
-    """The caller's own tenant row (defaults such as ``default_language``)."""
-    return one_or_none(conn, select(tenants).where(tenants.c.id == tenant.tenant_id), TenantRow)
+def get_own(conn: Connection, tenant: TenantContext, *, lock: bool = False) -> TenantRow | None:
+    """The caller's own tenant row (defaults such as ``default_language``, quotas).
+    ``lock``: ``FOR NO KEY UPDATE`` until the transaction ends, so the tenant's admissions
+    (``api.v1.services.admission``) run one after the other and count exactly; it does not
+    block inserts that reference the tenant (they take ``FOR KEY SHARE``) or the claim."""
+    stmt = select(tenants).where(tenants.c.id == tenant.tenant_id)
+    if lock:
+        stmt = stmt.with_for_update(key_share=True)
+    return one_or_none(conn, stmt, TenantRow)

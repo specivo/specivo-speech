@@ -61,7 +61,7 @@ Read by the API and the realtime worker. The flags `--root-path`, `--proxy-heade
 |---|---|---|
 | `ROOT_PATH` | empty | Path prefix the proxy serves the server under, for example `/speech` |
 | `PROXY_HEADERS` | `true` | Trust `X-Forwarded-For` and `X-Forwarded-Proto` from `FORWARDED_ALLOW_IPS` |
-| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Comma-separated proxy addresses or networks. `*` trusts every peer: only safe when nothing but the proxy reaches the server and the proxy overwrites `X-Forwarded-For` |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Comma-separated proxy addresses or networks. `*` trusts every peer: only safe when nothing but the proxy reaches the server and the proxy overwrites `X-Forwarded-For`. The client address also keys the throttle of failed keys (`AUTH_FAILURES_PER_MINUTE`): when the proxy is not listed here every client shares the proxy's address and one bucket; when the header can be forged a client can pick another's address |
 
 ## Blob store
 

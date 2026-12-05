@@ -188,6 +188,64 @@ def test_tenant_quota_command(db, capsys) -> None:
     assert tenants_main(["set", "nobody", "--max-priority", "3"]) == 1
 
 
+def test_tenant_quotas_by_name(db, capsys) -> None:
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import tenants
+
+    lakeside = make_tenant("lakeside")
+    argv = ["set", "lakeside", "--quota", "max_queued_jobs=20", "--quota", "audio_hours_per_day=1.5"]
+    assert tenants_main(argv) == 0
+    with begin() as conn:
+        held = tenants.get(conn, lakeside.id).quotas  # ty: ignore[missing-union-attribute]
+    assert held == {"max_queued_jobs": 20, "audio_hours_per_day": 1.5}
+    capsys.readouterr()
+    assert tenants_main(["quotas", "lakeside"]) == 0
+    out = capsys.readouterr().out
+    assert "max_queued_jobs" in out and "20" in out and "storage_gb" in out and "default" in out
+    assert tenants_main(["set", "lakeside", "--quota", "max_queued_jobs=default"]) == 0
+    with begin() as conn:
+        assert tenants.get(conn, lakeside.id).quotas == {"audio_hours_per_day": 1.5}  # ty: ignore[missing-union-attribute]
+    for bad in ("max_queued_jobs=1.5", "no_such=1", "max_queued_jobs", "storage_gb=-1"):
+        assert tenants_main(["set", "lakeside", "--quota", bad]) == 1
+    assert tenants_main(["set", "lakeside"]) == 1  # nothing to set
+
+
+def test_tenant_usage_command(db, capsys) -> None:
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import usage
+
+    lakeside = make_tenant("lakeside")
+    with begin(lakeside.context) as conn:
+        usage.add(conn, lakeside.context, usage.Usage(kind="transcription", audio_ms=90_000, compute_ms=9_000))
+    capsys.readouterr()
+    assert tenants_main(["usage", "lakeside", "--group-by", "day,kind"]) == 0
+    out = capsys.readouterr().out
+    assert "transcription" in out and "90.0" in out
+    assert tenants_main(["usage", "lakeside", "--group-by", "week"]) == 1
+    assert tenants_main(["usage", "lakeside", "--from", "yesterday"]) == 1
+    assert tenants_main(["usage", "nobody"]) == 1
+
+
+def test_key_rate_limit_commands(db, capsys) -> None:
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import keys as key_repo
+
+    lakeside = make_tenant("lakeside")
+    args = ["create", "--tenant", "lakeside", "--name", "uploader", "--scopes", "batch"]
+    assert keys_main([*args, "--requests-per-minute", "120"]) == 0
+    key = capsys.readouterr().out.strip()
+    prefix = keys.key_prefix(key)
+    with begin() as conn:
+        (row,) = key_repo.list_for_tenant(conn, lakeside.context)
+    assert row.rate_limits == {"requests_per_minute": 120}
+    assert keys_main(["limit", prefix, "--requests-per-minute", "none"]) == 0
+    with begin() as conn:
+        (row,) = key_repo.list_for_tenant(conn, lakeside.context)
+    assert not row.rate_limits
+    assert keys_main(["limit", prefix, "--requests-per-minute", "lots"]) == 1
+    assert keys_main(["limit", "ssk_nothing0", "--requests-per-minute", "5"]) == 1
+
+
 def test_key_commands_create_list_revoke(db, capsys) -> None:
     make_tenant("lakeside")
     assert keys_main(["create", "--tenant", "lakeside", "--name", "uploader", "--scopes", "batch"]) == 0

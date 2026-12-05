@@ -42,7 +42,7 @@ LOCATION = {"Location": {"description": "The file: `/v1/files/{id}`.", "schema":
             400: (),
             408: (),
             409: ("idempotency_key_reused", "idempotency_key_in_progress"),
-            413: (),
+            413: ("too_large",),
             415: (),
             422: (),
         },

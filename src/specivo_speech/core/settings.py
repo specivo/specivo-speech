@@ -1,6 +1,7 @@
 """Typed settings for every process: API, realtime worker, batch daemon and the CLI.
 
-This is the only module of the package that reads the environment. Variable names and
+This module (with its parts ``core.settings_limits`` and ``core.settings_base``) is the only
+place of the package that reads the environment. Variable names and
 defaults are the ones the processes used before they shared this module.
 
 - ``Settings``: the API (and the database and keys the realtime worker shares with it).
@@ -23,6 +24,9 @@ defaults are the ones the processes used before they shared this module.
 - ``WebhookSettings``: the secret key, the egress rules and webhook delivery (API and housekeeper).
 - ``RetentionSettings``: retention defaults and caps (API, housekeeper, ``tenants set``).
 - ``HousekeeperSettings``: the housekeeper process (sweeps, purges, webhook delivery).
+- ``QuotaSettings`` and ``MediaBudgetSettings`` (in ``core.settings_limits``, part of this
+  module): the tenant quotas' defaults, the queue ceiling, the failed-key throttle, and
+  the time budget of a file judged by its size.
 
 Rules shared by every class:
 
@@ -47,12 +51,19 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import NoDecode, SettingsConfigDict
+from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import NoDecode
 
 from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
 from specivo_speech.core.retention import KINDS, Limits
-from specivo_speech.core.settings_base import ConfigurationError, SettingsBase
+from specivo_speech.core.routing_rules import RoutingRule, parse_routing_rules
+from specivo_speech.core.settings_base import COMMON_CONFIG, ConfigurationError, SettingsBase
+from specivo_speech.core.settings_limits import (
+    AudioQuotaSettings,
+    MediaBudgetSettings,
+    QuotaSettings,
+    RunningLimitSettings,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy import URL
@@ -82,12 +93,7 @@ def _env_flag(value: Any) -> Any:
 # A boolean read with the daemon's lenient rule (see ``_env_flag``).
 EnvFlag = Annotated[bool, BeforeValidator(_env_flag)]
 
-_COMMON = SettingsConfigDict(
-    env_file=".env",
-    env_file_encoding="utf-8",
-    extra="ignore",
-    env_ignore_empty=True,
-)
+_COMMON = COMMON_CONFIG
 
 
 class DatabaseSettings(SettingsBase):
@@ -247,43 +253,13 @@ class CatalogueSettings(SettingsBase):
     models_overlay_dir: Path | None = Field(default=None, alias="MODELS_OVERLAY_DIR")
 
 
-class RoutingRule(BaseModel):
-    """One deployment routing rule: when the request's language (and tier, when given)
-    match, ``use`` is the recogniser. First match wins (pipeline.planner)."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    language: tuple[str, ...] | None = None
-    tier: Literal["fast", "balanced", "accurate"] | None = None
-    use: str = Field(min_length=1, max_length=100)
-
-    @field_validator("language", mode="before")
-    @classmethod
-    def _one_or_many(cls, v: Any) -> Any:
-        return (v,) if isinstance(v, str) else v
-
-
-def _routing_rules(value: Any) -> Any:
-    """``ROUTING_RULES`` is YAML (flow style fits one line), e.g.
-    ``[{language: th, tier: accurate, use: whisper-th-large-v3-combined}]``."""
-    if not isinstance(value, str):
-        return value
-    import yaml
-
-    try:
-        parsed = yaml.safe_load(value)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"ROUTING_RULES is not valid YAML: {exc}") from exc
-    return [] if parsed is None else parsed
-
-
 class JobSettings(CatalogueSettings):
     """How transcription jobs are made and retried: read by the API (at submit) and the daemon."""
 
     model_config = _COMMON
 
     # Ordered routing rules (YAML list of {language, tier, use}); empty: the built-in order.
-    routing_rules: Annotated[tuple[RoutingRule, ...], BeforeValidator(_routing_rules), NoDecode] = Field(
+    routing_rules: Annotated[tuple[RoutingRule, ...], BeforeValidator(parse_routing_rules), NoDecode] = Field(
         default=(), alias="ROUTING_RULES"
     )
     # Automatic retries of a failed or interrupted job: it gets 1 + MAX_FILE_RETRIES attempts.
@@ -410,7 +386,16 @@ class RetentionSettings(SettingsBase):
         return Limits.configured(pairs, self.retention_receipt_days)
 
 
-class Settings(ProxySettings, BlobSettings, JobSettings, WebhookSettings, RetentionSettings, DatabaseSettings):
+class Settings(
+    ProxySettings,
+    BlobSettings,
+    JobSettings,
+    WebhookSettings,
+    RetentionSettings,
+    QuotaSettings,
+    MediaBudgetSettings,
+    DatabaseSettings,
+):
     """The API process."""
 
     model_config = _COMMON
@@ -656,7 +641,7 @@ def load_engine_settings() -> EngineSettings:
 POOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,39}$"
 
 
-class QueueSettings(SettingsBase):
+class QueueSettings(RunningLimitSettings):
     """The job queue as a worker sees it (see ``queue.config.QueueConfig``).
 
     A claimed job holds a lease of ``JOB_LEASE_SECS``, extended every
@@ -692,6 +677,9 @@ class QueueSettings(SettingsBase):
     claim_affinity_max_skip_secs: float = Field(default=120.0, ge=0, alias="CLAIM_AFFINITY_MAX_SKIP_SECS")
     # How many of the best claimable jobs a claim looks at for one whose models are held.
     claim_affinity_window: int = Field(default=32, ge=1, le=1000, alias="CLAIM_AFFINITY_WINDOW")
+    # Ageing: a queued job's priority counts one higher for every PRIORITY_AGING_MINUTES it
+    # has been claimable, up to 9, so low priorities are delayed but never stuck (0: off).
+    priority_aging_minutes: float = Field(default=30.0, ge=0, le=10_000, alias="PRIORITY_AGING_MINUTES")
 
     @field_validator("worker_pools")
     @classmethod
@@ -711,7 +699,7 @@ class QueueSettings(SettingsBase):
         return tuple(self.worker_pools.split(","))
 
 
-class MediaSettings(SandboxSettings):
+class MediaSettings(SandboxSettings, MediaBudgetSettings, AudioQuotaSettings):
     """What the media worker accepts and how ffmpeg and ffprobe are limited (``media``).
 
     Every tool run gets a wall-clock limit of ``MEDIA_TOOL_TIMEOUT_SECS`` plus
@@ -725,16 +713,12 @@ class MediaSettings(SandboxSettings):
     model_config = _COMMON
 
     media_max_input_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=1024, alias="MEDIA_MAX_INPUT_BYTES")
-    media_max_duration_secs: float = Field(default=6 * 3600.0, gt=0, alias="MEDIA_MAX_DURATION_SECS")
     media_max_streams: int = Field(default=16, ge=1, le=256, alias="MEDIA_MAX_STREAMS")
     media_probe_timeout_secs: float = Field(default=30.0, gt=0, alias="MEDIA_PROBE_TIMEOUT_SECS")
     media_tool_timeout_secs: float = Field(default=60.0, gt=0, alias="MEDIA_TOOL_TIMEOUT_SECS")
     media_tool_timeout_factor: float = Field(default=0.5, ge=0, alias="MEDIA_TOOL_TIMEOUT_FACTOR")
     media_tool_memory_mb: int = Field(default=1024, ge=0, alias="MEDIA_TOOL_MEMORY_MB")
     media_threads: int = Field(default=2, ge=1, le=64, alias="MEDIA_THREADS")
-    # The lowest bit rate a real recording has (kbit/s): bounds the time given to a
-    # file whose duration is unknown or only estimated (its size at this rate).
-    media_min_bitrate_kbps: int = Field(default=16, ge=1, le=1024, alias="MEDIA_MIN_BITRATE_KBPS")
     # All outputs of one conversion job together, in bytes (added in 0.2.0).
     media_max_output_bytes: int = Field(default=4 * 1024 * 1024 * 1024, ge=1024 * 1024, alias="MEDIA_MAX_OUTPUT_BYTES")
 

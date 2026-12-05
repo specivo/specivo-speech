@@ -241,11 +241,14 @@ async def test_a_local_only_key_through_a_proxy_is_refused(db_session, recognize
         _assert_error(await c.post(URL, content=_wav(), headers=forwarded), 403, "address_not_allowed")
 
 
-async def test_a_key_with_rate_limits_is_refused(db_session, recognize_key):
-    _restrict(recognize_key, rate_limits={"requests_per_minute": 60})
+async def test_a_key_past_its_rate_limit_gets_429(db_session, recognize_key):
+    _restrict(recognize_key, rate_limits={"requests_per_minute": 1})
     app, _ = _make(db_session)
     async with _client(app) as c:
-        _assert_error(await c.post(URL, content=_wav(), headers=_h(recognize_key)), 403, "forbidden")
+        assert (await c.post(URL, content=_wav(), headers=_h(recognize_key))).status_code == 200
+        resp = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+        _assert_error(resp, 429, "rate_limited")
+        assert int(resp.headers["Retry-After"]) >= 1
 
 
 async def test_unsupported_media_type(db_session, recognize_key):

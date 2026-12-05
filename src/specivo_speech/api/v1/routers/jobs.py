@@ -75,14 +75,21 @@ async def cancel_job(principal: Writer, job_id: uuid.UUID) -> JSONResponse:
     summary="Retry a failed job",
     **route(
         scope=BATCH,
-        errors={404: (), 409: ("job_not_retryable",), 422: ()},
+        errors={
+            404: (),
+            409: ("job_not_retryable",),
+            413: ("too_large",),
+            422: (),
+            429: ("queue_full", "quota_exceeded", "rate_limited"),
+        },
         extra_responses={200: {"description": "The job, `queued` again.", "headers": _LOCATION}},
     ),
 )
-async def retry_job(principal: Writer, job_id: uuid.UUID) -> JSONResponse:
+async def retry_job(principal: Writer, settings: ApiSettings, job_id: uuid.UUID) -> JSONResponse:
     """Back to `queued` with the same request and fresh attempts. Only a `failed` job whose input
-    file still exists; else 409 `job_not_retryable`."""
-    return (await jobs.retry(principal.tenant, job_id)).response()
+    file still exists; else 409 `job_not_retryable`. Admitted again like a new job (added in 0.3.0):
+    the tenant's queue limits and audio quotas apply."""
+    return (await jobs.retry(principal.tenant, job_id, settings)).response()
 
 
 @router.delete(

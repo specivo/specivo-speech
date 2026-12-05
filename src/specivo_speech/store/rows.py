@@ -58,6 +58,13 @@ class KeyRow:
 
 
 @dataclass(frozen=True, slots=True)
+class KeyAuth(KeyRow):
+    """A key as authentication reads it: with its tenant's quotas (the rate limits)."""
+
+    tenant_quotas: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class KeyListing:
     """A key with its tenant's name, for the command line (never the key itself)."""
 
@@ -155,6 +162,8 @@ class JobRow:
     finished_at: datetime | None
     # When the record is deleted (set when the job ends; null: open, or kept).
     expires_at: datetime | None = None
+    # The job's audio for the quotas: estimated at submit, probed by the media worker.
+    audio_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

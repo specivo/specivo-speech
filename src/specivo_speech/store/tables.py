@@ -4,7 +4,7 @@ The Alembic revisions (``store/alembic/versions/``) create exactly these tables;
 compares the catalogue of both and fails on any difference. Since 0.1.0 was published,
 an applied revision is never edited: a schema change edits this module and adds a new
 revision (``0002_webhooks`` added the webhook tables, ``0004_retention`` the expiry
-columns).
+columns, ``0005_quotas`` the jobs' audio length).
 
 Rules:
 
@@ -275,6 +275,11 @@ jobs = Table(
     # deleted); expires_at is set with finished_at and cleared by a retry.
     Column("retain_secs", BigInt, nullable=True),
     Column("expires_at", UTCDateTime(), nullable=True),
+    # The job's audio in milliseconds, for the admission control and the quotas (added in
+    # 0.3.0): at submit the input's probed duration, or its size at ADMISSION_AUDIO_KBPS
+    # (an estimate); the probe of the prepare stage replaces it. Null: not known
+    # (jobs queued before 0.3.0 count 0).
+    Column("audio_ms", BigInt, nullable=True),
     UniqueConstraint("tenant_id", "id"),
     # Purge deletes a tenant's jobs before its keys: NO ACTION, no index on key_id.
     ForeignKeyConstraint(

@@ -22,7 +22,7 @@ from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldError, invali
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.edits import EditRequest
-from specivo_speech.api.v1.services import forms, retention
+from specivo_speech.api.v1.services import admission, forms, retention
 from specivo_speech.api.v1.services.conversions import check_priority, field_error
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
@@ -108,9 +108,13 @@ class _Submit:
     def __call__(self, conn: Connection, tenant: TenantContext) -> JobRow:
         check_priority(conn, tenant, self.body.priority)
         # FOR SHARE: a delete of the file waits until the job is in (and then refuses).
+        admission.lock_tenant(conn, tenant)  # tenant, then file: the order every submit locks in
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
         _check_source(file, self.options)
         _check_against_media(file, self.options)
+        audio_ms = admission.estimated_audio_ms(file, self.idem.settings)
+        admission.admit(conn, tenant, self.idem.settings, pools=(pools.MEDIA,), audio_ms=audio_ms)
+        admission.check_storage(conn, tenant, self.idem.settings, 1)  # its output adds to the stored files
         expiry = new_job_expiry(retention.periods(conn, tenant, self.idem.settings))
         job = jobs.create(
             conn,
@@ -127,6 +131,7 @@ class _Submit:
                 max_attempts=self.idem.settings.max_file_retries + 1,
                 client_ref=self.body.client_ref,
                 metadata=self.body.metadata,
+                audio_ms=audio_ms,
             ),
         )
         job_events.add(conn, tenant, job.id, "created", {"input_file_id": str(file.id)})

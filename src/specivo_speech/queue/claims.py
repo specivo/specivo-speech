@@ -33,7 +33,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.failures import job_cancelled
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import job_events, jobs, workers
+from specivo_speech.store.repos import claiming, job_events, jobs, workers
 from specivo_speech.store.rows import JobRow
 
 log = logging.getLogger("daemon.claims")
@@ -55,12 +55,15 @@ def report_state(
 
 def claim(worker_id: uuid.UUID, config: QueueConfig, held: Sequence[str] = ()) -> JobRow | None:
     """Claim the best job of the worker's pools, with its event and the worker's state.
-    ``held``: the models the worker has loaded, for affinity (``jobs.Affinity``)."""
-    affinity = jobs.Affinity(frozenset(held), config.affinity_max_skip_secs, config.affinity_window)
+    ``held``: the models the worker has loaded, for affinity (``claiming.Affinity``)."""
+    claimant = claiming.Claimant(
+        worker_id,
+        config.lease_secs,
+        claiming.Affinity(frozenset(held), config.affinity_max_skip_secs, config.affinity_window),
+        claiming.ClaimPolicy(config.aging_secs, config.max_running_per_tenant),
+    )
     with begin() as conn:
-        job = jobs.claim_next(
-            conn, pools=config.pools, worker_id=worker_id, lease_secs=config.lease_secs, affinity=affinity
-        )
+        job = claiming.claim_next(conn, config.pools, claimant)
         if job is not None:
             tenant = TenantContext(job.tenant_id)
             job_events.add(conn, tenant, job.id, "claimed", {"worker_id": str(worker_id), "pool": job.pool})

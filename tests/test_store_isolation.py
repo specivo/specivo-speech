@@ -30,6 +30,9 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store import guard
 from specivo_speech.store.engine import abegin, async_engine, begin
 from specivo_speech.store.repos import (
+    claiming,
+    clock,
+    consumption,
     deletions,
     expiry,
     files,
@@ -56,6 +59,9 @@ from tests import helpers
 from tests.conftest import Tenant
 
 REPOSITORIES: tuple[ModuleType, ...] = (
+    claiming,
+    clock,
+    consumption,
     deletions,
     expiry,
     files,
@@ -550,6 +556,17 @@ MATRIX = {
     ),
     "jobs.unfinished_ids": (lambda c, t, d: jobs.unfinished_ids(c, t, [d["running"], d["failed"]]), set()),
     "keys.list_for_tenant": (lambda c, t, d: keys.list_for_tenant(c, t), []),
+    "jobs.set_audio_ms": (
+        lambda c, t, d: jobs.set_audio_ms(c, t, d["running"], worker_id=helpers.WORKER, audio_ms=1),
+        False,
+    ),
+    "usage.sums": (
+        lambda c, t, d: usage.sums(c, t, datetime(2000, 1, 1, tzinfo=UTC), datetime(2100, 1, 1, tzinfo=UTC), ["kind"]),
+        [],
+    ),
+    "consumption.open_jobs": (lambda c, t, d: consumption.open_jobs(c, t), consumption.OpenJobs()),
+    "consumption.used_audio_ms": (lambda c, t, d: consumption.used_audio_ms(c, t, "month", recognize=False), 0),
+    "consumption.storage_bytes": (lambda c, t, d: consumption.storage_bytes(c, t), 0),
     "tenants.get_own": (lambda c, t, d: tenants.get_own(c, t).name, "south"),  # ty: ignore[missing-union-attribute]
     "outbox.take": (lambda c, t, d: outbox.take(c, t, d["event"]), None),
     "outbox.mark_dispatched": (lambda c, t, d: outbox.mark_dispatched(c, t, d["event"]), False),

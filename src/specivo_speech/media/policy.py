@@ -30,6 +30,10 @@ class MediaPolicy:
     min_bitrate_kbps: int = 16
     # All outputs of one conversion job together (added in 0.2.0).
     max_output_bytes: int = 4 * 1024 * 1024 * 1024
+    # The deployment's batch audio quotas (``core.quotas``; 0: none), checked again
+    # with the probed duration (added in 0.3.0).
+    tenant_audio_hours_per_day: float = 0.0
+    tenant_audio_hours_per_month: float = 0.0
 
     @classmethod
     def from_settings(cls, s: MediaSettings) -> MediaPolicy:
@@ -44,6 +48,8 @@ class MediaPolicy:
             threads=s.media_threads,
             min_bitrate_kbps=s.media_min_bitrate_kbps,
             max_output_bytes=s.media_max_output_bytes,
+            tenant_audio_hours_per_day=s.tenant_audio_hours_per_day,
+            tenant_audio_hours_per_month=s.tenant_audio_hours_per_month,
         )
 
     def probe_limits(self) -> ToolLimits:
