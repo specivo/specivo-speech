@@ -124,12 +124,18 @@ class DeadlineExceeded(Exception):
         self.finished = finished
 
 
-def _abandoned_done(finished: asyncio.Future[int], ms: int, request_id: str | None) -> None:
+def _abandoned_done(task: asyncio.Future, finished: asyncio.Future[int], ms: int, request_id: str | None) -> None:
     """The abandoned recognition's thread ended after ``ms``: say so in the log (a slow
-    model shows there and not only as deadline_exceeded), and resolve ``finished``."""
+    model shows there and not only as deadline_exceeded), and resolve ``finished``. A task
+    cancelled (the worker stopping) did not measure the compute: ``finished`` is cancelled.
+    A recognition that ended in an error still ran: it resolves too."""
+    if finished.done():
+        return
+    if task.cancelled():
+        finished.cancel()
+        return
     log.warning("request %s: abandoned recognition finished after %d ms", request_id or "-", ms)
-    if not finished.done():
-        finished.set_result(ms)
+    finished.set_result(ms)
 
 
 class Gate:
@@ -419,7 +425,7 @@ class RecognizeService:
             # Windows not started yet are skipped; the one running finishes first.
             abandoned.set()
             finished: asyncio.Future[int] = loop.create_future()
-            task.add_done_callback(lambda _t: _abandoned_done(finished, int((loop.time() - t0) * 1000), request_id))
+            task.add_done_callback(lambda t: _abandoned_done(t, finished, int((loop.time() - t0) * 1000), request_id))
             raise DeadlineExceeded(wait_ms, int((loop.time() - t0) * 1000), finished) from exc
         return result, wait_ms, int((loop.time() - t0) * 1000)
 

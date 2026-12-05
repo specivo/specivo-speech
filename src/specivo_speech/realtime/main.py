@@ -73,6 +73,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        usage.reopen()
         owns_engine = await _start(app)
         interval = app.state.settings.keepwarm_secs
         # waits for the models to be ready, then keeps their memory in use
@@ -84,6 +85,7 @@ def create_app(
                 await keepwarm
             except asyncio.CancelledError:
                 pass
+        await usage.close()  # before the engine goes: no row starts a new one
         if owns_engine:
             await store_engine.dispose_async()
 

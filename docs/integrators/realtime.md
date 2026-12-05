@@ -138,7 +138,8 @@ A call answered `504 deadline_exceeded` writes one record too. The model was alr
 the deadline passed, and it keeps the model until it ends (only windows not yet started are
 skipped), so the call used compute like an answered one. Its record is written when the
 recognition really ends, with `compute_ms` the time it really ran (longer than the deadline), and
-it looks like the record of an answered call. A worker stopped before then writes none.
+it looks like the record of an answered call. It is written also when that recognition ends in
+an error, since the model ran. A worker stopped before then writes none.
 
 Calls refused before the model write none: 401, 403, 408, 413, 415, 422, `400 bad_audio`, and
 `503` (`busy`, `not_ready`).

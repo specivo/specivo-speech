@@ -61,17 +61,34 @@ async def record(item: RecognizeUsage) -> None:
 
 # Rows of abandoned recognitions being written (kept referenced until they finish).
 _pending: set[asyncio.Task[None]] = set()
+# Set by the worker's shutdown: recognitions that end from now on write no row.
+_closing = False
 
 
 def record_when_done(finished: asyncio.Future[int], usage_of: Callable[[int], RecognizeUsage]) -> None:
     """Write the row of a recognition the caller no longer waits for (504), once
-    ``finished`` resolves to the milliseconds it really ran."""
+    ``finished`` resolves to the milliseconds it really ran (whether the recognition
+    succeeded or failed). Nothing when it was cancelled or the worker is stopping."""
 
     def write(done: asyncio.Future[int]) -> None:
-        if done.cancelled():
+        if done.cancelled() or _closing:
             return
         task = asyncio.ensure_future(record(usage_of(done.result())))
         _pending.add(task)
         task.add_done_callback(_pending.discard)
 
     finished.add_done_callback(write)
+
+
+async def close() -> None:
+    """At the worker's shutdown, before the engine is disposed: no new rows of abandoned
+    recognitions, and the ones being written finish."""
+    global _closing
+    _closing = True
+    await asyncio.gather(*_pending, return_exceptions=True)
+
+
+def reopen() -> None:
+    """After ``close``: rows are written again (a new app in the same process, tests)."""
+    global _closing
+    _closing = False
