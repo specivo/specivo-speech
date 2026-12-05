@@ -1,0 +1,188 @@
+# The media sandbox
+
+Every upload is decoded by ffmpeg and ffprobe, large programs written in C that parse dozens of
+container formats and codecs. A crafted file that exploits a bug in a demuxer or decoder would
+run code as the worker's user. The service assumes this can happen and contains it in layers.
+
+```mermaid
+flowchart TB
+  U["Uploaded file"] --> P["media/runner.py: the only code that starts a process"]
+  P --> W["Whitelists: protocol file or pipe,<br/>plain containers, audio decoders only"]
+  W --> L["Per run (Linux): rlimits, Landlock rules<br/>for exactly the files of this call,<br/>no TCP, no signals out"]
+  L --> T["ffprobe / ffmpeg"]
+  T --> K["After the run: the process group and<br/>anything it left behind are killed"]
+  K --> O["Output copied out and checked again"]
+  O --> C["Container: non-root, read-only root,<br/>no capabilities, pids and memory limits,<br/>network with the database only"]
+```
+
+## One call path
+
+ffmpeg and ffprobe run only through `media.runner.run_media_tool`. No other module starts a
+process, and a test checks the source for it. Every run uses:
+
+- argument templates with slots, never a shell;
+- whitelists of protocols (`file` for jobs, `pipe` for the realtime worker; no network
+  protocols, no playlists or concat scripts), of containers and of codecs;
+- paths only inside the job's own scratch directory (made with mode 0700, removed on every way
+  out);
+- limits on wall time, CPU time, memory, output size and stderr size, and a scrubbed
+  environment;
+- the process group killed on every way out.
+
+**What the tool can reach.** A file's first probe reads headers only, with no decoder list: no
+frame is decoded, but each stream's decoder (video included) opens and parses its codec
+header. That is the video surface left. Only audio-only files get a full probe. Every run that
+decodes allows audio decoders only.
+
+## Per run on Linux: Landlock
+
+On Linux each tool run is started by a small launcher that, before running the tool:
+
+- sets the parent-death signal and checks its parent is still alive;
+- sets resource limits (address space, CPU, file size, no core dumps);
+- applies **Landlock** rules for exactly this call:
+    - the tool may execute and read the system directories;
+    - a probe may read its input file;
+    - a conversion may read its input and write one output file that the worker created
+      beforehand; the M4A output of the `playback-aac` preset may also be read back by the tool
+      (the muxer moves its index to the front of the file it wrote: added in 0.2.0), and
+      nothing else;
+    - an edit's decode (added in 0.2.0) may read its input and write one raw PCM file; its
+      encode may read that PCM file and write one output (an M4A output may also be read
+      back, as for `playback-aac` conversions); its check may read the output's checked copy
+      and write one PCM file;
+    - a pipe run (realtime decoding) may touch no file;
+    - nothing may be created, renamed, removed or listed anywhere;
+    - with Landlock ABI 4 or later: no TCP bind or connect;
+    - with ABI 6 or later: no signals to processes outside the sandbox, no abstract Unix
+      sockets.
+
+If any of this cannot be set up, the launcher exits with code 125 and a line carrying a random
+per-run token (a tool cannot fake it), and the tool does not run.
+
+`MEDIA_SANDBOX` sets what is required:
+
+| Value | Behaviour |
+|---|---|
+| `required` | Default on Linux. A process that runs media tools (the daemon, the realtime worker) refuses to start below Landlock ABI 4 (Linux 6.7), and warns below ABI 6 (Linux 6.12) that a tool could signal it |
+| `best_effort` | Use what the kernel offers; a warning at start names each missing protection |
+| `off` | Limits only. Default on other systems (macOS has no Landlock); for development only |
+
+Landlock must be enabled in the kernel's LSM list and allowed by the container runtime's seccomp
+profile (Docker's default profile allows it).
+
+## After each run
+
+The daemon and the realtime worker are child subreapers: anything a tool started and left
+behind becomes their child. After every run, also after a clean exit, the tool's process group
+is killed while its leader is still a zombie, then every remaining child that is not a running
+tool is killed and reaped, round after round until none is left (logged as a warning).
+
+Only then is the output copied (no symbolic links, regular files only, with a size cap) into a
+new directory that no call was granted, probed and checked again, and uploaded. A process left
+behind cannot change the output after it was checked.
+
+A conversion job's outputs (added in 0.2.0) are also decoded once from start to end before
+they count: one more ffmpeg run through the same runner, with the audio decoders and plain
+containers only, read access to that one copy, `-xerror`, and the decoded duration read from
+`-progress` on standard output (no file written). An output that does not decode, whose header
+claims more than it holds, or that does not hold what the request asked for fails the job with
+`media_check_failed` ([Conversions](../integrators/conversions.md#verification)).
+
+What a conversion request can change in a command is closed: the preset picks one of four fixed
+formats, and the options enter only as validated integers (the stream index, the channel of a
+`split` in the `pan` filter, the clip as `-ss` and `-t` with three decimals) or as one of two
+fixed filter strings (`loudness`). No request string reaches a codec, a muxer, a filter graph or
+an option name.
+
+An edit job (added in 0.2.0, [Edits](../integrators/edits.md)) builds no filter graph from the
+request. Its ranges never reach ffmpeg: one run decodes the chosen stream to raw PCM (`-map
+0:a:N`, a fixed sample format, rate and channel count from the output preset, `-t` from the
+time budget), the worker applies the ranges to the samples itself (silence, the tone, the
+fades and the cuts, in Python on a memory map of that file), and a second run encodes the
+output from raw PCM. That encode allows only the raw `s16le` and `s32le` demuxers and the
+matching PCM decoders, and the file protocol: whatever the client's file holds never reaches
+it. The PCM files are adopted without following links (`O_NOFOLLOW`, a regular file with one
+link, within the size cap) before the worker reads or writes them. The output is then decoded
+once more to PCM (`-xerror`) and measured: silence, beep and length
+([Edits](../integrators/edits.md#verification)). The decoded PCM of one edit is capped by
+`MEDIA_MAX_OUTPUT_BYTES` (a source whose decoded audio would be larger fails with
+`media_limit_exceeded`), and the scratch room for it, the output and its checked copy is
+checked before the first run.
+
+The processes that start tools are non-dumpable: a process of the same user cannot read their
+memory or environment through `/proc` or attach to them.
+
+## The inference worker never runs ffmpeg
+
+The inference worker reads only the prepared audio. Before any sample is decoded it checks the
+header: FLAC, 16-bit PCM, 16 kHz, mono. Anything else fails the job with `unsupported_input`.
+
+## Failures
+
+| What happened | Job error |
+|---|---|
+| The tool crashed on a signal | `unsupported_input` (permanent), logged with the file's sha256 |
+| A limit was hit | `media_limit_exceeded` |
+| Not a whitelisted container or codec | `format_not_allowed` |
+| No audio stream, too many streams, too long, too large | `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` |
+| A conversion's stream, clip or split the file does not have (added in 0.2.0) | `stream_not_found`, `clip_out_of_range`, `too_many_channels` |
+| An edit's range after the end, or too short to measure (added in 0.2.0) | `range_out_of_bounds`, `range_too_short` |
+| An output that fails its checks | `media_check_failed` |
+| Killed from outside (SIGKILL) | Retried once |
+
+The time budget of a conversion never exceeds what the file's size can hold at
+`MEDIA_MIN_BITRATE_KBPS`, so a small file cannot claim hours of CPU.
+
+Added in 0.2.0 for conversion jobs:
+
+- **An output holds at most the time budget**, plus its tolerance and a second (`-t` and the
+  output size limit are both set from it, not from `MEDIA_MAX_DURATION_SECS`). A header that
+  understates the length cannot make ffmpeg write hours; the output then fails its check
+  against the header (`media_check_failed`).
+- **The outputs of one job share one allowance:** `MEDIA_MAX_OUTPUT_BYTES` (4 GiB) of output
+  in all, and twice one output's wall time. Each output's limits are capped by what is left,
+  so `split` into 8 channels cannot multiply them. A job past it fails with
+  `media_limit_exceeded`. The scratch room is checked for the input before it is copied, and
+  for the planned outputs (at most the allowance, twice: the tool's file and its checked copy)
+  before any tool runs.
+- **Outputs name no library version** (`-fflags +bitexact -flags:a +bitexact`), and
+  filters run on one thread.
+
+| Setting | Default |
+|---|---|
+| `MEDIA_MAX_INPUT_BYTES` | 2 GB |
+| `MEDIA_MAX_DURATION_SECS` | 6 hours |
+| `MEDIA_MAX_STREAMS` | 16 |
+| `MEDIA_PROBE_TIMEOUT_SECS` | 30 |
+| `MEDIA_TOOL_TIMEOUT_SECS`, `MEDIA_TOOL_TIMEOUT_FACTOR` | 60 s plus 0.5 × the duration |
+| `MEDIA_TOOL_MEMORY_MB` | 1024 |
+| `MEDIA_THREADS` | 2 |
+| `MEDIA_MAX_OUTPUT_BYTES` (added in 0.2.0) | 4 GiB, all outputs of one conversion job; the decoded audio of one edit job |
+
+## The container
+
+The compose examples run the media worker:
+
+- as a non-root user, with a read-only root file system, no capabilities and
+  `no-new-privileges`;
+- with `pids_limit` 64, 1.5 GiB of memory with no extra swap, and one CPU;
+- with its scratch directory on a disk volume;
+- on a network that holds only PostgreSQL: an `internal` network in the `local` and `gpu-vm`
+  examples, an operator-created network (`MEDIA_DB_NETWORK`) in `cpu-server`.
+
+The realtime worker also has a read-only root, a private `/tmp` and a `pids_limit`.
+
+Landlock does not block UDP, Unix sockets with a path, or netlink. Do not mount any socket (the
+Docker socket, the PostgreSQL socket directory) into the media or realtime containers, and keep
+the media worker on a network with the database only (and the S3 endpoint when you use S3).
+
+## What is not built yet
+
+A seccomp filter for the media tools (no new sockets, no new processes) and a check of the
+sandbox by a `doctor` command are not part of this release.
+
+## What's next
+
+- [Models and the overlay](models.md)
+- [A job's life](../architecture/job-lifecycle.md): where the media worker sits in a job.

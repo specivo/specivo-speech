@@ -6,14 +6,21 @@ blob store (``StoreJournal``) and returns what the runner gave. The stages
 (``stages``):
 
 - ``vad``: one voice activity pass with the plan's model over the file; the chunk
-  planner then cuts the chunks at its pauses, no longer than the recogniser takes
-  (``pipeline.chunking``), each routed to the plan's language;
-- ``language_id``: ``not_needed`` when the language is given; otherwise the recogniser
-  finds it (``ok``, ``in_recognition``) until the detection stage exists;
-- ``recognition``: the plan's recogniser over the chunks;
+  planner then cuts the chunks at its pauses, no longer than the shortest window of the
+  plan's recognisers (``pipeline.chunking``), each routed to the plan's language when
+  it is given;
+- ``language_id``: ``not_needed`` when the language is given; otherwise the plan's
+  detector identifies the file (three samples) or every chunk (``code_switching:
+  segments``), and ``pipeline.languages`` routes each chunk to the language it decided.
+  A plan made before this stage existed detects inside the recogniser
+  (``ok``, ``in_recognition``);
+- ``recognition``: the plan's recogniser of each chunk's language, one recogniser after
+  the other;
 - ``alignment``: the aligner with the plan's model per language, unless the recogniser
   times words itself (``in_recognition``), the request turned word timings off
-  (``not_requested``) or no aligner was available (``unavailable``);
+  (``not_requested``) or no aligner was available (``unavailable``). With word timings
+  ``preferred``, the segments of a language without an aligner keep no words
+  (``uncovered_alignment`` gives their warning);
 - ``diarization``: the plan's diarizer, ``not_requested`` or ``unavailable``;
 - ``punctuation``: done by the recogniser (``in_recognition``) or ``unavailable``.
 
@@ -33,8 +40,9 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
@@ -43,10 +51,11 @@ from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, TenantBlobs
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import align, recognition_audio
-from specivo_speech.engines.host import Kind
+from specivo_speech.engines.pool import Kind
 from specivo_speech.pipeline import planner
 from specivo_speech.pipeline.chunking import ChunkPlanner, ChunkPolicy
 from specivo_speech.pipeline.drivers import Route
+from specivo_speech.pipeline.languages import DetectionPolicy, LanguageAssigner
 from specivo_speech.pipeline.planner import Plan
 from specivo_speech.pipeline.records import (
     IN_RECOGNITION,
@@ -58,10 +67,14 @@ from specivo_speech.pipeline.records import (
 )
 from specivo_speech.pipeline.runner import NotRun, PlannedStage, Runner, RunResult
 from specivo_speech.pipeline.state import PipelineState
+from specivo_speech.registry.catalogue import primary
 from specivo_speech.stages.types import (
     AudioRef,
     DiarizeOptions,
+    LanguageIdOptions,
     RecognizeOptions,
+    RecognizerCapabilities,
+    RecSegment,
     Requirement,
     StageName,
     VadOptions,
@@ -78,6 +91,10 @@ log = logging.getLogger("daemon.inference")
 PROGRESS_EVERY_SECS = 2.0
 # Chunks for a recogniser that names no limit.
 DEFAULT_MAX_CHUNK_MS = 30_000
+# With ``code_switching: segments`` pauses are joined into chunks only up to this length,
+# so a change of language more often falls between two chunks (each is detected and
+# routed on its own). It costs more recognition time: Whisper pads each chunk to 30 s.
+SWITCHING_JOIN_MS = 10_000
 
 
 @dataclass
@@ -144,12 +161,16 @@ class StoreJournal:
             return None
 
 
-class ModelHost(Protocol):
-    """The worker's adapters as a plan uses them (``engines.host.ModelHost``)."""
+class ModelPool(Protocol):
+    """The worker's adapters as a plan uses them (``engines.pool.ModelPool``)."""
+
+    def expect(self, model_ids: Iterable[str]) -> None: ...
 
     def adapter(self, kind: Kind, model_id: str | None = None) -> Any: ...
 
-    def aligner(self, models: Mapping[str, str]) -> Any: ...
+    def recognizer_capabilities(self, model_id: str) -> RecognizerCapabilities: ...
+
+    def aligner(self, models: Mapping[str, str], *, skip_uncovered: bool = False) -> Any: ...
 
     def load(self, kind: Kind, model_id: str | None = None) -> None: ...
 
@@ -157,59 +178,95 @@ class ModelHost(Protocol):
 # How a plan's stage status shows in the stage record when the stage does not run.
 _NOT_RUN: dict[str, NotRun] = {
     planner.IN_RECOGNITION: NotRun(IN_RECOGNITION, "ok"),
+    planner.NOT_NEEDED: NotRun(NOT_NEEDED),
     planner.UNAVAILABLE: NotRun(UNAVAILABLE),
     planner.NOT_REQUESTED: NotRun(NOT_REQUESTED),
 }
 
 
-def stages(job_plan: Plan, host: ModelHost, audio: AudioRef, vad: VadOptions) -> list[PlannedStage]:
-    """The job's stages: voice activity and the chunk planner, recognition, then
-    alignment, diarization and punctuation as the plan says."""
-    model_id = job_plan.recognizer
-    recognizer = host.adapter("recognizer", model_id)
-    caps = recognizer.capabilities()
+def stages(
+    job_plan: Plan, pool: ModelPool, audio: AudioRef, vad: VadOptions, detection: DetectionPolicy | None = None
+) -> list[PlannedStage]:
+    """The job's stages: voice activity and the chunk planner, language identification,
+    recognition, then alignment, diarization and punctuation as the plan says. The pool
+    learns the job's models first, so it unloads others before them while the job runs."""
+    pool.expect(job_plan.models())
     language = None if job_plan.language == planner.AUTO else job_plan.language
-    chunk_policy = ChunkPolicy(max_chunk_ms=caps.max_chunk_ms or DEFAULT_MAX_CHUNK_MS, language=language)
+    windows = [pool.recognizer_capabilities(m).max_chunk_ms for m in job_plan.recognizers()]
+    join_ms = SWITCHING_JOIN_MS if job_plan.code_switching == "segments" else None
+    max_chunk_ms = min(w or DEFAULT_MAX_CHUNK_MS for w in windows)
+    chunk_policy = ChunkPolicy(max_chunk_ms=max_chunk_ms, language=language, join_ms=join_ms)
     chunker = ChunkPlanner(chunk_policy, partial(recognition_audio.read_pcm, audio.path))
     vad_id = job_plan.vad.model or ""
     return [
-        PlannedStage(StageName.VAD, routes=(_route(host, "vad", vad_id),), options=vad, then=chunker),
-        PlannedStage(StageName.LANGUAGE_ID, not_run=NotRun(NOT_NEEDED) if language else NotRun(IN_RECOGNITION, "ok")),
+        PlannedStage(StageName.VAD, routes=(_route(pool, "vad", vad_id),), options=vad, then=chunker),
+        _language_id(job_plan, pool, detection or DetectionPolicy()),
         PlannedStage(
             StageName.RECOGNITION,
-            routes=(_route(host, "recognizer", model_id),),
-            options=RecognizeOptions(word_timings=job_plan.alignment.mode != "off"),
+            routes=_recognition_routes(job_plan, pool),
+            options=RecognizeOptions(word_timings=job_plan.alignment.mode != "off", candidates=job_plan.candidates),
         ),
-        _alignment(job_plan.alignment, host),
-        _diarization(job_plan.diarization, host),
+        _alignment(job_plan.alignment, pool),
+        _diarization(job_plan.diarization, pool),
         _not_run(StageName.PUNCTUATION, job_plan.punctuation),
     ]
 
 
-def _route(host: ModelHost, kind: Kind, model_id: str) -> Route:
-    return Route(host.adapter(kind, model_id), model_id=model_id, load=partial(host.load, kind, model_id))
+def _language_id(job_plan: Plan, pool: ModelPool, policy: DetectionPolicy) -> PlannedStage:
+    """Detection is preferred: when it fails the job goes on with ``language_id_failed``,
+    every chunk goes to the main recogniser, which detects the language itself (within the
+    candidates)."""
+    choice = job_plan.language_id
+    if choice.status != planner.PLANNED or not choice.model:
+        return _not_run(StageName.LANGUAGE_ID, choice)
+    per_chunk = job_plan.code_switching == "segments"
+    return PlannedStage(
+        StageName.LANGUAGE_ID,
+        routes=(_route(pool, "recognizer", choice.model),),
+        options=LanguageIdOptions(candidates=job_plan.candidates, per_chunk=per_chunk),
+        then=LanguageAssigner(policy, per_chunk=per_chunk),
+        requirement="preferred",
+    )
+
+
+def _recognition_routes(job_plan: Plan, pool: ModelPool) -> tuple[Route, ...]:
+    """The main recogniser first (it takes every language no other route claims), then
+    one route per other recogniser with the languages routed to it."""
+    routed: dict[str, list[str]] = {}
+    for lang, model_id in (job_plan.recognition.models or {}).items():
+        if model_id != job_plan.recognizer:
+            routed.setdefault(model_id, []).append(lang)
+    main = _route(pool, "recognizer", job_plan.recognizer)
+    others = [replace(_route(pool, "recognizer", m), languages=tuple(langs)) for m, langs in routed.items()]
+    return (main, *others)
+
+
+def _route(pool: ModelPool, kind: Kind, model_id: str) -> Route:
+    return Route(pool.adapter(kind, model_id), model_id=model_id, load=partial(pool.load, kind, model_id))
 
 
 def _not_run(stage: StageName, choice: planner.Choice) -> PlannedStage:
     return PlannedStage(stage, not_run=_NOT_RUN.get(choice.status, NotRun(UNAVAILABLE)))
 
 
-def _alignment(choice: planner.Choice, host: ModelHost) -> PlannedStage:
+def _alignment(choice: planner.Choice, pool: ModelPool) -> PlannedStage:
     if choice.status != planner.PLANNED or not choice.models:
         return _not_run(StageName.ALIGNMENT, choice)
     models = dict(choice.models)
     # One model: the record names it; several (the language is detected): the adapter.
     record_id = next(iter(models.values())) if len(models) == 1 else align.MODEL_ID
-    route = Route(host.aligner(models), model_id=record_id, load=partial(host.load, "aligner"))
+    # The aligner of a known language loads before the stage is timed (``preload``).
+    aligner = pool.aligner(models, skip_uncovered=choice.mode != "required")
+    route = Route(aligner, model_id=record_id, load=aligner.preload)
     return PlannedStage(StageName.ALIGNMENT, routes=(route,), requirement=_requirement(choice.mode))
 
 
-def _diarization(choice: planner.Choice, host: ModelHost) -> PlannedStage:
+def _diarization(choice: planner.Choice, pool: ModelPool) -> PlannedStage:
     if choice.status != planner.PLANNED or not choice.model:
         return _not_run(StageName.DIARIZATION, choice)
     return PlannedStage(
         StageName.DIARIZATION,
-        routes=(_route(host, "diarizer", choice.model),),
+        routes=(_route(pool, "diarizer", choice.model),),
         options=DiarizeOptions(),
         requirement=_requirement(choice.mode),
     )
@@ -241,6 +298,36 @@ def run(job: Job, planned: list[PlannedStage], audio: AudioRef, scratch_base: Pa
             last_attempt=job.row.attempts + 1 >= job.row.max_attempts,
         )
         return runner.run(planned, state)
+
+
+def uncovered_alignment(job_plan: Plan, alignment_ok: bool, segments: Sequence[RecSegment]) -> list[dict[str, Any]]:
+    """``word_timings_unavailable`` for each language whose segments got no words because
+    no aligner is installed for it (the alignment ran for the others), with the number
+    of its segments."""
+    choice = job_plan.alignment
+    if not alignment_ok or choice.status != planner.PLANNED or choice.mode == "required":
+        return []
+    covered = choice.models or {}
+    counts = Counter(
+        s.language
+        for s in segments
+        if s.words is None
+        and s.word_source != "native"
+        and s.text.strip()
+        and s.language
+        and s.language not in covered
+        and primary(s.language) not in covered
+    )
+    return [
+        {
+            "code": "word_timings_unavailable",
+            "stage": "alignment",
+            "language": language,
+            "segments": count,
+            "message": f"No aligner is installed for {language}; its segments have no word times.",
+        }
+        for language, count in sorted(counts.items())
+    ]
 
 
 def drop_work(blobs: TenantBlobs, job_id: uuid.UUID) -> None:

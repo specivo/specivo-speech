@@ -3,12 +3,14 @@
 Each start registers a new row in ``workers`` (a fresh id) with its devices and the
 catalogue models it can load (installed in ``MODELS_DIR``, adapter importable, device
 listed); the heartbeat keeps that list current. Models load with the first job that
-needs them; nothing is downloaded. A daemon whose pools are only ``media``
+needs them (``WARM_MODELS`` at start) and stay loaded within the memory budget
+(``engines.pool``); nothing is downloaded. A daemon whose pools are only ``media``
 (``WORKER_POOLS=media``) is a media worker: it never loads a model, and its row says
 ``kind = media``. Besides the worker loop the
-daemon runs the housekeeping loop that returns jobs with an expired lease to the queue
-and, in a thread of its own, the blob sweep (there is no separate housekeeper process
-yet). Each daemon has its own scratch directory, ``<SCRATCH_DIR>/<worker id>/``.
+daemon runs the lease recovery loop that returns jobs with an expired lease to the queue
+(``queue.recovery``). It makes no outbound calls: webhook delivery, the blob sweep and
+the retention sweeps run in the housekeeper process (``specivo_speech.housekeeper``,
+since 0.2.0). Each daemon has its own scratch directory, ``<SCRATCH_DIR>/<worker id>/``.
 
 SIGTERM and SIGINT stop claiming and hand the current job back (see ``workers.daemon``);
 a second one hands it back without waiting for the grace period. A signal during the
@@ -31,7 +33,6 @@ import signal
 import socket
 import sys
 import threading
-import time
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -88,24 +89,10 @@ def _shutdown_on_signals() -> Generator[None]:
 def wait_for_schema(settings: DaemonSettings, max_wait_secs: float = 60) -> None:
     """Wait until PostgreSQL answers, then migrate or check the schema. A stop signal
     ends the wait (``StartAborted``)."""
-    from sqlalchemy.exc import OperationalError
+    from specivo_speech.store.migrate import wait_for_schema as wait
 
-    from specivo_speech.store.migrate import prepare_schema
-
-    deadline = time.monotonic() + max_wait_secs
-    delay = 1.0
-    while True:
-        _check_stop()
-        try:
-            prepare_schema(settings.migrate_on_start)
-            return
-        except OperationalError as exc:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeError(f"PostgreSQL not ready after {max_wait_secs:.0f}s: {exc}") from exc
-            log.info("Waiting for PostgreSQL (%.0fs left)", remaining)
-            shutdown_flag.wait(min(delay, remaining))
-            delay = min(delay * 2, 10.0)
+    if not wait(settings.migrate_on_start, shutdown_flag, max_wait_secs):
+        raise StartAborted
 
 
 def main() -> None:
@@ -162,19 +149,47 @@ def _register(config: QueueConfig, settings: DaemonSettings, manager: Any) -> uu
     return worker_id
 
 
-def _model_host(settings: DaemonSettings) -> Any:
-    """The model host over the catalogue (with the deployment's overlay). Models load
-    with the first job that needs them; nothing is downloaded."""
-    from specivo_speech.engines.host import ModelHost
+def _model_pool(settings: DaemonSettings) -> Any:
+    """The model pool over the catalogue (with the deployment's overlay), within the
+    memory budget. Models load with the first job that needs them (``WARM_MODELS`` at
+    start, see ``_load_warm``); nothing is downloaded."""
+    from specivo_speech.engines.pool import Budget, ModelPool
+    from specivo_speech.engines.threads import apply_torch_threads
     from specivo_speech.registry import catalogue
 
-    return ModelHost(
+    apply_torch_threads(settings.torch_num_threads)  # before any model loads
+
+    budget = Budget.from_settings(settings.worker_memory_budget_mb, settings.worker_gpu_memory_budget_mb)
+    log.info(
+        "Model memory budget: %s (%s); aligners kept: %d",
+        f"{budget.host_mb} MB" if budget.host_mb is not None else "no limit",
+        budget.source,
+        settings.aligners_kept,
+    )
+    return ModelPool(
         device=settings.device,
         compute_type=settings.compute_type,
         catalogue=catalogue.load(settings.models_overlay_dir),
         models_dir=settings.models_dir,
         diarize_device=settings.diarize_device,
+        budget=budget,
+        warm=settings.warm_model_ids(),
+        aligners_kept=settings.aligners_kept,
+        whisper_batch_size=settings.whisper_batch_size,
     )
+
+
+def _load_warm(manager: Any, warm: tuple[str, ...]) -> None:
+    """``WARM_MODELS``: loaded before the worker registers, so its list of loadable
+    models accounts for them. One that is unknown, not installed or too large for the
+    budget ends the start with exit code 2."""
+    if manager is None or not warm:
+        return
+    try:
+        manager.load_warm()
+    except Exception as exc:
+        log.error("WARM_MODELS could not be loaded: %s", exc)
+        sys.exit(2)
 
 
 def _run() -> None:
@@ -190,7 +205,8 @@ def _run() -> None:
         from specivo_speech.core import models_dir
 
         models_dir.prepare(settings)  # ModelsDirError: the command prints the fix and exits 2
-    manager = None if _media_only(config) else _model_host(settings)
+    manager = None if _media_only(config) else _model_pool(settings)
+    _load_warm(manager, settings.warm_model_ids())
     try:
         wait_for_schema(settings)
         worker_id = _register(config, settings, manager)
@@ -209,29 +225,6 @@ def _mark_stopped(worker_id: uuid.UUID) -> None:
         report_state(worker_id, "stopped", [])
     except Exception as exc:
         log.warning("Could not mark the worker stopped: %s", exc)
-
-
-# The first blob sweep waits this long after the start: a daemon in a restart loop does not sweep each time.
-_FIRST_BLOB_SWEEP_SECS = 60.0
-# How long shutdown waits for a blob sweep to end its current store call.
-_SWEEP_STOP_SECS = 15.0
-
-
-def _blob_sweep(settings: DaemonSettings, blobs: Any) -> Any:
-    """The blob sweep loop (not started), or None when ``BLOB_SWEEP_SECS`` is 0."""
-    from specivo_speech.blob.sweep import BlobSweeper, SweepLoop
-
-    if settings.blob_sweep_secs <= 0:
-        return None
-    sweeper = BlobSweeper(
-        blobs,
-        grace_secs=settings.blob_orphan_grace_secs,
-        batch=settings.blob_sweep_batch,
-        max_secs=settings.blob_sweep_max_secs,
-    )
-    return SweepLoop(
-        sweeper, settings.blob_sweep_secs, first_after_secs=min(_FIRST_BLOB_SWEEP_SECS, settings.blob_sweep_secs)
-    )
 
 
 def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID) -> str:
@@ -255,13 +248,13 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
     from specivo_speech.blob.factory import open_store
     from specivo_speech.media import runner
     from specivo_speech.media.policy import MediaPolicy
-    from specivo_speech.queue.recovery import Housekeeper
+    from specivo_speech.queue.recovery import LeaseRecovery
     from specivo_speech.queue.wakeup import make_waiter
     from specivo_speech.store.engine import dispose_sync, sync_engine
     from specivo_speech.workers.daemon import Worker
 
     blobs = open_store(settings, scratch_dir=_scratch_dir(settings, config, worker_id))
-    report_state(worker_id, "idle", [])
+    report_state(worker_id, "idle", manager.loaded_ids() if manager is not None else [])
     worker = Worker(
         worker_id=worker_id,
         manager=manager,
@@ -272,16 +265,11 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
         hurry=hurry_flag,
         media_policy=MediaPolicy.from_settings(settings),
     )
-    housekeeper = Housekeeper(config).start()
-    sweep = _blob_sweep(settings, blobs)
-    if sweep is not None:
-        sweep.start()
+    recovery = LeaseRecovery(config).start()
     try:
         worker.run(shutdown_flag)
     finally:
-        housekeeper.stop()
-        if sweep is not None:
-            sweep.stop(_SWEEP_STOP_SECS)  # before the engine goes; a stuck one touches no database after
+        recovery.stop()
         worker.waiter.close()
         worker.finish_pending()
         if runner.kill_all():  # a tool of a job left running at shutdown

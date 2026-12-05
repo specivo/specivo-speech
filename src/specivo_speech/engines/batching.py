@@ -12,6 +12,15 @@ from collections.abc import Iterator, Sequence
 from specivo_speech.stages.types import Chunk
 
 
+def effective_size(requested: int | None, configured: int) -> int:
+    """The batch a recogniser decodes with: its ``configured`` size (the worker's setting,
+    which the model pool reserves decode memory for), or a smaller ``requested`` one (the
+    runner's after running out of memory). A larger request is capped, so a decode never
+    needs more memory than was reserved."""
+    size = max(1, configured)
+    return size if requested is None else max(1, min(requested, size))
+
+
 def by_length(chunks: Sequence[Chunk], batch_size: int) -> Iterator[list[Chunk]]:
     """The chunks in batches of at most ``batch_size``, shortest first (ties in time order)."""
     size = max(1, batch_size)

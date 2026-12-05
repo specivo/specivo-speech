@@ -1,0 +1,163 @@
+# Production checklist
+
+What to settle before a deployment serves real traffic. Each item links to the page that
+explains it. The reasons behind the rules are on [Security model](../security/index.md).
+
+## Build from a tag and scan what you build
+
+No images are published. Build them from a release tag, never from a branch:
+
+```sh
+git checkout v0.2.0
+docker build --target cpu -t specivo/specivo-speech:0.2.0-cpu .
+```
+
+- **Check the release.** Each GitHub release carries signed CycloneDX SBOMs with build
+  provenance from the release workflow at that tag. Verify them as shown on
+  [Supply chain](../security/supply-chain.md#verifying-a-release); the release notes name the
+  commit the tag points to, which should be the commit you checked out.
+- **Scan your own build.** The release gate scans the `api` image and the default `cpu` image
+  (every CPU engine, since 0.2.0). The `cuda` image, and a `cpu` image built with another
+  `CPU_ENGINE_EXTRA`, are not gated by the release, so scan them yourself from the checkout,
+  where Trivy reads the repository's `trivy.yaml` and `.trivyignore`:
+
+    ```sh
+    trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+      --exit-code 1 specivo/specivo-speech:0.2.0-cpu
+    ```
+
+    `make trivy-image TARGET=api` (or `cpu`, or `cuda`) builds one target with its default
+    build arguments and runs the same gate. Every accepted finding is listed in `.trivyignore`
+    with its reason and an expiry date.
+- **Rebuild for security fixes.** The images run `apt-get upgrade` at build time. Rebuild
+  without the cache (`docker build --no-cache ...`) to pick up Debian's fixes, ffmpeg's included.
+
+## Configuration
+
+- Set a real `POSTGRES_PASSWORD`. Keep `ENVIRONMENT=production` (the default): it refuses the
+  development password.
+- Never put `HF_TOKEN` in a `.env` file the services share. Only `models install` of a gated model
+  needs it: `docker compose run --rm -e HF_TOKEN models install ...`.
+- Settings: [Settings](settings.md).
+
+## Database
+
+- **Migrations as a release step**, for a deployment shared by several tenants: run
+  `specivo-speech migrate` with the schema owner's role, and run the services with
+  `MIGRATE_ON_START=false` and a role that has only `SELECT`, `INSERT`, `UPDATE` and `DELETE`.
+  A process started against an old schema then refuses to start.
+- **A timeout for stuck transactions** on the services' role, so a stuck client cannot hold row
+  locks or block vacuum:
+
+    ```sql
+    ALTER ROLE speech_service SET idle_in_transaction_session_timeout = '60s';
+    ```
+
+- **Behind PgBouncer in transaction mode**, set `QUEUE_LISTEN=false` on the daemons.
+- The services connect with a 10 s connect timeout and TCP keepalives. They set no statement
+  timeout.
+- Back up the database and the blob store together: the rows point at the blobs.
+
+## Network and TLS
+
+- Put TLS in front of the API and the realtime worker, and use TLS to PostgreSQL and the object
+  store when they are not on the same private network.
+- Publish no port for the workers or the database.
+- Set `FORWARDED_ALLOW_IPS` to the proxy's address, and make the proxy overwrite
+  `X-Forwarded-For`, not append to it. Keys restricted to networks rely on that header.
+- Give the proxy its own limits: a body size of at least `MAX_UPLOAD_BYTES` plus 1 MiB, and body
+  and read timeouts long enough for large uploads (in nginx: `client_max_body_size`,
+  `client_body_timeout`, `proxy_read_timeout`).
+- The API sends no CORS headers. Add CORS at the proxy only if a browser client really needs it.
+- See [Behind a reverse proxy](index.md#behind-a-reverse-proxy).
+
+## The media worker
+
+Uploaded files are untrusted. They are opened only by the media worker, and only under the
+sandbox. Keep its container as locked down as the compose examples have it:
+
+- **Kernel:** Linux 6.7 or later with Landlock (`MEDIA_SANDBOX=required`, the default); 6.12 or
+  later for signal scoping. See [Installation](installation.md#kernel).
+- **Its own process:** run the media pool in a daemon of its own (`WORKER_POOLS=media`) and the
+  model daemons with `WORKER_POOLS=inference`, so ffmpeg never runs next to the models.
+- **Container:** non-root, a read-only root file system, `cap_drop: ALL`,
+  `no-new-privileges`, a low `pids_limit` (64), a memory limit with no extra swap.
+- **Scratch:** a disk-backed volume for `SCRATCH_DIR`, not tmpfs; a small private `/tmp`.
+- **Network:** one that holds only the database, or its pooler, and the S3 endpoint when you use
+  S3. Landlock does not block UDP, Unix sockets with a path, or netlink, so nothing else may be
+  reachable from there.
+- **No sockets:** never mount the Docker socket, the PostgreSQL socket directory or any other
+  socket into the media or realtime containers.
+- See [The media sandbox](../security/media-sandbox.md).
+
+## Operator-only directories
+
+The models directory (`MODELS_DIR`) and the catalogue overlay (`MODELS_OVERLAY_DIR`) decide what
+code-bearing files the workers load. Only the operator may be able to change them:
+
+- every file and directory in them, and every directory above them, belongs to the service's
+  account (uid 10005 in the images) or root;
+- nothing is writable by group or others, except a directory above them with the sticky bit,
+  such as `/tmp`;
+- no symbolic link inside leads out of the directory.
+
+The processes check this at start and refuse to start otherwise, naming the paths. Fix it with:
+
+```sh
+sudo chown -R 10005:10005 DIR   # or root:root for a directory the workers only read
+sudo chmod -R go-w DIR
+```
+
+Mount the models directory read-only into the workers (`MODELS_READ_ONLY=true`, the default),
+and writable only into the one-off `models` service. The check cannot see ACLs beyond the mode
+bits or owners a network mount fakes; keep those in order yourself. See
+[Models and the overlay](../security/models.md).
+
+## Models and licences
+
+- Install the same models on every inference worker; the API routes only to models every live
+  inference worker has.
+- Models whose weights are non-commercial or have no clear licence install only with
+  `--accept-licence MODEL_ID`. Read the licence first. See [Models](models.md#installing).
+
+## Storage
+
+- Encrypt the blob store at rest: the store's server-side encryption, or an encrypted volume.
+  Blobs are recordings and transcripts.
+- Use S3-compatible storage once daemons run on more than one host.
+- Keep `BLOB_ORPHAN_GRACE_SECS` above your longest upload plus clock skew. See
+  [Blob storage](blob-storage.md).
+
+## Keys
+
+- Make one tenant per client system and give each key the narrowest scopes.
+- Keep the operator's key (`--operator`) in a tenant of its own, away from client systems.
+- See [Tenants and keys](tenants-and-keys.md).
+
+## Containers and shutdown
+
+- Give each daemon a stop grace period above `WORKER_SHUTDOWN_GRACE_SECS` plus
+  `WORKER_FINISH_GRACE_SECS` plus about 10 s (50 s in the compose examples), so a deploy hands
+  jobs back instead of killing them.
+- Give each HTTP service its own health check: `GET /healthz` on the API,
+  `GET /readyz` on the realtime worker (every pinned model warm). The images declare none.
+- Keep at least one daemon running at all times: lease recovery and the blob sweep run in the
+  daemons.
+
+## Watch
+
+- `GET /readyz` for load balancers; `GET /v1/admin/status` with the operator's key for the queue
+  per pool and the live workers. `expired_leases` that stays above zero means no daemon is
+  running the lease sweep; a worker with an older `version` than the API means a mixed release.
+- The logs carry ids, sizes, timings and error codes, never audio, text or file names. Ask
+  clients for the `request_id` of a failed answer.
+- `No free database connection (request <id>)` (a WARNING of the API or the realtime worker)
+  means a request waited the pool's whole wait for a connection and was answered `503 busy`. The
+  pools are fixed: the API 10 connections plus 20 overflow with a 10 s wait, the realtime worker
+  2 plus 4 with a 3 s wait. Seen often, it means the database or its pooler is too slow or has
+  too few connections for the load.
+
+## What's next
+
+- [Upgrading](../upgrading.md)
+- [Security model](../security/index.md)

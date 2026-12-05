@@ -1,7 +1,15 @@
-# CPU server profile: API, realtime worker, batch daemon (inference pool) and media
-# worker (media pool: ffmpeg on uploaded files) from the `cpu` image, on a shared host
+# CPU server profile: API, realtime worker, batch daemon (inference pool), media
+# worker (media pool: ffmpeg on uploaded files) and housekeeper (webhooks, retention)
+# from the `cpu` image, on a shared host
 # next to other services. An example; deployment is reworked later.
 #
+# - Image: one `cpu` image for every service, built from a release tag
+#   (docker build --target cpu -t specivo/specivo-speech:X.Y.Z-cpu .) and named by
+#   SPECIVO_SPEECH_IMAGE and IMAGE_TAG in .env. The default build carries every CPU
+#   engine; the daemon needs them (Silero VAD for every job, Whisper, the aligners).
+#   An image built with CPU_ENGINE_EXTRA=gigaam runs the realtime worker only.
+# - Every service that loads models runs on the CPU (DEVICE: cpu below), whatever
+#   DEVICE the shared .env sets.
 # - No published ports: clients join the network `speech_net` and call
 #   http://speech-api:8000 and http://speech-realtime:8000.
 # - Configuration: copy .env.example from the repository root to .env next to this file.
@@ -15,7 +23,7 @@
 #   CPU weight, so the host's other services keep priority.
 # - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
 # - Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
-#   daemon and the media worker (BLOB_STORE=local). For S3-compatible object storage
+#   daemon, the media worker and the housekeeper (BLOB_STORE=local). For S3-compatible object storage
 #   instead, set in .env (see .env.example) and drop the `blobs` mounts:
 #     BLOB_STORE=s3
 #     S3_BUCKET=speech-blobs
@@ -80,11 +88,23 @@ services:
     command: ["specivo-speech", "realtime"]
     environment:
       REALTIME_PORT: "8000"
-      MODELS_DIR: /models   # here, not in .env: environment wins over env_file
+      DEVICE: cpu   # here, not in .env: environment wins over env_file
+      MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
+      # Threads of a pinned Whisper model: no more than the CPUs below (the default, 8,
+      # oversubscribes them). Pinning more than gigaam-v4-ctc also needs a larger
+      # mem_limit: the catalogue's memory_mb of every pinned model together, plus the
+      # largest decode_mb among them.
+      WHISPER_THREADS: "2"
+      # Torch threads (GigaAM): the CPUs below.
+      TORCH_NUM_THREADS: "2"
+      # Pinned models that do not fit this (MB: memory_mb of all of them plus the largest
+      # decode_mb) keep the worker not ready with a clear log line, instead of being
+      # killed at mem_limit. gigaam-v4-ctc: 1450 + 800.
+      REALTIME_MEMORY_BUDGET_MB: "2300"
     cpus: 2
-    mem_limit: 2g
-    memswap_limit: 2g
+    mem_limit: 3500m
+    memswap_limit: 3500m
     cpu_shares: 1024
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models:ro
@@ -99,11 +119,12 @@ services:
     depends_on:
       speech-api: {condition: service_healthy}   # schema migrated before keys are read
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/recognize/health"]
+      # Ready: every pinned model (REALTIME_MODELS) loaded and warm, the database answering.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
       interval: 15s
       timeout: 5s
       retries: 4
-      start_period: 60s   # loads the installed checkpoint (models install gigaam-v4-ctc first)
+      start_period: 60s   # loads the pinned models (models install gigaam-v4-ctc first)
 
   speech-daemon:
     <<: *common
@@ -120,14 +141,37 @@ services:
       COMPUTE_TYPE: int8
       MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
-    cpus: 1.5
-    mem_limit: 2560m
-    memswap_limit: 2560m
+      # Threads of Whisper and of every torch model (GigaAM, the aligners, pyannote): no
+      # more than the CPUs below (the defaults follow the host's cores and oversubscribe them).
+      WHISPER_THREADS: "2"
+      TORCH_NUM_THREADS: "2"
+      # Chunks Whisper decodes at once. The default, 16, needs about 8 GB of working memory
+      # with whisper-small and gives a CPU no speed; 4 needs about 2 GB.
+      WHISPER_BATCH_SIZE: "4"
+      # Memory sizing. The model pool counts each loaded model's catalogue memory_mb (CPU)
+      # against this budget, and leaves room for the decode_mb of the running job's models
+      # (the largest one, not the sum); a model whose memory_mb plus decode_mb exceeds the
+      # budget is not offered at all. A job loads its recogniser (whisper-small: 1150,
+      # decode 8400 at a batch of 16, so 2100 at 4), Silero VAD (50, decode 520), with
+      # word timings the aligner of its language (wav2vec2-base-960h-en: 1150, decode 650)
+      # and with speakers pyannote-community-1 (150, decode 5200, the largest here).
+      # 8600 MB holds all of them (2500 loaded plus 5200 = 7700) with some room. mem_limit
+      # is the budget plus about 1.5 GB for the process (libraries, audio, buffers). On a
+      # smaller server run whisper-base: WORKER_MEMORY_BUDGET_MB=3200 and mem_limit 5g, or
+      # 7300 and 9g when jobs ask for speakers. MODELS.md has every figure.
+      WORKER_MEMORY_BUDGET_MB: "8600"
+    cpus: 2
+    mem_limit: 10g
+    memswap_limit: 10g
     cpu_shares: 256
     volumes:
       - blobs:/data/blobs
       - ${MODELS_HOST_DIR:-./models}:/models:ro
-    networks: [db_net]
+    # No way out: webhooks are delivered by speech-housekeeper (since 0.2.0). The internal
+    # database network of the workers (see speech-media), not db_net, which carries other
+    # services of the host and may route out. With BLOB_STORE=s3, attach the endpoint to
+    # it as for speech-media.
+    networks: [media_db_net]
     depends_on:
       speech-api: {condition: service_healthy}
 
@@ -146,6 +190,28 @@ services:
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models
     networks: [default]   # the internet; no database needed
+
+  speech-housekeeper:
+    <<: *common
+    # Webhook delivery, the retention and blob sweeps, tenant purges (added in 0.2.0).
+    # No model is loaded. The only service that reaches out (to webhook receivers):
+    # `default` is its way out. Run one; a second one is safe (the sweeps take turns,
+    # deliveries are leased). SIGTERM: attempts in flight finish (WEBHOOK_TIMEOUT_SECS),
+    # the sweeps stop between items.
+    command: ["specivo-speech", "housekeeper"]
+    stop_grace_period: 30s
+    cpus: 0.5
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpu_shares: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
+    volumes:
+      - blobs:/data/blobs   # BLOB_STORE=local: it deletes expired content
+    networks: [db_net, default]
+    depends_on:
+      speech-api: {condition: service_healthy}   # schema migrated
 
   speech-media:
     <<: *common

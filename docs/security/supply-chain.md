@@ -1,0 +1,95 @@
+# Supply chain
+
+What runs in a deployment is the service's code, its locked dependencies, the base image, and
+the models. Models are covered on [Models and the overlay](models.md); this page covers the
+rest: how dependencies are pinned, the Trivy gate a release must pass, and the signed SBOMs that
+let you check what a release contains.
+
+## Pinned inputs
+
+- **Dependencies** are locked in `uv.lock` with hashes, and the images install from the lock.
+- **Base images** (`python:3.13-slim`, the `uv` image) are pinned by digest in the
+  `Dockerfile`, so a rebuild gets the same bytes.
+- **No model weights** and **no tokens** go into an image: nothing is downloaded at build time,
+  and no secret is a build argument.
+- **CI tools** that are downloaded (Trivy, oasdiff) are pinned to a version, and the oasdiff
+  archive to a SHA-256.
+
+## The release workflow
+
+A release is a tag `vX.Y.Z` (or `vX.Y.Z-suffix` for a pre-release) whose version is the one in
+`pyproject.toml`. The workflow `.github/workflows/release.yml` runs on the tag:
+
+```mermaid
+flowchart TD
+  T["Tag vX.Y.Z"] --> TC{"Tag matches<br/>pyproject version?"}
+  TC -- no --> STOP["Stop before any build"]
+  TC -- yes --> CI["Full CI: lint, types,<br/>import rules, tests,<br/>OpenAPI compatibility"]
+  CI --> TR["Trivy repository gate:<br/>lockfile, Dockerfile, secrets"]
+  TR --> IMG["Build api and cpu images<br/>(loaded, not pushed)"]
+  IMG --> TI["Trivy image gate"]
+  TI --> SB["CycloneDX SBOMs:<br/>source and each image"]
+  SB --> SG["Keyless cosign signature<br/>of every SBOM"]
+  SG --> PR["Build provenance<br/>attestation"]
+  PR --> REL["GitHub release with SBOMs,<br/>signature bundles and<br/>verification steps"]
+  TR -- "HIGH/CRITICAL with a fix" --> FAIL["Release stops"]
+  TI -- "HIGH/CRITICAL with a fix" --> FAIL
+```
+
+- **The Trivy gate** blocks the release on any HIGH or CRITICAL vulnerability that has a fixed
+  version, in the lockfile, the `Dockerfile` or the built `api` and `cpu` images. Accepted
+  findings are listed in `.trivyignore`, each with a reason and an expiry date; the gate is
+  never widened. A failed gate means a new tag after the fix, not a re-created one.
+- **SBOMs** in CycloneDX format are written for the source tree and lockfile and for each
+  gated image, named `specivo-speech-X.Y.Z-source.cdx.json` and
+  `specivo-speech-X.Y.Z-TARGET.cdx.json`.
+- **Signatures**: every SBOM is signed with cosign, keyless, through GitHub's OIDC identity of
+  the release workflow at the tag. The bundle is `FILE.sigstore.json`.
+- **Provenance**: `actions/attest-build-provenance` attests the SBOM files.
+- **The API contract** is checked too: CI compares `schemas/openapi-v1.json` with the
+  document at the previous release tag and fails on any breaking change or removal, so `/v1`
+  only grows.
+
+Between releases, Trivy also scans the repository on every push to `main`, on pull requests
+and weekly, and reports to the repository's code scanning.
+
+**No container images are published yet.** The release builds and gates the images and
+publishes their SBOMs, but pushes nothing to a registry. Build the images from the tagged
+source; the image SBOMs describe what the release workflow built from the same commit.
+
+## Verifying a release
+
+The release notes name the commit the release was built from. With an SBOM file from the
+release (`FILE`), its version (`X.Y.Z`) and that commit (`COMMIT`):
+
+```bash
+# The SBOM was signed by this repository's release workflow, at the tag, from that commit.
+cosign verify-blob --bundle FILE.sigstore.json \
+  --certificate-identity "https://github.com/specivo/specivo-speech/.github/workflows/release.yml@refs/tags/vX.Y.Z" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-sha COMMIT \
+  FILE
+
+# The SBOM has build provenance from the release workflow at the tag.
+gh attestation verify FILE --repo specivo/specivo-speech \
+  --signer-workflow specivo/specivo-speech/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+
+# Read the SBOM: components and their licences, offline.
+trivy sbom FILE
+```
+
+`cosign verify-blob` succeeds only when the signature, the certificate, the identity and the
+commit all match. Keep the commit check: without it, a tag re-created on another commit would
+pass.
+
+## For maintainers
+
+The details of the scans, the `.trivyignore` conventions, what to do when the gate fails, the
+API compatibility check and the switched-off image publishing are in
+[Security scanning](../development/security-scanning.md).
+
+## What's next
+
+- [Security model](index.md): the overview.
+- [Deployment profiles](../operators/deployment-profiles.md): building the images.

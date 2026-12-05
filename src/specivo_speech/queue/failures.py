@@ -52,7 +52,7 @@ def is_retryable(exc: BaseException) -> bool:
 
 
 def _known_failures() -> list[tuple[type[BaseException], str, str]]:
-    from specivo_speech.core.errors import HandOverLimit, SourceMissing, UnsupportedInput
+    from specivo_speech.core.errors import HandOverLimit, InvalidJobRequest, SourceMissing, UnsupportedInput
     from specivo_speech.core.models_dir import ModelNotInstalled
     from specivo_speech.pipeline.planner import InvalidPlan
     from specivo_speech.registry.catalogue import UnknownModel
@@ -63,6 +63,7 @@ def _known_failures() -> list[tuple[type[BaseException], str, str]]:
         (UnsupportedInput, "unsupported_input", "The uploaded file could not be read as audio or video."),
         (UnknownModel, "invalid_request", "The job's plan names a model this worker's catalogue does not have."),
         (InvalidPlan, "invalid_request", "The job has no plan this worker can run; submit it again."),
+        (InvalidJobRequest, "invalid_request", "The job's request cannot be run; submit it again."),
         (ModelNotInstalled, "model_not_installed", "A model of the job's plan is not installed on the worker."),
     ]
 

@@ -1,8 +1,11 @@
 """Worker loop of the batch daemon: claim, process, record, one job at a time.
 
-What a claimed job runs depends on the pool it was claimed from: ``media`` runs the
-``prepare`` stage (``workers.media_job``: ffmpeg, no model), any other pool the
-recognition (``workers.transcribe_job``: the model, no ffmpeg). A stage that ends with
+What a claimed job runs depends on its type and the pool it was claimed from: a
+conversion (always in ``media``) runs ``workers.conversion_job`` and an edit (always in
+``media``) ``workers.edit_job`` (ffmpeg, no model); a
+transcription in ``media`` runs the ``prepare`` stage (``workers.media_job``: ffmpeg, no
+model), in any other pool the recognition (``workers.transcribe_job``: the model, no
+ffmpeg). A stage that ends with
 the job handed over to another pool (``HandedOver``) is neither a success nor a failure
 of the job here.
 
@@ -18,6 +21,15 @@ stays open while a model loads or transcribes). The job runs in a thread of its 
   it is already storing its result), and otherwise hands it back (no attempt spent)
   and leaves it (``abandoned``; the process then exits). ``hurry`` (a second signal)
   hands it back at once.
+
+One job at a time is deliberate: throughput comes from batching chunks inside a job, and
+the model pool keeps several models loaded between jobs rather than running jobs side by
+side. Every worker write is conditional on ``claimed_by``, which is enough because no
+second thread of this worker can hold a claim; running jobs concurrently would need a
+fencing token per claim first. The claim passes the pool's loaded models (affinity: a
+job whose models are loaded is preferred within its priority, never for longer than
+``CLAIM_AFFINITY_MAX_SKIP_SECS``). When a claim finds no job, models unused for
+``MODEL_IDLE_UNLOAD_SECS`` are unloaded.
 
 Without a job the loop waits for a notification or the next poll. When the database is
 unreachable it waits and retries with a growing delay; a failure that could not be
@@ -48,7 +60,7 @@ from specivo_speech.queue.wakeup import PollingWaiter, Waiter
 from specivo_speech.stages.errors import StageStopped
 from specivo_speech.store.engine import db_unreachable
 from specivo_speech.store.rows import JobRow
-from specivo_speech.workers import inference, media_job, transcribe_job
+from specivo_speech.workers import conversion_job, edit_job, inference, media_job, transcribe_job
 from specivo_speech.workers.steps import HandedOver, LostClaim
 from specivo_speech.workers.supervisor import (
     Ending,
@@ -60,12 +72,16 @@ from specivo_speech.workers.supervisor import (
 
 log = logging.getLogger("daemon.worker")
 
+CONVERSION = "conversion"
+EDIT = "edit"
+
 _MAX_RECONNECT_DELAY = 30.0
 
 
 @dataclass
 class Worker:
     worker_id: uuid.UUID
+    # The model pool (``engines.pool.ModelPool``); None on a media-only worker.
     manager: Any
     blobs: BlobStore
     config: QueueConfig = field(default_factory=QueueConfig)
@@ -75,7 +91,6 @@ class Worker:
     reconnect_delay: float = 2.0
     # A failure that could not be written yet: (job, error).
     unrecorded: tuple[JobRow, BaseException] | None = None
-    last_work: float = field(default_factory=time.monotonic)
     last_beat: float = 0.0
     # Set by a second stop signal: hand the job back now.
     hurry: threading.Event = field(default_factory=threading.Event)
@@ -110,13 +125,12 @@ class Worker:
             self._record_or_keep(job, error)
         if shutdown.is_set():
             return False
-        job = claims.claim(self.worker_id, self.config)
+        job = claims.claim(self.worker_id, self.config, held=self._models())
         if job is None:
             self.idle()
             self.waiter.wait(self.config.poll_secs, shutdown)
             return False
         self.work_on(job, shutdown)
-        self.last_work = time.monotonic()
         return True
 
     # -- steps ---------------------------------------------------------------
@@ -156,7 +170,11 @@ class Worker:
             self._back_to_idle()
 
     def _process(self, job: JobRow, stop: StopSignal) -> None:
-        if job.pool == pools.MEDIA:
+        if job.type == CONVERSION:
+            conversion_job.process(job, self.worker_id, self.blobs, self.media_policy, stop)
+        elif job.type == EDIT:
+            edit_job.process(job, self.worker_id, self.blobs, self.media_policy, stop)
+        elif job.pool == pools.MEDIA:
             media_job.process(job, self.worker_id, self.blobs, self.media_policy, stop)
         else:
             transcribe_job.process(job, self.manager, self.worker_id, self.blobs, stop)
@@ -239,6 +257,8 @@ class Worker:
             self._hand_back(job)
 
     def _back_to_idle(self) -> None:
+        if self.manager is not None:
+            self.manager.job_done()
         try:
             claims.report_state(self.worker_id, "idle", self._models())
             self.last_beat = time.monotonic()
@@ -259,13 +279,8 @@ class Worker:
             return None
 
     def _maybe_unload(self) -> None:
-        """Release the resident model after ``idle_unload_secs`` without work (0: never)."""
-        if self.manager is None or self.idle_unload_secs <= 0 or self.manager.current_id() is None:
+        """Unload the models not used for ``idle_unload_secs`` (0: never; warm models stay)."""
+        if self.manager is None or self.idle_unload_secs <= 0:
             return
-        idle_for = time.monotonic() - self.last_work
-        if idle_for < self.idle_unload_secs:
-            return
-        model_id = self.manager.current_id()
-        self.manager.release()
-        self.last_beat = 0.0  # report the change with the next beat
-        log.info("Model %s unloaded after %.0fs without work", model_id, idle_for)
+        if self.manager.unload_idle(self.idle_unload_secs):
+            self.last_beat = 0.0  # report the change with the next beat

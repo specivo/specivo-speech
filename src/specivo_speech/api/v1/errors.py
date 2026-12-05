@@ -30,6 +30,7 @@ class ErrorCode(StrEnum):
 
     # 400
     BAD_REQUEST = "bad_request"
+    BAD_AUDIO = "bad_audio"  # recognize: the body is not decodable audio
     # 401
     UNAUTHORIZED = "unauthorized"
     # 403
@@ -54,8 +55,13 @@ class ErrorCode(StrEnum):
     FILE_FAILED = "file_failed"
     TRANSCRIPT_NOT_READY = "transcript_not_ready"
     TRANSCRIPT_UNAVAILABLE = "transcript_unavailable"
-    # 410 (retention sets it; reserved now)
-    TRANSCRIPT_EXPIRED = "transcript_expired"
+    MODEL_NOT_LOADED = "model_not_loaded"  # recognize: a known model this worker does not pin
+    WEBHOOK_ENDPOINT_LIMIT = "webhook_endpoint_limit"  # the tenant has the most endpoints allowed
+    WEBHOOK_ENDPOINT_DISABLED = "webhook_endpoint_disabled"  # a ping or redelivery to an endpoint that is off
+    WEBHOOK_DELIVERY_PENDING = "webhook_delivery_pending"  # redeliver while it is still being attempted
+    # 410 (added in 0.2.0)
+    TRANSCRIPT_EXPIRED = "transcript_expired"  # deleted by retention
+    TRANSCRIPT_DELETED = "transcript_deleted"  # deleted by DELETE /v1/transcripts/{id}
     # 413
     TOO_LARGE = "too_large"
     # 415
@@ -64,11 +70,13 @@ class ErrorCode(StrEnum):
     INVALID_PARAMS = "invalid_params"
     INVALID_LANGUAGE = "invalid_language"
     UNSUPPORTED_LANGUAGE = "unsupported_language"
+    LANGUAGE_DETECTION_UNAVAILABLE = "language_detection_unavailable"
     MODEL_UNAVAILABLE = "model_unavailable"
     ALIGNMENT_UNAVAILABLE = "alignment_unavailable"
     DIARIZATION_UNAVAILABLE = "diarization_unavailable"
     FORMAT_UNAVAILABLE = "format_unavailable"
     PRIORITY_NOT_ALLOWED = "priority_not_allowed"
+    INVALID_RANGES = "invalid_ranges"  # edits: ranges that conflict, or with the recording (added in 0.2.0)
     # 429 (quotas and rate limits come later; the codes are reserved now)
     RATE_LIMITED = "rate_limited"
     QUOTA_EXCEEDED = "quota_exceeded"
@@ -78,6 +86,9 @@ class ErrorCode(StrEnum):
     # 503
     NOT_READY = "not_ready"
     BUSY = "busy"
+    WEBHOOKS_UNAVAILABLE = "webhooks_unavailable"  # the deployment has no SPEECH_SECRET_KEY
+    # 504 (recognize)
+    DEADLINE_EXCEEDED = "deadline_exceeded"
 
 
 class FieldCode(StrEnum):
@@ -103,7 +114,7 @@ class FieldError(ResponseModel):
     location: str = Field(description="Where the field is: `body`, `form`, `query`, `path` or `header`.")
     field: str = Field(
         description="Dotted path inside the location, e.g. `diarization.mode`, `options.diarization.mode` "
-        "(inside a multipart JSON part) or `Idempotency-Key`; list positions are numbers (`languages.1`)."
+        "(inside a multipart JSON part) or `Idempotency-Key`; list positions are numbers (`language_candidates.1`)."
     )
     code: str = open_string(FieldCode, "Why it is invalid.")
     message: str = Field(description="For people; may change.")
@@ -149,13 +160,16 @@ STATUS_DESCRIPTIONS: dict[int, str] = {
     408: "An upload arrived too slowly (`request_timeout`): below the deployment's minimum rate after a grace "
     "period. The connection is closed; retry, faster or from closer.",
     409: "A conflict with the state of a resource or of an idempotency key.",
-    410: "Gone for good (`transcript_expired`: deleted by retention).",
+    410: "Gone for good: a transcript deleted by retention (`transcript_expired`) or by "
+    "`DELETE /v1/transcripts/{id}` (`transcript_deleted`).",
     413: "Body, file or transcript to render above the deployment's limit (`too_large`).",
     415: "Content type not accepted by this route (`unsupported_media_type`).",
     422: "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
     429: "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",
     500: "Unexpected server error (`internal_error`); retryable.",
-    503: "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`.",
+    503: "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured "
+    "(`webhooks_unavailable`); always with `Retry-After`.",
+    504: "No result within the deadline (`deadline_exceeded`); the same request may succeed later.",
 }
 
 # Statuses whose answers always carry Retry-After.

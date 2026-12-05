@@ -26,18 +26,20 @@ from pydantic import TypeAdapter
 from sqlalchemy import Connection
 
 from specivo_speech.api.blobs import blob_io
-from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
+from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldCode, FieldError, invalid_params, retry_later
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.common import RequestModel
 from specivo_speech.api.v1.schemas.files import FileName
 from specivo_speech.api.v1.schemas.transcriptions import (
+    CodeSwitching,
     DiarizationMode,
     SourceRetention,
     TranscriptionOptions,
     TranscriptionRequest,
 )
 from specivo_speech.api.v1.services import capabilities, forms
+from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.api.v1.services.creates import (
     JOB,
@@ -54,6 +56,7 @@ from specivo_speech.api.v1.services.files import FileFields, new_file, readable
 from specivo_speech.blob.base import BlobStore, TenantBlobs
 from specivo_speech.core import pools, quotas
 from specivo_speech.core.ids import new_id
+from specivo_speech.core.retention import new_job_expiry, source_expiry
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.pipeline import planner
@@ -94,34 +97,64 @@ def _check_priority(options: TranscriptionOptions, own: TenantRow | None) -> Non
         raise ApiError(422, ErrorCode.PRIORITY_NOT_ALLOWED, message, details={"max_priority": allowed})
 
 
+def _detects(options: TranscriptionOptions) -> bool:
+    """The request asks for detection: candidates, or a language per chunk."""
+    return bool(options.language_candidates) or options.code_switching == CodeSwitching.SEGMENTS
+
+
+def _language(options: TranscriptionOptions, own: TenantRow | None) -> str:
+    """The language the request runs in: its own, else ``auto`` when it asks for
+    detection, else the tenant's default, else ``auto``. A fixed language with
+    detection options is refused."""
+    if _detects(options):
+        if options.language not in (None, planner.AUTO):
+            field = "language_candidates" if options.language_candidates else "code_switching"
+            message = f"`{field}` needs detection: leave `language` out or set it to `auto`."
+            raise invalid_params(
+                [FieldError(location="body", field=field, code=FieldCode.INVALID_VALUE, message=message)]
+            )
+        return planner.AUTO
+    return options.language or (own.default_language if own else None) or planner.AUTO
+
+
 def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | None, snap: Snapshot) -> Plan:
     """The job's request and plan with every default resolved, or the 422 (503 while no
     inference worker runs) that refuses it. ``own``: the caller's tenant (its default
     language and quotas); ``snap``: what the running workers have installed."""
     _check_priority(options, own)
+    retention_service.check_transcript_days(settings, options.retention.transcript_days if options.retention else None)
     if snap.workers == 0:
         raise retry_later(503, ErrorCode.NOT_READY, "No inference worker is running; retry later.")
     mode = options.diarization if isinstance(options.diarization, DiarizationMode) else options.diarization.mode
     wanted = planner.Request(
-        language=options.language or (own.default_language if own else None) or planner.AUTO,
+        language=_language(options, own),
         tier=str(options.tier),
         pins=_pins(options),
         word_timings=str(options.word_timings),
         diarization=str(mode),
+        candidates=tuple(options.language_candidates or ()),
+        code_switching=str(options.code_switching),
     )
     try:
         decided = planner.plan(wanted, snap.available, settings.routing_rules, known=snap.catalogue.__contains__)
     except planner.PlanRefused as exc:
         raise _refused(exc) from None
     retention = options.retention.source if options.retention else SourceRetention.KEEP
+    models: dict[str, Any] = {k: v for k, v in (("recognition", decided.recognizer), *_pins(options).items()) if v}
+    if decided.recognition.models:
+        models["recognition_by_language"] = dict(decided.recognition.models)
     settings_of_job = {
         "language": decided.language,
         "tier": str(options.tier),
-        "models": {k: v for k, v in (("recognition", decided.recognizer), *_pins(options).items()) if v},
+        "models": models,
         "word_timings": str(options.word_timings),
         "diarization": {"mode": str(mode)},
         "retention": {"source": str(retention)},
     }
+    if decided.candidates:
+        settings_of_job["language_candidates"] = list(decided.candidates)
+    if decided.code_switching != "off":
+        settings_of_job["code_switching"] = decided.code_switching
     return Plan(request={"transcription": settings_of_job}, plan=decided.to_json(), model_id=decided.recognizer)
 
 
@@ -145,6 +178,10 @@ class _Submit:
     def __call__(self, conn: Connection, tenant: TenantContext, file: FileRow) -> JobRow:
         """``file``: the input's row as the caller read it (locked, or just created)."""
         _own, job_plan = _plan_now(conn, tenant, self.options, self.settings)
+        retention = self.options.retention
+        expiry = new_job_expiry(
+            retention_service.periods(conn, tenant, self.settings), retention.transcript_days if retention else None
+        )
         file_id = file.id
         # The media pool prepares the recognition audio first, unless it exists (a copy
         # made for an earlier job, or the file is recognition audio itself).
@@ -154,9 +191,10 @@ class _Submit:
             tenant,
             jobs.NewJob(
                 id=new_id(),
-                request=job_plan.request,
+                request={**job_plan.request, "expiry": expiry.request},
                 plan=job_plan.plan,
                 input_file_id=file_id,
+                retain_secs=expiry.retain_secs,
                 key_id=self.key_id,
                 pool=pools.INFERENCE if prepared else pools.MEDIA,
                 priority=self.options.priority,
@@ -254,7 +292,8 @@ class _Multipart:
 def _upload_and_submit(
     conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, submit: _Submit
 ) -> JobRow:
-    file = files.create(conn, tenant, new_file(stored, fields))
+    own = retention_service.periods(conn, tenant, submit.settings)
+    file = files.create(conn, tenant, new_file(stored, fields, source_expiry(own, None)))
     return submit(conn, tenant, file)
 
 

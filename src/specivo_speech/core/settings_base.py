@@ -1,0 +1,43 @@
+"""The base of every settings class (``core.settings``) and its error.
+
+A value that does not validate becomes a ``ConfigurationError`` that names the variables
+and says what is wrong. Pydantic's own input is left out (it may be a secret), and so is the
+original error (``from None``: its text carries the input), so no traceback or log line
+can show a secret either. The command prints it and exits with code 2 (``cli.main``), as
+for every other setting that stops a start.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import ValidationError
+from pydantic_settings import BaseSettings, SettingsError
+
+_INVALID = "invalid settings (environment or .env):"
+
+
+class ConfigurationError(RuntimeError):
+    """A setting makes it unsafe or impossible to start the process."""
+
+
+class SettingsBase(BaseSettings):
+    """Base of every settings class: an invalid value is a ``ConfigurationError``."""
+
+    def __init__(self, /, **values: Any) -> None:
+        try:
+            super().__init__(**values)
+        except ValidationError as exc:
+            raise ConfigurationError(describe(exc)) from None
+        except SettingsError as exc:
+            raise ConfigurationError(f"{_INVALID} {exc}") from None
+
+
+def describe(exc: ValidationError) -> str:
+    """One line per error: the variable and what is wrong, without the value."""
+    lines = []
+    for error in exc.errors(include_input=False, include_url=False):
+        message = error["msg"].removeprefix("Value error, ")
+        where = ".".join(str(part) for part in error["loc"])
+        lines.append(f"  {message}" if not where or message.startswith(where) else f"  {where}: {message}")
+    return "\n".join([_INVALID, *lines])

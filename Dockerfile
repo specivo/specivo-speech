@@ -3,8 +3,10 @@
 # One image definition, three targets:
 #
 #   api   the HTTP API alone: no ML libraries          docker build --target api  .
-#   cpu   API, realtime worker and batch daemon with CPU torch (GigaAM by default)
-#                                                      docker build --target cpu  .
+#   cpu   API, realtime worker and batch daemon with CPU torch: every engine (Whisper,
+#         GigaAM, the aligners, pyannote, Silero VAD)  docker build --target cpu  .
+#         A smaller realtime-only image (GigaAM, no Whisper and no voice activity, so
+#         no batch job): --build-arg CPU_ENGINE_EXTRA=gigaam
 #   cuda  the batch daemon with CUDA torch (cu128 wheels carry the CUDA libraries;
 #         the host needs the NVIDIA container toolkit) docker build --target cuda .
 #
@@ -52,9 +54,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-editable --extra server --extra s3
 
 FROM build-base AS build-cpu
-# The engine extra of the CPU image: gigaam (small) or daemon-cpu (WhisperX, pyannote,
-# faster-whisper and GigaAM on CPU torch).
-ARG CPU_ENGINE_EXTRA=gigaam
+# The engine extra of the CPU image: daemon-cpu (the default: WhisperX, pyannote,
+# faster-whisper with Silero VAD, and GigaAM on CPU torch; runs every process and every
+# CPU model) or gigaam (GigaAM alone: the realtime worker with gigaam-v4-ctc, no batch
+# job, since every job needs voice activity detection).
+ARG CPU_ENGINE_EXTRA=daemon-cpu
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
@@ -99,6 +103,7 @@ RUN python -m pip uninstall -y --no-input pip \
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     HOME=/home/app \
+    MPLCONFIGDIR=/tmp/matplotlib \
     BLOB_LOCAL_DIR=/data/blobs \
     MODELS_DIR=/models
 WORKDIR /home/app
@@ -110,8 +115,8 @@ USER 10005:10005
 # No image-level probe in any target: the process is chosen by the command, and each
 # image runs more than one kind (this one also runs the media daemon, which has no HTTP
 # port), so a fixed probe would mark some of them unhealthy. Each compose service sets
-# the probe of its own process: GET /healthz for the API, /api/v1/recognize/health for
-# the realtime worker, none for the daemons.
+# the probe of its own process: GET /healthz for the API, /readyz for the realtime
+# worker, none for the daemons.
 HEALTHCHECK NONE
 CMD ["specivo-speech", "api"]
 

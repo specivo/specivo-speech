@@ -9,7 +9,9 @@ worker writes the document once; nothing converts it later.
 
 Rules applied here (the model's validator checks them again):
 
-- Text is NFC with single spaces; a segment without text is left out.
+- Text is NFC with single spaces, without control characters or bidirectional
+  embedding, override and isolate marks (joiners stay); a segment without text is left
+  out.
 - Segments are sorted by start; ``end_ms`` is above ``start_ms`` (a segment of no length
   gets 1 ms); words are clamped into their segment and sorted.
 - Speaker ids are renumbered ``S1``, ``S2``, ... in order of first speech.
@@ -38,6 +40,10 @@ SAMPLE_MAX_MS = 10_000
 LOW_CONFIDENCE = 0.5
 
 _SPACES = re.compile(r"\s+")
+# Control characters (whitespace among them becomes a space first) and the bidirectional
+# embedding, override and isolate marks; zero-width joiners and non-joiners stay (some
+# scripts need them).
+_REMOVED = re.compile("[\x00-\x08\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 # A stage record's reason as the transcript states it.
 _REASONS = {
@@ -77,6 +83,9 @@ class Output:
     recognized: Sequence[RecognizedChunk] = ()
     records: Sequence[StageRecord] = ()
     warnings: Sequence[Mapping[str, Any]] = ()
+    # Fields of a stage's transcript record besides its stage record (``language_id``:
+    # ``candidates``, ``detected``), by stage.
+    stage_fields: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 def build(run: Run, output: Output) -> dict[str, Any]:
@@ -101,7 +110,7 @@ def build(run: Run, output: Output) -> dict[str, Any]:
         ),
         request=run.request,
         languages=_languages(segments),
-        stages=[_stage(r, run, segments, output.warnings) for r in output.records],
+        stages=[_stage(r, run, segments, output) for r in output.records],
         speakers=_speakers(segments),
         segments=segments,
         warnings=_warnings(output.warnings, segments),
@@ -148,8 +157,9 @@ class _NoAligner:
 
 
 def clean(text: str) -> str:
-    """NFC with single spaces, trimmed."""
-    return _SPACES.sub(" ", unicodedata.normalize("NFC", text)).strip()
+    """NFC with single spaces, trimmed, without control characters or bidirectional
+    controls."""
+    return _REMOVED.sub("", _SPACES.sub(" ", unicodedata.normalize("NFC", text))).strip()
 
 
 def _segments(output: Output, context: _Context) -> list[v1.Segment]:
@@ -284,10 +294,8 @@ def _stats(segments: Sequence[v1.Segment]) -> v1.Stats:
 # -- stages and warnings -----------------------------------------------------------
 
 
-def _stage(
-    record: StageRecord, run: Run, segments: Sequence[v1.Segment], warnings: Sequence[Mapping[str, Any]]
-) -> v1.Stage:
-    status, reason = _status(record, warnings)
+def _stage(record: StageRecord, run: Run, segments: Sequence[v1.Segment], output: Output) -> v1.Stage:
+    status, reason = _status(record, output.warnings)
     fields: dict[str, Any] = {"stage": record.stage, "status": status}
     if reason is not None:
         fields["reason"] = reason
@@ -295,7 +303,8 @@ def _stage(
     if ran:
         fields.update(_ran(record, run))
     if status == "ok" and ran:
-        fields.update(_coverage(record.stage, segments))
+        fields.update(_coverage(record.stage, segments, output.warnings))
+    fields.update(output.stage_fields.get(record.stage, {}))
     return v1.Stage(**fields)
 
 
@@ -328,12 +337,24 @@ def _ran(record: StageRecord, run: Run) -> dict[str, Any]:
     return fields
 
 
-def _coverage(stage: str, segments: Sequence[v1.Segment]) -> dict[str, Any]:
-    """``partial`` when alignment or diarization left some segments out."""
-    if stage == "alignment" and any(s.words is None for s in segments):
-        return {"status": "partial", "reason": "failed"}
+def _coverage(stage: str, segments: Sequence[v1.Segment], warnings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """``partial`` when alignment or diarization left some segments out. Alignment that
+    had no model for some languages: ``partial`` with ``no_model`` and the languages
+    (``skipped`` when it timed no segment at all)."""
+    if stage == "alignment":
+        return _alignment_coverage(segments, warnings)
     if stage == "diarization" and any(s.speaker is None for s in segments):
         return {"status": "partial", "reason": "no_turn"}
+    return {}
+
+
+def _alignment_coverage(segments: Sequence[v1.Segment], warnings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    skipped = sorted({str(w["language"]) for w in warnings if w.get("code") in _NO_ALIGNER and w.get("language")})
+    if skipped:
+        status = "partial" if any(s.word_timings == "aligned" for s in segments) else "skipped"
+        return {"status": status, "reason": "no_model", "skipped_languages": skipped}
+    if any(s.words is None for s in segments):
+        return {"status": "partial", "reason": "failed"}
     return {}
 
 

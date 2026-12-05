@@ -4,7 +4,7 @@ Guide for coding agents and contributors working in this repository.
 
 Self-hosted speech-to-text HTTP service: batch transcription of audio and video files
 (a daemon that claims jobs from PostgreSQL) and realtime recognition of short phrases
-(a separate worker with one pinned model). Package `specivo_speech`, command
+(a separate worker with several pinned models, `POST /v1/recognize`). Package `specivo_speech`, command
 `specivo-speech`. Status: early; the code is being restructured step by step.
 
 ## Layout
@@ -19,11 +19,18 @@ deployment overlay; what is installed; `models install` and `verify`), `stages/`
 protocols, their shared types and errors, the checkpoint codec), `pipeline/` (the stage
 runner: plans, stage records, retries in place, checkpoints through a journal; the
 planner, `pipeline/planner.py`, which picks each stage's model at submit; the chunk
-planner after voice activity; `assemble`, chunk results into one timeline), `engines/`
+planner after voice activity; `languages`, the language decision after identification;
+`assemble`, chunk results into one timeline), `engines/`
 (one stage adapter per module: `silero` voice activity, `whisper` and `gigaam_asr`
-recognition, `align`, `diarize`; `host.py` makes and loads them by catalogue entry, one
-model per kind at a time),
-`media/`, `transcript/`, `realtime/`, `workers/` (batch daemon; `workers/inference.py`
+recognition, `align`, `diarize`; `pool.py`, the model pool, makes and loads them by
+catalogue entry and keeps them loaded within the worker's memory budget),
+`media/`, `transcript/`, `realtime/` (the recognize worker: `pinned` models loaded through the
+model pool, `routing` by request, one `RecognizeService` gate per model, `usage` records; the
+0.1.0 `/api/v1/recognize*` routes stay as deprecated aliases with their old answers), `webhooks/`
+(outbound calls: `events` the payloads, `signing` Standard Webhooks signatures and sealed
+secrets, `egress` the address checks and the one checked POST, `dispatch` the housekeeper's
+loop from the outbox to the receivers), `housekeeper/` (the housekeeper process: `retention`
+sweep, tenant `purge`, the blob sweep and webhook delivery), `workers/` (batch daemon; `workers/inference.py`
 runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
 
@@ -34,7 +41,7 @@ Rules:
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
-  `admin`) never reach beyond that tenant. Deployment-wide views (`/v1/admin/status`) need
+  `webhooks`, `admin`) never reach beyond that tenant. Deployment-wide views (`/v1/admin/status`) need
   the `operator` scope, granted only by `keys create --operator` (never by `--scopes`,
   never implied by `admin`).
 - **API:** the HTTP API is `/v1` (`api/v1/`), its contract the checked-in
@@ -50,7 +57,8 @@ Rules:
 - **Store:** SQLAlchemy Core, no ORM. `store/tables.py` is the schema; only the
   repositories in `store/repos/` touch the tables. A repository function is a plain sync
   function on a `Connection`; the caller owns the transaction (`store.engine.begin()` in
-  the daemon and the commands, `abegin()` plus `conn.run_sync(...)` in the API). Every
+  the daemon and the commands, `abegin()` plus `conn.run_sync(...)` in the API; `aread()`,
+  autocommit, only for a single read that needs no transaction, never for a write). Every
   public repository function is marked `@tenant_scoped` (takes `(conn, tenant:
   TenantContext, ...)` and filters every tenant table on `tenant_id`) or `@cross_tenant`
   (deliberate, e.g. authentication and the claim). The tenant guard (`store/guard.py`)
@@ -95,8 +103,8 @@ Rules:
   reader's own size cap. The API and the workers use
   `store.for_tenant(tenant)`, which refuses keys of another tenant; only the sweep
   lists across tenants. A blob is stored before its row is committed; the row is the
-  truth, and the sweep (`blob/sweep.py`, a daemon thread of its own, never in the lease
-  recovery loop; one daemon per interval by an advisory lock; bounded in items and
+  truth, and the sweep (`blob/sweep.py`, a housekeeper thread; one housekeeper per
+  interval by an advisory lock; bounded in items and
   time) deletes blobs without a row after `BLOB_ORPHAN_GRACE_SECS`. A worker that needs
   a file for ffmpeg or an engine uses `materialise(key, stop.check)`: a copy for S3 in
   the daemon's own `<SCRATCH_DIR>/<worker id>/`, removed on every way out of the
@@ -111,12 +119,12 @@ Rules:
   multi-tenant deployment migrates as a separate step with the owner role and runs the
   services with `MIGRATE_ON_START=false` and a role with data rights only. The baseline
   is self-contained: frozen column types and every constraint named in full (`op.f`),
-  nothing imported from `store.types` or `store.tables`. Until the first release is
-  published, the schema is one revision (`0001_baseline`), written by hand and edited in
-  place together with `store/tables.py`; `tests/test_store_migrations.py` compares the
-  catalog both produce. Recreate dev and test databases after a schema change (`make
-  dev-down` and remove the dev volumes; `make test-db-down`). From the first published
-  release on, an applied revision is never edited: every change is a new revision.
+  nothing imported from `store.types` or `store.tables`; so is every later revision.
+  0.1.0 is published: `0001_baseline` and every revision a release shipped are never
+  edited. Every schema change is a new revision (`0002_webhooks`, ...) with a working
+  downgrade, written by hand next to the change in `store/tables.py`;
+  `tests/test_store_migrations.py` compares the catalog both produce and runs each
+  revision's upgrade and downgrade.
 - **Imports:** checked by import-linter (`[tool.importlinter]` in `pyproject.toml`):
   `transcript` imports nothing from `store` or `api`; `registry` imports only `core`;
   `engines` import only `core`,
@@ -126,7 +134,8 @@ Rules:
   `realtime`, `workers` and `cli` never import `store.tables` (repositories only);
   `queue` imports no worker, engine or api module; `blob` imports only `core` and
   `store`; nothing but `blob` imports boto3 or botocore;
-  `core` imports nothing else of the package; `media` imports only `core`.
+  `core` imports nothing else of the package; `media` imports only `core`; `webhooks` imports no engine, worker, media tool, queue,
+  blob, API route or FastAPI.
 - **Stages:** an inference job runs as adapter stages (`vad`, `language_id`,
   `recognition`, `alignment`, `diarization`, `punctuation`) through
   `pipeline.runner.Runner`. Adapters implement `stages.protocols`, take and return only
@@ -153,8 +162,12 @@ Rules:
   (pins, language coverage, `ROUTING_RULES`, the built-in order) against the models
   every live inference worker registered as loadable (`workers.installed`; any of them
   may claim the job, so a model only some have is not routed to); what cannot run is a
-  422 then (`unsupported_language`, `model_unavailable`, `alignment_unavailable`,
-  `diarization_unavailable`), never a failure in the queue. The plan is stored on the
+  422 then (`unsupported_language`, `language_detection_unavailable`, `model_unavailable`,
+  `alignment_unavailable`, `diarization_unavailable`), never a failure in the queue. A
+  detected language is routed on its own: the plan holds the detector (`language_id`) and a
+  recogniser per language (`recognition.models`). The coverage table is
+  `registry/coverage.py` (capabilities and the generated `docs/operators/language-coverage.md`,
+  `make coverage-doc`). The plan is stored on the
   job (`jobs.plan`) and the worker runs it as it is. `GET /v1/capabilities` shows the
   same snapshot (`api/v1/services/capabilities.py`).
 - **Models directory:** every model weight and library cache lives in one directory,
@@ -177,12 +190,39 @@ Rules:
   and only looked up by workers. `make dev-up` creates `deploy/local/models` (on Linux
   owned by uid 10005). `tests/test_models_dir_escape.py` checks that loading writes
   nothing elsewhere and downloads nothing.
+- **Webhooks:** every outbound request goes through `webhooks.egress.post` after
+  `egress.check` (https only, every resolved address public or in `EGRESS_ALLOW_CIDRS`,
+  metadata addresses always refused, connect to the checked address, no redirects, one
+  deadline, a bounded answer). Endpoint secrets are sealed with `core.secrets.SecretBox`
+  (key from `SPEECH_SECRET_KEY`), shown once at create or rotation, never logged or
+  returned again. Payloads carry ids and statuses, never transcript text. A job's end
+  writes its outbox event in the same transaction; the housekeeper's `Dispatcher` fans
+  events out to `webhook_deliveries` and sends them with leases, like the job queue. The
+  daemons make no outbound requests.
 - **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
   (argument templates with slots, no shell, whitelists of protocols, containers and
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,
   memory, output and stderr, a scrubbed environment, the process group killed on
   every way out). No other module starts a process (`tests/test_media_runner.py`
   checks the source).
+- **Deleting files:** every deletion of a file's content goes through
+  `store.repos.deletions.delete_files` (the file and what holds its audio, refused while a
+  job reads one, tombstones without name or checksum, a receipt); the caller removes the
+  blobs and completes the receipt. An edit's ranges never reach ffmpeg: it decodes to raw
+  PCM, `media/edit_audio.py` edits the samples, and the encode reads raw PCM only
+  (`formats.PCM_INPUT`). One time-map format (`core/timemap.py`, schema
+  `schemas/speech-time-map-1.json`, `make time-map-schema`) serves conversions and edits.
+- **Retention:** files, transcripts and jobs carry `expires_at`; periods are resolved at
+  submit (`core/retention.py`, deployment defaults and caps, tenant values within the cap)
+  and stored on the job (`request.expiry`). The housekeeper's retention sweep
+  (`housekeeper/retention.py`) finds due rows with `@cross_tenant` queries and deletes per
+  tenant through `deletions`, re-checking the expiry under the row lock. Receipts are the
+  audit row of every deletion (causes `api`, `delete_source`, `retention`, `job_delete`,
+  `expiry`, `purge`). A tenant purge (`tenants purge`, then `housekeeper/purge.py`) deletes
+  every row and blob of the tenant except `usage_records`.
+  Rows stored before 0.2.0 get a date only from the operator's `retention backfill`
+  (`housekeeper/backfill.py`), by the same rules as new rows (`core.retention.source_expiry`,
+  `new_job_expiry`, `job_periods`); never date old rows on their own (that deletes data).
 
 ## Build and test
 

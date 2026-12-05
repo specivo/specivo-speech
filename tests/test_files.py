@@ -52,8 +52,9 @@ class TestUpload:
         # the part's own file name is ignored: only the `filename` field is stored
         assert (body["filename"], body["client_ref"], body["metadata"]) == (None, "lesson-1", {"course": "a1"})
         assert body["sha256"] == hashlib.sha256(CONTENT).hexdigest()
-        assert body["expires_at"] is None and body["deleted_at"] is None
+        assert body["expires_at"] is not None and body["deleted_at"] is None  # 24 hours after use, by default
         (row,) = _rows(files, id=uuid.UUID(body["id"]))
+        assert row["keep_after_use_secs"] == 24 * 3600
         assert row["blob_key"] == f"t/{row['tenant_id']}/files/{row['id']}/content"
         assert helpers.store_of(test_settings).read_bytes(row["blob_key"]) == CONTENT
 
@@ -223,9 +224,14 @@ class TestDelete:
 
         monkeypatch.setattr(LocalBlobStore, "_delete", broken)
         caplog.set_level("WARNING")
-        assert (await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())).status_code == 204
+        deleted = await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())
+        assert deleted.status_code == 204
         assert (await client.get(f"/v1/files/{file['id']}", headers=auth_headers())).json()["status"] == "deleted"
         assert any("Could not remove the content" in r.getMessage() for r in caplog.records)
+        receipt = await client.get(
+            f"/v1/deletion-receipts/{deleted.headers['deletion-receipt']}", headers=auth_headers()
+        )
+        assert (receipt.json()["blobs"], receipt.json()["blobs_removed"]) == (1, 0)
 
 
 def _in_thread(fn, *args):

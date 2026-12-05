@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
@@ -15,6 +14,7 @@ from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import idempotency
 from specivo_speech.store.tables import files, idempotency_keys, jobs
+from specivo_speech.store.types import utc_after
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.v1 import CONTENT, error, upload
 
@@ -98,7 +98,7 @@ class TestFiles:
     async def test_an_expired_lock_is_taken_over(self, client: AsyncClient, north: Tenant) -> None:
         token = _hold(north, "files.create", "stale")
         with guard.unguarded(), begin() as conn:
-            conn.execute(update(idempotency_keys).values(locked_until=datetime.now(UTC) - timedelta(seconds=1)))
+            conn.execute(update(idempotency_keys).values(locked_until=utc_after(-1)))
         resp = await _upload(client, "stale")
         assert resp.status_code == 201 and "idempotency-replayed" not in resp.headers
         (row,) = _keys()
@@ -275,22 +275,23 @@ class TestRaces:
 def test_expired_keys_are_swept(north: Tenant) -> None:
     _hold(north, "files.create", "old")
     with guard.unguarded(), begin() as conn:
-        conn.execute(update(idempotency_keys).values(expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+        conn.execute(update(idempotency_keys).values(expires_at=utc_after(-1)))
     with begin() as conn:
         assert idempotency.delete_expired(conn, limit=100) == 1
     assert _keys() == []
 
 
-def test_housekeeping_purges_expired_keys(north: Tenant) -> None:
-    from specivo_speech.queue.recovery import purge_idempotency_keys
+def test_the_retention_sweep_purges_expired_keys(north: Tenant, tmp_path) -> None:
+    from specivo_speech.blob.local import LocalBlobStore
+    from specivo_speech.core.settings import RetentionSettings
+    from specivo_speech.housekeeper.retention import RetentionSweeper
 
     for key in ("a", "b", "c"):
         _hold(north, "files.create", key)
     with guard.unguarded(), begin() as conn:
-        conn.execute(
-            update(idempotency_keys)
-            .where(idempotency_keys.c.key != "c")
-            .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
-        )
-    assert purge_idempotency_keys(batch=1) == 2
+        conn.execute(update(idempotency_keys).where(idempotency_keys.c.key != "c").values(expires_at=utc_after(-1)))
+    sweeper = RetentionSweeper(LocalBlobStore(tmp_path), RetentionSettings().retention_limits(), batch=1)
+    sweeper.steps = lambda: [("idempotency_keys", sweeper._idempotency_keys)]
+    report = sweeper.run_once()
+    assert report.idempotency_keys == 2
     assert [k["key"] for k in _keys()] == ["c"]

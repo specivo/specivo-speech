@@ -34,36 +34,30 @@ from __future__ import annotations
 import logging
 import shutil
 import uuid
-from dataclasses import dataclass
 from pathlib import Path
 
-from specivo_speech.blob import keys as blob_keys
-from specivo_speech.blob.base import BlobNotFound, BlobStore, StoredBlob, TenantBlobs
+from specivo_speech.blob.base import BlobStore, TenantBlobs
 from specivo_speech.core import pools
-from specivo_speech.core.errors import MediaRefused, SourceMissing, ToolKilled
-from specivo_speech.core.ids import new_id
+from specivo_speech.core.errors import MediaRefused, ScratchFull, SourceMissing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import Prepared, prepare_recognition
 from specivo_speech.media.presets import RECOGNITION
-from specivo_speech.media.runner import ToolFailed, ToolStopped
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events
 from specivo_speech.store.rows import FileRow, JobRow
+from specivo_speech.workers.media_steps import StoredOutput, copy_in, run_tools, store_output
 from specivo_speech.workers.steps import HandedOver, hand_over, input_file, job_scratch, remove_quietly, set_stage
 from specivo_speech.workers.supervisor import StopSignal
+
+_copy_in = copy_in  # a module name of its own: tests replace it
 
 log = logging.getLogger("daemon.media")
 
 PREPARING = "preparing"
 
-_COPY_CHUNK = 1024 * 1024
 # Room the scratch directory keeps free besides the input and the output.
 _SCRATCH_SLACK_BYTES = 64 * 1024 * 1024
-
-
-class ScratchFull(RuntimeError):
-    """Not enough room in the scratch directory for this file now (retried later)."""
 
 
 def _room_needed(size: int, policy: MediaPolicy) -> int:
@@ -78,37 +72,11 @@ def _check_room(work: Path, size: int, policy: MediaPolicy) -> None:
         raise ScratchFull(f"scratch has {free} bytes free, the file needs {_room_needed(size, policy)}")
 
 
-def _copy_in(blobs: TenantBlobs, file: FileRow, target: Path, max_bytes: int, stop: StopSignal) -> None:
-    """The input's content into ``target``; a stop request ends the copy between chunks."""
-    copied = 0
-    try:
-        with blobs.open(file.blob_key or "") as stream, target.open("wb") as out:
-            while chunk := stream.read(_COPY_CHUNK):
-                stop.check()
-                copied += len(chunk)
-                if copied > max_bytes:
-                    raise MediaRefused("file_too_large")
-                out.write(chunk)
-    except BlobNotFound as exc:
-        raise SourceMissing(f"source content is missing for file {file.id}") from exc
+def _store(blobs: TenantBlobs, prepared: Prepared) -> StoredOutput:
+    return store_output(blobs, prepared.path)
 
 
-@dataclass(frozen=True)
-class _Stored:
-    file_id: uuid.UUID
-    key: str
-    blob: StoredBlob
-
-
-def _store(blobs: TenantBlobs, prepared: Prepared) -> _Stored:
-    file_id = new_id()
-    key = blob_keys.file_content(blobs.tenant, file_id)
-    with prepared.path.open("rb") as content:
-        stored = blobs.put(key, content)
-    return _Stored(file_id, key, stored)
-
-
-def _record(job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: _Stored) -> tuple[HandedOver, bool]:
+def _record(job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: StoredOutput) -> tuple[HandedOver, bool]:
     """One transaction: the probe on the input, the derived file, the event, and the
     hand-over to the inference pool; the outcome, and whether an existing copy was used.
     The input is locked (``FOR UPDATE``: against a delete, and against another job of
@@ -135,7 +103,6 @@ def _record(job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: _Stor
                     size=stored.blob.size,
                     sha256=stored.blob.sha256,
                     media=prepared.output.to_json(),
-                    expires_at=source.expires_at,
                 ),
             )
         copy_id = stored.file_id if existing is None else existing.id
@@ -160,40 +127,7 @@ def _already_prepared(job: JobRow, worker_id: uuid.UUID, source: FileRow) -> Han
 
 def _prepare(job: JobRow, source: FileRow, work: Path, policy: MediaPolicy, stop: StopSignal) -> Prepared:
     """Run the tools; a refusal of a crashed tool is logged, a killed one retried once."""
-    try:
-        return prepare_recognition(work / "input", work, policy, stop.is_set)
-    except ToolStopped:
-        stop.check()
-        raise
-    except MediaRefused as exc:
-        if exc.crashed:
-            log.warning(
-                "Job %s (tenant %s): a media tool crashed on file %s (sha256 %s): %s",
-                job.id,
-                job.tenant_id,
-                source.id,
-                source.sha256,
-                exc.detail,
-            )
-        raise
-    except ToolFailed as exc:  # ``signal``: killed from outside
-        if _killed_last_time(job):
-            raise MediaRefused("media_failed", "a tool was killed again") from exc
-        raise ToolKilled("a media tool was killed from outside") from exc
-
-
-def _killed_last_time(job: JobRow) -> bool:
-    """The job's last failed attempt was a tool killed from outside (``ToolKilled``),
-    since the last retry request (``retried``: the job starts over)."""
-    tenant = TenantContext(job.tenant_id)
-    with begin(tenant) as conn:
-        events = job_events.list_for_job(conn, tenant, job.id)
-    for event in events:  # newest first
-        if event.kind == "retried":
-            return False
-        if event.kind == "retry_scheduled":
-            return (event.data or {}).get("cause") == "tool_killed"
-    return False
+    return run_tools(job, source, lambda: prepare_recognition(work / "input", work, policy, stop.is_set), stop)
 
 
 def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPolicy, stop: StopSignal) -> None:

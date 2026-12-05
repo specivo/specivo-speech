@@ -1,6 +1,29 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
+    "DetectedLanguage": {
+      "additionalProperties": true,
+      "properties": {
+        "code": {
+          "description": "Language code.",
+          "title": "Code",
+          "type": "string"
+        },
+        "share": {
+          "description": "Whole file: its share of the summed confidence of the samples. Per chunk (`code_switching: segments`): its share of the identified speech after smoothing.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Share",
+          "type": "number"
+        }
+      },
+      "required": [
+        "code",
+        "share"
+      ],
+      "title": "DetectedLanguage",
+      "type": "object"
+    },
     "LanguageShare": {
       "additionalProperties": true,
       "properties": {
@@ -504,6 +527,22 @@
           "description": "Language identification: the allowed answers.",
           "title": "Candidates"
         },
+        "detected": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/DetectedLanguage"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Language identification: the languages it found, largest share first. Added in 0.2.0.",
+          "title": "Detected"
+        },
         "duration_ms": {
           "anyOf": [
             {
@@ -614,7 +653,10 @@
             "alignment_failed",
             "diarization_failed",
             "punctuation_failed",
-            "language_id_failed"
+            "language_id_failed",
+            "language_uncertain",
+            "mixed_language_suspected",
+            "languages_merged"
           ]
         },
         "stage": {
@@ -644,6 +686,22 @@
           ],
           "default": null,
           "title": "Language"
+        },
+        "languages": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The languages it concerns (`mixed_language_suspected`, `languages_merged`). Added in 0.2.0.",
+          "title": "Languages"
         },
         "segments": {
           "anyOf": [

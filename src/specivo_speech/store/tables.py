@@ -1,9 +1,10 @@
 """The database schema as SQLAlchemy Core tables: the one source of truth.
 
-The Alembic baseline (``store/alembic/versions/0001_baseline.py``) creates exactly these
-tables; a test compares the catalogue of both and fails on any difference. Until the
-first release is published, a schema change edits this module and the baseline
-together.
+The Alembic revisions (``store/alembic/versions/``) create exactly these tables; a test
+compares the catalogue of both and fails on any difference. Since 0.1.0 was published,
+an applied revision is never edited: a schema change edits this module and adds a new
+revision (``0002_webhooks`` added the webhook tables, ``0004_retention`` the expiry
+columns).
 
 Rules:
 
@@ -109,6 +110,9 @@ tenants = Table(
     Column("default_language", Text, nullable=True),
     _created_at(),
     _updated_at(),
+    # A purged tenant is checked for rows of requests that were in flight until a check
+    # ran long enough after the purge (added in 0.2.0, ``housekeeper.purge``).
+    Column("purge_settled", Boolean, nullable=False, server_default=text("false")),
     CheckConstraint("length(name) BETWEEN 1 AND 100", name="name_length"),
     CheckConstraint(_in("status", ("active", "suspended", "deleting", "deleted")), name="status"),
     Index(
@@ -167,6 +171,11 @@ files = Table(
     Column("deleted_at", UTCDateTime(), nullable=True),
     _created_at(),
     _updated_at(),
+    # An upload kept this long after its last job ended (added in 0.2.0): the expiry
+    # sweep moves expires_at on while jobs read it. Null: expires_at is fixed; 0 with a
+    # null expires_at: an upload or output kept until deleted by its period (null with a
+    # null expires_at: stored before 0.2.0, for ``retention backfill``).
+    Column("keep_after_use_secs", BigInt, nullable=True),
     UniqueConstraint("tenant_id", "id"),
     ForeignKeyConstraint(
         ["tenant_id", "derived_from_id"],
@@ -195,6 +204,20 @@ files = Table(
         unique=True,
         postgresql_where=text("role = 'recognition' AND status <> 'deleted'"),
         sqlite_where=text("role = 'recognition' AND status <> 'deleted'"),
+    ),
+    # The expiry sweep (added in 0.2.0): live files by expiry.
+    Index(
+        "ix_files_expires_at",
+        "expires_at",
+        postgresql_where=text("status <> 'deleted' AND expires_at IS NOT NULL"),
+        sqlite_where=text("status <> 'deleted' AND expires_at IS NOT NULL"),
+    ),
+    # The tombstone sweep (added in 0.2.0): deleted files by when.
+    Index(
+        "ix_files_deleted_at",
+        "deleted_at",
+        postgresql_where=text("status = 'deleted'"),
+        sqlite_where=text("status = 'deleted'"),
     ),
     # The list filter ?client_ref=, newest first.
     Index(
@@ -248,6 +271,10 @@ jobs = Table(
     _updated_at(),
     Column("started_at", UTCDateTime(), nullable=True),
     Column("finished_at", UTCDateTime(), nullable=True),
+    # The record is kept this long after the job ended (added in 0.2.0; null: until
+    # deleted); expires_at is set with finished_at and cleared by a retry.
+    Column("retain_secs", BigInt, nullable=True),
+    Column("expires_at", UTCDateTime(), nullable=True),
     UniqueConstraint("tenant_id", "id"),
     # Purge deletes a tenant's jobs before its keys: NO ACTION, no index on key_id.
     ForeignKeyConstraint(
@@ -271,6 +298,9 @@ jobs = Table(
     CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name="client_ref_length"),
     CheckConstraint("length(pool) BETWEEN 1 AND 40", name="pool_length"),
     CheckConstraint("handbacks >= 0 AND lease_losses >= 0 AND handovers >= 0", name="counters"),
+    # Only an ended job has an expiry (added in 0.2.0): a new way to end a job that
+    # forgets ``finished_at`` fails here instead of keeping an expiry on an open job.
+    CheckConstraint("expires_at IS NULL OR finished_at IS NOT NULL", name="expires_at"),
     # Running jobs per tenant (the claim's per-tenant limit) and the lease sweep.
     Index(
         "ix_jobs_running",
@@ -294,6 +324,14 @@ jobs = Table(
         "id",
         postgresql_where=text("client_ref IS NOT NULL"),
         sqlite_where=text("client_ref IS NOT NULL"),
+    ),
+    # The expiry sweep (added in 0.2.0): ended jobs by expiry. Set once, when the job
+    # ends (never on a heartbeat).
+    Index(
+        "ix_jobs_expires_at",
+        "expires_at",
+        postgresql_where=text("expires_at IS NOT NULL"),
+        sqlite_where=text("expires_at IS NOT NULL"),
     ),
     # A tenant's open jobs (?status=queued|running), newest first. Small: open jobs only.
     Index(
@@ -371,7 +409,14 @@ transcripts = Table(
     Column("complete", Boolean, nullable=False, server_default=text("true")),
     Column("expires_at", UTCDateTime(), nullable=True),
     _created_at(),
+    # A deleted transcript stays as a tombstone with its job (added in 0.2.0): its
+    # content is gone; ``expiry`` (410 transcript_expired) or ``api`` (410
+    # transcript_deleted).
+    Column("deleted_at", UTCDateTime(), nullable=True),
+    Column("deleted_by", Text, nullable=True),
     UniqueConstraint("tenant_id", "id"),
+    CheckConstraint("deleted_by IS NULL OR deleted_by IN ('expiry', 'api')", name="deleted_by"),
+    CheckConstraint("(deleted_at IS NULL) = (deleted_by IS NULL)", name="deleted_at"),
     ForeignKeyConstraint(
         ["tenant_id", "job_id"],
         ["jobs.tenant_id", "jobs.id"],
@@ -379,6 +424,13 @@ transcripts = Table(
         name="fk_transcripts_tenant_id_job_id_jobs",
     ),
     Index("ix_transcripts_tenant_id_job_id", "tenant_id", "job_id"),
+    # The expiry sweep (added in 0.2.0): live transcripts by expiry.
+    Index(
+        "ix_transcripts_expires_at",
+        "expires_at",
+        postgresql_where=text("deleted_at IS NULL AND expires_at IS NOT NULL"),
+        sqlite_where=text("deleted_at IS NULL AND expires_at IS NOT NULL"),
+    ),
     info=TENANT,
 )
 
@@ -457,6 +509,115 @@ outbox_events = Table(
     info=TENANT,
 )
 
+webhook_endpoints = Table(
+    "webhook_endpoints",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    Column("url", Text, nullable=False),
+    Column("description", Text, nullable=True),
+    # The event types it receives: a JSON list of strings.
+    Column("events", JSONType, nullable=False),
+    Column("enabled", Boolean, nullable=False, server_default=text("true")),
+    # Why it is off: ``api`` (a client turned it off) or ``failing`` (only failures for
+    # WEBHOOK_DISABLE_AFTER_DAYS).
+    Column("disabled_reason", Text, nullable=True),
+    # The signing secret, sealed with SPEECH_SECRET_KEY (core.secrets); never in clear.
+    Column("secret", Text, nullable=False),
+    # After a rotation the old secret signs too, until previous_secret_expires_at.
+    Column("previous_secret", Text, nullable=True),
+    Column("previous_secret_expires_at", UTCDateTime(), nullable=True),
+    # The first failure of an unbroken run of failures; cleared by a success.
+    Column("failing_since", UTCDateTime(), nullable=True),
+    _created_at(),
+    _updated_at(),
+    UniqueConstraint("tenant_id", "id"),
+    CheckConstraint("length(url) BETWEEN 1 AND 2048", name="url_length"),
+    CheckConstraint("description IS NULL OR length(description) <= 200", name="description_length"),
+    CheckConstraint("disabled_reason IS NULL OR disabled_reason IN ('api', 'failing')", name="disabled_reason"),
+    CheckConstraint("enabled = (disabled_reason IS NULL)", name="enabled_reason"),
+    CheckConstraint("(previous_secret IS NULL) = (previous_secret_expires_at IS NULL)", name="previous_secret"),
+    info=TENANT,
+)
+
+DELIVERY_STATUSES = ("pending", "succeeded", "failed")
+
+webhook_deliveries = Table(
+    "webhook_deliveries",
+    metadata,
+    _uuid("id", primary_key=True),
+    # Must belong to an endpoint of the same tenant (composite key below).
+    Column("tenant_id", Uuid(as_uuid=True), nullable=False),
+    _uuid("endpoint_id", nullable=False),
+    # The event (the outbox row's id, or a new one for a ping): the webhook-id header,
+    # the same on every attempt and on a redelivery.
+    _uuid("event_id", nullable=False),
+    Column("event_type", Text, nullable=False),
+    # The job the event is about. No foreign key: the delivery may outlive it.
+    _uuid("subject_id"),
+    # The exact request body, rendered once at fan-out: every attempt signs the same bytes.
+    Column("body", Text, nullable=False),
+    Column("status", Text, nullable=False, server_default=text("'pending'")),
+    Column("attempts", Integer, nullable=False, server_default=text("0")),
+    # When the next attempt is due; while an attempt runs, when its lease runs out.
+    Column("next_attempt_at", UTCDateTime(), nullable=False, server_default=utcnow()),
+    # The housekeeper running an attempt now. No index (see the module rules).
+    _uuid("lease_token"),
+    Column("lease_expires_at", UTCDateTime(), nullable=True),
+    Column("last_attempt_at", UTCDateTime(), nullable=True),
+    Column("last_status_code", SmallInteger, nullable=True),
+    Column("last_error", Text, nullable=True),
+    Column("last_response", Text, nullable=True),
+    Column("delivered_at", UTCDateTime(), nullable=True),
+    # The delivery this one sends again (POST /v1/webhook-deliveries/{id}/redeliver).
+    _uuid("redelivery_of"),
+    _created_at(),
+    _updated_at(),
+    UniqueConstraint("tenant_id", "id"),
+    ForeignKeyConstraint(
+        ["tenant_id", "endpoint_id"],
+        ["webhook_endpoints.tenant_id", "webhook_endpoints.id"],
+        ondelete="CASCADE",
+        name="fk_webhook_deliveries_tenant_id_endpoint_id_webhook_endpoints",
+    ),
+    CheckConstraint(_in("status", DELIVERY_STATUSES), name="status"),
+    CheckConstraint("attempts >= 0", name="attempts"),
+    CheckConstraint("(status = 'succeeded') = (delivered_at IS NOT NULL)", name="delivered_at"),
+    CheckConstraint("(lease_token IS NULL) = (lease_expires_at IS NULL)", name="lease"),
+    CheckConstraint("last_response IS NULL OR length(last_response) <= 200", name="last_response_length"),
+    CheckConstraint("length(event_type) BETWEEN 1 AND 64", name="event_type_length"),
+    # The claim: pending deliveries by due time.
+    Index(
+        "ix_webhook_deliveries_due",
+        "next_attempt_at",
+        postgresql_where=text("status = 'pending'"),
+        sqlite_where=text("status = 'pending'"),
+    ),
+    # An endpoint's deliveries, newest first (the list filter, the cascade, the
+    # in-flight count of the claim).
+    Index("ix_webhook_deliveries_tenant_id_endpoint_id_id", "tenant_id", "endpoint_id", "id"),
+    # The list filter ?job_id=, newest first.
+    Index(
+        "ix_webhook_deliveries_tenant_id_subject_id_id",
+        "tenant_id",
+        "subject_id",
+        "id",
+        postgresql_where=text("subject_id IS NOT NULL"),
+        sqlite_where=text("subject_id IS NOT NULL"),
+    ),
+    # One first delivery of an event per endpoint: a repeated fan-out cannot double it.
+    Index(
+        "uq_webhook_deliveries_event",
+        "tenant_id",
+        "endpoint_id",
+        "event_id",
+        unique=True,
+        postgresql_where=text("redelivery_of IS NULL"),
+        sqlite_where=text("redelivery_of IS NULL"),
+    ),
+    info=TENANT,
+)
+
 idempotency_keys = Table(
     "idempotency_keys",
     metadata,
@@ -492,6 +653,36 @@ idempotency_keys = Table(
     ),
     # The expiry sweep.
     Index("ix_idempotency_keys_expires_at", "expires_at"),
+    info=TENANT,
+)
+
+# ``expiry`` (the housekeeper's sweeps) and ``purge`` (a tenant purge) added with 0004.
+DELETION_CAUSES = ("api", "delete_source", "retention", "job_delete", "expiry", "purge")
+
+# What a deletion removed, kept after the content is gone (added in 0.2.0). Ids and
+# counts only, never a name or a checksum.
+deletion_receipts = Table(
+    "deletion_receipts",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    Column("cause", Text, nullable=False),
+    # No foreign keys: a receipt outlives the key and the job.
+    _uuid("key_id"),
+    _uuid("job_id"),
+    # The files marked deleted: the one asked for first, then what went with it.
+    Column("file_ids", JSONType, nullable=False),
+    Column("blobs", Integer, nullable=False, server_default=text("0")),
+    Column("blobs_removed", Integer, nullable=False, server_default=text("0")),
+    _created_at(),
+    Column("completed_at", UTCDateTime(), nullable=True),
+    # Added with 0004: transcripts and job records deleted, and a purge's counts.
+    Column("transcript_ids", JSONType, nullable=False, server_default=text("'[]'")),
+    Column("job_ids", JSONType, nullable=False, server_default=text("'[]'")),
+    Column("counts", JSONType, nullable=True),
+    UniqueConstraint("tenant_id", "id"),
+    CheckConstraint(_in("cause", DELETION_CAUSES), name="cause"),
+    CheckConstraint("blobs >= 0 AND blobs_removed >= 0 AND blobs_removed <= blobs", name="blobs"),
     info=TENANT,
 )
 

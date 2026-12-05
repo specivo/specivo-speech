@@ -270,7 +270,7 @@ async def test_a_video_goes_through_a_media_daemon_and_an_inference_daemon(
     assert copy is not None and copy.media is not None and copy.media["audio_streams"][0]["sample_rate"] == 16000
     media_log = (daemons.data / "daemon-0.log").read_text()
     inference_log = (daemons.data / "daemon-1.log").read_text()
-    # the media daemon has no model host; the inference daemon registers what it can load
+    # the media daemon has no model pool; the inference daemon registers what it can load
     model_load = re.compile(r"Models this worker can load: ")
     assert "prepared" in media_log and model_load.search(media_log) is None
     assert model_load.search(inference_log) is not None

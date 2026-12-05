@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import Field
 
 from specivo_speech.core.settings import (
     BlobSettings,
@@ -40,6 +41,12 @@ _DAEMON_VARS = (
     "COMPUTE_TYPE",
     "DIARIZE_DEVICE",
     "MODEL_IDLE_UNLOAD_SECS",
+    "WORKER_MEMORY_BUDGET_MB",
+    "WORKER_GPU_MEMORY_BUDGET_MB",
+    "WARM_MODELS",
+    "ALIGNERS_KEPT",
+    "CLAIM_AFFINITY_MAX_SKIP_SECS",
+    "CLAIM_AFFINITY_WINDOW",
     "MODELS_READ_ONLY",
     "MODELS_OVERLAY_DIR",
     "ROUTING_RULES",
@@ -114,6 +121,13 @@ def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     assert s.models_read_only is True, "workers only read MODELS_DIR"
     assert s.models_overlay_dir is None
     assert s.model_idle_unload_secs == 0.0
+    assert (s.worker_memory_budget_mb, s.worker_gpu_memory_budget_mb, s.warm_model_ids(), s.aligners_kept) == (
+        0,
+        0,
+        (),
+        2,
+    )
+    assert (s.claim_affinity_max_skip_secs, s.claim_affinity_window) == (120, 32)
     assert s.migrate_on_start is True
     assert (s.pools(), s.job_lease_secs, s.job_heartbeat_secs, s.job_sweep_secs) == (("inference", "media"), 90, 30, 15)
     assert (s.max_lease_losses, s.max_file_retries) == (3, 2)
@@ -219,7 +233,7 @@ def test_routing_rules_are_yaml(clean_env) -> None:
 )
 def test_invalid_routing_rules_are_refused(clean_env, raw: str) -> None:
     clean_env.setenv("ROUTING_RULES", raw)
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError):
         Settings()
 
 
@@ -278,6 +292,111 @@ def test_api_command_refuses_to_start_without_a_password(clean_env, capsys, monk
     assert main(["api"]) == 2
     assert started == []
     assert "POSTGRES_PASSWORD" in capsys.readouterr().err
+
+
+# --- invalid values: a configuration error, exit code 2 ---------------------------
+
+
+def test_an_invalid_value_is_a_configuration_error_naming_the_variable(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("POSTGRES_PORT", "not-a-port-s3cr3t")
+    clean_env.setenv("MEDIA_MAX_STREAMS", "0")
+    with pytest.raises(ConfigurationError) as caught:
+        DaemonSettings()
+    message = str(caught.value)
+    assert message.startswith("invalid settings (environment or .env):")
+    assert "POSTGRES_PORT:" in message and "MEDIA_MAX_STREAMS:" in message
+    assert "s3cr3t" not in message, "values are never shown (one may be a secret)"
+
+
+def test_a_secret_is_not_kept_in_the_error_chain(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("SPEECH_SECRET_KEY", "shortS3CRETvalue")
+    with pytest.raises(ConfigurationError, match="SPEECH_SECRET_KEY") as caught:
+        Settings()
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert "shortS3CRETvalue" not in str(caught.value)
+
+
+def test_tenants_set_reports_an_invalid_retention_setting(clean_env: pytest.MonkeyPatch) -> None:
+    from specivo_speech.cli import keys
+
+    clean_env.setenv("RETENTION_TRANSCRIPT_DAYS", "abc")
+    with pytest.raises(ConfigurationError, match="RETENTION_TRANSCRIPT_DAYS"):
+        keys._retention_values({"transcript_days": "5"})
+
+
+def test_a_validator_message_is_not_repeated_after_the_variable(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("WORKER_POOLS", "Not A Pool")
+    with pytest.raises(ConfigurationError) as caught:
+        DaemonSettings()
+    assert "WORKER_POOLS: WORKER_POOLS" not in str(caught.value)
+    assert "\n  WORKER_POOLS: " in str(caught.value)
+
+
+def test_a_value_the_source_cannot_parse_is_a_configuration_error(clean_env: pytest.MonkeyPatch) -> None:
+    from specivo_speech.core import settings as module
+    from specivo_speech.core.settings_base import SettingsBase
+
+    class WithList(SettingsBase):
+        model_config = module._COMMON
+        numbers: list[int] = Field(default_factory=list, alias="SPEECH_TEST_NUMBERS")
+
+    clean_env.setenv("SPEECH_TEST_NUMBERS", "[1,")
+    with pytest.raises(ConfigurationError, match="SPEECH_TEST_NUMBERS|numbers"):
+        WithList()
+
+
+# Every command loads its settings first: POSTGRES_PORT is read by every command but
+# `models`, WHISPER_THREADS by `models` (and the daemon). Nothing may start: the servers
+# and the daemon would block the test.
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["api"],
+        ["daemon"],
+        ["realtime"],
+        ["housekeeper"],
+        ["migrate"],
+        ["migrate", "--status"],
+        ["tenants", "list"],
+        ["keys", "list"],
+        ["models", "list"],
+        ["models", "install", "whisper-base", "--device", "cpu"],
+    ],
+)
+def test_every_command_ends_an_invalid_value_with_exit_2(clean_env, capsys, monkeypatch, argv: list[str]) -> None:
+    import uvicorn
+
+    from specivo_speech.cli.main import main
+
+    started: list[str] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: started.append("run"))
+    clean_env.setenv("ENVIRONMENT", "development")
+    clean_env.setenv("POSTGRES_PORT", "five-four-three-two")
+    clean_env.setenv("WHISPER_THREADS", "many")
+    assert main(argv) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("specivo-speech: invalid settings (environment or .env):")
+    assert "POSTGRES_PORT" in err or "WHISPER_THREADS" in err
+    assert "Traceback" not in err
+    assert started == []
+
+
+def test_the_process_exits_2_without_a_traceback(clean_env: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    env = {**os.environ, "ENVIRONMENT": "development", "POSTGRES_PORT": "five-four-three-two"}
+    done = subprocess.run(
+        [sys.executable, "-m", "specivo_speech.cli.main", "migrate", "--status"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 2, done.stderr
+    assert "POSTGRES_PORT" in done.stderr and "Traceback" not in done.stderr
 
 
 # --- .env ----------------------------------------------------------------------------
@@ -342,7 +461,7 @@ def test_hf_token_unset_is_none(clean_env: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("url", ["http://hub.example.test", "ftp://hub.example.test", "hub.example.test"])
 def test_the_hub_the_token_goes_to_is_https(clean_env: pytest.MonkeyPatch, url: str) -> None:
     clean_env.setenv("HF_ENDPOINT", url)
-    with pytest.raises(ValidationError, match="an https URL"):
+    with pytest.raises(ConfigurationError, match="an https URL"):
         EngineSettings()
 
 
@@ -397,7 +516,7 @@ def test_api_blob_io_settings(clean_env: pytest.MonkeyPatch) -> None:
     settings = Settings()
     assert (settings.max_concurrent_uploads, settings.blob_io_threads) == (8, 16)
     clean_env.setenv("MAX_CONCURRENT_UPLOADS", "0")
-    with pytest.raises(ValueError, match="MAX_CONCURRENT_UPLOADS"):
+    with pytest.raises(ConfigurationError, match="MAX_CONCURRENT_UPLOADS"):
         Settings()
 
 
@@ -449,7 +568,7 @@ def test_s3_settings(clean_env: pytest.MonkeyPatch) -> None:
 def test_bad_blob_settings_are_refused(clean_env: pytest.MonkeyPatch, env: dict[str, str], message: str) -> None:
     for name, value in env.items():
         clean_env.setenv(name, value)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ConfigurationError, match=message):
         BlobSettings()
 
 
@@ -492,14 +611,14 @@ def test_worker_pools_are_a_clean_list(clean_env: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("pools", [",", "GPU", "media-1", "a" * 41, "inference;drop"])
 def test_bad_pool_names_are_refused(clean_env: pytest.MonkeyPatch, pools: str) -> None:
     clean_env.setenv("WORKER_POOLS", pools)
-    with pytest.raises(ValueError, match="WORKER_POOLS"):
+    with pytest.raises(ConfigurationError, match="WORKER_POOLS"):
         DaemonSettings()
 
 
 def test_the_heartbeat_fits_twice_into_the_lease(clean_env: pytest.MonkeyPatch) -> None:
     clean_env.setenv("JOB_LEASE_SECS", "40")
     clean_env.setenv("JOB_HEARTBEAT_SECS", "21")
-    with pytest.raises(ValueError, match="JOB_HEARTBEAT_SECS"):
+    with pytest.raises(ConfigurationError, match="JOB_HEARTBEAT_SECS"):
         DaemonSettings()
     clean_env.setenv("JOB_HEARTBEAT_SECS", "20")
     assert DaemonSettings().job_heartbeat_secs == 20
@@ -515,5 +634,5 @@ def test_media_limits_have_safe_defaults_and_bounds(clean_env: pytest.MonkeyPatc
     assert (s.media_max_duration_secs, s.media_max_streams, s.media_probe_timeout_secs) == (21600, 16, 30)
     assert (s.media_tool_memory_mb, s.media_threads) == (1024, 2)
     clean_env.setenv("MEDIA_MAX_STREAMS", "0")
-    with pytest.raises(ValueError, match="MEDIA_MAX_STREAMS"):
+    with pytest.raises(ConfigurationError, match="MEDIA_MAX_STREAMS"):
         DaemonSettings()

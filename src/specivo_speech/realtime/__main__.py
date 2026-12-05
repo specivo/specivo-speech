@@ -17,6 +17,9 @@ import uvicorn
 from specivo_speech.core import models_dir
 from specivo_speech.core.settings import RealtimeSettings, get_settings
 
+# Connections at once; beyond, uvicorn answers 503 without reading the request.
+LIMIT_CONCURRENCY = 64
+
 
 def main(proxy_overrides: Mapping[str, Any] | None = None) -> None:
     """Start the worker. ``proxy_overrides``: the command's proxy flags (None: not given)."""
@@ -31,6 +34,7 @@ def main(proxy_overrides: Mapping[str, Any] | None = None) -> None:
         port=settings.port,
         workers=1,
         access_log=False,
+        limit_concurrency=LIMIT_CONCURRENCY,
         **settings.uvicorn_proxy_options(**(proxy_overrides or {})),
     )
 

@@ -69,6 +69,19 @@ CAPABILITY_FIELDS: dict[str, frozenset[str]] = {
 }
 
 
+# The shortest chunk window a recogniser may ask for (``pipeline.chunking.ChunkPolicy``).
+MIN_CHUNK_MS = 1000
+
+
+def _check_window(window: Any) -> None:
+    """``max_chunk_ms``, when given: whole milliseconds, at least ``MIN_CHUNK_MS`` (a job
+    would fail at its chunk planner otherwise, long after the catalogue loaded)."""
+    if window is None:
+        return
+    if isinstance(window, bool) or not isinstance(window, int) or window < MIN_CHUNK_MS:
+        raise ValueError(f"capabilities.max_chunk_ms is whole milliseconds, at least {MIN_CHUNK_MS}")
+
+
 class CatalogueError(ConfigurationError):
     """A catalogue or overlay file is not valid (the message names the file and field)."""
 
@@ -83,12 +96,16 @@ class _Frozen(BaseModel):
 
 
 class Device(_Frozen):
-    """Where the model runs and what it needs there. ``memory_mb`` and ``rtf``
-    (processing time over audio time) are estimates unless ``measured``."""
+    """Where the model runs and what it needs there. ``memory_mb`` is the memory the
+    loaded model holds (weights and runtime, resident). ``decode_mb`` is the working
+    memory a running job needs on top of it (None: not stated, counts as 0); the model
+    pool reserves it for the running job's models only. ``memory_mb``, ``decode_mb`` and
+    ``rtf`` (processing time over audio time) are estimates unless ``measured``."""
 
     device: DeviceName
     compute_types: tuple[str, ...]
     memory_mb: int = Field(ge=1)
+    decode_mb: int | None = Field(default=None, ge=0)
     rtf: float | None = Field(default=None, gt=0)
     measured: bool = False
 
@@ -272,6 +289,7 @@ class ModelEntry(_Frozen):
         unknown = set(self.capabilities) - CAPABILITY_FIELDS[self.kind]
         if unknown:
             raise ValueError(f"capabilities a {self.kind} does not have: {', '.join(sorted(unknown))}")
+        _check_window(self.capabilities.get("max_chunk_ms"))
         if not self.devices:
             raise ValueError("at least one device")
         if self.kind in ("recognizer", "aligner") and not self.languages:

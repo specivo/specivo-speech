@@ -1,4 +1,4 @@
-"""The batch worker on the store, with a fake model host (no model, no GPU)."""
+"""The batch worker on the store, with a fake model pool (no model, no GPU)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -310,18 +311,21 @@ def test_releasing_the_source_never_fails_a_succeeded_job(
     _worker(blobs).round(threading.Event())
     job = _job(north, job_id)
     assert (job.status, job.error) == ("succeeded", None)
-    assert any("could not be released" in r.getMessage() for r in caplog.records)
+    # The source is deleted all the same; its content is left to the blob sweep.
+    assert any("Could not remove blob" in r.getMessage() for r in caplog.records)
+    with begin() as conn:
+        source = files.get(conn, north.context, job.input_file_id)
+    assert source is not None and source.status == "deleted"
 
 
 def _expire_all_leases() -> None:
-    from datetime import UTC, datetime, timedelta
-
     from sqlalchemy import update
 
     from specivo_speech.store.tables import jobs as jobs_table
+    from specivo_speech.store.types import utc_after
 
     with guard.unguarded(), begin() as conn:
-        conn.execute(update(jobs_table).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+        conn.execute(update(jobs_table).values(lease_expires_at=utc_after(-1)))
 
 
 def _recover_by_sweep() -> None:
@@ -371,12 +375,12 @@ def test_a_job_of_a_dead_worker_runs_again_and_spends_no_attempt(north: Tenant, 
     ]
 
 
-def test_the_housekeeper_sweeps_in_the_background(north: Tenant, blobs: BlobStore) -> None:
+def test_lease_recovery_sweeps_in_the_background(north: Tenant, blobs: BlobStore) -> None:
     job_id = _submit(north, blobs)
     gone = _worker(blobs)
     assert claims.claim(gone.worker_id, gone.config) is not None
     _expire_all_leases()
-    keeper = recovery.Housekeeper(QueueConfig(sweep_secs=0.05)).start()
+    keeper = recovery.LeaseRecovery(QueueConfig(sweep_secs=0.05)).start()
     try:
         deadline = time.monotonic() + 5
         while _job(north, job_id).status != "queued" and time.monotonic() < deadline:
@@ -460,11 +464,19 @@ def test_an_unrecorded_failure_is_recorded_when_the_database_is_back(
     assert "retry_scheduled" in _kinds(north, job_id)
 
 
-def test_the_model_is_released_after_idle_time(north: Tenant, blobs: BlobStore) -> None:
+def test_the_claim_carries_the_loaded_models(blobs: BlobStore, monkeypatch: pytest.MonkeyPatch, db) -> None:
+    manager = FakeHost()
+    manager.loaded = "gigaam-v4-ctc"
+    seen: list[Any] = []
+    monkeypatch.setattr("specivo_speech.queue.claims.claim", lambda wid, config, held=(): seen.append(held))
+    _worker(blobs, manager).round(threading.Event())
+    assert seen == [["gigaam-v4-ctc"]]
+
+
+def test_idle_models_are_unloaded_between_jobs(north: Tenant, blobs: BlobStore) -> None:
     manager = FakeHost()
     manager.loaded = "whisper-small"
     worker = _worker(blobs, manager, idle_unload_secs=0.01)
-    worker.last_work = 0
     worker.round(threading.Event())
     assert manager.released == 1
     (row,) = _table(workers_table)

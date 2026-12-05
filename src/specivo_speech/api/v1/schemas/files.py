@@ -1,4 +1,4 @@
-"""Files: media the service holds (an upload, later also fetched URLs and job outputs)."""
+"""Files: media the service holds (uploads and job outputs; later also fetched URLs)."""
 
 from __future__ import annotations
 
@@ -61,6 +61,14 @@ class FileUploadForm(RequestModel):
         "the file resource. Errors name the field inside it: `location: form`, `field: metadata.<key>`.",
         json_schema_extra={"contentMediaType": "application/json"},
     )
+    ttl_seconds: int | None = Field(
+        default=None,
+        ge=60,
+        description="Delete the file this many seconds after the upload, whether jobs used it or not (a file a "
+        "queued or running job reads waits for it). Without it, the file is kept the tenant's source period "
+        "(`RETENTION_SOURCE_HOURS` by default) after its last job ended. At most the deployment's cap "
+        "(`RETENTION_SOURCE_MAX_HOURS`; above it: 422 `invalid_params`, `out_of_range`). Added in 0.2.0.",
+    )
 
 
 class AudioStreamInfo(ResponseModel):
@@ -84,13 +92,17 @@ class MediaInfo(ResponseModel):
 class FileResource(ResponseModel):
     id: uuid.UUID
     status: FileStatus = Field(
-        description="`ready` after an upload. `deleted`: the content is gone (deleted by the client, by "
-        "`retention.source = delete_on_success` of a job, or by expiry); the row stays while jobs refer to it."
+        description="`ready` after an upload. `deleted`: the content is gone (deleted by the client, with a "
+        "file it was made from, by `retention.source = delete_on_success` of a job, by an edit's `delete_source`, "
+        "or by expiry); the row stays while jobs refer to it, without `filename`, `client_ref`, `metadata` and "
+        "`sha256` (cleared in 0.2.0)."
     )
     role: str = open_string(
         FileRole,
         "`source` (an upload); `recognition`: the audio the recognisers get, made from a source by the media "
-        "worker (FLAC, 16 kHz, mono; deleted with its source); later `converted`, `edited`.",
+        "worker (FLAC, 16 kHz, mono; deleted with its source); `converted`: an output of a conversion job "
+        "(added in 0.2.0; deleted with its job, and with its source since it holds the same audio); `edited`: the "
+        "output of an edit job (added in 0.2.0; deleted with its job, never with its source).",
     )
     derived_from: uuid.UUID | None = Field(default=None, description="The file this one was made from.")
     media: MediaInfo | None = Field(
@@ -106,7 +118,11 @@ class FileResource(ResponseModel):
         "conversion that made the file, began."
     )
     expires_at: datetime | None = Field(
-        description="When the content is deleted by retention; null: kept until deleted. This release sets no expiry."
+        description="When the content is deleted by retention (the housekeeper deletes it within its sweep "
+        "interval after this). An upload's expiry moves on while jobs use it: it is kept the tenant's "
+        "`source_hours` after its last job ended, unless the upload gave `ttl_seconds` (then fixed). A "
+        "conversion's or an edit's output: `request.expiry.output_days` of its job. Recognition audio has "
+        "none: it goes with the file it was made from. Null: kept until deleted. Set since 0.2.0."
     )
     deleted_at: datetime | None
 

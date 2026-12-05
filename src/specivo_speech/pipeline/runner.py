@@ -8,11 +8,11 @@ For each planned stage:
 2. **Done by an earlier attempt** of the same job: its record is ``ok`` with the same
    ``key`` (schema, models, adapters, routes, options) and its checkpoint reads back:
    the output is restored (``stage_restored``) and the stage does not run again.
-3. **Run:** a safe point (``stop.check()``), the routes' models are loaded (not
-   timed), ``stage_started``, then the stage's driver. A ``TransientStageError`` is
-   retried in place (``RetryPolicy``; a stop request ends the wait at once;
-   ``ResourceExhausted`` halves the batch size first; ``stage_retry`` each time). The
-   output is written as a checkpoint, then recorded ``ok`` (``stage_finished``).
+3. **Run:** a safe point (``stop.check()``), the route's model is loaded (not
+   timed; with several routes each loads in its turn), ``stage_started``, then the
+   stage's driver. A ``TransientStageError`` is retried in place (``RetryPolicy``; a
+   stop request ends the wait at once; ``ResourceExhausted`` halves the batch size
+   first; ``stage_retry`` each time). The output is written as a checkpoint, then recorded ``ok`` (``stage_finished``).
 4. **Failed:** the stage is recorded ``failed`` (``stage_finished``); a ``required``
    stage then raises ``StageFailed`` from the error (the job's
    failure is classified by it). A ``preferred`` stage is recorded ``failed`` with a
@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from specivo_speech.pipeline.drivers import DRIVERS, Carry, Route, halve_batch
+from specivo_speech.pipeline.drivers import DRIVERS, Carry, Route, RouteLoadFailed, halve_batch
 from specivo_speech.pipeline.records import FAILED, StageRecord
 from specivo_speech.pipeline.retry import RetryPolicy
 from specivo_speech.pipeline.state import PipelineState
@@ -107,6 +107,8 @@ class PlannedStage:
         for route in self.routes:
             info = route.adapter.info()
             parts.append([route.model_id, info.name, info.version, route.language, route.chunks])
+            if route.languages is not None:
+                parts.append(list(route.languages))
         return _digest(json.dumps(parts, default=str).encode("utf-8"))
 
 
@@ -321,12 +323,15 @@ class Runner:
     ) -> tuple[Any | None, str | None]:
         """Run the stage; its output and the digest of its checkpoint (None, None for a
         preferred stage that failed). A model that fails to load ends the attempt before
-        the stage starts: its record stays ``pending`` and the job's error names no stage."""
+        the stage starts: its record stays ``pending`` and the job's error names no stage.
+        With several routes a later one loads inside the stage; its failure ends the
+        attempt the same way (the error names no stage), not as a failure of the stage."""
         self.stop.check()
-        for route in planned.routes:
-            if route.load is not None:
-                route.load()
-                self.stop.check()
+        # One route: its model loads before the stage is timed. Several (recognisers of
+        # several languages): each loads when its turn comes (``drivers``).
+        if len(planned.routes) == 1 and planned.routes[0].load is not None:
+            planned.routes[0].load()
+            self.stop.check()
         record = self._records[index].but(status="running", progress=0.0, key=key)
         started_event = {"stage": str(planned.stage), **({"model": record.model} if record.model else {})}
         self._set(index, record, ("stage_started", started_event))
@@ -334,6 +339,8 @@ class Runner:
             output, tries, elapsed = self._tries(index, planned, state)
         except StageStopped:
             raise
+        except RouteLoadFailed as exc:
+            raise exc.error from exc.error.__cause__
         except Exception as exc:
             self._failed(index, planned, exc)
             return None, None
@@ -379,7 +386,7 @@ class Runner:
         self, index: int, planned: PlannedStage, exc: TransientStageError, attempt: int, carry: Carry
     ) -> None:
         if isinstance(exc, ResourceExhausted):
-            halve_batch(carry, planned.options)
+            halve_batch(carry, exc)
         delay = self.policy.delay(attempt, exc)
         code = "resource_exhausted" if isinstance(exc, ResourceExhausted) else "transient"
         data = {"stage": str(planned.stage), "try": attempt + 1, "delay_secs": round(delay, 3), "code": code}

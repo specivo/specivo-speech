@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -17,6 +17,7 @@ from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import keys as key_repo
 from specivo_speech.store.repos import tenants as tenant_repo
 from specivo_speech.store.tables import api_keys
+from tests import helpers
 from tests.conftest import Tenant, get_test_settings, make_tenant, store_key
 
 
@@ -118,7 +119,7 @@ async def test_revoked_key_stops_working_and_another_key_keeps_the_tenant(unauth
 
 
 async def test_expired_key_is_refused(unauth_client, north: Tenant) -> None:
-    key = _new_key(north, ["read"], expires_at=datetime.now(UTC) - timedelta(seconds=1))
+    key = _new_key(north, ["read"], expires_at=helpers.db_now() - timedelta(seconds=1))
     assert (await unauth_client.get("/v1/models", headers=_h(key))).status_code == 401
 
 

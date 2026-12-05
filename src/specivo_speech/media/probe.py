@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from specivo_speech.core import conversions
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media.formats import FILE_PROBE, FILE_STREAMS, looks_like_playlist
 from specivo_speech.media.policy import MediaPolicy
@@ -30,9 +31,7 @@ from specivo_speech.media.runner import INPUT, LIMIT_REASONS, Arg, Tool, ToolCal
 log = logging.getLogger("media.probe")
 
 _HEAD_BYTES = 512
-# Containers whose duration ffprobe estimates from a bit rate when the file has no
-# index or header that states it (raw AAC, MP3 without a Xing or VBRI header, ...).
-_ESTIMATED_DURATION = ("aac", "mp3", "mpegts", "amr")
+_ESTIMATED_DURATION = conversions.ESTIMATED_DURATION_CONTAINERS
 
 
 @dataclass(frozen=True)

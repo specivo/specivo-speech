@@ -1,28 +1,41 @@
-"""Files: media the service holds (uploads, their recognition audio; conversions and edits later).
+"""Files: media the service holds (uploads, their recognition audio, conversions, edits).
 
 A derived file (``derived_from_id``) is made from another file of the same tenant: the
 ``recognition`` audio of an upload is one (at most one live copy per file: the unique
-index ``uq_files_recognition_copy``). A copy expires with its source, and deleting a
-file deletes its derived copies that hold the same audio (``derived_copies``).
+index ``uq_files_recognition_copy``), and so are the outputs of conversions and edits. A
+copy expires with its source. Deleting a file deletes what holds the same audio with it
+(``cascade``: its recognition audio and its conversions, and theirs); an edit's output
+holds other audio and stays. A deleted file stays as a tombstone: id, role, size, probe
+and times; its name, client reference, metadata and checksum are cleared.
+
+Expiry (added in 0.2.0): an upload expires ``keep_after_use_secs`` after its last job
+ended (the expiry sweep moves ``expires_at`` on, ``extend_expiry``), or at a fixed time
+(``ttl_seconds``); a conversion's or an edit's output at a fixed time; a recognition copy
+has none (it goes with its upload). An upload or output stored without a period (kept
+until deleted) is marked ``keep_after_use_secs = KEPT`` (0), so ``retention backfill``
+tells it from a row stored before 0.2.0 (both have no ``expires_at``). The housekeeper
+finds what is due (``expired``) and deletes it through ``deletions``; a tombstone no job
+and no file refers to any more is removed after a while (``tombstones``,
+``delete_tombstones``).
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, insert, select, update
+from sqlalchemy import Connection, exists, insert, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import RowLock, all_rows, changed, identity, locked, one, one_or_none
 from specivo_speech.store.rows import BlobRef, FileRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
-from specivo_speech.store.tables import files
-from specivo_speech.store.types import utcnow
+from specivo_speech.store.tables import files, jobs
+from specivo_speech.store.types import utc_after, utcnow
 
 
 @dataclass(frozen=True)
@@ -36,6 +49,24 @@ class NewFile:
     filename: str | None = None
     client_ref: str | None = None
     metadata: dict[str, Any] | None = None
+    # Seconds until it expires (None: kept until deleted); ``after_use``: counted again
+    # from the end of each job that reads it.
+    keep_secs: int | None = None
+    after_use: bool = False
+
+
+def _expiry(keep_secs: int | None) -> Any:
+    return None if keep_secs is None else utc_after(keep_secs)
+
+
+# ``keep_after_use_secs`` of a file kept until deleted by its period (no ``expires_at``).
+KEPT = 0
+
+
+def _after_use(keep_secs: int | None, after_use: bool) -> int | None:
+    if keep_secs is None:
+        return KEPT
+    return keep_secs if after_use else None
 
 
 _COLUMNS = (
@@ -55,10 +86,13 @@ _COLUMNS = (
     files.c.updated_at,
     files.c.media,
     files.c.derived_from_id,
+    files.c.keep_after_use_secs,
 )
 
 # Roles of the copies that hold a file's own audio: deleted with it.
-SAME_AUDIO_ROLES = ("recognition",)
+SAME_AUDIO_ROLES = ("recognition", "converted")
+# What a job's source retention takes along: a client's own conversions stay.
+RECOGNITION_ONLY = ("recognition",)
 
 
 @dataclass(frozen=True)
@@ -72,8 +106,9 @@ class NewDerivedFile:
     size: int
     sha256: str
     media: dict[str, Any] | None = None
-    # A copy expires with its source.
-    expires_at: datetime | None = None
+    # Seconds until it expires (an output); None: kept until deleted, or (a recognition
+    # copy) deleted with its source.
+    keep_secs: int | None = None
 
 
 @tenant_scoped
@@ -92,6 +127,8 @@ def create(conn: Connection, tenant: TenantContext, new: NewFile) -> FileRow:
             filename=new.filename,
             client_ref=new.client_ref,
             metadata=new.metadata,
+            expires_at=_expiry(new.keep_secs),
+            keep_after_use_secs=_after_use(new.keep_secs, new.after_use),
         )
         .returning(*_COLUMNS)
     )
@@ -113,7 +150,9 @@ def create_derived(conn: Connection, tenant: TenantContext, new: NewDerivedFile)
             bytes=new.size,
             sha256=new.sha256,
             media=new.media,
-            expires_at=new.expires_at,
+            expires_at=_expiry(new.keep_secs),
+            # A recognition copy goes with its source: no period of its own to mark.
+            keep_after_use_secs=None if new.role == "recognition" else _after_use(new.keep_secs, False),
         )
         .returning(*_COLUMNS)
     )
@@ -149,29 +188,48 @@ def recognition_copy(conn: Connection, tenant: TenantContext, file_id: uuid.UUID
 
 
 @tenant_scoped
-def derived_copies(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, lock: RowLock = None) -> list[FileRow]:
-    """The file's copies that hold its own audio (``SAME_AUDIO_ROLES``) and are not
-    deleted yet: they go when the file goes. ``lock="update"`` waits for a job being
-    created from a copy (it holds the copy ``FOR SHARE``), so a check after it sees
-    that job."""
+def derived_copies(
+    conn: Connection,
+    tenant: TenantContext,
+    file_ids: Collection[uuid.UUID],
+    lock: RowLock = None,
+    roles: Sequence[str] = SAME_AUDIO_ROLES,
+) -> list[FileRow]:
+    """The copies of these files that hold their audio (of ``roles``) and are not
+    deleted yet. ``lock="update"`` waits for a job being created from a copy (it
+    holds the copy ``FOR SHARE``), so a check after it sees that job."""
+    if not file_ids:
+        return []
     stmt = select(*_COLUMNS).where(
         files.c.tenant_id == tenant.tenant_id,
-        files.c.derived_from_id == file_id,
-        files.c.role.in_(SAME_AUDIO_ROLES),
+        files.c.derived_from_id.in_(list(file_ids)),
+        files.c.role.in_(list(roles)),
         files.c.status != "deleted",
     )
     return all_rows(conn, locked(stmt.order_by(files.c.id), lock), FileRow)
 
 
 @tenant_scoped
-def delete_copies(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> list[str]:
-    """Mark the file's same-audio copies deleted (the file itself is going); the blob
-    keys to remove once the transaction is committed."""
-    keys: list[str] = []
-    for copy in derived_copies(conn, tenant, file_id):
-        if mark_deleted(conn, tenant, copy.id) and copy.blob_key:
-            keys.append(copy.blob_key)
-    return keys
+def cascade(
+    conn: Connection,
+    tenant: TenantContext,
+    file_ids: Collection[uuid.UUID],
+    roles: Sequence[str] = SAME_AUDIO_ROLES,
+) -> list[FileRow]:
+    """Every live file that holds the same audio as these and goes with them: their
+    copies of ``roles``, and the copies of those, level by level. Locked ``FOR UPDATE``
+    (they are about to be deleted)."""
+    found: list[FileRow] = []
+    seen = set(file_ids)
+    level = list(file_ids)
+    # Until a level is empty: ``seen`` ends it (``derived_from`` makes a tree), however
+    # deep a chain of conversions of conversions goes.
+    while level:
+        copies = [c for c in derived_copies(conn, tenant, level, "update", roles) if c.id not in seen]
+        found += copies
+        seen.update(c.id for c in copies)
+        level = [c.id for c in copies]
+    return found
 
 
 @tenant_scoped
@@ -225,11 +283,20 @@ def get_many(conn: Connection, tenant: TenantContext, file_ids: Collection[uuid.
 
 @tenant_scoped
 def mark_deleted(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> bool:
-    """The content is gone; the row stays as a tombstone while jobs refer to it."""
+    """The content is gone; the row stays as a tombstone while jobs refer to it, without
+    the file's name, client reference, metadata or checksum."""
     stmt = (
         update(files)
         .where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id, files.c.status != "deleted")
-        .values(status="deleted", deleted_at=utcnow(), updated_at=utcnow())
+        .values(
+            status="deleted",
+            deleted_at=utcnow(),
+            updated_at=utcnow(),
+            filename=None,
+            client_ref=None,
+            metadata=None,
+            sha256=None,
+        )
     )
     return changed(conn.execute(stmt))
 
@@ -282,3 +349,103 @@ def is_stored(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, blob_
         files.c.blob_key == blob_key,
     )
     return conn.execute(stmt).first() is not None
+
+
+# -- expiry (the housekeeper) --------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Due:
+    """A row of some tenant the housekeeper should look at."""
+
+    tenant_id: uuid.UUID
+    id: uuid.UUID
+
+
+@cross_tenant
+def expired(conn: Connection, limit: int, exclude: Collection[uuid.UUID] = ()) -> list[Due]:
+    """Live files of every tenant whose ``expires_at`` has passed, the oldest first
+    (``ix_files_expires_at``); ``exclude``: ids a run looked at already."""
+    stmt = (
+        select(files.c.tenant_id, files.c.id)
+        .where(files.c.status != "deleted", files.c.expires_at.is_not(None), files.c.expires_at <= utcnow())
+        .order_by(files.c.expires_at)
+        .limit(limit)
+    )
+    if exclude:
+        stmt = stmt.where(files.c.id.notin_(list(exclude)))
+    return all_rows(conn, stmt, Due)
+
+
+@tenant_scoped
+def last_use(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> datetime | None:
+    """When the last job that read the file ended (None: none ended)."""
+    stmt = select(jobs.c.finished_at).where(
+        jobs.c.tenant_id == tenant.tenant_id, jobs.c.input_file_id == file_id, jobs.c.finished_at.is_not(None)
+    )
+    return conn.execute(stmt.order_by(jobs.c.finished_at.desc()).limit(1)).scalar()
+
+
+@tenant_scoped
+def extend_expiry(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, until: datetime) -> bool:
+    """Move a live file's expiry on to ``until`` (never earlier)."""
+    stmt = (
+        update(files)
+        .where(
+            files.c.tenant_id == tenant.tenant_id,
+            files.c.id == file_id,
+            files.c.status != "deleted",
+            files.c.expires_at < until,
+        )
+        .values(expires_at=until, updated_at=utcnow())
+    )
+    return changed(conn.execute(stmt))
+
+
+@cross_tenant
+def tombstones(conn: Connection, older_than_secs: float, limit: int, exclude: Collection[uuid.UUID] = ()) -> list[Due]:
+    """Files of every tenant deleted more than ``older_than_secs`` ago that no job reads
+    and no file was made from, the oldest first (``ix_files_deleted_at``). Tombstones
+    still referred to are left out, so they never hold the head of the queue."""
+    child = files.alias("child")
+    read = exists().where(jobs.c.tenant_id == files.c.tenant_id, jobs.c.input_file_id == files.c.id)
+    made_from = exists().where(child.c.tenant_id == files.c.tenant_id, child.c.derived_from_id == files.c.id)
+    stmt = (
+        select(files.c.tenant_id, files.c.id)
+        .where(
+            files.c.status == "deleted",
+            files.c.deleted_at < utc_after(-older_than_secs),
+            ~read,
+            ~made_from,
+        )
+        .order_by(files.c.deleted_at)
+        .limit(limit)
+    )
+    if exclude:
+        stmt = stmt.where(files.c.id.notin_(list(exclude)))
+    return all_rows(conn, stmt, Due)
+
+
+@tenant_scoped
+def delete_tombstones(conn: Connection, tenant: TenantContext, file_ids: Collection[uuid.UUID]) -> list[uuid.UUID]:
+    """Delete the rows of these deleted files that no job reads and no file was made
+    from (those stay until their job or copy is gone); returns the ids deleted."""
+    if not file_ids:
+        return []
+    ids = list(file_ids)
+    read = select(jobs.c.input_file_id).where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.input_file_id.in_(ids))
+    made_from = select(files.c.derived_from_id).where(
+        files.c.tenant_id == tenant.tenant_id, files.c.derived_from_id.in_(ids)
+    )
+    referenced = set(conn.execute(read).scalars()) | set(conn.execute(made_from).scalars())
+    free = [i for i in ids if i not in referenced]
+    if not free:
+        return []
+    # A reference added meanwhile is refused by the foreign keys (RESTRICT); no job or
+    # copy is ever made from a deleted file.
+    stmt = (
+        sql_delete(files)
+        .where(files.c.tenant_id == tenant.tenant_id, files.c.id.in_(free), files.c.status == "deleted")
+        .returning(files.c.id)
+    )
+    return list(conn.execute(stmt).scalars())

@@ -27,7 +27,15 @@ class ModelLicence(ResponseModel):
 class ModelDevice(ResponseModel):
     device: str = open_string(("cuda", "cpu", "mps"), "Where it runs.")
     compute_types: list[str]
-    memory_mb: int = Field(description="Memory it needs there; an estimate unless `measured`.")
+    memory_mb: int = Field(
+        description="Memory the loaded model holds there (weights and runtime); an estimate unless `measured`."
+    )
+    decode_mb: int | None = Field(
+        default=None,
+        description="Working memory a running job needs on top of `memory_mb`, for a recording of up to "
+        "about 20 minutes (a Whisper model: a batch of 16 chunks); null when not stated. "
+        "An estimate unless `measured`.",
+    )
     rtf: float | None = Field(description="Processing time over audio time; an estimate unless `measured`.")
     measured: bool
 
@@ -73,12 +81,26 @@ class LanguageCoverage(ResponseModel):
     code: str
     recognizers: list[str] = Field(description="Recognisers that list the language.")
     aligners: list[str] = Field(description="Aligners for it (word timings for recognisers without their own).")
-    language_id: bool = Field(description="An installed recogniser detects the language (`language: auto`).")
+    language_id: bool = Field(
+        description="An installed recogniser detects the language (`language: auto`, `language_candidates`, "
+        "`code_switching: segments`)."
+    )
     punctuators: list[str]
+    word_unit: str | None = Field(
+        default=None,
+        description="What a timed word is for the language: the first aligner's unit (`word`, `character`), "
+        "or `word` with a recogniser that times words itself; null without word timings. Added in 0.2.0.",
+        json_schema_extra={"x-known-values": ["word", "character"]},
+    )
 
 
 class Features(ResponseModel):
     diarization: bool = Field(description="A speaker separation model is installed.")
+    language_detection: bool = Field(
+        default=False,
+        description="A recogniser that detects the language is installed (`language: auto`, `language_candidates`, "
+        "`code_switching: segments`). Added in 0.2.0.",
+    )
     word_timings: bool = Field(description="Some recogniser or aligner gives word timings.")
     url_fetch: bool
     remote_engines: bool

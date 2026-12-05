@@ -1,21 +1,27 @@
 """The transactional outbox: events written in the transaction of the change they report.
 
-Nothing consumes them yet; the webhook dispatcher (a later change) reads the
-undispatched ones and delivers them per endpoint.
+The webhook dispatcher (``webhooks.dispatch``) finds the undispatched ones across tenants
+(``pending``), then takes each in a transaction of its tenant (``take``, a row lock that
+skips a row another housekeeper holds), fans it out into deliveries and marks it
+dispatched in that same transaction.
 """
 
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, insert
+from sqlalchemy import Connection, delete, insert, select, update
 
-from specivo_speech.core.ids import new_id
+from specivo_speech.core.ids import new_id, time_bound
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import identity
-from specivo_speech.store.scope import tenant_scoped
+from specivo_speech.store.repos._rows import all_rows, changed, identity, one_or_none
+from specivo_speech.store.rows import OutboxEventRow
+from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import outbox_events
+from specivo_speech.store.types import utcnow
 
 
 @tenant_scoped
@@ -34,3 +40,62 @@ def add(
         )
     )
     return event_id
+
+
+@dataclass(frozen=True, slots=True)
+class PendingEvent:
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+
+
+@cross_tenant
+def pending(conn: Connection, limit: int = 100) -> list[PendingEvent]:
+    """Undispatched events of every tenant, oldest first (``ix_outbox_events_undispatched``)."""
+    stmt = (
+        select(outbox_events.c.id, outbox_events.c.tenant_id)
+        .where(outbox_events.c.dispatched_at.is_(None))
+        .order_by(outbox_events.c.id)
+        .limit(limit)
+    )
+    return all_rows(conn, stmt, PendingEvent)
+
+
+@tenant_scoped
+def take(conn: Connection, tenant: TenantContext, event_id: uuid.UUID) -> OutboxEventRow | None:
+    """The event, locked for this transaction, while it is undispatched; None when it was
+    dispatched meanwhile or another transaction holds it."""
+    stmt = (
+        select(outbox_events)
+        .where(
+            outbox_events.c.tenant_id == tenant.tenant_id,
+            outbox_events.c.id == event_id,
+            outbox_events.c.dispatched_at.is_(None),
+        )
+        .with_for_update(skip_locked=True)
+    )
+    return one_or_none(conn, stmt, OutboxEventRow)
+
+
+@tenant_scoped
+def mark_dispatched(conn: Connection, tenant: TenantContext, event_id: uuid.UUID) -> bool:
+    stmt = (
+        update(outbox_events)
+        .where(
+            outbox_events.c.tenant_id == tenant.tenant_id,
+            outbox_events.c.id == event_id,
+            outbox_events.c.dispatched_at.is_(None),
+        )
+        .values(dispatched_at=utcnow())
+    )
+    return changed(conn.execute(stmt))
+
+
+@cross_tenant
+def prune(conn: Connection, older_than: datetime, batch: int = 1000) -> int:
+    """Delete up to ``batch`` dispatched events of every tenant made before ``older_than``."""
+    old = (
+        select(outbox_events.c.id)
+        .where(outbox_events.c.id < time_bound(older_than, after=False), outbox_events.c.dispatched_at.is_not(None))
+        .limit(batch)
+    )
+    return conn.execute(delete(outbox_events).where(outbox_events.c.id.in_(old.scalar_subquery()))).rowcount

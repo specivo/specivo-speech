@@ -1,4 +1,4 @@
-"""Jobs: one resource for every kind of work (transcriptions now; conversions and edits later)."""
+"""Jobs: one resource for every kind of work (transcriptions, conversions, edits)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from specivo_speech.api.v1.schemas.common import (
     ResponseModel,
     open_string,
 )
+from specivo_speech.api.v1.schemas.conversions import ConversionSettings
+from specivo_speech.api.v1.schemas.edits import DeletionReceipt, EditRange, EditSettings, EditVerification
 from specivo_speech.api.v1.schemas.transcriptions import (
     RETENTION_SOURCE_TEXT,
     DiarizationMode,
@@ -51,6 +53,12 @@ JOB_ERROR_CODES = (
     "media_limit_exceeded",
     "media_check_failed",
     "media_failed",
+    "stream_not_found",
+    "clip_out_of_range",
+    "too_many_channels",
+    "range_out_of_bounds",
+    "range_too_short",
+    "beep_too_high",
     "handover_limit",
     "invalid_request",
     "model_not_installed",
@@ -81,10 +89,12 @@ EVENT_KINDS = (
     "stage_retry",
     "stage_finished",
     "stage_restored",
+    "converting",
+    "editing",
 )
 # Values of a job's `stage`: the media pool's `preparing`, then the adapter stages.
 PIPELINE_STAGES = ("vad", "language_id", "recognition", "alignment", "diarization", "punctuation")
-STAGES = ("preparing", *PIPELINE_STAGES)
+STAGES = ("preparing", "converting", "editing", *PIPELINE_STAGES)
 STAGE_STATUSES = ("pending", "running", "ok", "skipped", "failed")
 STAGE_REASONS = ("in_recognition", "not_requested", "not_needed", "unavailable", "failed")
 WARNING_CODES = (
@@ -94,6 +104,12 @@ WARNING_CODES = (
     "alignment_failed",
     "diarization_failed",
     "punctuation_failed",
+    "language_id_failed",
+    "language_uncertain",
+    "mixed_language_suspected",
+    "languages_merged",
+    "range_clamped",
+    "source_in_use",
 )
 
 
@@ -101,6 +117,11 @@ class ModelSettings(ResponseModel):
     recognition: str | None = Field(description="The model that runs (or ran) the recognition.")
     alignment: str | None = Field(default=None, description="The pinned aligner, when the request pinned one.")
     diarization: str | None = Field(default=None, description="The pinned diarizer, when the request pinned one.")
+    recognition_by_language: dict[str, str] | None = Field(
+        default=None,
+        description="With detection: the languages routed to a recogniser other than `recognition`, and theirs "
+        "(`recognition` takes every other language and detects the language). Added in 0.2.0.",
+    )
 
 
 class DiarizationSettings(ResponseModel):
@@ -115,6 +136,15 @@ class TranscriptionSettings(ResponseModel):
     """A transcription as it runs: every default filled in at submit."""
 
     language: str = Field(description="`auto` or the language code that runs.")
+    language_candidates: list[str] | None = Field(
+        default=None,
+        description="The candidates detection may answer with, when the request gave them. Added in 0.2.0.",
+    )
+    code_switching: str | None = open_string(
+        ("off", "segments"),
+        "`segments` when each chunk's language is detected and routed on its own; absent for `off`. Added in 0.2.0.",
+        default=None,
+    )
     tier: str | None = open_string(("fast", "balanced", "accurate"), "The requested tier.", default=None)
     models: ModelSettings = Field(description="The resolved model of each stage.")
     word_timings: WordTimings
@@ -122,15 +152,102 @@ class TranscriptionSettings(ResponseModel):
     retention: RetentionSettings
 
 
+class JobExpiry(ResponseModel):
+    """How long what the job makes is kept, fixed when it was submitted (the tenant's periods,
+    or the request's `retention.transcript_days`). Null: kept until deleted. Added in 0.2.0."""
+
+    transcript_days: int | None = Field(default=None, description="The transcript, from when it is stored.")
+    output_days: int | None = Field(
+        default=None, description="A conversion's or an edit's output files, from when they are made."
+    )
+    job_days: int | None = Field(default=None, description="This job's record, from when the job ends.")
+
+
 class JobRequest(ResponseModel):
-    """The job's request, one member per job type (the member of the job's `type` is set).
-    Conversions and edits add `conversion` and `edit` beside it."""
+    """The job's request, one member per job type (the member of the job's `type` is set)."""
 
     transcription: TranscriptionSettings | None = None
+    conversion: ConversionSettings | None = Field(default=None, description="Conversions. Added in 0.2.0.")
+    edit: EditSettings | None = Field(default=None, description="Edits. Added in 0.2.0.")
+    expiry: JobExpiry | None = Field(
+        default=None, description="Retention of what the job makes; absent on jobs submitted before 0.2.0."
+    )
+
+
+class JobOutput(ResponseModel):
+    """One output file of a conversion or an edit and what it holds. Added in 0.2.0."""
+
+    file_id: uuid.UUID
+    channel: int | None = Field(
+        default=None, description="With `channels: split`: the source channel it holds, from 0; else null."
+    )
+    container: str = open_string(("webm", "ogg", "m4a", "flac"), "The output's container.")
+    codec: str = open_string(("opus", "aac", "flac"), "The output's codec, as a probe names it.")
+    sample_rate: int
+    channels: int
+    bitrate_kbps: int | None = Field(default=None, description="The target bit rate of a lossy codec.")
+    duration_ms: int | None = Field(description="Decoded from the output itself when it was checked.")
+
+
+class TimeMapSpan(ResponseModel):
+    kind: str = open_string(
+        ("keep", "cut", "silence", "beep"),
+        "`keep`: the source's audio is in the output; `silence` (edits): digital silence of the same length; "
+        "`beep` (edits): a tone of the same length; `cut`: not in the output (`out_start_ms` = `out_end_ms`). "
+        "Treat an unknown kind like `keep` when its output length equals its source length, else like `cut`.",
+    )
+    src_start_ms: int
+    src_end_ms: int
+    out_start_ms: int
+    out_end_ms: int
+
+
+class TimeMap(ResponseModel):
+    """Where a moment of the source is in the output (`format: speech-time-map`, version 1; JSON
+    Schema `schemas/speech-time-map-1.json`). Spans follow the source in order without gaps: a time
+    `t` in a `keep`, `silence` or `beep` span maps to `out_start_ms + (t - src_start_ms)`, in a `cut`
+    span to `out_start_ms`. Added in 0.2.0."""
+
+    format: str = open_string(("speech-time-map",), "The time map's format.")
+    version: int
+    job_id: uuid.UUID
+    source_file_id: uuid.UUID | None
+    output_file_id: uuid.UUID | None = Field(
+        default=None, description="The output the map is for, when the job wrote one output."
+    )
+    source_duration_ms: int | None = Field(description="Null when the source's duration is not known.")
+    output_duration_ms: int
+    identity: bool = Field(description="True when no time moved: every source time maps to itself.")
+    spans: list[TimeMapSpan]
 
 
 class JobResult(ResponseModel):
     transcript_id: uuid.UUID | None = Field(default=None, description="Transcriptions: the transcript.")
+    output_file_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        description="Conversions: the output files (`role: converted`), one, or one per channel in channel order "
+        "with `channels: split`. Edits: the one output (`role: edited`). Added in 0.2.0.",
+    )
+    outputs: list[JobOutput] | None = Field(
+        default=None,
+        description="Conversions and edits: each output's format, in the order of `output_file_ids`. Added in 0.2.0.",
+    )
+    time_map: TimeMap | None = Field(
+        default=None, description="Conversions and edits: the source's timeline on the outputs'. Added in 0.2.0."
+    )
+    applied: list[EditRange] | None = Field(
+        default=None,
+        description="Edits: the ranges as they ran, sorted, after merging, clamping and padding. Added in 0.2.0.",
+    )
+    verification: EditVerification | None = Field(
+        default=None, description="Edits: what the check of the output measured. Added in 0.2.0."
+    )
+    source_deleted: bool | None = Field(
+        default=None, description="Edits: the input was deleted (`delete_source`). Added in 0.2.0."
+    )
+    deletion_receipt: DeletionReceipt | None = Field(
+        default=None, description="Edits with `delete_source`: what was deleted. Added in 0.2.0."
+    )
 
 
 class JobError(ResponseModel):
@@ -151,6 +268,12 @@ class JobWarning(ResponseModel):
     code: str = open_string(WARNING_CODES, "What was not as asked.")
     stage: str | None = None
     message: str
+    language: str | None = Field(default=None, description="The language it concerns. Added in 0.2.0.")
+    languages: list[str] | None = Field(
+        default=None,
+        description="The languages it concerns (`mixed_language_suspected`, `languages_merged`). Added in 0.2.0.",
+    )
+    segments: int | None = Field(default=None, description="How many segments it concerns. Added in 0.2.0.")
 
 
 class JobStage(ResponseModel):
@@ -177,12 +300,13 @@ class JobStage(ResponseModel):
 
 class JobResource(ResponseModel):
     id: uuid.UUID
-    type: str = open_string(JobType, "`transcription`; later `conversion`, `edit`.")
+    type: str = open_string(JobType, "`transcription`, `conversion` or `edit` (both added in 0.2.0).")
     status: JobStatus
     stage: str | None = open_string(
         STAGES,
-        "The stage running now: `preparing` in the media pool, then a pipeline stage. Null while the job is "
-        "queued, between two stages, and after it ended (see `stages` for what ran).",
+        "The stage running now: a transcription's `preparing` in the media pool, then a pipeline stage; a "
+        "conversion's `converting`, an edit's `editing` (both added in 0.2.0). Null while the job is queued, "
+        "between two stages, and after it ended (see `stages` for what ran).",
     )
     progress: float | None = Field(
         default=None, ge=0, le=1, description="Overall progress of the transcription stages, 0 to 1; null before."
@@ -197,9 +321,12 @@ class JobResource(ResponseModel):
     plan: dict[str, Any] | None = Field(
         default=None,
         description="Transcriptions: the model of each stage as the planner chose it at submit, with the reason "
-        "(`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable` or `not_requested`; `model`, or "
-        "`models` per language for the alignment; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, "
-        "`coverage`, `default`). The shape may grow inside `/v1`.",
+        "(`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable`, `not_requested` or `not_needed`; "
+        "`model`; `models`: for the alignment the aligner of every language, for the recognition only the "
+        "languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, "
+        "`tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: "
+        "the `language_id` stage, and `candidates` and `code_switching` when the request gave them. The shape "
+        "may grow inside `/v1`.",
     )
     input_file_id: uuid.UUID | None
     attempt: int = Field(description="Attempts spent so far (restarts and deploys spend none).")
@@ -214,6 +341,12 @@ class JobResource(ResponseModel):
     )
     started_at: datetime | None
     finished_at: datetime | None
+    expires_at: datetime | None = Field(
+        default=None,
+        description="When the job's record is deleted (`request.expiry.job_days` after `finished_at`; then 404). "
+        "Null while the job is open, and when it is kept until deleted. A record whose transcript is still kept "
+        "stays until the transcript goes. Added in 0.2.0.",
+    )
     result: JobResult | None = Field(description="Set when `succeeded`.")
     error: JobError | None = Field(description="Set when `failed`.")
     warnings: list[JobWarning]

@@ -7,7 +7,7 @@
   degraded transcript while a later attempt could still give the whole one. Only on the
   job's last attempt does a ``preferred`` stage end ``failed`` with a warning.
 - ``ResourceExhausted`` (a ``TransientStageError``): out of device memory. The runner
-  halves the batch size before the next try.
+  halves the batch in use (the one the error names) before the next try, down to 1.
 - ``PermanentStageError``: no attempt can succeed (an unsupported language, no speech
   at all). The job fails at once with ``code``, unless the stage is ``preferred``.
 - Anything else is an unexpected failure of the stage: not retried in place; the job's
@@ -48,7 +48,13 @@ class TransientStageError(Exception):
 
 
 class ResourceExhausted(TransientStageError):
-    """Out of device memory: retried with half the batch size."""
+    """Out of device memory: retried with half the batch size. ``batch_size``: the batch
+    that ran out (chunks decoded at once), None when the work was not batched; the
+    runner halves from it."""
+
+    def __init__(self, message: str, *, batch_size: int | None = None) -> None:
+        super().__init__(message)
+        self.batch_size = batch_size
 
 
 class PermanentStageError(PermanentFileError):

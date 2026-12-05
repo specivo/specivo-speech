@@ -5,11 +5,12 @@
 #   realtime     http://localhost:8038   (profile realtime: make dev-up PROFILES="--profile realtime")
 #   daemon       no port                 (profile daemon, CPU engines incl. WhisperX)
 #   media        no port                 (profile daemon, ffmpeg work: probe, prepare)
+#   housekeeper  no port                 (always: webhook delivery, retention and blob sweeps, purges)
 #
 # PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
 #
 # Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
-# daemon and the media worker (BLOB_STORE=local). For S3-compatible object storage instead (required once
+# daemon, the media worker and the housekeeper (BLOB_STORE=local). For S3-compatible object storage instead (required once
 # daemons run on several hosts), add to the environment of the API and the daemon and
 # drop the `blobs` mounts:
 #   BLOB_STORE: s3
@@ -61,7 +62,7 @@ services:
       - postgres_data:/var/lib/postgresql
     ports:
       - "127.0.0.1:${DEV_POSTGRES_PORT:-5454}:5432"
-    networks: [default, media_db]
+    networks: [default, media_db, daemon_db]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transcribe}"]
       interval: 5s
@@ -114,15 +115,20 @@ services:
     ports:
       - "127.0.0.1:${DEV_REALTIME_PORT:-8038}:8000"
     depends_on:
-      api: {condition: service_started}
+      api: {condition: service_healthy}   # schema migrated before keys are read
+    healthcheck:
+      # Ready: every pinned model (REALTIME_MODELS) loaded and warm, the database answering.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 60s   # loads the pinned models (models install gigaam-v4-ctc first)
 
   daemon:
     profiles: [daemon]
     build:
       context: ../..
       target: cpu
-      args:
-        CPU_ENGINE_EXTRA: daemon-cpu
     command: ["specivo-speech", "daemon"]
     # SIGTERM: the daemon hands its job back within WORKER_SHUTDOWN_GRACE_SECS (30 s by
     # default), plus WORKER_FINISH_GRACE_SECS (10 s) for a job storing its result; the
@@ -138,6 +144,10 @@ services:
     volumes:
       - blobs:/data/blobs
       - ${MODELS_HOST_DIR:-./models}:/models:ro
+    # An internal network with PostgreSQL only: the daemon makes no outbound calls
+    # (webhooks go out from the housekeeper). With S3, add a network that reaches the
+    # endpoint.
+    networks: [daemon_db]
     depends_on:
       postgres: {condition: service_healthy}
 
@@ -148,8 +158,6 @@ services:
     build:
       context: ../..
       target: cpu
-      args:
-        CPU_ENGINE_EXTRA: daemon-cpu
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
     environment:
@@ -157,6 +165,33 @@ services:
       HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models
+
+  housekeeper:
+    # Webhook delivery, the retention and blob sweeps, tenant purges (added in 0.2.0).
+    # Runs in every local stack (no profile): without it nothing expires and no webhook
+    # is sent. No model: the small `api` image is enough. The only service that reaches
+    # out (to webhook receivers): `default` is its way out. SIGTERM: attempts in flight
+    # finish (WEBHOOK_TIMEOUT_SECS), the sweeps stop between items.
+    build:
+      context: ../..
+      target: api
+    command: ["specivo-speech", "housekeeper"]
+    stop_grace_period: 30s
+    environment:
+      <<: *db-env
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    cpus: 0.5
+    mem_limit: 512m
+    memswap_limit: 512m
+    volumes:
+      - blobs:/data/blobs   # BLOB_STORE=local: it deletes expired content
+    depends_on:
+      api: {condition: service_healthy}   # schema migrated
 
   media:
     profiles: [daemon]
@@ -211,4 +246,6 @@ volumes:
 networks:
   default:
   media_db:
+    internal: true
+  daemon_db:
     internal: true

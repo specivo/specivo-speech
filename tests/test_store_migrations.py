@@ -21,6 +21,9 @@ from specivo_speech.store.engine import make_sync_engine
 from specivo_speech.store.tables import metadata
 from tests.conftest import database_settings, reset_schema
 
+# The newest revision.
+HEAD = "0004_retention"
+
 CATALOG = {
     "constraints": """
         SELECT cl.relname, con.conname, pg_get_constraintdef(con.oid)
@@ -109,8 +112,8 @@ def test_downgrade_to_base_and_back(store_engines: Engine) -> None:
         with guard.unguarded(), store_engines.connect() as conn:
             assert set(inspect(conn).get_table_names()) <= {"alembic_version"}
         assert migrate.current_revision(store_engines) is None
-        migrate.move_to("0001_baseline", store_engines)
-        assert migrate.current_revision(store_engines) == migrate.head_revision() == "0001_baseline"
+        migrate.move_to(HEAD, store_engines)
+        assert migrate.current_revision(store_engines) == migrate.head_revision() == HEAD
     finally:
         reset_schema(store_engines)
 
@@ -118,7 +121,7 @@ def test_downgrade_to_base_and_back(store_engines: Engine) -> None:
 def test_without_migrate_on_start_an_old_schema_refuses_to_start(store_engines: Engine) -> None:
     try:
         migrate.downgrade(store_engines, "base")
-        with pytest.raises(migrate.MigrationError, match="needs 0001_baseline"):
+        with pytest.raises(migrate.MigrationError, match=f"needs {HEAD}"):
             migrate.prepare_schema(False, store_engines)
         migrate.prepare_schema(True, store_engines)
         migrate.prepare_schema(False, store_engines)
@@ -165,7 +168,7 @@ def test_concurrent_migrations_wait_for_each_other(store_engines: Engine) -> Non
             holder.commit()
         results = [(p.returncode, err) for p in procs for _, err in [p.communicate(timeout=120)]]
         assert [rc for rc, _ in results] == [0, 0, 0], results
-        assert migrate.current_revision(store_engines) == "0001_baseline"
+        assert migrate.current_revision(store_engines) == HEAD
     finally:
         for p in procs:
             if p.poll() is None:
@@ -217,7 +220,195 @@ def test_the_migration_command(store_engines: Engine, capsys, monkeypatch) -> No
 
     monkeypatch.setattr(migrate, "_engine", lambda engine: (store_engines, False))
     assert main(["--status"]) == 0
-    assert "head:    0001_baseline" in capsys.readouterr().out
+    assert f"head:    {HEAD}" in capsys.readouterr().out
     assert main(["--to", "nope"]) == 1
     assert main([]) == 0
-    assert "Schema at 0001_baseline" in capsys.readouterr().out
+    assert f"Schema at {HEAD}" in capsys.readouterr().out
+
+
+def _tables(eng: Engine) -> set[str]:
+    with guard.unguarded(), eng.connect() as conn:
+        return set(inspect(conn).get_table_names())
+
+
+def test_the_webhooks_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0002 on a 0.1.0 database with rows: added without touching them; the downgrade drops
+    only the webhook tables, and the upgrade runs again."""
+    from specivo_speech.core.ids import new_id
+
+    try:
+        migrate.downgrade(store_engines, "0001_baseline")
+        assert migrate.current_revision(store_engines) == "0001_baseline"
+        assert not {"webhook_endpoints", "webhook_deliveries"} & _tables(store_engines)
+        tenant_id, event_id = new_id(), new_id()
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(
+                text("INSERT INTO tenants (id, name, created_at) VALUES (:id, 'north', now())"), {"id": tenant_id}
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO outbox_events (id, tenant_id, type, payload, created_at) "
+                    "VALUES (:id, :t, 'job.succeeded', '{}', now())"
+                ),
+                {"id": event_id, "t": tenant_id},
+            )
+        migrate.move_to(HEAD, store_engines)
+        assert {"webhook_endpoints", "webhook_deliveries"} <= _tables(store_engines)
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO webhook_endpoints (id, tenant_id, url, events, secret, created_at) "
+                    "VALUES (:id, :t, 'https://example.com/h', '[\"job.succeeded\"]', 'v1.k.s', now())"
+                ),
+                {"id": new_id(), "t": tenant_id},
+            )
+            pending = conn.execute(text("SELECT count(*) FROM outbox_events WHERE dispatched_at IS NULL")).scalar()
+        assert pending == 1  # an event of 0.1.0 is fanned out after the upgrade
+        migrate.downgrade(store_engines, "0001_baseline")
+        assert not {"webhook_endpoints", "webhook_deliveries"} & _tables(store_engines)
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM outbox_events")).scalar() == 1
+        migrate.move_to(HEAD, store_engines)
+        assert migrate.current_revision(store_engines) == HEAD
+    finally:
+        reset_schema(store_engines)
+
+
+def test_the_deletion_receipts_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0003 on a 0.2.0-pre database with files: added without touching them; a receipt
+    refers to its tenant; the downgrade drops only the receipts, and the upgrade runs again."""
+    from specivo_speech.core.ids import new_id
+
+    try:
+        migrate.downgrade(store_engines, "0002_webhooks")
+        assert "deletion_receipts" not in _tables(store_engines)
+        tenant_id = new_id()
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(
+                text("INSERT INTO tenants (id, name, created_at) VALUES (:id, 'north', now())"), {"id": tenant_id}
+            )
+            for status in ("ready", "deleted"):
+                conn.execute(
+                    text(
+                        "INSERT INTO files (id, tenant_id, status, role, blob_key, filename, client_ref, metadata, "
+                        "sha256, deleted_at, created_at, updated_at) VALUES (:id, :t, :s, 'source', 'k', 'call.wav', "
+                        "'ref-1', '{\"a\": 1}', :h, CASE WHEN :s = 'deleted' THEN now() END, now(), now())"
+                    ),
+                    {"id": new_id(), "t": tenant_id, "s": status, "h": "0" * 64},
+                )
+        migrate.move_to("0003_deletion_receipts", store_engines)
+        assert "deletion_receipts" in _tables(store_engines)
+        with guard.unguarded(), store_engines.connect() as conn:
+            found = conn.execute(
+                text("SELECT status, filename, client_ref, metadata, sha256 FROM files ORDER BY status")
+            ).all()
+        assert [tuple(r) for r in found] == [
+            ("deleted", None, None, None, None),
+            ("ready", "call.wav", "ref-1", {"a": 1}, "0" * 64),
+        ]
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO deletion_receipts (id, tenant_id, cause, file_ids, blobs, blobs_removed, created_at) "
+                    "VALUES (:id, :t, 'api', '[]', 2, 1, now())"
+                ),
+                {"id": new_id(), "t": tenant_id},
+            )
+        for bad in ("'purge', '[]', 0, 0", "'api', '[]', 1, 2", "'api', '[]', -1, 0"):
+            with pytest.raises(Exception), guard.unguarded(), store_engines.begin() as conn:  # noqa: B017, PT011
+                conn.execute(
+                    text(
+                        "INSERT INTO deletion_receipts (id, tenant_id, cause, file_ids, blobs, blobs_removed, "
+                        f"created_at) VALUES (:id, :t, {bad}, now())"
+                    ),
+                    {"id": new_id(), "t": tenant_id},
+                )
+        migrate.downgrade(store_engines, "0002_webhooks")
+        assert "deletion_receipts" not in _tables(store_engines)
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM tenants")).scalar() == 1
+        migrate.move_to(HEAD, store_engines)
+        assert migrate.current_revision(store_engines) == HEAD
+    finally:
+        reset_schema(store_engines)
+
+
+def test_the_retention_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0004 on a database of 0003 with a file, a finished job, a transcript and a receipt:
+    nothing is backfilled (null: kept until deleted), the receipt gets empty lists; the
+    downgrade drops what 0003 cannot hold (receipts of the new causes, transcript
+    tombstones) and keeps the rest; the upgrade runs again."""
+    from specivo_speech.core.ids import new_id
+
+    ids = {name: new_id() for name in ("tenant", "file", "job", "transcript", "gone", "receipt", "new_receipt")}
+    try:
+        migrate.downgrade(store_engines, "0003_deletion_receipts")
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text("INSERT INTO tenants (id, name, created_at) VALUES (:tenant, 'north', now())"), ids)
+            conn.execute(
+                text(
+                    "INSERT INTO files (id, tenant_id, status, role, blob_key, created_at, updated_at) "
+                    "VALUES (:file, :tenant, 'ready', 'source', 'k', now(), now())"
+                ),
+                ids,
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO jobs (id, tenant_id, type, status, pool, request, input_file_id, created_at, "
+                    "updated_at, started_at, finished_at) VALUES (:job, :tenant, 'transcription', 'succeeded', "
+                    "'inference', '{}', :file, now(), now(), now(), now())"
+                ),
+                ids,
+            )
+            for transcript in ("transcript", "gone"):
+                conn.execute(
+                    text(
+                        "INSERT INTO transcripts (id, tenant_id, job_id, blob_key, bytes, sha256, json_bytes, "
+                        "format_version, created_at) VALUES (:id, :tenant, :job, :key, 1, :h, 1, 1, now())"
+                    ),
+                    {**ids, "id": ids[transcript], "key": f"t-{transcript}", "h": "0" * 64},
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO deletion_receipts (id, tenant_id, cause, file_ids, created_at) "
+                    "VALUES (:receipt, :tenant, 'api', '[]', now())"
+                ),
+                ids,
+            )
+        migrate.move_to(HEAD, store_engines)
+        with guard.unguarded(), store_engines.begin() as conn:
+            file = conn.execute(text("SELECT expires_at, keep_after_use_secs FROM files")).one()
+            job = conn.execute(text("SELECT expires_at, retain_secs FROM jobs")).one()
+            transcript = conn.execute(
+                text("SELECT expires_at, deleted_at FROM transcripts WHERE id = :transcript"), ids
+            ).one()
+            receipt = conn.execute(text("SELECT transcript_ids, job_ids, counts FROM deletion_receipts")).one()
+            assert tuple(file) == (None, None) and tuple(job) == (None, None) and tuple(transcript) == (None, None)
+            assert tuple(receipt) == ([], [], None)
+            conn.execute(text("UPDATE transcripts SET deleted_at = now(), deleted_by = 'expiry' WHERE id = :gone"), ids)
+            conn.execute(
+                text(
+                    "INSERT INTO deletion_receipts (id, tenant_id, cause, file_ids, transcript_ids, created_at) "
+                    "VALUES (:new_receipt, :tenant, 'expiry', '[]', '[]', now())"
+                ),
+                ids,
+            )
+        for bad in ("deleted_by = 'expiry'", "deleted_at = now()", "deleted_at = now(), deleted_by = 'other'"):
+            with pytest.raises(Exception), guard.unguarded(), store_engines.begin() as conn:  # noqa: B017, PT011
+                conn.execute(text(f"UPDATE transcripts SET {bad} WHERE id = :transcript"), ids)
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text("UPDATE tenants SET status = 'deleting' WHERE id = :tenant"), ids)
+        with pytest.raises(RuntimeError, match="being purged"):  # the older code has no purge
+            migrate.downgrade(store_engines, "0003_deletion_receipts")
+        assert migrate.current_revision(store_engines) == HEAD
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text("UPDATE tenants SET status = 'active' WHERE id = :tenant"), ids)
+        migrate.downgrade(store_engines, "0003_deletion_receipts")
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert [r[0] for r in conn.execute(text("SELECT id FROM transcripts"))] == [ids["transcript"]]
+            assert [r[0] for r in conn.execute(text("SELECT id FROM deletion_receipts"))] == [ids["receipt"]]
+            assert conn.execute(text("SELECT count(*) FROM jobs")).scalar() == 1
+        migrate.move_to(HEAD, store_engines)
+        assert migrate.current_revision(store_engines) == HEAD
+    finally:
+        reset_schema(store_engines)

@@ -290,7 +290,7 @@ def test_lease_recovery_runs_while_a_sweep_is_stuck(north: Tenant, blob_store: B
 
     slow = _SlowStore(blob_store)
     loop = SweepLoop(_sweeper(slow), every_secs=3600).start()  # ty: ignore[invalid-argument-type]
-    keeper = recovery.Housekeeper(QueueConfig(sweep_secs=0.05)).start()
+    keeper = recovery.LeaseRecovery(QueueConfig(sweep_secs=0.05)).start()
     try:
         assert slow.entered.wait(5)
         before = keeper.sweeps
@@ -328,12 +328,12 @@ def test_stop_ends_the_thread_before_its_first_run(blob_store: BlobStore) -> Non
     assert loop.runs == 0
 
 
-def test_the_daemon_builds_the_sweep_unless_it_is_off(tmp_path) -> None:
+def test_the_housekeeper_builds_the_sweep_unless_it_is_off(tmp_path) -> None:
     from specivo_speech.blob.local import LocalBlobStore
-    from specivo_speech.core.settings import DaemonSettings
-    from specivo_speech.workers.daemon_main import _blob_sweep
+    from specivo_speech.core.settings import HousekeeperSettings
+    from specivo_speech.housekeeper.main import _blob_sweep
 
     store = LocalBlobStore(tmp_path)
-    loop = _blob_sweep(DaemonSettings(BLOB_SWEEP_SECS=600, BLOB_SWEEP_MAX_SECS=30), store)
+    loop = _blob_sweep(HousekeeperSettings(BLOB_SWEEP_SECS=600, BLOB_SWEEP_MAX_SECS=30), store)
     assert (loop.every_secs, loop.first_after_secs, loop.sweeper.max_secs) == (600, 60, 30)
-    assert _blob_sweep(DaemonSettings(BLOB_SWEEP_SECS=0), store) is None
+    assert _blob_sweep(HousekeeperSettings(BLOB_SWEEP_SECS=0), store) is None

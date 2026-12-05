@@ -101,7 +101,7 @@ def test_a_signal_while_waiting_for_the_database_stops_the_start(monkeypatch: py
         def __getattr__(self, name: str) -> object:
             raise AssertionError(f"must not touch the models: {name}")
 
-    monkeypatch.setattr(daemon_main, "_model_host", lambda settings: NoModels())
+    monkeypatch.setattr(daemon_main, "_model_pool", lambda settings: NoModels())
     monkeypatch.setenv("ENVIRONMENT", "development")
     started = time.monotonic()
     try:

@@ -1,0 +1,330 @@
+"""Outbound requests: which addresses the service may call, and one checked POST.
+
+Rules (the security design, section "Outbound requests"):
+
+- ``https`` only. ``http`` only with ``WEBHOOK_ALLOW_HTTP_LOOPBACK`` and only when every
+  address of the host is loopback (a receiver on the same machine).
+- The host is resolved once and **every** address is checked; the connection is made to
+  a checked address, never by a second lookup, so a name that resolves differently a
+  moment later (DNS rebinding) cannot redirect it.
+- Refused unless ``EGRESS_ALLOW_CIDRS`` lists them: loopback, private ranges, link-local,
+  carrier-grade NAT, multicast, reserved and unspecified addresses, and the same hidden
+  in IPv6 (IPv4-mapped, IPv4-compatible, 6to4, Teredo, NAT64). Cloud metadata addresses
+  are refused even when listed.
+- No user name or password in the URL; no redirects followed (a 3xx is a failed attempt);
+  no proxy; no cookies; nothing decompressed.
+- Bounded: one deadline for the whole attempt (connect, TLS, send, the status line and
+  headers, at most ``MAX_RESPONSE_BYTES`` of the answer). A watchdog shuts the socket at
+  the deadline, so a receiver that answers one byte at a time cannot hold the thread.
+"""
+
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import re
+import socket
+import ssl
+import threading
+import time
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
+
+type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+type IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+type Resolver = Callable[[str, int, float], list[IPAddress]]
+
+# Answers are read only this far (the delivery log keeps 200 characters).
+MAX_RESPONSE_BYTES = 4096
+EXCERPT_CHARS = 200
+MAX_URL_CHARS = 2048
+# Metadata services of cloud platforms: never called, whatever EGRESS_ALLOW_CIDRS says.
+ALWAYS_REFUSED: tuple[IPNetwork, ...] = tuple(
+    ipaddress.ip_network(n)
+    for n in ("169.254.169.254/32", "169.254.170.2/32", "169.254.170.23/32", "100.100.100.200/32", "fd00:ec2::254/128")
+)
+_NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+_CONTROL = re.compile(r"[\x00-\x20\x7f]")
+
+
+class EgressRefused(Exception):
+    """The URL may not be called. ``code``: ``invalid_url``, ``scheme_not_allowed``,
+    ``address_not_allowed`` or ``unresolvable``. The message never repeats the URL."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class SendFailed(Exception):
+    """The attempt got no HTTP answer. ``code``: ``timeout``, ``connection_failed`` or
+    ``tls_failed``."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class EgressPolicy:
+    allow: tuple[IPNetwork, ...] = ()
+    http_loopback: bool = False
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> EgressPolicy:
+        return cls(
+            allow=tuple(ipaddress.ip_network(c) for c in settings.egress_allow_cidrs),
+            http_loopback=bool(settings.webhook_allow_http_loopback),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    scheme: str
+    host: str  # lower case, IDNA-encoded; an IPv6 literal without brackets
+    port: int
+    path: str  # path and query, never empty
+
+    @property
+    def host_header(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        default = 443 if self.scheme == "https" else 80
+        return host if self.port == default else f"{host}:{self.port}"
+
+
+# -- addresses ----------------------------------------------------------------------
+
+
+def _embedded_v4(addr: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
+    """IPv4 addresses an IPv6 address carries (and a router may reach)."""
+    found = [a for a in (addr.ipv4_mapped, addr.sixtofour) if a is not None]
+    if addr.teredo is not None:
+        found.append(addr.teredo[1])
+    in_siit = int(addr) >> 32 == 0xFFFF0000  # ::ffff:0:a.b.c.d, IPv4-translated (SIIT)
+    if in_siit or any(addr in net for net in _NAT64) or (1 < int(addr) < 2**32):  # NAT64, IPv4-compatible
+        found.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    return found
+
+
+def _public(addr: IPAddress) -> bool:
+    return addr.is_global and not addr.is_multicast
+
+
+def address_allowed(addr: IPAddress, policy: EgressPolicy) -> bool:
+    """The address (or the IPv4 address an IPv6 form carries) must be public or in an
+    allowed network; a metadata address never is."""
+    embedded = _embedded_v4(addr) if isinstance(addr, ipaddress.IPv6Address) else []
+    if any(form in net for form in (addr, *embedded) for net in ALWAYS_REFUSED if form.version == net.version):
+        return False
+    # An IPv6 form that carries an IPv4 address reaches that address: judge it by it.
+    forms = embedded or [addr]
+    return all(_public(form) or any(form in net for net in policy.allow) for form in forms)
+
+
+# -- URLs ---------------------------------------------------------------------------
+
+
+def _host(raw: str | None) -> str:
+    if not raw:
+        raise EgressRefused("invalid_url", "The URL has no host.")
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        pass
+    try:
+        host = raw.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise EgressRefused("invalid_url", "The URL's host is not a valid name.") from exc
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.?", host):
+        raise EgressRefused("invalid_url", "The URL's host is not a valid name.")
+    return host
+
+
+def parse_url(url: str) -> Target:
+    """Syntax only: scheme, host, port, no credentials, no fragment, no control characters."""
+    if not url or len(url) > MAX_URL_CHARS or _CONTROL.search(url):
+        raise EgressRefused("invalid_url", "The URL is empty, too long or contains spaces or control characters.")
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+    except ValueError as exc:  # an unclosed "[", a netloc that changes under NFKC
+        raise EgressRefused("invalid_url", "The URL cannot be parsed.") from exc
+    scheme = parts.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise EgressRefused("scheme_not_allowed", "Only https URLs are allowed.")
+    if parts.username is not None or parts.password is not None:
+        raise EgressRefused("invalid_url", "The URL may not contain a user name or password.")
+    if parts.fragment:
+        raise EgressRefused("invalid_url", "The URL may not contain a fragment.")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise EgressRefused("invalid_url", "The URL's port is not valid.") from exc
+    if port == 0:
+        raise EgressRefused("invalid_url", "The URL's port is not valid.")
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    if not path.isascii():
+        raise EgressRefused("invalid_url", "The URL's path and query must be ASCII (percent-encode other characters).")
+    return Target(scheme=scheme, host=_host(hostname), port=port or (443 if scheme == "https" else 80), path=path)
+
+
+# -- resolution ---------------------------------------------------------------------
+
+# Lookups that hang keep their thread past the caller's timeout; enough threads that a few
+# slow names (one tenant's) do not hold everyone's lookups in the queue.
+_resolver_pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="egress-dns")
+
+
+def _getaddrinfo(host: str, port: int) -> list[IPAddress]:
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    # The scope id of a link-local IPv6 address ("fe80::1%eth0") is dropped: it is refused anyway.
+    return list(dict.fromkeys(ipaddress.ip_address(str(info[4][0]).split("%")[0]) for info in infos))
+
+
+def resolve(host: str, port: int, timeout: float) -> list[IPAddress]:
+    """The addresses of ``host`` (a literal: itself), within ``timeout`` seconds."""
+    try:
+        return [ipaddress.ip_address(host)]
+    except ValueError:
+        pass
+    future = _resolver_pool.submit(_getaddrinfo, host, port)
+    try:
+        return future.result(timeout=timeout)
+    except (FutureTimeout, OSError, UnicodeError) as exc:
+        raise EgressRefused("unresolvable", "The URL's host cannot be resolved.") from exc
+
+
+def check(
+    target: Target, policy: EgressPolicy, resolver: Resolver | None = None, timeout: float = 5.0
+) -> list[IPAddress]:
+    """Resolve once (``resolver``, by default ``resolve``) and check every address; returns
+    the addresses to connect to."""
+    addresses = (resolver or resolve)(target.host, target.port, timeout)
+    if not addresses:
+        raise EgressRefused("unresolvable", "The URL's host cannot be resolved.")
+    if not all(address_allowed(a, policy) for a in addresses):
+        raise EgressRefused("address_not_allowed", "The URL points to an address this deployment does not call.")
+    if target.scheme == "http" and not (policy.http_loopback and all(a.is_loopback for a in addresses)):
+        raise EgressRefused("scheme_not_allowed", "Only https URLs are allowed.")
+    return addresses
+
+
+def check_url(url: str, policy: EgressPolicy, resolver: Resolver | None = None) -> Target:
+    """The registration check: syntax, scheme, and every address of the host."""
+    target = parse_url(url)
+    check(target, policy, resolver)
+    return target
+
+
+# -- one request --------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Answer:
+    status: int
+    excerpt: str  # the first characters of the answer's body, printable only
+
+
+class _Deadline:
+    """The attempt's one deadline: each step's socket timeout is what is left, and a
+    watchdog shuts the socket when it passes."""
+
+    def __init__(self, seconds: float) -> None:
+        self._end = time.monotonic() + seconds
+        self._sock: socket.socket | None = None
+        self._lock = threading.Lock()
+        self.expired = False
+        self._timer = threading.Timer(seconds, self._fire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def left(self) -> float:
+        left = self._end - time.monotonic()
+        if left <= 0:
+            raise SendFailed("timeout", "The receiver did not answer in time.")
+        return left
+
+    def watch(self, sock: socket.socket) -> socket.socket:
+        with self._lock:
+            self._sock = sock
+        sock.settimeout(self.left())
+        return sock
+
+    def _fire(self) -> None:
+        with self._lock:
+            self.expired = True
+            if self._sock is not None:
+                try:
+                    self._sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def cancel(self) -> None:
+        self._timer.cancel()
+
+
+def _connect(addresses: Sequence[IPAddress], port: int, deadline: _Deadline) -> socket.socket:
+    last: OSError | None = None
+    for address in addresses:
+        try:
+            return socket.create_connection((str(address), port), timeout=deadline.left())
+        except OSError as exc:
+            last = exc
+    raise SendFailed("connection_failed", "Could not connect to the receiver.") from last
+
+
+def excerpt(data: bytes) -> str:
+    text = data.decode("utf-8", errors="replace")
+    return "".join(c if c.isprintable() else " " for c in text)[:EXCERPT_CHARS]
+
+
+def _exchange(sock: socket.socket, target: Target, body: bytes, headers: dict[str, str], deadline: _Deadline) -> Answer:
+    if target.scheme == "https":
+        context = ssl.create_default_context()
+        sock = deadline.watch(context.wrap_socket(sock, server_hostname=target.host))
+    conn = http.client.HTTPConnection(target.host, target.port)
+    conn.sock = sock  # already connected to a checked address: never a second lookup
+    try:
+        conn.request("POST", target.path, body=body, headers={"Host": target.host_header, **headers})
+        sock.settimeout(deadline.left())
+        response = conn.getresponse()
+        sock.settimeout(deadline.left())
+        return Answer(response.status, excerpt(response.read(MAX_RESPONSE_BYTES)))
+    finally:
+        conn.close()
+
+
+def post(
+    url: str,
+    body: bytes,
+    headers: dict[str, str],
+    *,
+    policy: EgressPolicy,
+    timeout: float,
+) -> Answer:
+    """One checked POST. Raises ``EgressRefused`` (the URL may not be called) or
+    ``SendFailed`` (no HTTP answer); any HTTP status is an ``Answer``."""
+    target = parse_url(url)
+    deadline = _Deadline(timeout)
+    sock: socket.socket | None = None
+    try:
+        addresses = check(target, policy, timeout=deadline.left())
+        sock = deadline.watch(_connect(addresses, target.port, deadline))
+        return _exchange(sock, target, body, headers, deadline)
+    except (SendFailed, EgressRefused):
+        raise
+    except ssl.SSLError as exc:
+        raise SendFailed("timeout" if deadline.expired else "tls_failed", "The TLS handshake failed.") from exc
+    except TimeoutError as exc:
+        raise SendFailed("timeout", "The receiver did not answer in time.") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        code = "timeout" if deadline.expired else "connection_failed"
+        raise SendFailed(code, "The connection to the receiver failed.") from exc
+    finally:
+        deadline.cancel()
+        if sock is not None:
+            sock.close()

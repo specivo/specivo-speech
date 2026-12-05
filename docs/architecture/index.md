@@ -1,0 +1,130 @@
+# Architecture overview
+
+Specivo Speech is one Python package (`specivo_speech`) with one command, `specivo-speech`.
+Every process is the same code started with a different subcommand, and the container images
+differ only in which libraries they carry. This page shows the processes and how they talk to
+each other. The pages that follow go into a job's life, the queue, the stage pipeline, model
+routing and the deployment profiles.
+
+## Processes
+
+| Command | Process | Talks to | Carries |
+|---|---|---|---|
+| `specivo-speech api` | The HTTP API (`/v1`) | PostgreSQL, blob store | Runs no model, ffmpeg or ffprobe |
+| `specivo-speech daemon` | Batch worker: claims jobs of its pools (`WORKER_POOLS`) | PostgreSQL, blob store, models directory (read only) | ffmpeg for the `media` pool (a transcription's prepare stage, conversion and edit jobs), the engines for the `inference` pool |
+| `specivo-speech realtime` | Synchronous recognition of short audio (`POST /v1/recognize`) with several pinned models | PostgreSQL (key lookup and usage records), models directory (read only) | One engine, ffmpeg for decoding through pipes |
+| `specivo-speech migrate` | Applies the database schema (Alembic) | PostgreSQL | |
+| `specivo-speech tenants`, `keys` | Operator commands for tenants and API keys | PostgreSQL | |
+| `specivo-speech models` | Lists, installs and verifies models | Models directory (the only writer), the model hub | |
+
+A daemon runs both pools by default (`WORKER_POOLS=inference,media`), so one daemon takes a
+job from upload to transcript. The deployment profiles split them: a daemon with
+`WORKER_POOLS=media` only runs ffmpeg and loads no model, and a daemon with
+`WORKER_POOLS=inference` only runs models and never starts ffmpeg.
+
+```mermaid
+flowchart LR
+  C["Client"] -->|"HTTPS, Bearer key"| A["api<br/>/v1"]
+  C -->|"short audio"| R["realtime<br/>/v1/recognize"]
+  subgraph Workers["Batch daemons"]
+    M["daemon<br/>pool media<br/>(ffmpeg in a sandbox)"]
+    I["daemon<br/>pool inference<br/>(models)"]
+  end
+  A --> D[("PostgreSQL<br/>rows, queue, NOTIFY")]
+  A --> B[("Blob store<br/>local directory or S3")]
+  M --> D
+  M --> B
+  I --> D
+  I --> B
+  I --> MD[("Models directory<br/>read only")]
+  R --> D
+  R --> MD
+  OP["specivo-speech models install"] -->|"the only writer"| MD
+```
+
+## How the processes talk
+
+Nothing calls a worker. The processes share two stores, and every hand-over between them is a
+row in PostgreSQL:
+
+- **PostgreSQL is the only coordination point.** A job is a row of the `jobs` table. Workers
+  claim rows with `FOR UPDATE SKIP LOCKED`, hold them with a lease that a heartbeat extends, and
+  write every result conditionally on still holding the claim. Whatever makes a job claimable
+  sends `NOTIFY speech_jobs_<pool>` in the same transaction; daemons `LISTEN` on a dedicated
+  connection and also poll every `QUEUE_POLL_SECS` (5 s), so a lost notification only delays a
+  job. Behind a transaction pooler, `QUEUE_LISTEN=false` turns listening off and the daemons
+  poll. See [The queue](queue.md).
+- **The blob store holds the bytes.** Uploads, the prepared recognition audio, stage
+  checkpoints and transcripts are blobs under `t/<tenant_id>/...`; the keys contain only ids,
+  never a client's file name. A blob is stored before its row is committed, and the row is the
+  truth: a sweep in the housekeeper removes blobs that have had no row for `BLOB_ORPHAN_GRACE_SECS`
+  (24 hours). The store is a local directory (`BLOB_STORE=local`) or S3-compatible object
+  storage (`BLOB_STORE=s3`); both pass the same contract tests.
+- **Workers register in the `workers` table.** Each daemon writes its pools, its state, the
+  models it has installed and can load, and the models it has loaded. The API reads this to
+  decide at submit which model runs each stage, and to answer `GET /v1/capabilities` and
+  `GET /v1/admin/status`. See [Model routing](model-routing.md).
+- **The models directory holds the weights.** Only `specivo-speech models install` writes it.
+  Workers mount it read only and load nothing that is not installed and verified.
+
+| Table | What it carries between processes |
+|---|---|
+| `jobs` | The queue: status, pool, plan, stage records, lease, attempts, hand-backs, lease losses, cancel flag, result or error |
+| `job_events` | A job's history (`created`, `claimed`, `prepared`, `handed_over`, `stage_finished`, `handed_back`, `lease_lost`, ...), shown by `GET /v1/jobs/{id}/events` |
+| `files` | Uploads, the prepared recognition copies derived from them and the outputs of conversion and edit jobs (added in 0.2.0), with the probe result; deleted files stay as tombstones without name, client reference, metadata or checksum |
+| `deletion_receipts` | Added in 0.2.0. One row per deletion of files: cause, key, job, the file ids, blobs to remove and removed |
+| `transcripts` | One row per transcript; the document itself is a zstd-compressed blob |
+| `workers` | Live workers, their pools, state and models |
+| `idempotency_keys` | Responses of creates, replayed for 24 hours |
+| `outbox_events` | `job.succeeded`, `job.failed` and `job.cancelled`, written in the transaction that ends the job; the housekeeper's webhook dispatcher fans each one out (added in 0.2.0) |
+| `webhook_endpoints`, `webhook_deliveries` | Added in 0.2.0. Each tenant's receivers (URL, events, sealed secret, health) and one row per event and endpoint: status, attempts, next attempt, lease, last answer. See [The queue](queue.md#webhook-delivery) |
+| `tenants`, `api_keys` | Who may call, with which scopes |
+
+## Rules that hold everywhere
+
+- **The API never runs a model, ffmpeg or ffprobe.** An import check in the test suite keeps
+  engine code out of the API package. Probing a file is the first step of its job, in a media
+  worker, so a slow model or a hostile file cannot stall the API.
+- **No transaction stays open across slow work.** A model load, an ffmpeg run or a recognition
+  happens between short transactions; the heartbeat runs on its own connection.
+- **The realtime worker never touches the job queue** and writes no audio or text anywhere: the
+  request body is decoded in memory, recognised and dropped. It is a separate process so a short
+  request never waits behind a long file or a model swap. Since 0.2.0 it serves `/v1/recognize`
+  with the API's key check and error body, loads its pinned models (`REALTIME_MODELS`) through
+  the same model pool and stage adapters as the inference daemon (as warm models: never
+  unloaded), gives each model its own gate, and writes one usage record per answered call.
+- **Every tenant's data is filtered by tenant.** Repository functions take a tenant context and
+  a statement guard checks every query in the tests. See
+  [Tenants, keys and scopes](../security/tenants-and-keys.md).
+- **Every setting is read in one place** (`core/settings.py`), from the environment or `.env`.
+  Secrets are never printed by a settings `repr()`.
+
+## Code layout
+
+| Package | Responsibility |
+|---|---|
+| `api/` | FastAPI app, `/v1` routers, request and response schemas, services |
+| `core/` | Settings, key helpers, ids (UUID v7), tenant context, errors |
+| `store/` | Tables, engines, repositories, the tenant guard, Alembic migrations |
+| `blob/` | The blob store: key layout, local directory, S3, orphan sweep, scratch copies |
+| `queue/` | Claims, leases, heartbeats, hand-back, lease recovery, failures and backoff, wake-ups |
+| `media/` | The one path that starts ffmpeg and ffprobe, its policy and sandbox; probe, prepare, conversions with their output checks, edits on raw PCM with their measurements (added in 0.2.0) |
+| `stages/` | Stage protocols, their types and errors, the checkpoint codec |
+| `pipeline/` | The stage runner, the planner, the chunk planner, assembly into one timeline |
+| `engines/` | One adapter per module: voice activity, Whisper and GigaAM recognition, alignment, diarization |
+| `registry/` | The model catalogue, what is installed, `models install` and `verify` |
+| `transcript/` | Transcript format version 1, its storage and the VTT, SRT and text exports |
+| `housekeeper/` | Added in 0.2.0. The housekeeper process: retention sweep, tenant purges, the blob sweep and webhook delivery loops |
+| `workers/` | The batch daemon and the job steps: prepare, conversion and edit jobs in the media pool, transcription in the inference pool |
+| `realtime/` | The realtime recognize worker |
+| `cli/` | The `specivo-speech` command |
+
+The import rules between these packages are checked by import-linter on every `make lint`:
+for example `engines` import only `core`, `registry` and `stages`, `api` never imports an
+engine, and only `blob` imports the S3 client.
+
+## What's next
+
+- [A job's life](job-lifecycle.md): one transcription from upload to transcript.
+- [The queue](queue.md): states, leases and hand-back.
+- [Security model](../security/index.md): what each boundary protects.

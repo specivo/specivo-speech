@@ -65,11 +65,23 @@ class TestCreateFromAFile:
             "transcription": {
                 "language": "auto",
                 "tier": "balanced",
-                "models": {"recognition": "whisper-large-v3", "alignment": None, "diarization": None},
+                "language_candidates": None,
+                "code_switching": None,
+                "models": {
+                    "recognition": "whisper-large-v3",
+                    "alignment": None,
+                    "diarization": None,
+                    # detected: each language that has a recogniser of its own goes to it
+                    "recognition_by_language": {"ru": "gigaam-v4-ctc", "th": "whisper-th-large-v3-combined"},
+                },
                 "word_timings": "preferred",
                 "diarization": {"mode": "preferred"},
                 "retention": {"source": "keep"},
-            }
+            },
+            "conversion": None,  # the member of another job type (added in 0.2.0)
+            "edit": None,
+            # The periods fixed at submit (added in 0.2.0): the deployment's defaults.
+            "expiry": {"job_days": 90, "output_days": 7, "transcript_days": 30},
         }
 
     async def test_the_tenants_default_language_applies(self, client: AsyncClient) -> None:
@@ -99,9 +111,9 @@ class TestCreateFromAFile:
 class TestCreateRefused:
     async def test_unknown_fields_name_their_path(self, client: AsyncClient) -> None:
         file = await upload(client)
-        resp = await transcribe(client, file["id"], retention={"source": "keep", "transcript_days": 3}, speed=2)
+        resp = await transcribe(client, file["id"], retention={"source": "keep", "audio_days": 3}, speed=2)
         assert sorted(field_codes(resp)) == [
-            ("body", "retention.transcript_days", "unknown_field"),
+            ("body", "retention.audio_days", "unknown_field"),
             ("body", "speed", "unknown_field"),
         ]
 
@@ -495,7 +507,8 @@ class TestTranscript:
         job = await create_job(client)
         transcript_id = _succeed(test_settings)
         done = await _get(client, job["id"])
-        assert (done["status"], done["result"]) == ("succeeded", {"transcript_id": str(transcript_id)})
+        assert (done["status"], done["result"]["transcript_id"]) == ("succeeded", str(transcript_id))
+        assert done["result"]["output_file_ids"] is None  # a conversion's (added in 0.2.0)
         by_job = await client.get(f"/v1/jobs/{job['id']}/transcript", headers=auth_headers())
         by_id = await client.get(f"/v1/transcripts/{transcript_id}", headers=auth_headers())
         assert by_job.status_code == by_id.status_code == 200

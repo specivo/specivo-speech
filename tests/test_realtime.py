@@ -1,7 +1,7 @@
-"""Realtime recognize worker: contract, errors, backpressure and statelessness.
+"""Realtime recognize worker on ``/v1/recognize``: contract, errors, backpressure and statelessness.
 
 The model is replaced by a fake recogniser; audio decoding (ffmpeg), keys (Postgres)
-and the HTTP layer are real.
+and the HTTP layer are real. The deprecated 0.1.0 routes are in ``test_realtime_legacy``.
 """
 
 from __future__ import annotations
@@ -19,13 +19,14 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from specivo_speech.core import keys
-from specivo_speech.core.settings import RealtimeSettings, get_settings
+from specivo_speech.core.settings import ConfigurationError, RealtimeSettings, get_settings
 from specivo_speech.realtime.main import create_app
-from specivo_speech.realtime.service import Recognition, RecognizeService, Word, recognizer_for
+from specivo_speech.realtime.service import Recognition, RecognizeService, Word, model_entry
 from specivo_speech.store.engine import begin as begin_db
 from tests.conftest import Tenant, get_test_settings
 
-URL = "/api/v1/recognize"
+URL = "/v1/recognize"
+LEGACY_URL = "/api/v1/recognize"
 
 
 def _wav(seconds: float = 2.0, rate: int = 8000, amplitude: float = 0.3) -> bytes:
@@ -56,7 +57,7 @@ class FakeRecognizer:
     def load(self) -> None:
         pass
 
-    def recognize(self, pcm, word_timestamps):
+    def recognize(self, pcm, word_timestamps, language=None):
         self.calls += 1
         if self.delay:
             time.sleep(self.delay)
@@ -125,7 +126,7 @@ async def test_telephone_wav_returns_text(db_session, recognize_key):
     assert body["text"] == "Find notes." and body["text_raw"] == "find notes"
     assert body["audio"] == {"duration_ms": 2000, "sample_rate": 8000, "channels": 1, "resampled": True}
     assert body["no_speech"] is False
-    assert "words" not in body
+    assert body["words"] is None  # not asked for
     assert set(body["timings_ms"]) == {"decode", "wait", "inference", "total"}
     assert resp.headers["X-Request-Id"] == body["request_id"]
 
@@ -155,6 +156,21 @@ async def test_multipart_file_field(db_session, recognize_key):
             URL, files={"file": ("p.wav", _wav(), "audio/wav")}, headers={"Authorization": f"Bearer {recognize_key}"}
         )
     assert resp.status_code == 200, resp.text
+
+
+async def test_multipart_bodies_that_cost_more_than_their_size_are_refused(db_session, recognize_key):
+    app, _ = _make(db_session)
+    ctype = "multipart/form-data; boundary=XX"
+    many_parts = b"--XX\r\nA: b\r\n\r\nx\r\n" * 20000 + b"--XX--\r\n"
+    no_file = b'--XX\r\nContent-Disposition: form-data; name="other"\r\n\r\nabc\r\n--XX--\r\n'
+    async with _client(app) as c:
+        t0 = time.monotonic()
+        _assert_error(await c.post(URL, content=many_parts, headers=_h(recognize_key, ctype)), 400, "bad_audio")
+        assert time.monotonic() - t0 < 1.0
+        _assert_error(await c.post(URL, content=no_file, headers=_h(recognize_key, ctype)), 400, "bad_audio")
+        _assert_error(
+            await c.post(URL, content=b"x", headers=_h(recognize_key, "multipart/form-data")), 400, "bad_audio"
+        )
 
 
 async def test_request_id_is_echoed(db_session, recognize_key):
@@ -188,7 +204,9 @@ async def test_missing_and_wrong_scope_keys(db_session, pg):
     async with _client(app) as c:
         _assert_error(await c.post(URL, content=_wav(), headers={"Content-Type": "audio/wav"}), 401, "unauthorized")
         _assert_error(await c.post(URL, content=_wav(), headers=_h(keys.generate_key())), 401, "unauthorized")
-        _assert_error(await c.post(URL, content=_wav(), headers=_h(batch)), 403, "forbidden")
+        resp = await c.post(URL, content=_wav(), headers=_h(batch))
+        _assert_error(resp, 403, "insufficient_scope")
+        assert resp.json()["error"]["details"] == {"required_scope": "recognize"}
         # a token that is not a stored key (the old shared-key default) is refused
         _assert_error(await c.post(URL, content=_wav(), headers=_h("dev-api-key")), 401, "unauthorized")
         # the admin scope carries every scope
@@ -265,15 +283,29 @@ async def test_model_and_language_checks(db_session, recognize_key):
     app, _ = _make(db_session)
     async with _client(app) as c:
         _assert_error(
-            await c.post(f"{URL}?model=whisper-large-v3", content=_wav(), headers=_h(recognize_key)),
+            await c.post(f"{URL}?model=whisper-small", content=_wav(), headers=_h(recognize_key)),
             409,
             "model_not_loaded",
         )
+        # a catalogue model that can never be pinned here (no capability `recognize`)
         _assert_error(
-            await c.post(f"{URL}?model=nope", content=_wav(), headers=_h(recognize_key)), 422, "invalid_params"
+            await c.post(f"{URL}?model=whisper-large-v3", content=_wav(), headers=_h(recognize_key)),
+            422,
+            "model_unavailable",
         )
         _assert_error(
-            await c.post(f"{URL}?language=th", content=_wav(), headers=_h(recognize_key)), 422, "invalid_params"
+            await c.post(f"{URL}?model=nope", content=_wav(), headers=_h(recognize_key)), 422, "model_unavailable"
+        )
+        _assert_error(
+            await c.post(f"{URL}?language=th", content=_wav(), headers=_h(recognize_key)), 422, "unsupported_language"
+        )
+        _assert_error(
+            await c.post(f"{URL}?language=not-a-code", content=_wav(), headers=_h(recognize_key)),
+            422,
+            "invalid_params",
+        )
+        _assert_error(
+            await c.post(f"{URL}?unknown=1", content=_wav(), headers=_h(recognize_key)), 422, "invalid_params"
         )
         _assert_error(
             await c.post(f"{URL}?text=fancy", content=_wav(), headers=_h(recognize_key)), 422, "invalid_params"
@@ -285,14 +317,14 @@ async def test_model_and_language_checks(db_session, recognize_key):
 async def test_not_ready_until_warm_up(db_session, recognize_key):
     app, service = _make(db_session, ready=False)
     async with _client(app) as c:
-        _assert_error(await c.get(f"{URL}/health"), 503, "not_ready")
+        _assert_error(await c.get("/readyz"), 503, "not_ready")
         resp = await c.post(URL, content=_wav(), headers=_h(recognize_key))
         _assert_error(resp, 503, "not_ready")
         assert resp.headers["Retry-After"]
         service.load_and_warm_up()  # fake model: loads and warms up instantly
-        health = await c.get(f"{URL}/health")
-        status = await c.get(f"{URL}/status", headers=_h(recognize_key))
-    assert health.status_code == 200 and health.json() == {"status": "ok"}
+        ready = await c.get("/readyz")
+        status = await c.get(f"{LEGACY_URL}/status", headers=_h(recognize_key))
+    assert ready.status_code == 200 and ready.json() == {"status": "ready"}
     assert status.status_code == 200 and status.json()["models"] == ["gigaam-v4-ctc"]
 
 
@@ -401,14 +433,15 @@ def test_playlist_formats_cannot_open_files_or_urls():
 
 
 def test_limit_cannot_exceed_the_hard_maximum():
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError):
         RealtimeSettings(RECOGNIZE_MAX_SECONDS=61)
 
 
 def test_only_recognize_capable_models_can_be_pinned():
     with pytest.raises(ValueError, match="not allowed for recognize"):
-        recognizer_for("whisper-large-v3")
-    assert recognizer_for("gigaam-v4-ctc").model_id == "gigaam-v4-ctc"
+        model_entry("whisper-large-v3")
+    assert model_entry("gigaam-v4-ctc").id == "gigaam-v4-ctc"
+    assert model_entry("whisper-base").id == "whisper-base"
 
 
 def test_warm_up_covers_lengths_word_modes_and_decode(monkeypatch):
@@ -418,7 +451,7 @@ def test_warm_up_covers_lengths_word_modes_and_decode(monkeypatch):
     seen = []
 
     class Recorder(FakeRecognizer):
-        def recognize(self, pcm, word_timestamps):
+        def recognize(self, pcm, word_timestamps, language=None):
             seen.append((round(len(pcm) / 16000, 1), word_timestamps))
             assert float(np.sqrt(np.mean(pcm**2))) > 0.01  # not silence
             return super().recognize(pcm, word_timestamps)
@@ -529,7 +562,7 @@ async def test_keep_warm_disabled_with_zero(db_session):
     try:
         svc_mod.RecognizeService.keep_warm = lambda self, i, *a: started.append(i) or asyncio.sleep(0)
         async with app.router.lifespan_context(app):
-            pass
+            await asyncio.sleep(0.05)  # the keep-warm task gets to start
     finally:
         svc_mod.RecognizeService.keep_warm = monkey
     assert started == []
@@ -538,7 +571,7 @@ async def test_keep_warm_disabled_with_zero(db_session):
     try:
         svc_mod.RecognizeService.keep_warm = lambda self, i, *a: started.append(i) or asyncio.sleep(0)
         async with app.router.lifespan_context(app):
-            pass
+            await asyncio.sleep(0.05)  # the keep-warm task gets to start
     finally:
         svc_mod.RecognizeService.keep_warm = monkey
     assert started == [30]
@@ -546,7 +579,7 @@ async def test_keep_warm_disabled_with_zero(db_session):
 
 async def test_keep_warm_failure_does_not_stop_the_task(caplog):
     class Flaky(FakeRecognizer):
-        def recognize(self, pcm, word_timestamps):
+        def recognize(self, pcm, word_timestamps, language=None):
             self.calls += 1
             if self.calls == 1:
                 raise RuntimeError("boom")
@@ -561,38 +594,25 @@ async def test_keep_warm_failure_does_not_stop_the_task(caplog):
     assert "keep-warm recognition failed: RuntimeError" in caplog.text
 
 
-async def test_status_reports_idle_seconds(db_session, recognize_key):
+async def test_probes_without_key_say_only_ok_and_ready(db_session):
     app, _ = _make(db_session)
     async with _client(app) as c:
-        body = (await c.get(f"{URL}/status", headers=_h(recognize_key))).json()
-    assert isinstance(body["idle_secs"], int)
-    assert body["status"] == "ready" and body["waiting"] == 0 and body["load_error"] is None
+        live = await c.get("/healthz")
+        ready = await c.get("/readyz")
+    assert live.status_code == 200 and live.json() == {"status": "ok"}
+    assert ready.status_code == 200 and ready.json() == {"status": "ready"}
 
 
-async def test_health_without_key_says_only_ok(db_session):
-    app, _ = _make(db_session)
-    async with _client(app) as c:
-        resp = await c.get(f"{URL}/health")
-    assert resp.status_code == 200 and resp.json() == {"status": "ok"}
-
-
-async def test_health_while_loading_hides_the_load_error(db_session):
+async def test_readyz_while_loading_hides_the_load_error(db_session):
     app, service = _make(db_session, ready=False)
     service.load_error = "RuntimeError: weights missing at a private path"
     async with _client(app) as c:
-        resp = await c.get(f"{URL}/health")
+        live = await c.get("/healthz")
+        resp = await c.get("/readyz")
+    assert live.status_code == 200  # alive while loading
     _assert_error(resp, 503, "not_ready")
+    assert resp.headers["Retry-After"]
     assert "private path" not in resp.text
-
-
-async def test_status_needs_a_recognize_or_admin_key(db_session, pg):
-    batch = create_key(pg, "uploader", ["batch"])
-    admin = create_key(pg, "operator", ["admin"])
-    app, _ = _make(db_session)
-    async with _client(app) as c:
-        _assert_error(await c.get(f"{URL}/status"), 401, "unauthorized")
-        _assert_error(await c.get(f"{URL}/status", headers=_h(batch)), 403, "forbidden")
-        assert (await c.get(f"{URL}/status", headers=_h(admin))).status_code == 200
 
 
 # --- failure logs ------------------------------------------------------------------

@@ -1,6 +1,7 @@
 """Recognition service: one pinned model, one recognition at a time, bounded waiting.
 
-The service holds the loaded recogniser and a gate. The gate admits one request to
+A worker pins several models (``realtime.pinned``), each with a service of its own. The
+service holds the loaded recogniser and a gate. The gate admits one request to
 the model at a time; at most ``max_waiting`` others may wait, each for at most
 ``wait_secs``. Anything beyond that is refused at once (``busy``), so nothing queues
 without bound. The model runs in a worker thread so the event loop stays free.
@@ -34,9 +35,10 @@ class Word:
 @dataclass(frozen=True)
 class Recognition:
     text: str  # punctuated
-    text_raw: str  # plain lower-case
+    text_raw: str | None  # plain lower-case; None when the model has no plain form
     words: list[Word] = field(default_factory=list)  # from the punctuated head
     words_raw: list[Word] = field(default_factory=list)  # from the plain head
+    language: str | None = None  # the language recognised (detected when none was given)
 
 
 class Recognizer(Protocol):
@@ -44,37 +46,9 @@ class Recognizer(Protocol):
 
     def load(self) -> None: ...
 
-    def recognize(self, pcm: np.ndarray, word_timestamps: bool) -> Recognition: ...
-
-
-class GigaAMRecognizer:
-    """The GigaAM stage adapter (``engines.gigaam_asr``) on in-memory audio."""
-
-    def __init__(self, spec: ModelEntry, device: str = "cpu") -> None:
-        self.model_id = spec.id
-        self._spec = spec
-        self._device = device
-        self._engine = None
-
-    def load(self) -> None:
-        from specivo_speech.engines.gigaam_asr import GigaAMRecognizer as Adapter
-
-        engine = Adapter()
-        engine.load(self._spec, self._device, "int8")
-        self._engine = engine
-
-    def recognize(self, pcm: np.ndarray, word_timestamps: bool) -> Recognition:
-        if self._engine is None:
-            raise RuntimeError(f"model '{self.model_id}' is not loaded: call load() first")
-        heads = self._engine.recognize_heads(pcm, word_timestamps)
-        e2e_text, e2e_words = heads.get("e2e") or heads.get("") or ("", [])
-        raw_text, raw_words = heads.get("raw") or (e2e_text.lower(), e2e_words)
-        return Recognition(
-            text=e2e_text.strip(),
-            text_raw=raw_text.strip(),
-            words=[Word(w.text, w.start, w.end) for w in e2e_words],
-            words_raw=[Word(w.text, w.start, w.end) for w in raw_words],
-        )
+    def recognize(self, pcm: np.ndarray, word_timestamps: bool, language: str | None = None) -> Recognition:
+        """``language`` None: the model's own, or detected by a model that detects it."""
+        ...
 
 
 def known_model(model_id: str) -> bool:
@@ -82,6 +56,15 @@ def known_model(model_id: str) -> bool:
     from specivo_speech.core.settings import load_engine_settings
 
     return catalogue.cached(load_engine_settings().models_overlay_dir).get(model_id) is not None
+
+
+def recognize_capable(model_id: str) -> bool:
+    """The catalogue has ``model_id`` and allows it on the synchronous path."""
+    try:
+        model_entry(model_id)
+    except ValueError:
+        return False
+    return True
 
 
 def model_entry(model_id: str) -> ModelEntry:
@@ -95,25 +78,6 @@ def model_entry(model_id: str) -> ModelEntry:
     if spec.kind != "recognizer" or not spec.capability("recognize", False):
         raise ValueError(f"model '{model_id}' is not allowed for recognize (capability `recognize`)")
     return spec
-
-
-def recognizer_for(model_id: str, device: str = "cpu") -> Recognizer:
-    spec = model_entry(model_id)
-    if spec.adapter == "gigaam":
-        return GigaAMRecognizer(spec, device)
-    raise ValueError(f"no realtime adapter for '{spec.adapter}'")
-
-
-def resolve_language(spec: ModelEntry, requested: str | None) -> str:
-    """The language a phrase is recognised in: the requested one when the model covers
-    it; without one (or ``auto``) the model's only language. ValueError otherwise."""
-    if requested in (None, "", "auto"):
-        if len(spec.languages) == 1:
-            return spec.languages[0]
-        raise ValueError(f"model '{spec.id}' needs a language: one of {', '.join(spec.languages)}")
-    if spec.covers(requested):
-        return requested
-    raise ValueError(f"model '{spec.id}' does not cover language '{requested}'")
 
 
 class Busy(Exception):
@@ -140,18 +104,38 @@ def join_recognitions(parts: list[tuple[float, Recognition]]) -> Recognition:
     def shifted(words: list[Word], offset: float) -> list[Word]:
         return [Word(w.text, w.start + offset, w.end + offset) for w in words]
 
+    raw = None if any(r.text_raw is None for _, r in parts) else " ".join(r.text_raw for _, r in parts if r.text_raw)
     return Recognition(
         text=" ".join(r.text for _, r in parts if r.text),
-        text_raw=" ".join(r.text_raw for _, r in parts if r.text_raw),
+        text_raw=raw,
         words=[w for off, r in parts for w in shifted(r.words, off)],
         words_raw=[w for off, r in parts for w in shifted(r.words_raw, off)],
+        language=parts[0][1].language,
     )
 
 
 class DeadlineExceeded(Exception):
-    def __init__(self, wait_ms: int = 0, inference_ms: int = 0) -> None:
+    """The caller's deadline passed while the model ran. ``finished`` (when set) resolves
+    to the milliseconds the abandoned recognition really took, once its thread ends."""
+
+    def __init__(self, wait_ms: int = 0, inference_ms: int = 0, finished: asyncio.Future[int] | None = None) -> None:
         super().__init__("deadline exceeded")
         self.wait_ms, self.inference_ms = wait_ms, inference_ms
+        self.finished = finished
+
+
+def _abandoned_done(task: asyncio.Future, finished: asyncio.Future[int], ms: int, request_id: str | None) -> None:
+    """The abandoned recognition's thread ended after ``ms``: say so in the log (a slow
+    model shows there and not only as deadline_exceeded), and resolve ``finished``. A task
+    cancelled (the worker stopping) did not measure the compute: ``finished`` is cancelled.
+    A recognition that ended in an error still ran: it resolves too."""
+    if finished.done():
+        return
+    if task.cancelled():
+        finished.cancel()
+        return
+    log.warning("request %s: abandoned recognition finished after %d ms", request_id or "-", ms)
+    finished.set_result(ms)
 
 
 class Gate:
@@ -256,6 +240,12 @@ class RecognizeService:
         self.window_secs = window_secs
         self.search_secs = search_secs
         self.gate = Gate(max_waiting, wait_secs)
+        # The other pinned models' services: a keep-warm round waits while any of them
+        # recognises, so it never competes with a request for the CPU.
+        self.peers: list[RecognizeService] = []
+        # Shared by the pinned models: one keep-warm decode at a time (the decode path
+        # does not depend on the model), so keep-warm never holds more than one slot.
+        self.keep_warm_decode_lock = asyncio.Lock()
         self._ready = threading.Event()
         self.load_error: str | None = None
         # time.monotonic() when the model last finished a recognition of any kind
@@ -337,8 +327,8 @@ class RecognizeService:
         request; a request arriving meanwhile waits on the gate as usual, for about one
         short inference. Returns True when the recognition ran.
         """
-        if not self.ready or self.gate.busy:
-            return False  # a request is using the model (and has just decoded)
+        if not self.ready or self.gate.busy or any(p.gate.busy for p in self.peers):
+            return False  # a request is using this model or another one (and has just decoded)
         decode = await self._keep_warm_decode(decode_slots)
         if not await self.gate.try_acquire():
             return False
@@ -356,12 +346,17 @@ class RecognizeService:
 
         Same function, whitelists and limits as a request; the result is discarded and
         nothing touches the disk. Skipped when every decode slot is taken (requests are
-        decoding, so it is warm anyway); a failure is logged and the round goes on.
+        decoding, so it is warm anyway) or another pinned model's keep-warm is decoding; a
+        failure is logged and the round goes on.
         """
+        if (decode_slots is not None and decode_slots.locked()) or self.keep_warm_decode_lock.locked():
+            return "skipped"
+        async with self.keep_warm_decode_lock:
+            return await self._keep_warm_decode_now(decode_slots)
+
+    async def _keep_warm_decode_now(self, decode_slots: asyncio.Semaphore | None) -> str:
         from specivo_speech.realtime import audio
 
-        if decode_slots is not None and decode_slots.locked():
-            return "skipped"
         t0 = time.monotonic()
         try:
             if decode_slots is None:
@@ -405,6 +400,7 @@ class RecognizeService:
         word_timestamps: bool,
         deadline: float,
         request_id: str | None = None,
+        language: str | None = None,
     ) -> tuple[Recognition, int, int]:
         """Run one recognition. Returns (result, wait_ms, inference_ms).
 
@@ -416,7 +412,9 @@ class RecognizeService:
         await self.gate.acquire(deadline)
         wait_ms = int((loop.time() - t_wait) * 1000)
         abandoned = threading.Event()
-        task = asyncio.ensure_future(asyncio.to_thread(self.recognize_windows, pcm, word_timestamps, abandoned))
+        task = asyncio.ensure_future(
+            asyncio.to_thread(self.recognize_windows, pcm, word_timestamps, abandoned, language)
+        )
         # The model stays taken until the thread really finishes, even if the caller
         # has already been answered with deadline_exceeded.
         task.add_done_callback(self._finished)
@@ -426,36 +424,36 @@ class RecognizeService:
         except TimeoutError as exc:
             # Windows not started yet are skipped; the one running finishes first.
             abandoned.set()
-            # Answered already; say how long the abandoned inference really took, so a
-            # slow model shows in the logs and not only as deadline_exceeded.
-            task.add_done_callback(
-                lambda _t: log.warning(
-                    "request %s: abandoned recognition finished after %d ms",
-                    request_id or "-",
-                    int((loop.time() - t0) * 1000),
-                )
-            )
-            raise DeadlineExceeded(wait_ms, int((loop.time() - t0) * 1000)) from exc
+            finished: asyncio.Future[int] = loop.create_future()
+            task.add_done_callback(lambda t: _abandoned_done(t, finished, int((loop.time() - t0) * 1000), request_id))
+            raise DeadlineExceeded(wait_ms, int((loop.time() - t0) * 1000), finished) from exc
         return result, wait_ms, int((loop.time() - t0) * 1000)
 
     def recognize_windows(
-        self, pcm: np.ndarray, word_timestamps: bool, abandoned: threading.Event | None = None
+        self,
+        pcm: np.ndarray,
+        word_timestamps: bool,
+        abandoned: threading.Event | None = None,
+        language: str | None = None,
     ) -> Recognition:
         """Recognise ``pcm`` in one model call, or window by window when it is longer
         than ``window_secs``; runs in a worker thread.
 
         Windows go to the model one after another, so memory and CPU use stay those of
         a single call of at most ``window_secs``. Once ``abandoned`` is set (the caller
-        got ``deadline_exceeded``), the windows not yet started are skipped.
+        got ``deadline_exceeded``), the windows not yet started are skipped. Without
+        ``language``, the language the first window was recognised in holds for the rest.
         """
         chunks = windowing.split(pcm, self.window_secs, self.search_secs)
         if len(chunks) <= 1:
-            return self.recognizer.recognize(pcm, word_timestamps)
+            return self.recognizer.recognize(pcm, word_timestamps, language)
         parts: list[tuple[float, Recognition]] = []
         for offset, chunk in chunks:
             if abandoned is not None and abandoned.is_set():
                 raise Abandoned()
-            parts.append((offset / windowing.SAMPLE_RATE, self.recognizer.recognize(chunk, word_timestamps)))
+            result = self.recognizer.recognize(chunk, word_timestamps, language)
+            language = language or result.language
+            parts.append((offset / windowing.SAMPLE_RATE, result))
         return join_recognitions(parts)
 
     def _finished(self, task: asyncio.Future) -> None:

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import uuid
+from datetime import UTC, datetime
 from types import ModuleType
 from typing import Any
 
@@ -29,15 +30,20 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store import guard
 from specivo_speech.store.engine import abegin, async_engine, begin
 from specivo_speech.store.repos import (
+    deletions,
+    expiry,
     files,
     idempotency,
     job_events,
     jobs,
     keys,
     outbox,
+    purges,
     tenants,
     transcripts,
     usage,
+    webhook_deliveries,
+    webhook_endpoints,
     workers,
 )
 from specivo_speech.store.repos._rows import identity
@@ -50,15 +56,20 @@ from tests import helpers
 from tests.conftest import Tenant
 
 REPOSITORIES: tuple[ModuleType, ...] = (
+    deletions,
+    expiry,
     files,
     idempotency,
     job_events,
     jobs,
     keys,
     outbox,
+    purges,
     tenants,
     transcripts,
     usage,
+    webhook_deliveries,
+    webhook_endpoints,
     workers,
 )
 
@@ -272,6 +283,9 @@ def test_every_tenant_table_is_marked() -> None:
         "usage_records",
         "outbox_events",
         "idempotency_keys",
+        "webhook_endpoints",
+        "webhook_deliveries",
+        "deletion_receipts",
     }
     assert all(t.info.get("tenant_scoped") for t in TENANT_TABLES)
 
@@ -376,6 +390,8 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
             ),
         )
         key, _ = keys.create(conn, north.context, name="k", scopes=["batch"])
+        gone = _file(conn, north)
+        receipt = deletions.delete_files(conn, north.context, [gone.id], deletions.Asked("api", key_id=key.id))
         job = _job(conn, north, file.id, key.id)
         job_events.add(conn, north.context, job.id, "created")
     claimed = helpers.claim()
@@ -389,7 +405,23 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
     failed = [j for j in _all_jobs(north) if j.status == "failed"][0]
     with begin() as conn:
         idempotency.claim(conn, north.context, IDEM, idempotency.NewClaim("h", IDEM_TOKEN, 60, 600))
+        endpoint = webhook_endpoints.create(
+            conn,
+            north.context,
+            webhook_endpoints.NewEndpoint(new_id(), "https://example.com/hook", None, ["job.succeeded"], "v1.k.s"),
+        )
+        event = outbox.pending(conn)[0]
+        delivery = webhook_deliveries.add(
+            conn,
+            north.context,
+            webhook_deliveries.NewDelivery(endpoint.id, event.id, "job.succeeded", job.id, "{}"),
+        )
+        claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60))
     return {
+        "endpoint": endpoint.id,
+        "delivery": delivery.id,
+        "lease": claimed[0].lease_token,
+        "event": event.id,
         "file": file.id,
         "key": key.id,
         "job": job.id,
@@ -397,6 +429,8 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
         "running": running.id,
         "failed": failed.id,
         "file_key": file.blob_key,
+        "receipt": receipt.receipt_id,
+        "gone": gone.id,
         "transcript_key": _transcript_key(north, transcript_id),
     }
 
@@ -426,8 +460,30 @@ MATRIX = {
     "files.is_stored": (lambda c, t, d: files.is_stored(c, t, d["file"], d["file_key"]), False),
     "files.set_media": (lambda c, t, d: files.set_media(c, t, d["file"], {"duration_ms": 1}), False),
     "files.recognition_copy": (lambda c, t, d: files.recognition_copy(c, t, d["file"]), None),
-    "files.derived_copies": (lambda c, t, d: files.derived_copies(c, t, d["file"]), []),
-    "files.delete_copies": (lambda c, t, d: files.delete_copies(c, t, d["file"]), []),
+    "files.derived_copies": (lambda c, t, d: files.derived_copies(c, t, [d["file"]]), []),
+    "files.cascade": (lambda c, t, d: files.cascade(c, t, [d["file"]]), []),
+    "deletions.delete_files": (
+        lambda c, t, d: deletions.delete_files(c, t, [d["file"]], deletions.Asked("api")).receipt_id,
+        None,
+    ),
+    "deletions.get": (lambda c, t, d: deletions.get(c, t, d["receipt"]), None),
+    "deletions.delete_transcripts": (
+        lambda c, t, d: deletions.delete_transcripts(c, t, [d["transcript"]], deletions.Asked("api")).receipt_id,
+        None,
+    ),
+    "files.last_use": (lambda c, t, d: files.last_use(c, t, d["file"]), None),
+    "files.extend_expiry": (
+        lambda c, t, d: files.extend_expiry(c, t, d["file"], datetime(2100, 1, 1, tzinfo=UTC)),
+        False,
+    ),
+    "files.delete_tombstones": (lambda c, t, d: files.delete_tombstones(c, t, [d["gone"]]), []),
+    "expiry.delete_expired_jobs": (lambda c, t, d: expiry.delete_expired_jobs(c, t, [d["job"], d["failed"]]), []),
+    "transcripts.mark_deleted": (lambda c, t, d: transcripts.mark_deleted(c, t, [d["transcript"]], by="api"), []),
+    "purges.stop_jobs": (lambda c, t, d: purges.stop_jobs(c, t), 0),
+    # Reads only the caller's own rows (south has its keys): run under the guard.
+    "purges.has_data": (lambda c, t, d: isinstance(purges.has_data(c, t), bool), True),
+    "purges.delete_data": (lambda c, t, d: purges.delete_data(c, t)["files"], 0),
+    "deletions.complete": (lambda c, t, d: deletions.complete(c, t, d["receipt"], 0), False),
     "jobs.get": (lambda c, t, d: jobs.get(c, t, d["job"]), None),
     "jobs.list_recent": (lambda c, t, d: jobs.list_recent(c, t), []),
     "jobs.delete": (lambda c, t, d: jobs.delete(c, t, d["job"]), False),
@@ -495,6 +551,48 @@ MATRIX = {
     "jobs.unfinished_ids": (lambda c, t, d: jobs.unfinished_ids(c, t, [d["running"], d["failed"]]), set()),
     "keys.list_for_tenant": (lambda c, t, d: keys.list_for_tenant(c, t), []),
     "tenants.get_own": (lambda c, t, d: tenants.get_own(c, t).name, "south"),  # ty: ignore[missing-union-attribute]
+    "outbox.take": (lambda c, t, d: outbox.take(c, t, d["event"]), None),
+    "outbox.mark_dispatched": (lambda c, t, d: outbox.mark_dispatched(c, t, d["event"]), False),
+    "webhook_endpoints.get": (lambda c, t, d: webhook_endpoints.get(c, t, d["endpoint"]), None),
+    "webhook_endpoints.list_for_tenant": (lambda c, t, d: webhook_endpoints.list_for_tenant(c, t), []),
+    "webhook_endpoints.count": (lambda c, t, d: webhook_endpoints.count(c, t), 0),
+    "webhook_endpoints.update_fields": (
+        lambda c, t, d: webhook_endpoints.update_fields(c, t, d["endpoint"], {"url": "https://example.org/x"}),
+        None,
+    ),
+    "webhook_endpoints.delete_endpoint": (
+        lambda c, t, d: webhook_endpoints.delete_endpoint(c, t, d["endpoint"]),
+        False,
+    ),
+    "webhook_endpoints.rotate_secret": (
+        lambda c, t, d: webhook_endpoints.rotate_secret(
+            c, t, d["endpoint"], webhook_endpoints.Rotation("v1.k.new", "v1.k.old", 60)
+        ),
+        None,
+    ),
+    "webhook_endpoints.subscribed": (
+        lambda c, t, d: webhook_endpoints.subscribed(c, t, "job.succeeded", datetime.now(UTC)),
+        [],
+    ),
+    "webhook_endpoints.record_health": (
+        lambda c, t, d: webhook_endpoints.record_health(c, t, d["endpoint"], ok=False, disable_after_secs=0).disabled,
+        False,
+    ),
+    "webhook_deliveries.get": (lambda c, t, d: webhook_deliveries.get(c, t, d["delivery"]), None),
+    "webhook_deliveries.page": (
+        lambda c, t, d: webhook_deliveries.page(c, t, webhook_deliveries.DeliveryFilter(), before=None, limit=10),
+        [],
+    ),
+    "webhook_deliveries.finish": (
+        lambda c, t, d: webhook_deliveries.finish(
+            c,
+            t,
+            d["delivery"],
+            lease_token=d["lease"],
+            outcome=webhook_deliveries.Outcome(True, 200, None, None),
+        ),
+        False,
+    ),
 }
 
 # Tenant-scoped functions that only add rows of the caller's own tenant.
@@ -509,6 +607,10 @@ WRITERS = {
     "keys.create",
     "keys.touch_last_used",
     "idempotency.claim",
+    "webhook_endpoints.create",
+    "webhook_deliveries.add",
+    "deletions.record_jobs",
+    "deletions.record_purge",
 }
 
 
@@ -535,11 +637,13 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
             MATRIX[name][0](conn, south.context, north_data)
     with begin() as conn:
         assert files.get(conn, north.context, north_data["file"]) is not None
+        assert files.get(conn, north.context, north_data["gone"]) is not None
         assert files.recognition_copy(conn, north.context, north_data["file"]) is not None
         job = jobs.get(conn, north.context, north_data["job"])
         assert job is not None and job.status == "succeeded"
         assert jobs.get(conn, north.context, north_data["failed"]) is not None
-        assert transcripts.get(conn, north.context, north_data["transcript"]) is not None
+        transcript = transcripts.get(conn, north.context, north_data["transcript"])
+        assert transcript is not None and transcript.deleted_at is None
         assert files.is_stored(conn, north.context, north_data["file"], north_data["file_key"])
         assert transcripts.blob_keys(conn, north.context, [north_data["transcript"]]) == {north_data["transcript_key"]}
         assert jobs.unfinished_ids(conn, north.context, [north_data["running"]]) == {north_data["running"]}
@@ -549,6 +653,12 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
         assert not running.cancel_requested and not job.warnings
         held = idempotency.get(conn, north.context, IDEM)
         assert held is not None and (held.state, held.lock_token) == ("in_progress", IDEM_TOKEN)
+        endpoint = webhook_endpoints.get(conn, north.context, north_data["endpoint"])
+        assert endpoint is not None and endpoint.url == "https://example.com/hook" and endpoint.secret == "v1.k.s"
+        assert endpoint.enabled and endpoint.failing_since is None and endpoint.previous_secret is None
+        delivery = webhook_deliveries.get(conn, north.context, north_data["delivery"])
+        assert delivery is not None and (delivery.status, delivery.attempts) == ("pending", 0)
+        assert outbox.take(conn, north.context, north_data["event"]) is not None
 
 
 def test_touch_last_used_of_another_tenants_key_changes_nothing(north_data, south: Tenant) -> None:

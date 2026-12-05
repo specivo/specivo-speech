@@ -1,4 +1,4 @@
-"""The batch daemon with a model host whose adapters only wait: for tests that run it as a process.
+"""The batch daemon with a model pool whose adapters only wait: for tests that run it as a process.
 
 ``python -m tests.fake_daemon`` runs ``specivo_speech.workers.daemon_main`` unchanged,
 with ``FAKE_TRANSCRIBE_SECS`` (default 1) as the time one recognition takes.
@@ -11,17 +11,17 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from specivo_speech.engines import host
+from specivo_speech.engines import pool
 from tests.fake_host import FakeHost
 
 
-def _waiting_host(**_: Any) -> FakeHost:
+def _waiting_pool(**_: Any) -> FakeHost:
     secs = float(os.environ.get("FAKE_TRANSCRIBE_SECS", "1"))
     return FakeHost(expect_bytes=None, transcribe_secs=secs)
 
 
 def main() -> None:
-    host.ModelHost = _waiting_host  # ty: ignore[invalid-assignment]
+    pool.ModelPool = _waiting_pool  # ty: ignore[invalid-assignment]
     from specivo_speech.workers import daemon_main
 
     daemon_main.main()

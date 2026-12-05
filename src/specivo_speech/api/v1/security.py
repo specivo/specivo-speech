@@ -13,6 +13,7 @@ without the scope whether an id exists:
 4. ``403 insufficient_scope`` with ``details.required_scope``.
 
 The client address is ``request.client.host`` (see ``api.auth`` for what a proxy must do).
+Only a key that passed all four checks has its ``last_used_at`` recorded.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from typing import Annotated
 from fastapi import Depends, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from specivo_speech.api.auth import KEY_CHECKS, Principal, Restriction, authenticate, check_restrictions
+from specivo_speech.api.auth import KEY_CHECKS, Principal, Restriction, authenticate, check_restrictions, record_use
 from specivo_speech.api.v1.errors import ApiError, ErrorCode
 
 _bearer = HTTPBearer(auto_error=False, description="An API key, `ssk_...`.")
@@ -57,6 +58,7 @@ def require(scope: str) -> Callable[..., Awaitable[Principal]]:
                 f"This key lacks the '{scope}' scope.",
                 details={"required_scope": scope},
             )
+        await record_use(principal)
         request.state.principal = principal
         return principal
 
@@ -68,7 +70,10 @@ def require(scope: str) -> Callable[..., Awaitable[Principal]]:
 require_read = require("read")
 require_batch = require("batch")
 require_operator = require("operator")
+require_recognize = require("recognize")
+require_webhooks = require("webhooks")
 
 Reader = Annotated[Principal, Depends(require_read)]
 Writer = Annotated[Principal, Depends(require_batch)]
 Operator = Annotated[Principal, Depends(require_operator)]
+WebhookAdmin = Annotated[Principal, Depends(require_webhooks)]

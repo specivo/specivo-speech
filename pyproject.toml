@@ -1,6 +1,6 @@
 [project]
 name = "specivo-speech"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted speech-to-text HTTP service: batch transcription and realtime recognition"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
@@ -20,6 +20,7 @@ dependencies = [
     "pydantic-settings==2.7.1",
     "zstandard==0.25.0",        # transcripts are stored as zstd-compressed JSON
     "pyyaml==6.0.3",            # the model catalogue and ROUTING_RULES
+    "cryptography==51.0.1",     # AES-GCM for secrets at rest (webhook signing secrets, SPEECH_SECRET_KEY)
 ]
 
 [project.urls]
@@ -86,8 +87,9 @@ daemon-cpu = [
 ]
 
 # --------------------------------------------------------------------------
-# GigaAM only, no WhisperX: a small CPU image for the realtime worker and a GigaAM
-# daemon. The `cpu` image target installs it with `server`. Torch from pytorch-cpu.
+# GigaAM only, no WhisperX and no Silero VAD: a small CPU image for a realtime worker
+# that pins only GigaAM (`--build-arg CPU_ENGINE_EXTRA=gigaam`; the `cpu` target's default
+# is daemon-cpu). No batch job runs on it. Torch from pytorch-cpu.
 # --------------------------------------------------------------------------
 gigaam = [
     "gigaam==1.0.0",
@@ -103,14 +105,14 @@ gigaam = [
 # Development: tests, lint, types, layer contracts, structure check.
 # --------------------------------------------------------------------------
 dev = [
-    "pytest==8.3.4",
-    "pytest-asyncio==0.24.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
     "ruff>=0.17.6",
     "ty>=1.1",
     "import-linter>=2.17",
     "complexipy>=9",
     "openapi-spec-validator==0.9.0",
-    "schemathesis==4.10.2",
+    "schemathesis==4.35.0",
     "jsonschema==4.26.0",        # the transcript documents of the tests against schemas/speech-transcript-1.json
     "httpx==0.28.1",             # the tests' ASGI client and presigned-URL fetches; the service makes no HTTP calls
 ]
@@ -339,7 +341,13 @@ forbidden_modules = ["specivo_speech.engines", "specivo_speech.workers"]
 [[tool.importlinter.contracts]]
 name = "api reaches the tables only through the repositories"
 type = "forbidden"
-source_modules = ["specivo_speech.api", "specivo_speech.realtime", "specivo_speech.workers", "specivo_speech.cli"]
+source_modules = [
+    "specivo_speech.api",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+    "specivo_speech.housekeeper",
+]
 forbidden_modules = ["specivo_speech.store.tables"]
 allow_indirect_imports = true
 
@@ -384,6 +392,43 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "webhooks (outbound calls) import no engine, worker, media tool, queue or API route"
+type = "forbidden"
+source_modules = ["specivo_speech.webhooks"]
+forbidden_modules = [
+    "specivo_speech.api.main",
+    "specivo_speech.api.v1.routers",
+    "specivo_speech.api.v1.services",
+    "specivo_speech.blob",
+    "specivo_speech.queue",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.pipeline",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+    "fastapi",
+]
+
+[[tool.importlinter.contracts]]
+name = "housekeeper (sweeps, purges, webhook delivery) imports no engine, worker, media tool or API route"
+type = "forbidden"
+source_modules = ["specivo_speech.housekeeper"]
+forbidden_modules = [
+    "specivo_speech.api.main",
+    "specivo_speech.api.v1.routers",
+    "specivo_speech.api.v1.services",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.pipeline",
+    "specivo_speech.stages",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+    "fastapi",
+]
+
+[[tool.importlinter.contracts]]
 name = "core imports nothing else of the package"
 type = "forbidden"
 source_modules = ["specivo_speech.core"]
@@ -425,6 +470,7 @@ source_modules = [
     "specivo_speech.cli",
     "specivo_speech.core",
     "specivo_speech.engines",
+    "specivo_speech.housekeeper",
     "specivo_speech.media",
     "specivo_speech.queue",
     "specivo_speech.realtime",

@@ -45,11 +45,13 @@ from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
 from specivo_speech.core import pools
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import id_time, new_id
+from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import recognition_audio
 from specivo_speech.pipeline import planner
 from specivo_speech.pipeline.assemble import assemble as assemble_segments
+from specivo_speech.pipeline.languages import Detection, DetectionPolicy
 from specivo_speech.pipeline.planner import Plan
 from specivo_speech.stages.types import AudioRef, StageName, VadOptions
 from specivo_speech.store.engine import begin, commit_outcome_unknown
@@ -59,7 +61,7 @@ from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.transcript import build, storage, v1
 from specivo_speech.workers import inference
-from specivo_speech.workers.steps import LostClaim, hand_over, input_file, remove_quietly
+from specivo_speech.workers.steps import LostClaim, hand_over, input_file, release_source, remove_quietly
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.job")
@@ -143,6 +145,7 @@ def _write_transcript(job: JobRow, blobs: TenantBlobs, document: dict[str, Any])
         languages=[lang["code"] for lang in document["languages"]],
         duration_ms=document["source"]["duration_ms"],
         segment_count=document["stats"]["segment_count"],
+        keep_secs=stored_secs(job.request, "transcript_days"),
     )
 
 
@@ -184,33 +187,6 @@ def _finish(
     job_events.add(conn, tenant, job.id, "succeeded", {"transcript_id": str(transcript.id)})
 
 
-def _release_source(blobs: TenantBlobs, job: JobRow, file: FileRow) -> None:
-    """After success: drop the uploaded content, and its recognition audio, when the
-    request's retention says so, and no other queued or running job reads the file (the
-    last of them releases it, when its own retention says so).
-
-    The job has succeeded (committed) already: a failure here is logged, never reported
-    as the job's failure.
-    """
-    if Settings.of(job).source_retention != "delete_on_success":
-        return
-    tenant = blobs.tenant
-    try:
-        with begin(tenant) as conn:
-            # FOR UPDATE: waits for a job being created from the file, so the check sees it.
-            files.get(conn, tenant, file.id, lock="update")
-            files.derived_copies(conn, tenant, file.id, lock="update")  # and from one of its copies
-            if jobs.reads_file(conn, tenant, file.id):
-                log.info("Job %s succeeded; its source stays for the other jobs that read it", job.id)
-                return
-            files.mark_deleted(conn, tenant, file.id)
-            keys = [file.blob_key or "", *files.delete_copies(conn, tenant, file.id)]
-        for key in keys:
-            blobs.delete(key)
-    except Exception as exc:
-        log.warning("Job %s succeeded, but its source could not be released: %s", job.id, exc)
-
-
 def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, stop: StopSignal | None = None) -> None:
     """Run a claimed job to success. Raises on failure (the caller records it), and
     ``StopRequested`` when it stopped at a safe point."""
@@ -244,7 +220,7 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
             remove_quietly(blobs, transcript.blob_key)
         raise
     inference.drop_work(blobs, job.id)
-    _release_source(blobs, job, file)
+    release_source(blobs, job, file, Settings.of(job).source_retention)
     log.info(
         "Job %s succeeded in %.1fs (model=%s language=%s)",
         job.id,
@@ -303,15 +279,24 @@ def _audio_ref(audio: _Audio) -> AudioRef:
 def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | None) -> _Outcome:
     """The job's stages through the runner (the model is loaded inside, untimed)."""
     job_plan = Plan.from_json(job.row.plan)
-    planned = inference.stages(job_plan, manager, _audio_ref(audio), vad_options())
+    planned = inference.stages(job_plan, manager, _audio_ref(audio), vad_options(), detection_policy())
     result = inference.run(job, planned, _audio_ref(audio), scratch)
     record = result.record(StageName.RECOGNITION)
     transcribe_secs = (record.duration_ms or 0) / 1000 if record is not None else 0.0
-    warnings = [*plan_warnings(job_plan), *result.warnings]
+    segments = assemble_segments(result.state, punctuated=job_plan.punctuation.status == planner.IN_RECOGNITION)
+    detection = result.state.detection
+    alignment = result.record(StageName.ALIGNMENT)
+    warnings = [
+        *plan_warnings(job_plan),
+        *(detection.warnings if detection is not None else ()),
+        *result.warnings,
+        *inference.uncovered_alignment(job_plan, alignment is not None and alignment.status == "ok", segments),
+    ]
+    language = (detection.language if detection is not None else None) or job_plan.language
     diarized = job_plan.diarization.status == planner.PLANNED
     facts = {
         "model": job_plan.recognizer,
-        "language": job_plan.language,
+        "language": language,
         "diarize_method": job_plan.diarization.model if diarized else "none",
         "duration_secs": audio.duration,
         "transcribe_secs": round(transcribe_secs, 3),
@@ -319,14 +304,37 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
         "warnings": warnings,
     }
     output = build.Output(
-        segments=assemble_segments(result.state, punctuated=job_plan.punctuation.status == planner.IN_RECOGNITION),
+        segments=segments,
         chunks=result.state.chunks,
         recognized=result.state.recognized or (),
         records=result.records,
         warnings=warnings,
+        stage_fields={"language_id": _language_id_fields(job_plan, detection)},
     )
-    return _Outcome(
-        plan=job_plan, language=job_plan.language, output=output, transcribe_secs=transcribe_secs, facts=facts
+    return _Outcome(plan=job_plan, language=language, output=output, transcribe_secs=transcribe_secs, facts=facts)
+
+
+def _language_id_fields(job_plan: Plan, detection: Detection | None) -> dict[str, Any]:
+    """What the transcript's ``language_id`` stage says besides its record."""
+    fields: dict[str, Any] = {}
+    if job_plan.candidates:
+        fields["candidates"] = list(job_plan.candidates)
+    if detection is not None:
+        fields["detected"] = [{"code": code, "share": share} for code, share in detection.shares]
+    return fields
+
+
+def detection_policy() -> DetectionPolicy:
+    """The deployment's language identification settings (``LANGUAGE_*``)."""
+    engine = load_engine_settings()
+    return DetectionPolicy(
+        uncertain_share=engine.language_uncertain_share,
+        mixed_share=engine.language_mixed_share,
+        min_run_ms=engine.language_min_run_ms,
+        min_confidence=engine.language_min_confidence,
+        island_ms=engine.language_island_ms,
+        island_confidence=engine.language_island_confidence,
+        max_languages=engine.max_languages,
     )
 
 

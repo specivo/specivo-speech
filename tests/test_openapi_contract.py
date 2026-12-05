@@ -65,7 +65,8 @@ def test_every_response_carries_a_request_id_and_limits_carry_retry_after(doc):
 
 def test_creates_take_an_idempotency_key(doc):
     creates = {(m, p) for m, p, op in _operations(doc) if op.get("x-idempotent-create")}
-    assert creates == {("POST", "/v1/files"), ("POST", "/v1/transcriptions")}
+    assert creates == {("POST", "/v1/files"), ("POST", "/v1/transcriptions"), ("POST", "/v1/conversions"),
+                       ("POST", "/v1/edits")}  # fmt: skip
     for method, path, operation in _operations(doc):
         if (method, path) in creates:
             names = {p.get("name") for p in operation["parameters"]}
@@ -114,8 +115,23 @@ def test_no_response_schema_is_closed(doc):
 
 def test_request_schemas_are_closed(doc):
     schemas = doc["components"]["schemas"]
-    for name in ("TranscriptionRequest", "TranscriptionOptions", "Diarization", "Retention", "ModelPins"):
+    for name in (
+        "TranscriptionRequest",
+        "TranscriptionOptions",
+        "Diarization",
+        "Retention",
+        "SourceOnlyRetention",
+        "ModelPins",
+    ):
         assert schemas[name]["additionalProperties"] is False, name
+
+
+def test_transcription_retention_keeps_its_0_1_0_component_name(doc):
+    """The schema of a request property keeps its name inside /v1 (oasdiff rates a new name as
+    breaking): `TranscriptionRequest.retention` stays `Retention`, which only gains fields."""
+    retention = doc["components"]["schemas"]["TranscriptionRequest"]["properties"]["retention"]
+    assert {"$ref": "#/components/schemas/Retention"} in retention["anyOf"]
+    assert "transcript_days" in doc["components"]["schemas"]["Retention"]["properties"]
 
 
 # The enum policy (see the document's description): closed enums in responses are only
@@ -171,7 +187,9 @@ def test_a_transcription_request_refuses_unknown_fields():
     with pytest.raises(ValidationError):
         TranscriptionRequest.model_validate({"file_id": file_id, "language": "English"})
     with pytest.raises(ValidationError):
-        TranscriptionRequest.model_validate({"file_id": file_id, "retention": {"transcript_days": 3}})
+        TranscriptionRequest.model_validate({"file_id": file_id, "retention": {"audio_days": 3}})
+    # Added in 0.2.0.
+    TranscriptionRequest.model_validate({"file_id": file_id, "retention": {"transcript_days": 3}})
 
 
 SAMPLE_TRANSCRIPT = {

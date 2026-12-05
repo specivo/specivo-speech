@@ -29,7 +29,7 @@ SAMPLE: dict[str, Any] = {
         "channels": 1,
         "timeline": {"file_id": "0193b2f0-5b11-7aa0-8f3e-1c9d4b7a6e52", "edit_id": None, "derived_from": None},
     },
-    "request": {"language": "auto", "languages": ["th", "en"], "word_timings": "preferred"},
+    "request": {"language": "auto", "language_candidates": ["th", "en"], "word_timings": "preferred"},
     "languages": [
         {"code": "th", "speech_ms": 1210000, "share": 0.74},
         {"code": "en", "speech_ms": 425000, "share": 0.26},

@@ -50,6 +50,7 @@ def test_the_shipped_entries_the_owner_asked_for() -> None:
     cat = catalogue.load()
     thai = cat.require("whisper-th-large-v3-combined")
     assert (thai.languages, thai.tier, thai.detects_language) == (("th",), "accurate", False)
+    assert thai.capability("max_chunk_ms") == 20_000, "shorter than Whisper's 30 s window"
     (artifact,) = thai.artifacts
     assert artifact.repo == "biodatlab/whisper-th-large-v3-combined" and artifact.convert is not None
     assert artifact.convert.quantization == {"cpu": "int8", "cuda": "float16", "mps": "int8"}
@@ -95,6 +96,9 @@ models:
         (": : :", "not valid YAML"),
         (TINY.replace("languages: [en]", "languages: ['*']"), "'*' is not allowed"),
         (TINY.replace("punctuation: true", "speakers: true"), "capabilities a recognizer does not have"),
+        (TINY.replace("punctuation: true", "max_chunk_ms: 500"), "max_chunk_ms is whole milliseconds"),
+        (TINY.replace("punctuation: true", "max_chunk_ms: 20s"), "max_chunk_ms is whole milliseconds"),
+        (TINY.replace("punctuation: true", "max_chunk_ms: true"), "max_chunk_ms is whole milliseconds"),
         (TINY.replace("0123456789abcdef0123456789abcdef01234567", "main"), "40-digit commit revision"),
         (TINY.replace("path: model.bin", "path: ../model.bin"), "relative path"),
         (TINY + TINY.replace("models:\n", ""), "listed twice"),
@@ -256,3 +260,18 @@ def test_a_model_shipped_in_a_package_cannot_need_an_opt_in() -> None:
     overlay = "models:\n  - id: silero-vad-v6\n    licence: {weights: CC-BY-NC-4.0}\n"
     with pytest.raises(CatalogueError, match="shipped inside a package cannot"):
         catalogue.build([("silero.yaml", silero.read_text())], [("overlay.yaml", overlay)])
+
+
+def test_memory_is_what_the_loaded_model_holds_and_decode_is_on_top_of_it() -> None:
+    cat = catalogue.load()
+    for entry in cat:
+        cpu = entry.device("cpu")
+        assert cpu is not None and cpu.decode_mb is not None, f"{entry.id}: no decode_mb for the CPU"
+        assert cpu.decode_mb >= 0 and cpu.memory_mb >= 1
+    # An entry without the field (an overlay's, or a catalogue of 0.1.0) states none.
+    device = catalogue.build([("base.yaml", TINY)]).require("tiny-en").device("cpu")
+    assert device is not None and device.decode_mb is None
+    cpu = "{device: cpu, compute_types: [int8], memory_mb: 100, decode_mb: 250}"
+    overlay = f"models:\n  - id: tiny-en\n    devices:\n      - {cpu}\n"
+    corrected = catalogue.build([("base.yaml", TINY)], [("overlay.yaml", overlay)]).require("tiny-en").device("cpu")
+    assert corrected is not None and corrected.decode_mb == 250

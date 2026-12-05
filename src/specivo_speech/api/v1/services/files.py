@@ -6,10 +6,11 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Request
-from pydantic import TypeAdapter
+from pydantic import Field, TypeAdapter
 from sqlalchemy import Connection
 
 from specivo_speech.api.blobs import blob_io
@@ -20,7 +21,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import file_resource
 from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel
 from specivo_speech.api.v1.schemas.files import FileList, FileListQuery, FileName, FileResource, FileStatus
-from specivo_speech.api.v1.services import forms
+from specivo_speech.api.v1.services import forms, retention
 from specivo_speech.api.v1.services.creates import (
     FILE,
     Answer,
@@ -32,18 +33,23 @@ from specivo_speech.api.v1.services.creates import (
     upload_body_limit,
 )
 from specivo_speech.blob.base import BlobStore, TenantBlobs
+from specivo_speech.core.errors import FileInUse
+from specivo_speech.core.retention import SourceExpiry, source_expiry
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
-from specivo_speech.store.repos import files, jobs
+from specivo_speech.store.repos import deletions, files
 from specivo_speech.store.repos.idempotency import Created
 from specivo_speech.store.rows import FileRow
 
 log = logging.getLogger("api.files")
 
 OPERATION = "files.create"
-UPLOAD_PARTS = ("filename", "client_ref", "metadata")
+UPLOAD_PARTS = ("filename", "client_ref", "metadata", "ttl_seconds")
 METADATA = TypeAdapter(Metadata)
+# ``ttl_seconds`` of an upload (added in 0.2.0); the deployment's cap applies as well.
+TTL_MIN_SECS = 60
+TTL_MAX_SECS = 36500 * 86400
 # How long a presigned download URL is valid.
 PRESIGN_SECS = 900
 
@@ -52,6 +58,7 @@ class UploadFields(RequestModel):
     filename: FileName | None = None
     client_ref: ClientRef | None = None
     metadata: str | None = None
+    ttl_seconds: int | None = Field(default=None, ge=TTL_MIN_SECS, le=TTL_MAX_SECS)
 
 
 @dataclass(frozen=True)
@@ -59,14 +66,17 @@ class FileFields:
     filename: str | None
     client_ref: str | None
     metadata: dict[str, Any] | None
+    ttl_seconds: int | None = None
 
     def fingerprint(self, size: int, sha256: str) -> str:
-        return fingerprint(OPERATION, {**self.__dict__, "bytes": size, "sha256": sha256})
+        fields = {k: v for k, v in self.__dict__.items() if k != "ttl_seconds" or v is not None}
+        return fingerprint(OPERATION, {**fields, "bytes": size, "sha256": sha256})
 
 
 def file_fields(texts: dict[str, str]) -> FileFields:
     fields = forms.form_fields(UploadFields, texts)
-    return FileFields(fields.filename, fields.client_ref, forms.json_part(fields.metadata, METADATA, "metadata"))
+    metadata = forms.json_part(fields.metadata, METADATA, "metadata")
+    return FileFields(fields.filename, fields.client_ref, metadata, fields.ttl_seconds)
 
 
 # -- create ------------------------------------------------------------------------
@@ -93,6 +103,7 @@ class _Create:
     async def create(self) -> Answer:
         upload = await self.reader.read()
         fields = file_fields(upload.texts)
+        retention.check_ttl(self.settings, fields.ttl_seconds)
         stored = await store_upload(self.blobs, upload.file, self.settings.max_upload_bytes)
         request_hash = fields.fingerprint(stored.size, stored.sha256)
         tenant = self.blobs.tenant
@@ -107,12 +118,13 @@ class _Create:
     def _insert(
         self, conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, request_hash: str
     ) -> FileRow:
-        row = files.create(conn, tenant, new_file(stored, fields))
+        own = retention.periods(conn, tenant, self.settings)
+        row = files.create(conn, tenant, new_file(stored, fields, source_expiry(own, fields.ttl_seconds)))
         self.idem.complete(conn, Created(FILE, row.id, 201, request_hash))
         return row
 
 
-def new_file(stored: StoredUpload, fields: FileFields) -> files.NewFile:
+def new_file(stored: StoredUpload, fields: FileFields, expiry: SourceExpiry) -> files.NewFile:
     return files.NewFile(
         id=stored.file_id,
         blob_key=stored.key,
@@ -121,6 +133,8 @@ def new_file(stored: StoredUpload, fields: FileFields) -> files.NewFile:
         filename=fields.filename,
         client_ref=fields.client_ref,
         metadata=fields.metadata,
+        keep_secs=expiry.keep_secs,
+        after_use=expiry.after_use,
     )
 
 
@@ -183,7 +197,16 @@ def readable(row: FileRow | None) -> FileRow:
         raise ApiError(409, ErrorCode.FILE_FAILED, "The file could not be stored or read.")
     if row.status == FileStatus.DELETED or not row.blob_key:
         raise ApiError(409, ErrorCode.FILE_DELETED, "The file's content was deleted.")
+    if expired(row):
+        raise ApiError(409, ErrorCode.FILE_DELETED, "The file has expired; its content is being deleted.")
     return row
+
+
+def expired(row: FileRow) -> bool:
+    """A file with a fixed expiry (``ttl_seconds``) that has passed: no new job and no
+    download may keep it alive until the sweep deletes it. An upload kept "after use"
+    is not: a new job is a use, and moves its expiry on (added in 0.2.0)."""
+    return row.expires_at is not None and row.keep_after_use_secs is None and row.expires_at <= datetime.now(UTC)
 
 
 @dataclass(frozen=True)
@@ -218,31 +241,43 @@ async def _stream(blobs: TenantBlobs, key: str) -> AsyncIterator[bytes]:
 # -- delete ------------------------------------------------------------------------
 
 
-def _delete(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> list[str]:
-    """Mark the file and its copies of the same audio (the recognition audio) deleted;
-    the blob keys to remove."""
-    # FOR UPDATE: waits for a job being created from the file (it holds FOR SHARE), so the
-    # job check below sees that job.
-    row = files.get(conn, tenant, file_id, lock="update")
-    if row is None:
+def _delete(
+    conn: Connection, tenant: TenantContext, file_id: uuid.UUID, key_id: uuid.UUID | None = None
+) -> deletions.Deletion:
+    """Mark the file, and what holds the same audio (its recognition audio and
+    conversions), deleted with a receipt; 404 when unknown, 409 ``file_in_use``."""
+    if files.get(conn, tenant, file_id) is None:
         raise not_found("file")
-    if row.status == FileStatus.DELETED:
-        return []
-    files.derived_copies(conn, tenant, file_id, lock="update")  # a job being created from a copy
-    if jobs.reads_file(conn, tenant, file_id):
-        raise ApiError(409, ErrorCode.FILE_IN_USE, "A queued or running job reads this file; cancel it first.")
-    files.mark_deleted(conn, tenant, file_id)
-    copies = files.delete_copies(conn, tenant, file_id)
-    return [key for key in (row.blob_key, *copies) if key]
+    try:
+        return deletions.delete_files(conn, tenant, [file_id], deletions.Asked("api", key_id=key_id))
+    except FileInUse:
+        raise ApiError(
+            409, ErrorCode.FILE_IN_USE, "A queued or running job reads this file; cancel it first."
+        ) from None
 
 
-async def delete(tenant: TenantContext, file_id: uuid.UUID, store: BlobStore) -> None:
-    async with abegin(tenant) as conn:
-        keys = await conn.run_sync(_delete, tenant, file_id)
+async def remove_blobs(tenant: TenantContext, store: BlobStore, deletion: deletions.Deletion) -> None:
+    """Remove a deletion's blobs, then record on its receipt how many went. A blob left
+    behind belongs to no live file: the blob sweep removes it later."""
     blobs = store.for_tenant(tenant)
-    for key in keys:
+    removed = 0
+    for key in deletion.keys:
         try:
             await blob_io(blobs.delete, key)
+            removed += 1
         except Exception as exc:
-            # The row says deleted already; a blob left behind is an orphan for the sweep.
-            log.warning("Could not remove the content of file %s: %s", file_id, str(exc).strip()[:200])
+            log.warning("Could not remove the content of a deleted file: %s", str(exc).strip()[:200])
+    if deletion.receipt_id is not None:
+        async with abegin(tenant) as conn:
+            await conn.run_sync(deletions.complete, tenant, deletion.receipt_id, removed)
+
+
+async def delete(
+    tenant: TenantContext, file_id: uuid.UUID, store: BlobStore, key_id: uuid.UUID | None = None
+) -> uuid.UUID | None:
+    """Delete the file and what goes with it; the receipt's id (None: it was deleted
+    already)."""
+    async with abegin(tenant) as conn:
+        deletion = await conn.run_sync(_delete, tenant, file_id, key_id)
+    await remove_blobs(tenant, store, deletion)
+    return deletion.receipt_id

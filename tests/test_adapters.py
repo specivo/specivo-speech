@@ -76,7 +76,7 @@ def test_adapter_modules_import_no_ml_library() -> None:
     """An adapter imports its library in ``load``, never at module import."""
     code = (
         "import sys\n"
-        "import specivo_speech.engines.host, specivo_speech.engines.silero, specivo_speech.engines.whisper\n"
+        "import specivo_speech.engines.pool, specivo_speech.engines.silero, specivo_speech.engines.whisper\n"
         "import specivo_speech.engines.gigaam_asr, specivo_speech.engines.align, specivo_speech.engines.diarize\n"
         "import specivo_speech.workers.inference\n"
         "heavy = {'torch', 'whisperx', 'faster_whisper', 'gigaam', 'pyannote', 'onnxruntime', 'ctranslate2'}\n"
@@ -196,6 +196,38 @@ def test_whisper_subset_stops_and_out_of_memory(tmp_path: Path, ctx: KitContext,
         list(failing.recognize(audio, CHUNKS, RecognizeOptions(), ctx=ctx))
 
 
+@pytest.mark.parametrize(("requested", "expected"), [(None, [2, 1]), (8, [2, 1]), (1, [1, 1, 1])])
+def test_whisper_never_decodes_more_than_its_own_batch(
+    tmp_path: Path, ctx: KitContext, requested: int | None, expected: list[int]
+) -> None:
+    """The model pool reserved decode memory for the worker's batch (2 here): a larger
+    request is capped at it, a smaller one (a retry after running out) is kept."""
+    fake = FakeWhisper()
+    list(_whisper(fake).recognize(_audio(tmp_path), CHUNKS, RecognizeOptions(batch_size=requested), ctx=ctx))
+    assert [len(batch) for batch, _ in fake.calls] == expected
+
+
+def test_whisper_out_of_memory_names_the_batch_in_use(tmp_path: Path, ctx: KitContext) -> None:
+    failing = _whisper(FakeWhisper(fail=RuntimeError("CUDA failed: out of memory")))
+    with pytest.raises(ResourceExhausted) as caught:
+        list(failing.recognize(_audio(tmp_path), CHUNKS, RecognizeOptions(batch_size=16), ctx=ctx))
+    assert caught.value.batch_size == 2
+
+
+def test_whisper_out_of_memory_while_detecting_names_no_batch(tmp_path: Path, ctx: KitContext) -> None:
+    """Detection is not batched: a smaller batch would not help, so the error names none."""
+    fake = FakeWhisper()
+
+    def overflow(pcm: Any) -> list[tuple[str, float]]:
+        raise RuntimeError("CUDA failed: out of memory")
+
+    fake.languages = overflow
+    chunks = [Chunk(c.index, c.start_ms, c.end_ms) for c in CHUNKS]
+    with pytest.raises(ResourceExhausted) as caught:
+        list(_whisper(fake).recognize(_audio(tmp_path), chunks, RecognizeOptions(), ctx=ctx))
+    assert caught.value.batch_size is None
+
+
 def test_whisper_keeps_the_detected_language_for_a_retry_of_the_rest(
     tmp_path: Path, ctx: KitContext, monkeypatch, caplog
 ) -> None:
@@ -274,8 +306,19 @@ def test_gigaam_out_of_memory_is_resource_exhausted(tmp_path: Path, ctx: KitCont
         raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
 
     fake.recognize = overflow
-    with pytest.raises(ResourceExhausted):
+    with pytest.raises(ResourceExhausted) as caught:
         list(_gigaam(fake).recognize(_audio(tmp_path), CHUNKS, RecognizeOptions(), ctx=ctx))
+    assert caught.value.batch_size == 2, "the batch in use, which the retry halves"
+
+
+@pytest.mark.parametrize(("requested", "expected"), [(16, [2, 1]), (1, [1, 1, 1])])
+def test_gigaam_never_decodes_more_than_its_own_batch(
+    tmp_path: Path, ctx: KitContext, requested: int, expected: list[int]
+) -> None:
+    fake = FakeGigaAM()
+    chunks = [Chunk(c.index, c.start_ms, c.end_ms, language="ru") for c in CHUNKS]
+    list(_gigaam(fake).recognize(_audio(tmp_path), chunks, RecognizeOptions(batch_size=requested), ctx=ctx))
+    assert [len(b) for b in fake.batches] == expected
 
 
 def test_gigaam_capabilities_and_the_realtime_call() -> None:
@@ -327,11 +370,14 @@ class AlignLoader:
         return FakeAlignModel(language)
 
 
-def _aligner(loader: AlignLoader) -> align.Wav2Vec2Aligner:
-    """The aligner with the plan's models for English and Thai."""
+EN_ALIGNER = catalogue.cached().require("wav2vec2-base-960h-en")
+TH_ALIGNER = catalogue.cached().require("wav2vec2-large-xlsr-53-th")
+
+
+def _aligner(loader: AlignLoader, entry: Any = EN_ALIGNER) -> align.Wav2Vec2Aligner:
+    """The aligner of one catalogue entry, loaded."""
     adapter = align.Wav2Vec2Aligner(backend=loader)
-    cat = catalogue.cached()
-    adapter.use({"en": cat.require("wav2vec2-base-960h-en"), "th": cat.require("wav2vec2-large-xlsr-53-th")})
+    adapter.load(entry, "cpu", "int8")
     return adapter
 
 
@@ -342,23 +388,26 @@ def _segments(language: str = "en") -> list[RecSegment]:
     ]
 
 
-def test_aligner_times_words_and_loads_a_language_on_demand(
-    tmp_path: Path, ctx: KitContext, monkeypatch, caplog
-) -> None:
+def test_aligner_times_words_with_its_entry(tmp_path: Path, ctx: KitContext, monkeypatch, caplog) -> None:
     loader = AlignLoader()
-    adapter = _aligner(loader)
-    adapter.load(None, "cpu", "int8")
-    assert loader.loaded == [], "nothing is preloaded"
+    adapter = align.Wav2Vec2Aligner(backend=loader)
+    with pytest.raises(RuntimeError, match="not loaded"):
+        adapter.align(_audio(tmp_path), _segments(), "en", ctx=ctx)
+    adapter.load(EN_ALIGNER, "cpu", "int8")
+    adapter.load(EN_ALIGNER, "cpu", "int8")
+    assert loader.loaded == ["en"] and adapter.language == "en", "loaded once"
     audio = _audio(tmp_path)
     out = run_aligner(adapter, audio, _segments(), "en", ctx, monkeypatch, caplog)
     assert [w.w for w in _timed(out[0])] == ["Good", "morning", "to", "you"], "an untimed word is left out"
     assert out[0].start_ms == 500 and out[0].end_ms == _timed(out[0])[-1].end_ms
-    run_aligner(adapter, audio, _segments("th"), "th", ctx, monkeypatch, caplog)
-    run_aligner(adapter, audio, _segments("th"), "th", ctx, monkeypatch, caplog)
-    assert loader.loaded == ["en", "th"] and adapter.language == "th", "one model at a time, on demand"
+    run_aligner(adapter, audio, _segments(), "en-US", ctx, monkeypatch, caplog)
+    adapter.load(TH_ALIGNER, "cpu", "int8")
+    assert loader.loaded == ["en", "th"] and adapter.language == "th", "another entry replaces the model"
+    adapter.unload()
+    assert adapter.language is None
 
 
-def test_aligner_without_a_model_for_the_language(tmp_path: Path, ctx: KitContext) -> None:
+def test_aligner_refuses_a_language_its_entry_does_not_cover(tmp_path: Path, ctx: KitContext) -> None:
     adapter = _aligner(AlignLoader())
     with pytest.raises(PermanentStageError) as raised:
         adapter.align(_audio(tmp_path), _segments("de"), "de", ctx=ctx)
@@ -437,3 +486,39 @@ def test_diarizer_stops_inside_the_pipeline_and_maps_out_of_memory(tmp_path: Pat
     adapter.load(PYANNOTE, "cpu", "int8")
     with pytest.raises(ResourceExhausted):
         adapter.diarize(_audio(tmp_path), DiarizeOptions(), ctx=KitContext(scratch_dir=tmp_path))
+
+
+def test_silero_unload_drops_the_cached_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """faster-whisper caches the ONNX session per process; an unload must clear it."""
+    cleared: list[int] = []
+
+    class _Cached:
+        def cache_clear(self) -> None:
+            cleared.append(1)
+
+    class _VadModule:
+        get_vad_model = _Cached()
+
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", _VadModule())
+    adapter = silero.SileroVad(backend=lambda: lambda pcm, options: [])
+    adapter.load()
+    adapter.unload()
+    assert cleared == [1]
+
+
+@pytest.mark.parametrize(
+    ("found", "candidates", "own", "expected"),
+    [
+        ([("en", 0.6), ("th", 0.3)], (), (), "en"),  # a model of every language: the best score
+        ([("en", 0.6), ("th", 0.3)], ("th",), (), "th"),  # held to the request's candidates
+        ([("en", 0.6), ("de", 0.3)], ("th", "lo"), (), "th"),  # no candidate scored: the first candidate
+        ([("en", 0.6), ("th", 0.3)], (), ("th",), "th"),  # a fine-tune: held to its own languages
+        ([("en", 0.6)], (), ("th", "lo"), "th"),  # its own not scored: its first language
+        ([("en", 0.6), ("lo", 0.2)], ("lo", "en"), ("th", "lo"), "lo"),  # both limits
+    ],
+)
+def test_whisper_language_choice(found, candidates, own, expected) -> None:
+    """One rule for the batch detection and the realtime path (``transcribe_pcm``)."""
+    from specivo_speech.engines.whisper import _best_language
+
+    assert _best_language(found, candidates, own) == expected

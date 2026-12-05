@@ -23,7 +23,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from sqlalchemy import Connection
 
@@ -53,10 +53,14 @@ def report_state(
         workers.update_state(conn, worker_id, state=state, current_job_id=None, **given)
 
 
-def claim(worker_id: uuid.UUID, config: QueueConfig) -> JobRow | None:
-    """Claim the best job of the worker's pools, with its event and the worker's state."""
+def claim(worker_id: uuid.UUID, config: QueueConfig, held: Sequence[str] = ()) -> JobRow | None:
+    """Claim the best job of the worker's pools, with its event and the worker's state.
+    ``held``: the models the worker has loaded, for affinity (``jobs.Affinity``)."""
+    affinity = jobs.Affinity(frozenset(held), config.affinity_max_skip_secs, config.affinity_window)
     with begin() as conn:
-        job = jobs.claim_next(conn, pools=config.pools, worker_id=worker_id, lease_secs=config.lease_secs)
+        job = jobs.claim_next(
+            conn, pools=config.pools, worker_id=worker_id, lease_secs=config.lease_secs, affinity=affinity
+        )
         if job is not None:
             tenant = TenantContext(job.tenant_id)
             job_events.add(conn, tenant, job.id, "claimed", {"worker_id": str(worker_id), "pool": job.pool})

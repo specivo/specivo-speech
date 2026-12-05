@@ -13,7 +13,7 @@ from pydantic import Field
 
 from specivo_speech.api.v1.schemas.common import ResponseModel, open_string
 
-WORKER_KINDS = ("inference", "media")
+WORKER_KINDS = ("inference", "media", "housekeeper")
 WORKER_STATES = ("starting", "loading", "idle", "busy", "draining", "error")
 BLOB_STORE_KINDS = ("local", "s3")
 
@@ -75,7 +75,9 @@ class WorkerStatus(ResponseModel):
 
     id: uuid.UUID
     kind: str = open_string(
-        WORKER_KINDS, "`inference`: it has a model host (and by default claims `media` jobs too); `media`: ffmpeg only."
+        WORKER_KINDS,
+        "`inference`: it has a model pool (and by default claims `media` jobs too); `media`: ffmpeg only; "
+        "`housekeeper` (added in 0.2.0): webhook delivery and the retention sweeps, no pools.",
     )
     pools: list[str] = Field(description="The pools it claims jobs from.")
     state: str = open_string(WORKER_STATES, "What it reported last.")

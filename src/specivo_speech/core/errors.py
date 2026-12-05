@@ -26,6 +26,18 @@ class ToolKilled(RuntimeError):
     (``cause: tool_killed``), so a second kill in a row fails the job."""
 
 
+class InvalidJobRequest(PermanentFileError):
+    """The job's stored request cannot be run (written by another release, or edited)."""
+
+
+class FileInUse(Exception):  # noqa: N818 (an outcome, not a failure)
+    """A file to delete, or one that would go with it, is read by a queued or running job."""
+
+
+class ScratchFull(RuntimeError):
+    """Not enough room in the scratch directory for this file now (retried later)."""
+
+
 class HandOverLimit(PermanentFileError):
     """The job moved between worker pools too often (``core.pools.MAX_HANDOVERS``)."""
 
@@ -40,7 +52,15 @@ MEDIA_REFUSALS: dict[str, str] = {
     "duration_too_long": "The recording is longer than this deployment accepts.",
     "file_too_large": "The file is larger than this deployment processes.",
     "media_limit_exceeded": "Reading the file took more time or resources than allowed.",
-    "media_check_failed": "The converted audio did not pass its checks (the file may be truncated).",
+    "media_check_failed": "The converted or edited audio did not pass its checks (the file may be truncated).",
+    # Added in 0.2.0 with conversions.
+    "stream_not_found": "The file has no audio stream with the requested index.",
+    "clip_out_of_range": "The requested clip starts after the end of the recording.",
+    "too_many_channels": "The audio stream has more channels than a split accepts.",
+    # Added in 0.2.0 with edits.
+    "range_out_of_bounds": "An edit range starts after the end of the recording.",
+    "range_too_short": "An edit range is too short to verify in the output's format.",
+    "beep_too_high": "The beep's frequency is too high for the output's sample rate.",
     # Not a refusal: the media stage failed (a tool killed twice, or no attempt left).
     "media_failed": "Preparing the media failed.",
 }

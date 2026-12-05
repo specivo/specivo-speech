@@ -10,8 +10,10 @@ from fastapi.responses import JSONResponse, Response
 
 from specivo_speech.api.blobs import Blobs
 from specivo_speech.api.v1.routers._contract import BATCH, READ, route
+from specivo_speech.api.v1.routers.deletion_receipts import RECEIPT_HEADER
 from specivo_speech.api.v1.routers.transcripts import (
     TRANSCRIPT_200,
+    TRANSCRIPT_410,
     TRANSCRIPT_422,
     TRANSCRIPT_RENDER_ERRORS,
     TranscriptOptions,
@@ -88,13 +90,21 @@ async def retry_job(principal: Writer, job_id: uuid.UUID) -> JSONResponse:
     status_code=status.HTTP_204_NO_CONTENT,
     response_class=Response,
     summary="Delete a job",
-    **route(scope=BATCH, errors={404: (), 409: ("job_active",), 422: ()}),
+    **route(
+        scope=BATCH,
+        errors={404: (), 409: ("job_active", "file_in_use"), 422: ()},
+        extra_responses={204: {"description": "Deleted.", "headers": RECEIPT_HEADER}},
+    ),
 )
 async def delete_job(principal: Writer, store: Blobs, job_id: uuid.UUID) -> Response:
-    """Delete the job, its events and its transcript. The input file is a resource of its own and
-    stays. A queued or running job: 409 `job_active` (cancel it first)."""
-    await jobs.delete(principal.tenant, job_id, store)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    """Delete the job, its events, its transcript and its output files (a conversion's or an edit's
+    `result.output_file_ids`: marked `deleted`, their content removed, with their recognition audio). The
+    input file is a resource of its own and stays. A queued or running job: 409 `job_active` (cancel it
+    first). An output that a queued or running job reads: 409 `file_in_use` (added in 0.2.0). When outputs
+    were deleted, `Deletion-Receipt` names the receipt (added in 0.2.0)."""
+    receipt_id = await jobs.delete(principal.tenant, job_id, store, principal.key_id)
+    headers = {"Deletion-Receipt": str(receipt_id)} if receipt_id else None
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers=headers)
 
 
 @router.get(
@@ -120,6 +130,7 @@ async def list_job_events(
         errors={
             404: (),
             409: ("transcript_not_ready", "transcript_unavailable"),
+            410: TRANSCRIPT_410,
             422: TRANSCRIPT_422,
             **TRANSCRIPT_RENDER_ERRORS,
         },
@@ -132,6 +143,7 @@ async def get_job_transcript(
 ) -> Response:
     """The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the
     job is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it
-    failed or was cancelled."""
+    failed or was cancelled; 410 `transcript_expired` or `transcript_deleted` once the transcript was
+    deleted (added in 0.2.0)."""
     reading = transcripts.Reading(principal.tenant, store, settings)
     return send(await transcripts.of_job(reading, job_id, options))

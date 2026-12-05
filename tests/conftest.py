@@ -40,6 +40,8 @@ def _ignore_dotenv() -> None:
         _settings_module.MediaSettings,
         _settings_module.SandboxSettings,
         _settings_module.DaemonSettings,
+        _settings_module.RetentionSettings,
+        _settings_module.HousekeeperSettings,
     ):
         cls.model_config["env_file"] = None
 
@@ -120,6 +122,10 @@ OTHER_API_KEY = keys.KEY_PREFIX + "south-admin-key-for-the-api-tests-0002"
 OPERATOR_API_KEY = keys.KEY_PREFIX + "operator-key-for-the-api-tests-000003"
 
 
+# The key that seals secrets in the tests (SPEECH_SECRET_KEY).
+TEST_SECRET_KEY = "test-secret-key-for-sealing-webhook-secrets-0001"
+
+
 def database_settings() -> DatabaseSettings:
     return DatabaseSettings(
         ENVIRONMENT="development",
@@ -142,6 +148,7 @@ def get_test_settings(data_dir: Path | None = None) -> Settings:
         POSTGRES_PASSWORD="devpassword",
         POSTGRES_DB="transcribe",
         BLOB_LOCAL_DIR=str(base / "blobs"),
+        SPEECH_SECRET_KEY=TEST_SECRET_KEY,
     )
 
 
@@ -183,10 +190,12 @@ def _stored_transcripts_are_valid(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _fresh_readiness() -> None:
-    """``/readyz`` reuses its result for two seconds: every test probes afresh."""
+    """``/readyz`` (API and realtime) reuses its result for two seconds: every test probes afresh."""
     from specivo_speech.api.v1.services.status import READY
+    from specivo_speech.realtime.main import DATABASE_READY
 
     READY.clear()
+    DATABASE_READY.clear()
 
 
 @pytest.fixture(scope="session")

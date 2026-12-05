@@ -5,6 +5,11 @@
 # BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
 # other id is unknown. Shipped entries never set `use`; an overlay may. `models install`
 # installs non_commercial and unknown models only with `--accept-licence <id>`.
+# Memory (see docs/development/measuring-model-memory.md): `memory_mb` is what the loaded
+# model holds, `decode_mb` the working memory a running job needs on top (reserved by the
+# model pool for the running job's models only). The CPU figures are measured by model
+# class (architecture and size) with int8 CTranslate2 or float32 torch on arm64, plus a margin
+# of about 10 %; the CUDA figures are estimates (`measured` is false).
 
 models:
   # A Transformers checkpoint: `models install` converts it to CTranslate2 (int8 for
@@ -20,11 +25,15 @@ models:
       word_timings: none
       punctuation: true
       language_detection: false
-      max_chunk_ms: 30000
+      # Shorter than Whisper's 30 s window: when speech fills a whole window to its end,
+      # this fine-tune drops or invents the last sentence (measured on a 30 s Thai
+      # reference recording; two chunks cut at a pause decode it almost exactly). The
+      # chunk planner then cuts at an earlier pause (docs/operators/models.md).
+      max_chunk_ms: 20000
       batching: true
     devices:
       - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 10000}
-      - {device: cpu, compute_types: [int8, float32], memory_mb: 10000}
+      - {device: cpu, compute_types: [int8, float32], memory_mb: 2900, decode_mb: 10200, measured: true}
     licence:
       code: MIT
       weights: Apache-2.0

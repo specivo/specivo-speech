@@ -14,12 +14,12 @@ from typing import Any
 from sqlalchemy import Connection
 
 from specivo_speech.blob.base import TenantBlobs
-from specivo_speech.core.errors import SourceMissing
+from specivo_speech.core.errors import FileInUse, SourceMissing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue import claims
 from specivo_speech.stages.errors import StageStopped
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import files, job_events, jobs
+from specivo_speech.store.repos import deletions, files, job_events, jobs
 from specivo_speech.store.rows import FileRow, JobRow
 
 log = logging.getLogger("daemon.job")
@@ -87,3 +87,42 @@ def job_scratch(base: Path | None, job_id: uuid.UUID) -> Generator[Path]:
         yield directory.resolve()
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+
+
+def remove_blobs(blobs: TenantBlobs, keys: list[str]) -> int:
+    """Remove these blobs; how many went. One that cannot be removed belongs to no live
+    file, so the blob sweep removes it later."""
+    removed = 0
+    for key in keys:
+        try:
+            blobs.delete(key)
+            removed += 1
+        except Exception as exc:
+            log.warning("Could not remove blob of tenant %s: %s", blobs.tenant.tenant_id, str(exc).strip()[:200])
+    return removed
+
+
+def release_source(blobs: TenantBlobs, job: JobRow, file: FileRow, retention: str) -> None:
+    """After success: drop the input's content, and its recognition audio (never a
+    conversion: those are the client's own, the job's outputs among them), when
+    the request's retention is ``delete_on_success`` and no other queued or running job
+    reads them (the last of them releases it, when its own retention says so). A
+    deletion receipt (cause ``retention``) records it.
+
+    The job has succeeded (committed) already: a failure here is logged, never reported
+    as the job's failure.
+    """
+    if retention != "delete_on_success":
+        return
+    tenant = blobs.tenant
+    try:
+        with begin(tenant) as conn:
+            deletion = deletions.delete_files(conn, tenant, [file.id], deletions.Asked("retention", job_id=job.id))
+        removed = remove_blobs(blobs, deletion.keys)
+        if deletion.receipt_id is not None:
+            with begin(tenant) as conn:
+                deletions.complete(conn, tenant, deletion.receipt_id, removed)
+    except FileInUse:
+        log.info("Job %s succeeded; its source stays for the other jobs that read it", job.id)
+    except Exception as exc:
+        log.warning("Job %s succeeded, but its source could not be released: %s", job.id, exc)

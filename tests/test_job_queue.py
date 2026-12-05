@@ -24,6 +24,7 @@ from specivo_speech.store.repos import jobs, tenants
 from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.store.tables import outbox_events
 from specivo_speech.store.tables import tenants as tenants_table
+from specivo_speech.store.types import utc_after
 from tests import helpers
 from tests.conftest import Tenant
 
@@ -48,11 +49,7 @@ def _get(tenant: Tenant, job_id: uuid.UUID):
 
 def _expire_leases() -> None:
     with guard.unguarded(), begin() as conn:
-        conn.execute(
-            update(jobs_table)
-            .where(jobs_table.c.status == "running")
-            .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1))
-        )
+        conn.execute(update(jobs_table).where(jobs_table.c.status == "running").values(lease_expires_at=utc_after(-1)))
 
 
 def _claim_or_none(worker: uuid.UUID = helpers.WORKER, pools: tuple[str, ...] = ("inference",)):
@@ -72,17 +69,8 @@ def _outbox_types() -> list[str]:
 class TestClaim:
     def test_a_retry_whose_backoff_ended_goes_before_newer_jobs(self, north: Tenant) -> None:
         retried, newer = _job(north), _job(north)
-        with guard.unguarded(), begin() as conn:
-            conn.execute(
-                update(jobs_table)
-                .where(jobs_table.c.id == retried)
-                .values(run_after=datetime.now(UTC) - timedelta(seconds=1))
-            )
-            conn.execute(
-                update(jobs_table)
-                .where(jobs_table.c.id == newer)
-                .values(run_after=datetime.now(UTC) - timedelta(seconds=30))
-            )
+        helpers.set_run_after(retried, 1)
+        helpers.set_run_after(newer, 30)
         # same priority: the job claimable for longer comes first, whatever its id
         assert [helpers.claim().id for _ in range(2)] == [newer, retried]
 
@@ -94,12 +82,7 @@ class TestClaim:
     def test_other_pools_and_future_jobs_wait(self, north: Tenant) -> None:
         _job(north, pool="media")
         later = _job(north)
-        with guard.unguarded(), begin() as conn:
-            conn.execute(
-                update(jobs_table)
-                .where(jobs_table.c.id == later)
-                .values(run_after=datetime.now(UTC) + timedelta(hours=1))
-            )
+        helpers.set_run_after(later, -3600)
         assert _claim_or_none() is None
 
     def test_a_suspended_tenants_jobs_wait_and_resume_on_activate(self, north: Tenant, south: Tenant) -> None:
@@ -121,7 +104,7 @@ class TestClaim:
         assert (job.status, job.claimed_by) == ("running", helpers.WORKER)
         assert job.lease_expires_at is not None and job.started_at is not None
         assert job.pool == "inference"
-        assert timedelta(seconds=290) < job.lease_expires_at - datetime.now(UTC) < timedelta(seconds=310)
+        assert timedelta(seconds=290) < job.lease_expires_at - helpers.db_now() < timedelta(seconds=310)
 
     def test_concurrent_workers_never_take_the_same_job(self, north: Tenant) -> None:
         for _ in range(20):
@@ -166,6 +149,125 @@ class TestPools:
         assert job.pool == "inference"
 
 
+def _planned(
+    tenant: Tenant, recognizer: str, aligner: str | None = None, priority: int = 5, ago: float = 0.0
+) -> uuid.UUID:
+    """An inference job whose plan uses ``recognizer`` (and ``aligner`` for English),
+    claimable since ``ago`` seconds."""
+    alignment = {"status": "planned", "models": {"en": aligner}} if aligner else {"status": "not_requested"}
+    plan = {"version": 1, "stages": {"recognition": {"status": "planned", "model": recognizer}, "alignment": alignment}}
+    with begin() as conn:
+        job_id = jobs.create(
+            conn,
+            tenant.context,
+            jobs.NewJob(
+                id=new_id(), request={}, plan=plan, pool="inference", priority=priority, primary_model_id=recognizer
+            ),
+        ).id
+    if ago:
+        helpers.set_run_after(job_id, ago)
+    return job_id
+
+
+def _claim_holding(*held: str, max_skip: float = 120, window: int = 32, pools: tuple[str, ...] = ("inference",)):
+    affinity = jobs.Affinity(frozenset(held), max_skip, window)
+    with begin() as conn:
+        job = jobs.claim_next(conn, pools=pools, worker_id=helpers.WORKER, lease_secs=300, affinity=affinity)
+    return job.id if job is not None else None
+
+
+class TestAffinity:
+    def test_a_job_whose_model_is_held_goes_first_within_its_priority(self, north: Tenant) -> None:
+        other = _planned(north, "whisper-small", ago=30)
+        held = _planned(north, "gigaam-v4-ctc", ago=20)
+        assert _claim_holding("gigaam-v4-ctc") == held
+        assert _claim_holding("gigaam-v4-ctc") == other, "then the rest in order"
+
+    def test_without_held_models_the_order_is_unchanged(self, north: Tenant) -> None:
+        first, second = _planned(north, "whisper-small", ago=30), _planned(north, "gigaam-v4-ctc", ago=20)
+        assert [_claim_holding(), _claim_holding()] == [first, second]
+        first, second = _planned(north, "whisper-small", ago=30), _planned(north, "gigaam-v4-ctc", ago=20)
+        assert [_claim_holding("gigaam-v4-ctc", max_skip=0)] == [first], "0 turns affinity off"
+        assert _claim_holding() == second
+
+    def test_priority_wins_over_affinity(self, north: Tenant) -> None:
+        urgent = _planned(north, "whisper-small", priority=8, ago=1)
+        _planned(north, "gigaam-v4-ctc", priority=5, ago=60)
+        assert _claim_holding("gigaam-v4-ctc") == urgent
+
+    def test_the_recogniser_counts_more_than_an_aligner_and_ties_keep_the_order(self, north: Tenant) -> None:
+        head = _planned(north, "whisper-base", ago=50)
+        aligner_only = _planned(north, "whisper-base", "wav2vec2-base-960h-en", ago=40)
+        recogniser = _planned(north, "whisper-small", ago=30)
+        both = _planned(north, "whisper-small", "wav2vec2-base-960h-en", ago=20)
+        later_both = _planned(north, "whisper-small", "wav2vec2-base-960h-en", ago=10)
+        held = ("whisper-small", "wav2vec2-base-960h-en")
+        assert [_claim_holding(*held) for _ in range(3)] == [both, later_both, recogniser]
+        assert [_claim_holding(*held) for _ in range(2)] == [aligner_only, head]
+
+    def test_a_job_claimable_for_the_bound_is_never_skipped(self, north: Tenant) -> None:
+        overdue = _planned(north, "whisper-small", ago=200)
+        held = _planned(north, "gigaam-v4-ctc", ago=10)
+        assert _claim_holding("gigaam-v4-ctc", max_skip=120) == overdue
+        assert _claim_holding("gigaam-v4-ctc", max_skip=120) == held
+
+    def test_no_job_starves_under_a_stream_of_affine_jobs(self, north: Tenant) -> None:
+        """New jobs for the held model keep coming; the other job waits at most the bound."""
+        starving = _planned(north, "whisper-small", ago=0)
+        taken: list[uuid.UUID] = []
+        for step in range(12):
+            age = (step + 1) * 15  # the starving job has waited this long when the step claims
+            helpers.set_run_after(starving, age)
+            _planned(north, "gigaam-v4-ctc", ago=1)
+            job = _claim_holding("gigaam-v4-ctc", max_skip=120)
+            assert job is not None
+            taken.append(job)
+            if job == starving:
+                assert age >= 120, "taken only once it reached the bound"
+                break
+        assert starving in taken and len(taken) == 8, "skipped while under 120 s, taken at 120 s"
+
+    def test_affinity_looks_only_at_the_window(self, north: Tenant) -> None:
+        first = _planned(north, "whisper-small", ago=50)
+        _planned(north, "whisper-small", ago=40)
+        _planned(north, "gigaam-v4-ctc", ago=30)
+        assert _claim_holding("gigaam-v4-ctc", window=2) == first
+
+    def test_a_handed_over_job_counts_its_wait_from_the_hand_over(self, north: Tenant) -> None:
+        """Submitted long ago, converted just now: claimable in the inference pool from the
+        hand-over, so affinity may still pass it over within the bound."""
+        converted = _planned(north, "whisper-small", ago=300)
+        with guard.unguarded(), begin() as conn:
+            conn.execute(update(jobs_table).where(jobs_table.c.id == converted).values(pool="media"))
+        job = helpers.claim(pools=("media",))
+        with begin() as conn:
+            assert jobs.hand_over(conn, north.context, job.id, worker_id=helpers.WORKER, pool="inference")
+        handed = _get(north, converted)
+        assert handed.run_after > helpers.db_now() - timedelta(seconds=5)
+        held = _planned(north, "gigaam-v4-ctc")
+        assert _claim_holding("gigaam-v4-ctc", max_skip=120) == held
+        assert _claim_holding("gigaam-v4-ctc", max_skip=120) == converted
+
+    def test_media_jobs_ignore_affinity(self, north: Tenant) -> None:
+        media = _job(north, pool="media")
+        assert _claim_holding("whisper-small", pools=("media",)) == media
+
+    def test_a_job_taken_meanwhile_falls_back_to_the_best(self, north: Tenant, monkeypatch: pytest.MonkeyPatch) -> None:
+        head = _planned(north, "whisper-small", ago=30)
+        affine = _planned(north, "gigaam-v4-ctc", ago=20)
+        real = jobs._affine_choice
+
+        def taken_meanwhile(conn, pool, affinity):
+            chosen = real(conn, pool, affinity)
+            assert chosen == affine
+            with guard.unguarded():
+                conn.execute(update(jobs_table).where(jobs_table.c.id == affine).values(run_after=utc_after(3600)))
+            return chosen
+
+        monkeypatch.setattr(jobs, "_affine_choice", taken_meanwhile)
+        assert _claim_holding("gigaam-v4-ctc") == head
+
+
 class TestLease:
     def test_the_owner_extends_it_others_do_not(self, north: Tenant) -> None:
         _job(north)
@@ -173,7 +275,7 @@ class TestLease:
         with begin() as conn:
             assert jobs.extend_lease(conn, north.context, job.id, worker_id=helpers.WORKER, lease_secs=600)
             assert not jobs.extend_lease(conn, north.context, job.id, worker_id=OTHER_WORKER, lease_secs=600)
-        assert _get(north, job.id).lease_expires_at - datetime.now(UTC) > timedelta(seconds=590)
+        assert _get(north, job.id).lease_expires_at - helpers.db_now() > timedelta(seconds=590)
 
     def test_an_expired_lease_returns_the_job_without_spending_an_attempt(self, north: Tenant) -> None:
         _job(north)
@@ -288,7 +390,7 @@ class TestFailure:
             outcome = jobs.record_failure(conn, tenant, job_id, worker_id=helpers.WORKER, failure=failure)
         assert outcome == jobs.FailureOutcome("queued", 1, 60)
         job = _get(north, job_id)
-        assert job.status == "queued" and job.run_after > datetime.now(UTC) + timedelta(seconds=55)
+        assert job.status == "queued" and job.run_after > helpers.db_now() + timedelta(seconds=55)
         assert _claim_or_none() is None
 
     def test_the_backoff_doubles_with_jitter_under_the_cap(self) -> None:
@@ -303,12 +405,13 @@ class TestFailure:
         job_id = _job(north)
         job = helpers.claim()
         config = QueueConfig(backoff_secs=100, backoff_jitter=0.2)
-        started = datetime.now(UTC)
+        started = helpers.db_now()
         outcome = failures.record_failure(job, RuntimeError("transient"), helpers.WORKER, config)
         assert outcome is not None and outcome.status == "queued" and outcome.delay_secs is not None
         assert 80 <= outcome.delay_secs <= 100
         waits = _get(north, job_id).run_after - started
-        assert timedelta(seconds=79) < waits < timedelta(seconds=101)
+        # the stored wait is the reported delay plus the time the call took
+        assert timedelta(0) <= waits - timedelta(seconds=outcome.delay_secs) < timedelta(seconds=5)
 
     def test_a_permanent_failure_fails_at_once(self, north: Tenant) -> None:
         job_id = _job(north)
@@ -487,6 +590,8 @@ class TestConstraints:
 class TestTenants:
     def test_a_deleted_tenant_is_a_scrubbed_tombstone(self, north: Tenant) -> None:
         with begin() as conn:
+            assert not tenants.mark_deleted(conn, north.id)  # only after a purge started
+            assert tenants.mark_deleting(conn, north.id)
             assert tenants.mark_deleted(conn, north.id)
             assert tenants.get_by_name(conn, "north") is None
             reused = tenants.create(conn, name="north")
@@ -553,7 +658,7 @@ class TestSweep:
             conn.execute(
                 update(workers_table)
                 .where(workers_table.c.id == old)
-                .values(state="stopped", heartbeat_at=datetime.now(UTC) - timedelta(days=8))
+                .values(state="stopped", heartbeat_at=utc_after(-8 * 86400))
             )
         assert recovery.prune_worker_rows(7 * 86400) == 1
         with guard.unguarded(), begin() as conn:

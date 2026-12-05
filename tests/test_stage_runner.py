@@ -229,10 +229,65 @@ def test_retry_after_is_honoured_and_capped() -> None:
 
 
 def test_out_of_memory_halves_the_batch_size() -> None:
-    recognizer = Recognizer(fail_after=(0, ResourceExhausted("out of memory")))
+    recognizer = Recognizer(fail_after=(0, ResourceExhausted("out of memory", batch_size=12)))
     stage = _recognition(recognizer, options=RecognizeOptions(batch_size=12))
     _runner(Journal()).run([stage], _state())
     assert recognizer.batch_sizes == [12, 6]
+
+
+def test_out_of_memory_halves_the_batch_the_recogniser_used_not_a_default() -> None:
+    """A worker with WHISPER_BATCH_SIZE=4: the first retry decodes 2 at once, not 8."""
+    recognizer = Recognizer(fail_after=(0, ResourceExhausted("out of memory", batch_size=4)))
+    _runner(Journal()).run([_recognition(recognizer)], _state())
+    assert recognizer.batch_sizes == [None, 2]
+
+
+def test_out_of_memory_halves_down_to_one_then_the_stage_fails() -> None:
+    recognizer = Recognizer(fail_always=ResourceExhausted("out of memory", batch_size=2))
+    with pytest.raises(StageFailed) as caught:
+        _runner(Journal()).run([_recognition(recognizer)], _state())
+    assert isinstance(caught.value.cause, ResourceExhausted)
+    assert recognizer.batch_sizes == [None, 1, 1]
+
+
+def test_out_of_memory_without_a_known_batch_leaves_the_batch_alone() -> None:
+    """Work that was not batched (no size in the error): nothing to halve, so the
+    recogniser keeps its own size instead of a guessed one."""
+    recognizer = Recognizer(fail_after=(0, ResourceExhausted("out of memory")))
+    _runner(Journal()).run([_recognition(recognizer)], _state())
+    assert recognizer.batch_sizes == [None, None]
+
+
+class FailingInTurn(Recognizer):
+    """Raises the next of ``errors`` at the first chunk of each call, until none is left."""
+
+    def __init__(self, *errors: Exception) -> None:
+        super().__init__()
+        self.errors = list(errors)
+
+    def recognize(
+        self, audio: AudioRef, chunks: Sequence[Chunk], options: RecognizeOptions, *, ctx: Any
+    ) -> Iterator[RecognizedChunk]:
+        if self.errors:
+            self.fail_after = (0, self.errors.pop(0))
+        return super().recognize(audio, chunks, options, ctx=ctx)
+
+
+def test_out_of_memory_without_a_batch_keeps_an_earlier_halving() -> None:
+    """A batch that ran out at 8, then an unbatched error: the retry stays at 4."""
+    recognizer = FailingInTurn(ResourceExhausted("out of memory", batch_size=8), ResourceExhausted("out of memory"))
+    _runner(Journal()).run([_recognition(recognizer)], _state())
+    assert recognizer.batch_sizes == [None, 4, 4]
+
+
+def test_a_halved_batch_carries_to_the_next_recogniser_of_the_stage() -> None:
+    """Recognisers taking turns share the stage's batch: once one ran out, the next one
+    decodes the halved batch too (each caps it at its own size)."""
+    english = Recognizer(fail_after=(0, ResourceExhausted("out of memory", batch_size=4)))
+    thai = Recognizer()
+    routes = (Route(english, model_id="fake-en", languages=("en",)), Route(thai, model_id="fake-th", languages=("th",)))
+    _runner(Journal()).run([PlannedStage(StageName.RECOGNITION, routes=routes)], _state())
+    assert english.batch_sizes == [None, 2] and thai.batch_sizes == [2]
 
 
 def test_a_required_stage_failing_every_try_raises_stage_failed() -> None:
