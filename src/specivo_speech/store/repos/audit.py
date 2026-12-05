@@ -85,7 +85,7 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
     Action.WEBHOOK_ENDPOINT_UPDATED: frozenset({"fields", "enabled", "default"}),
     Action.WEBHOOK_ENDPOINT_DELETED: frozenset(),
     Action.WEBHOOK_ENDPOINT_SECRET_ROTATED: frozenset({"previous_revoked"}),
-    Action.WEBHOOK_ENDPOINT_PREVIOUS_SECRET_REVOKED: frozenset({"had_previous"}),
+    Action.WEBHOOK_ENDPOINT_PREVIOUS_SECRET_REVOKED: frozenset(),
     Action.WEBHOOK_ENDPOINT_AUTO_DISABLED: frozenset({"failing_days"}),
     Action.FILE_DELETED: frozenset({"receipt_id", "files"}),
     Action.TRANSCRIPT_DELETED: frozenset({"receipt_id"}),

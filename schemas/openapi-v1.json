@@ -3139,7 +3139,7 @@
           "jobs"
         ],
         "summary": "Delete a job",
-        "description": "Delete the job, its events, its transcript and its output files (a conversion's or an edit's\n`result.output_file_ids`: marked `deleted`, their content removed, with their recognition audio). The\ninput file is a resource of its own and stays. A queued or running job: 409 `job_active` (cancel it\nfirst). An output that a queued or running job reads: 409 `file_in_use` (added in 0.2.0). When outputs\nwere deleted, `Deletion-Receipt` names the receipt (added in 0.2.0).",
+        "description": "Delete the job, its events, its transcript and its output files (a conversion's or an edit's\n`result.output_file_ids`: marked `deleted`, their content removed, with their recognition audio). The\ninput file is a resource of its own and stays. A queued or running job: 409 `job_active` (cancel it\nfirst). An output that a queued or running job reads: 409 `file_in_use` (added in 0.2.0).\n`Deletion-Receipt` names the receipt (added in 0.2.0; since 0.3.0 also when no outputs went with the\njob: the receipt then lists the job).",
         "operationId": "delete_job_v1_jobs__job_id__delete",
         "security": [
           {
@@ -6946,7 +6946,7 @@
           "webhooks"
         ],
         "summary": "Rotate the signing secret",
-        "description": "A new secret, shown once. For 24 hours deliveries carry two signatures (new and old) in\n`webhook-signature`, so the receiver can switch without missing one; with\n`{\"revoke_previous\": true}` (added in 0.3.0) the old secret stops signing at once.",
+        "description": "A new secret, shown once. For 24 hours deliveries carry two signatures (new and old) in\n`webhook-signature`, so the receiver can switch without missing one; with\n`{\"revoke_previous\": true}` (added in 0.3.0) the old secret stops signing from the next attempt\n(one already in flight may still carry it).",
         "operationId": "rotate_secret_v1_webhook_endpoints__endpoint_id__rotate_secret_post",
         "security": [
           {
@@ -7169,7 +7169,7 @@
           "webhooks"
         ],
         "summary": "Stop the previous signing secret now",
-        "description": "After a rotation, the replaced secret stops signing now instead of 24 hours after the\nrotation (`previous_secret_expires_at` becomes null). Nothing changes without one. Added in 0.3.0.",
+        "description": "After a rotation, the replaced secret stops signing from the next attempt instead of 24 hours\nafter the rotation (`previous_secret_expires_at` becomes null). Nothing changes without one. Added in 0.3.0.",
         "operationId": "revoke_previous_secret_v1_webhook_endpoints__endpoint_id__revoke_previous_secret_post",
         "security": [
           {
@@ -14065,7 +14065,7 @@
           "default": {
             "type": "boolean",
             "title": "Default",
-            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone. Without a default they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
             "default": false
           },
           "created_at": {
@@ -14135,7 +14135,7 @@
           "default": {
             "type": "boolean",
             "title": "Default",
-            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone. Without a default they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
             "default": false
           }
         },
@@ -14331,7 +14331,7 @@
           "default": {
             "type": "boolean",
             "title": "Default",
-            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone. Without a default they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
             "default": false
           },
           "created_at": {
@@ -14385,7 +14385,7 @@
           "revoke_previous": {
             "type": "boolean",
             "title": "Revoke Previous",
-            "description": "`true`: the current secret (and any earlier one) stops signing at once, for a secret that leaked; deliveries carry only the new signature. `false` (default): it keeps signing for 24 hours.",
+            "description": "`true`: the current secret (and any earlier one) stops signing from the next attempt, for a secret that leaked; attempts already in flight (at most the deployment's `WEBHOOK_TIMEOUT_SECS`) may still carry it. `false` (default): it keeps signing for 24 hours.",
             "default": false
           }
         },

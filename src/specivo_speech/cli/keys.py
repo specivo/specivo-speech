@@ -255,7 +255,8 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
     return 0
 
 
-# ``tenants.policy`` key of the egress allowance (``webhooks.egress.TENANT_POLICY_KEY``).
+# ``tenants.policy`` key of the egress allowance; a test keeps it equal to
+# ``webhooks.egress.TENANT_POLICY_KEY`` (that module needs the server extra).
 EGRESS_KEY = "egress_allow_cidrs"
 _UNCHANGED: Any = object()
 

@@ -140,16 +140,17 @@ def targets(
     conn: Connection, tenant: TenantContext, event_type: str, happened_at: datetime, named: uuid.UUID | None = None
 ) -> list[WebhookEndpointRow]:
     """The endpoints an event goes to: the one it names (``named``: the job's endpoint),
-    else the tenant's default endpoint, else every endpoint; of those, the ones that are
-    enabled, receive ``event_type`` and existed when it happened (an endpoint never gets
-    events from before it was registered). A named endpoint that is gone, or a default
-    that is off or does not receive the type, gets the event alone: nothing is sent."""
+    else the tenant's default endpoint when it subscribes to ``event_type`` (even while
+    disabled: turning it off stops its events), else every endpoint (a default without
+    the type does not swallow it); of those, the ones that are enabled, receive the type
+    and existed when it happened (an endpoint never gets events from before it was
+    registered). A named endpoint that is gone gets the event alone: nothing is sent."""
     stmt = select(_T).where(_T.c.tenant_id == tenant.tenant_id).order_by(_T.c.id)
     rows = all_rows(conn, stmt, WebhookEndpointRow)
     if named is not None:
         rows = [r for r in rows if r.id == named]
-    elif any(r.is_default for r in rows):
-        rows = [r for r in rows if r.is_default]
+    else:
+        rows = [r for r in rows if r.is_default and event_type in (r.events or [])] or rows
     return [r for r in rows if _receives(r, event_type, happened_at)]
 
 
@@ -170,10 +171,10 @@ def tenants_receiving(conn: Connection, event_type: str) -> list[uuid.UUID]:
 def revoke_previous_secret(
     conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID
 ) -> WebhookEndpointRow | None:
-    """The previous secret stops signing now (nothing changes without one)."""
+    """The previous secret stops signing now; None when there is none (or no endpoint)."""
     stmt = (
         update(_T)
-        .where(*_own(tenant, endpoint_id))
+        .where(*_own(tenant, endpoint_id), _T.c.previous_secret.is_not(None))
         .values(previous_secret=None, previous_secret_expires_at=None, updated_at=utcnow())
         .returning(*_T.c)
     )

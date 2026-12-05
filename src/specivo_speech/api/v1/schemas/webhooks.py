@@ -63,7 +63,9 @@ Events = Annotated[
 ]
 DEFAULT_TEXT = (
     "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and "
-    "file events, go to the default alone. Without a default they go to every endpoint that receives them. "
+    "file events, go to the default alone when it subscribes to their type (also while it is disabled: then "
+    "nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every "
+    "endpoint that receives them. "
     "Making one the default makes the previous default an ordinary endpoint."
 )
 

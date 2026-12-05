@@ -24,7 +24,7 @@ from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import clock, deletions, outbox
 from specivo_speech.store.repos.expiry import GoneJob
-from specivo_speech.store.tables import files, outbox_events, tenants
+from specivo_speech.store.tables import audit_log, files, outbox_events, tenants
 from specivo_speech.webhooks import dispatch, signing
 from specivo_speech.webhooks.egress import EgressPolicy, intersect, parse_networks
 from tests import helpers, v1
@@ -180,6 +180,24 @@ async def test_patch_moves_the_default_and_refuses_null(client):
     assert [e["id"] for e in listed if e["default"]] == [second["id"]]  # a 404 changed nothing
 
 
+async def test_a_default_without_the_type_does_not_swallow_it(client, receiver, north: Tenant):
+    from specivo_speech.housekeeper import notices
+
+    await client.post(
+        "/v1/webhook-endpoints",
+        json={"url": receiver.url, "events": ["job.succeeded"], "default": True},
+        headers=auth_headers(),
+    )
+    await register(client, _second_receiver_url(receiver), events=["file.expiring"])
+    file = await v1.upload(client)
+    with guard.unguarded(), begin() as conn:
+        soon = clock.now(conn) + timedelta(hours=1)
+        conn.execute(update(files).where(files.c.id == uuid.UUID(file["id"])).values(expires_at=soon))
+    assert notices.notify_expiring(24 * 3600, 50, lambda: False) == (1, 0)
+    [(path, body)] = _delivered(receiver)
+    assert path == "/hooks/other" and body["type"] == "file.expiring"
+
+
 async def test_a_disabled_default_takes_the_events_with_it(client, receiver, test_settings):
     default = await client.post(
         "/v1/webhook-endpoints",
@@ -248,6 +266,13 @@ async def test_the_previous_secret_can_be_revoked_after_a_rotation(client, recei
     assert len(receiver.received[0].headers["webhook-signature"].split()) == 1
     missing = await client.post(f"/v1/webhook-endpoints/{uuid.uuid4()}/revoke-previous-secret", headers=auth_headers())
     assert missing.status_code == 404
+    again = await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/revoke-previous-secret", headers=auth_headers())
+    assert again.status_code == 200 and again.json()["updated_at"] == resp.json()["updated_at"]  # nothing to revoke
+    with guard.unguarded(), begin() as conn:
+        revoked = conn.execute(
+            select(audit_log.c.target_id).where(audit_log.c.action == "webhook_endpoint.previous_secret_revoked")
+        ).scalars()
+        assert list(revoked) == [endpoint["id"]]  # one row: the no-op wrote none
 
 
 async def test_rotation_with_an_empty_body_keeps_the_previous_secret(client):
@@ -413,6 +438,14 @@ async def test_deleting_a_job_sends_job_deleted_to_its_endpoint(client, receiver
     [(path, body)] = _delivered(receiver)
     assert path == "/hooks/speech" and body["type"] == "job.deleted"
     assert body["data"]["job"]["id"] == job_id and body["data"]["job"]["cause"] == "api"
+    assert body["data"]["job"]["receipt_id"] is not None  # no outputs went with it: the job's own receipt
+
+
+def test_the_cli_policy_key_is_the_egress_key():
+    from specivo_speech.cli.keys import EGRESS_KEY
+    from specivo_speech.webhooks.egress import TENANT_POLICY_KEY
+
+    assert EGRESS_KEY == TENANT_POLICY_KEY
 
 
 def test_expired_job_records_send_job_deleted(north: Tenant):

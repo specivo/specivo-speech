@@ -184,13 +184,13 @@ class _Submit:
         prepared = copy is not None
         audio_ms = admission.estimated_audio_ms(copy or file, self.settings)
         route = (pools.INFERENCE,) if prepared else (pools.MEDIA, pools.INFERENCE)
+        webhooks.check_job_endpoint(conn, tenant, self.options.webhook_endpoint_id)
         admission.admit(conn, tenant, self.settings, pools=route, audio_ms=audio_ms)
         _own, job_plan = _plan_now(conn, tenant, self.options, self.settings)
         retention = self.options.retention
         expiry = new_job_expiry(
             retention_service.periods(conn, tenant, self.settings), retention.transcript_days if retention else None
         )
-        webhooks.check_job_endpoint(conn, tenant, self.options.webhook_endpoint_id)
         job = jobs.create(
             conn,
             tenant,
@@ -287,6 +287,7 @@ class _Multipart:
         filename, options = await self._fields()
         async with abegin(self.tenant) as conn:
             await conn.run_sync(_plan_now, self.tenant, options, settings)
+            await conn.run_sync(webhooks.check_job_endpoint, self.tenant, options.webhook_endpoint_id)
         stored = await store_upload(self.blobs, (await self.reader.read()).file, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
         submit = _Submit(self.key_id, options, settings, self.idem, request_hash)

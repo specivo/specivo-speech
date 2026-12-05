@@ -112,11 +112,11 @@ class _Submit:
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
         _check_source(file, self.options)
         _check_against_media(file, self.options)
+        webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
         audio_ms = admission.estimated_audio_ms(file, self.idem.settings)
         admission.admit(conn, tenant, self.idem.settings, pools=(pools.MEDIA,), audio_ms=audio_ms)
         admission.check_storage(conn, tenant, self.idem.settings, 1)  # its output adds to the stored files
         expiry = new_job_expiry(retention.periods(conn, tenant, self.idem.settings))
-        webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
         job = jobs.create(
             conn,
             tenant,

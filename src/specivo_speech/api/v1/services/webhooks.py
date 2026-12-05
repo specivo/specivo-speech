@@ -194,19 +194,19 @@ def _update(
 ) -> WebhookEndpointRow | None:
     if changes.get("is_default") is True:  # the tenant's row first, as every create locks it
         tenants.get_own(conn, tenant, lock=True)
-        _endpoint(webhook_endpoints.get(conn, tenant, endpoint_id))  # 404 before anything changes
+        # Locked, 404 before anything changes: a concurrent delete cannot leave no default.
+        _endpoint(webhook_endpoints.get(conn, tenant, endpoint_id, lock="update"))
         webhook_endpoints.clear_default(conn, tenant, keep=endpoint_id)
-    row = webhook_endpoints.update_fields(conn, tenant, endpoint_id, changes)
-    if row is not None:
-        audit_trail.record(
-            conn,
-            Action.WEBHOOK_ENDPOINT_UPDATED,
-            tenant,
-            ("webhook_endpoint", endpoint_id),
-            fields=sorted(changes),
-            enabled=changes.get("enabled"),
-            default=changes.get("is_default"),
-        )
+    row = _endpoint(webhook_endpoints.update_fields(conn, tenant, endpoint_id, changes))  # 404 rolls back
+    audit_trail.record(
+        conn,
+        Action.WEBHOOK_ENDPOINT_UPDATED,
+        tenant,
+        ("webhook_endpoint", endpoint_id),
+        fields=sorted(changes),
+        enabled=changes.get("enabled"),
+        default=changes.get("is_default"),
+    )
     return row
 
 
@@ -270,14 +270,10 @@ async def rotate_secret(
 
 def _revoke_previous(conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID) -> WebhookEndpointRow:
     before = _endpoint(webhook_endpoints.get(conn, tenant, endpoint_id, lock="update"))
-    row = _endpoint(webhook_endpoints.revoke_previous_secret(conn, tenant, endpoint_id))
-    audit_trail.record(
-        conn,
-        Action.WEBHOOK_ENDPOINT_PREVIOUS_SECRET_REVOKED,
-        tenant,
-        ("webhook_endpoint", endpoint_id),
-        had_previous=before.previous_secret is not None,
-    )
+    row = webhook_endpoints.revoke_previous_secret(conn, tenant, endpoint_id)
+    if row is None:  # no previous secret: nothing changes, nothing is recorded
+        return before
+    audit_trail.record(conn, Action.WEBHOOK_ENDPOINT_PREVIOUS_SECRET_REVOKED, tenant, ("webhook_endpoint", endpoint_id))
     return row
 
 
