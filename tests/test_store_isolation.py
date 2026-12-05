@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import uuid
+from datetime import UTC, datetime
 from types import ModuleType
 from typing import Any
 
@@ -38,6 +39,8 @@ from specivo_speech.store.repos import (
     tenants,
     transcripts,
     usage,
+    webhook_deliveries,
+    webhook_endpoints,
     workers,
 )
 from specivo_speech.store.repos._rows import identity
@@ -59,6 +62,8 @@ REPOSITORIES: tuple[ModuleType, ...] = (
     tenants,
     transcripts,
     usage,
+    webhook_deliveries,
+    webhook_endpoints,
     workers,
 )
 
@@ -272,6 +277,8 @@ def test_every_tenant_table_is_marked() -> None:
         "usage_records",
         "outbox_events",
         "idempotency_keys",
+        "webhook_endpoints",
+        "webhook_deliveries",
     }
     assert all(t.info.get("tenant_scoped") for t in TENANT_TABLES)
 
@@ -389,7 +396,23 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
     failed = [j for j in _all_jobs(north) if j.status == "failed"][0]
     with begin() as conn:
         idempotency.claim(conn, north.context, IDEM, idempotency.NewClaim("h", IDEM_TOKEN, 60, 600))
+        endpoint = webhook_endpoints.create(
+            conn,
+            north.context,
+            webhook_endpoints.NewEndpoint(new_id(), "https://example.com/hook", None, ["job.succeeded"], "v1.k.s"),
+        )
+        event = outbox.pending(conn)[0]
+        delivery = webhook_deliveries.add(
+            conn,
+            north.context,
+            webhook_deliveries.NewDelivery(endpoint.id, event.id, "job.succeeded", job.id, "{}"),
+        )
+        claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60))
     return {
+        "endpoint": endpoint.id,
+        "delivery": delivery.id,
+        "lease": claimed[0].lease_token,
+        "event": event.id,
         "file": file.id,
         "key": key.id,
         "job": job.id,
@@ -495,6 +518,48 @@ MATRIX = {
     "jobs.unfinished_ids": (lambda c, t, d: jobs.unfinished_ids(c, t, [d["running"], d["failed"]]), set()),
     "keys.list_for_tenant": (lambda c, t, d: keys.list_for_tenant(c, t), []),
     "tenants.get_own": (lambda c, t, d: tenants.get_own(c, t).name, "south"),  # ty: ignore[missing-union-attribute]
+    "outbox.take": (lambda c, t, d: outbox.take(c, t, d["event"]), None),
+    "outbox.mark_dispatched": (lambda c, t, d: outbox.mark_dispatched(c, t, d["event"]), False),
+    "webhook_endpoints.get": (lambda c, t, d: webhook_endpoints.get(c, t, d["endpoint"]), None),
+    "webhook_endpoints.list_for_tenant": (lambda c, t, d: webhook_endpoints.list_for_tenant(c, t), []),
+    "webhook_endpoints.count": (lambda c, t, d: webhook_endpoints.count(c, t), 0),
+    "webhook_endpoints.update_fields": (
+        lambda c, t, d: webhook_endpoints.update_fields(c, t, d["endpoint"], {"url": "https://example.org/x"}),
+        None,
+    ),
+    "webhook_endpoints.delete_endpoint": (
+        lambda c, t, d: webhook_endpoints.delete_endpoint(c, t, d["endpoint"]),
+        False,
+    ),
+    "webhook_endpoints.rotate_secret": (
+        lambda c, t, d: webhook_endpoints.rotate_secret(
+            c, t, d["endpoint"], webhook_endpoints.Rotation("v1.k.new", "v1.k.old", 60)
+        ),
+        None,
+    ),
+    "webhook_endpoints.subscribed": (
+        lambda c, t, d: webhook_endpoints.subscribed(c, t, "job.succeeded", datetime.now(UTC)),
+        [],
+    ),
+    "webhook_endpoints.record_health": (
+        lambda c, t, d: webhook_endpoints.record_health(c, t, d["endpoint"], ok=False, disable_after_secs=0).disabled,
+        False,
+    ),
+    "webhook_deliveries.get": (lambda c, t, d: webhook_deliveries.get(c, t, d["delivery"]), None),
+    "webhook_deliveries.page": (
+        lambda c, t, d: webhook_deliveries.page(c, t, webhook_deliveries.DeliveryFilter(), before=None, limit=10),
+        [],
+    ),
+    "webhook_deliveries.finish": (
+        lambda c, t, d: webhook_deliveries.finish(
+            c,
+            t,
+            d["delivery"],
+            lease_token=d["lease"],
+            outcome=webhook_deliveries.Outcome(True, 200, None, None),
+        ),
+        False,
+    ),
 }
 
 # Tenant-scoped functions that only add rows of the caller's own tenant.
@@ -509,6 +574,8 @@ WRITERS = {
     "keys.create",
     "keys.touch_last_used",
     "idempotency.claim",
+    "webhook_endpoints.create",
+    "webhook_deliveries.add",
 }
 
 
@@ -549,6 +616,12 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
         assert not running.cancel_requested and not job.warnings
         held = idempotency.get(conn, north.context, IDEM)
         assert held is not None and (held.state, held.lock_token) == ("in_progress", IDEM_TOKEN)
+        endpoint = webhook_endpoints.get(conn, north.context, north_data["endpoint"])
+        assert endpoint is not None and endpoint.url == "https://example.com/hook" and endpoint.secret == "v1.k.s"
+        assert endpoint.enabled and endpoint.failing_since is None and endpoint.previous_secret is None
+        delivery = webhook_deliveries.get(conn, north.context, north_data["delivery"])
+        assert delivery is not None and (delivery.status, delivery.attempts) == ("pending", 0)
+        assert outbox.take(conn, north.context, north_data["event"]) is not None
 
 
 def test_touch_last_used_of_another_tenants_key_changes_nothing(north_data, south: Tenant) -> None:

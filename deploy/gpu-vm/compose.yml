@@ -140,6 +140,8 @@ services:
     environment:
       <<: *db-env
       WORKER_POOLS: media
+      # No way out of its network: webhooks are delivered by the inference daemon.
+      WEBHOOK_DELIVERY_ENABLED: "false"
       SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
     read_only: true

@@ -26,7 +26,10 @@ recognition, `align`, `diarize`; `pool.py`, the model pool, makes and loads them
 catalogue entry and keeps them loaded within the worker's memory budget),
 `media/`, `transcript/`, `realtime/` (the recognize worker: `pinned` models loaded through the
 model pool, `routing` by request, one `RecognizeService` gate per model, `usage` records; the
-0.1.0 `/api/v1/recognize*` routes stay as deprecated aliases with their old answers), `workers/` (batch daemon; `workers/inference.py`
+0.1.0 `/api/v1/recognize*` routes stay as deprecated aliases with their old answers), `webhooks/`
+(outbound calls: `events` the payloads, `signing` Standard Webhooks signatures and sealed
+secrets, `egress` the address checks and the one checked POST, `dispatch` the daemon's loop
+from the outbox to the receivers), `workers/` (batch daemon; `workers/inference.py`
 runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
 
@@ -37,7 +40,7 @@ Rules:
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
-  `admin`) never reach beyond that tenant. Deployment-wide views (`/v1/admin/status`) need
+  `webhooks`, `admin`) never reach beyond that tenant. Deployment-wide views (`/v1/admin/status`) need
   the `operator` scope, granted only by `keys create --operator` (never by `--scopes`,
   never implied by `admin`).
 - **API:** the HTTP API is `/v1` (`api/v1/`), its contract the checked-in
@@ -114,12 +117,12 @@ Rules:
   multi-tenant deployment migrates as a separate step with the owner role and runs the
   services with `MIGRATE_ON_START=false` and a role with data rights only. The baseline
   is self-contained: frozen column types and every constraint named in full (`op.f`),
-  nothing imported from `store.types` or `store.tables`. Until the first release is
-  published, the schema is one revision (`0001_baseline`), written by hand and edited in
-  place together with `store/tables.py`; `tests/test_store_migrations.py` compares the
-  catalog both produce. Recreate dev and test databases after a schema change (`make
-  dev-down` and remove the dev volumes; `make test-db-down`). From the first published
-  release on, an applied revision is never edited: every change is a new revision.
+  nothing imported from `store.types` or `store.tables`; so is every later revision.
+  0.1.0 is published: `0001_baseline` and every revision a release shipped are never
+  edited. Every schema change is a new revision (`0002_webhooks`, ...) with a working
+  downgrade, written by hand next to the change in `store/tables.py`;
+  `tests/test_store_migrations.py` compares the catalog both produce and runs each
+  revision's upgrade and downgrade.
 - **Imports:** checked by import-linter (`[tool.importlinter]` in `pyproject.toml`):
   `transcript` imports nothing from `store` or `api`; `registry` imports only `core`;
   `engines` import only `core`,
@@ -129,7 +132,8 @@ Rules:
   `realtime`, `workers` and `cli` never import `store.tables` (repositories only);
   `queue` imports no worker, engine or api module; `blob` imports only `core` and
   `store`; nothing but `blob` imports boto3 or botocore;
-  `core` imports nothing else of the package; `media` imports only `core`.
+  `core` imports nothing else of the package; `media` imports only `core`; `webhooks` imports no engine, worker, media tool, queue,
+  blob, API route or FastAPI.
 - **Stages:** an inference job runs as adapter stages (`vad`, `language_id`,
   `recognition`, `alignment`, `diarization`, `punctuation`) through
   `pipeline.runner.Runner`. Adapters implement `stages.protocols`, take and return only
@@ -184,6 +188,14 @@ Rules:
   and only looked up by workers. `make dev-up` creates `deploy/local/models` (on Linux
   owned by uid 10005). `tests/test_models_dir_escape.py` checks that loading writes
   nothing elsewhere and downloads nothing.
+- **Webhooks:** every outbound request goes through `webhooks.egress.post` after
+  `egress.check` (https only, every resolved address public or in `EGRESS_ALLOW_CIDRS`,
+  metadata addresses always refused, connect to the checked address, no redirects, one
+  deadline, a bounded answer). Endpoint secrets are sealed with `core.secrets.SecretBox`
+  (key from `SPEECH_SECRET_KEY`), shown once at create or rotation, never logged or
+  returned again. Payloads carry ids and statuses, never transcript text. A job's end
+  writes its outbox event in the same transaction; the daemon's `Dispatcher` fans events
+  out to `webhook_deliveries` and sends them with leases, like the job queue.
 - **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
   (argument templates with slots, no shell, whitelists of protocols, containers and
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,

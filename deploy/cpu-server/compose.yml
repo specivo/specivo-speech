@@ -135,7 +135,8 @@ services:
     volumes:
       - blobs:/data/blobs
       - ${MODELS_HOST_DIR:-./models}:/models:ro
-    networks: [db_net]
+    # default: the way out for webhook deliveries (WEBHOOK_DELIVERY_ENABLED, on by default).
+    networks: [db_net, default]
     depends_on:
       speech-api: {condition: service_healthy}
 
@@ -170,6 +171,8 @@ services:
     stop_grace_period: 50s
     environment:
       WORKER_POOLS: media
+      # No way out of its network: webhooks are delivered by the inference daemon.
+      WEBHOOK_DELIVERY_ENABLED: "false"
       SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
     cpus: 1

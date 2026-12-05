@@ -56,6 +56,9 @@ class ErrorCode(StrEnum):
     TRANSCRIPT_NOT_READY = "transcript_not_ready"
     TRANSCRIPT_UNAVAILABLE = "transcript_unavailable"
     MODEL_NOT_LOADED = "model_not_loaded"  # recognize: a known model this worker does not pin
+    WEBHOOK_ENDPOINT_LIMIT = "webhook_endpoint_limit"  # the tenant has the most endpoints allowed
+    WEBHOOK_ENDPOINT_DISABLED = "webhook_endpoint_disabled"  # a ping or redelivery to an endpoint that is off
+    WEBHOOK_DELIVERY_PENDING = "webhook_delivery_pending"  # redeliver while it is still being attempted
     # 410 (retention sets it; reserved now)
     TRANSCRIPT_EXPIRED = "transcript_expired"
     # 413
@@ -81,6 +84,7 @@ class ErrorCode(StrEnum):
     # 503
     NOT_READY = "not_ready"
     BUSY = "busy"
+    WEBHOOKS_UNAVAILABLE = "webhooks_unavailable"  # the deployment has no SPEECH_SECRET_KEY
     # 504 (recognize)
     DEADLINE_EXCEEDED = "deadline_exceeded"
 
@@ -160,7 +164,8 @@ STATUS_DESCRIPTIONS: dict[int, str] = {
     422: "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
     429: "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",
     500: "Unexpected server error (`internal_error`); retryable.",
-    503: "Not ready or too busy (`not_ready`, `busy`); always with `Retry-After`.",
+    503: "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured "
+    "(`webhooks_unavailable`); always with `Retry-After`.",
     504: "No result within the deadline (`deadline_exceeded`); the same request may succeed later.",
 }
 

@@ -1,8 +1,9 @@
 """Schema migrations with Alembic: the runner, the start-up check and the command.
 
 The revisions live in ``store/alembic/versions/`` inside the package; the configuration
-is built here, so no ``alembic.ini`` is needed. Until the first release is published
-there is one revision, ``0001_baseline``, edited in place.
+is built here, so no ``alembic.ini`` is needed. ``0001_baseline`` is the schema of 0.1.0;
+every later change is a revision of its own (``0002_webhooks`` in 0.2.0), never an edit of
+an applied one.
 
 The command ``specivo-speech migrate`` is in ``cli/migrate.py``.
 

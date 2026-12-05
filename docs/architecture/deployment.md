@@ -115,6 +115,9 @@ and the blob store:
   workers on several hosts cannot share a local directory safely.
 - Rolling restarts are safe: a daemon that receives SIGTERM hands its job back without spending
   an attempt.
+- Webhook delivery (added in 0.2.0) runs in every daemon unless `WEBHOOK_DELIVERY_ENABLED=false`;
+  the daemons share the work through the database. Only daemons that deliver need outbound
+  internet access.
 
 A deployment that runs several tenants migrates the schema as a separate step with the schema
 owner's role (`specivo-speech migrate`) and runs the services with `MIGRATE_ON_START=false` and

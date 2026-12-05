@@ -181,3 +181,54 @@ class BlobRef:
     tenant_id: uuid.UUID
     id: uuid.UUID
     blob_key: str
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookEndpointRow:
+    """A webhook endpoint. ``secret`` and ``previous_secret`` are sealed (core.secrets)."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    url: str
+    description: str | None
+    events: list[str]
+    enabled: bool
+    disabled_reason: str | None
+    secret: str
+    previous_secret: str | None
+    previous_secret_expires_at: datetime | None
+    failing_since: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookDeliveryRow:
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    endpoint_id: uuid.UUID
+    event_id: uuid.UUID
+    event_type: str
+    subject_id: uuid.UUID | None
+    body: str
+    status: str
+    attempts: int
+    next_attempt_at: datetime
+    last_attempt_at: datetime | None
+    last_status_code: int | None
+    last_error: str | None
+    last_response: str | None
+    delivered_at: datetime | None
+    redelivery_of: uuid.UUID | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxEventRow:
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    type: str
+    subject_id: uuid.UUID | None
+    payload: dict[str, Any]
+    created_at: datetime

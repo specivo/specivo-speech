@@ -18,7 +18,8 @@ from specivo_speech.api.v1.schemas.jobs import (
     JobStatus,
     JobWarning,
 )
-from specivo_speech.store.rows import FileRow, JobEventRow, JobRow
+from specivo_speech.api.v1.schemas.webhooks import WebhookDelivery, WebhookEndpoint
+from specivo_speech.store.rows import FileRow, JobEventRow, JobRow, WebhookDeliveryRow, WebhookEndpointRow
 
 log = logging.getLogger("api.render")
 
@@ -97,3 +98,39 @@ def _error(error: dict[str, Any] | None) -> JobError:
 
 def job_event(row: JobEventRow) -> JobEvent:
     return JobEvent(id=row.id, at=row.at, kind=row.kind, data=row.data)
+
+
+def webhook_endpoint(row: WebhookEndpointRow) -> WebhookEndpoint:
+    """Never the secret (sealed or not)."""
+    return WebhookEndpoint(
+        id=row.id,
+        url=row.url,
+        description=row.description,
+        events=list(row.events or []),
+        enabled=row.enabled,
+        disabled_reason=row.disabled_reason,
+        previous_secret_expires_at=row.previous_secret_expires_at,
+        failing_since=row.failing_since,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def webhook_delivery(row: WebhookDeliveryRow) -> WebhookDelivery:
+    return WebhookDelivery(
+        id=row.id,
+        endpoint_id=row.endpoint_id,
+        event_id=row.event_id,
+        event_type=row.event_type,
+        job_id=row.subject_id,
+        status=row.status,
+        attempts=row.attempts,
+        next_attempt_at=row.next_attempt_at if row.status == "pending" else None,
+        last_attempt_at=row.last_attempt_at,
+        last_status_code=row.last_status_code,
+        last_error=row.last_error,
+        last_response=row.last_response,
+        delivered_at=row.delivered_at,
+        redelivery_of=row.redelivery_of,
+        created_at=row.created_at,
+    )

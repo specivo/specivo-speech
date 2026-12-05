@@ -93,6 +93,27 @@ Realtime recognition (added in 0.2.0):
   database role needs `INSERT` on `usage_records`, which the data-rights role of
   [Production](operators/production.md) already has.
 
+Webhooks (added in 0.2.0):
+
+- **A new migration, `0002_webhooks`**, adds the tables `webhook_endpoints` and
+  `webhook_deliveries`. It runs with `specivo-speech migrate` (or at the API's start) and changes
+  no existing table; `specivo-speech migrate --to 0001_baseline` removes them again.
+- **Set `SPEECH_SECRET_KEY`** (32 characters or more, `openssl rand -base64 48`) on the API and on
+  the daemons, as a secret. Without it, webhooks are unavailable (`503 webhooks_unavailable`) and
+  everything else works as before.
+- **Daemons now make outbound HTTPS requests** to the endpoints tenants register. Allow egress to
+  the internet on the network of the daemon that delivers them, or set
+  `WEBHOOK_DELIVERY_ENABLED=false` on daemons that must not reach out (the media worker of the
+  `cpu-server` example sits on an internal network: keep delivery on the inference daemon, or run
+  a daemon with `WORKER_POOLS` you choose for it). Receivers on your own network need
+  `EGRESS_ALLOW_CIDRS` ([Outbound requests](security/egress.md)).
+- **A new scope, `webhooks`**, for keys that manage endpoints; `admin` keys have it already.
+  Create keys for it with `specivo-speech keys create --scopes webhooks`.
+- **Jobs that ended before the upgrade** have outbox events too (`job.succeeded` and
+  `job.failed`, and `job.cancelled`, since 0.1.0). An endpoint receives only events from after
+  its registration, so none of them is sent; the daemons mark them dispatched on their first
+  passes and delete them after `WEBHOOK_DELIVERIES_KEEP_DAYS`.
+
 ## Upgrading to 0.1.0
 
 0.1.0 is the first release. There is nothing to upgrade from: install it fresh.

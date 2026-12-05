@@ -172,6 +172,31 @@ The inference workers and the realtime worker point every library cache into `MO
 turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 `HF_HUB_DISABLE_TELEMETRY=1` unless you set them yourself.
 
+## Webhooks
+
+Added in 0.2.0. Read by the API (registration checks) and the daemons (delivery). Give both the
+same values. See [Webhooks](../integrators/webhooks.md) for what clients see and
+[Outbound requests](../security/egress.md) for the egress rules.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SPEECH_SECRET_KEY` | empty | The deployment's key that encrypts webhook signing secrets in the database (AES-256-GCM with a key derived from it). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a daemon without it does not deliver (it logs a warning at start) |
+| `SPEECH_PREVIOUS_SECRET_KEYS` | empty | Earlier keys, comma-separated, still used to open secrets, so the key can be rotated: put the old key here, set the new one, then rotate each endpoint's secret |
+| `EGRESS_ALLOW_CIDRS` | empty | Networks (comma-separated CIDRs) a webhook may reach although they are not public, for example `10.20.0.0/16` for a receiver on your own network. Cloud metadata addresses stay refused |
+| `WEBHOOK_ALLOW_HTTP_LOOPBACK` | `false` | Accept plain `http` URLs whose host resolves only to loopback addresses (that also need `EGRESS_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |
+| `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` | `20` | Endpoints one tenant may register (1 to 1000) |
+| `WEBHOOK_DELIVERY_ENABLED` | `true` | Daemons: deliver webhooks from this daemon. Set `false` on daemons that should make no outbound requests (keep it on in at least one) |
+| `WEBHOOK_TIMEOUT_SECS` | `10` | One attempt: resolve, connect, send and read the answer, at most this long (1 to 60) |
+| `WEBHOOK_RETRY_SCHEDULE` | `10,60,300,1800,7200,21600,43200` | Seconds before each retry; one attempt more than delays. 1 to 20 delays, each at most 7 days |
+| `WEBHOOK_CONCURRENCY` | `8` | Requests one daemon sends at once; one tenant gets at most half of them |
+| `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` | `4` | Requests in flight to one endpoint across all daemons |
+| `WEBHOOK_POLL_SECS` | `2` | How often a daemon looks for new events and due deliveries |
+| `WEBHOOK_DISABLE_AFTER_DAYS` | `3` | An endpoint whose attempts have all failed this long is turned off (`disabled_reason: failing`) |
+| `WEBHOOK_DELIVERIES_KEEP_DAYS` | `30` | Finished deliveries and dispatched outbox events older than this are deleted (hourly). Pending deliveries are kept |
+
+The secret key is a secret: give it like `POSTGRES_PASSWORD`, never in an image. Losing it makes
+the stored signing secrets unreadable: set a new key and rotate every endpoint's secret.
+
 ## Realtime worker
 
 | Setting | Default | Meaning |
