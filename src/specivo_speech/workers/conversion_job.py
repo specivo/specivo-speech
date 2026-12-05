@@ -40,11 +40,15 @@ from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, outbox, usage
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
-from specivo_speech.workers.media_steps import StoredOutput, copy_in, run_tools, store_output
+from specivo_speech.workers.media_steps import StoredOutput, copy_in, require_room, run_tools, store_output
 from specivo_speech.workers.steps import LostClaim, input_file, job_scratch, release_source, remove_quietly, set_stage
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.conversion")
+
+# Room the scratch directory keeps free besides the input; the outputs are counted by
+# ``media.convert`` once the input is probed.
+_SCRATCH_SLACK_BYTES = 64 * 1024 * 1024
 
 CONVERTING = "converting"
 ROLE = "converted"
@@ -72,36 +76,47 @@ def _mapping(value: object) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def result_of(job: JobRow, converted: Converted, stored: list[StoredOutput]) -> dict[str, Any]:
+def result_of(
+    job: JobRow, options: conversions.Options, converted: Converted, stored: list[StoredOutput]
+) -> dict[str, Any]:
     """The job's result: the outputs in order, their formats, and the time map."""
     ids = [str(s.file_id) for s in stored]
     outputs = [
         {"file_id": file_id, "channel": out.channel, **out.format.describe(), "duration_ms": out.info.duration_ms}
         for file_id, out in zip(ids, converted.outputs, strict=True)
     ]
-    options = Request.of(job).options
     mapped = timemap.for_conversion(
         job_id=job.id,
         source_file_id=job.input_file_id,
-        source_duration_ms=converted.source.duration_ms,
+        source_duration_ms=converted.source.duration_ms if converted.source_duration_known else None,
         output_duration_ms=converted.outputs[0].info.duration_ms or 0,
         clip_start_ms=(options.start_ms or 0) if options.clipped else None,
     )
     return {"output_file_ids": ids, "outputs": outputs, "time_map": mapped}
 
 
-def _finish(job: JobRow, worker_id: uuid.UUID, converted: Converted, stored: list[StoredOutput]) -> None:
+@dataclass(frozen=True)
+class _Done:
+    """What a run produced: the conversion, checked, and its outputs in the blob store."""
+
+    options: conversions.Options
+    converted: Converted
+    stored: list[StoredOutput]
+
+
+def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> None:
     """The job's one finishing transaction (see the module docstring). The input is
     locked ``FOR UPDATE`` (against a delete) and must still be ``ready``."""
     tenant = TenantContext(job.tenant_id)
-    result = result_of(job, converted, stored)
+    converted, stored = done.converted, done.stored
+    result = result_of(job, done.options, converted, stored)
     with begin(tenant) as conn:
         if not jobs.succeed(conn, tenant, job.id, worker_id=worker_id, result=result):
             raise LostClaim(str(job.id))
         source = files.get(conn, tenant, job.input_file_id, lock="update") if job.input_file_id else None
         if source is None or source.status != "ready":
             raise SourceMissing("the job's input file was deleted while it was converted")
-        if source.media is None:
+        if source.media is None and converted.source_duration_known:
             files.set_media(conn, tenant, source.id, converted.source.to_json())
         for out, blob in zip(converted.outputs, stored, strict=True):
             files.create_derived(
@@ -183,6 +198,7 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     stop.check()
     set_stage(tenant, job, worker_id, CONVERTING, {"file_id": str(source.id)})
     with job_scratch(store.scratch_dir, job.id) as work:
+        require_room(work, (source.bytes or 0) + _SCRATCH_SLACK_BYTES)
         copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
         converted = _Work(job, source, work, request).convert(policy, stop)
         # Finishing: a lost lease or a cancel stops it here, before anything is stored.
@@ -190,9 +206,12 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
         stop.check_finishing()
         stored = _store_all(blobs, converted)
         try:
-            _finish(job, worker_id, converted, stored)
+            _finish(job, worker_id, _Done(request.options, converted, stored))
         except BaseException as exc:
-            if not commit_outcome_unknown(exc):
+            if commit_outcome_unknown(exc):
+                kept = ", ".join(str(s.file_id) for s in stored)
+                log.warning("Job %s: the connection broke while finishing; outputs %s kept", job.id, kept)
+            else:
                 for blob in stored:
                     remove_quietly(blobs, blob.key)
             raise

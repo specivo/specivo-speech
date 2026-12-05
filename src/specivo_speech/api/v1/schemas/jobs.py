@@ -160,8 +160,8 @@ class JobOutput(ResponseModel):
     channel: int | None = Field(
         default=None, description="With `channels: split`: the source channel it holds, from 0; else null."
     )
-    container: str = Field(description="`webm`, `ogg`, `m4a` or `flac`.")
-    codec: str = Field(description="As a probe names it: `opus`, `aac`, `flac`.")
+    container: str = open_string(("webm", "ogg", "m4a", "flac"), "The output's container.")
+    codec: str = open_string(("opus", "aac", "flac"), "The output's codec, as a probe names it.")
     sample_rate: int
     channels: int
     bitrate_kbps: int | None = Field(default=None, description="The target bit rate of a lossy codec.")
@@ -181,7 +181,7 @@ class TimeMap(ResponseModel):
     Spans follow the source in order without gaps: a time `t` in a `keep` span maps to
     `out_start_ms + (t - src_start_ms)`, in a `cut` span to `out_start_ms`. Added in 0.2.0."""
 
-    format: str = Field(description="`speech-time-map`.")
+    format: str = open_string(("speech-time-map",), "The time map's format.")
     version: int
     job_id: uuid.UUID
     source_file_id: uuid.UUID | None

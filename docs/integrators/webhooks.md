@@ -125,7 +125,9 @@ The body:
   ended), in UTC.
 - `data.job` is the job exactly as `GET /v1/jobs/{id}` renders it, at the moment the event was
   handed to the delivery queue (a second or two after the job ended): `status`, `error` of a
-  failed job, `result.transcript_id` of a succeeded one, your `client_ref` and `metadata`.
+  failed job, `result.transcript_id` of a succeeded transcription (`result.output_file_ids` and
+  `result.time_map` of a succeeded [conversion](conversions.md), added in 0.2.0), your
+  `client_ref` and `metadata`.
 - A job deleted before its event was queued is sent as `{"id": ..., "status": ...}` only.
 - A `ping` carries `"data": {"endpoint_id": "..."}`.
 - No transcript text, no audio, no links. A leaked URL or a logged body reveals no speech.

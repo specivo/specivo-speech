@@ -7123,12 +7123,23 @@
           "container": {
             "type": "string",
             "title": "Container",
-            "description": "`webm`, `ogg`, `m4a` or `flac`."
+            "description": "The output's container. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "webm",
+              "ogg",
+              "m4a",
+              "flac"
+            ]
           },
           "codec": {
             "type": "string",
             "title": "Codec",
-            "description": "As a probe names it: `opus`, `aac`, `flac`."
+            "description": "The output's codec, as a probe names it. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "opus",
+              "aac",
+              "flac"
+            ]
           },
           "sample_rate": {
             "type": "integer",
@@ -9009,7 +9020,10 @@
           "format": {
             "type": "string",
             "title": "Format",
-            "description": "`speech-time-map`."
+            "description": "The time map's format. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "speech-time-map"
+            ]
           },
           "version": {
             "type": "integer",

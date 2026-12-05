@@ -140,13 +140,18 @@ def _output_ids(job: JobRow) -> list[uuid.UUID]:
     return [uuid.UUID(str(file_id)) for file_id in found]
 
 
+_OUTPUT_ROLE = "converted"
+
+
 def _delete_outputs(conn: Connection, tenant: TenantContext, job: JobRow) -> list[str]:
     """Mark the job's outputs deleted (and their recognition copies); the blob keys to
     remove. 409 ``file_in_use`` while a queued or running job reads one of them."""
     keys: list[str] = []
     for file_id in _output_ids(job):
         output = files.get(conn, tenant, file_id, lock="update")
-        if output is None or output.status == "deleted" or output.derived_from_id != job.input_file_id:
+        if output is None or output.status == "deleted" or output.role != _OUTPUT_ROLE:
+            continue
+        if output.derived_from_id != job.input_file_id:  # never the input, nor a copy of another file
             continue
         files.derived_copies(conn, tenant, file_id, lock="update")  # a job being created from a copy
         if jobs.reads_file(conn, tenant, file_id):

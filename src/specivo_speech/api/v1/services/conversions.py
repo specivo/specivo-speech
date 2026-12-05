@@ -57,8 +57,14 @@ def _check_against_media(file: FileRow, options: conversions.Options) -> None:
     if isinstance(streams, list) and options.stream >= len(streams):
         problems.append(_field("stream", f"The file has {len(streams)} audio stream(s), counted from 0."))
     duration = media.get("duration_ms")
-    if isinstance(duration, int) and options.start_ms is not None and options.start_ms >= duration:
-        problems.append(_field("start_ms", f"The recording is {duration} ms long."))
+    # A video's duration is its header's until a conversion measured it: the worker decides.
+    if (
+        isinstance(duration, int)
+        and not media.get("has_video")
+        and options.start_ms is not None
+        and options.start_ms >= duration
+    ):
+        problems.append(_field("start_ms", f"The recording is {duration} ms long; start before its end."))
     if problems:
         raise invalid_params(problems)
 

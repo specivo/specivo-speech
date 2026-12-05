@@ -72,15 +72,17 @@ never copied into an output.
   -1.5 dBTP), so quiet and loud recordings play at a similar level. It is not offered for
   `recognition` (models are trained on unprocessed speech) or `archive` (lossless means
   unchanged).
-- **A clip** past the end of the recording ends with it. A clip that starts after the end fails
-  the job with `clip_out_of_range`.
+- **A clip** past the end of the recording ends with it. A clip that starts at or after the end
+  fails the job with `clip_out_of_range`. The whole file must still be within the deployment's
+  limits: a clip of a recording longer than `MEDIA_MAX_DURATION_SECS` fails with
+  `duration_too_long`.
 
 The request is checked when you send it. A combination the preset does not take (a `container`
 for anything but `playback`, `loudness: speech` for `recognition` or `archive`,
 `channels: keep` for `recognition`, a clip shorter than 100 ms) and unknown fields are refused
 with `422 invalid_params`, naming the field. When the file was probed before (its `media` is
-set, see `GET /v1/files/{id}`), a `stream` it does not have and a `start_ms` after its end are
-refused the same way; otherwise the job fails with `stream_not_found` or `clip_out_of_range`.
+set, see `GET /v1/files/{id}`), a `stream` it does not have and a `start_ms` at or after its end
+(audio-only files) are refused the same way; otherwise the job fails with `stream_not_found` or `clip_out_of_range`.
 
 ## Verification
 
@@ -135,10 +137,13 @@ A succeeded job's `result`:
   `out_start_ms + (t - src_start_ms)`; a time in a `cut` span maps to `out_start_ms`. A whole
   conversion is the identity (`identity: true`, one `keep` span). A clip has a `cut` before it
   (when `start_ms` > 0), a `keep` for the clip, and a `cut` after it (when the source is longer).
-  `source_duration_ms` is null when the source's duration is not known; the last span then ends
-  where the output ends. The same format describes edits when they come.
+  `source_duration_ms` is null when the source's duration is not known: the duration a video's
+  header states, or an estimate (raw AAC, MP3 without an index), is not measured by a clip. The
+  last span then ends where the output ends. The same format describes edits when they come.
 
-The input's own `media` is filled in by the first conversion or transcription that reads it.
+The input's own `media` is filled in by the first conversion or transcription that reads it
+(not by a clip of a file whose duration was not exact). Usage records count the audio of every
+output, so a `split` of a one-hour stereo recording counts two hours.
 
 ## Errors
 
@@ -156,13 +161,16 @@ A failed job's `error.code`:
 | `stream_not_found` | The `stream` does not exist in the file |
 | `clip_out_of_range` | `start_ms` is after the end of the recording |
 | `too_many_channels` | `split` of a stream with more than 8 channels |
-| `media_limit_exceeded` | A time, CPU, memory or size limit of the deployment |
+| `media_limit_exceeded` | A time, CPU, memory or size limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for all outputs together |
 | `media_check_failed` | An output did not pass its checks |
 | `media_failed` | A tool was killed twice, or no attempt was left |
 | `source_missing` | The input was deleted while the job ran |
+| `invalid_request` | The stored request cannot be run by this worker (an older worker during an upgrade) |
 
-These are permanent: retrying the same request fails the same way (`retryable: false`), except
-`media_failed`.
+None is retried automatically (`retryable: false`). The same request fails the same way again,
+except `media_failed` and `media_limit_exceeded` (on a less busy deployment, or after the
+operator raised a limit). A deployment whose ffmpeg lacks the `libopus` or `aac` encoder fails
+those presets with `unsupported_input`, which then says nothing about the file.
 
 ## Deleting
 

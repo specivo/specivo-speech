@@ -114,6 +114,21 @@ header: FLAC, 16-bit PCM, 16 kHz, mono. Anything else fails the job with `unsupp
 The time budget of a conversion never exceeds what the file's size can hold at
 `MEDIA_MIN_BITRATE_KBPS`, so a small file cannot claim hours of CPU.
 
+Added in 0.2.0 for conversion jobs:
+
+- **An output holds at most the time budget**, plus its tolerance and a second (`-t` and the
+  output size limit are both set from it, not from `MEDIA_MAX_DURATION_SECS`). A header that
+  understates the length cannot make ffmpeg write hours; the output then fails its check
+  against the header (`media_check_failed`).
+- **The outputs of one job share one allowance:** `MEDIA_MAX_OUTPUT_BYTES` (4 GiB) of output
+  in all, and twice one output's wall time. Each output's limits are capped by what is left,
+  so `split` into 8 channels cannot multiply them. A job past it fails with
+  `media_limit_exceeded`. The scratch room is checked for the input before it is copied, and
+  for the planned outputs (at most the allowance, twice: the tool's file and its checked copy)
+  before any tool runs.
+- **Outputs name no library version** (`-fflags +bitexact -flags:a +bitexact`), and
+  filters run on one thread.
+
 | Setting | Default |
 |---|---|
 | `MEDIA_MAX_INPUT_BYTES` | 2 GB |
@@ -123,6 +138,7 @@ The time budget of a conversion never exceeds what the file's size can hold at
 | `MEDIA_TOOL_TIMEOUT_SECS`, `MEDIA_TOOL_TIMEOUT_FACTOR` | 60 s plus 0.5 × the duration |
 | `MEDIA_TOOL_MEMORY_MB` | 1024 |
 | `MEDIA_THREADS` | 2 |
+| `MEDIA_MAX_OUTPUT_BYTES` (added in 0.2.0) | 4 GiB, all outputs of one conversion job |
 
 ## The container
 

@@ -445,3 +445,129 @@ async def test_a_receiver_gets_job_succeeded_and_job_failed_for_conversions(
     assert events[ok]["data"]["job"]["result"]["output_file_ids"]
     assert events[failed]["type"] == "job.failed"
     assert events[failed]["data"]["job"]["error"]["code"] == "unsupported_input"
+
+
+# -- the worker's own edges ------------------------------------------------------------------------
+
+
+def _blob_keys(store: BlobStore) -> list[str]:
+    return sorted(i.key for i in store.list("t/"))
+
+
+async def test_a_clip_of_a_video_leaves_the_source_duration_unknown(
+    client: AsyncClient, test_settings, tmp_path: Path
+) -> None:
+    """A video header's duration is not measured by a clip: not stored, not mapped."""
+    store = helpers.store_of(test_settings)
+    source = await _video_file(client, tmp_path)
+    resp = await _convert(client, source["id"], preset="playback", start_ms=200, end_ms=900)
+    assert _worker(store).round(threading.Event())
+    done = await _job(client, resp.json()["id"])
+    assert done["status"] == "succeeded", done["error"]
+    time_map = done["result"]["time_map"]
+    assert time_map["source_duration_ms"] is None
+    assert [s["kind"] for s in time_map["spans"]] == ["cut", "keep"]
+    assert (await _file(client, source["id"]))["media"] is None
+
+
+async def test_an_input_deleted_while_it_is_converted_keeps_no_output(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from specivo_speech.workers import conversion_job
+
+    store = helpers.store_of(test_settings)
+    source = await upload(client, media_samples.tone(tmp_path / "t.wav").read_bytes(), part_name="t.wav")
+    real = conversion_job.convert
+
+    def deleted_meanwhile(*args, **kwargs):
+        done = real(*args, **kwargs)
+        with begin() as conn:
+            files.mark_deleted(conn, north.context, uuid.UUID(source["id"]))
+        return done
+
+    monkeypatch.setattr(conversion_job, "convert", deleted_meanwhile)
+    before = _blob_keys(store)
+    resp = await _convert(client, source["id"], preset="playback")
+    assert _worker(store).round(threading.Event())
+    assert (await _job(client, resp.json()["id"]))["error"]["code"] == "source_missing"
+    assert _blob_keys(store) == before
+    assert (await client.get("/v1/files", params={"role": "converted"}, headers=auth_headers())).json()["data"] == []
+
+
+async def test_a_lost_claim_writes_nothing_and_removes_the_outputs(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from specivo_speech.workers import conversion_job
+
+    store = helpers.store_of(test_settings)
+    source = await upload(client, media_samples.tone(tmp_path / "t.wav").read_bytes(), part_name="t.wav")
+    monkeypatch.setattr(conversion_job.jobs, "succeed", lambda *a, **kw: False)
+    before = _blob_keys(store)
+    resp = await _convert(client, source["id"], preset="archive")
+    _worker(store).round(threading.Event())
+    with begin() as conn:
+        row = jobs.get(conn, north.context, uuid.UUID(resp.json()["id"]))
+    assert row is not None and row.status != "succeeded"
+    assert _blob_keys(store) == before
+    assert [r for r in _rows(usage_records) if r["kind"] == "conversion"] == []
+
+
+async def test_a_stored_request_the_worker_cannot_run_fails_at_once(
+    client: AsyncClient, north: Tenant, test_settings
+) -> None:
+    store = helpers.store_of(test_settings)
+    source = await upload(client)
+    job_id = new_id()
+    with begin(north.context) as conn:
+        jobs.create(
+            conn,
+            north.context,
+            jobs.NewJob(
+                id=job_id,
+                type="conversion",
+                request={  # as an older or newer API might store it: a preset this worker lacks
+                    "conversion": {
+                        "preset": "mp3",
+                        "container": None,
+                        "channels": "mono",
+                        "loudness": "none",
+                        "stream": 0,
+                        "start_ms": None,
+                        "end_ms": None,
+                        "retention": {"source": "keep"},
+                    }
+                },
+                input_file_id=uuid.UUID(source["id"]),
+            ),
+        )
+    assert _worker(store).round(threading.Event())
+    job = await _job(client, str(job_id))
+    assert (job["status"], job["error"]["code"], job["error"]["retryable"]) == ("failed", "invalid_request", False)
+
+
+async def test_a_conversion_killed_from_outside_is_retried_once_then_media_failed(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import signal
+
+    from specivo_speech.media import runner
+
+    real = runner._Run._judge
+
+    def killed_outside(self, killed, result):
+        if killed is None and "-map_chapters" in self.argv:  # the conversion, not the probe
+            result = runner.ToolResult(-signal.SIGKILL, b"", "", result.seconds, cpu_secs=0.01)
+        return real(self, killed, result)
+
+    monkeypatch.setattr(runner._Run, "_judge", killed_outside)
+    store = helpers.store_of(test_settings)
+    source = await upload(client, media_samples.tone(tmp_path / "t.wav").read_bytes(), part_name="t.wav")
+    job_id = (await _convert(client, source["id"], preset="playback")).json()["id"]
+    assert _worker(store).round(threading.Event())
+    with begin() as conn:
+        row = jobs.get(conn, north.context, uuid.UUID(job_id))
+    assert row is not None and (row.status, row.attempts) == ("queued", 1)
+    helpers.make_due(north, uuid.UUID(job_id))
+    assert _worker(store).round(threading.Event())
+    job = await _job(client, job_id)
+    assert (job["status"], job["error"]["code"]) == ("failed", "media_failed")

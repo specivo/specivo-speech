@@ -604,13 +604,19 @@ class _Run:
         if any(text in result.stderr.lower() for text in _OUT_OF_MEMORY):
             return "memory"
         if code > 0:
-            # ffmpeg catches SIGXCPU and exits 255.
-            return "cpu" if code == 255 and over_cpu else "exit"
+            return self._exit_reason(code, result, over_cpu=over_cpu)
         if sig == signal.SIGXCPU or (sig == signal.SIGKILL and over_cpu):
             return "cpu"  # the soft limit, or the hard limit one second later
         if sig == signal.SIGXFSZ:
             return "output"
         return "signal"
+
+    @staticmethod
+    def _exit_reason(code: int, result: ToolResult, *, over_cpu: bool) -> str:
+        if "file too large" in result.stderr.lower():
+            return "output"  # EFBIG: RLIMIT_FSIZE with SIGXFSZ ignored (LC_ALL=C: the text is fixed)
+        # ffmpeg catches SIGXCPU and exits 255.
+        return "cpu" if code == 255 and over_cpu else "exit"
 
     def _pumps(self, proc: subprocess.Popen) -> list[threading.Thread]:
         assert proc.stdout is not None and proc.stderr is not None

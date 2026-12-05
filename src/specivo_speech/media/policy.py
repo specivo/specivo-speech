@@ -28,6 +28,8 @@ class MediaPolicy:
     # The lowest bit rate a real recording has: bounds the duration of a file whose
     # duration is unknown or only estimated (bytes / this rate).
     min_bitrate_kbps: int = 16
+    # All outputs of one conversion job together (added in 0.2.0).
+    max_output_bytes: int = 4 * 1024 * 1024 * 1024
 
     @classmethod
     def from_settings(cls, s: MediaSettings) -> MediaPolicy:
@@ -41,6 +43,7 @@ class MediaPolicy:
             memory_bytes=s.media_tool_memory_mb * 1024 * 1024,
             threads=s.media_threads,
             min_bitrate_kbps=s.media_min_bitrate_kbps,
+            max_output_bytes=s.media_max_output_bytes,
         )
 
     def probe_limits(self) -> ToolLimits:

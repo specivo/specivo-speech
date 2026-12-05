@@ -36,7 +36,7 @@ import logging
 import shutil
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from specivo_speech.core.conversions import (
@@ -61,6 +61,7 @@ from specivo_speech.media.runner import (
     ToolCall,
     ToolFailed,
     ToolIO,
+    ToolLimits,
     run_media_tool,
     take_output,
 )
@@ -221,9 +222,10 @@ def _filters(options: Options, target: Target) -> list[str]:
 
 
 def template(options: Options, target: Target, max_secs: float, threads: int) -> list[Arg]:
-    """The ffmpeg arguments of one output (the runner adds the input guard and flags)."""
+    """The ffmpeg arguments of one output (the runner adds the input guard and flags).
+    ``max_secs``: the most media it writes (the job's time budget with its tolerance)."""
     fmt = target.format
-    args: list[Arg] = ["-threads", str(int(threads))]
+    args: list[Arg] = ["-threads", str(int(threads)), "-filter_threads", "1"]
     if options.start_ms:
         args += ["-ss", _secs(options.start_ms)]
     longest_ms = round((max_secs + 1) * 1000)
@@ -231,6 +233,8 @@ def template(options: Options, target: Target, max_secs: float, threads: int) ->
         longest_ms = min(longest_ms, options.end_ms - (options.start_ms or 0))
     args += ["-i", INPUT, "-map", f"0:a:{int(options.stream)}", "-vn", "-sn", "-dn"]
     args += ["-map_metadata", "-1", "-map_chapters", "-1", "-t", _secs(longest_ms)]
+    # No encoder or library version in the output: it would tell a client which build decodes.
+    args += ["-fflags", "+bitexact", "-flags:a", "+bitexact", "-threads", str(int(threads))]
     args += _filters(options, target)
     args += ["-ac", str(fmt.channels), "-ar", str(fmt.sample_rate)]
     if fmt.sample_fmt is not None:
@@ -319,6 +323,14 @@ class Converted:
     source: MediaInfo  # the probe of the input (its duration fixed when it was unknown)
     outputs: list[Output]
     tool_secs: float
+    # False when the source's duration is only a header value or a guess and the run was a
+    # clip, so nothing measured it: ``source.duration_ms`` is then not to be stored or mapped.
+    source_duration_known: bool = True
+
+
+def exact_duration(info: MediaInfo) -> bool:
+    """The probe's duration is exact: audio only, stated, not estimated."""
+    return info.duration_ms is not None and not info.duration_estimated and not info.has_video
 
 
 def _choose_stream(info: MediaInfo, options: Options) -> AudioStream:
@@ -328,18 +340,49 @@ def _choose_stream(info: MediaInfo, options: Options) -> AudioStream:
 
 
 def _check_clip(info: MediaInfo, options: Options) -> None:
-    exact = info.duration_ms is not None and not info.duration_estimated and not info.has_video
-    if exact and options.start_ms is not None and options.start_ms >= (info.duration_ms or 0):
+    if exact_duration(info) and options.start_ms is not None and options.start_ms >= (info.duration_ms or 0):
         raise MediaRefused("clip_out_of_range", f"start {options.start_ms} of {info.duration_ms} ms")
 
 
-def _check_room(workdir: Path, outputs: list[Target], secs: float) -> None:
+def written_secs(budget_secs: float) -> float:
+    """The most media one output may hold: the job's time budget, its tolerance and a
+    second. A header that understates the length cannot make an output grow past it."""
+    return budget_secs + tolerance_ms(round(budget_secs * 1000)) / 1000 + 1
+
+
+def _check_room(workdir: Path, outputs: list[Target], secs: float, max_output_bytes: int) -> None:
     """Room for every output and its checked copy (the tool's own file is removed
-    after the copy), plus slack; ``ScratchFull`` (retried later) otherwise."""
-    needed = sum(t.format.max_output_bytes(secs + 1) for t in outputs) * 2 + _SCRATCH_SLACK_BYTES
+    after the copy), at most the job's output allowance, plus slack; ``ScratchFull``
+    (retried later) otherwise."""
+    planned = min(sum(t.format.max_output_bytes(written_secs(secs)) for t in outputs), max_output_bytes)
+    needed = planned * 2 + _SCRATCH_SLACK_BYTES
     free = shutil.disk_usage(workdir).free
     if free < needed:
         raise ScratchFull(f"scratch has {free} bytes free, the conversion needs {needed}")
+
+
+@dataclass
+class _Allowance:
+    """What the job's outputs may still use together: bytes written and wall time.
+    Each output's own limits are capped by it, so ``split`` cannot multiply them."""
+
+    bytes_left: int
+    wall_left: float
+
+    def limits(self, own: ToolLimits) -> ToolLimits:
+        if self.bytes_left <= 0 or self.wall_left <= 0:
+            raise MediaRefused("media_limit_exceeded", "the job's output allowance is used up")
+        wall = min(own.wall_secs, self.wall_left)
+        return replace(
+            own,
+            wall_secs=wall,
+            cpu_secs=min(own.cpu_secs, int(wall * own.cpu_secs / own.wall_secs) + 1),
+            output_bytes=min(own.output_bytes, self.bytes_left),
+        )
+
+    def spend(self, size: int, seconds: float) -> None:
+        self.bytes_left -= size
+        self.wall_left -= seconds
 
 
 @dataclass(frozen=True)
@@ -349,6 +392,16 @@ class _Run:
     options: Options
     policy: MediaPolicy
     stop: Callable[[], bool] | None
+    secs: float  # the time budget of the source (``MediaPolicy.budget_secs``)
+    allowance: _Allowance
+
+
+def _past_end(run: _Run, exc: MediaRefused) -> MediaRefused:
+    """An empty output of a clip whose source's length was not known up front: the clip
+    started after the end (``clip_out_of_range``), not a bad output."""
+    if run.options.start_ms is not None and not exact_duration(run.info) and exc.code == "media_check_failed":
+        return MediaRefused("clip_out_of_range", f"start {run.options.start_ms} ms: no audio after it")
+    return exc
 
 
 def _refusal(exc: ToolFailed) -> MediaRefused:
@@ -363,14 +416,15 @@ def _one(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Ou
     workdir = run.source.parent
     fmt = target.format
     written = workdir / f"output-{index}.{fmt.extension}"
-    max_secs = run.policy.max_duration_secs
-    secs = run.policy.budget_secs(run.info, run.source.stat().st_size)
-    max_bytes = fmt.max_output_bytes(max_secs + 1)
+    secs = run.secs
+    longest = written_secs(secs)
+    limits = run.allowance.limits(run.policy.convert_limits(secs, fmt.max_output_bytes(longest)))
+    max_bytes = limits.output_bytes
     call = ToolCall(
         Tool.FFMPEG,
-        template(run.options, target, max_secs, run.policy.threads),
+        template(run.options, target, longest - 1, run.policy.threads),
         FILE_DECODE,
-        run.policy.convert_limits(secs, max_bytes),
+        limits,
         rereads_output=fmt.rereads_output,
     )
     try:
@@ -382,8 +436,14 @@ def _one(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Ou
     checked = Path(tempfile.mkdtemp(prefix="checked-", dir=workdir))
     copy = take_output(written, checked, max_bytes)
     written.unlink()
-    info = _probe_output(copy, run.policy, run.stop)
+    run.allowance.spend(copy.stat().st_size, result.seconds)
+    try:
+        info = _probe_output(copy, run.policy, run.stop)
+    except MediaRefused as exc:
+        raise _past_end(run, exc) from exc
     decoded = decoded_ms(copy, run.policy, secs, run.stop)
+    if decoded <= 0:
+        raise _past_end(run, MediaRefused("media_check_failed", "no audio decoded"))
     check_output(fmt, info, decoded, expect)
     return Output(copy, info.with_duration(decoded), fmt, target.channel), result.seconds
 
@@ -423,8 +483,11 @@ def convert(
     stream = _choose_stream(info, options)
     _check_clip(info, options)
     planned = targets(options, stream)
-    _check_room(workdir, planned, policy.budget_secs(info, source.stat().st_size))
-    run = _Run(source, info, options, policy, stop)
+    secs = policy.budget_secs(info, source.stat().st_size)
+    _check_room(workdir, planned, secs, policy.max_output_bytes)
+    # Every output together: the bytes the deployment allows, and twice one output's time.
+    allowance = _Allowance(policy.max_output_bytes, 2 * policy.convert_limits(secs, 0).wall_secs)
+    run = _Run(source, info, options, policy, stop, secs, allowance)
     expect = Expectation.of(options, info, policy.max_duration_secs)
     outputs: list[Output] = []
     tool_secs = 0.0
@@ -436,7 +499,8 @@ def convert(
     except BaseException:
         _remove(workdir)
         raise
-    if (info.duration_ms is None or info.duration_estimated or info.has_video) and not options.clipped:
+    known = exact_duration(info)
+    if not known and not options.clipped:
         # What the headers said, or a guess: the decoded output is the truth.
-        info = info.with_duration(outputs[0].info.duration_ms)
-    return Converted(source=info, outputs=outputs, tool_secs=round(tool_secs, 3))
+        info, known = info.with_duration(outputs[0].info.duration_ms), True
+    return Converted(source=info, outputs=outputs, tool_secs=round(tool_secs, 3), source_duration_known=known)

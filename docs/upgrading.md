@@ -131,7 +131,13 @@ Conversions (added in 0.2.0):
 - **Usage records** of kind `conversion` are written per succeeded job (no migration).
 - **`DELETE /v1/jobs/{id}`** now also deletes a conversion's output files, and answers `409
   file_in_use` while another queued or running job reads one of them.
-- No schema change, no new setting.
+- **A new setting, `MEDIA_MAX_OUTPUT_BYTES`** (default 4 GiB): all outputs of one conversion
+  job together. The default needs no action; raise it if you archive long multi-channel
+  recordings ([Settings](operators/settings.md#media)).
+- **An ffmpeg run that hits its output size limit** and reports "File too large" now fails
+  with `media_limit_exceeded` instead of `unsupported_input`, in the prepare stage of a
+  transcription too.
+- No schema change.
 
 ## Upgrading to 0.1.0
 

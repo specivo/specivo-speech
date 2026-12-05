@@ -272,6 +272,122 @@ def test_a_stream_the_file_lacks_and_a_clip_after_its_end_are_refused(work: Path
     assert _left(work) == ["input"]
 
 
+def _input(work: Path, made: Path) -> Path:
+    target = work / "input"
+    target.write_bytes(made.read_bytes())
+    return target
+
+
+def test_a_clip_past_the_end_of_an_exact_source_ends_with_it(work: Path) -> None:
+    source = _input(work, media_samples.tone(work.parent / "t.wav", secs=1))
+    done = convert(source, work, conversions.parse({"preset": "playback", "start_ms": 200, "end_ms": 5000}), POLICY)
+    assert abs((done.outputs[0].info.duration_ms or 0) - 800) < 250
+    assert done.source_duration_known and done.source.duration_ms == 1000
+
+
+@pytest.mark.parametrize("sample", ["mp3", "aac"])
+def test_an_estimated_duration_is_replaced_by_the_measured_one(work: Path, sample: str) -> None:
+    made = (
+        media_samples.vbr_mp3(work.parent / "v.mp3")
+        if sample == "mp3"
+        else media_samples.adts_aac(work.parent / "a.aac")
+    )
+    done = convert(_input(work, made), work, conversions.parse({"preset": "recognition"}), POLICY)
+    assert done.source_duration_known and done.source.duration_ms == done.outputs[0].info.duration_ms
+    assert not done.source.duration_estimated
+
+
+@pytest.mark.parametrize("sample", ["mp3", "video"])
+def test_a_clip_of_an_estimated_or_video_source_leaves_its_duration_unknown(work: Path, sample: str) -> None:
+    made = (
+        media_samples.vbr_mp3(work.parent / "v.mp3") if sample == "mp3" else media_samples.video(work.parent / "c.mp4")
+    )
+    done = convert(
+        _input(work, made), work, conversions.parse({"preset": "playback", "start_ms": 200, "end_ms": 900}), POLICY
+    )
+    assert not done.source_duration_known  # a header value or a guess: never stored, never mapped
+    assert abs((done.outputs[0].info.duration_ms or 0) - 700) < 250
+
+
+@pytest.mark.parametrize("sample", ["mp3", "video"])
+def test_a_clip_after_the_end_of_an_estimated_or_video_source_is_out_of_range(work: Path, sample: str) -> None:
+    made = (
+        media_samples.vbr_mp3(work.parent / "v.mp3")
+        if sample == "mp3"
+        else media_samples.video(work.parent / "c.mp4", secs=1)
+    )
+    with pytest.raises(MediaRefused) as caught:
+        convert(_input(work, made), work, conversions.parse({"preset": "playback", "start_ms": 60_000}), POLICY)
+    assert caught.value.code == "clip_out_of_range"
+    assert _left(work) == ["input"]
+
+
+def test_keep_mixes_more_than_two_channels_down_to_stereo_for_playback(work: Path) -> None:
+    made = work.parent / "quad.wav"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=300:duration=1",
+         "-af", "pan=4.0|c0=c0|c1=c0|c2=c0|c3=c0", "-y", str(made)],
+        check=True,
+    )  # fmt: skip
+    playback = convert(_input(work, made), work, conversions.parse({"preset": "playback", "channels": "keep"}), POLICY)
+    assert (playback.outputs[0].info.audio[0].channels, playback.outputs[0].format.bitrate_kbps) == (2, 64)
+    for out in playback.outputs:
+        out.path.unlink()
+    archive = convert(work / "input", work, conversions.parse({"preset": "archive", "channels": "split"}), POLICY)
+    assert [(o.channel, o.info.audio[0].channels, o.info.audio[0].codec) for o in archive.outputs] == [
+        (0, 1, "flac"), (1, 1, "flac"), (2, 1, "flac"), (3, 1, "flac")
+    ]  # fmt: skip
+
+
+def test_a_tool_killed_from_outside_passes_through_and_leaves_only_the_input(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from specivo_speech.media.runner import ToolFailed, ToolResult
+
+    source = _input(work, media_samples.tone(work.parent / "t.wav"))
+
+    def killed(*args, **kwargs):
+        (work / "output-0.webm").write_bytes(b"partial")
+        raise ToolFailed("signal", ToolResult(returncode=-9, stdout=b"", stderr="", seconds=0.1))
+
+    monkeypatch.setattr(media_convert, "run_media_tool", killed)
+    with pytest.raises(ToolFailed) as caught:
+        convert(source, work, conversions.parse({"preset": "playback"}), POLICY)
+    assert caught.value.reason == "signal"
+    assert _left(work) == ["input"]
+
+
+def test_a_header_that_understates_the_length_cannot_make_the_output_grow(work: Path) -> None:
+    """The output is capped by the time budget (here the header's 2 s plus its
+    tolerance), not by the deployment's maximum; 8 s of audio behind a 2 s header then
+    fail the check against the header instead of writing all 8 s."""
+    made = media_samples.claiming_duration(work.parent / "short.mkv", claimed_secs=2, real_secs=8)
+    with pytest.raises(MediaRefused) as caught:
+        convert(_input(work, made), work, conversions.parse({"preset": "archive"}), POLICY)
+    assert caught.value.code == "media_check_failed"
+    decoded = int(caught.value.detail.split()[1])
+    assert decoded <= 2000 + 210 + 1000 + 50
+    assert _left(work) == ["input"]
+
+
+def test_the_outputs_of_one_job_share_one_allowance(work: Path) -> None:
+    from dataclasses import replace
+
+    source = _named_video(work, 1.0)
+    small = replace(POLICY, max_output_bytes=40_000)  # one second of FLAC each, not both
+    with pytest.raises(MediaRefused) as caught:
+        convert(source, work, conversions.parse({"preset": "archive", "channels": "split"}), small)
+    assert caught.value.code == "media_limit_exceeded"
+    assert _left(work) == ["input"]
+
+
+def test_outputs_carry_no_encoder_version(work: Path) -> None:
+    done = convert(_named_video(work, 1.0), work, conversions.parse({"preset": "playback"}), POLICY)
+    import re
+
+    assert not re.search(rb"Lav[fc]\d", done.outputs[0].path.read_bytes())  # "Lavf", never "Lavf61.7.100"
+
+
 @pytest.mark.parametrize("damage", ["truncate", "replace"])
 def test_a_tampered_or_truncated_output_fails_and_leaves_nothing(
     work: Path, damage: str, monkeypatch: pytest.MonkeyPatch
