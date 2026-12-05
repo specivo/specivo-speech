@@ -19,9 +19,9 @@ plain-text paths on a small HTTP server of its own, apart from the service port:
 Any other path is `404`, any other method `405`. There is no key check on this port: keep it on
 a private network. It listens on `METRICS_HOST`, the loopback by default; in a container set
 `METRICS_HOST=0.0.0.0` and do not publish the port. `METRICS_PORT=0`, the default, starts no
-probe server. The compose examples set `METRICS_PORT=9400` on every service and use
-`curl http://127.0.0.1:9400/healthz` as the health check of the daemons, the media worker and
-the housekeeper.
+probe server. The compose examples set `METRICS_PORT=9400` on every service; `cpu-server` and
+`gpu-vm` use `curl http://127.0.0.1:9400/healthz` as the health check of the daemons, the media
+worker and the housekeeper.
 
 What "ready" means per process:
 
@@ -142,9 +142,11 @@ rolled back is still counted.
 The metrics show trends; two routes with the operator's key show the moment:
 
 - `GET /v1/admin/status` on the API: open jobs per pool, and since 0.3.0 per pool
-  `queued_audio_secs` (seconds of audio queued; a job not probed yet counts 0) and
+  `queued_audio_secs` (seconds of audio queued: the probed duration, or before the probe the
+  input's size at `ADMISSION_AUDIO_KBPS`; jobs queued before 0.3.0 count 0) and
   `oldest_wait_secs` (how long the oldest claimable job has waited, on the database's clock).
-  Each worker shows its `encoders` (the conversion presets a media worker can write; `null` when
+  Each worker shows its `encoders` (the encoders of the conversion presets its ffmpeg has:
+  `libopus`, `aac`, `flac`; `null` when
   not checked). Realtime workers are not listed.
 - `GET /v1/recognize/status` on each realtime worker: per pinned model `ready`, `waiting`,
   `busy`, `idle_secs` and `load_error`, and the decode and body slots in use
@@ -171,6 +173,16 @@ event's `data.wait_ms` is the time from becoming claimable to the claim.
 GRAFANA_ADMIN_PASSWORD=... docker compose -f deploy/observability/compose.yml -p speech-observability up -d
 ```
 
+**Prometheus must reach every service's network.** The example attaches Prometheus to
+`speech_net` only. In `cpu-server` that network holds only the API and the realtime worker: the
+daemon and the media worker sit on the media database network (`MEDIA_DB_NETWORK`, default
+`speech_media_db`) and the housekeeper on `db_net`. As shipped, three of the five targets do
+not resolve, `SpeechProcessDown` fires for them, and the queue gauges (from the housekeeper)
+never arrive. Add those networks to the `prometheus` service in a `compose.override.yml`, or
+give the services a network of their own for metrics, and check that every target is `up` in
+Prometheus. `prometheus.yml` names the `cpu-server` services; the `local` and `gpu-vm` examples
+use other service names and networks, so adapt its targets there.
+
 Pin the image versions you run; the tags in the file are examples.
 
 | Alert | Fires when |
@@ -178,7 +190,7 @@ Pin the image versions you run; the tags in the file are examples.
 | `SpeechQueueWaitHigh` | A pool's oldest claimable job has waited more than 15 minutes, for 10 minutes |
 | `SpeechNoLiveWorker` | A pool has queued jobs and no live worker, for 5 minutes |
 | `SpeechExpiredLeases` | A pool has expired leases for 10 minutes: no daemon runs the lease sweep |
-| `SpeechJobFailuresHigh` | More than 3 jobs of a pool failed in the last hour |
+| `SpeechJobFailuresHigh` | More than 3 jobs of a pool failed in the last hour, for 15 minutes |
 | `SpeechServerErrors` | More than 5 % of the requests answer `5xx`, for 10 minutes |
 | `SpeechWebhooksBacklog` | More than 1000 webhook deliveries are pending, for 15 minutes |
 | `SpeechProcessDown` | A scrape target does not answer, for 5 minutes |

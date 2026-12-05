@@ -12,8 +12,10 @@ release between yours and the new one, and the release's entry in
    directory: `docker compose run --rm models install ...`. Workers never download.
 3. **Stop the daemons.** On SIGTERM each one hands its job back to the queue without spending an
    attempt; finished stages are kept as checkpoints.
-4. **Migrate** the database: `specivo-speech migrate` with the schema owner's role, or let the API
-   do it at start (`MIGRATE_ON_START=true`, the default). Several processes may start at once:
+4. **Migrate** the database: `specivo-speech migrate` with the schema owner's role. A deployment
+   whose API still connects as the schema owner may let it do this at start
+   (`MIGRATE_ON_START=true`, the default); with the process roles of 0.3.0 the compose examples
+   set `false` and run a migrate service instead. Several processes may start at once:
    an advisory lock serialises the migration.
 5. **Start the API, then the workers.**
 6. **Check** `GET /readyz`, then `GET /v1/admin/status` with the operator's key: every worker
@@ -84,11 +86,13 @@ Five revisions, all run by one `specivo-speech migrate` (or at start with
    - in `cpu-server` the realtime worker's `REALTIME_MEMORY_BUDGET_MB` is `2400` (was `2300`);
    - `gpu-vm`'s daemon and `models` drop their capabilities and set `no-new-privileges`; the
      daemon has no restart policy;
-   - `MODELS_HOST_DIR` is no longer in `.env.example`. A `.env` that still sets it keeps the
+   - `MODELS_HOST_DIR` is commented out in `.env.example`. A `.env` that still sets it keeps the
      models there; remove the line to follow `SPEECH_DATA_DIR`.
 3. **Set the role passwords.** Put five new random passwords in `.env`:
-   `SPEECH_DB_PASSWORD_API`, `_WORKER`, `_MEDIA`, `_REALTIME` and `_HOUSEKEEPER` (or the `_FILE`
-   variants). Keep the schema owner's `POSTGRES_PASSWORD` for the migrate step and the
+   `SPEECH_DB_PASSWORD_API`, `SPEECH_DB_PASSWORD_WORKER`, `SPEECH_DB_PASSWORD_MEDIA`,
+   `SPEECH_DB_PASSWORD_REALTIME` and `SPEECH_DB_PASSWORD_HOUSEKEEPER` (or the `_FILE` variants).
+   `.env.example` does not list them; the `cpu-server` and `gpu-vm` examples refuse to start
+   without them. On a shared PostgreSQL, check that `pg_hba.conf` admits the five new roles. Keep the schema owner's `POSTGRES_PASSWORD` for the migrate step and the
    operator's commands only.
 4. **Review the settings** that 0.3.0 adds or changes ([Settings](operators/settings.md)):
    - Behind a reverse proxy, list the proxy in `FORWARDED_ALLOW_IPS`: the new failed-key
@@ -108,8 +112,13 @@ Five revisions, all run by one `specivo-speech migrate` (or at start with
    - A deployment shared by several tenants should set `EGRESS_TENANT_DEFAULT=none` and give
      each tenant that needs a private network its own allowance (`tenants set NAME
      --egress-allow CIDRS`). The default, `inherit`, keeps the 0.2.0 behaviour.
-   - On an architecture other than x86_64 or aarch64, or under a container profile that blocks
-     `seccomp(2)`, set `MEDIA_SANDBOX=best_effort` (see step 9).
+   - Media tools now run under a seccomp filter as well as Landlock. With
+     `MEDIA_SANDBOX=required` (the default on Linux) a process that runs tools refuses to start
+     when the filter cannot be installed. Docker's default profile allows it. On an
+     architecture other than x86_64 or aarch64, or under a container profile that blocks
+     `seccomp(2)`, set `MEDIA_SANDBOX=best_effort`.
+   - A reverse proxy that routes exact paths must also send `GET /v1/recognize/status` to the
+     realtime worker.
 5. **Stop the daemons.** Each hands its job back to the queue.
 6. **Migrate and create the roles** as the schema owner. It needs `CREATEROLE`; otherwise a DBA
    runs the output of `specivo-speech roles sql`:
@@ -118,7 +127,10 @@ Five revisions, all run by one `specivo-speech migrate` (or at start with
    specivo-speech roles grant --create
    specivo-speech roles list        # every role "ok"
    ```
-   With the compose examples, `docker compose up -d` runs the migrate service, which does both.
+   With the compose examples, run the migrate service alone:
+   `docker compose run --rm speech-migrate` in `cpu-server`, `docker compose run --rm migrate` in
+   `local` and `gpu-vm`. (A plain `docker compose up -d` also runs it first, then starts every
+   service at once: steps 6 and 7 together.)
 7. **Start the API, then the workers**, each as its role (`POSTGRES_USER=speech_<role>`, its
    password, `MIGRATE_ON_START=false`; the compose examples do this). Staying on the owner role
    works, but then the processes can change the schema and the audit log, and the doctor warns.
@@ -132,12 +144,7 @@ Five revisions, all run by one `specivo-speech migrate` (or at start with
    - `GET /v1/capabilities`: the models are listed and `conversion_presets` shows what this
      deployment's ffmpeg can write.
    - One upload with a transcript.
-9. **The seccomp filter.** Media tools now run under a seccomp filter as well as Landlock. With
-   `MEDIA_SANDBOX=required` (the default on Linux) a process that runs tools refuses to start
-   when the filter cannot be installed. Docker's default profile allows it.
-10. **A proxy that routes exact paths** must also send `GET /v1/recognize/status` to the realtime
-    worker.
-11. **Optional:**
+9. **Optional:**
     - scrape the probe ports and use the example dashboard and alerts in `deploy/observability/`
       ([Monitoring](operators/monitoring.md)); tracing needs an image or install with the `otel`
       extra, which the shipped images do not include;

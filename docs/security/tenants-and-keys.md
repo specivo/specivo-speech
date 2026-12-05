@@ -72,7 +72,7 @@ times that across all prefixes. IPv6 addresses count by /64, and requests withou
 share one bucket. A key that authenticated in the last 10 minutes passes the throttle until its
 first failed lookup, so clients behind a shared proxy keep working. Throttled addresses are
 written to the [audit log](audit-log.md) (`auth.throttled`), at most one row per address a
-minute. The buckets live in each process's memory.
+minute and 30 rows a minute per process (the rest are counted in `auth.throttle_suppressed`). The buckets live in each process's memory.
 
 **Rate limits** (added in 0.3.0) are off by default: a key gets a requests-per-minute limit
 with `keys create --requests-per-minute` or `keys limit`, a tenant with its

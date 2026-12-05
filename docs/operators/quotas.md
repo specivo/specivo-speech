@@ -63,7 +63,7 @@ the database is asked, and the throttle is on by default:
 
 Beyond it the answer is `429 rate_limited`. Refusals are written to the
 [audit log](../security/audit-log.md) as `auth.throttled`, at most one row per address and
-minute. Behind a reverse proxy, list the proxy in `FORWARDED_ALLOW_IPS`: otherwise every client
+minute and 30 rows a minute per process (the rest are counted in `auth.throttle_suppressed`). Behind a reverse proxy, list the proxy in `FORWARDED_ALLOW_IPS`: otherwise every client
 has the proxy's address and shares one bucket.
 
 ## Admission at submit

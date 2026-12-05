@@ -166,7 +166,7 @@ bits or owners a network mount fakes; keep those in order yourself. See
 - Give each HTTP service its own health check: `GET /healthz` on the API,
   `GET /readyz` on the realtime worker (every pinned model warm). The images declare none. Since
   0.3.0 the daemons and the housekeeper can have one too, on the probe port (`METRICS_PORT`), as
-  the compose examples do ([Monitoring](monitoring.md#the-probe-port)).
+  the `cpu-server` and `gpu-vm` examples do ([Monitoring](monitoring.md#the-probe-port)).
 - Keep at least one daemon running at all times: lease recovery runs in the daemons.
 - With a read-only root file system, give every container a small writable `/tmp`: the images
   point matplotlib's cache there (`MPLCONFIGDIR=/tmp/matplotlib`), as the compose examples do.

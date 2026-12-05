@@ -87,10 +87,12 @@ flowchart TD
   I -->|"yes"| RP["replay the first answer<br/>(never refused)"]
   I -->|"no"| P["check the request and plan (422)"]
   P --> X["lock the tenant's row, count its queue and usage"]
-  X --> Q{"queued jobs or audio,<br/>or the pool's queued audio, over a limit?"}
+  X --> A{"the job alone larger<br/>than an audio limit?"}
+  A -->|"yes"| E8["413 too_large"]
+  A -->|"no"| Q{"queued jobs or audio,<br/>or the pool's queued audio, over a limit?"}
   Q -->|"yes"| E6["429 queue_full"]
   Q -->|"no"| D{"daily or monthly audio over its quota?"}
-  D -->|"yes"| E7["429 quota_exceeded, or 413 too_large<br/>when the job alone is larger"]
+  D -->|"yes"| E7["429 quota_exceeded"]
   D -->|"no"| J["insert the job, NOTIFY"]
 ```
 

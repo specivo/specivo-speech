@@ -5,8 +5,9 @@ tenant may queue, and how much audio and storage it may use. This page shows wha
 the answers, the headers and how to read its own limits and usage. Operators set the limits
 ([Quotas and limits](../operators/quotas.md)).
 
-Out of the box only two limits are on: at most 1000 queued jobs per tenant, and a throttle of
-failed key lookups. Everything else is off until the operator sets it.
+Out of the box only these limits are on: at most 1000 queued jobs per tenant, a throttle of
+failed key lookups, 10 webhook test and redeliver calls per tenant and minute, and the highest
+job priority a tenant may ask for (5). Everything else is off until the operator sets it.
 
 ## Which answer for which limit
 
