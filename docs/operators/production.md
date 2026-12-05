@@ -9,8 +9,7 @@ No images are published. Build them from a release tag, never from a branch:
 
 ```sh
 git checkout v0.1.0
-docker build --target cpu --build-arg CPU_ENGINE_EXTRA=daemon-cpu \
-  -t specivo/specivo-speech:0.1.0-cpu .
+docker build --target cpu -t specivo/specivo-speech:0.1.0-cpu .
 ```
 
 - **Check the release.** Each GitHub release carries signed CycloneDX SBOMs with build
@@ -18,19 +17,18 @@ docker build --target cpu --build-arg CPU_ENGINE_EXTRA=daemon-cpu \
   [Supply chain](../security/supply-chain.md#verifying-a-release); the release notes name the
   commit the tag points to, which should be the commit you checked out.
 - **Scan your own build.** The release gate scans the `api` image and the default `cpu` image
-  (GigaAM only). A `cpu` image built with `CPU_ENGINE_EXTRA=daemon-cpu`, and the `cuda` image,
-  are not gated by the release, so scan them yourself from the checkout, where Trivy reads the
-  repository's `trivy.yaml` and `.trivyignore`:
+  (every CPU engine, since 0.2.0). The `cuda` image, and a `cpu` image built with another
+  `CPU_ENGINE_EXTRA`, are not gated by the release, so scan them yourself from the checkout,
+  where Trivy reads the repository's `trivy.yaml` and `.trivyignore`:
 
     ```sh
     trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
       --exit-code 1 specivo/specivo-speech:0.1.0-cpu
     ```
 
-    `make trivy-image TARGET=api` (or `cpu`, or `cuda`) builds one target and runs the same
-    gate; note that its `cpu` build is the default GigaAM-only image, so scan a `daemon-cpu`
-    build with the command above. Every accepted finding is listed in `.trivyignore` with its
-    reason and an expiry date.
+    `make trivy-image TARGET=api` (or `cpu`, or `cuda`) builds one target with its default
+    build arguments and runs the same gate. Every accepted finding is listed in `.trivyignore`
+    with its reason and an expiry date.
 - **Rebuild for security fixes.** The images run `apt-get upgrade` at build time. Rebuild
   without the cache (`docker build --no-cache ...`) to pick up Debian's fixes, ffmpeg's included.
 
@@ -38,7 +36,6 @@ docker build --target cpu --build-arg CPU_ENGINE_EXTRA=daemon-cpu \
 
 - Set a real `POSTGRES_PASSWORD`. Keep `ENVIRONMENT=production` (the default): it refuses the
   development password.
-- On a CPU host that shares one `.env`, set `DEVICE=cpu`. `.env.example` sets `DEVICE=cuda`.
 - Never put `HF_TOKEN` in a `.env` file the services share. Only `models install` of a gated model
   needs it: `docker compose run --rm -e HF_TOKEN models install ...`.
 - Settings: [Settings](settings.md).

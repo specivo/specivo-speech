@@ -16,10 +16,10 @@
 # and name models by catalogue id; they never supply a model file or a path.
 
 # torch 2.8: a crafted checkpoint can corrupt memory through the weights_only=True
-# unpickler; fixed in torch 2.10. Blocked in the cuda image and in cpu images built with
-# CPU_ENGINE_EXTRA=daemon-cpu: whisperx (3.8.5, and the latest 3.8.6) requires
-# torch~=2.8.0. The default cpu image (gigaam) is kept on the same torch as daemon-cpu,
-# the version the test suite runs. Not reachable by clients: every checkpoint loaded is
+# unpickler; fixed in torch 2.10. Blocked in the cuda image and the cpu image (whose
+# default since 0.2.0 is CPU_ENGINE_EXTRA=daemon-cpu): whisperx (3.8.5, and the latest
+# 3.8.6) requires torch~=2.8.0. A cpu image built with CPU_ENGINE_EXTRA=gigaam is kept on
+# the same torch, the version the test suite runs. Not reachable by clients: every checkpoint loaded is
 # a trusted model file (see above); GigaAM loads its checkpoints with weights_only=False,
 # so for those files the pin and the read-only mount are the control either way.
 # Revisit when whisperx allows torch>=2.10.
@@ -32,8 +32,9 @@ CVE-2026-24747 exp:2027-03-04
 # clients: transformers reads only trusted model files (see above), in two places: the
 # workers' wav2vec2 aligners (local files only, no remote code) and `models install`'s
 # CTranslate2 conversion of pinned Whisper checkpoints (trust_remote_code off). LightGlue
-# and causal LM loading are never used. Only in images with WhisperX (cuda, or cpu built
-# with CPU_ENGINE_EXTRA=daemon-cpu); not in the api or the default cpu image.
+# and causal LM loading are never used. Only in images with WhisperX (cuda, and the cpu
+# image by default since 0.2.0); not in the api image or a cpu image built with
+# CPU_ENGINE_EXTRA=gigaam.
 # Revisit when whisperx allows huggingface-hub>=1.0.
 CVE-2026-4372 exp:2027-03-04
 CVE-2026-5241 exp:2027-03-04

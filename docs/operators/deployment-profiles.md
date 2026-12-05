@@ -13,11 +13,22 @@ diagrams, is on the architecture page [Deployment profiles](../architecture/depl
 ## Images
 
 No images are published. Build them from a release tag as shown on
-[Installation](installation.md#building-the-images). Build the `cpu` image with
-`--build-arg CPU_ENGINE_EXTRA=daemon-cpu` whenever it runs an inference daemon or the `models`
-service, as in `cpu-server`: without it the image carries only GigaAM, enough for the realtime
-worker but not for batch jobs, which all need voice activity detection. The `local` example
-already builds it that way.
+[Installation](installation.md#building-the-images). Since 0.2.0 the default `cpu` build carries
+every CPU engine (Whisper, GigaAM, the aligners, pyannote, Silero VAD) and runs every process,
+which is what the `cpu-server` and `local` examples need. Which image runs what:
+
+| Service | `cpu-server` | `local` | `gpu-vm` |
+|---|---|---|---|
+| API | `cpu` | `api` | `api` |
+| Realtime worker | `cpu` | `cpu` | none |
+| Inference daemon | `cpu` | `cpu` | `cuda` |
+| Media worker | `cpu` | `api` | `api` |
+| Housekeeper | `cpu` | `api` | `api` |
+| `models` (one-off) | `cpu` | `cpu` | `cuda` |
+
+A `cpu` image built with `--build-arg CPU_ENGINE_EXTRA=gigaam` carries only GigaAM: it is
+smaller and runs a realtime worker that pins only `gigaam-v4-ctc`, but no batch job (every job
+needs voice activity detection) and no Whisper model.
 
 The `local` and `gpu-vm` examples build the images themselves (`docker compose build`). The
 `cpu-server` example uses one image for every service, `${SPECIVO_SPEECH_IMAGE}:${IMAGE_TAG}`
@@ -28,15 +39,19 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
 
 1. **Configuration.** How settings reach the processes differs by example:
     - `cpu-server` passes a `.env` file next to the compose file into every container
-      (`env_file`). Copy `.env.example` from the repository root to it, set at least
-      `POSTGRES_PASSWORD`, and set `DEVICE=cpu`: `.env.example` sets `DEVICE=cuda`, and the
-      realtime worker would otherwise try to load its model on a GPU.
+      (`env_file`). Copy `.env.example` from the repository root to it and set at least
+      `POSTGRES_PASSWORD` and `IMAGE_TAG`. The services that load models set `DEVICE: cpu` in
+      the compose file, so a `DEVICE` in `.env` does not move them to a GPU.
     - `gpu-vm` reads `.env` only to fill the `${...}` values in the compose file
       (`POSTGRES_PASSWORD`, `HF_TOKEN`, `ROUTING_RULES`, `MAX_UPLOAD_BYTES`, `MODELS_HOST_DIR`,
       `DEVICE`, `COMPUTE_TYPE`). Any other setting, such as `S3_*` or `MAX_FILE_RETRIES`, goes
       into the `environment:` of each service that needs it.
     - `local` needs no `.env`: it runs with `ENVIRONMENT=development` and the development
       password.
+
+    A setting with a value the process cannot accept stops it at start with
+    `specivo-speech: invalid settings`, one line per variable, and exit code 2: check
+    `docker compose logs` of a service that keeps restarting.
 2. **Models directory.** Create the host directory (`MODELS_HOST_DIR`, `./models` next to the
    compose file by default), owned by uid 10005 or root and not writable by group or others:
 
@@ -92,12 +107,44 @@ live inference worker has.
   receivers.
 - **Resources.** Hard memory limits (swap equal to memory), a raised out-of-memory score, and a
   low CPU weight for the batch daemon, so realtime requests and the host's other services keep
-  priority. Adjust the `cpus` and `mem_limit` values to your server.
+  priority. Adjust the `cpus` and `mem_limit` values to your server; see the memory sizing below.
 - **Blobs** are the named volume `blobs`. For S3-compatible storage set `BLOB_STORE=s3` and the
   `S3_*` settings in `.env` and drop the `blobs` mounts; the media worker then also needs the S3
   endpoint on its network.
 - **Transaction pooler:** set `QUEUE_LISTEN=false` when PostgreSQL is reached through PgBouncer
   in transaction mode.
+
+### Memory sizing
+
+Each worker counts the catalogue's `memory_mb` of its loaded models (the "Memory (estimate)"
+column of `MODELS.md`, or `GET /v1/capabilities`) against a budget, and does not register a
+model larger than its budget, so nothing is routed to it; a request that no worker can serve is
+refused at submit with `422 model_unavailable`. Size each worker for the models it runs:
+
+- **`speech-daemon`.** One job uses its recogniser, Silero VAD (50 MB), with word timings the
+  aligner of its language (`wav2vec2-base-960h-en`: 1000 MB), and with speakers
+  `pyannote-community-1` (1500 MB). Set `WORKER_MEMORY_BUDGET_MB` to at least the recogniser
+  plus what it is used with, and `mem_limit` (and `memswap_limit`) to the budget plus about
+  1.5 GB for the process itself. The example sets `WORKER_MEMORY_BUDGET_MB: "8600"` and
+  `mem_limit: 10g`, for `whisper-small` (7500 MB on a CPU) with the VAD and the English aligner.
+  On a smaller server run `whisper-base` (1500 MB): a budget of `2600` and `mem_limit: 4g`.
+  When the models do not all fit at once, the pool unloads one before it loads the next; the
+  job still runs, but slower. With `0`, the budget is 75 % of `mem_limit`.
+- **`speech-realtime`.** `REALTIME_MEMORY_BUDGET_MB` must hold every pinned model
+  (`REALTIME_MODELS`) together, and `mem_limit` the budget plus the process. The example pins
+  `gigaam-v4-ctc` in a budget of `2000` and `mem_limit: 2g`: its 1900 MB is a measured peak
+  of the whole process, so little room is needed beyond it. A pinned model that does
+  not fit keeps the worker not ready (`/readyz` 503) with a log line that says why.
+- **Threads.** Keep `WHISPER_THREADS` at most the container's `cpus` (the example sets `2` on
+  both workers); lower `WHISPER_BATCH_SIZE` to lower the decode peak.
+
+The catalogue figures are estimates. Some are high (the CPU figure of `whisper-small` is a
+measured decode peak), and some are low: the CPU figures of `whisper-medium` (5000 MB) and
+`whisper-large-v3-turbo` (6000 MB) are unmeasured and below small's measured peak, so they fit
+the example's budget but can exceed its `mem_limit`. Measure a model before you run it under a
+tight limit. Once you have measured a model on your hardware, correct its figure in a catalogue
+overlay (`MODELS_OVERLAY_DIR`, see
+[Models](models.md#adding-or-changing-models-the-overlay)) instead of raising the limits.
 
 ## GPU machine
 
@@ -114,10 +161,11 @@ and the housekeeper on one machine. It needs the NVIDIA container toolkit.
 ## Local development
 
 `make dev-up` starts `deploy/local/compose.yml` as the compose project `specivo-speech-dev`:
-PostgreSQL on `127.0.0.1:5454`, the API on `127.0.0.1:8037`, and with
-`PROFILES="--profile realtime --profile daemon"` the realtime worker on `127.0.0.1:8038`, an
-inference daemon, a media worker and the housekeeper. `make dev-key` makes a development key. See
-[Getting started](../getting-started.md).
+PostgreSQL on `127.0.0.1:5454`, the API on `127.0.0.1:8037` and the housekeeper (since 0.2.0 in
+every local stack, so data expires and webhooks are sent), and with
+`PROFILES="--profile realtime --profile daemon"` the realtime worker on `127.0.0.1:8038` (with
+the same `/readyz` health check as in `cpu-server`), an inference daemon and a media worker.
+`make dev-key` makes a development key. See [Getting started](../getting-started.md).
 
 ## Upgrading
 

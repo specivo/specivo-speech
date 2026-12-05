@@ -3,7 +3,10 @@
 Every setting is an environment variable. Each process also reads a `.env` file in its working
 directory when one is there. An empty variable counts as unset, so the default applies. A value
 the process cannot accept (a bad pool name, a heartbeat longer than half the lease, a grace period
-below its minimum) stops the process at start with a message naming the variable.
+below its minimum, a number that is not a number) stops the process or command at start with
+`specivo-speech: invalid settings` and one line per variable, and exit code 2. The message names
+the variables and never shows a secret's value. Before 0.2.0 a value of the wrong type ended in a traceback
+with exit code 1.
 
 `.env.example` in the repository lists the settings with comments. This page lists them by
 group, with their defaults. Each section names the processes that read it: the API
@@ -146,7 +149,7 @@ default of `--device`. See [Models](models.md).
 | `MODELS_READ_ONLY` | `true` | Workers only read the directory and never download. `models install` ignores it |
 | `HF_TOKEN` | empty | Model hub token. Only for `models install` of a gated model; give it to that one command, never to the services |
 | `HF_ENDPOINT` | `https://huggingface.co` | Hub `models install` downloads from (a mirror with the same layout). Must be `https`, except for localhost |
-| `DEVICE` | `cuda` (daemon), `cpu` (realtime) | `cpu`, `cuda` or `mps`. The `cpu` and `cuda` images set it to their own device |
+| `DEVICE` | `cuda` (daemon), `cpu` (realtime) | `cpu`, `cuda` or `mps`. The `cpu` and `cuda` images set it to their own device; `.env.example` leaves it unset so that one `.env` serves both. The compose examples set it per service |
 | `COMPUTE_TYPE` | `float16` (`int8` in the `cpu` image) | Daemon only. Quantization of CTranslate2 models. The realtime worker reads `REALTIME_COMPUTE_TYPE` instead |
 | `DIARIZE_DEVICE` | empty | Daemon only. Run diarization on another device. Empty means `DEVICE` |
 | `WORKER_MEMORY_BUDGET_MB` | `0` | Daemon only. Added in 0.2.0. Memory in MB the loaded models on the CPU or Apple MPS may take, counted by each model's catalogue `memory_mb`. `0` means 75 % of the container's memory limit, or of the machine's memory when there is none. See [Memory budget and warm models](models.md#memory-budget-and-warm-models) |
@@ -154,7 +157,7 @@ default of `--device`. See [Models](models.md).
 | `WARM_MODELS` | empty | Daemon only. Added in 0.2.0. Catalogue ids, comma-separated, loaded at start and never unloaded. One that is unknown, cannot load on this worker or is larger than the budget stops the daemon at start (exit code 2) |
 | `ALIGNERS_KEPT` | `2` | Daemon only. Added in 0.2.0. Aligners (one per language) kept loaded at most, 1 to 16. Loading one more unloads another aligner first |
 | `MODEL_IDLE_UNLOAD_SECS` | `0` | Daemon only. When the worker finds no job, unload each model not used for this long; warm models stay. `0` keeps them loaded. Changed in 0.2.0: counted per model, no longer from the worker's last job |
-| `WHISPER_THREADS` | `8` | CPU threads of faster-whisper. On the realtime worker keep it at most its CPUs (the `cpu-server` example sets `2`): more threads than CPUs make a pinned Whisper model slower |
+| `WHISPER_THREADS` | `8` | CPU threads of faster-whisper. Keep it at most the container's CPUs (the `cpu-server` example sets `2` on the realtime worker and the daemon): more threads than CPUs make Whisper slower |
 | `WHISPER_BATCH_SIZE` | `16` | Chunks Whisper decodes at once. This is the memory peak: lower it when memory runs out |
 | `TORCH_NUM_THREADS` | empty | Torch threads. Empty or `0` leaves the library's default |
 | `GIGAAM_BATCH_SIZE` | empty | GigaAM batch size. Empty leaves the engine's default |
@@ -169,11 +172,6 @@ default of `--device`. See [Models](models.md).
 | `LANGUAGE_ISLAND_MS` | `5000` | Daemon only. Added in 0.2.0. Per-chunk detection: a single chunk between two runs of another language keeps its own only when longer than this ... |
 | `LANGUAGE_ISLAND_CONFIDENCE` | `0.8` | Daemon only. Added in 0.2.0. ... and surer than this |
 | `MAX_LANGUAGES` | `3` | Daemon only. Added in 0.2.0. Most languages one file is routed to (1 to 5); the smallest beyond it are merged into their neighbours with `languages_merged` |
-
-!!! warning "`DEVICE` in `.env.example`"
-    `.env.example` sets `DEVICE=cuda`. On a CPU host whose services share one `.env` (the
-    `cpu-server` example), set `DEVICE=cpu` there, or the realtime worker tries to load its model
-    on a GPU.
 
 The inference workers and the realtime worker point every library cache into `MODELS_DIR` and
 turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and

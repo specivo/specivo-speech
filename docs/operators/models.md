@@ -76,7 +76,7 @@ Each row has the model's id, kind, tier, size, the weights' licence (`not stated
 none), its class `use` (`commercial`, `non_commercial`, `unknown`), its state and its languages.
 `--json` gives the same rows, with the class as `licence_use`. A `*` after the state means the
 image lacks the model's library, so the model cannot load here (for example Whisper on a `cpu`
-image built without `CPU_ENGINE_EXTRA=daemon-cpu`).
+image built with `CPU_ENGINE_EXTRA=gigaam`).
 
 | State | Meaning | Fix |
 |---|---|---|

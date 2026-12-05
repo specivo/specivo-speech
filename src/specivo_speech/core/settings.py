@@ -29,6 +29,8 @@ Rules shared by every class:
 - Variables are found by their documented names only (``POSTGRES_PORT``,
   ``REALTIME_PORT``, ...), never by the Python field name (``port``, ``host``).
 - An empty variable counts as unset: the default applies.
+- A value that does not validate is a ``ConfigurationError`` naming the variables
+  (``core.settings_base``); the command reports it with exit code 2.
 - Outside ``ENVIRONMENT=development`` a process refuses to start without a real
   database password (``DatabaseSettings.require_database_password``).
 - Secrets (``POSTGRES_PASSWORD``, ``HF_TOKEN``, the S3 keys, ``SPEECH_SECRET_KEY``) are ``SecretStr``: ``repr()`` and
@@ -46,10 +48,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic_settings import NoDecode, SettingsConfigDict
 
 from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
 from specivo_speech.core.retention import KINDS, Limits
+from specivo_speech.core.settings_base import ConfigurationError, SettingsBase
 
 if TYPE_CHECKING:
     from sqlalchemy import URL
@@ -87,11 +90,7 @@ _COMMON = SettingsConfigDict(
 )
 
 
-class ConfigurationError(RuntimeError):
-    """A setting makes it unsafe or impossible to start the process."""
-
-
-class DatabaseSettings(BaseSettings):
+class DatabaseSettings(SettingsBase):
     """PostgreSQL connection from POSTGRES_*, and ENVIRONMENT."""
 
     model_config = _COMMON
@@ -139,7 +138,7 @@ class DatabaseSettings(BaseSettings):
             )
 
 
-class BlobSettings(BaseSettings):
+class BlobSettings(SettingsBase):
     """Where blobs live (uploads, transcripts): the API and the daemon share one store.
 
     ``BLOB_STORE=local`` keeps them under ``BLOB_LOCAL_DIR`` (one host, or a volume all
@@ -205,7 +204,7 @@ class BlobSettings(BaseSettings):
         return os.path.join(tempfile.gettempdir(), "specivo-speech-scratch")
 
 
-class ProxySettings(BaseSettings):
+class ProxySettings(SettingsBase):
     """Running behind a reverse proxy: shared by both HTTP servers (API and realtime).
 
     ``specivo-speech api`` and ``specivo-speech realtime`` pass these to uvicorn; the
@@ -237,7 +236,7 @@ class ProxySettings(BaseSettings):
         }
 
 
-class CatalogueSettings(BaseSettings):
+class CatalogueSettings(SettingsBase):
     """The model catalogue: the built-in YAML plus a deployment overlay (API, workers, the
     ``models`` command; they must all see the same overlay)."""
 
@@ -304,7 +303,7 @@ def _comma_list(value: Any) -> Any:
     return value
 
 
-class WebhookSettings(BaseSettings):
+class WebhookSettings(SettingsBase):
     """Webhooks (``webhooks``): secrets at rest, the egress rules, and delivery.
 
     The API reads the secret key (to seal a new endpoint's signing secret), the egress
@@ -384,7 +383,7 @@ def _days(name: str, default: int) -> Any:
     return Field(default=default, ge=0, le=36500, alias=name)
 
 
-class RetentionSettings(BaseSettings):
+class RetentionSettings(SettingsBase):
     """Retention (``core.retention``): a default and a cap per kind; 0 = keep until
     deleted (a default of 0 needs a cap of 0; a cap of 0 is no cap). Added in 0.2.0."""
 
@@ -487,7 +486,7 @@ def _default_media_sandbox() -> SandboxMode:
     return "required" if sys.platform.startswith("linux") else "off"
 
 
-class SandboxSettings(BaseSettings):
+class SandboxSettings(SettingsBase):
     """The sandbox of the media tools (daemon and realtime worker): ``required`` (the
     default on Linux: a process that runs them refuses to start without Landlock),
     ``best_effort`` (a warning instead), ``off`` (the default elsewhere)."""
@@ -657,7 +656,7 @@ def load_engine_settings() -> EngineSettings:
 POOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,39}$"
 
 
-class QueueSettings(BaseSettings):
+class QueueSettings(SettingsBase):
     """The job queue as a worker sees it (see ``queue.config.QueueConfig``).
 
     A claimed job holds a lease of ``JOB_LEASE_SECS``, extended every

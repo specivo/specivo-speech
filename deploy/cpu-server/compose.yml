@@ -3,6 +3,13 @@
 # from the `cpu` image, on a shared host
 # next to other services. An example; deployment is reworked later.
 #
+# - Image: one `cpu` image for every service, built from a release tag
+#   (docker build --target cpu -t specivo/specivo-speech:X.Y.Z-cpu .) and named by
+#   SPECIVO_SPEECH_IMAGE and IMAGE_TAG in .env. The default build carries every CPU
+#   engine; the daemon needs them (Silero VAD for every job, Whisper, the aligners).
+#   An image built with CPU_ENGINE_EXTRA=gigaam runs the realtime worker only.
+# - Every service that loads models runs on the CPU (DEVICE: cpu below), whatever
+#   DEVICE the shared .env sets.
 # - No published ports: clients join the network `speech_net` and call
 #   http://speech-api:8000 and http://speech-realtime:8000.
 # - Configuration: copy .env.example from the repository root to .env next to this file.
@@ -81,7 +88,8 @@ services:
     command: ["specivo-speech", "realtime"]
     environment:
       REALTIME_PORT: "8000"
-      MODELS_DIR: /models   # here, not in .env: environment wins over env_file
+      DEVICE: cpu   # here, not in .env: environment wins over env_file
+      MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
       # Threads of a pinned Whisper model: no more than the CPUs below (the default, 8,
       # oversubscribes them). Pinning more than gigaam-v4-ctc also needs a larger
@@ -129,9 +137,23 @@ services:
       COMPUTE_TYPE: int8
       MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
-    cpus: 1.5
-    mem_limit: 2560m
-    memswap_limit: 2560m
+      # Threads of Whisper: no more than the CPUs below (the default, 8, oversubscribes them).
+      WHISPER_THREADS: "2"
+      # Memory sizing. The model pool counts each model's catalogue memory_mb (CPU, int8)
+      # against this budget, and a model larger than the budget is not offered at all.
+      # One job uses its recogniser, Silero VAD (50) and, with word timings, the aligner
+      # of its language (wav2vec2-base-960h-en: 1000), plus pyannote-community-1 (1500)
+      # with speakers. These values are for whisper-small (7500, measured): 8600 MB holds
+      # it with the VAD and the English aligner, and mem_limit is the budget plus about
+      # 1.5 GB for the process itself (libraries, audio, buffers). On a smaller server run
+      # whisper-base (1500): WORKER_MEMORY_BUDGET_MB=2600 and mem_limit 4g. The CPU
+      # figures of whisper-medium and whisper-large-v3-turbo are unmeasured estimates
+      # below small's measured peak: measure them and correct them in a catalogue
+      # overlay before running them under this budget (MODELS.md has every figure).
+      WORKER_MEMORY_BUDGET_MB: "8600"
+    cpus: 2
+    mem_limit: 10g
+    memswap_limit: 10g
     cpu_shares: 256
     volumes:
       - blobs:/data/blobs

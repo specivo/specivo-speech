@@ -19,7 +19,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from specivo_speech.core import keys
-from specivo_speech.core.settings import RealtimeSettings, get_settings
+from specivo_speech.core.settings import ConfigurationError, RealtimeSettings, get_settings
 from specivo_speech.realtime.main import create_app
 from specivo_speech.realtime.service import Recognition, RecognizeService, Word, model_entry
 from specivo_speech.store.engine import begin as begin_db
@@ -433,7 +433,7 @@ def test_playlist_formats_cannot_open_files_or_urls():
 
 
 def test_limit_cannot_exceed_the_hard_maximum():
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError):
         RealtimeSettings(RECOGNIZE_MAX_SECONDS=61)
 
 

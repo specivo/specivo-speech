@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import select
 
 from specivo_speech.core import keys
-from specivo_speech.core.settings import RealtimeSettings, get_settings
+from specivo_speech.core.settings import ConfigurationError, RealtimeSettings, get_settings
 from specivo_speech.engines import pool as pool_mod
 from specivo_speech.engines.gigaam_asr import _W, GigaAMRecognizer
 from specivo_speech.engines.whisper import WhisperRecognizer
@@ -233,7 +233,7 @@ def test_the_pinned_models_come_from_the_setting_in_order():
     assert RealtimeSettings(REALTIME_MODEL="whisper-base").pinned_model_ids() == ("whisper-base",)
     both = RealtimeSettings(REALTIME_MODELS=" whisper-base, gigaam-v4-ctc,whisper-base", REALTIME_MODEL="x")
     assert both.pinned_model_ids() == ("whisper-base", "gigaam-v4-ctc")
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError):
         RealtimeSettings(REALTIME_MODELS=",".join(f"m{i}" for i in range(9)))
 
 
