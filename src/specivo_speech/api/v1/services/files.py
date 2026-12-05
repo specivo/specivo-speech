@@ -6,6 +6,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Request
@@ -195,7 +196,16 @@ def readable(row: FileRow | None) -> FileRow:
         raise ApiError(409, ErrorCode.FILE_FAILED, "The file could not be stored or read.")
     if row.status == FileStatus.DELETED or not row.blob_key:
         raise ApiError(409, ErrorCode.FILE_DELETED, "The file's content was deleted.")
+    if expired(row):
+        raise ApiError(409, ErrorCode.FILE_DELETED, "The file has expired; its content is being deleted.")
     return row
+
+
+def expired(row: FileRow) -> bool:
+    """A file with a fixed expiry (``ttl_seconds``) that has passed: no new job and no
+    download may keep it alive until the sweep deletes it. An upload kept "after use"
+    is not: a new job is a use, and moves its expiry on (added in 0.2.0)."""
+    return row.expires_at is not None and row.keep_after_use_secs is None and row.expires_at <= datetime.now(UTC)
 
 
 @dataclass(frozen=True)

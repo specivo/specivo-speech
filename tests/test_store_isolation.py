@@ -480,6 +480,8 @@ MATRIX = {
     "expiry.delete_expired_jobs": (lambda c, t, d: expiry.delete_expired_jobs(c, t, [d["job"], d["failed"]]), []),
     "transcripts.mark_deleted": (lambda c, t, d: transcripts.mark_deleted(c, t, [d["transcript"]], by="api"), []),
     "purges.stop_jobs": (lambda c, t, d: purges.stop_jobs(c, t), 0),
+    # Reads only the caller's own rows (south has its keys): run under the guard.
+    "purges.has_data": (lambda c, t, d: isinstance(purges.has_data(c, t), bool), True),
     "purges.delete_data": (lambda c, t, d: purges.delete_data(c, t)["files"], 0),
     "deletions.complete": (lambda c, t, d: deletions.complete(c, t, d["receipt"], 0), False),
     "jobs.get": (lambda c, t, d: jobs.get(c, t, d["job"]), None),

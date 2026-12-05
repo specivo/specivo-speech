@@ -293,6 +293,9 @@ jobs = Table(
     CheckConstraint("client_ref IS NULL OR length(client_ref) <= 200", name="client_ref_length"),
     CheckConstraint("length(pool) BETWEEN 1 AND 40", name="pool_length"),
     CheckConstraint("handbacks >= 0 AND lease_losses >= 0 AND handovers >= 0", name="counters"),
+    # Only an ended job has an expiry (added in 0.2.0): a new way to end a job that
+    # forgets ``finished_at`` fails here instead of keeping an expiry on an open job.
+    CheckConstraint("expires_at IS NULL OR finished_at IS NOT NULL", name="expires_at"),
     # Running jobs per tenant (the claim's per-tenant limit) and the lease sweep.
     Index(
         "ix_jobs_running",

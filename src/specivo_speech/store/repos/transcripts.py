@@ -150,5 +150,8 @@ def mark_deleted(
     )
     if by == "expiry":
         stmt = stmt.where(transcripts.c.expires_at <= utcnow())
-    stmt = stmt.values(deleted_at=utcnow(), deleted_by=by).returning(transcripts.c.id, transcripts.c.blob_key)
+    # The checksum goes too (it could confirm a guessed text), as on a file's tombstone.
+    stmt = stmt.values(deleted_at=utcnow(), deleted_by=by, sha256="").returning(
+        transcripts.c.id, transcripts.c.blob_key
+    )
     return all_rows(conn, stmt, Gone)

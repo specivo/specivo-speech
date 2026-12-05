@@ -128,6 +128,7 @@ async def delete(
     async with abegin(tenant) as conn:
         deletion = await conn.run_sync(_delete, tenant, transcript_id, key_id)
     await remove_blobs(tenant, store, deletion)
+    CACHE.drop(transcript_id)
     return deletion.receipt_id
 
 

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, insert, select, update
+from sqlalchemy import Connection, exists, insert, select, update
 from sqlalchemy import delete as sql_delete
 
 from specivo_speech.core.tenant import TenantContext
@@ -387,11 +387,20 @@ def extend_expiry(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, u
 
 @cross_tenant
 def tombstones(conn: Connection, older_than_secs: float, limit: int) -> list[Due]:
-    """Files of every tenant deleted more than ``older_than_secs`` ago, the oldest first
-    (``ix_files_deleted_at``)."""
+    """Files of every tenant deleted more than ``older_than_secs`` ago that no job reads
+    and no file was made from, the oldest first (``ix_files_deleted_at``). Tombstones
+    still referred to are left out, so they never hold the head of the queue."""
+    child = files.alias("child")
+    read = exists().where(jobs.c.tenant_id == files.c.tenant_id, jobs.c.input_file_id == files.c.id)
+    made_from = exists().where(child.c.tenant_id == files.c.tenant_id, child.c.derived_from_id == files.c.id)
     stmt = (
         select(files.c.tenant_id, files.c.id)
-        .where(files.c.status == "deleted", files.c.deleted_at < utc_after(-older_than_secs))
+        .where(
+            files.c.status == "deleted",
+            files.c.deleted_at < utc_after(-older_than_secs),
+            ~read,
+            ~made_from,
+        )
         .order_by(files.c.deleted_at)
         .limit(limit)
     )

@@ -309,6 +309,56 @@ class TestFileExpiry:
         assert _row(files_table, source) is None and _row(files_table, converted) is None
         assert _row(files_table, read) is not None  # its job still names it
 
+    def test_tombstones_still_referred_to_never_block_the_others(self, north: Tenant, blob_store: BlobStore) -> None:
+        """Batch 1: a tombstone a job still names, older than a free one, is not even a
+        candidate, so the free one goes in the same run."""
+        named = _upload(blob_store, north, keep_secs=60, after_use=False)
+        _job(north, named)
+        helpers.fail(helpers.claim())
+        free = _upload(blob_store, north, keep_secs=60, after_use=False)
+        with begin(north.context) as conn:
+            deletions.delete_files(conn, north.context, [named, free], deletions.Asked("api"))
+        _set(files_table, named, deleted_at=datetime.now(UTC) - timedelta(days=500))
+        _set(files_table, free, deleted_at=datetime.now(UTC) - timedelta(days=400))
+        assert _sweeper(blob_store, batch=1).run_once().tombstones == 1
+        assert _row(files_table, free) is None and _row(files_table, named) is not None
+
+    def test_a_backlog_larger_than_a_batch_goes_in_one_run(self, north: Tenant, blob_store: BlobStore) -> None:
+        uploads = [_upload(blob_store, north) for _ in range(7)]
+        for f in uploads:
+            _set(files_table, f, expires_at=PAST)
+        report = _sweeper(blob_store, batch=2).run_once()
+        assert (report.files, report.complete) == (7, True)
+        assert _blobs(blob_store, north) == set()
+
+    def test_a_run_stops_at_its_deadline_and_the_next_goes_on(self, north: Tenant, blob_store: BlobStore) -> None:
+        uploads = [_upload(blob_store, north) for _ in range(3)]
+        for f in uploads:
+            _set(files_table, f, expires_at=PAST)
+        stop = threading.Event()
+        stop.set()  # shutdown: nothing is started
+        report = _sweeper(blob_store).run_once(stop)
+        assert (report.files, report.complete) == (0, False)
+        assert _sweeper(blob_store).run_once().files == 3
+
+    def test_one_file_failing_does_not_stop_the_others(
+        self, north: Tenant, blob_store: BlobStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bad, good = _upload(blob_store, north), _upload(blob_store, north)
+        for f in (bad, good):
+            _set(files_table, f, expires_at=PAST)
+        sweeper = _sweeper(blob_store)
+        real = sweeper._expire_file
+
+        def flaky(tenant: Any, file_id: uuid.UUID) -> Any:
+            if file_id == bad:
+                raise RuntimeError("the database went away")
+            return real(tenant, file_id)
+
+        monkeypatch.setattr(sweeper, "_expire_file", flaky)
+        assert sweeper.run_once().files == 1
+        assert _must(files_table, good)["status"] == "deleted" and _must(files_table, bad)["status"] == "ready"
+
 
 # -- transcripts and job records -----------------------------------------------------
 
@@ -330,6 +380,7 @@ class TestTranscriptAndJobExpiry:
         assert not blob_store.exists(key)
         row = _row(transcripts_table, transcript_id)
         assert row is not None and (row["deleted_by"], row["deleted_at"] is not None) == ("expiry", True)
+        assert row["sha256"] == ""  # the checksum goes with the content
         receipts = [r for r in _receipts(north) if r["transcript_ids"]]
         assert [(r["cause"], r["transcript_ids"], r["job_id"]) for r in receipts] == [
             ("expiry", [str(transcript_id)], None)
@@ -352,6 +403,18 @@ class TestTranscriptAndJobExpiry:
         (receipt,) = [r for r in _receipts(north) if r["job_ids"]]
         assert (receipt["cause"], receipt["job_ids"], receipt["blobs"]) == ("expiry", [str(job_id)], 0)
 
+    def test_jobs_kept_for_their_transcript_never_block_the_others(self, north: Tenant, blob_store: BlobStore) -> None:
+        """Batch 1: an expired job whose transcript is kept longer, older than a free
+        one, is not a candidate; the free one goes."""
+        _f, waiting, _t = _transcribed(blob_store, north, transcript_days=300)
+        _f2, free, gone = _transcribed(blob_store, north)
+        _set(transcripts_table, gone, expires_at=PAST)
+        _set(jobs_table, waiting, expires_at=PAST)
+        _set(jobs_table, free, expires_at=PAST + timedelta(days=1))
+        report = _sweeper(blob_store, batch=1).run_once()
+        assert report.jobs == 1
+        assert _row(jobs_table, free) is None and _row(jobs_table, waiting) is not None
+
     def test_every_way_a_job_ends_sets_its_expiry_and_a_retry_clears_it(self, north: Tenant) -> None:
         file_id = new_id()
         with begin(north.context) as conn:
@@ -363,6 +426,8 @@ class TestTranscriptAndJobExpiry:
         with begin(north.context) as conn:
             assert jobs.retry(conn, north.context, failed) is not None
         assert _must(jobs_table, failed)["expires_at"] is None
+        with begin(north.context) as conn:
+            jobs.cancel(conn, north.context, failed)  # out of the queue again
         cancelled = _job(north, file_id, job_days=3)
         with begin(north.context) as conn:
             jobs.cancel(conn, north.context, cancelled)
@@ -371,6 +436,30 @@ class TestTranscriptAndJobExpiry:
         with begin(north.context) as conn:
             jobs.cancel(conn, north.context, kept)
         assert _must(jobs_table, kept)["expires_at"] is None
+        stopped = _job(north, file_id, job_days=3)
+        assert helpers.claim().id == stopped
+        with begin(north.context) as conn:
+            jobs.cancel(conn, north.context, stopped)  # running: requested
+            assert _must(jobs_table, stopped)["expires_at"] is None
+            assert jobs.end_cancelled(conn, north.context, stopped, worker_id=helpers.WORKER)
+        assert _must(jobs_table, stopped)["expires_at"] is not None
+        lost = _job(north, file_id, job_days=3)
+        assert helpers.claim().id == lost
+        _set(jobs_table, lost, lease_expires_at=PAST)
+        with begin(north.context) as conn:
+            jobs.recover_lease(conn, north.context, lost, max_lease_losses=1, error={"code": "worker_crashed"})
+        row = _must(jobs_table, lost)
+        assert row["status"] == "failed" and row["expires_at"] - row["finished_at"] == timedelta(days=3)
+
+    def test_only_an_ended_job_may_have_an_expiry(self, north: Tenant) -> None:
+        from sqlalchemy.exc import IntegrityError
+
+        file_id = new_id()
+        with begin(north.context) as conn:
+            files.create(conn, north.context, files.NewFile(id=file_id, blob_key="k", size=1, sha256="0" * 64))
+        queued = _job(north, file_id)
+        with pytest.raises(IntegrityError, match="ck_jobs_expires_at"):
+            _set(jobs_table, queued, expires_at=PAST)
 
     def test_receipts_expire(self, north: Tenant, blob_store: BlobStore, monkeypatch: pytest.MonkeyPatch) -> None:
         helpers.pin_id_clock(monkeypatch, datetime.now(UTC) - timedelta(days=366))
@@ -457,6 +546,14 @@ class TestApi:
             headers=auth_headers(),
         )
         assert field_codes(too_short) == [("form", "ttl_seconds", "out_of_range")]
+
+    async def test_an_expired_fixed_upload_takes_no_new_job(self, client: AsyncClient) -> None:
+        file = await upload(client, ttl_seconds="60")
+        _set(files_table, uuid.UUID(file["id"]), expires_at=PAST)
+        resp = await transcribe(client, file["id"])
+        assert error(resp, 409)["code"] == "file_deleted"
+        content = await client.get(f"/v1/files/{file['id']}/content", headers=auth_headers())
+        assert content.status_code == 409
 
     async def test_a_tenants_own_periods_apply(self, client: AsyncClient, north: Tenant) -> None:
         with begin() as conn:
@@ -550,6 +647,24 @@ class TestPurge:
         assert (await client.get("/v1/files", headers=other_headers())).status_code == 200
         assert _sweeper(store).run_once().tenants_purged == 0  # done once
 
+    def test_rows_written_by_a_request_in_flight_go_too(self, north: Tenant, blob_store: BlobStore) -> None:
+        """A request past its key check when the purge began writes after it: the next
+        sweep deletes its row and blob, with a second purge receipt."""
+        _upload(blob_store, north)
+        with begin() as conn:
+            tenants.mark_deleting(conn, north.id)
+        sweeper = _sweeper(blob_store)
+        assert sweeper.run_once().tenants_purged == 1
+        late = _upload(blob_store, north)  # the in-flight upload commits now
+        _job(north, late)  # and its job: queued for good, the tenant is not active
+        report = sweeper.run_once()
+        assert report.failed_steps == [] and report.files == 0
+        assert _row(files_table, late) is None and _blobs(blob_store, north) == set()
+        left = {name: n for name, n in _counts(north.id).items() if n}
+        assert set(left) <= {"usage_records", "deletion_receipts"}
+        assert [r["cause"] for r in _receipts(north)] == ["purge", "purge"]
+        assert sweeper.run_once().tenants_purged == 0  # nothing left
+
     @pytest.mark.parametrize("blob_store", [pytest.param("s3", marks=pytest.mark.s3)], indirect=True)
     def test_a_purge_on_s3(self, north: Tenant, south: Tenant, blob_store: BlobStore) -> None:
         _transcribed(blob_store, north)
@@ -585,9 +700,13 @@ class TestPurge:
 def test_two_housekeepers_at_once_delete_each_row_once(north: Tenant, blob_store: BlobStore) -> None:
     uploads = [_upload(blob_store, north) for _ in range(12)]
     _file, _job_id, transcript_id = _transcribed(blob_store, north)
+    ended = [_transcribed(blob_store, north)[1:] for _ in range(4)]
     for f in uploads:
         _set(files_table, f, expires_at=PAST)
     _set(transcripts_table, transcript_id, expires_at=PAST)
+    for job_id, its_transcript in ended:
+        _set(transcripts_table, its_transcript, expires_at=PAST)
+        _set(jobs_table, job_id, expires_at=PAST)
     sweepers = [_sweeper(blob_store, batch=5), _sweeper(blob_store, batch=5)]
     reports: list[Any] = []
     start = threading.Barrier(2)
@@ -602,10 +721,13 @@ def test_two_housekeepers_at_once_delete_each_row_once(north: Tenant, blob_store
     for t in threads:
         t.join(30)
     assert all(not r.failed_steps for r in reports)
-    assert sum(r.files for r in reports) == 12 and sum(r.transcripts for r in reports) == 1
+    assert sum(r.files for r in reports) == 12 and sum(r.transcripts for r in reports) == 5
+    assert sum(r.jobs for r in reports) == 4
+    assert all(_row(jobs_table, job_id) is None for job_id, _t in ended)
     receipts = _receipts(north)
     assert sorted(f for r in receipts for f in r["file_ids"]) == sorted(str(f) for f in uploads)
-    assert sum(len(r["transcript_ids"]) for r in receipts) == 1
+    assert sum(len(r["transcript_ids"]) for r in receipts) == 5
+    assert sorted(j for r in receipts for j in r["job_ids"]) == sorted(str(j) for j, _t in ended)
     left = _blobs(blob_store, north)
     assert not {blob_keys.file_content(north.context, f) for f in uploads} & left
     assert blob_keys.transcript(north.context, transcript_id) not in left
@@ -615,22 +737,33 @@ def test_two_housekeepers_at_once_delete_each_row_once(north: Tenant, blob_store
 
 
 def test_every_deletion_cause_has_its_receipt(north: Tenant, blob_store: BlobStore) -> None:
-    """``api`` and ``expiry`` for files, transcripts and job records; ``purge`` for a tenant."""
+    """``api``, ``delete_source``, ``retention``, ``job_delete`` and ``expiry`` for files,
+    transcripts and job records; ``purge`` for a tenant."""
     by_api = _upload(blob_store, north)
     with begin(north.context) as conn:
         deletions.delete_files(conn, north.context, [by_api], deletions.Asked("api"))
     _f, job_id, transcript_id = _transcribed(blob_store, north)
     with begin(north.context) as conn:
         deletions.delete_transcripts(conn, north.context, [transcript_id], deletions.Asked("api"))
+    for cause in ("delete_source", "retention", "job_delete"):
+        other = _upload(blob_store, north)
+        with begin(north.context) as conn:
+            deletions.delete_files(conn, north.context, [other], deletions.Asked(cause, job_id=job_id))
     expired = _upload(blob_store, north)
     _set(files_table, expired, expires_at=PAST)
+    _f2, _j2, expiring = _transcribed(blob_store, north)
+    _set(transcripts_table, expiring, expires_at=PAST)
     _set(jobs_table, job_id, expires_at=PAST)
     _sweeper(blob_store).run_once()
     kinds = {(r["cause"], bool(r["file_ids"]), bool(r["transcript_ids"]), bool(r["job_ids"])) for r in _receipts(north)}
     assert kinds == {
         ("api", True, False, False),
         ("api", False, True, False),
+        ("delete_source", True, False, False),
+        ("retention", True, False, False),
+        ("job_delete", True, False, False),
         ("expiry", True, False, False),
+        ("expiry", False, True, False),
         ("expiry", False, False, True),
     }
     with begin() as conn:

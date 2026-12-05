@@ -34,6 +34,12 @@ class RenderCache:
             _, dropped = self._entries.popitem(last=False)
             self.size -= len(dropped)
 
+    def drop(self, first: Hashable) -> None:
+        """Forget every rendering whose key starts with ``first`` (a deleted transcript's
+        id: its text leaves this process's memory too, not only the store)."""
+        for key in [k for k in self._entries if isinstance(k, tuple) and k and k[0] == first]:
+            self.size -= len(self._entries.pop(key))
+
     def clear(self) -> None:
         self._entries.clear()
         self.size = 0

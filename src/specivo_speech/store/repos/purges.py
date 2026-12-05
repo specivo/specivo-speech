@@ -68,9 +68,23 @@ def stop_jobs(conn: Connection, tenant: TenantContext) -> int:
 
 
 @tenant_scoped
+def has_data(conn: Connection, tenant: TenantContext) -> bool:
+    """Whether any row of the tenant is left that a purge deletes (its own purge
+    receipts aside)."""
+    for table in _ORDER:
+        column: Any = table.c.tenant_id
+        stmt = select(column).where(column == tenant.tenant_id)
+        if table is deletion_receipts:
+            stmt = stmt.where(deletion_receipts.c.cause != "purge")
+        if conn.execute(stmt.limit(1)).first() is not None:
+            return True
+    return False
+
+
+@tenant_scoped
 def delete_data(conn: Connection, tenant: TenantContext) -> dict[str, int]:
-    """Delete every row of the tenant but its usage records; returns the rows deleted
-    by table."""
+    """Delete every row of the tenant but its usage records and its purge receipts;
+    returns the rows deleted by table."""
     # A file's copies refer to it (RESTRICT): undo the references first.
     conn.execute(
         update(files)
@@ -80,5 +94,8 @@ def delete_data(conn: Connection, tenant: TenantContext) -> dict[str, int]:
     counts: dict[str, int] = {}
     for table in _ORDER:
         column: Any = table.c.tenant_id
-        counts[table.name] = conn.execute(delete(table).where(column == tenant.tenant_id)).rowcount
+        stmt = delete(table).where(column == tenant.tenant_id)
+        if table is deletion_receipts:
+            stmt = stmt.where(deletion_receipts.c.cause != "purge")
+        counts[table.name] = conn.execute(stmt).rowcount
     return counts

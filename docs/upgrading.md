@@ -179,7 +179,9 @@ Retention and the housekeeper (added in 0.2.0):
   `BLOB_SWEEP_*` settings are read by the housekeeper only; remove them from the daemons'
   environment. The daemons need no way out any more: the compose examples took the inference
   daemon off the `default` network (`deploy/local` and `gpu-vm` put it on a new internal
-  network, `daemon_db`, with PostgreSQL; `cpu-server` keeps it on `db_net` only). With S3, give
+  network, `daemon_db`, with PostgreSQL; `cpu-server` puts it on the media worker's internal
+  network, `MEDIA_DB_NETWORK`, instead of `db_net`: `POSTGRES_HOST` must name the database on
+  that network, as for the media worker). With S3, give
   the daemons a network that reaches the store. Deliveries queued before the upgrade are sent by
   the housekeeper.
 - **A new migration, `0004_retention`**, adds `expires_at` to jobs, `keep_after_use_secs` to
@@ -187,9 +189,12 @@ Retention and the housekeeper (added in 0.2.0):
   (`transcript_ids`, `job_ids`, `counts`), the causes `expiry` and `purge`, and partial indexes
   on the expiry columns. It runs with `specivo-speech migrate` (or at the API's start).
   `specivo-speech migrate --to 0003_deletion_receipts` removes them again, together with the
-  receipts of the new causes and the transcript tombstones.
+  receipts of the new causes and the transcript tombstones (a job whose transcript was deleted
+  then answers `409 transcript_unavailable` for it). The downgrade refuses while a tenant is
+  being purged: let the housekeeper finish first.
 - **Nothing stored before the upgrade expires.** Existing files, transcripts and jobs keep a
-  null expiry and are kept until deleted; there is no backfill. Delete old data through the API,
+  null expiry and are kept until deleted; there is no backfill. Jobs queued before the upgrade
+  and finishing after it keep their transcripts, outputs and records until deleted too. Delete old data through the API,
   or purge a tenant, if you need it gone.
 - **New defaults delete data.** After the upgrade, new uploads go 24 hours after their last job,
   outputs after 7 days, transcripts after 30 days, job records after 90 days, receipts after

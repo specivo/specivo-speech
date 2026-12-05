@@ -184,3 +184,23 @@ def test_the_retention_sweep_holds_its_own_lock(tmp_path: Any) -> None:
         assert loop.run_now() is None and loop.skipped == 1  # a second housekeeper skips the interval
     finally:
         first.lock.release()
+
+
+def test_a_failing_sweep_marks_the_housekeeper_in_error(tmp_path: Any) -> None:
+    """The heartbeat alone would hide a housekeeper that deletes nothing: after each run
+    the worker row says ``error`` while a step fails, ``idle`` again once all succeed."""
+    from specivo_speech.blob.local import LocalBlobStore
+
+    results: list[bool] = []
+    loop = housekeeper._retention_sweep(_settings(tmp_path), LocalBlobStore(tmp_path), results.append)
+    sweeper = loop.sweeper
+    sweeper.steps = lambda: [("files", _fails)]
+    sweeper.run_once()
+    sweeper.steps = lambda: []
+    sweeper.run_once()
+    assert results == [False, True]
+    assert housekeeper._HEALTH == {True: "idle", False: "error"}
+
+
+def _fails(report: Any, budget: Any) -> None:
+    raise RuntimeError("the store is unreachable")

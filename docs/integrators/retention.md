@@ -17,7 +17,7 @@ and when, how you choose a period, and what you get when you read something that
 
 A null `expires_at` means the item is kept until it is deleted. Files and jobs created before
 0.2.0 have no expiry, and neither have the jobs submitted before it (their `request.expiry` is
-absent).
+absent), nor their transcripts and outputs.
 
 The operator sets the defaults, and can give your tenant longer or shorter periods up to the
 deployment's cap ([Retention and deletion](../operators/retention.md)). Deletion runs a few
@@ -25,7 +25,9 @@ minutes after the expiry at most. An item whose expiry has passed may still be r
 then, so do not rely on it after `expires_at`.
 
 A file whose expiry passes while one of your queued or running jobs reads it is kept until that
-job ends.
+job ends. A file with a fixed expiry (`ttl_seconds`, or a conversion's or an edit's output)
+whose expiry has passed takes no new job and no download (`409 file_deleted`), even before it
+is deleted.
 
 ## Choosing a period per request
 

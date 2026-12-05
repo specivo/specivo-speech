@@ -284,7 +284,7 @@ def test_expired_keys_are_swept(north: Tenant) -> None:
 def test_the_retention_sweep_purges_expired_keys(north: Tenant, tmp_path) -> None:
     from specivo_speech.blob.local import LocalBlobStore
     from specivo_speech.core.settings import RetentionSettings
-    from specivo_speech.housekeeper.retention import RetentionReport, RetentionSweeper
+    from specivo_speech.housekeeper.retention import RetentionSweeper
 
     for key in ("a", "b", "c"):
         _hold(north, "files.create", key)
@@ -295,7 +295,7 @@ def test_the_retention_sweep_purges_expired_keys(north: Tenant, tmp_path) -> Non
             .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
         )
     sweeper = RetentionSweeper(LocalBlobStore(tmp_path), RetentionSettings().retention_limits(), batch=1)
-    report = RetentionReport()
-    sweeper._idempotency_keys(report)
+    sweeper.steps = lambda: [("idempotency_keys", sweeper._idempotency_keys)]
+    report = sweeper.run_once()
     assert report.idempotency_keys == 2
     assert [k["key"] for k in _keys()] == ["c"]

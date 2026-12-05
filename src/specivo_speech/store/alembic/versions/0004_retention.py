@@ -6,7 +6,8 @@ Revises: 0003_deletion_receipts
 - ``files.keep_after_use_secs``: an upload kept this long after its last job ended;
   ``ix_files_expires_at`` and ``ix_files_deleted_at`` for the housekeeper's sweeps.
 - ``jobs.retain_secs`` and ``jobs.expires_at`` (a job's record expires that long after
-  it ended), with ``ix_jobs_expires_at``.
+  it ended), with ``ix_jobs_expires_at`` and ``ck_jobs_expires_at`` (only an ended job
+  has one).
 - ``transcripts.deleted_at`` and ``deleted_by``: a deleted transcript stays as a
   tombstone with its job; ``ix_transcripts_expires_at``.
 - ``deletion_receipts``: ``transcript_ids``, ``job_ids``, ``counts``, and the causes
@@ -17,7 +18,8 @@ their ``expires_at`` (null: kept until deleted) and are never expired by the swe
 only data stored after the upgrade gets an expiry. Existing receipts get empty
 ``transcript_ids`` and ``job_ids``.
 
-The downgrade removes what the older schema cannot hold: receipts of the new causes,
+The downgrade refuses while a tenant is being purged (the older code has no purge). It
+removes what the older schema cannot hold: receipts of the new causes,
 and transcript tombstones (their content is gone already), then drops the columns.
 """
 
@@ -65,6 +67,7 @@ def upgrade() -> None:
         postgresql_where=sa.text("expires_at IS NOT NULL"),
         sqlite_where=sa.text("expires_at IS NOT NULL"),
     )
+    op.create_check_constraint(op.f("ck_jobs_expires_at"), "jobs", "expires_at IS NULL OR finished_at IS NOT NULL")
     op.add_column("transcripts", sa.Column("deleted_at", TIMESTAMP, nullable=True))
     op.add_column("transcripts", sa.Column("deleted_by", sa.Text, nullable=True))
     op.create_check_constraint(
@@ -90,6 +93,13 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    tenants = sa.table("tenants", sa.column("status", sa.Text))
+    purging = op.get_bind().execute(
+        sa.select(sa.func.count()).select_from(tenants).where(tenants.c.status == "deleting")
+    )
+    if purging.scalar_one():
+        # The older code has no purge: such a tenant would stay half deleted for good.
+        raise RuntimeError("A tenant is being purged: let the housekeeper finish (or set it active) before downgrading")
     receipts = sa.table("deletion_receipts", sa.column("cause", sa.Text))
     op.execute(receipts.delete().where(receipts.c.cause.in_(("expiry", "purge"))))
     op.drop_constraint(op.f("ck_deletion_receipts_cause"), "deletion_receipts", type_="check")
@@ -104,6 +114,7 @@ def downgrade() -> None:
     op.drop_constraint(op.f("ck_transcripts_deleted_by"), "transcripts", type_="check")
     op.drop_column("transcripts", "deleted_by")
     op.drop_column("transcripts", "deleted_at")
+    op.drop_constraint(op.f("ck_jobs_expires_at"), "jobs", type_="check")
     op.drop_index(op.f("ix_jobs_expires_at"), table_name="jobs")
     op.drop_column("jobs", "expires_at")
     op.drop_column("jobs", "retain_secs")

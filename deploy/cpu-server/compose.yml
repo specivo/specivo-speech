@@ -136,8 +136,11 @@ services:
     volumes:
       - blobs:/data/blobs
       - ${MODELS_HOST_DIR:-./models}:/models:ro
-    # No way out: webhooks are delivered by speech-housekeeper (since 0.2.0).
-    networks: [db_net]
+    # No way out: webhooks are delivered by speech-housekeeper (since 0.2.0). The internal
+    # database network of the workers (see speech-media), not db_net, which carries other
+    # services of the host and may route out. With BLOB_STORE=s3, attach the endpoint to
+    # it as for speech-media.
+    networks: [media_db_net]
     depends_on:
       speech-api: {condition: service_healthy}
 

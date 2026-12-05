@@ -396,6 +396,13 @@ def test_the_retention_revision_upgrades_and_downgrades_with_data(store_engines:
         for bad in ("deleted_by = 'expiry'", "deleted_at = now()", "deleted_at = now(), deleted_by = 'other'"):
             with pytest.raises(Exception), guard.unguarded(), store_engines.begin() as conn:  # noqa: B017, PT011
                 conn.execute(text(f"UPDATE transcripts SET {bad} WHERE id = :transcript"), ids)
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text("UPDATE tenants SET status = 'deleting' WHERE id = :tenant"), ids)
+        with pytest.raises(RuntimeError, match="being purged"):  # the older code has no purge
+            migrate.downgrade(store_engines, "0003_deletion_receipts")
+        assert migrate.current_revision(store_engines) == HEAD
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text("UPDATE tenants SET status = 'active' WHERE id = :tenant"), ids)
         migrate.downgrade(store_engines, "0003_deletion_receipts")
         with guard.unguarded(), store_engines.connect() as conn:
             assert [r[0] for r in conn.execute(text("SELECT id FROM transcripts"))] == [ids["transcript"]]

@@ -46,7 +46,7 @@ flowchart LR
   CL --> R
   A --> DB[("PostgreSQL<br/>network db_net")]
   R --> DB
-  I --> DB
+  I --> DBM
   M --> DBM[("PostgreSQL<br/>network speech_media_db<br/>(database only)")]
   H --> DB
   H -->|"internet: webhook receivers"| WH["Receivers"]
@@ -67,7 +67,8 @@ flowchart LR
   that holds only the database (`MEDIA_DB_NETWORK`, `speech_media_db` by default, created by the
   operator), so a file that took over a media tool cannot reach anything else.
 - **The housekeeper** (added in 0.2.0) delivers webhooks and deletes what has expired. It is the
-  only service with a way out (`default`); `speech-daemon` is on `db_net` alone.
+  only service with a way out (`default`); `speech-daemon` shares the media worker's internal
+  database network.
 - **Limits.** Hard memory limits with swap equal to memory, a raised out-of-memory score, no
   capabilities, `no-new-privileges`, and the batch daemon at a low CPU weight, so realtime
   requests and the host's other services keep their latency while a long file runs.

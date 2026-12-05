@@ -14,6 +14,12 @@ restart, or run by two housekeepers at once, picks up where it stopped):
    transaction, under the tenant row's lock;
 4. the blobs again (anything stored while step 3 ran).
 
+A request that was already past its key check when the purge began (a long upload) may
+still write a row after step 3: its insert waits for the tenant row's lock and then
+succeeds against the tombstone. So for ``LEFTOVER_SECS`` after a purge each sweep looks
+at the tenant again and, if anything is left, deletes the blobs and the rows once more,
+with a second ``purge`` receipt.
+
 Kept: the tenant's ``usage_records`` (counts and durations, no content) and the purge
 receipt (until ``RETENTION_RECEIPT_DAYS``).
 
@@ -26,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from specivo_speech.blob.base import BlobStore
@@ -34,6 +41,10 @@ from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import deletions, purges, tenants
 
 log = logging.getLogger("housekeeper.purge")
+
+# How long after a purge the tenant is checked for rows of requests that were in flight
+# (longer than any request may last).
+LEFTOVER_SECS = 24 * 3600
 
 
 @dataclass
@@ -72,14 +83,40 @@ def purge_tenant(store: BlobStore, tenant_id: uuid.UUID) -> PurgeResult:
     return result
 
 
-def purge_pending(store: BlobStore) -> list[PurgeResult]:
-    """Purge every tenant marked ``deleting`` (one failing does not stop the others)."""
+def purge_leftovers(store: BlobStore, tenant_id: uuid.UUID) -> PurgeResult:
+    """Delete what a request in flight wrote after the tenant was purged (nothing when
+    nothing is left)."""
+    tenant = TenantContext(tenant_id)
+    result = PurgeResult(tenant_id)
+    with begin(tenant) as conn:
+        left = purges.has_data(conn, tenant)
+    blobs = store.for_tenant(tenant)
+    result.blobs = blobs.delete_all()
+    if left:
+        with begin(tenant) as conn:
+            if not tenants.lock_deleted(conn, tenant_id):
+                return result
+            purges.stop_jobs(conn, tenant)  # the tenant is not active: none runs
+            result.counts = purges.delete_data(conn, tenant)
+            deletions.record_purge(conn, tenant, result.counts, result.blobs)
+        result.blobs += blobs.delete_all()
+        log.warning("Purged tenant %s again: rows written after its purge %s", tenant_id, result.counts)
+    result.done = bool(left or result.blobs)
+    return result
+
+
+def purge_pending(store: BlobStore, spent: Callable[[], bool] = lambda: False) -> list[PurgeResult]:
+    """Purge every tenant marked ``deleting``, then look again at those purged lately;
+    one failing does not stop the others. Stops between tenants once ``spent()``."""
     with begin() as conn:
-        pending = tenants.deleting(conn)
+        pending = [(t, purge_tenant) for t in tenants.deleting(conn)]
+        pending += [(t, purge_leftovers) for t in tenants.recently_deleted(conn, LEFTOVER_SECS)]
     results = []
-    for tenant_id in pending:
+    for tenant_id, work in pending:
+        if spent():
+            break
         try:
-            results.append(purge_tenant(store, tenant_id))
+            results.append(work(store, tenant_id))
         except Exception as exc:
             log.warning("Purge of tenant %s failed (retried next run): %s", tenant_id, str(exc).strip()[:200])
     return results

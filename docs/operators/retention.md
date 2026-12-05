@@ -58,26 +58,29 @@ needs the database, the blob store (the `blobs` volume with `BLOB_STORE=local`) 
 webhook receivers. It also delivers webhooks ([Outbound requests](../security/egress.md)).
 
 Every `HOUSEKEEPER_SWEEP_SECS` (300 by default) its retention sweep does these steps in order.
-Each step handles at most `HOUSEKEEPER_SWEEP_BATCH` rows at a time, and a run stops after
-`HOUSEKEEPER_SWEEP_MAX_SECS`. Anything left waits for the next run.
+Each step works through everything due, `HOUSEKEEPER_SWEEP_BATCH` rows at a time. A run stops
+after `HOUSEKEEPER_SWEEP_MAX_SECS`, or at shutdown, between batches; anything left waits for
+the next run. A row that cannot be deleted (an error) is logged and skipped, and the others go
+on.
 
-1. **Files** whose expiry has passed are deleted with their recognition audio, and then their
+1. **Tenant purges** are carried out first (see below), so a tenant being deleted never waits
+   behind a backlog of expiries.
+2. **Files** whose expiry has passed are deleted with their recognition audio, and then their
    blobs.
-2. **Transcripts** whose expiry has passed lose their content. The row stays as a tombstone, so
+3. **Transcripts** whose expiry has passed lose their content. The row stays as a tombstone, so
    reading the transcript answers `410 transcript_expired`.
-3. **Job records** whose expiry has passed are deleted, with their events and transcript
-   tombstones (reading the job then answers 404).
-4. **File tombstones** are removed once no job and no other file refers to them, and they are
+4. **Job records** whose expiry has passed and whose transcript is gone are deleted, with
+   their events and transcript tombstones (reading the job then answers 404).
+5. **File tombstones** are removed once no job and no other file refers to them, and they are
    older than the longest job retention (`RETENTION_JOB_MAX_DAYS`, at least 7 days). With no
    cap on job records, file tombstones are kept.
-5. **Receipts** older than `RETENTION_RECEIPT_DAYS` are deleted.
-6. Expired **`Idempotency-Key` records** are deleted.
-7. **Webhook deliveries** and outbox events older than `WEBHOOK_DELIVERIES_KEEP_DAYS` are
+6. **Receipts** older than `RETENTION_RECEIPT_DAYS` are deleted.
+7. Expired **`Idempotency-Key` records** are deleted.
+8. **Webhook deliveries** and outbox events older than `WEBHOOK_DELIVERIES_KEEP_DAYS` are
    deleted.
-8. **Tenant purges** are carried out (see below).
 
-So nothing outlives its expiry by much more than one sweep interval, plus the time a backlog
-takes when more than a batch is due at once. The blob sweep (`BLOB_SWEEP_SECS`) also runs in the
+So nothing outlives its expiry by much more than one sweep interval, unless more is due than a
+run deletes in `HOUSEKEEPER_SWEEP_MAX_SECS`; then the next runs catch up. The blob sweep (`BLOB_SWEEP_SECS`) also runs in the
 housekeeper. It removes any blob that has no row, for example one whose removal failed during a
 deletion, once it is `BLOB_ORPHAN_GRACE_SECS` old.
 
@@ -90,10 +93,14 @@ deletion, once it is `BLOB_ORPHAN_GRACE_SECS` old.
 - **Without a housekeeper** jobs still run. Lease recovery stays in the daemons. But nothing
   expires, purges wait, and no webhook is delivered.
 - **Health:** like the daemons, it registers a row in `workers` (`kind: housekeeper`) and keeps
-  a heartbeat. `GET /v1/admin/status` lists it with the other workers.
+  a heartbeat. `GET /v1/admin/status` lists it with the other workers. After a retention run in
+  which a step failed (the blob store or the database unreachable) its `state` is `error`,
+  and `idle` again after a run without failures: alert on a housekeeper in `error`.
 - **SIGTERM** stops it gracefully: the sweeps stop between items, webhook attempts in flight
-  finish (each within `WEBHOOK_TIMEOUT_SECS`), and it exits with code 0. A stop grace period of
-  30 s is enough.
+  finish (each within `WEBHOOK_TIMEOUT_SECS`), all at once, and it exits with code 0. A stop
+  grace period of 30 s is enough with the default `WEBHOOK_TIMEOUT_SECS`.
+- **A suspended tenant's** queued jobs keep their input files: a file a queued job reads is
+  never deleted. Purge the tenant, or cancel its jobs, to let them go.
 - **Database rights:** it deletes rows of every table that holds tenant data. The data-rights
   role of [Production](production.md) has those rights already.
 
@@ -110,7 +117,7 @@ specivo-speech tenants purge acme --yes
 ```
 
 This marks the tenant `deleting`. Its keys stop working at once, and its queued jobs are no
-longer claimed. Then the housekeeper, on its next sweep:
+longer claimed. Then the housekeeper, at the start of its next sweep:
 
 1. cancels the tenant's queued jobs and asks its running jobs to stop, and waits for them across
    sweeps;
@@ -125,6 +132,10 @@ longer claimed. Then the housekeeper, on its next sweep:
 Steps 3 to 5 happen in one transaction. The tenant's `usage_records` are kept: they hold counts
 and durations, no content, and you may need them for billing. The purge receipt is kept until
 `RETENTION_RECEIPT_DAYS`.
+
+A request that had passed its key check before the purge began (a long upload, say) may still
+store a row after step 3. For 24 hours after a purge, every sweep looks at the tenant again and
+deletes anything left, rows and blobs, with a second `purge` receipt.
 
 ## Receipts are the audit trail
 
@@ -148,7 +159,9 @@ A receipt never holds content, file names, client references or metadata.
 
 ## Upgrading from earlier builds
 
-Rows stored before 0.2.0 have no expiry and are kept until deleted. Only data stored after the
+Rows stored before 0.2.0 have no expiry and are kept until deleted. So are the transcripts,
+outputs and records of jobs submitted before the upgrade, even when they finish after it: their
+periods are fixed at submit, and they have none. Only data of uploads and jobs made after the
 upgrade expires. To expire older data, delete it through the API, or purge the tenant. See
 [Upgrading to 0.2.0](../upgrading.md#upgrading-to-020).
 

@@ -13,7 +13,7 @@ from specivo_speech.store.repos._rows import all_rows, changed, identity, one, o
 from specivo_speech.store.rows import TenantRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import tenants
-from specivo_speech.store.types import utcnow
+from specivo_speech.store.types import utc_after, utcnow
 
 _SETTABLE_STATUSES = ("active", "suspended")
 
@@ -99,6 +99,26 @@ def deleting(conn: Connection) -> list[uuid.UUID]:
     """The tenants being purged."""
     stmt = select(tenants.c.id).where(tenants.c.status == "deleting").order_by(tenants.c.updated_at)
     return [uuid.UUID(str(i)) for i in conn.execute(stmt).scalars()]
+
+
+@cross_tenant
+def recently_deleted(conn: Connection, within_secs: float) -> list[uuid.UUID]:
+    """Tenants purged within the last ``within_secs`` (their tombstone's ``updated_at``):
+    a request that was already past its key check when the purge began may still have
+    written a row after it."""
+    stmt = (
+        select(tenants.c.id)
+        .where(tenants.c.status == "deleted", tenants.c.updated_at > utc_after(-within_secs))
+        .order_by(tenants.c.updated_at)
+    )
+    return [uuid.UUID(str(i)) for i in conn.execute(stmt).scalars()]
+
+
+@cross_tenant
+def lock_deleted(conn: Connection, tenant_id: uuid.UUID) -> bool:
+    """Lock a purged tenant's row for a second pass over leftovers."""
+    stmt = select(tenants.c.id).where(tenants.c.id == tenant_id, tenants.c.status == "deleted").with_for_update()
+    return conn.execute(stmt).first() is not None
 
 
 @cross_tenant

@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sqlalchemy import Connection, delete, select
+from sqlalchemy import Connection, delete, exists, select
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import all_rows
@@ -32,10 +32,16 @@ class Due:
 @cross_tenant
 def expired_jobs(conn: Connection, limit: int) -> list[Due]:
     """Ended jobs of every tenant whose record has expired, the oldest first
-    (``ix_jobs_expires_at``)."""
+    (``ix_jobs_expires_at``). A job whose transcript is still live is left out: it waits
+    for the transcript, and must not hold the head of the queue meanwhile."""
+    live_transcript = exists().where(
+        transcripts.c.tenant_id == jobs.c.tenant_id,
+        transcripts.c.job_id == jobs.c.id,
+        transcripts.c.deleted_at.is_(None),
+    )
     stmt = (
         select(jobs.c.tenant_id, jobs.c.id)
-        .where(jobs.c.expires_at.is_not(None), jobs.c.expires_at <= utcnow())
+        .where(jobs.c.expires_at.is_not(None), jobs.c.expires_at <= utcnow(), ~live_transcript)
         .order_by(jobs.c.expires_at)
         .limit(limit)
     )

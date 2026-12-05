@@ -14,7 +14,8 @@ per run (one housekeeper sweeps per interval), and the delivery claims are lease
 Lease recovery of jobs stays in the daemons, so jobs come back without a housekeeper.
 
 Like the daemons it registers a row in ``workers`` (``kind = housekeeper``) and keeps
-its heartbeat; the operator status (``GET /v1/admin/status``) lists it. SIGTERM and SIGINT stop it: the sweeps
+its heartbeat; the operator status (``GET /v1/admin/status``) lists it, in state
+``error`` after a retention run in which a step failed. SIGTERM and SIGINT stop it: the sweeps
 end between items, attempts in flight finish (each bounded by ``WEBHOOK_TIMEOUT_SECS``),
 the row is marked stopped, exit code 0. A signal during the start (waiting for the
 database) stops it the same way.
@@ -27,7 +28,7 @@ import signal
 import socket
 import threading
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any
 
@@ -83,29 +84,48 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
         dispose_sync()
         return
     worker_id = _register()
-    loops = [
-        loop
-        for loop in (
-            _retention_sweep(settings, open_store(settings)),
-            _blob_sweep(settings, open_store(settings)),
-        )
-        if loop is not None
-    ]
-    webhooks = webhook_loop(settings)
-    for loop in loops:
-        loop.start()
-    _set_state(worker_id, "idle")
+    running: list[Any] = []
     try:
+        loops = [
+            loop
+            for loop in (
+                _retention_sweep(settings, open_store(settings), lambda ok: _set_state(worker_id, _HEALTH[ok])),
+                _blob_sweep(settings, open_store(settings)),
+            )
+            if loop is not None
+        ]
+        for loop in loops:
+            running.append(loop.start())
+        webhooks = webhook_loop(settings)
+        if webhooks is not None:
+            running.append(webhooks)
+        _set_state(worker_id, "idle")
         while not stop.wait(HEARTBEAT_SECS):
             _heartbeat(worker_id)
     finally:
-        if webhooks is not None:
-            webhooks.stop()
-        for loop in loops:
-            loop.stop(SWEEP_STOP_SECS)
+        _stop_all(running)
         _set_state(worker_id, "stopped")
         dispose_sync()
     log.info("Housekeeper stopped")
+
+
+# The worker row's state after a retention run: ``error`` while steps fail (the store or
+# the database is unreachable), so ``GET /v1/admin/status`` shows a housekeeper that
+# keeps its heartbeat but deletes nothing.
+_HEALTH = {True: "idle", False: "error"}
+
+
+def _stop_all(running: list[Any]) -> None:
+    """Stop the loops at once, not one after the other: the longest of them bounds the
+    stop (webhook attempts in flight, each within ``WEBHOOK_TIMEOUT_SECS``)."""
+    threads = [
+        threading.Thread(target=loop.stop, args=(SWEEP_STOP_SECS,), name=f"stop-{i}", daemon=True)
+        for i, loop in enumerate(running)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
 
 
 def _register() -> uuid.UUID:
@@ -143,8 +163,9 @@ def _heartbeat(worker_id: uuid.UUID) -> None:
         log.warning("Heartbeat failed: %s", str(exc).strip()[:200])
 
 
-def _retention_sweep(settings: HousekeeperSettings, store: Any) -> Any:
-    """The retention sweep loop (not started)."""
+def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Callable[[bool], None] | None = None) -> Any:
+    """The retention sweep loop (not started); ``on_result`` learns after each run
+    whether every step succeeded."""
     from specivo_speech.blob.sweep import SweepLoop
     from specivo_speech.housekeeper.retention import RetentionSweeper
     from specivo_speech.store.engine import sync_engine
@@ -157,6 +178,7 @@ def _retention_sweep(settings: HousekeeperSettings, store: Any) -> Any:
         max_secs=settings.housekeeper_sweep_max_secs,
         webhook_keep_secs=settings.webhook_deliveries_keep_days * 86400,
     )
+    sweeper.on_result = on_result
     every = settings.housekeeper_sweep_secs
     return SweepLoop(
         sweeper,

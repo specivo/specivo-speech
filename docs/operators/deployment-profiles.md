@@ -86,9 +86,10 @@ live inference worker has.
     docker network connect speech_media_db <postgres or pooler container>
     ```
 
-  Set `POSTGRES_HOST` to a name the database has on that network. Only `speech-housekeeper`
-  is also on the project's `default` network, its way out to webhook receivers; the inference
-  daemon is on `db_net` only (since 0.2.0).
+  Set `POSTGRES_HOST` to a name the database has on that network. Since 0.2.0 the inference
+  daemon shares that internal network with the media worker (no way out), and only
+  `speech-housekeeper` is on the project's `default` network, its way out to webhook
+  receivers.
 - **Resources.** Hard memory limits (swap equal to memory), a raised out-of-memory score, and a
   low CPU weight for the batch daemon, so realtime requests and the host's other services keep
   priority. Adjust the `cpus` and `mem_limit` values to your server.
