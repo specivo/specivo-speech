@@ -46,7 +46,7 @@ def _json(model: WebhookEndpointWithSecret | WebhookDelivery, status_code: int, 
     summary="Register a webhook endpoint",
     **route(
         scope=WEBHOOKS,
-        errors={409: ("webhook_endpoint_limit",), 422: ("invalid_params",), **_UNAVAILABLE},
+        errors={400: (), 409: ("webhook_endpoint_limit",), 422: ("invalid_params",), **_UNAVAILABLE},
         extra_responses={
             201: {"description": "The endpoint and its secret (shown once).", "headers": _ENDPOINT_LOCATION}
         },
@@ -80,7 +80,7 @@ async def get_endpoint(principal: WebhookAdmin, endpoint_id: uuid.UUID) -> Webho
     "/{endpoint_id}",
     response_model=WebhookEndpoint,
     summary="Change a webhook endpoint",
-    **route(scope=WEBHOOKS, errors={404: (), 422: ("invalid_params",)}),
+    **route(scope=WEBHOOKS, errors={400: (), 404: (), 422: ("invalid_params",)}),
 )
 async def update_endpoint(
     principal: WebhookAdmin, settings: ApiSettings, endpoint_id: uuid.UUID, body: WebhookEndpointUpdate
