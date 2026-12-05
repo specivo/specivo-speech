@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Connection, delete, func, insert, select, update
@@ -96,7 +97,7 @@ def delete_endpoint(conn: Connection, tenant: TenantContext, endpoint_id: uuid.U
 @dataclass(frozen=True, slots=True)
 class Rotation:
     secret: str  # the new one, sealed
-    previous: str  # the one it replaces, sealed
+    previous: str | None  # the one it replaces, sealed; None: it is not kept
     keep_secs: float  # how long ``previous`` still signs
 
 
@@ -110,7 +111,7 @@ def rotate_secret(
         .values(
             secret=rotation.secret,
             previous_secret=rotation.previous,
-            previous_secret_expires_at=utc_after(rotation.keep_secs),
+            previous_secret_expires_at=utc_after(rotation.keep_secs) if rotation.previous is not None else None,
             updated_at=utcnow(),
         )
         .returning(*_T.c)
@@ -119,10 +120,14 @@ def rotate_secret(
 
 
 @tenant_scoped
-def subscribed(conn: Connection, tenant: TenantContext, event_type: str) -> list[WebhookEndpointRow]:
-    """The tenant's enabled endpoints that receive ``event_type``."""
+def subscribed(
+    conn: Connection, tenant: TenantContext, event_type: str, happened_at: datetime
+) -> list[WebhookEndpointRow]:
+    """The tenant's enabled endpoints that receive ``event_type`` and existed when it
+    happened (an endpoint never gets events from before it was registered)."""
     stmt = select(_T).where(_T.c.tenant_id == tenant.tenant_id, _T.c.enabled.is_(True)).order_by(_T.c.id)
-    return [row for row in all_rows(conn, stmt, WebhookEndpointRow) if event_type in (row.events or [])]
+    rows = all_rows(conn, stmt, WebhookEndpointRow)
+    return [r for r in rows if event_type in (r.events or []) and r.created_at <= happened_at]
 
 
 @dataclass(frozen=True, slots=True)

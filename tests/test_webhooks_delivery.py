@@ -8,8 +8,10 @@ The receiver runs on 127.0.0.1; the settings allow loopback (``EGRESS_ALLOW_CIDR
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
+from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,7 +25,7 @@ from specivo_speech.store.repos import outbox, webhook_deliveries
 from specivo_speech.webhooks import dispatch, signing
 from specivo_speech.webhooks.egress import EgressPolicy
 from tests import helpers, v1
-from tests.conftest import Tenant, auth_headers
+from tests.conftest import Tenant, auth_headers, other_headers
 from tests.webhook_receiver import Receiver, Reply, running_receiver
 from tests.webhooks_kit import config, local_settings, make_all_due, register, set_delivery, set_endpoint
 
@@ -365,7 +367,7 @@ async def test_old_deliveries_are_pruned(client, receiver, north: Tenant):
     await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
     dispatch.deliver_due(config())
     await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
-    dispatch.claim(config(), 10)  # in flight: kept
+    # The second one is pending: kept, however old.
     time.sleep(0.01)
     assert dispatch.prune(keep_secs=0) == 1
     with begin() as conn:
@@ -413,3 +415,100 @@ def test_two_housekeepers_fan_an_event_out_once(north: Tenant):
             conn, tenant, webhook_deliveries.DeliveryFilter(endpoint.id), before=None, limit=5
         )
     assert len(rows) == 1
+
+
+# -- review cases: fairness, history, keys, unexpected errors -----------------------------
+
+
+async def test_one_endpoints_backlog_does_not_hide_the_others(client, receiver):
+    busy = await register(client, receiver.url)
+    other = await register(client, receiver.url)
+    for _ in range(30):
+        await client.post(f"/v1/webhook-endpoints/{busy['id']}/test", headers=auth_headers())
+    await client.post(f"/v1/webhook-endpoints/{other['id']}/test", headers=auth_headers())
+    claimed = dispatch.claim(config(per_endpoint=4), 5)
+    assert sorted(str(c.endpoint_id) for c in claimed) == sorted([busy["id"]] * 4 + [other["id"]])
+
+
+async def test_a_tenant_gets_at_most_its_share_of_a_housekeeper(client, receiver, north: Tenant):
+    endpoints = [await register(client, receiver.url) for _ in range(3)]
+    for endpoint in endpoints:
+        await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
+    cfg = config(concurrency=4)  # a tenant may run 2 at once in one housekeeper
+    assert len(dispatch.claim(cfg, 10, Counter({north.id: 1}))) == 1
+    assert len(dispatch.claim(cfg, 10)) == 2
+
+
+async def test_an_endpoint_gets_no_events_from_before_it_existed(client, receiver, test_settings):
+    await _succeeded_job(client, test_settings)  # its event waits in the outbox
+    await register(client, receiver.url)
+    assert dispatch.fan_out() == 0
+    assert dispatch.deliver_due(config()) == [] and receiver.received == []
+
+
+async def test_another_tenants_job_reaches_none_of_my_endpoints(client, receiver, test_settings):
+    theirs = await register(client, receiver.url, headers=other_headers())
+    await register(client, receiver.url)
+    job_id = await _succeeded_job(client, test_settings)  # north's job
+    assert dispatch.fan_out() == 1
+    dispatch.deliver_due(config())
+    assert len(receiver.received) == 1
+    listed = await client.get("/v1/webhook-deliveries", headers=other_headers())
+    assert listed.json()["data"] == [] and theirs["id"]
+    assert json.loads(receiver.received[0].body)["data"]["job"]["id"] == job_id
+
+
+async def test_a_previous_secret_that_cannot_be_opened_is_left_out(client, receiver):
+    endpoint = await register(client, receiver.url)
+    rotated = (
+        await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/rotate-secret", headers=auth_headers())
+    ).json()
+    set_endpoint(endpoint["id"], previous_secret="v1.000000000000.c2VhbGVkLXVuZGVyLWEtbG9zdC1rZXk")
+    await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
+    [outcome] = dispatch.deliver_due(config())
+    assert outcome.ok
+    assert len(receiver.received[0].headers["webhook-signature"].split(" ")) == 1
+    _verified(rotated, receiver.received[0])
+
+
+async def test_rotating_a_secret_sealed_under_a_lost_key_keeps_no_previous(client, receiver):
+    endpoint = await register(client, receiver.url)
+    set_endpoint(endpoint["id"], secret="v1.000000000000.c2VhbGVkLXVuZGVyLWEtbG9zdC1rZXk")
+    resp = await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/rotate-secret", headers=auth_headers())
+    assert resp.status_code == 200 and resp.json()["previous_secret_expires_at"] is None
+    await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
+    assert [o.ok for o in dispatch.deliver_due(config())] == [True]
+    _verified(resp.json(), receiver.received[0])
+
+
+async def test_an_unexpected_error_is_a_failed_attempt_that_spares_the_endpoint(client, receiver, monkeypatch):
+    endpoint = await register(client, receiver.url)
+    await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
+
+    def broken(*args, **kwargs):
+        raise UnicodeEncodeError("ascii", "x", 0, 1, "not ascii")
+
+    monkeypatch.setattr(dispatch.egress, "post", broken)
+    [outcome] = dispatch.deliver_due(config(schedule=(60.0,)))
+    assert (outcome.ok, outcome.error, outcome.retry_in) == (False, "internal_error", 60.0)
+    [delivery] = await _deliveries(client)
+    assert (delivery["status"], delivery["attempts"], delivery["last_error"]) == ("pending", 1, "internal_error")
+    shown = (await client.get(f"/v1/webhook-endpoints/{endpoint['id']}", headers=auth_headers())).json()
+    assert shown["failing_since"] is None
+
+
+async def test_a_new_url_starts_a_clean_record(client, receiver):
+    endpoint = await register(client, receiver.url)
+    set_endpoint(endpoint["id"], failing_since=datetime.now(UTC) - timedelta(days=2))
+    resp = await client.patch(
+        f"/v1/webhook-endpoints/{endpoint['id']}", json={"url": receiver.url + "/v2"}, headers=auth_headers()
+    )
+    assert resp.json()["failing_since"] is None
+
+
+async def test_event_timestamps_have_milliseconds(client, receiver):
+    endpoint = await register(client, receiver.url)
+    await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
+    dispatch.deliver_due(config())
+    body = _verified(endpoint, receiver.received[0])
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", body["timestamp"])

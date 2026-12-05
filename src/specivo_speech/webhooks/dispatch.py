@@ -27,11 +27,14 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from specivo_speech.core.ids import id_time
 from specivo_speech.core.release import release_version
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.tenant import TenantContext
@@ -76,14 +79,28 @@ class DeliveryConfig:
             keep_secs=settings.webhook_deliveries_keep_days * 86400,
         )
 
-    def limits(self, batch: int) -> ClaimLimits:
+    def limits(self, batch: int, busy_tenants: Counter[uuid.UUID] | None = None) -> ClaimLimits:
         return ClaimLimits(
-            batch=batch, per_endpoint=self.per_endpoint, lease_secs=self.timeout_secs + _LEASE_MARGIN_SECS
+            batch=batch,
+            per_endpoint=self.per_endpoint,
+            lease_secs=self.timeout_secs + _LEASE_MARGIN_SECS,
+            per_tenant=self.per_tenant,
+            busy_tenants=busy_tenants or Counter(),
         )
+
+    @property
+    def per_tenant(self) -> int:
+        """Attempts one tenant may have running in this daemon: half its slots (at least
+        one), so one tenant's slow receivers never hold them all."""
+        return max(1, self.concurrency // 2)
 
     def retry_in(self, attempts_before: int) -> float | None:
         """The wait after failed attempt number ``attempts_before + 1``; None: give up."""
         return self.schedule[attempts_before] if attempts_before < len(self.schedule) else None
+
+
+# Failed attempts that say nothing about the receiver.
+_DEPLOYMENT_FAULTS = frozenset({"secret_unavailable", "internal_error"})
 
 
 # -- 1. fan-out ---------------------------------------------------------------------
@@ -96,7 +113,8 @@ def _fan_out_one(found: PendingEvent) -> int:
         event = outbox.take(conn, tenant, found.id)
         if event is None:  # dispatched meanwhile, or another housekeeper has it
             return 0
-        endpoints = webhook_endpoints.subscribed(conn, tenant, event.type) if event.type in events.SUBSCRIBABLE else []
+        subscribable = event.type in events.SUBSCRIBABLE
+        endpoints = webhook_endpoints.subscribed(conn, tenant, event.type, id_time(event.id)) if subscribable else []
         if endpoints and event.subject_id is not None:
             job = jobs.get(conn, tenant, event.subject_id)
             body = events.job_body(event.type, event.id, event.subject_id, job)
@@ -124,9 +142,9 @@ def fan_out(batch: int = _FAN_OUT_BATCH) -> int:
 # -- 2. and 3. claim and attempt ------------------------------------------------------
 
 
-def claim(config: DeliveryConfig, batch: int) -> list[Claimed]:
+def claim(config: DeliveryConfig, batch: int, busy_tenants: Counter[uuid.UUID] | None = None) -> list[Claimed]:
     with begin() as conn:
-        return webhook_deliveries.claim_due(conn, config.limits(batch))
+        return webhook_deliveries.claim_due(conn, config.limits(batch, busy_tenants))
 
 
 def _secrets(claimed: Claimed, box: SecretBox | None) -> list[bytes]:
@@ -134,7 +152,10 @@ def _secrets(claimed: Claimed, box: SecretBox | None) -> list[bytes]:
         raise SecretUnavailable("SPEECH_SECRET_KEY is not set")
     keys = [signing.unseal(box, claimed.secret, claimed.tenant_id, claimed.endpoint_id)]
     if claimed.previous_secret is not None:
-        keys.append(signing.unseal(box, claimed.previous_secret, claimed.tenant_id, claimed.endpoint_id))
+        try:
+            keys.append(signing.unseal(box, claimed.previous_secret, claimed.tenant_id, claimed.endpoint_id))
+        except SecretUnavailable:  # sealed under a key that is gone: the new secret signs alone
+            log.warning("Webhook endpoint %s: its previous secret cannot be opened", claimed.endpoint_id)
     return keys
 
 
@@ -151,6 +172,9 @@ def _send(claimed: Claimed, config: DeliveryConfig) -> tuple[int | None, str | N
         answer = egress.post(claimed.url, body, headers, policy=config.policy, timeout=config.timeout_secs)
     except (egress.EgressRefused, egress.SendFailed) as exc:
         return None, exc.code, None
+    except Exception as exc:  # anything else is a failed attempt too, so the schedule applies
+        log.warning("Webhook delivery %s failed unexpectedly: %s", claimed.id, type(exc).__name__)
+        return None, "internal_error", None
     ok = 200 <= answer.status < 300
     return answer.status, None if ok else "http_status", answer.excerpt or None
 
@@ -167,6 +191,8 @@ def record(claimed: Claimed, outcome: Outcome, config: DeliveryConfig) -> bool:
     with begin(tenant) as conn:
         if not webhook_deliveries.finish(conn, tenant, claimed.id, lease_token=claimed.lease_token, outcome=outcome):
             return False
+        if outcome.error in _DEPLOYMENT_FAULTS:  # not the receiver's doing: its health is unchanged
+            return True
         health = webhook_endpoints.record_health(
             conn, tenant, claimed.endpoint_id, ok=outcome.ok, disable_after_secs=config.disable_after_secs
         )
@@ -215,8 +241,9 @@ def prune(keep_secs: float, batch: int = 1000, max_batches: int = 20) -> int:
     for _ in range(max_batches):
         with begin() as conn:
             gone = webhook_deliveries.prune(conn, older_than, batch)
+            gone_events = outbox.prune(conn, older_than, batch)
         removed += gone
-        if gone < batch:
+        if gone < batch and gone_events < batch:
             break
     if removed:
         log.info("Removed %d webhook deliveries older than %.0f days", removed, keep_secs / 86400)
@@ -233,7 +260,7 @@ class Dispatcher:
         self.config = config
         self._stop = threading.Event()
         self._pool = ThreadPoolExecutor(max_workers=config.concurrency, thread_name_prefix="webhook")
-        self._in_flight: set[Future[Outcome | None]] = set()
+        self._in_flight: dict[Future[Outcome | None], uuid.UUID] = {}  # attempt -> its tenant
         self._thread = threading.Thread(target=self._run, name="webhooks", daemon=True)
         self._next_prune = 0.0
         self.passes = 0
@@ -252,11 +279,11 @@ class Dispatcher:
 
     def run_once(self) -> None:
         fan_out()
-        self._in_flight = {f for f in self._in_flight if not f.done()}
+        self._in_flight = {f: t for f, t in self._in_flight.items() if not f.done()}
         free = self.config.concurrency - len(self._in_flight)
         if free > 0:
-            for claimed in claim(self.config, free):
-                self._in_flight.add(self._pool.submit(_deliver_logged, claimed, self.config))
+            for claimed in claim(self.config, free, Counter(self._in_flight.values())):
+                self._in_flight[self._pool.submit(_deliver_logged, claimed, self.config)] = claimed.tenant_id
         if time.monotonic() >= self._next_prune:
             prune(self.config.keep_secs)
             self._next_prune = time.monotonic() + _PRUNE_EVERY_SECS
@@ -269,6 +296,6 @@ class Dispatcher:
             except Exception as exc:
                 log.warning("Webhook housekeeping failed: %s", type(exc).__name__)
             if self._in_flight:
-                wait(self._in_flight, timeout=self.config.poll_secs, return_when=FIRST_COMPLETED)
+                wait(list(self._in_flight), timeout=self.config.poll_secs, return_when=FIRST_COMPLETED)
             else:
                 self._stop.wait(self.config.poll_secs)

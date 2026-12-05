@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, insert, select, update
+from sqlalchemy import Connection, delete, insert, select, update
 
-from specivo_speech.core.ids import new_id
+from specivo_speech.core.ids import new_id, time_bound
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import all_rows, changed, identity, one_or_none
 from specivo_speech.store.rows import OutboxEventRow
@@ -87,3 +88,14 @@ def mark_dispatched(conn: Connection, tenant: TenantContext, event_id: uuid.UUID
         .values(dispatched_at=utcnow())
     )
     return changed(conn.execute(stmt))
+
+
+@cross_tenant
+def prune(conn: Connection, older_than: datetime, batch: int = 1000) -> int:
+    """Delete up to ``batch`` dispatched events of every tenant made before ``older_than``."""
+    old = (
+        select(outbox_events.c.id)
+        .where(outbox_events.c.id < time_bound(older_than, after=False), outbox_events.c.dispatched_at.is_not(None))
+        .limit(batch)
+    )
+    return conn.execute(delete(outbox_events).where(outbox_events.c.id.in_(old.scalar_subquery()))).rowcount

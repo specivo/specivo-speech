@@ -35,7 +35,7 @@ from specivo_speech.api.v1.schemas.webhooks import (
     WebhookEndpointWithSecret,
 )
 from specivo_speech.core.ids import new_id
-from specivo_speech.core.secrets import SecretBox, secret_box
+from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
@@ -62,14 +62,21 @@ def _box(settings: Settings) -> SecretBox:
     return box
 
 
+_NOT_CALLABLE = "The URL's host does not resolve to an address this deployment calls."
+
+
 async def _check_url(url: str, settings: Settings) -> None:
     """The registration check, off the event loop (it resolves the host)."""
     policy = egress.EgressPolicy.from_settings(settings)
     try:
         await asyncio.to_thread(egress.check_url, url, policy)
     except egress.EgressRefused as exc:
+        # A host that does not resolve and one that resolves to a refused address get the
+        # same answer, so registration cannot map which internal names exist.
+        hidden = exc.code in ("unresolvable", "address_not_allowed")
+        message = _NOT_CALLABLE if hidden else str(exc)
         raise invalid_params(
-            [FieldError(location="body", field="url", code=FieldCode.INVALID_VALUE, message=str(exc))]
+            [FieldError(location="body", field="url", code=FieldCode.INVALID_VALUE, message=message)]
         ) from exc
 
 
@@ -135,6 +142,8 @@ def _changes(body: WebhookEndpointUpdate) -> dict[str, Any]:
         given |= {"enabled": True, "disabled_reason": None, "failing_since": None}
     elif enabled is False:
         given |= {"enabled": False, "disabled_reason": "api"}
+    if "url" in given:  # a new receiver starts with a clean record
+        given["failing_since"] = None
     return given
 
 
@@ -158,9 +167,21 @@ async def delete(tenant: TenantContext, endpoint_id: uuid.UUID) -> None:
             raise not_found("webhook endpoint")
 
 
-def _rotate(conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID, sealed: str) -> WebhookEndpointRow:
+def _opens(box: SecretBox, row: WebhookEndpointRow) -> bool:
+    try:
+        signing.unseal(box, row.secret, row.tenant_id, row.id)
+    except SecretUnavailable:
+        return False
+    return True
+
+
+def _rotate(
+    conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID, sealed: str, box: SecretBox
+) -> WebhookEndpointRow:
     row = _endpoint(webhook_endpoints.get(conn, tenant, endpoint_id, lock="update"))
-    rotation = Rotation(secret=sealed, previous=row.secret, keep_secs=signing.PREVIOUS_SECRET_SECS)
+    # A current secret sealed under a key that is gone could not sign: it is not kept.
+    previous = row.secret if _opens(box, row) else None
+    rotation = Rotation(secret=sealed, previous=previous, keep_secs=signing.PREVIOUS_SECRET_SECS)
     rotated = webhook_endpoints.rotate_secret(conn, tenant, endpoint_id, rotation)
     return _endpoint(rotated)
 
@@ -172,7 +193,7 @@ async def rotate_secret(tenant: TenantContext, endpoint_id: uuid.UUID, settings:
     secret = signing.new_secret()
     sealed = signing.seal(box, secret, tenant.tenant_id, endpoint_id)
     async with abegin(tenant) as conn:
-        row = await conn.run_sync(_rotate, tenant, endpoint_id, sealed)
+        row = await conn.run_sync(_rotate, tenant, endpoint_id, sealed, box)
     return _with_secret(row, secret)
 
 

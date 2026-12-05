@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from specivo_speech.core.ids import id_time
@@ -31,7 +31,7 @@ _STATUS_OF = {JOB_SUCCEEDED: "succeeded", JOB_FAILED: "failed", JOB_CANCELLED: "
 
 
 def _timestamp(at: datetime) -> str:
-    return at.isoformat().replace("+00:00", "Z")
+    return at.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _envelope(event_type: str, event_id: uuid.UUID, data: dict[str, Any]) -> str:

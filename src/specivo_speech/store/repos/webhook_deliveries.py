@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import uuid
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import Connection, and_, case, delete, func, insert, or_, select, tuple_, update
+from sqlalchemy import Connection, and_, case, delete, func, insert, select, tuple_, update
 
 from specivo_speech.core.ids import new_id, time_bound
 from specivo_speech.core.tenant import TenantContext
@@ -116,21 +116,37 @@ class ClaimLimits:
     batch: int
     per_endpoint: int
     lease_secs: float
+    # Fairness inside one housekeeper: attempts a tenant may have running there, and those
+    # it has running now.
+    per_tenant: int = 1_000_000
+    busy_tenants: Counter[uuid.UUID] = field(default_factory=Counter)
 
 
 _Endpoint = tuple[uuid.UUID, uuid.UUID]  # (tenant_id, endpoint_id)
 
 
-def _due(conn: Connection, scan: int) -> list[tuple[uuid.UUID, uuid.UUID, uuid.UUID]]:
+def _due(conn: Connection, scan: int, per_endpoint: int) -> list[tuple[uuid.UUID, uuid.UUID, uuid.UUID]]:
     """Due pending deliveries of enabled endpoints, oldest due first, locked (skipping
-    those another housekeeper holds)."""
-    stmt = (
-        select(_D.c.id, _D.c.tenant_id, _D.c.endpoint_id)
+    those another housekeeper holds). At most ``per_endpoint`` of each endpoint are looked
+    at, so one endpoint's backlog never fills the window and hides the others."""
+    rank = (
+        func.row_number()
+        .over(partition_by=(_D.c.tenant_id, _D.c.endpoint_id), order_by=(_D.c.next_attempt_at, _D.c.id))
+        .label("rank")
+    )
+    candidates = (
+        select(_D.c.id, rank)
         .join(_E, and_(_E.c.tenant_id == _D.c.tenant_id, _E.c.id == _D.c.endpoint_id))
         .where(_D.c.status == _PENDING, _D.c.next_attempt_at <= utcnow(), _E.c.enabled.is_(True))
+        .subquery()
+    )
+    firsts = select(candidates.c.id).where(candidates.c.rank <= per_endpoint)
+    stmt = (
+        select(_D.c.id, _D.c.tenant_id, _D.c.endpoint_id)
+        .where(_D.c.id.in_(firsts), _D.c.status == _PENDING, _D.c.next_attempt_at <= utcnow())
         .order_by(_D.c.next_attempt_at)
         .limit(scan)
-        .with_for_update(of=_D, skip_locked=True)
+        .with_for_update(skip_locked=True)
     )
     return [(r.id, r.tenant_id, r.endpoint_id) for r in conn.execute(stmt)]
 
@@ -141,7 +157,8 @@ def _lock_endpoints(conn: Connection, keys: set[_Endpoint]) -> set[_Endpoint]:
     stmt = (
         select(_E.c.tenant_id, _E.c.id)
         .where(tuple_(_E.c.tenant_id, _E.c.id).in_(sorted(keys)))
-        .with_for_update(skip_locked=True)
+        # FOR NO KEY UPDATE: serialises claims, yet lets the fan-out's foreign-key checks through.
+        .with_for_update(skip_locked=True, key_share=True)
     )
     return {(r.tenant_id, r.id) for r in conn.execute(stmt)}
 
@@ -166,10 +183,14 @@ def _choose(
     limits: ClaimLimits,
 ) -> list[uuid.UUID]:
     chosen: list[uuid.UUID] = []
+    tenants = Counter(limits.busy_tenants)
     for delivery_id, tenant_id, endpoint_id in due:
         key = (tenant_id, endpoint_id)
-        if key in free and busy[key] < limits.per_endpoint and len(chosen) < limits.batch:
+        if len(chosen) >= limits.batch:
+            break
+        if key in free and busy[key] < limits.per_endpoint and tenants[tenant_id] < limits.per_tenant:
             busy[key] += 1
+            tenants[tenant_id] += 1
             chosen.append(delivery_id)
     return chosen
 
@@ -178,7 +199,7 @@ def _choose(
 def claim_due(conn: Connection, limits: ClaimLimits) -> list[Claimed]:
     """Claim up to ``limits.batch`` due deliveries of every tenant, at most
     ``limits.per_endpoint`` in flight per endpoint (counting those other housekeepers run)."""
-    due = _due(conn, scan=limits.batch * 4)
+    due = _due(conn, scan=limits.batch * 4, per_endpoint=limits.per_endpoint)
     if not due:
         return []
     keys = {(t, e) for _, t, e in due}
@@ -266,14 +287,7 @@ def finish(
 
 @cross_tenant
 def prune(conn: Connection, older_than: datetime, batch: int = 1000) -> int:
-    """Delete up to ``batch`` deliveries of every tenant made before ``older_than``
-    (by their UUID v7 id), except one with an attempt in flight."""
-    old = (
-        select(_D.c.id)
-        .where(
-            _D.c.id < time_bound(older_than, after=False),
-            or_(_D.c.lease_expires_at.is_(None), _D.c.lease_expires_at < utcnow()),
-        )
-        .limit(batch)
-    )
+    """Delete up to ``batch`` finished deliveries of every tenant made before
+    ``older_than`` (by their UUID v7 id). Pending ones (of a turned-off endpoint) stay."""
+    old = select(_D.c.id).where(_D.c.id < time_bound(older_than, after=False), _D.c.status != _PENDING).limit(batch)
     return conn.execute(delete(_D).where(_D.c.id.in_(old.scalar_subquery()))).rowcount

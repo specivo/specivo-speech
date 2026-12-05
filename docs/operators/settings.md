@@ -188,11 +188,11 @@ same values. See [Webhooks](../integrators/webhooks.md) for what clients see and
 | `WEBHOOK_DELIVERY_ENABLED` | `true` | Daemons: deliver webhooks from this daemon. Set `false` on daemons that should make no outbound requests (keep it on in at least one) |
 | `WEBHOOK_TIMEOUT_SECS` | `10` | One attempt: resolve, connect, send and read the answer, at most this long (1 to 60) |
 | `WEBHOOK_RETRY_SCHEDULE` | `10,60,300,1800,7200,21600,43200` | Seconds before each retry; one attempt more than delays. 1 to 20 delays, each at most 7 days |
-| `WEBHOOK_CONCURRENCY` | `8` | Requests one daemon sends at once |
+| `WEBHOOK_CONCURRENCY` | `8` | Requests one daemon sends at once; one tenant gets at most half of them |
 | `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` | `4` | Requests in flight to one endpoint across all daemons |
 | `WEBHOOK_POLL_SECS` | `2` | How often a daemon looks for new events and due deliveries |
 | `WEBHOOK_DISABLE_AFTER_DAYS` | `3` | An endpoint whose attempts have all failed this long is turned off (`disabled_reason: failing`) |
-| `WEBHOOK_DELIVERIES_KEEP_DAYS` | `30` | Finished deliveries older than this are deleted (hourly) |
+| `WEBHOOK_DELIVERIES_KEEP_DAYS` | `30` | Finished deliveries and dispatched outbox events older than this are deleted (hourly). Pending deliveries are kept |
 
 The secret key is a secret: give it like `POSTGRES_PASSWORD`, never in an image. Losing it makes
 the stored signing secrets unreadable: set a new key and rotate every endpoint's secret.

@@ -9094,7 +9094,7 @@
               }
             ],
             "title": "Disabled Reason",
-            "description": "Why it is off: `api` (turned off through the API) or `failing` (only failed deliveries for 3 days). Null while enabled. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "Why it is off: `api` (turned off through the API) or `failing` (only failed deliveries for the deployment's `WEBHOOK_DISABLE_AFTER_DAYS`, 3 by default). Null while enabled. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "api",
               "failing"
@@ -9333,7 +9333,7 @@
               }
             ],
             "title": "Disabled Reason",
-            "description": "Why it is off: `api` (turned off through the API) or `failing` (only failed deliveries for 3 days). Null while enabled. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "Why it is off: `api` (turned off through the API) or `failing` (only failed deliveries for the deployment's `WEBHOOK_DISABLE_AFTER_DAYS`, 3 by default). Null while enabled. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "api",
               "failing"

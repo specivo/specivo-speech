@@ -109,9 +109,10 @@ Webhooks (added in 0.2.0):
   `EGRESS_ALLOW_CIDRS` ([Outbound requests](security/egress.md)).
 - **A new scope, `webhooks`**, for keys that manage endpoints; `admin` keys have it already.
   Create keys for it with `specivo-speech keys create --scopes webhooks`.
-- **Jobs that ended before the upgrade** have outbox events too (`job.succeeded`, `job.failed`
-  since 0.1.0); they are dispatched only to endpoints that exist when the daemon picks them up,
-  so a fresh deployment sends nothing for them. Cancelled jobs write `job.cancelled` from 0.2.0 on.
+- **Jobs that ended before the upgrade** have outbox events too (`job.succeeded` and
+  `job.failed`, and `job.cancelled`, since 0.1.0). An endpoint receives only events from after
+  its registration, so none of them is sent; the daemons mark them dispatched on their first
+  passes and delete them after `WEBHOOK_DELIVERIES_KEEP_DAYS`.
 
 ## Upgrading to 0.1.0
 

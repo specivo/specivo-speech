@@ -47,7 +47,8 @@ Rules for the URL, checked now and again before every delivery:
 - Every address the host resolves to must be public. Private, loopback, link-local, carrier-grade
   NAT and multicast addresses are refused unless the deployment allows the network
   (`EGRESS_ALLOW_CIDRS`); cloud metadata addresses are always refused.
-- No user name or password, no fragment, at most 2048 characters.
+- No user name or password, no fragment, port 1 to 65535, at most 2048 characters; path and
+  query in ASCII (percent-encode other characters).
 
 A refused URL answers `422 invalid_params` with a field error on `url`. A tenant has at most 20
 endpoints by default (`409 webhook_endpoint_limit`). A deployment that has not set its secret key
@@ -81,7 +82,8 @@ An id of another tenant answers `404`, the same as an unknown one.
 | `job.cancelled` | The job was cancelled (on request, or when a running job stopped at a safe point) |
 | `ping` | `POST /v1/webhook-endpoints/{id}/test`; sent whatever the endpoint's `events` |
 
-An endpoint receives the events listed in its `events`. More event types will be added inside
+An endpoint receives the events listed in its `events` that happen after it was registered
+(never older ones), while it is enabled. More event types will be added inside
 `/v1`; a receiver should answer `2xx` to a type it does not know and ignore it.
 
 ## The request
@@ -164,6 +166,8 @@ Rust and others) verify the same headers: `Webhook(secret).verify(raw_body, head
 
 - **Success** is any `2xx` answer within 10 seconds (the deployment's `WEBHOOK_TIMEOUT_SECS`).
   Answer quickly and do the work afterwards.
+- **Fairness:** at most 4 requests are in flight to one endpoint at a time (the deployment's
+  `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT`); a slow receiver delays its own events, not others'.
 - **Redirects are not followed**: a `3xx` is a failed attempt. Register the final URL.
 - **Retries** after a failed attempt (any other status, a timeout, a refused connection, a TLS
   error): after 10 s, 1 min, 5 min, 30 min, 2 h, 6 h and 12 h, then the delivery is `failed`.
@@ -171,9 +175,10 @@ Rust and others) verify the same headers: `Webhook(secret).verify(raw_body, head
 - **At least once, not ordered.** A retry or a redelivery can arrive after a later event.
   Deduplicate by `webhook-id`; the payload carries the job's `status`, so an event that arrives
   late is harmless.
-- **An endpoint that only fails for 3 days is turned off** (`enabled: false`,
+- **An endpoint that only fails for 3 days is turned off** (the deployment's
+  `WEBHOOK_DISABLE_AFTER_DAYS`) (`enabled: false`,
   `disabled_reason: failing`). Its pending deliveries wait. Turn it on again with
-  `PATCH {"enabled": true}`; they are then sent. New events are not queued for an endpoint while
+  `PATCH {"enabled": true}`; they are then sent. Changing the `url` starts a clean record. New events are not queued for an endpoint while
   it is off.
 
 Each delivery is one event for one endpoint:
@@ -188,7 +193,7 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" "$SPEECH_URL/v1/webhook-deliverie
 | `attempts` | Attempts so far |
 | `next_attempt_at` | While pending: when the next attempt is due |
 | `last_status_code` | The HTTP status of the last attempt, if it got one |
-| `last_error` | Why the last attempt failed: `http_status`, `timeout`, `connection_failed`, `tls_failed`, `address_not_allowed`, `scheme_not_allowed`, `unresolvable`, `invalid_url`, `secret_unavailable` |
+| `last_error` | Why the last attempt failed: `http_status`, `timeout`, `connection_failed`, `tls_failed`, `address_not_allowed`, `scheme_not_allowed`, `unresolvable`, `invalid_url`, `secret_unavailable` and `internal_error` (the deployment's fault: not counted against the endpoint) |
 | `last_response` | The first 200 characters of the last answer's body |
 | `event_id` | The `webhook-id` |
 | `redelivery_of` | The delivery this one sends again |

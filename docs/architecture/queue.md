@@ -170,13 +170,16 @@ flowchart LR
    writes one `outbox_events` row, so an event exists exactly when the job's end is committed.
 2. **Fan-out.** Every `WEBHOOK_POLL_SECS` the dispatcher takes undispatched events one at a time
    with `FOR UPDATE SKIP LOCKED`, renders the job as `GET /v1/jobs/{id}` would, inserts one
-   delivery per enabled endpoint of the tenant subscribed to the event type, and marks the
+   delivery per enabled endpoint of the tenant subscribed to the event type and registered
+   before the event happened, and marks the
    event dispatched, all in one transaction. Two daemons never fan the same event out twice
    (a unique index on tenant, endpoint and event backs this up).
 3. **Claim.** Due deliveries (`next_attempt_at` passed) are claimed like jobs: the rows get a
    lease token and a lease of `WEBHOOK_TIMEOUT_SECS` plus 30 s, and the endpoint rows are
    locked while counting what is in flight, so no endpoint gets more than
-   `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` requests at once across all daemons. A daemon that dies
+   `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` requests at once across all daemons. Only that many
+   of each endpoint's due deliveries are looked at, so a backlog at one endpoint never hides
+   the others, and one tenant gets at most half of a daemon's `WEBHOOK_CONCURRENCY`. A daemon that dies
    mid-request leaves a lease that runs out; the delivery is then claimed again.
 4. **Send.** The URL is checked again ([Outbound requests](../security/egress.md)), the body is
    signed with the endpoint's secret (two signatures during a rotation), and the request runs
@@ -184,9 +187,12 @@ flowchart LR
 5. **Record**, conditional on the lease token: `succeeded`, or the next attempt after
    `WEBHOOK_RETRY_SCHEDULE`, or `failed` when the schedule is used up. The endpoint's
    `failing_since` is set on the first failure after a success and cleared by any success;
-   after `WEBHOOK_DISABLE_AFTER_DAYS` of failures only, the endpoint is turned off.
-6. **Prune.** Once an hour, finished deliveries older than `WEBHOOK_DELIVERIES_KEEP_DAYS` are
-   deleted in batches.
+   after `WEBHOOK_DISABLE_AFTER_DAYS` of failures only, the endpoint is turned off. Failures
+   that are the deployment's fault (`secret_unavailable`, `internal_error`) use up retries but
+   do not count against the endpoint.
+6. **Prune.** Once an hour, finished deliveries and dispatched outbox events older than
+   `WEBHOOK_DELIVERIES_KEEP_DAYS` are deleted in batches. Pending deliveries (of an endpoint
+   that is turned off) are kept until they end.
 
 Delivery is at least once: a request that reached the receiver but whose answer was lost (a
 timeout, a daemon killed) is sent again with the same `webhook-id`.

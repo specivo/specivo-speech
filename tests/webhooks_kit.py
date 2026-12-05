@@ -39,7 +39,7 @@ def config(
         "policy": policy,
         "timeout_secs": 5.0,
         "schedule": schedule,
-        "concurrency": 4,
+        "concurrency": 16,  # a tenant may run 8 at once
         "per_endpoint": 4,
         "poll_secs": 0.05,
         "disable_after_secs": 3 * 86400,

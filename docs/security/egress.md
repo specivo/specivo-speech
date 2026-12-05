@@ -34,13 +34,18 @@ They are checked when an endpoint is registered or its URL changed (a refusal is
   deadline, so a receiver that answers a byte at a time cannot hold a thread. At most 4 KiB of
   the answer is read, and only its first 200 characters are kept in the delivery log. Nothing
   is decompressed.
-- **Bounded fan-out.** At most `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` endpoints per tenant and
-  `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` requests in flight to one endpoint, so one tenant
-  cannot turn the deployment into a flood.
+- **Bounded fan-out.** At most `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` endpoints per tenant,
+  `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` requests in flight to one endpoint, and half of a
+  daemon's `WEBHOOK_CONCURRENCY` for one tenant, so one tenant's slow or hanging receivers
+  cannot hold every other tenant's deliveries. Host lookups run in a pool of their own, with
+  the attempt's deadline.
 
-Errors name the reason (`address_not_allowed`, `scheme_not_allowed`, `unresolvable`,
-`invalid_url`), never the addresses the host resolved to, so a client cannot use registration
-to map the deployment's network.
+Not limited yet: how often a key calls `POST .../test` or `POST .../redeliver` (each makes one
+request to the tenant's own endpoint). Give the `webhooks` scope to the keys that need it.
+
+Errors never name the addresses the host resolved to. At registration, a host that does not
+resolve and one that resolves to a refused address get the same answer, so a client cannot use
+registration to learn which internal names exist.
 
 ## Allowing private networks
 
@@ -51,10 +56,14 @@ listed:
 EGRESS_ALLOW_CIDRS=10.20.0.0/16,fd12:3456::/48
 ```
 
-List the narrowest networks you can, and give the setting to the API and to every daemon that
-delivers. A listed network is reachable by **every** tenant's endpoints: in a multi-tenant
-deployment, list only networks every tenant may reach. Metadata addresses stay refused even
-inside a listed network.
+List the narrowest networks you can (single hosts as `/32`), and give the setting to the API and
+to every daemon that delivers. Metadata addresses stay refused even inside a listed network.
+
+**A listed network is open to every tenant's endpoints**, on any port, and a tenant sees the
+status code and the first 200 characters of each answer in its delivery log, and whether a
+connection failed or timed out. That is enough to probe services in the network. In a
+multi-tenant deployment, list only receivers every tenant may reach, never a network with
+databases or admin pages.
 
 ## Where the requests come from
 

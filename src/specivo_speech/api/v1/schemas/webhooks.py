@@ -95,7 +95,7 @@ class WebhookEndpoint(ResponseModel):
     disabled_reason: str | None = open_string(
         DisabledReason,
         "Why it is off: `api` (turned off through the API) or `failing` (only failed deliveries for "
-        "3 days). Null while enabled.",
+        "the deployment's `WEBHOOK_DISABLE_AFTER_DAYS`, 3 by default). Null while enabled.",
     )
     previous_secret_expires_at: datetime | None = Field(
         description="After a rotation: when the old secret stops signing (deliveries carry both signatures until then)."

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import uuid
+from datetime import UTC, datetime
 from types import ModuleType
 from typing import Any
 
@@ -536,7 +537,10 @@ MATRIX = {
         ),
         None,
     ),
-    "webhook_endpoints.subscribed": (lambda c, t, d: webhook_endpoints.subscribed(c, t, "job.succeeded"), []),
+    "webhook_endpoints.subscribed": (
+        lambda c, t, d: webhook_endpoints.subscribed(c, t, "job.succeeded", datetime.now(UTC)),
+        [],
+    ),
     "webhook_endpoints.record_health": (
         lambda c, t, d: webhook_endpoints.record_health(c, t, d["endpoint"], ok=False, disable_after_secs=0).disabled,
         False,

@@ -51,6 +51,9 @@ def _ip(text: str) -> egress.IPAddress:
         "64:ff9b::7f00:1",  # NAT64 of 127.0.0.1
         "2002:7f00:1::1",  # 6to4 of 127.0.0.1
         "2002:c0a8:101::1",  # 6to4 of 192.168.1.1
+        "2001:0:4136:e378:8000:63bf:f5ff:fffe",  # Teredo, client 10.0.0.1
+        "::ffff:0:7f00:1",  # IPv4-translated (SIIT) 127.0.0.1
+        "::ffff:0:a9fe:a9fe",  # IPv4-translated 169.254.169.254
     ],
 )
 def test_private_and_special_addresses_are_refused(address: str):
@@ -91,6 +94,11 @@ def test_metadata_addresses_are_refused_even_when_allowed():
         ("https:///path", "invalid_url"),
         ("https://exa_mple.com/", "invalid_url"),
         ("https://example.com/" + "a" * 2100, "invalid_url"),
+        ("https://[::1", "invalid_url"),
+        ("https://example.com\uff03@internal/", "invalid_url"),  # changes under NFKC
+        ("https://example.com:0/", "invalid_url"),
+        ("https://example.com/caf\u00e9", "invalid_url"),  # percent-encode it instead
+        ("https://example.com/?q=\u0e2a", "invalid_url"),
     ],
 )
 def test_bad_urls_are_refused(url: str, code: str):

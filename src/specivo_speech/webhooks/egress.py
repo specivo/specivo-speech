@@ -104,7 +104,8 @@ def _embedded_v4(addr: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
     found = [a for a in (addr.ipv4_mapped, addr.sixtofour) if a is not None]
     if addr.teredo is not None:
         found.append(addr.teredo[1])
-    if any(addr in net for net in _NAT64) or (1 < int(addr) < 2**32):  # NAT64, IPv4-compatible
+    in_siit = int(addr) >> 32 == 0xFFFF0000  # ::ffff:0:a.b.c.d, IPv4-translated (SIIT)
+    if in_siit or any(addr in net for net in _NAT64) or (1 < int(addr) < 2**32):  # NAT64, IPv4-compatible
         found.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
     return found
 
@@ -147,7 +148,11 @@ def parse_url(url: str) -> Target:
     """Syntax only: scheme, host, port, no credentials, no fragment, no control characters."""
     if not url or len(url) > MAX_URL_CHARS or _CONTROL.search(url):
         raise EgressRefused("invalid_url", "The URL is empty, too long or contains spaces or control characters.")
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+    except ValueError as exc:  # an unclosed "[", a netloc that changes under NFKC
+        raise EgressRefused("invalid_url", "The URL cannot be parsed.") from exc
     scheme = parts.scheme.lower()
     if scheme not in ("https", "http"):
         raise EgressRefused("scheme_not_allowed", "Only https URLs are allowed.")
@@ -156,16 +161,22 @@ def parse_url(url: str) -> Target:
     if parts.fragment:
         raise EgressRefused("invalid_url", "The URL may not contain a fragment.")
     try:
-        port = parts.port or (443 if scheme == "https" else 80)
+        port = parts.port
     except ValueError as exc:
         raise EgressRefused("invalid_url", "The URL's port is not valid.") from exc
+    if port == 0:
+        raise EgressRefused("invalid_url", "The URL's port is not valid.")
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-    return Target(scheme=scheme, host=_host(parts.hostname), port=port, path=path)
+    if not path.isascii():
+        raise EgressRefused("invalid_url", "The URL's path and query must be ASCII (percent-encode other characters).")
+    return Target(scheme=scheme, host=_host(hostname), port=port or (443 if scheme == "https" else 80), path=path)
 
 
 # -- resolution ---------------------------------------------------------------------
 
-_resolver_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="egress-dns")
+# Lookups that hang keep their thread past the caller's timeout; enough threads that a few
+# slow names (one tenant's) do not hold everyone's lookups in the queue.
+_resolver_pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="egress-dns")
 
 
 def _getaddrinfo(host: str, port: int) -> list[IPAddress]:
