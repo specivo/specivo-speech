@@ -239,6 +239,26 @@ def test_a_whisper_models_decode_memory_follows_the_batch_size(rig: Rig) -> None
     assert pool.decode_mb(BASE.require("whisper-small"), "cpu", whisper_batch_size=1) == 525
 
 
+def test_gigaams_decode_memory_grows_only_above_its_measured_batch(rig: Rig) -> None:
+    from specivo_speech.engines import gigaam_asr
+
+    assert pool.GIGAAM_DECODE_BATCH_SIZE == gigaam_asr.DEFAULT_BATCH_SIZE, "measured at the engine's default"
+    gigaam = BASE.require("gigaam-v4-ctc")
+    listed = gigaam.device("cpu")
+    assert listed is not None and listed.decode_mb == 950
+    # Up to the default the recording's length drives it: a batch of 1 needs as much as 4.
+    assert [pool.decode_mb(gigaam, "cpu", gigaam_batch_size=b) for b in (1, 2, 4)] == [950, 950, 950]
+    assert pool.decode_mb(gigaam, "cpu", gigaam_batch_size=8) == 1900
+    assert pool.decode_mb(gigaam, "cpu", gigaam_batch_size=6) == 1425
+    assert pool.decode_mb(gigaam, "cpu", whisper_batch_size=1) == 950, "Whisper's batch does not touch it"
+    whisper = BASE.require("whisper-small")
+    assert pool.decode_mb(whisper, "cpu", gigaam_batch_size=16) == 8400, "nor GigaAM's Whisper's"
+    # The pool counts the worker's own GigaAM batch.
+    big = rig.pool(host_mb=10_000, gigaam_batch_size=8)
+    assert big._decode_of(gigaam, "cpu") == 1900
+    assert rig.pool(host_mb=10_000)._decode_of(gigaam, "cpu") == 950
+
+
 @pytest.mark.parametrize("order", [("dec-a", "rec-b"), ("rec-b", "dec-a")])
 def test_warm_models_reserve_the_largest_decode_whatever_their_order(rig: Rig, order: tuple[str, str]) -> None:
     p = rig.pool(host_mb=3400, warm=order)  # 1000 + 1000 + 1500 = 3500
@@ -538,6 +558,9 @@ def test_the_daemon_builds_the_pool_from_its_settings_and_stops_on_bad_warm_mode
         ("whisper-base", "silero-vad-v6"),
         1,
     )
+    assert built.gigaam_batch_size == 4, "unset: the engine's default"
+    monkeypatch.setenv("GIGAAM_BATCH_SIZE", "8")
+    assert daemon_main._model_pool(DaemonSettings()).gigaam_batch_size == 8
     daemon_main._load_warm(None, ("whisper-base",))  # a media-only daemon has no pool
 
     class Broken:
@@ -547,3 +570,19 @@ def test_the_daemon_builds_the_pool_from_its_settings_and_stops_on_bad_warm_mode
     with pytest.raises(SystemExit) as stopped:
         daemon_main._load_warm(Broken(), ("whisper-base",))
     assert stopped.value.code == 2
+
+
+def test_the_cpu_server_examples_realtime_budget_holds_its_pinned_model() -> None:
+    """The shipped example's realtime worker pins GigaAM (the default model): its budget holds
+    the model and its decode memory, or the worker would never be ready."""
+    import yaml
+
+    from specivo_speech.core.settings import RealtimeSettings
+
+    compose = Path(__file__).parents[1] / "deploy" / "cpu-server" / "compose.yml"
+    env = yaml.safe_load(compose.read_text())["services"]["speech-realtime"]["environment"]
+    budget = int(env["REALTIME_MEMORY_BUDGET_MB"])
+    pinned = [BASE.require(m) for m in RealtimeSettings.model_construct().pinned_model_ids()]
+    assert [e.id for e in pinned] == ["gigaam-v4-ctc"]
+    need = sum(pool.need_mb(e, "cpu") for e in pinned) + max(pool.decode_mb(e, "cpu", 1) for e in pinned)
+    assert need <= budget

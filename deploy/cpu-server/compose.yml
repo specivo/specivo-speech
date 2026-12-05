@@ -150,12 +150,12 @@ services:
       # mem_limit: the catalogue's memory_mb of every pinned model together, plus the
       # largest decode_mb among them.
       WHISPER_THREADS: "2"
-      # Torch threads (GigaAM): the CPUs below.
+      # Torch threads of the whole process (GigaAM): the CPUs below.
       TORCH_NUM_THREADS: "2"
       # Pinned models that do not fit this (MB: memory_mb of all of them plus the largest
       # decode_mb) keep the worker not ready with a clear log line, instead of being
-      # killed at mem_limit. gigaam-v4-ctc: 1450 + 800.
-      REALTIME_MEMORY_BUDGET_MB: "2300"
+      # killed at mem_limit. gigaam-v4-ctc: 1450 + 950.
+      REALTIME_MEMORY_BUDGET_MB: "2400"
     cpus: 2
     mem_limit: 3500m
     memswap_limit: 3500m

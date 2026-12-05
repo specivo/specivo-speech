@@ -646,3 +646,10 @@ def test_media_limits_have_safe_defaults_and_bounds(clean_env: pytest.MonkeyPatc
     clean_env.setenv("MEDIA_MAX_STREAMS", "0")
     with pytest.raises(ConfigurationError, match="MEDIA_MAX_STREAMS"):
         DaemonSettings()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "257"])
+def test_gigaam_batch_size_is_1_to_256(clean_env, value: str) -> None:
+    clean_env.setenv("GIGAAM_BATCH_SIZE", value)
+    with pytest.raises(ConfigurationError, match="GIGAAM_BATCH_SIZE"):
+        EngineSettings()

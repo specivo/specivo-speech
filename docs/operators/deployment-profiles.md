@@ -144,12 +144,12 @@ model_unavailable`. Size each worker for the models it runs:
   `3200` and `mem_limit: 5g` (`7300` and `9g` when jobs ask for speakers). With speakers, at a batch of 4,
   `whisper-medium` needs `8500` and `mem_limit: 10g`, `whisper-large-v3-turbo` `8600` and `10g`,
   `whisper-large-v3` `9500` and `11g`; without speakers, `whisper-large-v3` needs `6700` and `8g`.
-  When the models do not all fit at once, the pool unloads one before it loads the next; the job still runs, but slower. With `0`, the budget is 75 % of the memory limit (see below). That is too little on a small container: on a limit of 2560 MB it is 1920 MB, so `gigaam-v4-ctc` (1900 MB) fits alone and the VAD is unloaded and reloaded around every job. Set the budget yourself, as the example does, when you size a container for particular models.
+  When the models do not all fit at once, the pool unloads one before it loads the next; the job still runs, but slower. With `0`, the budget is 75 % of the memory limit (see below). That is too little on a small container: on a limit of 2560 MB it is 1920 MB, less than `gigaam-v4-ctc` needs (1450 loaded and 950 decode), so that worker does not register it at all. Set the budget yourself, as the example does, when you size a container for particular models.
 - **`speech-realtime`.** `REALTIME_MEMORY_BUDGET_MB` must hold every pinned model
   (`REALTIME_MODELS`) together plus the largest `decode_mb` among them, and `mem_limit` the
-  budget plus about 1 GB. The example pins `gigaam-v4-ctc` in a budget of `2300` (1450 loaded, 800
+  budget plus about 1 GB. The example pins `gigaam-v4-ctc` in a budget of `2400` (1450 loaded, 950
   decode) and `mem_limit: 3500m`; it decodes windows of at most 30 s, which need far less than the
-  800 MB of a half-hour file. A pinned Whisper model counts its decode for one window. A pinned
+  950 MB of a 20-minute file. A pinned Whisper model counts its decode for one window. A pinned
   model that does not fit keeps the worker not ready (`/readyz` 503) with a log line that says why.
 - **Where the limit comes from.** With `0`, the daemon reads the memory limit of its own cgroup
   and of every cgroup above it, and takes the smallest: a container's `mem_limit`, and since

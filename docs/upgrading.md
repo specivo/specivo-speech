@@ -94,6 +94,14 @@ The deployment files changed too (the compose examples, `.env.example` and the `
     new ([Edits](integrators/edits.md#operations-by-transcript-segment)); no migration and no
     setting. A media daemon still on 0.2.0 runs the new edit requests as before (it ignores the
     stored `segments` record; the ranges are resolved by the API).
+12. **Memory figures and threads.** GigaAM's CPU `decode_mb` is now 950 (was 800), and a daemon
+    with `GIGAAM_BATCH_SIZE` above 4 counts it in proportion. A realtime worker that pins
+    `gigaam-v4-ctc` needs `REALTIME_MEMORY_BUDGET_MB` of at least 2400 (the `cpu-server` example
+    now sets `2400`, was `2300`; `mem_limit: 3500m` is unchanged): at 2300 it stays not ready.
+    GigaAM no longer sets torch to 2 threads for the whole process when `TORCH_NUM_THREADS` is
+    empty; set `TORCH_NUM_THREADS` to the container's `cpus` (the example does). Figures applied
+    to a model from another of its class now show `measured: false` and `measured_as: <id>` in
+    `GET /v1/capabilities`.
 
 ### The 0.1.0 realtime routes are removed
 

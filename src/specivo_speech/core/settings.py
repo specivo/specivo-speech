@@ -490,9 +490,9 @@ class EngineSettings(CatalogueSettings):
     # The model hub `models install` downloads from (a mirror for an air-gapped site).
     hf_endpoint: str = Field(default="https://huggingface.co", alias="HF_ENDPOINT")
     whisper_threads: int = Field(default=8, alias="WHISPER_THREADS")
-    # Unset: the engine's own default.
+    # Unset or 0: torch's default (the host's cores) for the whole process.
     torch_num_threads: int | None = Field(default=None, alias="TORCH_NUM_THREADS")
-    gigaam_batch_size: int | None = Field(default=None, alias="GIGAAM_BATCH_SIZE")
+    gigaam_batch_size: int | None = Field(default=None, ge=1, le=256, alias="GIGAAM_BATCH_SIZE")
     # Chunks a Whisper recogniser decodes at once (each padded to 30 s).
     whisper_batch_size: int = Field(default=16, ge=1, le=256, alias="WHISPER_BATCH_SIZE")
     # Voice activity (silero-vad), the one pass the chunk planner cuts at.

@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from specivo_speech.engines import gigaam_asr as ga
+from specivo_speech.registry import catalogue
 
 
 def test_sentence_closed_after_max_duration() -> None:
@@ -58,3 +59,26 @@ def test_the_tensor_path_pads_a_batch_and_keeps_its_order() -> None:
     assert model.shapes == [(2, 800)]
     assert [heads["e2e"][0] for heads in out] == ["p800", "p160"]
     assert out[1]["raw"][1][0].text == "p160."
+
+
+def test_loading_leaves_the_process_torch_threads_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Threads are the process's setting (TORCH_NUM_THREADS at worker start): a GigaAM
+    load never changes them, so it cannot cap the aligners and pyannote after it."""
+    import sys
+    import types
+
+    torch = pytest.importorskip("torch")
+    loaded: list[str] = []
+    fake = types.SimpleNamespace(load_model=lambda name, device, download_root: loaded.append(name) or object())
+    monkeypatch.setitem(sys.modules, "gigaam", fake)
+    monkeypatch.setattr(ga, "checkpoint_dir", lambda model, settings: "/unused")
+    monkeypatch.delenv("TORCH_NUM_THREADS", raising=False)
+    before = torch.get_num_threads()
+    odd = 3 if before != 3 else 5
+    torch.set_num_threads(odd)
+    try:
+        ga._load_backend(catalogue.cached().require("gigaam-v4-ctc"), "cpu")
+        assert loaded == ["v4_ctc"]
+        assert torch.get_num_threads() == odd
+    finally:
+        torch.set_num_threads(before)

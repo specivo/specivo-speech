@@ -33,11 +33,20 @@ class ModelDevice(ResponseModel):
     decode_mb: int | None = Field(
         default=None,
         description="Working memory a running job needs on top of `memory_mb`, for a recording of up to "
-        "about 20 minutes (a Whisper model: a batch of 16 chunks); null when not stated. "
+        "about 20 minutes (a Whisper model: a batch of 16 chunks; GigaAM: a batch of 4); null when not stated. "
         "An estimate unless `measured`.",
     )
     rtf: float | None = Field(description="Processing time over audio time; an estimate unless `measured`.")
-    measured: bool
+    measured: bool = Field(
+        description="The figures were measured on this model on this device. False for figures copied from "
+        "another model of the same class (`measured_as`) and for estimates."
+    )
+    measured_as: str | None = Field(
+        default=None,
+        description="The id of the model of the same architecture and size whose measurement on this device "
+        "the figures copy (applied by class, not measured on this model); null when the figures are this "
+        "model's own measurement or an estimate. Added in 0.3.0.",
+    )
 
 
 class ModelResource(ResponseModel):

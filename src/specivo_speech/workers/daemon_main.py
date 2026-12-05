@@ -177,7 +177,7 @@ def _model_pool(settings: DaemonSettings) -> Any:
     """The model pool over the catalogue (with the deployment's overlay), within the
     memory budget. Models load with the first job that needs them (``WARM_MODELS`` at
     start, see ``_load_warm``); nothing is downloaded."""
-    from specivo_speech.engines.pool import Budget, ModelPool
+    from specivo_speech.engines.pool import GIGAAM_DECODE_BATCH_SIZE, Budget, ModelPool
     from specivo_speech.engines.threads import apply_torch_threads
     from specivo_speech.registry import catalogue
 
@@ -200,6 +200,9 @@ def _model_pool(settings: DaemonSettings) -> Any:
         warm=settings.warm_model_ids(),
         aligners_kept=settings.aligners_kept,
         whisper_batch_size=settings.whisper_batch_size,
+        gigaam_batch_size=settings.gigaam_batch_size
+        if settings.gigaam_batch_size is not None
+        else GIGAAM_DECODE_BATCH_SIZE,
     )
 
 
