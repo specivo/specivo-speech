@@ -154,7 +154,10 @@ def _model_pool(settings: DaemonSettings) -> Any:
     memory budget. Models load with the first job that needs them (``WARM_MODELS`` at
     start, see ``_load_warm``); nothing is downloaded."""
     from specivo_speech.engines.pool import Budget, ModelPool
+    from specivo_speech.engines.threads import apply_torch_threads
     from specivo_speech.registry import catalogue
+
+    apply_torch_threads(settings.torch_num_threads)  # before any model loads
 
     budget = Budget.from_settings(settings.worker_memory_budget_mb, settings.worker_gpu_memory_budget_mb)
     log.info(
@@ -172,6 +175,7 @@ def _model_pool(settings: DaemonSettings) -> Any:
         budget=budget,
         warm=settings.warm_model_ids(),
         aligners_kept=settings.aligners_kept,
+        whisper_batch_size=settings.whisper_batch_size,
     )
 
 
