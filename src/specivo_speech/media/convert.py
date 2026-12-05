@@ -8,15 +8,17 @@ checks every output before it is handed back:
 
 - **Format.** A probe of the output: one stream, audio, the preset's codec, sample
   rate and channel count.
-- **Decoded duration.** The output is decoded once (``media.verify``); a file that
-  does not decode fails. Its container's duration and the decoded one must agree
-  within the tolerance: a truncated file whose header still claims the whole length
-  fails here.
+- **Decoded duration.** The output is decoded once (``media.verify``) and its samples
+  counted (not its timestamps; every output is written on the sample clock, so a gap in
+  the input's timestamps is closed); a file that does not decode fails. Its
+  container's duration and the decoded one must agree within the tolerance: a
+  truncated file whose header still claims the whole length fails here.
 - **Expected duration.** For an audio-only input whose duration is exact, the
   output's decoded duration must match it (or the clip's length) within the
-  tolerance. For a video file, or a duration that is only estimated, the output must
-  hold at least half of what the header claims (the rule of the recognition copy),
-  and a clip no more than its length. Never longer than the deployment's maximum
+  tolerance; a gap in such an input's timestamps is audio missing, like a
+  truncation. For a video file, or a duration that is only estimated, the output
+  must hold at least half of what the header claims (the rule of the recognition
+  copy), and a clip no more than its length. Never longer than the deployment's maximum
   (``duration_too_long``).
 
 The tolerance is 200 ms plus 0.5 % of the duration: encoders add or drop a few
@@ -43,9 +45,11 @@ from specivo_speech.core.conversions import (
     MAX_SPLIT_CHANNELS,
     Channels,
     Container,
+    KnownMedia,
     Loudness,
     Options,
     Preset,
+    source_problems,
 )
 from specivo_speech.core.errors import MediaRefused, ScratchFull
 from specivo_speech.media import probe as media_probe
@@ -65,7 +69,7 @@ from specivo_speech.media.runner import (
     run_media_tool,
     take_output,
 )
-from specivo_speech.media.verify import decoded_ms
+from specivo_speech.media.verify import SAMPLE_CLOCK, decoded_ms
 
 log = logging.getLogger("media.convert")
 
@@ -215,12 +219,16 @@ def _secs(ms: int) -> str:
 
 
 def _filters(options: Options, target: Target) -> list[str]:
+    """The filter chain; it always ends on the sample clock (``verify.SAMPLE_CLOCK``), so
+    the output's timeline is its samples: a gap in the input's timestamps is closed
+    rather than carried into a WebM or M4A output (FLAC never kept one)."""
     chain: list[str] = []
     if target.channel is not None:
         chain.append(f"pan=mono|c0=c{int(target.channel)}")
     if options.loudness == Loudness.SPEECH:
         chain.append(LOUDNORM)
-    return ["-af", ",".join(chain)] if chain else []
+    chain.append(SAMPLE_CLOCK)
+    return ["-af", ",".join(chain)]
 
 
 def template(options: Options, target: Target, max_secs: float, threads: int) -> list[Arg]:
@@ -335,16 +343,19 @@ def exact_duration(info: MediaInfo) -> bool:
     return info.duration_ms is not None and not info.duration_estimated and not info.has_video
 
 
-def choose_stream(info: MediaInfo, index: int) -> AudioStream:
-    """The audio stream ``index`` (counting audio streams from 0); ``stream_not_found``."""
-    if index >= len(info.audio):
-        raise MediaRefused("stream_not_found", f"stream {index} of {len(info.audio)}")
+def known_media(info: MediaInfo) -> KnownMedia:
+    """What the probe tells the request's checks (the API checks the same against the
+    file's stored probe: ``core.conversions.source_problems``)."""
+    exact = info.duration_ms if exact_duration(info) else None
+    return KnownMedia(audio_streams=len(info.audio), exact_duration_ms=exact)
+
+
+def choose_stream(info: MediaInfo, index: int, start_ms: int | None = None) -> AudioStream:
+    """The audio stream ``index`` (counting audio streams from 0): ``stream_not_found``,
+    or ``clip_out_of_range`` for a clip from ``start_ms`` past the recording's exact end."""
+    for problem in source_problems(known_media(info), index, start_ms):
+        raise MediaRefused(problem.code, problem.message)
     return info.audio[index]
-
-
-def _check_clip(info: MediaInfo, options: Options) -> None:
-    if exact_duration(info) and options.start_ms is not None and options.start_ms >= (info.duration_ms or 0):
-        raise MediaRefused("clip_out_of_range", f"start {options.start_ms} of {info.duration_ms} ms")
 
 
 def written_secs(budget_secs: float) -> float:
@@ -483,9 +494,10 @@ def convert(
         raise MediaRefused("file_too_large")
     info = media_probe.probe(source, workdir, policy, stop)
     media_probe.check(info, policy)
-    stream = choose_stream(info, options.stream)
-    _check_clip(info, options)
+    stream = choose_stream(info, options.stream, options.start_ms)
     planned = targets(options, stream)
+    for target in planned:
+        policy.require_encoder(target.format.encoder)
     secs = policy.budget_secs(info, source.stat().st_size)
     _check_room(workdir, planned, secs, policy.max_output_bytes)
     # Every output together: the bytes the deployment allows, and twice one output's time.

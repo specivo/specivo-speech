@@ -426,3 +426,17 @@ async def test_source_retention_keeps_the_clients_conversions(
         deletion = deletions.delete_files(conn, north.context, [uuid.UUID(source["id"])], deletions.Asked("retention"))
     assert deletion.file_ids == [uuid.UUID(source["id"])]
     assert (await _get(client, f"/v1/files/{copy_id}"))["status"] == "ready"
+
+
+async def test_an_output_preset_the_media_workers_cannot_write_is_refused(client: AsyncClient, tmp_path: Path) -> None:
+    source = await _tone(client, tmp_path, secs=1.0)
+    with begin() as conn:  # a media worker whose ffmpeg has no libopus
+        workers.register(
+            conn,
+            workers.NewWorker(
+                id=new_id(), kind="media", host="node-1", version="0.3.0", pool="media", encoders=["flac"]
+            ),
+        )
+    found = error(await _edit(client, source["id"], {"start_ms": 0, "end_ms": 200}, output="playback"), 422)
+    assert (found["code"], found["details"]) == ("preset_unavailable", {"preset": "playback"})
+    assert (await _edit(client, source["id"], {"start_ms": 0, "end_ms": 200}, output="archive")).status_code == 202

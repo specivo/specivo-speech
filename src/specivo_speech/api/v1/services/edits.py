@@ -5,8 +5,9 @@ refused now is refused with 422: a field out of its rules (``invalid_params``), 
 of different actions that overlap, and, when the file was probed before (its ``media``
 is set), a stream it does not have, a range that starts at or after the end of an
 audio-only recording, or a range too short to verify in the output's codec
-(``invalid_ranges``). The request is stored with every default filled in
-(``request.edit``).
+(``invalid_ranges``), and an output preset whose encoder the media workers' ffmpeg
+lacks (``preset_unavailable``, added in 0.3.0). The request is stored with every
+default filled in (``request.edit``).
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.edits import EditRequest
 from specivo_speech.api.v1.services import admission, forms, retention, webhooks
-from specivo_speech.api.v1.services.conversions import check_priority, field_error
+from specivo_speech.api.v1.services.conversions import check_against_media, check_preset, check_priority, field_error
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
 from specivo_speech.core import conversions, edits, pools
@@ -56,12 +57,11 @@ def options_of(body: EditRequest) -> edits.EditOptions:
 
 
 def _stream_of(media: dict[str, Any], options: edits.EditOptions) -> dict[str, Any] | None:
+    """The chosen stream's stored probe, or None when not known (``stream_not_found``
+    is checked before: ``conversions.check_against_media``)."""
     streams = media.get("audio_streams")
-    if not isinstance(streams, list):
+    if not isinstance(streams, list) or options.stream >= len(streams):
         return None
-    if options.stream >= len(streams):
-        message = f"The file has {len(streams)} audio stream(s), counted from 0."
-        raise invalid_params([field_error("stream", message)])
     stream = streams[options.stream]
     return stream if isinstance(stream, dict) else None
 
@@ -74,23 +74,25 @@ def _check_source(file: FileRow, options: edits.EditOptions) -> None:
         raise invalid_params([field_error("delete_source", message)])
 
 
-def _check_against_media(file: FileRow, options: edits.EditOptions) -> None:
+def _check_against_media(conn: Connection, file: FileRow, options: edits.EditOptions) -> None:
     """What the file's probe already tells: the stream exists, the ranges start inside an
-    audio-only recording, and each can be verified in the output's codec."""
+    audio-only recording, the media workers can write the output's preset
+    (``preset_unavailable``; for ``same`` only once the source's codec is known), and each
+    range can be verified in the output's codec."""
     media: dict[str, Any] = file.media or {}
+    check_against_media(file, options.stream)
     stream = _stream_of(media, options)
-    duration = media.get("duration_ms")
     # A video's or an estimated duration is its header's until decoded: the worker decides.
-    estimated = media.get("container") in conversions.ESTIMATED_DURATION_CONTAINERS
-    exact = isinstance(duration, int) and not media.get("has_video") and not estimated
-    problems = edits.out_of_bounds(options.ranges, duration) if exact and isinstance(duration, int) else []
+    duration = conversions.KnownMedia.of_json(media).exact_duration_ms
+    problems = edits.out_of_bounds(options.ranges, duration) if duration is not None else []
     if problems:
         raise invalid_ranges(problems)
     if options.output.preset == edits.SAME and stream is None:
         return
     codec = stream.get("codec") if stream else None
     preset = edits.resolve(options.output, codec if isinstance(codec, str) else None, media.get("container")).preset
-    limit = duration if exact and isinstance(duration, int) else edits.MAX_MS
+    check_preset(conn, preset)
+    limit = duration if duration is not None else edits.MAX_MS
     applied = edits.apply(options.ranges, options.pad_ms, limit)
     short = edits.too_short(applied.ranges, edits.output_codec(preset), options.fade_ms)
     if short:
@@ -111,7 +113,7 @@ class _Submit:
         admission.lock_tenant(conn, tenant)  # tenant, then file: the order every submit locks in
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
         _check_source(file, self.options)
-        _check_against_media(file, self.options)
+        _check_against_media(conn, file, self.options)
         webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
         audio_ms = admission.estimated_audio_ms(file, self.idem.settings)
         admission.admit(conn, tenant, self.idem.settings, pools=(pools.MEDIA,), audio_ms=audio_ms)

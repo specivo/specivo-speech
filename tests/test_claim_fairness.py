@@ -10,11 +10,13 @@ from sqlalchemy import text
 
 from specivo_speech.core import quotas
 from specivo_speech.core.ids import new_id
+from specivo_speech.queue import claims
+from specivo_speech.queue.config import QueueConfig
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import claiming, jobs, tenants
 from tests import helpers
-from tests.conftest import Tenant
+from tests.conftest import Tenant, make_tenant
 
 HOUR = 3600.0
 
@@ -142,6 +144,81 @@ def _finish(tenant: Tenant, job_id: uuid.UUID) -> None:
         assert jobs.succeed(conn, tenant.context, job_id, worker_id=helpers.WORKER, result={})
 
 
+class TestTenantTurns:
+    """One media worker, one job at a time: a tenant that queued many conversions must not
+    keep another tenant's media work (a conversion, or a transcription's prepare) behind
+    all of them. The running limit and ageing alone do not prevent it (the first test)."""
+
+    def test_without_turns_one_tenants_queue_holds_back_another_tenant(self, north: Tenant, south: Tenant) -> None:
+        conversions = [_job(north, pool="media") for _ in range(5)]
+        prepare = _job(south, pool="media")  # a transcription's prepare, queued just after
+        policy = claiming.ClaimPolicy(aging_secs=1800, max_running=1)  # ageing and a running limit of 1
+        taken = []
+        for _ in range(6):
+            job_id = _claim(policy, ("media",))
+            assert job_id is not None
+            taken.append(job_id)
+            _finish(_owner(job_id, north, south), job_id)  # one job at a time: nothing runs at the next claim
+        assert taken == [*conversions, prepare]  # it waited for all five
+
+    def test_with_turns_the_other_tenant_goes_next(self, north: Tenant, south: Tenant) -> None:
+        conversions = [_job(north, pool="media") for _ in range(5)]
+        prepare = _job(south, pool="media")
+        taken = _run_one_at_a_time(6, north, south)
+        assert taken[:3] == [conversions[0], prepare, conversions[1]]
+        assert taken[3:] == conversions[2:]  # alone in the queue: north goes on without waiting
+
+    def test_three_tenants_take_turns(self, north: Tenant, south: Tenant) -> None:
+        east = make_tenant("east")
+        mine = {t.id: [_job(t, pool="media") for _ in range(3)] for t in (north, south, east)}
+        taken = _run_one_at_a_time(9, north, south, east)
+        owners = [next(tid for tid, ids in mine.items() if job in ids) for job in taken]
+        assert owners == [north.id, south.id, east.id] * 3
+
+    def test_a_higher_priority_still_goes_first(self, north: Tenant, south: Tenant) -> None:
+        urgent = [_job(north, priority=7, pool="media") for _ in range(2)]
+        other = _job(south, priority=5, pool="media")
+        assert _run_one_at_a_time(3, north, south) == [*urgent, other]
+
+    def test_turns_are_only_for_the_media_pool(self, north: Tenant, south: Tenant) -> None:
+        mine = [_job(north) for _ in range(2)]
+        other = _job(south)
+        assert _run_one_at_a_time(3, north, south, pools=("inference",)) == [*mine, other]
+
+    def test_turns_off_keeps_the_queue_order(self, north: Tenant, south: Tenant) -> None:
+        mine = [_job(north, pool="media") for _ in range(2)]
+        other = _job(south, pool="media")
+        assert _run_one_at_a_time(3, north, south, size=0) == [*mine, other]
+
+    def test_the_memory_keeps_the_last_tenants_most_recent_last(self) -> None:
+        turns = claims.TenantTurns(2)
+        a, b, c = (uuid.uuid4() for _ in range(3))
+        for tenant in (a, b, a, c):
+            turns.served("media", tenant)
+        turns.served("inference", b)  # not a pool with turns
+        assert turns.recent == {"media": (a, c)}
+
+
+def _owner(job_id: uuid.UUID, *tenants: Tenant) -> Tenant:
+    owner = _tenant_of(job_id)
+    return next(t for t in tenants if t.id == owner)
+
+
+def _run_one_at_a_time(
+    count: int, *tenants: Tenant, pools: tuple[str, ...] = ("media",), size: int = 8
+) -> list[uuid.UUID]:
+    """One worker that claims a job, finishes it, and claims the next, as a media daemon does."""
+    config = QueueConfig(pools=pools, aging_secs=1800, tenant_turns=size)
+    turns = claims.TenantTurns(size)
+    taken = []
+    for _ in range(count):
+        job = claims.claim(helpers.WORKER, config, turns=turns)
+        assert job is not None
+        taken.append(job.id)
+        _finish(_owner(job.id, *tenants), job.id)
+    return taken
+
+
 class TestPlan:
     """With many queued jobs the claim reads ``ix_jobs_claim`` in order and stops at the
     first row that passes, with the tenant filters per row: no sort, no hash join."""
@@ -162,9 +239,11 @@ class TestPlan:
             conn.execute(text("ANALYZE jobs"))
             conn.execute(text("ANALYZE tenants"))
 
-    @pytest.mark.parametrize("blocked", [False, True], ids=["none-blocked", "north-blocked"])
-    def test_the_strict_read(self, many: None, north: Tenant, blocked: bool) -> None:
-        lane = claiming.Lane("inference", (north.id,) if blocked else ())
+    @pytest.mark.parametrize("blocked", [0, 1, 8], ids=["none-blocked", "north-blocked", "turns-blocked"])
+    def test_the_strict_read(self, many: None, north: Tenant, blocked: int) -> None:
+        # turns-blocked: the read of tenant turns, with the recently served tenants excluded
+        others = tuple(uuid.uuid4() for _ in range(max(0, blocked - 1)))
+        lane = claiming.Lane("inference", (north.id, *others) if blocked else ())
         plan = _explain(claiming._claimable(lane).with_for_update(skip_locked=True, of=claiming.jobs))
         assert "Index Scan using ix_jobs_claim" in plan, plan
         assert "Sort" not in plan and "Hash Join" not in plan, plan
@@ -198,6 +277,13 @@ class TestPlan:
 
     def test_a_claim_with_both_works_on_many_rows(self, many: None) -> None:
         assert _claim(claiming.ClaimPolicy(aging_secs=1800, max_running=2)) is not None
+
+    def test_a_claim_with_turns_works_on_many_rows(self, many: None, north: Tenant, south: Tenant) -> None:
+        turns = claiming.Turns({"media": (south.id, north.id)})
+        claimant = claiming.Claimant(helpers.WORKER, 300, policy=claiming.ClaimPolicy(aging_secs=1800), turns=turns)
+        with begin() as conn:
+            job = claiming.claim_next(conn, ("media",), claimant)
+        assert job is not None
 
 
 def _tenant_of(job_id: uuid.UUID) -> uuid.UUID:

@@ -63,6 +63,8 @@ MEDIA_REFUSALS: dict[str, str] = {
     "beep_too_high": "The beep's frequency is too high for the output's sample rate.",
     # Added in 0.3.0: the probed duration takes the tenant past its batch audio quota.
     "quota_exceeded": "The recording's real length takes this tenant past its audio quota; retry when it allows.",
+    # Added in 0.3.0: the deployment's ffmpeg lacks the preset's encoder (not the file's fault).
+    "preset_unavailable": "This deployment cannot write the requested preset (its ffmpeg lacks the encoder).",
     # Not a refusal: the media stage failed (a tool killed twice, or no attempt left).
     "media_failed": "Preparing the media failed.",
 }

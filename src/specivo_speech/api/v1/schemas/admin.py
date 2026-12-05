@@ -99,6 +99,12 @@ class WorkerStatus(ResponseModel):
     current_job_id: uuid.UUID | None = Field(description="The job it runs now, of any tenant.")
     started_at: datetime
     heartbeat_at: datetime = Field(description="Its last sign of life.")
+    encoders: list[str] | None = Field(
+        default=None,
+        description="The conversion presets' encoders its ffmpeg has (`libopus`, `aac`, `flac`), checked at its "
+        "start; null when it did not check (no `media` pool, an older release, or the check failed). "
+        "Added in 0.3.0.",
+    )
 
 
 class AdminStatus(ResponseModel):

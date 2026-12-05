@@ -59,6 +59,7 @@ JOB_ERROR_CODES = (
     "range_out_of_bounds",
     "range_too_short",
     "beep_too_high",
+    "preset_unavailable",
     "handover_limit",
     "invalid_request",
     "model_not_installed",

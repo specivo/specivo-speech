@@ -90,7 +90,9 @@ Rules:
   The claim (`store/repos/claiming.py`) orders by effective priority (ageing,
   `PRIORITY_AGING_MINUTES`), then `run_after`, then id, and skips jobs of a tenant at its
   running limit per pool; every filter is per row (correlated `EXISTS`), so each read keeps
-  the index-ordered plan of `ix_jobs_claim` (`Limit -> LockRows -> Index Scan`).
+  the index-ordered plan of `ix_jobs_claim` (`Limit -> LockRows -> Index Scan`). In the
+  `media` pool tenants take turns (`claiming.Turns`, `CLAIM_TENANT_TURNS`): a tenant the
+  worker served recently yields to another tenant's job of the same effective priority.
 - **Limits:** tenant quotas live in `tenants.quotas` (names and defaults in
   `core/quotas.py`; a tenant's own value wins over the `TENANT_*` setting; 0 is no
   limit). Request rate limits and the throttle of failed key lookups are in-process token
@@ -233,8 +235,9 @@ Rules:
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,
   memory, output and stderr, a scrubbed environment, the process group killed on
   every way out; on Linux under Landlock and the launcher's seccomp filter: no socket, no new
-  process). No other module starts a process (`tests/test_media_runner.py`
-  checks the source).
+  process). Only `-version` and `-encoders` run without an input (`runner.INFO_QUERIES`); a
+  media daemon lists the preset encoders at start (`media/encoders.py`, `workers.encoders`).
+  No other module starts a process (`tests/test_media_runner.py` checks the source).
 - **Deleting files:** every deletion of a file's content goes through
   `store.repos.deletions.delete_files` (the file and what holds its audio, refused while a
   job reads one, tombstones without name or checksum, a receipt); the caller removes the

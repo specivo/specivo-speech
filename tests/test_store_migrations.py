@@ -22,7 +22,7 @@ from specivo_speech.store.tables import metadata
 from tests.conftest import database_settings, reset_schema
 
 # The newest revision.
-HEAD = "0008_webhook_routing"
+HEAD = "0009_worker_encoders"
 
 CATALOG = {
     "constraints": """

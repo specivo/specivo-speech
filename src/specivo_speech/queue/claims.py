@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 
 from sqlalchemy import Connection
 
@@ -59,14 +60,42 @@ def report_state(
         HEARTBEATS.beat()
 
 
-def claim(worker_id: uuid.UUID, config: QueueConfig, held: Sequence[str] = ()) -> JobRow | None:
+# The pools whose tenants take turns (``claiming.Turns``): conversions, edits and the
+# prepare stage share the media pool, often with one worker.
+TURN_POOLS = (pools.MEDIA,)
+
+
+@dataclass
+class TenantTurns:
+    """The tenants this worker served last in each pool of ``TURN_POOLS``, at most
+    ``size`` per pool, the most recent last. In memory: a restart forgets them, and each
+    worker keeps its own (with several workers, the running limit spreads tenants too)."""
+
+    size: int
+    recent: dict[str, tuple[uuid.UUID, ...]] = field(default_factory=dict)
+
+    def served(self, pool: str, tenant_id: uuid.UUID) -> None:
+        if self.size <= 0 or pool not in TURN_POOLS:
+            return
+        kept = tuple(t for t in self.recent.get(pool, ()) if t != tenant_id)
+        self.recent[pool] = (*kept, tenant_id)[-self.size :]
+
+    def snapshot(self) -> claiming.Turns | None:
+        return claiming.Turns(dict(self.recent)) if self.size > 0 and self.recent else None
+
+
+def claim(
+    worker_id: uuid.UUID, config: QueueConfig, held: Sequence[str] = (), turns: TenantTurns | None = None
+) -> JobRow | None:
     """Claim the best job of the worker's pools, with its event and the worker's state.
-    ``held``: the models the worker has loaded, for affinity (``claiming.Affinity``)."""
+    ``held``: the models the worker has loaded, for affinity (``claiming.Affinity``);
+    ``turns``: the tenants it served last, which yield their turn (``claiming.Turns``)."""
     claimant = claiming.Claimant(
         worker_id,
         config.lease_secs,
         claiming.Affinity(frozenset(held), config.affinity_max_skip_secs, config.affinity_window),
         claiming.ClaimPolicy(config.aging_secs, config.max_running_per_tenant),
+        turns.snapshot() if turns is not None else None,
     )
     with begin() as conn:
         job = claiming.claim_next(conn, config.pools, claimant)
@@ -78,6 +107,8 @@ def claim(worker_id: uuid.UUID, config: QueueConfig, held: Sequence[str] = ()) -
             workers.update_state(conn, worker_id, state="busy", current_job_id=job.id)
     if job is not None:
         _count_claim(job, waited, config.aging_secs)
+        if turns is not None:
+            turns.served(job.pool, job.tenant_id)
     return job
 
 

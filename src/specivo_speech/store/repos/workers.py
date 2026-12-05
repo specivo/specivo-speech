@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import Connection, delete, insert, select, update
 
 from specivo_speech.store.repos._rows import all_rows, changed
-from specivo_speech.store.rows import WorkerRow
+from specivo_speech.store.rows import WorkerRow, pool_names
 from specivo_speech.store.scope import cross_tenant
 from specivo_speech.store.tables import workers
 from specivo_speech.store.types import utc_after, utcnow
@@ -29,6 +29,8 @@ class NewWorker:
     devices: list[dict[str, Any]] = field(default_factory=list)
     # Catalogue ids this worker can load.
     installed: list[str] = field(default_factory=list)
+    # The preset encoders its ffmpeg has (a media worker); None: not checked.
+    encoders: list[str] | None = None
 
 
 @cross_tenant
@@ -77,6 +79,22 @@ def installed_models(conn: Connection, max_age_secs: float) -> list[tuple[str, l
         workers.c.kind == "inference",
     )
     return [(row.pool or "", list(row.installed or [])) for row in conn.execute(stmt)]
+
+
+@cross_tenant
+def media_encoders(conn: Connection, max_age_secs: float) -> list[list[str] | None]:
+    """The preset encoder lists of the live workers that claim the ``media`` pool (seen
+    within ``max_age_secs``, not stopped or failed); None for one that did not check."""
+    stmt = select(workers.c.pool, workers.c.encoders).where(
+        workers.c.heartbeat_at > utc_after(-max_age_secs),
+        workers.c.state.notin_(("stopped", "error")),
+        workers.c.kind.in_(("inference", "media")),
+    )
+    return [
+        list(row.encoders) if isinstance(row.encoders, list) else None
+        for row in conn.execute(stmt)
+        if "media" in pool_names(row.pool)
+    ]
 
 
 @cross_tenant

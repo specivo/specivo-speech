@@ -12,7 +12,8 @@ process (``tests/test_media_runner.py``). Rules:
   ``-y`` (overwrite) is added only for an output inside that directory. In memory,
   ``PIPE_IN`` and ``PIPE_OUT`` read standard input and write standard output.
 - **Input guard:** the protocol, container and decoder lists (``formats.InputGuard``)
-  go right before ``-i``; a template without exactly one ``-i`` is refused.
+  go right before ``-i``; a template without exactly one ``-i`` is refused, except the
+  build queries ``-version`` and ``-encoders`` alone (``INFO_QUERIES``), which read no file.
 - **Flags:** ``-nostdin`` (files), ``-hide_banner``, ``-nostats``, ``-loglevel error``.
 - **Limits:** wall clock (the process group is killed), CPU time (``RLIMIT_CPU``),
   address space (``RLIMIT_AS``, Linux; macOS ignores it), output file size
@@ -349,8 +350,16 @@ class _Paths:
     output_path: Path | None
 
 
+# The templates that read no file: ffmpeg's own build information (the version for
+# ``doctor``, the encoders a media worker checks at its start). Nothing else runs without
+# an input.
+INFO_QUERIES: frozenset[tuple[str, ...]] = frozenset({("-version",), ("-encoders",)})
+
+
 def _fill(args: Sequence[Arg], paths: _Paths, guard: InputGuard) -> list[str]:
     """The argument list with the guard before ``-i`` and the slots filled in."""
+    if tuple(args) in INFO_QUERIES:
+        return [str(a) for a in args]
     if sum(1 for a in args if a == "-i") != 1:
         raise UnsafeInvocation("a tool template needs exactly one -i")
     out: list[str] = []

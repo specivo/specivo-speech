@@ -42,6 +42,19 @@ def tone(target: Path, secs: float = 1.0, fmt: str = "wav") -> Path:
     return target
 
 
+def gapped(target: Path, secs: float = 3.0, gap_secs: float = 2.0, fmt: str = "matroska") -> Path:
+    """A tone of ``secs`` seconds at 48 kHz whose timestamps jump ``gap_secs`` after the
+    first second: its timeline is longer than its samples. ``matroska``: FLAC in
+    Matroska (an exact duration); ``mpegts``: AAC in MPEG-TS (an estimated one)."""
+    codec = {"matroska": "flac", "mpegts": "aac"}[fmt]
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={secs}",
+        "-af", f"asetpts='if(gte(N,48000),PTS+{gap_secs}/TB,PTS)'",
+        "-c:a", codec, "-f", fmt, str(target),
+    )  # fmt: skip
+    return target
+
+
 def _has_encoder(name: str) -> bool:
     found = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, check=True)
     return f" {name} " in found.stdout

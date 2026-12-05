@@ -138,6 +138,7 @@ def _worker(row: WorkerRow) -> WorkerStatus:
         current_job_id=row.current_job_id,
         started_at=row.started_at,
         heartbeat_at=row.heartbeat_at,
+        encoders=list(row.encoders) if row.encoders is not None else None,
     )
 
 

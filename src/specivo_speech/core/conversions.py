@@ -20,6 +20,7 @@ about -16 LUFS, playback presets only), ``start_ms`` and ``end_ms`` (a clip).
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -62,6 +63,98 @@ ESTIMATED_DURATION_CONTAINERS = ("aac", "mp3", "mpegts", "amr")
 MIN_CLIP_MS = 100
 # The latest a clip may start or end: longer than any deployment accepts.
 MAX_CLIP_MS = 7 * 24 * 3600 * 1000
+
+
+# The ffmpeg encoder each preset writes with. A media worker looks for these at its
+# start (``ffmpeg -encoders``) and records the ones it has (``workers.encoders``); a
+# preset whose encoder a live media worker lacks is unavailable (``preset_unavailable``).
+PRESET_ENCODERS: dict[Preset, str] = {
+    Preset.PLAYBACK: "libopus",
+    Preset.PLAYBACK_AAC: "aac",
+    Preset.RECOGNITION: "flac",
+    Preset.ARCHIVE: "flac",
+}
+ENCODERS = frozenset(PRESET_ENCODERS.values())
+
+
+class Availability(StrEnum):
+    """Whether the media workers can write a preset: ``available`` (every live media
+    worker that checked has its encoder), ``unavailable`` (one of them lacks it), or
+    ``unknown`` (no live media worker has checked: a job waits for one)."""
+
+    AVAILABLE = "available"
+    UNAVAILABLE = "unavailable"
+    UNKNOWN = "unknown"
+
+
+def availability(reports: Iterable[Iterable[str] | None]) -> dict[Preset, Availability]:
+    """Each preset's availability from the live media workers' encoder lists (None: a
+    worker that did not check, which is left out). Any media worker may claim a job, so
+    a preset is available only when **every** worker that checked has its encoder."""
+    known = [frozenset(r) for r in reports if r is not None]
+    if not known:
+        return dict.fromkeys(Preset, Availability.UNKNOWN)
+    common = frozenset.intersection(*known)
+    return {
+        preset: Availability.AVAILABLE if encoder in common else Availability.UNAVAILABLE
+        for preset, encoder in PRESET_ENCODERS.items()
+    }
+
+
+# -- what a probe already tells -----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class KnownMedia:
+    """What a file's probe tells about the stream and clip a request names: the number
+    of audio streams, and the duration when it is exact (audio only, stated, not
+    estimated from a bit rate). None: not known, so not checked. The API builds it from
+    a file's stored ``media``, the media worker from its fresh probe; both check with
+    ``source_problems``."""
+
+    audio_streams: int | None = None
+    exact_duration_ms: int | None = None
+
+    @classmethod
+    def of_json(cls, media: Mapping[str, Any] | None) -> KnownMedia:
+        """From a file's stored probe (``files.media``; None: never probed)."""
+        media = media or {}
+        streams = media.get("audio_streams")
+        duration = media.get("duration_ms")
+        exact = (
+            isinstance(duration, int)
+            and not isinstance(duration, bool)
+            and not media.get("has_video")
+            and media.get("container") not in ESTIMATED_DURATION_CONTAINERS
+        )
+        return cls(
+            audio_streams=len(streams) if isinstance(streams, list) else None,
+            exact_duration_ms=duration if exact else None,
+        )
+
+
+@dataclass(frozen=True)
+class SourceProblem:
+    """A request that the file cannot serve: the request's field, the job's error code
+    (``core.errors.MEDIA_REFUSALS``) and a message for a client."""
+
+    field: str
+    code: str
+    message: str
+
+
+def source_problems(known: KnownMedia, stream: int, start_ms: int | None = None) -> list[SourceProblem]:
+    """The stream exists (``stream_not_found``) and a clip starts inside an audio-only
+    recording of exact length (``clip_out_of_range``); what is not known is not checked."""
+    problems: list[SourceProblem] = []
+    if known.audio_streams is not None and stream >= known.audio_streams:
+        message = f"The file has {known.audio_streams} audio stream(s), counted from 0."
+        problems.append(SourceProblem("stream", "stream_not_found", message))
+    duration = known.exact_duration_ms
+    if duration is not None and start_ms is not None and start_ms >= duration:
+        message = f"The recording is {duration} ms long; start before its end."
+        problems.append(SourceProblem("start_ms", "clip_out_of_range", message))
+    return problems
 
 
 def default_channels(preset: Preset) -> Channels:

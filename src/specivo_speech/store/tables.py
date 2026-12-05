@@ -467,6 +467,10 @@ workers = Table(
     _uuid("current_job_id"),
     Column("started_at", UTCDateTime(), nullable=False, server_default=utcnow()),
     Column("heartbeat_at", UTCDateTime(), nullable=False, server_default=utcnow()),
+    # The audio encoders of the conversion presets that this worker's ffmpeg has, found
+    # at its start (``core.conversions.PRESET_ENCODERS``); null: not checked (no media
+    # pool, an older release, or the check failed). Added in 0.3.0.
+    Column("encoders", JSONType, nullable=True),
     CheckConstraint(_in("kind", ("inference", "media", "housekeeper", "realtime", "local")), name="kind"),
     CheckConstraint(
         _in("state", ("starting", "loading", "idle", "busy", "draining", "stopped", "error")), name="state"
