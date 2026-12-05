@@ -23,7 +23,7 @@ from fastapi.openapi.utils import get_openapi
 from pydantic.json_schema import models_json_schema
 
 from specivo_speech.api.v1.errors import RETRY_AFTER_STATUSES, ErrorBody
-from specivo_speech.api.v1.routers import files, jobs, recognize, service, transcriptions, transcripts
+from specivo_speech.api.v1.routers import files, jobs, recognize, service, transcriptions, transcripts, webhooks
 from specivo_speech.api.v1.schemas.files import FileUploadForm
 from specivo_speech.api.v1.schemas.transcriptions import TranscriptionForm, TranscriptionOptions, TranscriptionRequest
 from specivo_speech.core.checked_in import write_or_check
@@ -75,6 +75,8 @@ ROUTERS: tuple[APIRouter, ...] = (
     jobs.router,
     transcripts.router,
     service.router,
+    webhooks.endpoints,
+    webhooks.deliveries,
 )
 
 EXTRA_MODELS = (FileUploadForm, TranscriptionOptions, TranscriptionRequest, TranscriptionForm)

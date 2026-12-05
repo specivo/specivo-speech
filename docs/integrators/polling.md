@@ -1,8 +1,19 @@
 # Following a job
 
 A transcription runs in the background. After `POST /v1/transcriptions` answers `202`, follow
-the job at its `Location` (`/v1/jobs/{id}`) until it reaches a final status. In this release
-the client polls; webhooks are not available yet.
+the job at its `Location` (`/v1/jobs/{id}`) until it reaches a final status, or register a
+[webhook](webhooks.md) (added in 0.2.0) and be told when it does.
+
+| | Polling | Webhooks |
+|---|---|---|
+| Needs | A key with `read` | A key with `webhooks` to register, and a public HTTPS receiver |
+| You learn of the end | At your next poll | Within seconds, signed |
+| Progress (`stage`, `progress`) | Yes | No: only the end (`job.succeeded`, `job.failed`, `job.cancelled`) |
+| When your side is down | Nothing is lost | Retried for about 21 hours, then visible in the delivery log and redeliverable |
+| Behind a firewall | Works | The deployment must reach your receiver |
+
+Both work together: a webhook receiver that missed an event can still read the job, and a
+client can poll as a fallback when no event arrived after a while.
 
 ## Job status
 

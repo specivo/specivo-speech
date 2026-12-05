@@ -21,6 +21,9 @@ from specivo_speech.store.engine import make_sync_engine
 from specivo_speech.store.tables import metadata
 from tests.conftest import database_settings, reset_schema
 
+# The newest revision.
+HEAD = "0002_webhooks"
+
 CATALOG = {
     "constraints": """
         SELECT cl.relname, con.conname, pg_get_constraintdef(con.oid)
@@ -109,8 +112,8 @@ def test_downgrade_to_base_and_back(store_engines: Engine) -> None:
         with guard.unguarded(), store_engines.connect() as conn:
             assert set(inspect(conn).get_table_names()) <= {"alembic_version"}
         assert migrate.current_revision(store_engines) is None
-        migrate.move_to("0001_baseline", store_engines)
-        assert migrate.current_revision(store_engines) == migrate.head_revision() == "0001_baseline"
+        migrate.move_to(HEAD, store_engines)
+        assert migrate.current_revision(store_engines) == migrate.head_revision() == HEAD
     finally:
         reset_schema(store_engines)
 
@@ -118,7 +121,7 @@ def test_downgrade_to_base_and_back(store_engines: Engine) -> None:
 def test_without_migrate_on_start_an_old_schema_refuses_to_start(store_engines: Engine) -> None:
     try:
         migrate.downgrade(store_engines, "base")
-        with pytest.raises(migrate.MigrationError, match="needs 0001_baseline"):
+        with pytest.raises(migrate.MigrationError, match=f"needs {HEAD}"):
             migrate.prepare_schema(False, store_engines)
         migrate.prepare_schema(True, store_engines)
         migrate.prepare_schema(False, store_engines)
@@ -165,7 +168,7 @@ def test_concurrent_migrations_wait_for_each_other(store_engines: Engine) -> Non
             holder.commit()
         results = [(p.returncode, err) for p in procs for _, err in [p.communicate(timeout=120)]]
         assert [rc for rc, _ in results] == [0, 0, 0], results
-        assert migrate.current_revision(store_engines) == "0001_baseline"
+        assert migrate.current_revision(store_engines) == HEAD
     finally:
         for p in procs:
             if p.poll() is None:
@@ -217,7 +220,55 @@ def test_the_migration_command(store_engines: Engine, capsys, monkeypatch) -> No
 
     monkeypatch.setattr(migrate, "_engine", lambda engine: (store_engines, False))
     assert main(["--status"]) == 0
-    assert "head:    0001_baseline" in capsys.readouterr().out
+    assert f"head:    {HEAD}" in capsys.readouterr().out
     assert main(["--to", "nope"]) == 1
     assert main([]) == 0
-    assert "Schema at 0001_baseline" in capsys.readouterr().out
+    assert f"Schema at {HEAD}" in capsys.readouterr().out
+
+
+def _tables(eng: Engine) -> set[str]:
+    with guard.unguarded(), eng.connect() as conn:
+        return set(inspect(conn).get_table_names())
+
+
+def test_the_webhooks_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0002 on a 0.1.0 database with rows: added without touching them; the downgrade drops
+    only the webhook tables, and the upgrade runs again."""
+    from specivo_speech.core.ids import new_id
+
+    try:
+        migrate.downgrade(store_engines, "0001_baseline")
+        assert migrate.current_revision(store_engines) == "0001_baseline"
+        assert not {"webhook_endpoints", "webhook_deliveries"} & _tables(store_engines)
+        tenant_id, event_id = new_id(), new_id()
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(
+                text("INSERT INTO tenants (id, name, created_at) VALUES (:id, 'north', now())"), {"id": tenant_id}
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO outbox_events (id, tenant_id, type, payload, created_at) "
+                    "VALUES (:id, :t, 'job.succeeded', '{}', now())"
+                ),
+                {"id": event_id, "t": tenant_id},
+            )
+        migrate.move_to(HEAD, store_engines)
+        assert {"webhook_endpoints", "webhook_deliveries"} <= _tables(store_engines)
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO webhook_endpoints (id, tenant_id, url, events, secret, created_at) "
+                    "VALUES (:id, :t, 'https://example.com/h', '[\"job.succeeded\"]', 'v1.k.s', now())"
+                ),
+                {"id": new_id(), "t": tenant_id},
+            )
+            pending = conn.execute(text("SELECT count(*) FROM outbox_events WHERE dispatched_at IS NULL")).scalar()
+        assert pending == 1  # an event of 0.1.0 is fanned out after the upgrade
+        migrate.downgrade(store_engines, "0001_baseline")
+        assert not {"webhook_endpoints", "webhook_deliveries"} & _tables(store_engines)
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM outbox_events")).scalar() == 1
+        migrate.move_to(HEAD, store_engines)
+        assert migrate.current_revision(store_engines) == HEAD
+    finally:
+        reset_schema(store_engines)

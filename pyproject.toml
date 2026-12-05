@@ -20,6 +20,7 @@ dependencies = [
     "pydantic-settings==2.7.1",
     "zstandard==0.25.0",        # transcripts are stored as zstd-compressed JSON
     "pyyaml==6.0.3",            # the model catalogue and ROUTING_RULES
+    "cryptography==51.0.1",     # AES-GCM for secrets at rest (webhook signing secrets, SPEECH_SECRET_KEY)
 ]
 
 [project.urls]
@@ -381,6 +382,25 @@ forbidden_modules = [
     "specivo_speech.realtime",
     "specivo_speech.workers",
     "specivo_speech.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "webhooks (outbound calls) import no engine, worker, media tool, queue or API route"
+type = "forbidden"
+source_modules = ["specivo_speech.webhooks"]
+forbidden_modules = [
+    "specivo_speech.api.main",
+    "specivo_speech.api.v1.routers",
+    "specivo_speech.api.v1.services",
+    "specivo_speech.blob",
+    "specivo_speech.queue",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.pipeline",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+    "fastapi",
 ]
 
 [[tool.importlinter.contracts]]

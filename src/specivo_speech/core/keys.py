@@ -10,6 +10,7 @@ Scopes of a tenant's key (``--scopes``):
 ``recognize``  POST /api/v1/recognize only
 ``read``       GET on files, transcripts, events and models
 ``batch``      everything ``read`` allows, plus uploads and changes
+``webhooks``   the tenant's webhook endpoints and deliveries (added in 0.2.0)
 ``admin``      everything of its own tenant
 
 ``operator`` is the deployment's scope, not a tenant's: GET /v1/admin/status (the release,
@@ -24,7 +25,7 @@ import hashlib
 import secrets
 from collections.abc import Iterable
 
-SCOPES: tuple[str, ...] = ("recognize", "batch", "read", "admin")
+SCOPES: tuple[str, ...] = ("recognize", "batch", "read", "webhooks", "admin")
 OPERATOR = "operator"
 
 # A granted scope also grants the scopes listed here.
@@ -34,6 +35,7 @@ _IMPLIES: dict[str, frozenset[str]] = {
     "batch": frozenset({"batch", "read"}),
     "read": frozenset({"read"}),
     "recognize": frozenset({"recognize"}),
+    "webhooks": frozenset({"webhooks"}),
 }
 
 KEY_PREFIX = "ssk_"

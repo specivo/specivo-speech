@@ -75,7 +75,8 @@ row in PostgreSQL:
 | `transcripts` | One row per transcript; the document itself is a zstd-compressed blob |
 | `workers` | Live workers, their pools, state and models |
 | `idempotency_keys` | Responses of creates, replayed for 24 hours |
-| `outbox_events` | `job.succeeded` and `job.failed`, written in the transaction that ends the job. Nothing delivers them yet: webhooks are not part of this release |
+| `outbox_events` | `job.succeeded`, `job.failed` and `job.cancelled`, written in the transaction that ends the job; the daemons' webhook dispatcher fans each one out (added in 0.2.0) |
+| `webhook_endpoints`, `webhook_deliveries` | Added in 0.2.0. Each tenant's receivers (URL, events, sealed secret, health) and one row per event and endpoint: status, attempts, next attempt, lease, last answer. See [The queue](queue.md#webhook-delivery) |
 | `tenants`, `api_keys` | Who may call, with which scopes |
 
 ## Rules that hold everywhere

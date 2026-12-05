@@ -120,6 +120,10 @@ OTHER_API_KEY = keys.KEY_PREFIX + "south-admin-key-for-the-api-tests-0002"
 OPERATOR_API_KEY = keys.KEY_PREFIX + "operator-key-for-the-api-tests-000003"
 
 
+# The key that seals secrets in the tests (SPEECH_SECRET_KEY).
+TEST_SECRET_KEY = "test-secret-key-for-sealing-webhook-secrets-0001"
+
+
 def database_settings() -> DatabaseSettings:
     return DatabaseSettings(
         ENVIRONMENT="development",
@@ -142,6 +146,7 @@ def get_test_settings(data_dir: Path | None = None) -> Settings:
         POSTGRES_PASSWORD="devpassword",
         POSTGRES_DB="transcribe",
         BLOB_LOCAL_DIR=str(base / "blobs"),
+        SPEECH_SECRET_KEY=TEST_SECRET_KEY,
     )
 
 

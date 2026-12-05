@@ -69,7 +69,9 @@ require_read = require("read")
 require_batch = require("batch")
 require_operator = require("operator")
 require_recognize = require("recognize")
+require_webhooks = require("webhooks")
 
 Reader = Annotated[Principal, Depends(require_read)]
 Writer = Annotated[Principal, Depends(require_batch)]
 Operator = Annotated[Principal, Depends(require_operator)]
+WebhookAdmin = Annotated[Principal, Depends(require_webhooks)]

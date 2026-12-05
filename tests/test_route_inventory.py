@@ -38,6 +38,17 @@ API_ROUTES = API_OPEN | {
     ("GET", "/v1/capabilities"),
     ("GET", "/v1/models"),
     ("GET", "/v1/admin/status"),
+    # Added in 0.2.0.
+    ("POST", "/v1/webhook-endpoints"),
+    ("GET", "/v1/webhook-endpoints"),
+    ("GET", "/v1/webhook-endpoints/{endpoint_id}"),
+    ("PATCH", "/v1/webhook-endpoints/{endpoint_id}"),
+    ("DELETE", "/v1/webhook-endpoints/{endpoint_id}"),
+    ("POST", "/v1/webhook-endpoints/{endpoint_id}/rotate-secret"),
+    ("POST", "/v1/webhook-endpoints/{endpoint_id}/test"),
+    ("GET", "/v1/webhook-deliveries"),
+    ("GET", "/v1/webhook-deliveries/{delivery_id}"),
+    ("POST", "/v1/webhook-deliveries/{delivery_id}/redeliver"),
 }
 
 REALTIME_OPEN = {

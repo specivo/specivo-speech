@@ -22,17 +22,30 @@ from specivo_speech.api.v1.errors import (
     FieldError,
     invalid_params,
 )
-from specivo_speech.api.v1.security import require_batch, require_operator, require_read, require_recognize
+from specivo_speech.api.v1.security import (
+    require_batch,
+    require_operator,
+    require_read,
+    require_recognize,
+    require_webhooks,
+)
 
-# Scopes as built: a tenant's `read`, `batch` (`batch` implies `read`) and `recognize`
-# (the realtime worker), its `admin` (everything of its own tenant), and the
+# Scopes as built: a tenant's `read`, `batch` (`batch` implies `read`), `recognize`
+# (the realtime worker) and `webhooks`, its `admin` (everything of its own tenant), and the
 # deployment-wide `operator`.
 READ = "read"
 BATCH = "batch"
 RECOGNIZE = "recognize"
 OPERATOR = "operator"
+WEBHOOKS = "webhooks"
 
-_CHECKS = {READ: require_read, BATCH: require_batch, RECOGNIZE: require_recognize, OPERATOR: require_operator}
+_CHECKS = {
+    READ: require_read,
+    BATCH: require_batch,
+    RECOGNIZE: require_recognize,
+    OPERATOR: require_operator,
+    WEBHOOKS: require_webhooks,
+}
 
 IDEMPOTENCY_KEY_MAX = 200
 

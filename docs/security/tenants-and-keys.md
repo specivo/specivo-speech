@@ -23,7 +23,8 @@ tenant's data.
 | `recognize` | `POST /v1/recognize` on the realtime worker | A voice input feature |
 | `read` | Reading files, jobs, transcripts, capabilities and models | A dashboard |
 | `batch` | Uploading, creating, cancelling, retrying and deleting; implies `read` | A backend that submits work |
-| `admin` | Everything of its own tenant: `recognize`, `read` and `batch` | The tenant's administrator |
+| `webhooks` | Registering and changing webhook endpoints, reading their delivery log, redelivering (added in 0.2.0). Implies nothing else | A tenant's integration owner |
+| `admin` | Everything of its own tenant: `recognize`, `read`, `batch` and `webhooks` | The tenant's administrator |
 | `operator` | `GET /v1/admin/status`: every tenant's queue counts and the workers | The deployment's operator |
 
 **`admin` is bound to its tenant.** The only deployment-wide view needs the separate `operator`

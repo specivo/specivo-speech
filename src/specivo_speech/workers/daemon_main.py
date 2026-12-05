@@ -8,8 +8,9 @@ needs them (``WARM_MODELS`` at start) and stay loaded within the memory budget
 (``WORKER_POOLS=media``) is a media worker: it never loads a model, and its row says
 ``kind = media``. Besides the worker loop the
 daemon runs the housekeeping loop that returns jobs with an expired lease to the queue
-and, in a thread of its own, the blob sweep (there is no separate housekeeper process
-yet). Each daemon has its own scratch directory, ``<SCRATCH_DIR>/<worker id>/``.
+and, in threads of their own, the blob sweep and the webhook loop (``webhooks.dispatch``;
+off with ``WEBHOOK_DELIVERY_ENABLED=false``). There is no separate housekeeper process
+yet. Each daemon has its own scratch directory, ``<SCRATCH_DIR>/<worker id>/``.
 
 SIGTERM and SIGINT stop claiming and hand the current job back (see ``workers.daemon``);
 a second one hands it back without waiting for the grace period. A signal during the
@@ -260,6 +261,21 @@ def _blob_sweep(settings: DaemonSettings, blobs: Any) -> Any:
     )
 
 
+def _webhooks(settings: DaemonSettings) -> Any:
+    """The webhook loop (``webhooks.dispatch``), unless WEBHOOK_DELIVERY_ENABLED=false or
+    the daemon has no SPEECH_SECRET_KEY (it could sign nothing: it leaves the deliveries to
+    daemons that can, instead of spending their attempts)."""
+    if not settings.webhook_delivery_enabled:
+        return None
+    from specivo_speech.webhooks.dispatch import DeliveryConfig, Dispatcher
+
+    config = DeliveryConfig.from_settings(settings)
+    if config.box is None:
+        log.warning("Webhook delivery is off in this daemon: SPEECH_SECRET_KEY is not set")
+        return None
+    return Dispatcher(config).start()
+
+
 def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID) -> str:
     """This daemon's scratch directory; the directories of workers that no longer run
     (stopped, unknown, or not seen for two leases; untouched for a lease) are removed first."""
@@ -299,6 +315,7 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
         media_policy=MediaPolicy.from_settings(settings),
     )
     housekeeper = Housekeeper(config).start()
+    webhooks = _webhooks(settings)
     sweep = _blob_sweep(settings, blobs)
     if sweep is not None:
         sweep.start()
@@ -306,6 +323,8 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
         worker.run(shutdown_flag)
     finally:
         housekeeper.stop()
+        if webhooks is not None:
+            webhooks.stop()
         if sweep is not None:
             sweep.stop(_SWEEP_STOP_SECS)  # before the engine goes; a stuck one touches no database after
         worker.waiter.close()

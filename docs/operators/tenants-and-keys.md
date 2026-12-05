@@ -33,7 +33,7 @@ specivo-speech keys revoke ssk_AbCdEfGh --tenant acme
 - The key is printed once; the database keeps only its hash. Store it in the client's secret
   store right away.
 - `--name` is a label, unique within the tenant.
-- `--scopes` is a comma list of `recognize`, `read`, `batch` and `admin`. `batch` implies `read`;
+- `--scopes` is a comma list of `recognize`, `read`, `batch`, `webhooks` (added in 0.2.0: webhook endpoints and their delivery log) and `admin`. `batch` implies `read`;
   `admin` grants everything of the tenant. Give each client the narrowest set.
 - `keys list` shows names, prefixes, scopes and dates, never the keys.
 - `keys revoke` takes the key's prefix (`ssk_` and the next 8 characters); with `--tenant` it

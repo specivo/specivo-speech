@@ -45,6 +45,8 @@ flowchart LR
 | A tampered model runs code in a worker | Pinned revisions and sha256 for every file, install by one command, read-only workers that never download, a models directory and overlay only the operator can change | [Models and the overlay](models.md) |
 | A compromised dependency or base image | Locked dependencies, pinned base images, a Trivy gate on every release, signed SBOMs with build provenance | [Supply chain](supply-chain.md) |
 | Floods of uploads, slow uploads, huge transcripts | Size limits before the body is read, concurrency limits per process and tenant, a minimum upload rate, bounded transcript rendering | [Using the API](../integrators/index.md) |
+| A webhook URL aimed at the deployment's own network (SSRF) | `https` only, every resolved address checked and connected to directly (no second lookup), private and metadata addresses refused, no redirects, bounded time and answer size | [Outbound requests](egress.md) |
+| Forged or replayed webhook calls | Standard Webhooks signatures (HMAC-SHA256 over id, timestamp and body), per-endpoint secrets shown once and stored encrypted | [Webhooks](../integrators/webhooks.md#verify-the-signature) |
 | Content in logs and error messages | Logs carry ids, sizes, codes and timings, never audio, text, file names or client metadata; failed jobs show a fixed message per error code | Below |
 | The service controls its host | No endpoint shuts down or changes the host; containers run without capabilities | Below |
 
@@ -69,7 +71,7 @@ flowchart LR
   examples run every container as a non-root user with no capabilities and
   `no-new-privileges`.
 - **Settings and secrets.** Every setting is read in one module. Secrets (`POSTGRES_PASSWORD`,
-  `HF_TOKEN`, the S3 keys) are never shown by a settings `repr()`. A model hub token is used
+  `HF_TOKEN`, the S3 keys, `SPEECH_SECRET_KEY`) are never shown by a settings `repr()`. A model hub token is used
   only by `models install` and never enters an image.
 
 ## What the operator must provide
@@ -102,13 +104,14 @@ deleted data from storage media.
 
 Not part of the current release: an audit log, per-process database roles and row-level
 security, a seccomp filter for the media tools, rate limits and quotas per tenant (a key that
-carries rate limits is refused with 403 `forbidden`), webhooks and fetch by URL (so the service
-makes no outbound request on a client's behalf), and remote engines (so no audio leaves the
-deployment).
+carries rate limits is refused with 403 `forbidden`), fetch by URL, and remote engines (so no
+audio leaves the deployment). The only outbound requests on a client's behalf are webhooks
+(added in 0.2.0), which carry ids and statuses, never content.
 
 ## What's next
 
 - [Tenants, keys and scopes](tenants-and-keys.md)
 - [The media sandbox](media-sandbox.md)
 - [Models and the overlay](models.md)
+- [Outbound requests](egress.md)
 - [Supply chain](supply-chain.md)

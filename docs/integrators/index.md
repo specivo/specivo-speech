@@ -82,7 +82,7 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" \
 curl -s -H "Authorization: Bearer $SPEECH_KEY" "$SPEECH_URL/v1/jobs/JOB_ID"
 ```
 
-Poll until `status` is `succeeded`, `failed` or `cancelled`. While it runs, `stage` and
+Poll until `status` is `succeeded`, `failed` or `cancelled`, or register a [webhook](webhooks.md) to be told. While it runs, `stage` and
 `progress` say how far it got. See [Following a job](polling.md) for intervals, cancelling and
 retrying.
 
@@ -123,5 +123,6 @@ The complete contract is the [API reference](../api-reference.md), generated fro
 
 - [Authentication](authentication.md)
 - [Following a job](polling.md)
+- [Webhooks](webhooks.md): be told when a job ends
 - [Languages](languages.md): detection, candidate lists, recordings that switch language
 - [Transcript format](transcript-format.md)

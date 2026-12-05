@@ -150,6 +150,47 @@ Every transition adds a row to `job_events`, readable as `GET /v1/jobs/{id}/even
 `cancel_requested`, `cancelled`, `retried`, `succeeded`, `failed`. Events carry ids, codes and
 timings, never content.
 
+## Webhook delivery
+
+Added in 0.2.0. Every daemon with `WEBHOOK_DELIVERY_ENABLED` (the default) runs a webhook
+dispatcher thread next to its housekeeping. It reuses the queue's patterns:
+
+```mermaid
+flowchart LR
+  J["Transaction that ends a job"] -->|"same commit"| O[("outbox_events")]
+  O -->|"fan-out: row lock, SKIP LOCKED"| D[("webhook_deliveries<br/>one per enabled,<br/>subscribed endpoint")]
+  D -->|"claim due rows<br/>lease, per-endpoint cap"| S["send: egress check,<br/>signed POST"]
+  S -->|"2xx"| OK["succeeded"]
+  S -->|"else"| R{"retries left?"}
+  R -->|"yes"| D
+  R -->|"no"| F["failed"]
+```
+
+1. **Outbox.** The transaction that ends a job (`succeeded`, `failed` for good, `cancelled`)
+   writes one `outbox_events` row, so an event exists exactly when the job's end is committed.
+2. **Fan-out.** Every `WEBHOOK_POLL_SECS` the dispatcher takes undispatched events one at a time
+   with `FOR UPDATE SKIP LOCKED`, renders the job as `GET /v1/jobs/{id}` would, inserts one
+   delivery per enabled endpoint of the tenant subscribed to the event type, and marks the
+   event dispatched, all in one transaction. Two daemons never fan the same event out twice
+   (a unique index on tenant, endpoint and event backs this up).
+3. **Claim.** Due deliveries (`next_attempt_at` passed) are claimed like jobs: the rows get a
+   lease token and a lease of `WEBHOOK_TIMEOUT_SECS` plus 30 s, and the endpoint rows are
+   locked while counting what is in flight, so no endpoint gets more than
+   `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` requests at once across all daemons. A daemon that dies
+   mid-request leaves a lease that runs out; the delivery is then claimed again.
+4. **Send.** The URL is checked again ([Outbound requests](../security/egress.md)), the body is
+   signed with the endpoint's secret (two signatures during a rotation), and the request runs
+   in a pool of `WEBHOOK_CONCURRENCY` threads.
+5. **Record**, conditional on the lease token: `succeeded`, or the next attempt after
+   `WEBHOOK_RETRY_SCHEDULE`, or `failed` when the schedule is used up. The endpoint's
+   `failing_since` is set on the first failure after a success and cleared by any success;
+   after `WEBHOOK_DISABLE_AFTER_DAYS` of failures only, the endpoint is turned off.
+6. **Prune.** Once an hour, finished deliveries older than `WEBHOOK_DELIVERIES_KEEP_DAYS` are
+   deleted in batches.
+
+Delivery is at least once: a request that reached the receiver but whose answer was lost (a
+timeout, a daemon killed) is sent again with the same `webhook-id`.
+
 ## What is not built yet
 
 These are not part of the current release: per-tenant limits on running jobs inside the claim

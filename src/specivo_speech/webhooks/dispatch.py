@@ -1,0 +1,274 @@
+"""The housekeeper's webhook loop: outbox to deliveries, deliveries to receivers.
+
+Every ``WEBHOOK_POLL_SECS`` (and as soon as an attempt finishes):
+
+1. **Fan-out.** Undispatched outbox events are found across tenants; each is then taken
+   in a transaction of its tenant (a row lock that skips one another housekeeper holds),
+   one delivery is added per enabled endpoint subscribed to its type, with the body
+   rendered once, and the event is marked dispatched in the same transaction.
+2. **Claim.** Due deliveries of enabled endpoints are claimed with a lease, at most
+   ``WEBHOOK_CONCURRENCY`` in flight in this daemon and
+   ``WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT`` per endpoint over every daemon.
+3. **Attempt.** In a thread pool: sign, POST through ``egress.post`` (checked address,
+   no redirects, ``WEBHOOK_TIMEOUT_SECS``), then record the outcome: a 2xx is
+   ``succeeded``; anything else waits the next delay of ``WEBHOOK_RETRY_SCHEDULE``, and
+   after the last one the delivery is ``failed``. An endpoint with nothing but failures
+   for ``WEBHOOK_DISABLE_AFTER_DAYS`` is turned off (``failing``).
+
+Hourly, deliveries older than ``WEBHOOK_DELIVERIES_KEEP_DAYS`` are deleted. Several
+daemons running this loop at once is safe: the fan-out and the claim lock their rows, and
+every outcome is written only by the holder of the delivery's lease.
+
+Logs carry ids, attempt numbers, status and error codes; never a URL, body or secret.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from specivo_speech.core.release import release_version
+from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.engine import begin
+from specivo_speech.store.repos import jobs, outbox, webhook_deliveries, webhook_endpoints
+from specivo_speech.store.repos.outbox import PendingEvent
+from specivo_speech.store.repos.webhook_deliveries import Claimed, ClaimLimits, NewDelivery, Outcome
+from specivo_speech.webhooks import egress, events, signing
+
+log = logging.getLogger("daemon.webhooks")
+
+# The lease of an attempt: its timeout plus room to record the outcome.
+_LEASE_MARGIN_SECS = 30.0
+_PRUNE_EVERY_SECS = 3600.0
+_FAN_OUT_BATCH = 100
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryConfig:
+    box: SecretBox | None
+    policy: egress.EgressPolicy
+    timeout_secs: float
+    schedule: tuple[float, ...]
+    concurrency: int
+    per_endpoint: int
+    poll_secs: float
+    disable_after_secs: float
+    keep_secs: float
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> DeliveryConfig:
+        current, previous = settings.secret_keys()
+        return cls(
+            box=secret_box(current, previous),
+            policy=egress.EgressPolicy.from_settings(settings),
+            timeout_secs=settings.webhook_timeout_secs,
+            schedule=tuple(settings.webhook_retry_schedule),
+            concurrency=settings.webhook_concurrency,
+            per_endpoint=settings.webhook_max_in_flight_per_endpoint,
+            poll_secs=settings.webhook_poll_secs,
+            disable_after_secs=settings.webhook_disable_after_days * 86400,
+            keep_secs=settings.webhook_deliveries_keep_days * 86400,
+        )
+
+    def limits(self, batch: int) -> ClaimLimits:
+        return ClaimLimits(
+            batch=batch, per_endpoint=self.per_endpoint, lease_secs=self.timeout_secs + _LEASE_MARGIN_SECS
+        )
+
+    def retry_in(self, attempts_before: int) -> float | None:
+        """The wait after failed attempt number ``attempts_before + 1``; None: give up."""
+        return self.schedule[attempts_before] if attempts_before < len(self.schedule) else None
+
+
+# -- 1. fan-out ---------------------------------------------------------------------
+
+
+def _fan_out_one(found: PendingEvent) -> int:
+    tenant = TenantContext(found.tenant_id)
+    made = 0
+    with begin(tenant) as conn:
+        event = outbox.take(conn, tenant, found.id)
+        if event is None:  # dispatched meanwhile, or another housekeeper has it
+            return 0
+        endpoints = webhook_endpoints.subscribed(conn, tenant, event.type) if event.type in events.SUBSCRIBABLE else []
+        if endpoints and event.subject_id is not None:
+            job = jobs.get(conn, tenant, event.subject_id)
+            body = events.job_body(event.type, event.id, event.subject_id, job)
+            for endpoint in endpoints:
+                new = NewDelivery(endpoint.id, event.id, event.type, event.subject_id, body)
+                webhook_deliveries.add(conn, tenant, new)
+                made += 1
+        outbox.mark_dispatched(conn, tenant, event.id)
+    return made
+
+
+def fan_out(batch: int = _FAN_OUT_BATCH) -> int:
+    """One pass over the undispatched events; returns the deliveries made."""
+    with begin() as conn:
+        found = outbox.pending(conn, batch)
+    made = 0
+    for event in found:
+        try:
+            made += _fan_out_one(event)
+        except Exception as exc:
+            log.warning("Could not fan out event %s: %s", event.id, type(exc).__name__)
+    return made
+
+
+# -- 2. and 3. claim and attempt ------------------------------------------------------
+
+
+def claim(config: DeliveryConfig, batch: int) -> list[Claimed]:
+    with begin() as conn:
+        return webhook_deliveries.claim_due(conn, config.limits(batch))
+
+
+def _secrets(claimed: Claimed, box: SecretBox | None) -> list[bytes]:
+    if box is None:
+        raise SecretUnavailable("SPEECH_SECRET_KEY is not set")
+    keys = [signing.unseal(box, claimed.secret, claimed.tenant_id, claimed.endpoint_id)]
+    if claimed.previous_secret is not None:
+        keys.append(signing.unseal(box, claimed.previous_secret, claimed.tenant_id, claimed.endpoint_id))
+    return keys
+
+
+def _send(claimed: Claimed, config: DeliveryConfig) -> tuple[int | None, str | None, str | None]:
+    """(status code, error code, answer excerpt) of one attempt."""
+    try:
+        keys = _secrets(claimed, config.box)
+    except SecretUnavailable:
+        return None, "secret_unavailable", None
+    body = claimed.body.encode()
+    headers = signing.headers(keys, str(claimed.event_id), int(time.time()), body)
+    headers |= {"Content-Type": "application/json", "User-Agent": f"specivo-speech-webhooks/{release_version()}"}
+    try:
+        answer = egress.post(claimed.url, body, headers, policy=config.policy, timeout=config.timeout_secs)
+    except (egress.EgressRefused, egress.SendFailed) as exc:
+        return None, exc.code, None
+    ok = 200 <= answer.status < 300
+    return answer.status, None if ok else "http_status", answer.excerpt or None
+
+
+def attempt(claimed: Claimed, config: DeliveryConfig) -> Outcome:
+    status, error, excerpt = _send(claimed, config)
+    ok = error is None
+    return Outcome(ok, status, error, excerpt, retry_in=None if ok else config.retry_in(claimed.attempts))
+
+
+def record(claimed: Claimed, outcome: Outcome, config: DeliveryConfig) -> bool:
+    """Write the attempt's outcome; False when the lease was lost meanwhile."""
+    tenant = TenantContext(claimed.tenant_id)
+    with begin(tenant) as conn:
+        if not webhook_deliveries.finish(conn, tenant, claimed.id, lease_token=claimed.lease_token, outcome=outcome):
+            return False
+        health = webhook_endpoints.record_health(
+            conn, tenant, claimed.endpoint_id, ok=outcome.ok, disable_after_secs=config.disable_after_secs
+        )
+    number = claimed.attempts + 1
+    if outcome.ok:
+        log.info("Webhook delivery %s succeeded (attempt %d, status %s)", claimed.id, number, outcome.status_code)
+    elif outcome.retry_in is None:
+        log.warning("Webhook delivery %s failed for good after %d attempts (%s)", claimed.id, number, outcome.error)
+    else:
+        log.info(
+            "Webhook delivery %s attempt %d failed (%s, status %s); next in %.0fs",
+            claimed.id,
+            number,
+            outcome.error,
+            outcome.status_code,
+            outcome.retry_in,
+        )
+    if health.disabled:
+        days = config.disable_after_secs / 86400
+        log.warning("Webhook endpoint %s turned off: only failures for %.1f days", claimed.endpoint_id, days)
+    return True
+
+
+def deliver(claimed: Claimed, config: DeliveryConfig) -> Outcome:
+    outcome = attempt(claimed, config)
+    record(claimed, outcome, config)
+    return outcome
+
+
+def _deliver_logged(claimed: Claimed, config: DeliveryConfig) -> Outcome | None:
+    try:
+        return deliver(claimed, config)
+    except Exception as exc:  # the lease runs out and the attempt is made again
+        log.warning("Webhook delivery %s could not be recorded: %s", claimed.id, type(exc).__name__)
+        return None
+
+
+def deliver_due(config: DeliveryConfig, batch: int = 50) -> list[Outcome]:
+    """Claim due deliveries and run them one after the other (tests, one-off runs)."""
+    return [deliver(c, config) for c in claim(config, batch)]
+
+
+def prune(keep_secs: float, batch: int = 1000, max_batches: int = 20) -> int:
+    older_than = datetime.now(UTC) - timedelta(seconds=keep_secs)
+    removed = 0
+    for _ in range(max_batches):
+        with begin() as conn:
+            gone = webhook_deliveries.prune(conn, older_than, batch)
+        removed += gone
+        if gone < batch:
+            break
+    if removed:
+        log.info("Removed %d webhook deliveries older than %.0f days", removed, keep_secs / 86400)
+    return removed
+
+
+# -- the loop -----------------------------------------------------------------------
+
+
+class Dispatcher:
+    """Run fan-out, claims and attempts in background threads until stopped."""
+
+    def __init__(self, config: DeliveryConfig) -> None:
+        self.config = config
+        self._stop = threading.Event()
+        self._pool = ThreadPoolExecutor(max_workers=config.concurrency, thread_name_prefix="webhook")
+        self._in_flight: set[Future[Outcome | None]] = set()
+        self._thread = threading.Thread(target=self._run, name="webhooks", daemon=True)
+        self._next_prune = 0.0
+        self.passes = 0
+
+    def start(self) -> Dispatcher:
+        self._thread.start()
+        return self
+
+    def stop(self, timeout: float = 30.0) -> None:
+        """Stop claiming; attempts in flight finish (each is bounded by its timeout). One
+        cut off here keeps its lease and is attempted again when the lease runs out."""
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout)
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
+    def run_once(self) -> None:
+        fan_out()
+        self._in_flight = {f for f in self._in_flight if not f.done()}
+        free = self.config.concurrency - len(self._in_flight)
+        if free > 0:
+            for claimed in claim(self.config, free):
+                self._in_flight.add(self._pool.submit(_deliver_logged, claimed, self.config))
+        if time.monotonic() >= self._next_prune:
+            prune(self.config.keep_secs)
+            self._next_prune = time.monotonic() + _PRUNE_EVERY_SECS
+        self.passes += 1
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.run_once()
+            except Exception as exc:
+                log.warning("Webhook housekeeping failed: %s", type(exc).__name__)
+            if self._in_flight:
+                wait(self._in_flight, timeout=self.config.poll_secs, return_when=FIRST_COMPLETED)
+            else:
+                self._stop.wait(self.config.poll_secs)
