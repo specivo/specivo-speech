@@ -169,6 +169,31 @@ def move_to_pool(tenant: Any, job_id: uuid.UUID, pool: str) -> None:
         conn.execute(update(jobs_table).where(jobs_table.c.id == job_id).values(pool=pool))
 
 
+def set_run_after(job_id: uuid.UUID, secs_ago: float) -> None:
+    """Make a job claimable since ``secs_ago`` seconds (negative: not before that long
+    from now), read from the database's clock, the one the claim compares against. The
+    app's clock may differ from it (a database in a VM, in another container or on
+    another host), so a test never builds a ``run_after`` or a lease from ``datetime.now``."""
+    from sqlalchemy import update
+
+    from specivo_speech.store import guard
+    from specivo_speech.store.tables import jobs as jobs_table
+    from specivo_speech.store.types import utc_after
+
+    with guard.unguarded(), begin() as conn:
+        conn.execute(update(jobs_table).where(jobs_table.c.id == job_id).values(run_after=utc_after(-secs_ago)))
+
+
+def db_now() -> datetime:
+    """The database's current time."""
+    from sqlalchemy import select
+
+    from specivo_speech.store.types import utcnow
+
+    with begin() as conn:
+        return conn.execute(select(utcnow())).scalar_one()
+
+
 def make_due(tenant: Any, job_id: uuid.UUID) -> None:
     """A queued job waiting for its backoff may be claimed now."""
     from sqlalchemy import update

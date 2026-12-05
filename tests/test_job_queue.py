@@ -24,6 +24,7 @@ from specivo_speech.store.repos import jobs, tenants
 from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.store.tables import outbox_events
 from specivo_speech.store.tables import tenants as tenants_table
+from specivo_speech.store.types import utc_after
 from tests import helpers
 from tests.conftest import Tenant
 
@@ -48,11 +49,7 @@ def _get(tenant: Tenant, job_id: uuid.UUID):
 
 def _expire_leases() -> None:
     with guard.unguarded(), begin() as conn:
-        conn.execute(
-            update(jobs_table)
-            .where(jobs_table.c.status == "running")
-            .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1))
-        )
+        conn.execute(update(jobs_table).where(jobs_table.c.status == "running").values(lease_expires_at=utc_after(-1)))
 
 
 def _claim_or_none(worker: uuid.UUID = helpers.WORKER, pools: tuple[str, ...] = ("inference",)):
@@ -72,17 +69,8 @@ def _outbox_types() -> list[str]:
 class TestClaim:
     def test_a_retry_whose_backoff_ended_goes_before_newer_jobs(self, north: Tenant) -> None:
         retried, newer = _job(north), _job(north)
-        with guard.unguarded(), begin() as conn:
-            conn.execute(
-                update(jobs_table)
-                .where(jobs_table.c.id == retried)
-                .values(run_after=datetime.now(UTC) - timedelta(seconds=1))
-            )
-            conn.execute(
-                update(jobs_table)
-                .where(jobs_table.c.id == newer)
-                .values(run_after=datetime.now(UTC) - timedelta(seconds=30))
-            )
+        helpers.set_run_after(retried, 1)
+        helpers.set_run_after(newer, 30)
         # same priority: the job claimable for longer comes first, whatever its id
         assert [helpers.claim().id for _ in range(2)] == [newer, retried]
 
@@ -94,12 +82,7 @@ class TestClaim:
     def test_other_pools_and_future_jobs_wait(self, north: Tenant) -> None:
         _job(north, pool="media")
         later = _job(north)
-        with guard.unguarded(), begin() as conn:
-            conn.execute(
-                update(jobs_table)
-                .where(jobs_table.c.id == later)
-                .values(run_after=datetime.now(UTC) + timedelta(hours=1))
-            )
+        helpers.set_run_after(later, -3600)
         assert _claim_or_none() is None
 
     def test_a_suspended_tenants_jobs_wait_and_resume_on_activate(self, north: Tenant, south: Tenant) -> None:
@@ -121,7 +104,7 @@ class TestClaim:
         assert (job.status, job.claimed_by) == ("running", helpers.WORKER)
         assert job.lease_expires_at is not None and job.started_at is not None
         assert job.pool == "inference"
-        assert timedelta(seconds=290) < job.lease_expires_at - datetime.now(UTC) < timedelta(seconds=310)
+        assert timedelta(seconds=290) < job.lease_expires_at - helpers.db_now() < timedelta(seconds=310)
 
     def test_concurrent_workers_never_take_the_same_job(self, north: Tenant) -> None:
         for _ in range(20):
@@ -182,12 +165,7 @@ def _planned(
             ),
         ).id
     if ago:
-        with guard.unguarded(), begin() as conn:
-            conn.execute(
-                update(jobs_table)
-                .where(jobs_table.c.id == job_id)
-                .values(run_after=datetime.now(UTC) - timedelta(seconds=ago))
-            )
+        helpers.set_run_after(job_id, ago)
     return job_id
 
 
@@ -239,12 +217,7 @@ class TestAffinity:
         taken: list[uuid.UUID] = []
         for step in range(12):
             age = (step + 1) * 15  # the starving job has waited this long when the step claims
-            with guard.unguarded(), begin() as conn:
-                conn.execute(
-                    update(jobs_table)
-                    .where(jobs_table.c.id == starving)
-                    .values(run_after=datetime.now(UTC) - timedelta(seconds=age))
-                )
+            helpers.set_run_after(starving, age)
             _planned(north, "gigaam-v4-ctc", ago=1)
             job = _claim_holding("gigaam-v4-ctc", max_skip=120)
             assert job is not None
@@ -270,7 +243,7 @@ class TestAffinity:
         with begin() as conn:
             assert jobs.hand_over(conn, north.context, job.id, worker_id=helpers.WORKER, pool="inference")
         handed = _get(north, converted)
-        assert handed.run_after > datetime.now(UTC) - timedelta(seconds=5)
+        assert handed.run_after > helpers.db_now() - timedelta(seconds=5)
         held = _planned(north, "gigaam-v4-ctc")
         assert _claim_holding("gigaam-v4-ctc", max_skip=120) == held
         assert _claim_holding("gigaam-v4-ctc", max_skip=120) == converted
@@ -288,11 +261,7 @@ class TestAffinity:
             chosen = real(conn, pool, affinity)
             assert chosen == affine
             with guard.unguarded():
-                conn.execute(
-                    update(jobs_table)
-                    .where(jobs_table.c.id == affine)
-                    .values(run_after=datetime.now(UTC) + timedelta(hours=1))
-                )
+                conn.execute(update(jobs_table).where(jobs_table.c.id == affine).values(run_after=utc_after(3600)))
             return chosen
 
         monkeypatch.setattr(jobs, "_affine_choice", taken_meanwhile)
@@ -306,7 +275,7 @@ class TestLease:
         with begin() as conn:
             assert jobs.extend_lease(conn, north.context, job.id, worker_id=helpers.WORKER, lease_secs=600)
             assert not jobs.extend_lease(conn, north.context, job.id, worker_id=OTHER_WORKER, lease_secs=600)
-        assert _get(north, job.id).lease_expires_at - datetime.now(UTC) > timedelta(seconds=590)
+        assert _get(north, job.id).lease_expires_at - helpers.db_now() > timedelta(seconds=590)
 
     def test_an_expired_lease_returns_the_job_without_spending_an_attempt(self, north: Tenant) -> None:
         _job(north)
@@ -421,7 +390,7 @@ class TestFailure:
             outcome = jobs.record_failure(conn, tenant, job_id, worker_id=helpers.WORKER, failure=failure)
         assert outcome == jobs.FailureOutcome("queued", 1, 60)
         job = _get(north, job_id)
-        assert job.status == "queued" and job.run_after > datetime.now(UTC) + timedelta(seconds=55)
+        assert job.status == "queued" and job.run_after > helpers.db_now() + timedelta(seconds=55)
         assert _claim_or_none() is None
 
     def test_the_backoff_doubles_with_jitter_under_the_cap(self) -> None:
@@ -436,7 +405,7 @@ class TestFailure:
         job_id = _job(north)
         job = helpers.claim()
         config = QueueConfig(backoff_secs=100, backoff_jitter=0.2)
-        started = datetime.now(UTC)
+        started = helpers.db_now()
         outcome = failures.record_failure(job, RuntimeError("transient"), helpers.WORKER, config)
         assert outcome is not None and outcome.status == "queued" and outcome.delay_secs is not None
         assert 80 <= outcome.delay_secs <= 100
@@ -688,7 +657,7 @@ class TestSweep:
             conn.execute(
                 update(workers_table)
                 .where(workers_table.c.id == old)
-                .values(state="stopped", heartbeat_at=datetime.now(UTC) - timedelta(days=8))
+                .values(state="stopped", heartbeat_at=utc_after(-8 * 86400))
             )
         assert recovery.prune_worker_rows(7 * 86400) == 1
         with guard.unguarded(), begin() as conn:
