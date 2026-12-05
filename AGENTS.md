@@ -51,7 +51,8 @@ Rules:
   (`RequestModel`); responses are open (`ResponseModel`), and enumerations that grow are
   strings with `x-known-values` (the enum policy in the document's description). Every
   error is the one `ErrorBody`, raised as `ApiError`. Creates take an `Idempotency-Key`
-  (`api/v1/idempotency.py`). Only fields, endpoints and values are added inside `/v1`.
+  (`api/v1/idempotency.py`). Only fields, endpoints and values are added inside `/v1`;
+  `make openapi-compat` (also the last step of `make lint`) checks that against the last release tag.
 - **Command:** each `specivo-speech` subcommand has its own argparse parser; `--help`
   must not start a process or connect to the database.
 - **Store:** SQLAlchemy Core, no ORM. `store/tables.py` is the schema; only the
@@ -231,7 +232,8 @@ PostgreSQL 19 (`SPECIVO_SPEECH_PG_IMAGE` overrides the image of the test and dev
 
 ```
 make install                  # .venv with server, s3, daemon-cpu and dev extras
-make lint                     # ruff check, ruff format --check, ty check, lint-imports, OpenAPI and transcript schema current
+make lint                     # ruff check, ruff format --check, ty check, lint-imports, OpenAPI and transcript schema current, openapi-compat
+make openapi-compat           # /v1 only grew since the last release tag (oasdiff; skips without it)
 make format                   # ruff --fix and ruff format
 make test-db-up               # test PostgreSQL :5455 and S3 server :9455 (tmpfs, project specivo-speech-test)
 make test                     # the whole suite (starts the S3 server); ARGS="tests/test_x.py" for a part

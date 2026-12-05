@@ -1,0 +1,7 @@
+# The oasdiff release used by the /v1 compatibility check (scripts/openapi_compat.sh).
+# Read by that script (`make openapi-compat`) and the ci.yml job openapi-compat: change it here only.
+# OASDIFF_SHA256 is the SHA-256 of oasdiff_<version>_linux_amd64.tar.gz, copied from the
+# release's checksums.txt. It is pinned here, not read from the same release, so a
+# replaced release cannot pass. Update both lines together.
+OASDIFF_VERSION=1.41.0
+OASDIFF_SHA256=96365453163118e6503eb71742643d9ee67f91aedbaadd1a1ce9c6213e3b71c7
