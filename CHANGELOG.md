@@ -5,6 +5,91 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the projec
 [Semantic Versioning](https://semver.org/). The HTTP API (`/v1`) and the transcript
 format are versioned on their own; breaking changes to either are called out here.
 
+## [0.3.0] - 2026-12-05
+
+Contracts: `/v1` only gained fields, endpoints, headers and values; nothing in `/v1` was removed
+or renamed, and the transcript format is unchanged. The deprecated 0.1.0 realtime routes under
+`/api/v1/recognize` are removed. Five new migrations (`0005`–`0009`), and each process should
+now connect as a database role of its own; see [Upgrading to 0.3.0](docs/upgrading.md).
+
+### Added
+
+- Added tenant and key quotas, request rate limits with the IETF `RateLimit` headers, and admission control at submit and retry (429 `rate_limited`, `queue_full` and `quota_exceeded`, 413 `too_large` with `details.quota`).
+- Added `GET /v1/usage` and `GET /v1/quotas`, and the `tenants quotas`, `tenants usage` and `keys limit` commands.
+- Added priority ageing (`PRIORITY_AGING_MINUTES`) and a per-tenant running limit (`TENANT_MAX_RUNNING_JOBS`) to the job queue.
+- Added a throttle on failed key lookups per client address (`AUTH_FAILURES_PER_MINUTE`, `AUTH_FAILURE_BURST`).
+- Added Prometheus metrics, health and readiness probes for every process on `METRICS_PORT`, and `GET /metrics` on the service ports for operator keys.
+- Added JSON logs with request and job ids (`LOG_FORMAT`), and optional OpenTelemetry tracing across the API and workers (the `otel` extra, `OTEL_ENABLED`).
+- Added an example Prometheus configuration, alert rules and Grafana dashboard in `deploy/observability/`.
+- Added `queued_audio_secs` and `oldest_wait_secs` per pool to `GET /v1/admin/status`, and `wait_ms` to the `claimed` job event.
+- Added an audit log of operator and security actions: `GET /v1/admin/audit-log`, `specivo-speech audit list` and `audit retention`.
+- Added a database role per process: `specivo-speech roles list|sql|grant`, `DB_ROLE_PREFIX` and `SPEECH_DB_PASSWORD_*`.
+- Added the `specivo-speech doctor` command, which checks a deployment's hardening.
+- Added per-job webhook endpoints (`webhook_endpoint_id`) and a tenant default endpoint (`default`).
+- Added the `job.deleted`, `file.deleted` and `file.expiring` webhook events.
+- Added immediate revocation of a rotated webhook secret (`revoke_previous`, `POST /v1/webhook-endpoints/{id}/revoke-previous-secret`).
+- Added a send limit on webhook test and redeliver (`WEBHOOK_SENDS_PER_MINUTE`).
+- Added per-tenant webhook egress allowances (`tenants set --egress-allow`, `EGRESS_TENANT_DEFAULT`).
+- Added tenant turns in the media pool (`CLAIM_TENANT_TURNS`).
+- Added conversion preset availability to `GET /v1/capabilities` (`conversion_presets`), and `preset_unavailable` instead of `unsupported_input` when ffmpeg lacks an encoder.
+- Added `GET /v1/edits/{id}/time-map`, which composes the time maps of a chain of conversions and edits.
+- Added edit operations by transcript segment (`transcript_id` with `segment_ids`).
+- Added `result.transcript_expires_at` on transcription jobs and in `job.succeeded`.
+- Added `measured_as` to the catalogue's device figures and `GET /v1/capabilities`, for figures copied from another model of the same class.
+- Added `GET /v1/recognize/status` on the realtime worker and the `REALTIME_SHARED_GATE` option.
+- Added settings for the API and realtime database pools (`API_DB_POOL_*`, `REALTIME_DB_POOL_*`).
+- Added `SPEECH_DATA_DIR` for one host folder of stored data.
+- Added a remote GPU pool compose file (`deploy/gpu-vm/compose.pool.yml`) with example host units, and `IDLE_EXIT_AFTER_SECS`.
+- Added probe-port health checks to the daemons, media worker and housekeeper in every profile.
+- Added operator pages for the data directory, the GPU machine, a hardening checklist and the doctor command.
+- Added NOTICE, THIRD-PARTY-NOTICES.md, SECURITY.md, CONTRIBUTING.md and a code of conduct; the images now carry the licence and notice files.
+- Added a licence check of all locked dependencies to `make lint` and CI (`make licence-check`, `make third-party-notices`).
+- Added a DCO sign-off check on pull requests.
+- Added `make openapi-compat` (also run by `make lint`), the CI `/v1` compatibility check run locally.
+- Added `make supply-chain` (lock hashes, action pins and image digests, part of `make lint`) and `make sandbox-test`.
+
+### Changed
+
+- Keys that carry `rate_limits` are now limited instead of refused with 403 `forbidden`.
+- New defaults: at most 1000 queued jobs per tenant (`TENANT_MAX_QUEUED_JOBS`), failed-key throttling on, and priority ageing on (30 minutes).
+- The realtime worker shares each model's waiting room fairly between tenants and hands the model to tenants in turn.
+- Conversions fill timestamp gaps with silence and count usage from decoded samples.
+- Models whose weights' licence is unknown are marked `experimental`; the Galician aligner is recorded as Apache-2.0.
+- Catalogue figures copied from another model now show `measured: false` with `measured_as`.
+- GigaAM's CPU decode memory is 950 MB and scales with a `GIGAAM_BATCH_SIZE` above 4, which now must be 1 to 256.
+- The `cpu-server` example sets the realtime budget to 2400 MB and gives `SPEECH_SECRET_KEY` only to the API and the housekeeper.
+- The compose examples run each service as its own database role with `MIGRATE_ON_START=false`; a one-off `migrate` service runs the migrations and the role grants.
+- `DELETE /v1/jobs/{id}` always returns a `Deletion-Receipt`.
+- Webhook deliveries carry `file_id` for `file.*` events, and `GET /v1/webhook-deliveries` filters by it.
+- A failed job is logged with the exception types of its stack, never their messages.
+- The model memory budget reads the limit of the whole cgroup hierarchy, so a systemd `MemoryMax=` is found.
+- The `cpu` image sets `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072`.
+
+### Removed
+
+- Removed the deprecated 0.1.0 realtime routes `POST /api/v1/recognize`, `GET /api/v1/recognize/health` and `GET /api/v1/recognize/status`; use `POST /v1/recognize`, `GET /readyz` and `GET /v1/recognize/status`.
+
+### Fixed
+
+- Fixed the media worker not starting from the `api` image, which had no numpy.
+- Fixed expiry, key last-use and purge checks to use the database's clock, so clock skew between service hosts and the database no longer shifts them.
+- Fixed the daemons checking webhook, egress, blob sweep and job routing settings they do not use; an invalid value there no longer stops them.
+- Fixed GigaAM capping the whole process to 2 torch threads.
+- Fixed `doctor`'s ffmpeg version check, which the media runner refused.
+- Fixed concurrent creates passing `WEBHOOK_MAX_ENDPOINTS_PER_TENANT`.
+- Fixed the language shown for the Norwegian Bokmål aligner in MODELS.md.
+
+### Security
+
+- Media tools run under a seccomp filter as well as Landlock: no sockets, no new processes, signals only to themselves; `MEDIA_SANDBOX=required` refuses to start without it.
+- Audit rows are append-only for every service role and expire only through the housekeeper's `audit_log_expire` (365 days by default).
+- Logs, metrics and spans never carry transcript text, file names, client references, metadata or audio; tests check this through every process.
+- `GET /metrics` on the service ports needs an operator key; the probe port is off by default and listens on 127.0.0.1.
+
+### Internal
+
+- New migrations `0005_quotas`, `0006_job_trace`, `0007_audit_log`, `0008_webhook_routing` and `0009_worker_encoders`.
+
 ## [0.2.0] - 2026-12-05
 
 Contracts: `/v1` and transcript format version 1 only gained fields, endpoints and values; nothing
@@ -19,7 +104,7 @@ under `/api/v1/recognize` are deprecated and are removed in 0.3.0. Three new mig
 - Added conversion jobs (`POST /v1/conversions`) with the `playback`, `playback-aac`, `recognition` and `archive` presets and verified outputs.
 - Added edit jobs (`POST /v1/edits`) that silence, beep or cut time ranges, verify the output and can delete the source.
 - Added the time map format `speech-time-map` version 1 for conversions and edits, with a JSON Schema (`schemas/speech-time-map-1.json`).
-- Added retention: `expires_at` on files, transcripts and jobs, `RETENTION_*` defaults and caps, per-tenant periods, `ttl_seconds` on uploads and `retention.transcript_days` on transcriptions.
+- Added retention: `expires_at` on files and jobs (a transcript's period shows as `request.expiry.transcript_days`; 0.3.0 adds `result.transcript_expires_at`), `RETENTION_*` defaults and caps, per-tenant periods, `ttl_seconds` on uploads and `retention.transcript_days` on transcriptions.
 - Added `DELETE /v1/transcripts/{id}`, and `410 transcript_expired` / `transcript_deleted` for transcripts that are gone.
 - Added deletion receipts for every deletion: `GET /v1/deletion-receipts/{id}` and a `Deletion-Receipt` header on deletes.
 - Added the `specivo-speech housekeeper` process: retention sweeps, the blob sweep and webhook delivery.

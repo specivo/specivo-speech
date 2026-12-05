@@ -41,7 +41,7 @@ it works inside as much as how to call it.
 
 ## Status
 
-0.2.0 is the current release. Since 0.1.0, the first release, the `/v1` API and the transcript format only grow:
+0.3.0 is the current release. Since 0.1.0, the first release, the `/v1` API and the transcript format only grow:
 fields, endpoints and values are added, never removed or renamed, and the database schema
 changes only through new migrations ([Upgrading](upgrading.md)). Deployment, configuration and
 the compose examples may still change between releases. No container images are published: you
