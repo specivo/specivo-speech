@@ -72,8 +72,32 @@ def _run(engine: Engine | None, fn, *args: str) -> None:
 
 
 def run_migrations(engine: Engine | None = None, revision: str = "head") -> None:
-    """Upgrade to ``revision`` (default: the newest)."""
+    """Upgrade to ``revision`` (default: the newest); at the newest, grant the process
+    roles that exist their rights again (``refresh_grants``)."""
     _run(engine, command.upgrade, revision)
+    if revision == "head":
+        refresh_grants(engine)
+
+
+def refresh_grants(engine: Engine | None = None) -> list[str]:
+    """Grant every process role that exists (``store.roles``, ``DB_ROLE_PREFIX``) exactly
+    its rights, so a table a migration added is covered; the roles granted. PostgreSQL
+    only; nothing when no role exists."""
+    from specivo_speech.core.settings_security import RoleSettings
+    from specivo_speech.store import roles
+
+    eng, own = _engine(engine)
+    try:
+        if eng.dialect.name != "postgresql":
+            return []
+        with eng.begin() as conn:
+            report = roles.apply(conn, RoleSettings().db_role_prefix)
+        if report.granted:
+            log.info("Granted the process roles their rights: %s", ", ".join(report.granted))
+        return report.granted
+    finally:
+        if own:
+            eng.dispose()
 
 
 def downgrade(engine: Engine | None = None, revision: str = "base") -> None:

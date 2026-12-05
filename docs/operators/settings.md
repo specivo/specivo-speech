@@ -26,7 +26,9 @@ Read by every process and command except `models`.
 | `POSTGRES_USER` | `transcribe` | Database role |
 | `POSTGRES_PASSWORD` | empty | Required. Any character works. Unset, empty or `devpassword` stops the process unless `ENVIRONMENT=development` |
 | `ENVIRONMENT` | `production` | `development` accepts the development password. Use it only for the local stack and tests |
-| `MIGRATE_ON_START` | `true` | Migrate the schema at start, under an advisory lock. With `false` a process refuses to start unless the schema is current. See [Database and migrations](index.md#database-and-migrations) |
+| `MIGRATE_ON_START` | `true` | Migrate the schema at start, under an advisory lock. With `false` a process refuses to start unless the schema is current. See [Database and migrations](index.md#database-and-migrations). A process that connects as its own role (below) needs `false` |
+| `DB_ROLE_PREFIX` (added in 0.3.0) | `speech_` | Names of the process roles (`speech_api`, `speech_worker`, `speech_media`, `speech_realtime`, `speech_housekeeper`). Lower-case letters, digits and `_`. See [Database roles](../security/database-roles.md) |
+| `SPEECH_DB_PASSWORD_<ROLE>`, `SPEECH_DB_PASSWORD_<ROLE>_FILE` (added in 0.3.0) | unset | Read only by `specivo-speech roles grant`: the password it gives role `<ROLE>` (`API`, `WORKER`, `MEDIA`, `REALTIME`, `HOUSEKEEPER`) when it creates it, or with `--rotate` |
 
 ## API
 

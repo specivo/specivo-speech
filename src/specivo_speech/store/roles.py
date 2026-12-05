@@ -1,0 +1,426 @@
+"""Database roles per process: each process connects with only the rights it needs.
+
+The schema owner (the role that runs ``specivo-speech migrate``) owns every table and
+runs the operator's commands (``keys``, ``tenants``, ``retention``, ``audit``, ``roles``).
+The services connect as data roles (``DB_ROLE_PREFIX``, default ``speech_``):
+
+- ``speech_api``: the HTTP API;
+- ``speech_worker``: a batch daemon with the inference pool (or both pools);
+- ``speech_media``: a batch daemon with the media pool only (``WORKER_POOLS=media``);
+- ``speech_realtime``: the realtime recognize worker;
+- ``speech_housekeeper``: the housekeeper.
+
+``MATRIX`` lists every right of every role; anything not listed is not granted (no DDL,
+TRUNCATE, REFERENCES or TRIGGER for any of them). The test suite's role guard
+(``tests/role_guard.py``) checks every statement each process runs against it, and
+``tests/test_db_roles.py`` that PostgreSQL refuses the rest.
+
+``grant_statements`` turns the matrix into SQL: per role, revoke everything on the
+schema's tables, sequences and functions, then grant what the matrix says, in one
+transaction (``apply``). ``specivo-speech roles grant`` runs it (``--create`` creates the
+missing roles), and ``migrate`` runs it again after every upgrade for the roles that
+exist, so a new table gets its grants with the migration that adds it.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+
+from sqlalchemy import Connection, text
+
+from specivo_speech.core.settings_security import check_prefix
+
+
+@dataclass(frozen=True)
+class Grant:
+    """Rights on one table: SELECT, INSERT (every column, or these), UPDATE (every
+    column, or these), DELETE."""
+
+    select: bool = False
+    insert: bool | tuple[str, ...] = False
+    update: bool | tuple[str, ...] = False
+    delete: bool = False
+
+    def allows(self, privilege: str) -> bool:
+        kind, _, column = privilege.partition("(")
+        column = column.rstrip(")")
+        if kind == "SELECT":
+            return self.select
+        if kind == "DELETE":
+            return self.delete
+        if kind == "LOCK":  # FOR UPDATE / FOR SHARE: UPDATE on at least one column
+            return bool(self.update)
+        rights = {"INSERT": self.insert, "UPDATE": self.update}.get(kind)
+        if rights is None:
+            return False
+        return rights is True or (isinstance(rights, tuple) and column in rights)
+
+
+def g(letters: str, *, insert: tuple[str, ...] | None = None, update: tuple[str, ...] | None = None) -> Grant:
+    """``g("SIUD")``: the letters of the rights; ``insert=``/``update=`` limit those to columns."""
+    return Grant(
+        select="S" in letters,
+        insert=insert if insert is not None else "I" in letters,
+        update=update if update is not None else "U" in letters,
+        delete="D" in letters,
+    )
+
+
+EXPIRE_FUNCTION = "audit_log_expire"
+# The audit log: every column but those the database sets (id, at, db_role).
+AUDIT_INSERT = (
+    "tenant_id",
+    "actor_kind",
+    "actor_key_id",
+    "action",
+    "target_kind",
+    "target_id",
+    "ip",
+    "request_id",
+    "details",
+)
+
+ROLES = ("api", "worker", "media", "realtime", "housekeeper")
+
+# Locking a row (FOR UPDATE) needs UPDATE on some column: this one, changed by nobody
+# but the owner's commands and the housekeeper.
+_LOCK_ONLY = ("updated_at",)
+_READ = g("S")
+_KEY_USE = g("S", update=("last_used_at",))
+_AUDIT = g("", insert=AUDIT_INSERT)
+_JOB_WORK = {
+    "alembic_version": _READ,
+    "deletion_receipts": g("SIU"),
+    "files": g("SIU"),
+    "job_events": g("SI"),
+    "jobs": g("SU"),
+    "outbox_events": g("I"),
+    "tenants": g("S", update=_LOCK_ONLY),
+    "usage_records": g("SI"),
+    "workers": g("SIUD"),
+}
+
+MATRIX: dict[str, dict[str, Grant]] = {
+    # The HTTP API: tenants' requests. Never deletes a file row or a key; reads keys and
+    # records their use only.
+    "api": {
+        "alembic_version": _READ,
+        "api_keys": _KEY_USE,
+        "audit_log": g("S", insert=AUDIT_INSERT),
+        "deletion_receipts": g("SIU"),
+        "files": g("SIU"),
+        "idempotency_keys": g("SIUD"),
+        "job_events": g("SI"),
+        "jobs": g("SIUD"),
+        "outbox_events": g("I"),
+        "tenants": g("S", update=_LOCK_ONLY),
+        "transcripts": g("SU"),
+        "usage_records": _READ,
+        "webhook_deliveries": g("SI"),
+        "webhook_endpoints": g("SIUD"),
+        "workers": _READ,
+    },
+    # A batch daemon with the inference pool (and maybe the media pool): runs jobs, writes
+    # transcripts. No keys, webhook endpoints, idempotency keys or audit log.
+    "worker": {**_JOB_WORK, "transcripts": g("SI")},
+    # A daemon with the media pool only (it runs ffmpeg on clients' files): jobs and files.
+    # No keys, transcripts, webhook endpoints or audit log.
+    "media": dict(_JOB_WORK),
+    # The realtime worker: checks keys, records usage, and audits throttled key lookups.
+    "realtime": {
+        "alembic_version": _READ,
+        "api_keys": _KEY_USE,
+        "audit_log": _AUDIT,
+        "tenants": _READ,
+        "usage_records": g("SI"),
+    },
+    # The housekeeper: retention, purges (every tenant table but usage records), the blob
+    # sweep, webhook delivery, gauges, and the audit log's expiry (through the function).
+    "housekeeper": {
+        "alembic_version": _READ,
+        "api_keys": g("SD"),
+        "audit_log": _AUDIT,
+        "deletion_receipts": g("SIUD"),
+        "files": g("SUD"),
+        "idempotency_keys": g("SD"),
+        "job_events": g("SD"),
+        "jobs": g("SUD"),
+        "outbox_events": g("SUD"),
+        "tenants": g("SU"),
+        "transcripts": g("SUD"),
+        "usage_records": _READ,
+        "webhook_deliveries": g("SIUD"),
+        "webhook_endpoints": g("SUD"),
+        "workers": g("SIUD"),
+    },
+}
+# Roles that may run ``audit_log_expire``.
+EXECUTE: dict[str, tuple[str, ...]] = {"housekeeper": (EXPIRE_FUNCTION,)}
+
+
+def allows(role: str, table: str, privilege: str) -> bool:
+    """Whether ``role`` may do ``privilege`` (``SELECT``, ``INSERT(col)``, ``UPDATE(col)``,
+    ``DELETE``, ``LOCK``, ``EXECUTE``) on ``table`` (or function)."""
+    if privilege == "EXECUTE":
+        return table in EXECUTE.get(role, ())
+    grant = MATRIX[role].get(table)
+    return grant is not None and grant.allows(privilege)
+
+
+def role_name(prefix: str, role: str) -> str:
+    return f"{check_prefix(prefix)}{role}"
+
+
+def role_names(prefix: str) -> dict[str, str]:
+    return {role: role_name(prefix, role) for role in ROLES}
+
+
+# -- SQL --------------------------------------------------------------------------------------------
+
+_FUNCTION_SIGNATURES = {EXPIRE_FUNCTION: f"{EXPIRE_FUNCTION}(integer)"}
+
+
+def _columns(columns: tuple[str, ...], quote: Callable[[str], str]) -> str:
+    return "(" + ", ".join(quote(c) for c in columns) + ")"
+
+
+def _table_grants(grant: Grant) -> list[tuple[str, tuple[str, ...] | None]]:
+    out: list[tuple[str, tuple[str, ...] | None]] = []
+    if grant.select:
+        out.append(("SELECT", None))
+    for kind, rights in (("INSERT", grant.insert), ("UPDATE", grant.update)):
+        if rights is True:
+            out.append((kind, None))
+        elif rights:
+            out.append((kind, tuple(rights)))
+    if grant.delete:
+        out.append(("DELETE", None))
+    return out
+
+
+def grant_statements(role: str, name: str, quote: Callable[[str], str], schema: str = "public") -> list[str]:
+    """The SQL that gives role ``name`` (one of ``ROLES``) exactly its rights in ``schema``:
+    everything revoked first, then the matrix granted."""
+    who, where = quote(name), quote(schema)
+    sql = [
+        f"REVOKE ALL ON ALL TABLES IN SCHEMA {where} FROM {who}",
+        f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA {where} FROM {who}",
+        f"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA {where} FROM {who}",
+        f"GRANT USAGE ON SCHEMA {where} TO {who}",
+    ]
+    for table, grant in sorted(MATRIX[role].items()):
+        target = f"{where}.{quote(table)}"
+        for kind, columns in _table_grants(grant):
+            listed = "" if columns is None else " " + _columns(columns, quote)
+            sql.append(f"GRANT {kind}{listed} ON {target} TO {who}")
+    for function in EXECUTE.get(role, ()):
+        sql.append(f"GRANT EXECUTE ON FUNCTION {where}.{_FUNCTION_SIGNATURES[function]} TO {who}")
+    return sql
+
+
+def database_statements(database: str, names: Iterable[str], quote: Callable[[str], str]) -> list[str]:
+    """Only the roles (and the owner) may connect to the database or make temporary tables
+    there; nobody but the owner creates in ``public``. Needs the database's owner."""
+    db = quote(database)
+    sql = [
+        f"REVOKE CONNECT, TEMPORARY ON DATABASE {db} FROM PUBLIC",
+        "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+        f"REVOKE EXECUTE ON FUNCTION public.{_FUNCTION_SIGNATURES[EXPIRE_FUNCTION]} FROM PUBLIC",
+    ]
+    sql += [f"GRANT CONNECT ON DATABASE {db} TO {quote(name)}" for name in names]
+    return sql
+
+
+# Attributes of a created role: it can log in and nothing else (no inheritance of other
+# roles' rights either).
+ROLE_ATTRIBUTES = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT"
+
+
+def create_statement(name: str, verifier: str, quote: Callable[[str], str]) -> str:
+    """``CREATE ROLE`` with a SCRAM verifier made on the client (``verifier``): the plain
+    password never reaches the server or its statement log."""
+    return f"CREATE ROLE {quote(name)} WITH {ROLE_ATTRIBUTES} PASSWORD {_literal(verifier)}"
+
+
+def password_statement(name: str, verifier: str, quote: Callable[[str], str]) -> str:
+    return f"ALTER ROLE {quote(name)} WITH PASSWORD {_literal(verifier)}"
+
+
+def _literal(verifier: str) -> str:
+    if not re.fullmatch(r"SCRAM-SHA-256\$[0-9]+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+", verifier):
+        raise ValueError("not a SCRAM-SHA-256 verifier")
+    return f"'{verifier}'"
+
+
+def tables() -> list[str]:
+    return sorted({table for grants in MATRIX.values() for table in grants})
+
+
+# -- applying it ------------------------------------------------------------------------------------
+
+
+@dataclass
+class GrantReport:
+    """What ``apply`` did: the roles granted, those created, those given a new password,
+    the roles of the matrix that do not exist, and whether the database's own rights
+    (connect, temporary tables) were narrowed (only the database's owner can)."""
+
+    granted: list[str] = field(default_factory=list)
+    created: list[str] = field(default_factory=list)
+    passwords_set: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    database_restricted: bool = False
+
+
+def existing_roles(conn: Connection, names: Iterable[str]) -> set[str]:
+    rows = conn.execute(text("SELECT rolname FROM pg_roles WHERE rolname = ANY(:names)"), {"names": list(names)})
+    return {r[0] for r in rows}
+
+
+def owns_database(conn: Connection) -> bool:
+    """The connected role owns the current database (or is a superuser)."""
+    return bool(
+        conn.execute(
+            text(
+                "SELECT pg_has_role(current_user, d.datdba, 'USAGE') "
+                "OR (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) "
+                "FROM pg_database d WHERE d.datname = current_database()"
+            )
+        ).scalar_one()
+    )
+
+
+def scram_verifier(conn: Connection, name: str, password: str) -> str:
+    """The SCRAM-SHA-256 verifier of ``password`` for role ``name``, made by libpq on this
+    side of the connection (``PQencryptPasswordConn``)."""
+    pgconn = conn.connection.dbapi_connection.pgconn  # ty: ignore[missing-attribute]
+    return pgconn.encrypt_password(password.encode(), name.encode(), b"scram-sha-256").decode()
+
+
+def apply(
+    conn: Connection,
+    prefix: str,
+    *,
+    passwords: Mapping[str, str] | None = None,
+    create: bool = False,
+) -> GrantReport:
+    """Grant the matrix to every role that exists (in the caller's transaction, as the
+    schema owner). ``passwords`` (role -> password): ``create`` makes the missing roles
+    that have one; a role that exists gets its new password (rotation). The database's
+    PUBLIC rights are narrowed when the connected role owns the database."""
+    passwords = passwords or {}
+    quote = conn.dialect.identifier_preparer.quote
+    names = role_names(prefix)
+    report = GrantReport()
+    present = existing_roles(conn, names.values())
+    for role, name in names.items():
+        password = passwords.get(role)
+        if name not in present and create and password:
+            conn.exec_driver_sql(create_statement(name, scram_verifier(conn, name, password), quote))
+            present.add(name)
+            report.created.append(name)
+        elif name in present and password:
+            conn.exec_driver_sql(password_statement(name, scram_verifier(conn, name, password), quote))
+            report.passwords_set.append(name)
+        if name not in present:
+            report.missing.append(name)
+            continue
+        for statement in grant_statements(role, name, quote):
+            conn.execute(text(statement))
+        report.granted.append(name)
+    if report.granted and owns_database(conn):
+        database = conn.execute(text("SELECT current_database()")).scalar_one()
+        for statement in database_statements(database, report.granted, quote):
+            conn.execute(text(statement))
+        report.database_restricted = True
+    return report
+
+
+@dataclass(frozen=True)
+class Drift:
+    """How a role's rights differ from the matrix: rights it lacks, rights it has beyond."""
+
+    lacking: list[str]
+    extra: list[str]
+
+
+_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+
+
+def _table_columns(conn: Connection, schema: str) -> dict[str, list[str]]:
+    rows = conn.execute(
+        text(
+            "SELECT c.relname, a.attname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
+            "WHERE n.nspname = :schema AND c.relkind = 'r'"
+        ),
+        {"schema": schema},
+    )
+    columns: dict[str, list[str]] = {}
+    for table, column in rows:
+        columns.setdefault(table, []).append(column)
+    return columns
+
+
+def _named(privilege: str, table: str, columns: set[str]) -> list[str]:
+    return [f"{privilege}({c}) on {table}" if c else f"{privilege} on {table}" for c in columns]
+
+
+def _function_drift(conn: Connection, role: str, name: str, schema: str) -> Drift:
+    lacking, extra = [], []
+    for function, signature in _FUNCTION_SIGNATURES.items():
+        can = conn.execute(
+            text("SELECT has_function_privilege(:who, :fn, 'EXECUTE')"),
+            {"who": name, "fn": f"{schema}.{signature}"},
+        ).scalar_one_or_none()
+        wanted = function in EXECUTE.get(role, ())
+        if can and not wanted:
+            extra.append(f"EXECUTE on {function}")
+        elif wanted and not can:
+            lacking.append(f"EXECUTE on {function}")
+    return Drift(lacking, extra)
+
+
+def drift(conn: Connection, role: str, name: str, schema: str = "public") -> Drift:
+    """Compare what ``name`` may do on the schema's tables (``has_table_privilege``,
+    ``has_column_privilege``) and functions with ``MATRIX[role]`` and ``EXECUTE``."""
+    functions = _function_drift(conn, role, name, schema)
+    lacking, extra = list(functions.lacking), list(functions.extra)
+    for table, cols in sorted(_table_columns(conn, schema).items()):
+        grant = MATRIX[role].get(table, Grant())
+        held = _held(conn, name, f"{schema}.{table}", cols)
+        for privilege in _PRIVILEGES:
+            wanted = _wanted(grant, privilege, cols)
+            lacking += _named(privilege, table, wanted - held[privilege])
+            extra += _named(privilege, table, held[privilege] - wanted)
+    return Drift(sorted(lacking), sorted(extra))
+
+
+def _wanted(grant: Grant, privilege: str, cols: list[str]) -> set[str]:
+    """The rights the matrix gives: ``""`` for the whole table, else column names."""
+    rights = {"SELECT": grant.select, "INSERT": grant.insert, "UPDATE": grant.update, "DELETE": grant.delete}
+    value = rights.get(privilege, False)
+    if value is True:
+        return {""} if privilege in ("SELECT", "DELETE") else set(cols)
+    if isinstance(value, tuple):
+        return set(value)
+    return set()
+
+
+def _held(conn: Connection, name: str, table: str, cols: list[str]) -> dict[str, set[str]]:
+    held: dict[str, set[str]] = {}
+    for privilege in _PRIVILEGES:
+        if privilege in ("INSERT", "UPDATE"):
+            found = conn.execute(
+                text("SELECT c FROM unnest(CAST(:cols AS text[])) c WHERE has_column_privilege(:who, :t, c, :p)"),
+                {"cols": cols, "who": name, "t": table, "p": privilege},
+            )
+            held[privilege] = {r[0] for r in found}
+        else:
+            can = conn.execute(
+                text("SELECT has_table_privilege(:who, :t, :p)"), {"who": name, "t": table, "p": privilege}
+            ).scalar_one()
+            held[privilege] = {""} if can else set()
+    return held
