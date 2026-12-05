@@ -110,8 +110,11 @@ needs a pyannote model installed on the workers; without one, `required` is refu
 
 ## Long files: the chunk planner
 
-Recognisers take a limited window (about 30 s for Whisper, 25 s for GigaAM). One planner in the
-core cuts every file the same way, whatever the engine:
+Recognisers take a limited window (30 s for Whisper, 25 s for GigaAM). A model's catalogue entry
+can ask for shorter chunks with its `max_chunk_ms` capability; it never lengthens the engine's
+window. `whisper-th-large-v3-combined` asks for 20 s: when speech fills a whole 30 s window to
+its end, it drops or invents the last sentence. One planner in the core cuts every file the same
+way, whatever the engine:
 
 1. `vad` gives the speech regions. It scores the audio in blocks, so memory stays flat on long
    files and a stop request is seen between blocks.

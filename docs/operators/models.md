@@ -135,6 +135,34 @@ Mount the overlay into the API, the workers and the `models` service alike. It i
 same ownership check as the models directory. An invalid overlay or an id defined twice stops
 the processes at start.
 
+## Chunk length
+
+The chunk planner cuts each file into chunks no longer than the recogniser's window: 30 s for
+Whisper, 25 s for GigaAM. A catalogue entry's `max_chunk_ms` capability shortens it for one
+model; it never lengthens the engine's window. The shipped catalogue uses this for
+`whisper-th-large-v3-combined`, at 20 s (`max_chunk_ms: 20000`): when speech fills a whole 30 s
+window to its end, that model drops or invents the last sentence, while two shorter chunks cut
+at a pause decode it in full. A job with several recognisers cuts every chunk for the shortest
+window among them. Chunks are cut before the language is identified, so a job with language
+detection counts every recogniser it may route to: where Thai can be routed to
+`whisper-th-large-v3-combined`, such a job gets 20 s chunks whatever language it turns out to be.
+
+The multilingual Whisper models keep 30 s. On Thai speech that fills a whole window,
+`whisper-base` and `whisper-small` lose the end the same way; on English recordings 20 s chunks
+gave them no better transcripts, and cost `whisper-small` about a quarter more recognition time
+(Whisper pads every chunk to 30 s). The window is one per model, not per language, so a
+deployment that routes Thai to these models can shorten it in the overlay (at least 1000):
+
+```yaml
+models:
+  - id: whisper-small
+    capabilities:
+      max_chunk_ms: 20000
+```
+
+The catalogue and the overlay are read at start: a changed `max_chunk_ms` applies after the
+workers restart.
+
 ## Devices
 
 `DEVICE` (`cpu`, `cuda`, `mps`) and `COMPUTE_TYPE` choose where and how the inference daemon runs

@@ -60,7 +60,9 @@ A transcription that no installed model can serve is refused when it is submitte
 `whisper-th-large-v3-combined` is a Transformers checkpoint: `models install` converts it to
 CTranslate2 (int8 for CPU, float16 for CUDA; give `--device` of the workers that run it). The
 conversion needs about 4 GB of memory beyond the download (3.2 GB); the model needs about 10 GB of
-GPU memory, like Whisper large-v3.
+GPU memory, like Whisper large-v3. Its chunks are at most 20 s (`max_chunk_ms: 20000`), not
+Whisper's full 30 s window: when speech fills a whole window to its end, this model drops or
+invents the last sentence.
 
 ## Routing
 
