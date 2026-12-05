@@ -22,9 +22,10 @@ from tests import helpers
 from tests.conftest import TEST_API_KEY, Tenant, get_test_settings, store_key
 
 # The document the app serves at /v1/openapi.json (api.v1.docs serves ``openapi.build()``).
-# Built here rather than fetched with ``from_asgi``: fetching runs the app's lifespan
+# Built here rather than fetched with ``from_asgi``: fetching would start the app's lifespan
 # (settings check, migrations) while pytest collects, before the test database is ready.
-# Requests still go to the app in-process: ``app=app`` in the call below.
+# With ``app=app`` in the call below, requests still go to the app in-process, and the
+# lifespan starts on the first call, once the fixtures have prepared the database.
 # POST /v1/recognize is in the document but served by the realtime worker, not this app
 # (tests/test_realtime*.py check its answers).
 schema = schemathesis.openapi.from_dict(openapi.build()).exclude(path="/v1/recognize")
