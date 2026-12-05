@@ -44,6 +44,8 @@ from typing import Any
 
 import psutil
 
+from specivo_speech.core.settings import load_engine_settings
+from specivo_speech.engines import memory
 from specivo_speech.engines.pool import Budget, ModelPool
 from specivo_speech.pipeline.chunking import ChunkPolicy, plan_chunks
 from specivo_speech.registry import catalogue
@@ -182,6 +184,8 @@ def decode(pool: ModelPool, audio: AudioRef, args: argparse.Namespace, ctx: Ctx)
 def measure(args: argparse.Namespace) -> dict[str, Any]:
     cat = catalogue.load(None)
     entry = cat.require(args.model)
+    if entry.kind == "aligner" and not args.text_file:
+        raise SystemExit("an aligner needs --text-file (the audio's transcript)")
     for module in LIBRARIES.get(entry.adapter, []):
         importlib.import_module(module)
     baseline = rss_mb()
@@ -195,15 +199,13 @@ def measure(args: argparse.Namespace) -> dict[str, Any]:
     started = time.monotonic()
     pool.load(entry.kind, args.model)  # type: ignore[arg-type]
     load_secs = time.monotonic() - started
-    import gc
-
     with tempfile.TemporaryDirectory() as warm_dir:
         if args.warm_up:
             # A model that memory-maps its weights (safetensors in torch) holds few resident
             # pages until it first runs: touch them, as the first job would.
             warm = prepare_audio(Path(args.audio), args.warm_up, Path(warm_dir) / "warm.flac")
             decode(pool, warm, args, Ctx(Path(warm_dir)))
-    gc.collect()
+    memory.trim_process_memory()  # a collection, and malloc_trim on Linux
     after_load = rss_mb()
     report: dict[str, Any] = {
         "model": args.model,
@@ -211,6 +213,7 @@ def measure(args: argparse.Namespace) -> dict[str, Any]:
         "device": args.device,
         "compute_type": args.compute_type,
         "platform": sys.platform,
+        "whisper_batch_size": load_engine_settings().whisper_batch_size,
         "baseline_mb": round(baseline),
         "after_load_mb": round(after_load - baseline),
         "load_secs": round(load_secs, 1),

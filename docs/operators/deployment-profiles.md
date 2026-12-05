@@ -132,14 +132,14 @@ model_unavailable`. Size each worker for the models it runs:
   example sets `WORKER_MEMORY_BUDGET_MB: "8600"` and `mem_limit: 10g`: `whisper-small` (1150),
   the VAD, the English aligner and pyannote hold 2500 MB, and pyannote's 5200 MB decode is the
   largest. For a smaller server, `whisper-base` with the VAD and the English aligner: a budget of
-  `3200` and `mem_limit: 4g` (`7300` and `9g` when jobs ask for speakers). With speakers, at a batch of 4,
+  `3200` and `mem_limit: 5g` (`7300` and `9g` when jobs ask for speakers). With speakers, at a batch of 4,
   `whisper-medium` needs `8500` and `mem_limit: 10g`, `whisper-large-v3-turbo` `8600` and `10g`,
   `whisper-large-v3` `9500` and `11g`; without speakers, `whisper-large-v3` needs `6700` and `8g`.
   When the models do not all fit at once, the pool unloads one before it loads the next; the job still runs, but slower. With `0`, the budget is 75 % of `mem_limit`.
 - **`speech-realtime`.** `REALTIME_MEMORY_BUDGET_MB` must hold every pinned model
   (`REALTIME_MODELS`) together plus the largest `decode_mb` among them, and `mem_limit` the
   budget plus about 1 GB. The example pins `gigaam-v4-ctc` in a budget of `2300` (1450 loaded, 800
-  decode) and `mem_limit: 3g`; it decodes windows of at most 30 s, which need far less than the
+  decode) and `mem_limit: 3500m`; it decodes windows of at most 30 s, which need far less than the
   800 MB of a half-hour file. A pinned Whisper model counts its decode for one window. A pinned
   model that does not fit keeps the worker not ready (`/readyz` 503) with a log line that says why.
 - **Threads.** Keep `WHISPER_THREADS` and `TORCH_NUM_THREADS` at most the container's `cpus` (the

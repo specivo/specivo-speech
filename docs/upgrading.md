@@ -251,9 +251,9 @@ Images, the compose examples and settings errors (changed in 0.2.0):
   `WHISPER_BATCH_SIZE: "4"` and `cpus: 2` (was 1.5): enough for `whisper-small` with the VAD, the
   English aligner and pyannote. With the old limit the daemon registered no Whisper model larger
   than `whisper-base`. `speech-realtime` has `REALTIME_MEMORY_BUDGET_MB: "2300"` and
-  `mem_limit: 3g` (was `2000` and `2g`) for `gigaam-v4-ctc`, and `TORCH_NUM_THREADS: "2"`. Size the
+  `mem_limit: 3500m` (was `2000` and `2g`; `memswap_limit` follows) for `gigaam-v4-ctc`, and `TORCH_NUM_THREADS: "2"`. Size the
   limits to the models you run; a smaller server runs `whisper-base` with a budget of `3200` and
-  `mem_limit: 4g`.
+  `mem_limit: 5g`.
 - **`TORCH_NUM_THREADS` applies to the whole process.** The daemon and the realtime worker apply it
   to torch at start, so the aligners and pyannote obey the container's CPU allowance, not only
   GigaAM. Set it to the container's `cpus` if you limit them. The images set `MPLCONFIGDIR=/tmp/matplotlib`,

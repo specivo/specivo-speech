@@ -239,6 +239,23 @@ def test_a_whisper_models_decode_memory_follows_the_batch_size(rig: Rig) -> None
     assert pool.decode_mb(BASE.require("whisper-small"), "cpu", whisper_batch_size=1) == 525
 
 
+@pytest.mark.parametrize("order", [("dec-a", "rec-b"), ("rec-b", "dec-a")])
+def test_warm_models_reserve_the_largest_decode_whatever_their_order(rig: Rig, order: tuple[str, str]) -> None:
+    p = rig.pool(host_mb=3400, warm=order)  # 1000 + 1000 + 1500 = 3500
+    with pytest.raises(ModelDoesNotFit):
+        p.load_warm()
+    fits = rig.pool(host_mb=3500, warm=order)
+    fits.load_warm()
+    assert sorted(fits.loaded_ids()) == ["dec-a", "rec-b"]
+
+
+def test_a_pinned_models_decode_memory_limits_what_else_is_loadable(rig: Rig) -> None:
+    p = rig.pool(host_mb=3600, warm=("dec-a",))  # 1000 held for good, 1500 reserved for its jobs
+    p.load_warm()
+    assert "rec-b" in p.loadable() and "align-en" in p.loadable()
+    assert "rec-c" not in p.loadable(), "3000 + 1500 does not fit in the 2600 left beside dec-a"
+
+
 def test_a_model_whose_decode_never_fits_is_not_loadable(rig: Rig) -> None:
     p = rig.pool(host_mb=2400)  # 1000 + 1500 > 2400
     assert "dec-a" not in p.loadable() and "dec-b" in p.loadable() and "rec-a" in p.loadable()

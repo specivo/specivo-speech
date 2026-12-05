@@ -32,8 +32,9 @@ class ModelDevice(ResponseModel):
     )
     decode_mb: int | None = Field(
         default=None,
-        description="Working memory a running job needs on top of `memory_mb`, for a recording of several minutes; "
-        "null when not stated. An estimate unless `measured`.",
+        description="Working memory a running job needs on top of `memory_mb`, for a recording of up to "
+        "about 20 minutes (a Whisper model: a batch of 16 chunks); null when not stated. "
+        "An estimate unless `measured`.",
     )
     rtf: float | None = Field(description="Processing time over audio time; an estimate unless `measured`.")
     measured: bool

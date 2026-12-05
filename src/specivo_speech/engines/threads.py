@@ -28,6 +28,9 @@ def apply_torch_threads(threads: int | None) -> int | None:
         torch.set_num_interop_threads(threads)
     except RuntimeError:
         # Torch allows it once, before parallel work has started; keep the first value.
-        log.debug("torch inter-op threads were already set")
+        log.warning(
+            "Torch inter-op threads were already set (%d); TORCH_NUM_THREADS limits the others",
+            torch.get_num_interop_threads(),
+        )
     log.info("Torch threads limited to %d (TORCH_NUM_THREADS)", threads)
     return threads

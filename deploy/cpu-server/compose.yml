@@ -103,8 +103,8 @@ services:
       # killed at mem_limit. gigaam-v4-ctc: 1450 + 800.
       REALTIME_MEMORY_BUDGET_MB: "2300"
     cpus: 2
-    mem_limit: 3g
-    memswap_limit: 2g
+    mem_limit: 3500m
+    memswap_limit: 3500m
     cpu_shares: 1024
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models:ro
@@ -157,7 +157,7 @@ services:
       # and with speakers pyannote-community-1 (150, decode 5200, the largest here).
       # 8600 MB holds all of them (2500 loaded plus 5200 = 7700) with some room. mem_limit
       # is the budget plus about 1.5 GB for the process (libraries, audio, buffers). On a
-      # smaller server run whisper-base: WORKER_MEMORY_BUDGET_MB=3200 and mem_limit 4g, or
+      # smaller server run whisper-base: WORKER_MEMORY_BUDGET_MB=3200 and mem_limit 5g, or
       # 7300 and 9g when jobs ask for speakers. MODELS.md has every figure.
       WORKER_MEMORY_BUDGET_MB: "8600"
     cpus: 2

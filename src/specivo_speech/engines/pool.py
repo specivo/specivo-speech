@@ -266,6 +266,17 @@ class ModelPool:
         """Load and pin ``warm`` (at start). Raises ``ModelDoesNotFit`` when they do not
         fit together, and whatever a load raises (``ModelNotInstalled``, ...)."""
         loadable = set(self.loadable())
+        # The warm models are all "the job" here: the largest decode memory among them is
+        # reserved for each load, so the answer does not depend on their order.
+        with self._lock:
+            self._job = frozenset(self.warm)
+        try:
+            self._load_each_warm(loadable)
+        finally:
+            with self._lock:
+                self._job = frozenset()
+
+    def _load_each_warm(self, loadable: set[str]) -> None:
         for model_id in self.warm:
             entry = self.catalogue.require(model_id)
             if model_id not in loadable and self._fits_ever(entry):
@@ -412,8 +423,16 @@ class ModelPool:
 
     def _fits_ever(self, entry: ModelEntry, slot: _Slot | None = None) -> bool:
         device = self._device_for(entry.kind)
-        room = self._room_beside_pinned(domain_of(device), but=slot or self._slots.get(entry.id))
-        return room is None or need_mb(entry, device) + self._decode_of(entry, device) <= room
+        own = slot or self._slots.get(entry.id)
+        room = self._room_beside_pinned(domain_of(device), but=own)
+        # A pinned model's decode memory is reserved whenever a job uses it, and it never
+        # goes: count the largest one beside the model's own.
+        pinned = max(
+            (s.decode_mb for s in self._slots.values() if s.pinned and s is not own and s.domain == domain_of(device)),
+            default=0,
+        )
+        reserve = max(self._decode_of(entry, device), pinned)
+        return room is None or need_mb(entry, device) + reserve <= room
 
     def _decode_of(self, entry: ModelEntry, device: str) -> int:
         return decode_mb(entry, device, self.whisper_batch_size)
