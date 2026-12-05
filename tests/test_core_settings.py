@@ -41,6 +41,7 @@ _DAEMON_VARS = (
     "COMPUTE_TYPE",
     "DIARIZE_DEVICE",
     "MODEL_IDLE_UNLOAD_SECS",
+    "IDLE_EXIT_AFTER_SECS",
     "WORKER_MEMORY_BUDGET_MB",
     "WORKER_GPU_MEMORY_BUDGET_MB",
     "WARM_MODELS",
@@ -115,12 +116,21 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
 # --- defaults ------------------------------------------------------------------
 
 
+def test_idle_exit_setting(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("IDLE_EXIT_AFTER_SECS", "900")
+    assert DaemonSettings().idle_exit_after_secs == 900
+    clean_env.setenv("IDLE_EXIT_AFTER_SECS", "-1")
+    with pytest.raises(ConfigurationError):
+        DaemonSettings()
+
+
 def test_daemon_defaults(clean_env: pytest.MonkeyPatch) -> None:
     s = DaemonSettings()
     assert (s.device, s.compute_type, s.diarize_device) == ("cuda", "float16", None)
     assert s.models_read_only is True, "workers only read MODELS_DIR"
     assert s.models_overlay_dir is None
     assert s.model_idle_unload_secs == 0.0
+    assert s.idle_exit_after_secs == 0.0, "a worker never exits for idleness unless asked"
     assert (s.worker_memory_budget_mb, s.worker_gpu_memory_budget_mb, s.warm_model_ids(), s.aligners_kept) == (
         0,
         0,

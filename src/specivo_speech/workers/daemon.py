@@ -104,6 +104,10 @@ class Worker:
     waiter: Waiter = field(default_factory=PollingWaiter)
     media_policy: MediaPolicy = field(default_factory=MediaPolicy)
     idle_unload_secs: float = 0
+    # Stop the loop (exit code 0) after this many seconds with no job; 0 never stops it.
+    idle_exit_secs: float = 0
+    # Monotonic time of the start or of the last job's end: where idleness is counted from.
+    last_active: float = field(default_factory=time.monotonic)
     reconnect_delay: float = 2.0
     # A failure that could not be written yet: (job, error).
     unrecorded: tuple[JobRow, BaseException] | None = None
@@ -144,9 +148,14 @@ class Worker:
         job = claims.claim(self.worker_id, self.config, held=self._models())
         if job is None:
             self.idle()
+            if self._idle_exit_due():
+                log.info("No job for %.0f s (IDLE_EXIT_AFTER_SECS); stopping", self.idle_exit_secs)
+                shutdown.set()
+                return False
             self.waiter.wait(self.config.poll_secs, shutdown)
             return False
         self.work_on(job, shutdown)
+        self.last_active = time.monotonic()
         return True
 
     # -- steps ---------------------------------------------------------------
@@ -321,6 +330,9 @@ class Worker:
         except OSError as exc:
             log.warning("Could not list the installed models: %s", exc)
             return None
+
+    def _idle_exit_due(self) -> bool:
+        return self.idle_exit_secs > 0 and time.monotonic() - self.last_active >= self.idle_exit_secs
 
     def _maybe_unload(self) -> None:
         """Unload the models not used for ``idle_unload_secs`` (0: never; warm models stay)."""

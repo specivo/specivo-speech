@@ -2,7 +2,7 @@
 #
 # One image definition, three targets:
 #
-#   api   the HTTP API alone: no ML libraries          docker build --target api  .
+#   api   the HTTP API and the media worker: no ML libraries   docker build --target api  .
 #   cpu   API, realtime worker and batch daemon with CPU torch: every engine (Whisper,
 #         GigaAM, the aligners, pyannote, Silero VAD)  docker build --target cpu  .
 #         A smaller realtime-only image (GigaAM, no Whisper and no voice activity, so
@@ -47,11 +47,11 @@ FROM build-base AS build-api
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra server --extra s3
+    uv sync --frozen --no-install-project --extra server --extra s3 --extra media
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra server --extra s3
+    uv sync --frozen --no-editable --extra server --extra s3 --extra media
 
 FROM build-base AS build-cpu
 # The engine extra of the CPU image: daemon-cpu (the default: WhisperX, pyannote,
@@ -132,8 +132,13 @@ CMD ["specivo-speech", "daemon"]
 # Last, so a plain `docker build .` gives the CPU image.
 FROM runtime AS cpu
 COPY --from=build-cpu /opt/venv /opt/venv
+# glibc's allocator: at most two arenas and a low trim threshold, so the freed memory of
+# an unloaded model goes back to the system instead of staying in per-thread arenas (the
+# container's memory limit counts it). Override in the compose environment to tune.
 ENV DEVICE=cpu \
-    COMPUTE_TYPE=int8
+    COMPUTE_TYPE=int8 \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=131072
 USER 10005:10005
 # No image-level probe (see the api target).
 HEALTHCHECK NONE

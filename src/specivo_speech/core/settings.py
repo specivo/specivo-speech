@@ -757,6 +757,10 @@ class DaemonSettings(
     aligners_kept: int = Field(default=2, ge=1, le=16, alias="ALIGNERS_KEPT")
     # Unload a model (warm ones excepted) not used for this many seconds; 0 keeps it.
     model_idle_unload_secs: float = Field(default=0.0, ge=0, alias="MODEL_IDLE_UNLOAD_SECS")
+    # Exit with code 0 after this many seconds without a job (from the start or the last
+    # job's end); 0 never exits. The service never powers a host off: a host unit reacts
+    # to the exit (deploy/gpu-vm/systemd).
+    idle_exit_after_secs: float = Field(default=0.0, ge=0, alias="IDLE_EXIT_AFTER_SECS")
     migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")
 
     @field_validator("warm_models")
