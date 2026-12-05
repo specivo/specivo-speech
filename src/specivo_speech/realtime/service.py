@@ -51,13 +51,6 @@ class Recognizer(Protocol):
         ...
 
 
-def known_model(model_id: str) -> bool:
-    """The catalogue (with the deployment's overlay) has ``model_id``."""
-    from specivo_speech.core.settings import load_engine_settings
-
-    return catalogue.cached(load_engine_settings().models_overlay_dir).get(model_id) is not None
-
-
 def recognize_capable(model_id: str) -> bool:
     """The catalogue has ``model_id`` and allows it on the synchronous path."""
     try:

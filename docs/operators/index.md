@@ -92,7 +92,7 @@ Put TLS in front of the API and the realtime worker. Then:
 | `GET /healthz` | None | The API process answers |
 | `GET /readyz` | None | The database and the blob store answer; otherwise `503 not_ready`, without saying which |
 | `GET /healthz` (realtime) | None | The realtime process answers |
-| `GET /readyz` (realtime) | None | Every pinned model is loaded and warm, and the database answers (added in 0.2.0; replaces the deprecated `GET /api/v1/recognize/health`) |
+| `GET /readyz` (realtime) | None | Every pinned model is loaded and warm, and the database answers (added in 0.2.0) |
 | `GET /v1/admin/status` | `operator` scope | Database and blob store latency, open jobs per pool (queued, running, expired leases), and the live workers with their state, version and models |
 
 `expired_leases` staying above zero means no daemon is running the lease sweep. Workers on an

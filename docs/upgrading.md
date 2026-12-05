@@ -87,6 +87,33 @@ The deployment files changed too (the compose examples, `.env.example` and the `
     a daemon run natively under systemd now finds its `MemoryMax=` for the model budget. Check
     the budgets with the start-up log line `Model memory budget`
     ([Memory sizing](operators/deployment-profiles.md#memory-sizing)).
+11. **Move realtime clients to `/v1/recognize`** before the upgrade: the 0.1.0 routes under
+    `/api/v1/recognize` are gone ([below](#the-010-realtime-routes-are-removed)).
+
+### The 0.1.0 realtime routes are removed
+
+`POST /api/v1/recognize`, `GET /api/v1/recognize/health` and `GET /api/v1/recognize/status`,
+deprecated in 0.2.0, are removed: the realtime worker answers them `404 not_found`. It serves
+`POST /v1/recognize`, `GET /healthz`, `GET /readyz` and `GET /metrics`.
+
+| 0.1.0 route | Use instead |
+|---|---|
+| `POST /api/v1/recognize` | `POST /v1/recognize` |
+| `GET /api/v1/recognize/health` | `GET /readyz` |
+| `GET /api/v1/recognize/status` | No `/v1` route yet. `GET /readyz` tells whether every pinned model is warm; the worker's metrics (`GET /metrics` with an `operator` key, or `METRICS_PORT`) and its log show the rest |
+
+To move a client written for 0.1.0:
+
+- change the path to `/v1/recognize`;
+- switch on the `/v1` codes: `insufficient_scope` (was `forbidden`), `internal_error` (was
+  `internal`), `model_unavailable` and `unsupported_language` (were `invalid_params`);
+- read errors from the `/v1` body, which adds `retryable`, `details` and `fields`;
+- send only the documented query parameters: unknown ones are refused with `422 invalid_params`;
+- expect `words: null` when words were not asked for (0.1.0 left the field out), and
+  `text_raw: null` from a model without a plain form.
+
+A health check that still calls `/api/v1/recognize/health` now fails: point it at `GET /readyz`
+(the `cpu-server` example has done so since 0.2.0).
 
 ## Upgrading to 0.2.0
 
@@ -399,7 +426,7 @@ The sections below give the details of each change.
   `GET /api/v1/recognize/health` and `GET /api/v1/recognize/status` keep their 0.1.0 answers
   (body, codes, ignored unknown query parameters) and add a `Deprecation` header and a `Link` to
   the successor. They are removed in 0.3.0; move clients to `/v1/recognize` before then
-  ([Realtime recognition](integrators/realtime.md#deprecated-routes)).
+  ([Upgrading to 0.3.0](#the-010-realtime-routes-are-removed)).
 - **Health check:** point the realtime worker's probe at `GET /readyz` (every pinned model warm
   and the database answering) instead of `GET /api/v1/recognize/health`. The `cpu-server`
   example does. `GET /healthz` answers as soon as the process runs.

@@ -25,8 +25,8 @@ planner after voice activity; `languages`, the language decision after identific
 recognition, `align`, `diarize`; `pool.py`, the model pool, makes and loads them by
 catalogue entry and keeps them loaded within the worker's memory budget),
 `media/`, `transcript/`, `realtime/` (the recognize worker: `pinned` models loaded through the
-model pool, `routing` by request, one `RecognizeService` gate per model, `usage` records; the
-0.1.0 `/api/v1/recognize*` routes stay as deprecated aliases with their old answers), `webhooks/`
+model pool, `routing` by request, one `RecognizeService` gate per model, `usage` records; it
+serves only `/v1/recognize` and the probes since the 0.1.0 `/api/v1/recognize*` routes went in 0.3.0), `webhooks/`
 (outbound calls: `events` the payloads, `signing` Standard Webhooks signatures and sealed
 secrets, `egress` the address checks and the one checked POST, `dispatch` the housekeeper's
 loop from the outbox to the receivers), `housekeeper/` (the housekeeper process: `retention`

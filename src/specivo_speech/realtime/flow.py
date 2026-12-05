@@ -1,4 +1,4 @@
-"""One recognize request, from the checked key to the answer (both routes run it).
+"""One recognize request, from the checked key to the answer.
 
 Ready check, routing, the body read into memory, the in-memory decode (at most
 ``_MAX_PARALLEL_DECODES`` at once, refused as ``busy`` beyond), the length check, the
@@ -78,7 +78,6 @@ class _Clock:
 
     request: Request
     params: Params
-    legacy: bool
     loop: asyncio.AbstractEventLoop
     start: float
     deadline: float
@@ -89,12 +88,12 @@ class _Clock:
         return int((self.loop.time() - t) * 1000)
 
 
-async def run(request: Request, params: Params, *, legacy: bool = False) -> Answer:
+async def run(request: Request, params: Params) -> Answer:
     """One recognize call, counted in ``speech_recognize_*`` by model and outcome."""
     started = time.monotonic()
     code = "error"
     try:
-        answer = await _run(request, params, legacy=legacy)
+        answer = await _run(request, params)
         code = "ok"
         return answer
     except ApiError as exc:
@@ -113,18 +112,18 @@ def _observe(request: Request, code: str, seconds: float) -> None:
         metrics.RECOGNIZE_WAIT.labels(model).observe(timings["wait"] / 1000)
 
 
-async def _run(request: Request, params: Params, *, legacy: bool = False) -> Answer:
+async def _run(request: Request, params: Params) -> Answer:
     cfg: RealtimeSettings = request.app.state.settings
     models: PinnedModels | None = request.app.state.models
     loop = asyncio.get_running_loop()
     start = loop.time()
-    clock = _Clock(request, params, legacy, loop, start, start + cfg.deadline_secs, cfg.deadline_secs, {})
+    clock = _Clock(request, params, loop, start, start + cfg.deadline_secs, cfg.deadline_secs, {})
     request.state.timings = clock.timings  # read by the failure log line
 
     if models is None or not models.ready:
         raise retry_later(503, ErrorCode.NOT_READY, "The models are loading.", 5)
     await _within_quota(request.state.principal)
-    service, entry, language = models.route(params.model, params.language, legacy=legacy)
+    service, entry, language = models.route(params.model, params.language)
     request.state.model_id = entry.id
 
     decoded = await _decode(request, cfg, clock)
@@ -233,10 +232,7 @@ async def _infer(
 def _body(
     clock: _Clock, entry: ModelEntry, decoded: audio.DecodedAudio, result: Recognition, timings: dict[str, int]
 ) -> dict[str, Any]:
-    params, legacy = clock.params, clock.legacy
-    text_raw = result.text_raw
-    if text_raw is None and legacy:
-        text_raw = result.text  # 0.1.0 answered both fields
+    params = clock.params
     body: dict[str, Any] = {
         "request_id": clock.request.state.request_id,
         "model": entry.id,
@@ -249,11 +245,11 @@ def _body(
         },
         "no_speech": not (result.text or result.text_raw),
         "text": result.text if params.text in ("both", "punctuated") else None,
-        "text_raw": text_raw if params.text in ("both", "raw") else None,
+        "text_raw": result.text_raw if params.text in ("both", "raw") else None,
         "timings_ms": timings,
     }
     if params.words:
-        body["words"] = _words(result, params.text) if entry.native_word_timings or legacy else None
+        body["words"] = _words(result, params.text) if entry.native_word_timings else None
     return body
 
 

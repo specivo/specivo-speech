@@ -22,7 +22,7 @@ DESCRIPTION = """\
 A short phrase in, its text out, nothing stored: no audio or text is written to disk, to the
 database or to the logs. Served by the realtime worker (`specivo-speech realtime`), which keeps
 its pinned models loaded; a deployment's reverse proxy routes `/v1/recognize` to it. Added in
-0.2.0 (it replaces `POST /api/v1/recognize`, deprecated).
+0.2.0 (it replaces `POST /api/v1/recognize`, removed in 0.3.0).
 
 - **Routing:** `model` picks a pinned model; without it the pinned model covering `language`
   serves the request, else the first pinned one.

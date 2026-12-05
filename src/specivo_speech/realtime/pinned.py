@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 
 from specivo_speech.core.settings import RealtimeSettings, load_engine_settings
 from specivo_speech.realtime import routing
-from specivo_speech.realtime.service import RecognizeService, known_model, model_entry, recognize_capable
+from specivo_speech.realtime.service import RecognizeService, model_entry, recognize_capable
 from specivo_speech.registry.catalogue import ModelEntry
 
 log = logging.getLogger("realtime.pinned")
@@ -101,14 +101,11 @@ class PinnedModels:
 
     # -- requests -------------------------------------------------------------
 
-    def route(
-        self, model: str | None, language: str | None, *, legacy: bool = False
-    ) -> tuple[RecognizeService, ModelEntry, str | None]:
+    def route(self, model: str | None, language: str | None) -> tuple[RecognizeService, ModelEntry, str | None]:
         """The service, catalogue entry and language of a request (``ApiError`` when refused).
 
-        A catalogue model this worker could pin but does not is 409 ``model_not_loaded``;
-        on the 0.1.0 route any catalogue model is, as in 0.1.0."""
-        chosen = routing.choose(self.entries, model, language, known_model if legacy else recognize_capable)
+        A catalogue model this worker could pin but does not is 409 ``model_not_loaded``."""
+        chosen = routing.choose(self.entries, model, language, recognize_capable)
         entry = next(e for e in self.entries if e.id == chosen.model_id)
         return self.services[chosen.model_id], entry, chosen.language
 
