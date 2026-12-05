@@ -37,6 +37,9 @@ that names both revisions and the command to run.
 
 ## Upgrading to 0.3.0: the audit log, database roles, the seccomp filter
 
+**Before you start, move realtime clients to `/v1/recognize`:** the 0.1.0 routes under
+`/api/v1/recognize` are gone ([details](#the-010-realtime-routes-are-removed)).
+
 Migration `0007_audit_log` adds the audit log, its settings row and the function that expires it.
 From this release each process should connect as a role of its own
 ([Database roles](security/database-roles.md)). The steps, after the images are built:
@@ -87,8 +90,6 @@ The deployment files changed too (the compose examples, `.env.example` and the `
     a daemon run natively under systemd now finds its `MemoryMax=` for the model budget. Check
     the budgets with the start-up log line `Model memory budget`
     ([Memory sizing](operators/deployment-profiles.md#memory-sizing)).
-11. **Move realtime clients to `/v1/recognize`** before the upgrade: the 0.1.0 routes under
-    `/api/v1/recognize` are gone ([below](#the-010-realtime-routes-are-removed)).
 
 ### The 0.1.0 realtime routes are removed
 
