@@ -348,15 +348,17 @@ class Due:
 
 
 @cross_tenant
-def expired(conn: Connection, limit: int) -> list[Due]:
+def expired(conn: Connection, limit: int, exclude: Collection[uuid.UUID] = ()) -> list[Due]:
     """Live files of every tenant whose ``expires_at`` has passed, the oldest first
-    (``ix_files_expires_at``)."""
+    (``ix_files_expires_at``); ``exclude``: ids a run looked at already."""
     stmt = (
         select(files.c.tenant_id, files.c.id)
         .where(files.c.status != "deleted", files.c.expires_at.is_not(None), files.c.expires_at <= utcnow())
         .order_by(files.c.expires_at)
         .limit(limit)
     )
+    if exclude:
+        stmt = stmt.where(files.c.id.notin_(list(exclude)))
     return all_rows(conn, stmt, Due)
 
 
@@ -386,7 +388,7 @@ def extend_expiry(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, u
 
 
 @cross_tenant
-def tombstones(conn: Connection, older_than_secs: float, limit: int) -> list[Due]:
+def tombstones(conn: Connection, older_than_secs: float, limit: int, exclude: Collection[uuid.UUID] = ()) -> list[Due]:
     """Files of every tenant deleted more than ``older_than_secs`` ago that no job reads
     and no file was made from, the oldest first (``ix_files_deleted_at``). Tombstones
     still referred to are left out, so they never hold the head of the queue."""
@@ -404,6 +406,8 @@ def tombstones(conn: Connection, older_than_secs: float, limit: int) -> list[Due
         .order_by(files.c.deleted_at)
         .limit(limit)
     )
+    if exclude:
+        stmt = stmt.where(files.c.id.notin_(list(exclude)))
     return all_rows(conn, stmt, Due)
 
 

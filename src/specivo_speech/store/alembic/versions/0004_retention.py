@@ -10,7 +10,9 @@ Revises: 0003_deletion_receipts
   has one).
 - ``transcripts.deleted_at`` and ``deleted_by``: a deleted transcript stays as a
   tombstone with its job; ``ix_transcripts_expires_at``.
-- ``deletion_receipts``: ``transcript_ids``, ``job_ids``, ``counts``, and the causes
+- ``tenants.purge_settled``: a purged tenant is checked again for rows of requests that
+  were in flight until this is set (tenants deleted before: set).
+- ``deletion_receipts``: ``transcript_ids, ``job_ids``, ``counts``, and the causes
   ``expiry`` and ``purge``.
 
 Existing rows: nothing is backfilled. Files, transcripts and jobs stored before keep
@@ -58,6 +60,9 @@ def upgrade() -> None:
         postgresql_where=sa.text("status = 'deleted'"),
         sqlite_where=sa.text("status = 'deleted'"),
     )
+    op.add_column("tenants", sa.Column("purge_settled", sa.Boolean, nullable=False, server_default=sa.text("false")))
+    tenants = sa.table("tenants", sa.column("status", sa.Text), sa.column("purge_settled", sa.Boolean))
+    op.execute(tenants.update().where(tenants.c.status == "deleted").values(purge_settled=True))
     op.add_column("jobs", sa.Column("retain_secs", BIGINT, nullable=True))
     op.add_column("jobs", sa.Column("expires_at", TIMESTAMP, nullable=True))
     op.create_index(
@@ -121,3 +126,4 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_files_deleted_at"), table_name="files")
     op.drop_index(op.f("ix_files_expires_at"), table_name="files")
     op.drop_column("files", "keep_after_use_secs")
+    op.drop_column("tenants", "purge_settled")

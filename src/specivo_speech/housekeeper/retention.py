@@ -74,7 +74,9 @@ class RetentionReport:
     idempotency_keys: int = 0
     webhook_deliveries: int = 0
     tenants_purged: int = 0
+    leftovers: int = 0  # purged tenants with rows or blobs of requests that were in flight
     blobs_removed: int = 0
+    errors: int = 0  # rows, tenants or blobs that failed (logged and skipped)
     failed_steps: list[str] = field(default_factory=list)
     complete: bool = True  # False: stopped (deadline or shutdown) before the last step
 
@@ -98,12 +100,13 @@ def remove_blobs(store: BlobStore, tenant: TenantContext, keys: Sequence[str]) -
     return removed
 
 
-def _finish(store: BlobStore, tenant: TenantContext, deletion: deletions.Deletion) -> int:
+def _finish(store: BlobStore, tenant: TenantContext, deletion: deletions.Deletion, report: RetentionReport) -> None:
     removed = remove_blobs(store, tenant, deletion.keys)
+    report.blobs_removed += removed
+    report.errors += len(deletion.keys) - removed
     if deletion.receipt_id is not None:
         with begin(tenant) as conn:
             deletions.complete(conn, tenant, deletion.receipt_id, removed)
-    return removed
 
 
 class _Budget:
@@ -172,30 +175,44 @@ class RetentionSweeper:
             report.complete = False
         log.info("Retention sweep: %s", report)
         if self.on_result is not None:
-            self.on_result(not report.failed_steps)
+            self.on_result(not report.failed_steps and not report.errors)
         return report
 
     def _batches(
-        self, budget: _Budget, find: Callable[[Any], Sequence[Any]], handle: Callable[[Sequence[Any]], int]
+        self,
+        budget: _Budget,
+        find: Callable[[Any, set[uuid.UUID]], Sequence[Any]],
+        handle: Callable[[Sequence[Any]], int],
     ) -> None:
         """Find due rows and handle them, batch after batch, until a batch comes back
-        short, nothing moved, or the budget is spent."""
+        short or the budget is spent. Rows looked at once in this run are left out of the
+        next queries, so rows that fail (or stay) never hold the head of the queue."""
+        seen: set[uuid.UUID] = set()
         while not budget.spent():
             with begin() as conn:
-                due = find(conn)
+                due = find(conn, seen)
             if not due:
                 return
-            moved = handle(due)
-            if len(due) < self.batch or moved == 0:
+            seen.update(r.id for r in due)
+            handle(due)
+            if len(due) < self.batch:
                 return
 
-    def _each_tenant(self, name: str, due: Sequence[Any], work: Callable[[TenantContext, list[uuid.UUID]], int]) -> int:
-        """Run ``work`` per tenant; one tenant failing is logged and the others go on."""
+    def _each_tenant(
+        self,
+        report: RetentionReport,
+        name: str,
+        due: Sequence[Any],
+        work: Callable[[TenantContext, list[uuid.UUID]], int],
+    ) -> int:
+        """Run ``work`` per tenant; one tenant failing is logged and counted, and the
+        others go on."""
         moved = 0
         for tenant_id, ids in _by_tenant(due):
             try:
                 moved += work(TenantContext(tenant_id), ids)
             except Exception as exc:
+                report.errors += 1
                 log.warning("Retention sweep, %s of tenant %s: %s", name, tenant_id, str(exc).strip()[:200])
         return moved
 
@@ -203,17 +220,22 @@ class RetentionSweeper:
 
     def _purges(self, report: RetentionReport, budget: _Budget) -> None:
         for result in purge.purge_pending(self.store, budget.spent):
-            if result.done:
+            report.errors += result.failed
+            if result.done and result.leftover:
+                report.leftovers += 1
+            elif result.done:
                 report.tenants_purged += 1
-                report.blobs_removed += result.blobs
+            report.blobs_removed += result.blobs
 
     # -- 1. files --------------------------------------------------------------------
 
     def _files(self, report: RetentionReport, budget: _Budget) -> None:
         def handle(due: Sequence[Any]) -> int:
-            return self._each_tenant("files", due, lambda tenant, ids: self._expire_files(report, tenant, ids, budget))
+            return self._each_tenant(
+                report, "files", due, lambda tenant, ids: self._expire_files(report, tenant, ids, budget)
+            )
 
-        self._batches(budget, lambda conn: files.expired(conn, self.batch), handle)
+        self._batches(budget, lambda conn, seen: files.expired(conn, self.batch, seen), handle)
 
     def _expire_files(
         self, report: RetentionReport, tenant: TenantContext, file_ids: list[uuid.UUID], budget: _Budget
@@ -225,6 +247,7 @@ class RetentionSweeper:
             try:
                 deletion = self._expire_file(tenant, file_id)
             except Exception as exc:
+                report.errors += 1
                 log.warning("Retention sweep, file %s of tenant %s: %s", file_id, tenant.tenant_id, str(exc)[:200])
                 continue
             moved += 1
@@ -232,7 +255,7 @@ class RetentionSweeper:
                 report.files_kept += 1
             elif deletion.receipt_id is not None:
                 report.files += len(deletion.file_ids)
-                report.blobs_removed += _finish(self.store, tenant, deletion)
+                _finish(self.store, tenant, deletion, report)
         return moved
 
     def _expire_file(self, tenant: TenantContext, file_id: uuid.UUID) -> deletions.Deletion | None:
@@ -261,13 +284,13 @@ class RetentionSweeper:
             with begin(tenant) as conn:
                 deletion = deletions.delete_transcripts(conn, tenant, ids, deletions.Asked("expiry"))
             report.transcripts += len(deletion.transcript_ids)
-            report.blobs_removed += _finish(self.store, tenant, deletion)
+            _finish(self.store, tenant, deletion, report)
             return len(deletion.transcript_ids)
 
         self._batches(
             budget,
-            lambda conn: transcripts.expired(conn, self.batch),
-            lambda due: self._each_tenant("transcripts", due, work),
+            lambda conn, seen: transcripts.expired(conn, self.batch, seen),
+            lambda due: self._each_tenant(report, "transcripts", due, work),
         )
 
     # -- 3. job records --------------------------------------------------------------
@@ -281,7 +304,9 @@ class RetentionSweeper:
             return len(gone)
 
         self._batches(
-            budget, lambda conn: expiry.expired_jobs(conn, self.batch), lambda due: self._each_tenant("jobs", due, work)
+            budget,
+            lambda conn, seen: expiry.expired_jobs(conn, self.batch, seen),
+            lambda due: self._each_tenant(report, "jobs", due, work),
         )
 
     # -- 4. file tombstones ----------------------------------------------------------
@@ -299,8 +324,8 @@ class RetentionSweeper:
 
         self._batches(
             budget,
-            lambda conn: files.tombstones(conn, keep, self.batch),
-            lambda due: self._each_tenant("tombstones", due, work),
+            lambda conn, seen: files.tombstones(conn, keep, self.batch, seen),
+            lambda due: self._each_tenant(report, "tombstones", due, work),
         )
 
     # -- 5 to 7. receipts, idempotency keys, webhook deliveries ----------------------

@@ -60,8 +60,8 @@ webhook receivers. It also delivers webhooks ([Outbound requests](../security/eg
 Every `HOUSEKEEPER_SWEEP_SECS` (300 by default) its retention sweep does these steps in order.
 Each step works through everything due, `HOUSEKEEPER_SWEEP_BATCH` rows at a time. A run stops
 after `HOUSEKEEPER_SWEEP_MAX_SECS`, or at shutdown, between batches; anything left waits for
-the next run. A row that cannot be deleted (an error) is logged and skipped, and the others go
-on.
+the next run. A row that cannot be deleted (an error) is logged, counted and skipped for the
+rest of the run, and the others go on.
 
 1. **Tenant purges** are carried out first (see below), so a tenant being deleted never waits
    behind a backlog of expiries.
@@ -94,8 +94,9 @@ deletion, once it is `BLOB_ORPHAN_GRACE_SECS` old.
   expires, purges wait, and no webhook is delivered.
 - **Health:** like the daemons, it registers a row in `workers` (`kind: housekeeper`) and keeps
   a heartbeat. `GET /v1/admin/status` lists it with the other workers. After a retention run in
-  which a step failed (the blob store or the database unreachable) its `state` is `error`,
-  and `idle` again after a run without failures: alert on a housekeeper in `error`.
+  which anything failed (a step, a tenant, a row, a blob it could not remove: the blob store or
+  the database unreachable) its `state` is `error`, and `idle` again after a run without
+  failures: alert on a housekeeper in `error`.
 - **SIGTERM** stops it gracefully: the sweeps stop between items, webhook attempts in flight
   finish (each within `WEBHOOK_TIMEOUT_SECS`), all at once, and it exits with code 0. A stop
   grace period of 30 s is enough with the default `WEBHOOK_TIMEOUT_SECS`.
@@ -134,8 +135,9 @@ and durations, no content, and you may need them for billing. The purge receipt 
 `RETENTION_RECEIPT_DAYS`.
 
 A request that had passed its key check before the purge began (a long upload, say) may still
-store a row after step 3. For 24 hours after a purge, every sweep looks at the tenant again and
-deletes anything left, rows and blobs, with a second `purge` receipt.
+store a row after step 3. So every sweep looks at a purged tenant again and deletes anything
+left, rows and blobs, with another `purge` receipt, until one such check has run 24 hours or
+more after the purge. A housekeeper that was down meanwhile still makes that check.
 
 ## Receipts are the audit trail
 

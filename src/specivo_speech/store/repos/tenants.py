@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Connection, insert, select, update
@@ -13,7 +15,7 @@ from specivo_speech.store.repos._rows import all_rows, changed, identity, one, o
 from specivo_speech.store.rows import TenantRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import tenants
-from specivo_speech.store.types import utc_after, utcnow
+from specivo_speech.store.types import utcnow
 
 _SETTABLE_STATUSES = ("active", "suspended")
 
@@ -101,17 +103,33 @@ def deleting(conn: Connection) -> list[uuid.UUID]:
     return [uuid.UUID(str(i)) for i in conn.execute(stmt).scalars()]
 
 
+@dataclass(frozen=True)
+class Purged:
+    id: uuid.UUID
+    purged_at: datetime
+
+
 @cross_tenant
-def recently_deleted(conn: Connection, within_secs: float) -> list[uuid.UUID]:
-    """Tenants purged within the last ``within_secs`` (their tombstone's ``updated_at``):
-    a request that was already past its key check when the purge began may still have
-    written a row after it."""
+def unsettled(conn: Connection) -> list[Purged]:
+    """Purged tenants still to be checked for rows of requests that were already past
+    their key check when the purge began (``purge_settled`` false)."""
     stmt = (
-        select(tenants.c.id)
-        .where(tenants.c.status == "deleted", tenants.c.updated_at > utc_after(-within_secs))
+        select(tenants.c.id, tenants.c.updated_at.label("purged_at"))
+        .where(tenants.c.status == "deleted", tenants.c.purge_settled.is_(False))
         .order_by(tenants.c.updated_at)
     )
-    return [uuid.UUID(str(i)) for i in conn.execute(stmt).scalars()]
+    return all_rows(conn, stmt, Purged)
+
+
+@cross_tenant
+def settle(conn: Connection, tenant_id: uuid.UUID) -> bool:
+    """No more checks of this purged tenant (one ran long enough after the purge)."""
+    stmt = (
+        update(tenants)
+        .where(tenants.c.id == tenant_id, tenants.c.status == "deleted")
+        .values(purge_settled=True)  # updated_at stays: it is the purge's time
+    )
+    return changed(conn.execute(stmt))
 
 
 @cross_tenant

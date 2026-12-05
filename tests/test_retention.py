@@ -356,8 +356,34 @@ class TestFileExpiry:
             return real(tenant, file_id)
 
         monkeypatch.setattr(sweeper, "_expire_file", flaky)
-        assert sweeper.run_once().files == 1
+        health: list[bool] = []
+        sweeper.on_result = health.append
+        report = sweeper.run_once()
+        assert (report.files, report.errors, health) == (1, 1, [False])  # counted: the row says error
         assert _must(files_table, good)["status"] == "deleted" and _must(files_table, bad)["status"] == "ready"
+
+    def test_rows_that_fail_never_hold_the_head_of_the_queue(
+        self, north: Tenant, blob_store: BlobStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Batch 1: three older files fail on every try; the younger one still goes in
+        the same run (rows looked at once are left out of the next query)."""
+        bad = [_upload(blob_store, north) for _ in range(3)]
+        good = _upload(blob_store, north)
+        for i, f in enumerate(bad):
+            _set(files_table, f, expires_at=PAST + timedelta(minutes=i))
+        _set(files_table, good, expires_at=PAST + timedelta(days=1))
+        sweeper = _sweeper(blob_store, batch=1)
+        real = sweeper._expire_file
+
+        def flaky(tenant: Any, file_id: uuid.UUID) -> Any:
+            if file_id in bad:
+                raise RuntimeError("the database went away")
+            return real(tenant, file_id)
+
+        monkeypatch.setattr(sweeper, "_expire_file", flaky)
+        report = sweeper.run_once()
+        assert (report.files, report.errors) == (1, 3)
+        assert _must(files_table, good)["status"] == "deleted"
 
 
 # -- transcripts and job records -----------------------------------------------------
@@ -663,7 +689,28 @@ class TestPurge:
         left = {name: n for name, n in _counts(north.id).items() if n}
         assert set(left) <= {"usage_records", "deletion_receipts"}
         assert [r["cause"] for r in _receipts(north)] == ["purge", "purge"]
-        assert sweeper.run_once().tenants_purged == 0  # nothing left
+        assert (report.leftovers, report.tenants_purged) == (1, 0)
+        assert sweeper.run_once().leftovers == 0  # nothing left
+
+    def test_the_leftover_check_runs_until_one_ran_long_enough_after_the_purge(
+        self, north: Tenant, blob_store: BlobStore
+    ) -> None:
+        """A housekeeper down for days still makes the check, then settles the tenant."""
+        from specivo_speech.store.tables import tenants as tenants_table
+
+        with begin() as conn:
+            tenants.mark_deleting(conn, north.id)
+        sweeper = _sweeper(blob_store)
+        sweeper.run_once()
+        with begin() as conn:
+            assert [p.id for p in tenants.unsettled(conn)] == [north.id]  # too soon to settle
+        _set(tenants_table, north.id, updated_at=datetime.now(UTC) - timedelta(days=3))
+        late = _upload(blob_store, north)  # written while no housekeeper ran
+        assert sweeper.run_once().leftovers == 1
+        assert _row(files_table, late) is None
+        with begin() as conn:
+            assert tenants.unsettled(conn) == []
+        assert _must(tenants_table, north.id)["purge_settled"] is True
 
     @pytest.mark.parametrize("blob_store", [pytest.param("s3", marks=pytest.mark.s3)], indirect=True)
     def test_a_purge_on_s3(self, north: Tenant, south: Tenant, blob_store: BlobStore) -> None:

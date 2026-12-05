@@ -11,7 +11,7 @@ CASCADE``).
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
 from sqlalchemy import Connection, delete, exists, select
@@ -30,7 +30,7 @@ class Due:
 
 
 @cross_tenant
-def expired_jobs(conn: Connection, limit: int) -> list[Due]:
+def expired_jobs(conn: Connection, limit: int, exclude: Collection[uuid.UUID] = ()) -> list[Due]:
     """Ended jobs of every tenant whose record has expired, the oldest first
     (``ix_jobs_expires_at``). A job whose transcript is still live is left out: it waits
     for the transcript, and must not hold the head of the queue meanwhile."""
@@ -45,6 +45,8 @@ def expired_jobs(conn: Connection, limit: int) -> list[Due]:
         .order_by(jobs.c.expires_at)
         .limit(limit)
     )
+    if exclude:
+        stmt = stmt.where(jobs.c.id.notin_(list(exclude)))
     return all_rows(conn, stmt, Due)
 
 

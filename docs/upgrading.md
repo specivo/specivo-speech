@@ -184,7 +184,7 @@ Retention and the housekeeper (added in 0.2.0):
   that network, as for the media worker). With S3, give
   the daemons a network that reaches the store. Deliveries queued before the upgrade are sent by
   the housekeeper.
-- **A new migration, `0004_retention`**, adds `expires_at` to jobs, `keep_after_use_secs` to
+- **A new migration, `0004_retention`**, adds `purge_settled` to tenants, `expires_at` to jobs, `keep_after_use_secs` to
   files, `deleted_at` and `deleted_by` to transcripts, three columns to `deletion_receipts`
   (`transcript_ids`, `job_ids`, `counts`), the causes `expiry` and `purge`, and partial indexes
   on the expiry columns. It runs with `specivo-speech migrate` (or at the API's start).

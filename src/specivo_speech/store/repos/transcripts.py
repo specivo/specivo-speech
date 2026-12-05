@@ -113,7 +113,7 @@ class Due:
 
 
 @cross_tenant
-def expired(conn: Connection, limit: int) -> list[Due]:
+def expired(conn: Connection, limit: int, exclude: Collection[uuid.UUID] = ()) -> list[Due]:
     """Live transcripts of every tenant whose ``expires_at`` has passed, the oldest
     first (``ix_transcripts_expires_at``)."""
     stmt = (
@@ -126,6 +126,8 @@ def expired(conn: Connection, limit: int) -> list[Due]:
         .order_by(transcripts.c.expires_at)
         .limit(limit)
     )
+    if exclude:
+        stmt = stmt.where(transcripts.c.id.notin_(list(exclude)))
     return all_rows(conn, stmt, Due)
 
 

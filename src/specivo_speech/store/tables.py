@@ -110,6 +110,9 @@ tenants = Table(
     Column("default_language", Text, nullable=True),
     _created_at(),
     _updated_at(),
+    # A purged tenant is checked for rows of requests that were in flight until a check
+    # ran long enough after the purge (added in 0.2.0, ``housekeeper.purge``).
+    Column("purge_settled", Boolean, nullable=False, server_default=text("false")),
     CheckConstraint("length(name) BETWEEN 1 AND 100", name="name_length"),
     CheckConstraint(_in("status", ("active", "suspended", "deleting", "deleted")), name="status"),
     Index(

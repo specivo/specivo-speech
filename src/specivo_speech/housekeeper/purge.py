@@ -16,9 +16,10 @@ restart, or run by two housekeepers at once, picks up where it stopped):
 
 A request that was already past its key check when the purge began (a long upload) may
 still write a row after step 3: its insert waits for the tenant row's lock and then
-succeeds against the tombstone. So for ``LEFTOVER_SECS`` after a purge each sweep looks
-at the tenant again and, if anything is left, deletes the blobs and the rows once more,
-with a second ``purge`` receipt.
+succeeds against the tombstone. So each sweep looks at a purged tenant again and, if
+anything is left, deletes the blobs and the rows once more, with another ``purge``
+receipt, until one such check has run ``LEFTOVER_SECS`` or more after the purge (then
+``tenants.purge_settled``): a housekeeper that was down meanwhile still makes that check.
 
 Kept: the tenant's ``usage_records`` (counts and durations, no content) and the purge
 receipt (until ``RETENTION_RECEIPT_DAYS``).
@@ -34,6 +35,8 @@ import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from functools import partial
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core.tenant import TenantContext
@@ -42,8 +45,8 @@ from specivo_speech.store.repos import deletions, purges, tenants
 
 log = logging.getLogger("housekeeper.purge")
 
-# How long after a purge the tenant is checked for rows of requests that were in flight
-# (longer than any request may last).
+# A purged tenant is checked for rows of requests that were in flight until a check ran
+# this long after the purge (longer than any request may last).
 LEFTOVER_SECS = 24 * 3600
 
 
@@ -51,6 +54,8 @@ LEFTOVER_SECS = 24 * 3600
 class PurgeResult:
     tenant_id: uuid.UUID
     done: bool = False
+    leftover: bool = False  # a check after the purge, not the purge itself
+    failed: bool = False
     running_jobs: int = 0
     blobs: int = 0
     counts: dict[str, int] = field(default_factory=dict)
@@ -83,11 +88,13 @@ def purge_tenant(store: BlobStore, tenant_id: uuid.UUID) -> PurgeResult:
     return result
 
 
-def purge_leftovers(store: BlobStore, tenant_id: uuid.UUID) -> PurgeResult:
+def purge_leftovers(store: BlobStore, purged: tenants.Purged) -> PurgeResult:
     """Delete what a request in flight wrote after the tenant was purged (nothing when
-    nothing is left)."""
+    nothing is left); settle the tenant once a check ran ``LEFTOVER_SECS`` after it."""
+    tenant_id = purged.id
+    checked_at = datetime.now(UTC)
     tenant = TenantContext(tenant_id)
-    result = PurgeResult(tenant_id)
+    result = PurgeResult(tenant_id, leftover=True)
     with begin(tenant) as conn:
         left = purges.has_data(conn, tenant)
     blobs = store.for_tenant(tenant)
@@ -102,6 +109,9 @@ def purge_leftovers(store: BlobStore, tenant_id: uuid.UUID) -> PurgeResult:
         result.blobs += blobs.delete_all()
         log.warning("Purged tenant %s again: rows written after its purge %s", tenant_id, result.counts)
     result.done = bool(left or result.blobs)
+    if checked_at - purged.purged_at >= timedelta(seconds=LEFTOVER_SECS):
+        with begin() as conn:
+            tenants.settle(conn, tenant_id)
     return result
 
 
@@ -109,14 +119,17 @@ def purge_pending(store: BlobStore, spent: Callable[[], bool] = lambda: False) -
     """Purge every tenant marked ``deleting``, then look again at those purged lately;
     one failing does not stop the others. Stops between tenants once ``spent()``."""
     with begin() as conn:
-        pending = [(t, purge_tenant) for t in tenants.deleting(conn)]
-        pending += [(t, purge_leftovers) for t in tenants.recently_deleted(conn, LEFTOVER_SECS)]
+        pending: list[tuple[uuid.UUID, Callable[[], PurgeResult]]] = [
+            (t, partial(purge_tenant, store, t)) for t in tenants.deleting(conn)
+        ]
+        pending += [(p.id, partial(purge_leftovers, store, p)) for p in tenants.unsettled(conn)]
     results = []
     for tenant_id, work in pending:
         if spent():
             break
         try:
-            results.append(work(store, tenant_id))
+            results.append(work())
         except Exception as exc:
+            results.append(PurgeResult(tenant_id, failed=True))
             log.warning("Purge of tenant %s failed (retried next run): %s", tenant_id, str(exc).strip()[:200])
     return results
