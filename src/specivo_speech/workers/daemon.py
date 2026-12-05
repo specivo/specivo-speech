@@ -117,6 +117,13 @@ class Worker:
     # Set once a job was left running at shutdown (the process must exit).
     abandoned: bool = False
     abandoned_thread: JobThread | None = None
+    # The tenants served last in the media pool, which yield their turn (``claims.TenantTurns``).
+    # None: made from ``config.tenant_turns``.
+    turns: claims.TenantTurns | None = None
+
+    def __post_init__(self) -> None:
+        if self.turns is None:
+            self.turns = claims.TenantTurns(self.config.tenant_turns)
 
     # -- the loop ------------------------------------------------------------
 
@@ -145,7 +152,7 @@ class Worker:
             self._record_or_keep(job, error)
         if shutdown.is_set():
             return False
-        job = claims.claim(self.worker_id, self.config, held=self._models())
+        job = claims.claim(self.worker_id, self.config, held=self._models(), turns=self.turns)
         if job is None:
             self.idle()
             if self._idle_exit_due():

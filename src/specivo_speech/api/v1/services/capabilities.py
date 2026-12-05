@@ -9,6 +9,11 @@ when **every** one of them can load it (the intersection; a worker that lacks a 
 others have is logged). The planner routes to exactly these models, and
 ``GET /v1/capabilities`` and ``GET /v1/models`` show them, so the answer matches what
 runs. Every model is local today, so no tenant or key policy narrows the list yet.
+
+``conversion_presets`` (added in 0.3.0) comes from the encoders the live workers of the
+``media`` pool found in their ffmpeg at start (``workers.encoders``): a preset is
+``unavailable`` when one of them lacks its encoder, ``unknown`` while none has checked
+(``core.conversions.availability``). Conversions and edits are refused on the same answer.
 """
 
 from __future__ import annotations
@@ -30,7 +35,9 @@ from specivo_speech.api.v1.schemas.service import (
     ModelList,
     ModelResource,
     PoolInfo,
+    PresetInfo,
 )
+from specivo_speech.core import conversions
 from specivo_speech.core import pools as pool_names
 from specivo_speech.core.settings import Settings
 from specivo_speech.pipeline.planner import Available
@@ -57,6 +64,10 @@ class Snapshot:
     model_pools: dict[str, list[str]] = field(default_factory=dict)  # model id -> pools
     available: Available = field(default_factory=lambda: Available({}))
     catalogue: cat.Catalogue = field(default_factory=cat.Catalogue)
+    # Each conversion preset's availability on the live media workers (added in 0.3.0).
+    presets: dict[conversions.Preset, conversions.Availability] = field(
+        default_factory=lambda: conversions.availability([])
+    )
 
 
 def _pools_of(pool: str) -> list[str]:
@@ -94,7 +105,14 @@ def snapshot(conn: Connection, catalogue: cat.Catalogue) -> Snapshot:
         model_pools={e.id: [pool_names.INFERENCE] for e in entries},
         available=Available.of(entries),
         catalogue=catalogue,
+        presets=preset_availability(conn),
     )
+
+
+def preset_availability(conn: Connection) -> dict[conversions.Preset, conversions.Availability]:
+    """Each preset's availability from the encoders the live media workers recorded at
+    their start (``workers.encoders``; see ``core.conversions.availability``)."""
+    return conversions.availability(workers.media_encoders(conn, LIVE_WORKER_SECS))
 
 
 def _resource(entry: ModelEntry, pools: Sequence[str]) -> ModelResource:
@@ -153,6 +171,7 @@ def capabilities(snap: Snapshot, settings: Settings) -> Capabilities:
             streaming=False,
         ),
         limits=Limits(max_upload_bytes=settings.max_upload_bytes),
+        conversion_presets=[PresetInfo(name=str(p), status=str(a)) for p, a in snap.presets.items()],
     )
 
 

@@ -40,7 +40,7 @@ REQUEST_BODY = {
                 "file_deleted",
                 "file_failed",
             ),
-            422: ("invalid_params", "priority_not_allowed"),
+            422: ("invalid_params", "priority_not_allowed", "preset_unavailable"),
         },
         create_body=REQUEST_BODY,
         extra_responses={

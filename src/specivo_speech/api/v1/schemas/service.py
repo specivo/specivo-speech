@@ -111,6 +111,20 @@ class Limits(ResponseModel):
     max_upload_bytes: int
 
 
+class PresetInfo(ResponseModel):
+    """Whether the media workers can write one conversion preset (added in 0.3.0)."""
+
+    name: str = open_string(
+        ("playback", "playback-aac", "recognition", "archive"), "The preset (`preset` of a conversion or edit)."
+    )
+    status: str = open_string(
+        ("available", "unavailable", "unknown"),
+        "`available`: every running media worker that checked its ffmpeg has the preset's encoder. "
+        "`unavailable`: one of them lacks it; a conversion or edit that writes the preset is refused with "
+        "`preset_unavailable`. `unknown`: no running media worker has checked yet; a job waits for one.",
+    )
+
+
 class Capabilities(ResponseModel):
     """What this deployment can run now: the models every running inference worker has
     installed (any of them may take a job). The planner routes only to these models."""
@@ -122,3 +136,7 @@ class Capabilities(ResponseModel):
     tiers: list[str] = Field(description="The recogniser tiers installed (a request's `tier` picks among them).")
     features: Features
     limits: Limits
+    conversion_presets: list[PresetInfo] = Field(
+        default_factory=list,
+        description="The conversion presets and whether the media workers' ffmpeg can write each. Added in 0.3.0.",
+    )

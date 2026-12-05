@@ -36,6 +36,7 @@ import threading
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 from specivo_speech.core import logs, metrics, observability, pools
@@ -121,8 +122,30 @@ def _harden(settings: DaemonSettings, config: QueueConfig) -> None:
         sys.exit(1)
 
 
-def _register(config: QueueConfig, settings: DaemonSettings, manager: Any) -> uuid.UUID:
-    """A new row in ``workers``: pools, devices, and the models this worker can load."""
+def _encoders(config: QueueConfig) -> frozenset[str] | None:
+    """The preset encoders this worker's ffmpeg has (``media.encoders``; a daemon of the
+    media pool only). None when the check failed: every preset is then tried, as before."""
+    if pools.MEDIA not in config.pools:
+        return None
+    from specivo_speech.core.conversions import PRESET_ENCODERS
+    from specivo_speech.media import encoders
+
+    try:
+        found = encoders.available()
+    except Exception as exc:
+        log.warning("Could not list the ffmpeg encoders (%s); every conversion preset is tried", type(exc).__name__)
+        return None
+    missing = sorted({str(p) for p, encoder in PRESET_ENCODERS.items() if encoder not in found})
+    if missing:
+        log.warning("ffmpeg lacks the encoders of these presets, which are refused: %s", ", ".join(missing))
+    return found
+
+
+def _register(
+    config: QueueConfig, settings: DaemonSettings, manager: Any, encoders: frozenset[str] | None = None
+) -> uuid.UUID:
+    """A new row in ``workers``: pools, devices, the models this worker can load and the
+    preset encoders its ffmpeg has."""
     from specivo_speech.store.engine import begin
     from specivo_speech.store.repos import workers
 
@@ -142,6 +165,7 @@ def _register(config: QueueConfig, settings: DaemonSettings, manager: Any) -> uu
                 pool=",".join(config.pools),
                 devices=devices if manager is not None else [],
                 installed=installed,
+                encoders=sorted(encoders) if encoders is not None else None,
             ),
         )
     if manager is not None:
@@ -207,9 +231,10 @@ def _run() -> None:
         models_dir.prepare(settings)  # ModelsDirError: the command prints the fix and exits 2
     manager = None if _media_only(config) else _model_pool(settings)
     _load_warm(manager, settings.warm_model_ids())
+    encoders = _encoders(config)
     try:
         wait_for_schema(settings)
-        worker_id = _register(config, settings, manager)
+        worker_id = _register(config, settings, manager, encoders)
         _check_stop()
     except StartAborted:
         log.info("Stopped while starting")
@@ -217,7 +242,7 @@ def _run() -> None:
             _mark_stopped(worker_id)
         dispose_sync()
         return
-    _serve(settings, config, worker_id, manager)
+    _serve(settings, config, worker_id, manager, encoders)
 
 
 def _mark_stopped(worker_id: uuid.UUID) -> None:
@@ -244,7 +269,13 @@ def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.
     return str(scratch.worker_dir(base, worker_id))
 
 
-def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, manager: Any) -> None:
+def _serve(
+    settings: DaemonSettings,
+    config: QueueConfig,
+    worker_id: uuid.UUID,
+    manager: Any,
+    encoders: frozenset[str] | None = None,
+) -> None:
     from specivo_speech.blob.factory import open_store
     from specivo_speech.media import runner
     from specivo_speech.media.policy import MediaPolicy
@@ -267,7 +298,7 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
         idle_unload_secs=settings.model_idle_unload_secs,
         idle_exit_secs=settings.idle_exit_after_secs,
         hurry=hurry_flag,
-        media_policy=MediaPolicy.from_settings(settings),
+        media_policy=replace(MediaPolicy.from_settings(settings), encoders=encoders),
     )
     recovery = LeaseRecovery(config).start()
     try:

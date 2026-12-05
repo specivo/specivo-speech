@@ -20,13 +20,25 @@ order.
 
 The running limit is soft: claims of the same tenant at the same moment each see the
 count before the others and may pass it by the number of such claims.
+
+**Tenant turns** (``Turns``, the ``media`` pool; added in 0.3.0). The running limit
+does nothing for a pool of one worker that runs one job at a time: between two jobs the
+tenant runs none, so a tenant that queued many conversions keeps every other tenant's
+media work (a transcription's prepare, too) behind them in queue order. So a worker
+remembers the tenants it served last in the pool, and a tenant it served yields its
+turn: when the pool's best job belongs to one of them, the claim reads the best job of
+the other tenants (the recently served excluded per row, as for the running limit) and
+takes it when its effective priority is as high. The most recently served tenants are
+excluded longest, so the tenants waiting are served in turn (round robin within a
+priority); priorities and ageing still decide first. Each extra read is one more
+index-ordered read of ``ix_jobs_claim``, at most ``len(recent) + 1`` of them.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -90,7 +102,7 @@ def _claimable(lane: Lane) -> Select:
     this order and stops at the first row that passes the filters, however many wait;
     the tenant's status (a primary-key probe) and the blocked tenants are per-row filters."""
     active = exists().where(tenants.c.id == jobs.c.tenant_id, tenants.c.status == _ACTIVE).correlate(jobs)
-    stmt = select(jobs.c.id, jobs.c.priority, jobs.c.run_after).where(
+    stmt = select(jobs.c.id, jobs.c.priority, jobs.c.run_after, jobs.c.tenant_id).where(
         jobs.c.status == _QUEUED, jobs.c.pool == lane.pool, jobs.c.run_after <= utcnow(), active
     )
     if lane.blocked:
@@ -111,6 +123,7 @@ class Head:
     effective: int
     run_after: datetime
     strict: bool
+    tenant_id: uuid.UUID | None = None
 
     def key(self) -> tuple[int, datetime, uuid.UUID]:
         return (-self.effective, self.run_after, self.id)
@@ -126,7 +139,7 @@ def _best_head(conn: Connection, lane: Lane, policy: ClaimPolicy) -> Head | None
     """The pool's best claimable job by effective priority (strict order without ageing)."""
     if policy.aging_secs <= 0:
         row = conn.execute(_claimable(lane)).first()
-        return None if row is None else Head(row.id, row.priority, row.priority, row.run_after, strict=True)
+        return None if row is None else Head(row.id, row.priority, row.priority, row.run_after, True, row.tenant_id)
     rows = _level_heads(conn, lane)
     if not rows:
         return None
@@ -139,11 +152,48 @@ def _best_head(conn: Connection, lane: Lane, policy: ClaimPolicy) -> Head | None
             aged_priority(r.priority, (now - r.run_after).total_seconds(), policy.aging_secs),
             r.run_after,
             False,
+            r.tenant_id,
         )
         for r in rows
     ]
     best = min(heads, key=Head.key)
-    return Head(best.id, best.priority, best.effective, best.run_after, strict=best.id == strict.id)
+    return replace(best, strict=best.id == strict.id)
+
+
+# -- tenant turns ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Turns:
+    """The tenants a worker served last in each pool, the most recent last (see the
+    module's docstring). Only pools listed here take turns."""
+
+    recent: dict[str, tuple[uuid.UUID, ...]]
+
+    def of(self, pool: str) -> tuple[uuid.UUID, ...]:
+        return self.recent.get(pool, ())
+
+
+def _yield_turn(conn: Connection, lane: Lane, policy: ClaimPolicy, head: Head, recent: tuple[uuid.UUID, ...]) -> Head:
+    """The best job of a tenant whose turn it is: ``head`` unless its tenant was served
+    recently and another tenant has a job of the same effective priority."""
+    if head.tenant_id not in recent:
+        return head
+    others = _best_head(conn, replace(lane, blocked=(*lane.blocked, head.tenant_id)), policy)
+    if others is None or others.effective < head.effective:
+        return head  # nobody else waits at this priority: no extra rounds
+    for size in range(len(recent), 0, -1):
+        excluded = recent[-size:]  # the most recently served first, fewer each round
+        if head.tenant_id not in excluded:
+            break
+        found = (
+            others
+            if excluded == (head.tenant_id,)
+            else _best_head(conn, replace(lane, blocked=(*lane.blocked, *excluded)), policy)
+        )
+        if found is not None and found.effective >= head.effective:
+            return replace(found, strict=False)
+    return head
 
 
 # -- affinity ------------------------------------------------------------------------
@@ -210,6 +260,15 @@ class Claimant:
     lease_secs: float
     affinity: Affinity | None = None
     policy: ClaimPolicy = ClaimPolicy()
+    turns: Turns | None = None
+
+    def head(self, conn: Connection, lane: Lane) -> Head | None:
+        """The pool's best job by effective priority, after tenant turns."""
+        head = _best_head(conn, lane, self.policy)
+        recent = self.turns.of(lane.pool) if self.turns is not None else ()
+        if head is None or not recent:
+            return head
+        return _yield_turn(conn, lane, self.policy, head, recent)
 
     def take(self, conn: Connection, lane: Lane, job_id: uuid.UUID | None = None) -> JobRow | None:
         """Claim the pool's best claimable job in strict order, or ``job_id`` when it is
@@ -254,7 +313,7 @@ class Claimant:
             job = self.take(conn, lane, head.id)
             if job is not None:
                 return job
-            head = _best_head(conn, lane, self.policy)
+            head = self.head(conn, lane)  # taken meanwhile: read again, tenant turns included
         return self.strict(conn, lane)
 
 
@@ -270,9 +329,10 @@ def claim_next(conn: Connection, pools: Sequence[str], claimant: Claimant) -> Jo
     """
     policy = claimant.policy
     lanes = [Lane(pool, _at_limit(conn, pool, policy)) for pool in pools]
-    if len(lanes) == 1 and policy.aging_secs <= 0:
+    turns = claimant.turns
+    if len(lanes) == 1 and policy.aging_secs <= 0 and (turns is None or not turns.of(lanes[0].pool)):
         return claimant.strict(conn, lanes[0])
-    heads = [(head, one) for one in lanes if (head := _best_head(conn, one, policy)) is not None]
+    heads = [(head, one) for one in lanes if (head := claimant.head(conn, one)) is not None]
     for head, one in sorted(heads, key=lambda item: item[0].key()):
         job = claimant.aged(conn, one, head)
         if job is not None:

@@ -7,6 +7,13 @@ conversion is reported done its output is decoded to nothing (``-f null``) once,
 ``-progress`` on standard output. The run goes through the runner like every other:
 audio decoders only, the plain containers, read access to that one file, the same
 limits as the conversion.
+
+The duration counts decoded **samples**, not timestamps (since 0.3.0): ``asetpts=N/SR/TB``
+gives every frame the time of the samples before it, so ``out_time_us`` is the number
+of samples over the sample rate. A gap in the file's timestamps adds nothing; the
+usage record of a conversion is this duration. It is used on the service's own outputs,
+whose sample rate is fixed (a rate change mid-stream restarts the count: see
+``media.convert.GAP_FILL``).
 """
 
 from __future__ import annotations
@@ -25,6 +32,9 @@ log = logging.getLogger("media.verify")
 # ``-progress`` writes a few hundred bytes every half second of wall time.
 _PROGRESS_BYTES = 1024 * 1024
 _OUT_TIME = b"out_time_us="
+# Each frame's time is the count of samples before it: the clock of the decoded audio,
+# whatever the container's timestamps say.
+SAMPLE_CLOCK = "asetpts=N/SR/TB"
 
 _TEMPLATE: tuple[Arg, ...] = (
     "-threads",
@@ -34,6 +44,8 @@ _TEMPLATE: tuple[Arg, ...] = (
     INPUT,
     "-map",
     "0:a:0",
+    "-af",
+    SAMPLE_CLOCK,
     "-f",
     "null",
     "-progress",
@@ -43,8 +55,8 @@ _TEMPLATE: tuple[Arg, ...] = (
 
 
 def parse_progress(stdout: bytes) -> int:
-    """The decoded duration in whole milliseconds: the last ``out_time_us`` (0 when
-    none, or ``N/A``: nothing was decoded)."""
+    """The decoded duration in whole milliseconds: the last ``out_time_us``, on the
+    sample clock (0 when none, or ``N/A``: nothing was decoded)."""
     last = 0
     for line in stdout.splitlines():
         if line.startswith(_OUT_TIME):

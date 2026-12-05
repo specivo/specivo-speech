@@ -2,16 +2,16 @@
 
 The job runs in the ``media`` pool (``workers.conversion_job``). Everything that can be
 refused now is refused with 422: a combination of options the preset does not take
-(``core.conversions``), a priority above the tenant's, and, when the file was probed
-before (its ``media`` is set), a stream it does not have or a clip that starts after its
-end. The request is stored with every default filled in (``request.conversion``).
+(``core.conversions``), a priority above the tenant's, a preset whose encoder the media
+workers' ffmpeg lacks (``preset_unavailable``, added in 0.3.0), and, when the file was
+probed before (its ``media`` is set), a stream it does not have or a clip that starts
+after its end. The request is stored with every default filled in (``request.conversion``).
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from typing import Any
 
 from fastapi import Request
 from sqlalchemy import Connection
@@ -21,7 +21,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.conversions import ConversionRequest
 from specivo_speech.api.v1.schemas.transcriptions import SourceRetention
-from specivo_speech.api.v1.services import admission, forms, webhooks
+from specivo_speech.api.v1.services import admission, capabilities, forms, webhooks
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
@@ -51,24 +51,23 @@ def options_of(body: ConversionRequest) -> conversions.Options:
         raise invalid_params(field_error(field, message) for field, message in exc.problems) from None
 
 
-def _check_against_media(file: FileRow, options: conversions.Options) -> None:
-    """What the file's probe already tells: the stream exists, the clip starts inside."""
-    media: dict[str, Any] = file.media or {}
-    streams = media.get("audio_streams")
-    problems: list[FieldError] = []
-    if isinstance(streams, list) and options.stream >= len(streams):
-        problems.append(field_error("stream", f"The file has {len(streams)} audio stream(s), counted from 0."))
-    duration = media.get("duration_ms")
-    # A video's duration is its header's until a conversion measured it: the worker decides.
-    if (
-        isinstance(duration, int)
-        and not media.get("has_video")
-        and options.start_ms is not None
-        and options.start_ms >= duration
-    ):
-        problems.append(field_error("start_ms", f"The recording is {duration} ms long; start before its end."))
+def check_against_media(file: FileRow, stream: int, start_ms: int | None = None) -> None:
+    """What the file's probe already tells (the media worker checks the same against its
+    own probe: ``core.conversions.source_problems``): the stream exists, a clip starts
+    inside an audio-only recording of exact length."""
+    known = conversions.KnownMedia.of_json(file.media)
+    problems = conversions.source_problems(known, stream, start_ms)
     if problems:
-        raise invalid_params(problems)
+        raise invalid_params(field_error(p.field, p.message) for p in problems)
+
+
+def check_preset(conn: Connection, preset: conversions.Preset) -> None:
+    """422 ``preset_unavailable`` when a live media worker's ffmpeg lacks the preset's
+    encoder (``workers.encoders``); a preset nobody checked yet is accepted."""
+    status = capabilities.preset_availability(conn)[preset]
+    if status == conversions.Availability.UNAVAILABLE:
+        message = f"This deployment cannot write the `{preset}` preset: its ffmpeg lacks the encoder."
+        raise ApiError(422, ErrorCode.PRESET_UNAVAILABLE, message, details={"preset": str(preset)})
 
 
 def check_priority(conn: Connection, tenant: TenantContext, priority: int) -> None:
@@ -92,7 +91,8 @@ class _Submit:
         # FOR SHARE: a delete of the file waits until the job is in (and then refuses).
         admission.lock_tenant(conn, tenant)  # tenant, then file: the order every submit locks in
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
-        _check_against_media(file, self.options)
+        check_against_media(file, self.options.stream, self.options.start_ms)
+        check_preset(conn, self.options.preset)
         webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
         audio_ms = admission.estimated_audio_ms(file, self.idem.settings)
         admission.admit(conn, tenant, self.idem.settings, pools=(pools.MEDIA,), audio_ms=audio_ms)

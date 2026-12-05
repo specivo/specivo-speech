@@ -42,6 +42,32 @@ def tone(target: Path, secs: float = 1.0, fmt: str = "wav") -> Path:
     return target
 
 
+def gapped(target: Path, secs: float = 3.0, gap_secs: float = 2.0, fmt: str = "matroska") -> Path:
+    """A tone of ``secs`` seconds at 48 kHz whose timestamps jump ``gap_secs`` after the
+    first second: its timeline is longer than its samples. ``matroska``: FLAC in
+    Matroska (an exact duration); ``mpegts``: AAC in MPEG-TS (an estimated one)."""
+    codec = {"matroska": "flac", "mpegts": "aac"}[fmt]
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={secs}",
+        "-af", f"asetpts='if(gte(N,48000),PTS+{gap_secs}/TB,PTS)'",
+        "-c:a", codec, "-f", fmt, str(target),
+    )  # fmt: skip
+    return target
+
+
+def rate_change(target: Path) -> Path:
+    """MP3 whose sample rate changes mid-stream: 3 s at 44.1 kHz, then 2 s at 22.05 kHz
+    (two files joined byte for byte). ffmpeg rebuilds its filter graph at the change."""
+    first, second = target.with_suffix(".a.mp3"), target.with_suffix(".b.mp3")
+    for made, rate, secs in ((first, 44100, 3), (second, 22050, 2)):
+        _ffmpeg(
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={rate}:duration={secs}",
+            "-c:a", "libmp3lame", "-write_xing", "0", "-f", "mp3", str(made),
+        )  # fmt: skip
+    target.write_bytes(first.read_bytes() + second.read_bytes())
+    return target
+
+
 def _has_encoder(name: str) -> bool:
     found = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, check=True)
     return f" {name} " in found.stdout

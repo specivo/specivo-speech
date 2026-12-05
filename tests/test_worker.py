@@ -469,7 +469,7 @@ def test_the_claim_carries_the_loaded_models(blobs: BlobStore, monkeypatch: pyte
     manager = FakeHost()
     manager.loaded = "gigaam-v4-ctc"
     seen: list[Any] = []
-    monkeypatch.setattr("specivo_speech.queue.claims.claim", lambda wid, config, held=(): seen.append(held))
+    monkeypatch.setattr("specivo_speech.queue.claims.claim", lambda wid, config, held=(), turns=None: seen.append(held))
     _worker(blobs, manager).round(threading.Event())
     assert seen == [["gigaam-v4-ctc"]]
 

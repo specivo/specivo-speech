@@ -77,6 +77,7 @@ class ErrorCode(StrEnum):
     FORMAT_UNAVAILABLE = "format_unavailable"
     PRIORITY_NOT_ALLOWED = "priority_not_allowed"
     INVALID_RANGES = "invalid_ranges"  # edits: ranges that conflict, or with the recording (added in 0.2.0)
+    PRESET_UNAVAILABLE = "preset_unavailable"  # the media workers' ffmpeg lacks the encoder (added in 0.3.0)
     # 429 (added in 0.3.0: rate limits, quotas, admission control)
     RATE_LIMITED = "rate_limited"
     QUOTA_EXCEEDED = "quota_exceeded"

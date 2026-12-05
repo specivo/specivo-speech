@@ -39,14 +39,20 @@ def test_settings(tmp_path):
     return local_settings(tmp_path)
 
 
-def _worker(store: BlobStore, pools: tuple[str, ...] = ("media",)) -> Worker:
+def _worker(store: BlobStore, pools: tuple[str, ...] = ("media",), encoders: list[str] | None = None) -> Worker:
     worker_id = new_id()
     with begin() as conn:
-        workers.register(conn, workers.NewWorker(id=worker_id, kind=pools[0], host="node-1", version="0.2.0"))
+        workers.register(
+            conn,
+            workers.NewWorker(
+                id=worker_id, kind=pools[0], host="node-1", version="0.2.0", pool=",".join(pools), encoders=encoders
+            ),
+        )
     queue = QueueConfig(
         pools=pools, heartbeat_secs=0.05, lease_secs=30, backoff_secs=60, poll_secs=0.01, shutdown_grace_secs=5
     )
-    return Worker(worker_id=worker_id, manager=None, blobs=store, config=queue, media_policy=MediaPolicy(threads=1))
+    policy = MediaPolicy(threads=1, encoders=frozenset(encoders) if encoders is not None else None)
+    return Worker(worker_id=worker_id, manager=None, blobs=store, config=queue, media_policy=policy)
 
 
 async def _convert(client: AsyncClient, file_id: str, headers=None, **options: Any):
@@ -585,3 +591,67 @@ async def test_a_conversion_killed_from_outside_is_retried_once_then_media_faile
     assert _worker(store).round(threading.Event())
     job = await _job(client, job_id)
     assert (job["status"], job["error"]["code"]) == ("failed", "media_failed")
+
+
+# -- preset availability (added in 0.3.0) -------------------------------------------------------
+
+
+async def _presets(client: AsyncClient) -> dict[str, str]:
+    resp = await client.get("/v1/capabilities", headers=auth_headers())
+    assert resp.status_code == 200, resp.text
+    return {p["name"]: p["status"] for p in resp.json()["conversion_presets"]}
+
+
+async def test_a_preset_the_media_workers_cannot_write_is_refused_at_submit(client: AsyncClient, test_settings) -> None:
+    store = helpers.store_of(test_settings)
+    source = await upload(client)
+    assert set((await _presets(client)).values()) == {"unknown"}  # no media worker checked yet
+    assert (await _convert(client, source["id"], preset="playback")).status_code == 202  # it waits for one
+    _worker(store, encoders=["aac", "flac"])  # this worker's ffmpeg has no libopus
+    assert await _presets(client) == {
+        "playback": "unavailable",
+        "playback-aac": "available",
+        "recognition": "available",
+        "archive": "available",
+    }
+    found = error(await _convert(client, source["id"], preset="playback"), 422)
+    assert (found["code"], found["details"]) == ("preset_unavailable", {"preset": "playback"})
+    assert (await _convert(client, source["id"], preset="playback-aac")).status_code == 202
+
+
+async def test_a_queued_job_whose_encoder_is_missing_fails_without_blaming_the_file(
+    client: AsyncClient, test_settings, tmp_path: Path
+) -> None:
+    store = helpers.store_of(test_settings)
+    source = await upload(client, media_samples.tone(tmp_path / "t.wav").read_bytes(), part_name="t.wav")
+    resp = await _convert(client, source["id"], preset="playback")  # submitted before any worker checked
+    assert _worker(store, encoders=["flac"]).round(threading.Event())
+    failed = await _job(client, resp.json()["id"])
+    assert (failed["status"], failed["error"]["code"]) == ("failed", "preset_unavailable")
+    assert failed["error"]["message"] == MEDIA_REFUSALS["preset_unavailable"]
+
+
+async def test_the_operator_sees_each_workers_encoders(client: AsyncClient, test_settings) -> None:
+    from tests.conftest import operator_headers
+
+    _worker(helpers.store_of(test_settings), encoders=["flac", "libopus"])
+    resp = await client.get("/v1/admin/status", headers=operator_headers())
+    assert resp.status_code == 200, resp.text
+    assert ["flac", "libopus"] in [w["encoders"] for w in resp.json()["workers"]]
+
+
+# -- usage from samples (added in 0.3.0) ------------------------------------------------------------
+
+
+async def test_usage_is_the_audio_the_output_holds(client: AsyncClient, test_settings, tmp_path: Path) -> None:
+    """Counted in samples: a gap in the input is in the output as silence, so it counts."""
+    store = helpers.store_of(test_settings)
+    gapped = media_samples.gapped(tmp_path / "g.ts", secs=3, gap_secs=2, fmt="mpegts")  # a five-second timeline
+    source = await upload(client, gapped.read_bytes(), part_name="g.ts")
+    resp = await _convert(client, source["id"], preset="playback-aac")
+    assert _worker(store).round(threading.Event())
+    done = await _job(client, resp.json()["id"])
+    assert done["status"] == "succeeded", done["error"]
+    (used,) = [r for r in _rows(usage_records) if r["kind"] == "conversion"]
+    assert used["audio_ms"] == done["result"]["outputs"][0]["duration_ms"]
+    assert abs(used["audio_ms"] - 5000) < 250

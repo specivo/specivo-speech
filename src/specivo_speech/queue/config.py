@@ -42,6 +42,9 @@ class QueueConfig:
     # and the running jobs of one tenant per pool (0: no limit; see ClaimPolicy).
     aging_secs: float = 30 * 60
     max_running_per_tenant: int = 0
+    # Tenant turns in the media pool: how many served tenants a worker remembers (0: off;
+    # see store.repos.claiming.Turns).
+    tenant_turns: int = 8
 
     @classmethod
     def from_settings(cls, s: QueueSettings) -> QueueConfig:
@@ -63,6 +66,7 @@ class QueueConfig:
             affinity_window=s.claim_affinity_window,
             aging_secs=s.priority_aging_minutes * 60,
             max_running_per_tenant=s.tenant_max_running_jobs,
+            tenant_turns=s.claim_tenant_turns,
         )
 
     def backoff_for(self, earlier_failures: int, rand: Callable[[], float] = random.random) -> float:

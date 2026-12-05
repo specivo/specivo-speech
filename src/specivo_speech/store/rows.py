@@ -210,6 +210,8 @@ class WorkerRow:
     current_job_id: uuid.UUID | None
     started_at: datetime
     heartbeat_at: datetime
+    # The preset encoders its ffmpeg has (a media worker); None: not checked.
+    encoders: list[str] | None = None
 
     @property
     def pools(self) -> list[str]:

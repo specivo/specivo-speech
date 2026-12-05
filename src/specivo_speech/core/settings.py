@@ -583,6 +583,11 @@ class QueueSettings(RunningLimitSettings):
     claim_affinity_max_skip_secs: float = Field(default=120.0, ge=0, alias="CLAIM_AFFINITY_MAX_SKIP_SECS")
     # How many of the best claimable jobs a claim looks at for one whose models are held.
     claim_affinity_window: int = Field(default=32, ge=1, le=1000, alias="CLAIM_AFFINITY_WINDOW")
+    # Tenant turns in the media pool (added in 0.3.0): a worker remembers the last this many
+    # tenants it served there, and a tenant it served yields its turn to another tenant's job
+    # of the same effective priority, so one tenant's conversions cannot hold every other
+    # tenant's media work behind them on a small media pool (0: off, strict queue order).
+    claim_tenant_turns: int = Field(default=8, ge=0, le=64, alias="CLAIM_TENANT_TURNS")
     # Ageing: a queued job's priority counts one higher for every PRIORITY_AGING_MINUTES it
     # has been claimable, up to 9, so low priorities are delayed but never stuck (0: off).
     priority_aging_minutes: float = Field(default=30.0, ge=0, le=10_000, alias="PRIORITY_AGING_MINUTES")

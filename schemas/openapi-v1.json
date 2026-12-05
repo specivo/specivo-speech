@@ -2182,7 +2182,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`, `priority_not_allowed`.",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`, `preset_unavailable`, `priority_not_allowed`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2506,7 +2506,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`, `invalid_ranges`, `priority_not_allowed`.",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`, `invalid_ranges`, `preset_unavailable`, `priority_not_allowed`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9758,6 +9758,14 @@
           },
           "limits": {
             "$ref": "#/components/schemas/Limits"
+          },
+          "conversion_presets": {
+            "items": {
+              "$ref": "#/components/schemas/PresetInfo"
+            },
+            "type": "array",
+            "title": "Conversion Presets",
+            "description": "The conversion presets and whether the media workers' ffmpeg can write each. Added in 0.3.0."
           }
         },
         "type": "object",
@@ -10373,6 +10381,7 @@
               "format_unavailable",
               "priority_not_allowed",
               "invalid_ranges",
+              "preset_unavailable",
               "rate_limited",
               "quota_exceeded",
               "queue_full",
@@ -10749,6 +10758,7 @@
               "range_out_of_bounds",
               "range_too_short",
               "beep_too_high",
+              "preset_unavailable",
               "handover_limit",
               "invalid_request",
               "model_not_installed",
@@ -12293,6 +12303,38 @@
         ],
         "title": "PoolStatus",
         "description": "One worker pool's open jobs over every tenant."
+      },
+      "PresetInfo": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "The preset (`preset` of a conversion or edit). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "playback",
+              "playback-aac",
+              "recognition",
+              "archive"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "`available`: every running media worker that checked its ffmpeg has the preset's encoder. `unavailable`: one of them lacks it; a conversion or edit that writes the preset is refused with `preset_unavailable`. `unknown`: no running media worker has checked yet; a job waits for one. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "available",
+              "unavailable",
+              "unknown"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "status"
+        ],
+        "title": "PresetInfo",
+        "description": "Whether the media workers can write one conversion preset (added in 0.3.0)."
       },
       "QuotaLimits": {
         "properties": {
@@ -14547,6 +14589,21 @@
             "format": "date-time",
             "title": "Heartbeat At",
             "description": "Its last sign of life."
+          },
+          "encoders": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Encoders",
+            "description": "The conversion presets' encoders its ffmpeg has (`libopus`, `aac`, `flac`), checked at its start; null when it did not check (no `media` pool, an older release, or the check failed). Added in 0.3.0."
           }
         },
         "type": "object",
