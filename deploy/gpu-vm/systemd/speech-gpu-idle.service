@@ -1,0 +1,20 @@
+# Example host action after an idle exit of the GPU daemon: YOU decide what idle means for
+# this host. It runs only after speech-gpu.service ended on its own with exit code 0
+# (the marker file), never after a manual stop or a failure.
+#
+# The default below powers the machine off, which on most cloud providers stops the
+# billing of a stopped instance (check yours: some bill until the instance is deleted).
+# Replace it to suit: call your provider's CLI to stop the instance, scale a group to
+# zero, or only log the event. Starting the machine again when work arrives is the job of
+# a scaler outside the service: it can read speech_jobs_queued from the metrics endpoint
+# or GET /v1/admin/status of the always-on deployment.
+[Unit]
+Description=Host action after an idle exit of the Specivo Speech GPU daemon
+ConditionPathExists=/run/speech-gpu-idle
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl poweroff
+# Alternatives, one at a time:
+#ExecStart=/usr/bin/logger -t speech-gpu "idle exit; leaving the machine on"
+#ExecStart=/usr/local/bin/stop-my-instance
