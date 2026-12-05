@@ -220,6 +220,9 @@ Rules:
   audit row of every deletion (causes `api`, `delete_source`, `retention`, `job_delete`,
   `expiry`, `purge`). A tenant purge (`tenants purge`, then `housekeeper/purge.py`) deletes
   every row and blob of the tenant except `usage_records`.
+  Rows stored before 0.2.0 get a date only from the operator's `retention backfill`
+  (`housekeeper/backfill.py`), by the same rules as new rows (`core.retention.source_expiry`,
+  `new_job_expiry`, `job_periods`); never date old rows on their own (that deletes data).
 
 ## Build and test
 

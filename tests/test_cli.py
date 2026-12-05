@@ -31,7 +31,17 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
 
 
 def test_every_documented_command_exists() -> None:
-    assert set(cli.COMMANDS) == {"api", "daemon", "housekeeper", "realtime", "migrate", "tenants", "keys", "models"}
+    assert set(cli.COMMANDS) == {
+        "api",
+        "daemon",
+        "housekeeper",
+        "realtime",
+        "migrate",
+        "tenants",
+        "keys",
+        "models",
+        "retention",
+    }
     assert all(f"  {name}" in cli.USAGE for name in cli.COMMANDS)
 
 
@@ -45,6 +55,7 @@ def test_every_documented_command_exists() -> None:
         ["tenants", "list"],
         ["keys", "list"],
         ["models", "list"],
+        ["retention", "backfill", "--dry-run"],
     ],
 )
 def test_dispatches_to_the_command_with_the_remaining_arguments(recorded, argv: list[str]) -> None:
@@ -87,7 +98,7 @@ def test_migrate_dispatch_reaches_the_runner(monkeypatch: pytest.MonkeyPatch) ->
 
 # --- per-subcommand parsers ----------------------------------------------------------
 
-_SUBCOMMANDS = ["api", "daemon", "realtime", "migrate", "tenants", "keys", "models"]
+_SUBCOMMANDS = ["api", "daemon", "realtime", "migrate", "tenants", "keys", "models", "retention"]
 
 # Libraries of the extras: the base install has none of them. The wrapper makes them
 # unimportable, so a subcommand whose --help imports one fails here.
@@ -142,8 +153,8 @@ def test_the_base_install_wrapper_blocks_the_extras(tmp_path) -> None:
 
 @pytest.mark.parametrize(
     "command",
-    [[name] for name in _SUBCOMMANDS if name not in ("keys", "tenants", "models")]
-    + [["keys", "list"], ["tenants", "list"], ["models", "list"]],
+    [[name] for name in _SUBCOMMANDS if name not in ("keys", "tenants", "models", "retention")]
+    + [["keys", "list"], ["tenants", "list"], ["models", "list"], ["retention", "backfill"]],
     ids=" ".join,
 )
 def test_unknown_arguments_are_refused_with_exit_2(command: list[str], capsys, monkeypatch: pytest.MonkeyPatch) -> None:

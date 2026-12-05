@@ -159,13 +159,74 @@ A receipt never holds content, file names, client references or metadata.
 - **Backups** of the database and of the blob store keep what they hold until they expire.
 - **Copies** that a client downloaded, and blocks on the storage device, are beyond the service.
 
-## Upgrading from earlier builds
+## Dating data from before 0.2.0
 
 Rows stored before 0.2.0 have no expiry and are kept until deleted. So are the transcripts,
 outputs and records of jobs submitted before the upgrade, even when they finish after it: their
-periods are fixed at submit, and they have none. Only data of uploads and jobs made after the
-upgrade expires. To expire older data, delete it through the API, or purge the tenant. See
-[Upgrading to 0.2.0](../upgrading.md#upgrading-to-020).
+periods are fixed at submit, and they have none. The upgrade does not change that on its own,
+because dating old data deletes the part of it that is past its date. The operator does it
+with one command, after a look at what it would do:
+
+```sh
+specivo-speech retention backfill --dry-run   # count only, change nothing
+specivo-speech retention backfill             # store the dates
+```
+
+It gives every row without an expiry the date a row stored now would get, from the current
+`RETENTION_*` defaults and caps and each tenant's own periods (within the caps):
+
+| Kind in the report | Gets | Counted from |
+|---|---|---|
+| `jobs` (ended) | the record's expiry (job period) | when the job ended |
+| `open jobs` (queued or running) | their periods, stored in `request.expiry`; the record is dated when the job ends | |
+| `transcripts` | the transcript period of their job | when it was stored |
+| `outputs` (conversions, edits) | the output period of the job that wrote it | when it was made |
+| `uploads` | the upload period, counted again after each later job | the end of the last job that read it, or the upload |
+| `receipts` | nothing: counted only | when it was written (`RETENTION_RECEIPT_DAYS`) |
+
+- A job submitted from 0.2.0 on stored its periods: it, its transcript and its outputs go by
+  those. Every other row goes by its tenant's periods now.
+- A row whose period is `0` (kept until deleted) stays without a date (`kept` in the report).
+- Recognition audio has no date of its own (it goes with its upload). Tenants being purged are
+  skipped.
+
+The report, one line per kind and tenant:
+
+```text
+Retention backfill, dry run: nothing was changed.
+
+kind         tenant                       rows  past due   held   kept  next expiry
+jobs         acme                          120        12      0      0  2026-12-20 09:14 UTC
+open jobs    acme                            2         0      0      0  -
+transcripts  acme                          118        64      0      0  2026-12-06 11:02 UTC
+uploads      acme                          120       117      1      0  2026-12-06 08:40 UTC
+
+rows: without an expiry; past due: their date has passed; held: past due, but a queued or running job reads the file; kept: kept until deleted (no date); open jobs: periods stored, dated when they end.
+WARNING: 193 rows would be dated in the past. The housekeeper deletes them at its next retention sweep (every HOUSEKEEPER_SWEEP_SECS), with their blobs.
+1 files past due are read by a queued or running job: they stay until it ends.
+1 running jobs read their request before their periods were stored: what they store in this run gets no expiry. Run this command again after they end.
+Run `specivo-speech retention backfill` without --dry-run to store these dates.
+```
+
+- **`past due`** rows are deleted at the housekeeper's next sweep once the command has run
+  (a job record waits for its transcript if that is kept longer). If that is more than you
+  want, raise the periods first and run the dry run again.
+- **Jobs in flight keep their data.** A file that a queued or running job reads is never
+  deleted while it does (`held`); an upload then gets its period again from the end of that
+  job. Queued jobs store their periods, so what they make expires like new data. A running job
+  read its request before the backfill: what it stores in this run gets no date, and the report
+  says how many there are. Run the command again after they end.
+- **Safe to repeat, and beside the running service.** It works per tenant, `--batch` rows (500
+  by default) per transaction, and changes only rows that still have no date (a job only while
+  it is in the state it was read in). A second run changes nothing that has one.
+- **Exit codes:** `0` done (dry run or not); `1` the database schema is not current (run
+  `specivo-speech migrate` first); `2` a bad argument or an invalid setting (for example a
+  `RETENTION_*` default above its cap), with a message naming it.
+- It needs the database settings and the same `RETENTION_*` settings as the API and the
+  housekeeper; run it where they run (for example `docker compose exec housekeeper
+  specivo-speech retention backfill --dry-run`).
+
+See [Upgrading to 0.2.0](../upgrading.md#upgrading-to-020).
 
 ## What's next
 

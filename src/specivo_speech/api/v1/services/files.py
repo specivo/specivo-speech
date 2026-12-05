@@ -34,6 +34,7 @@ from specivo_speech.api.v1.services.creates import (
 )
 from specivo_speech.blob.base import BlobStore, TenantBlobs
 from specivo_speech.core.errors import FileInUse
+from specivo_speech.core.retention import SourceExpiry, source_expiry
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
@@ -118,12 +119,12 @@ class _Create:
         self, conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, request_hash: str
     ) -> FileRow:
         own = retention.periods(conn, tenant, self.settings)
-        row = files.create(conn, tenant, new_file(stored, fields, retention.source_expiry(own, fields.ttl_seconds)))
+        row = files.create(conn, tenant, new_file(stored, fields, source_expiry(own, fields.ttl_seconds)))
         self.idem.complete(conn, Created(FILE, row.id, 201, request_hash))
         return row
 
 
-def new_file(stored: StoredUpload, fields: FileFields, expiry: retention.SourceExpiry) -> files.NewFile:
+def new_file(stored: StoredUpload, fields: FileFields, expiry: SourceExpiry) -> files.NewFile:
     return files.NewFile(
         id=stored.file_id,
         blob_key=stored.key,
