@@ -5,8 +5,8 @@
 
 RUN = uv run --frozen
 # The extras of the development environment: the API, the S3 client, the CPU engines (mocked in the
-# tests, but imported) and the dev tools.
-EXTRAS = --extra server --extra s3 --extra daemon-cpu --extra dev
+# tests, but imported), OpenTelemetry (its tests) and the dev tools.
+EXTRAS = --extra server --extra s3 --extra daemon-cpu --extra otel --extra dev
 
 # PostgreSQL image of the test and dev stacks.
 SPECIVO_SPEECH_PG_IMAGE ?= postgres:19

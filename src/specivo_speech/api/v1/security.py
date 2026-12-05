@@ -32,7 +32,7 @@ from specivo_speech.api import rate_limit
 from specivo_speech.api.auth import KEY_CHECKS, Principal, Restriction, authenticate, check_restrictions, record_use
 from specivo_speech.api.v1.errors import ApiError, ErrorCode
 from specivo_speech.api.v1.settings import ApiSettings
-from specivo_speech.core import keys
+from specivo_speech.core import keys, metrics
 from specivo_speech.core.settings import Settings
 
 _bearer = HTTPBearer(auto_error=False, description="An API key, `ssk_...`.")
@@ -63,6 +63,7 @@ async def _authenticated(token: str | None, host: str | None, settings: Settings
     budget = rate_limit.Budget(settings.auth_failures_per_minute, settings.auth_failure_burst)
     wait = rate_limit.AUTH_FAILURES.refused(attempt, budget)
     if wait is not None:
+        metrics.RATE_LIMIT_REFUSALS.labels("failed_keys").inc()
         raise _rate_limited(wait)
     principal = await authenticate(token)
     if principal is None:
@@ -82,6 +83,8 @@ def _within_rate(request: Request, principal: Principal, settings: Settings) -> 
     if verdict.headers:
         request.state.rate_limit_headers = {k: v for k, v in verdict.headers.items() if k != "Retry-After"}
     if not verdict.allowed:
+        for name in verdict.refused_by:
+            metrics.RATE_LIMIT_REFUSALS.labels(metrics.label(name)).inc()
         raise _rate_limited(verdict.retry_after, verdict.headers)
 
 

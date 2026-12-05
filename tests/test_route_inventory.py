@@ -21,6 +21,7 @@ API_OPEN = {
     ("GET", "/v1/openapi.json"),
 }
 API_ROUTES = API_OPEN | {
+    ("GET", "/metrics"),  # operator scope
     ("POST", "/v1/files"),
     ("GET", "/v1/files"),
     ("GET", "/v1/files/{file_id}"),
@@ -64,6 +65,7 @@ REALTIME_OPEN = {
     ("GET", "/api/v1/recognize/health"),  # deprecated in 0.2.0
 }
 REALTIME_ROUTES = REALTIME_OPEN | {
+    ("GET", "/metrics"),  # operator scope
     ("POST", "/v1/recognize"),
     # Deprecated in 0.2.0.
     ("GET", "/api/v1/recognize/status"),

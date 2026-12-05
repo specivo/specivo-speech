@@ -54,6 +54,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from specivo_speech.core import metrics, tracing
 from specivo_speech.engines import memory
 from specivo_speech.registry import installed
 from specivo_speech.registry.catalogue import Catalogue, ModelEntry, UnknownModel, primary
@@ -124,6 +125,11 @@ ADAPTERS: dict[str, Callable[[], Any]] = {
 
 class ModelDoesNotFit(RuntimeError):
     """A model needs more memory than the budget leaves beside the warm models."""
+
+
+def _labels(slot: _Slot) -> tuple[str, str]:
+    """``model`` and ``device`` of the ``speech_model_*`` metrics."""
+    return metrics.label(slot.entry.id), metrics.label(slot.device)
 
 
 def domain_of(device: str) -> str:
@@ -309,6 +315,7 @@ class ModelPool:
             for slot in idle:
                 self._unload(slot)
                 self.stats.idle_unloads[slot.entry.id] += 1
+                metrics.MODEL_EVICTIONS.labels(*_labels(slot), "idle").inc()
                 log.info("Model %s unloaded after %.0fs without use; %s", slot.entry.id, now - slot.last_used, self)
             if idle:
                 memory.trim_process_memory()
@@ -536,6 +543,7 @@ class ModelPool:
         self._inflation = max(self._inflation, victim.credit)
         self._unload(victim)
         self.stats.evictions[victim.entry.id] += 1
+        metrics.MODEL_EVICTIONS.labels(*_labels(victim), "room").inc()
         log.info("Model %s unloaded to make room for %s (%s); %s", victim.entry.id, wanted.entry.id, why, self)
 
     def _unload(self, slot: _Slot) -> None:
@@ -544,12 +552,14 @@ class ModelPool:
         except Exception as exc:
             log.warning("Unloading %s failed: %s", slot.entry.id, exc)
         slot.loaded = False
+        metrics.MODEL_LOADED.labels(*_labels(slot)).set(0)
 
     def _load(self, slot: _Slot) -> None:
         log.info("Loading %s %s on %s (%d MB)", slot.kind, slot.entry.id, slot.device, slot.need_mb)
         started = self.clock()
         try:
-            slot.adapter.load(slot.entry, slot.device, self.compute_type)
+            with tracing.span("model.load", model_id=slot.entry.id, device=slot.device):
+                slot.adapter.load(slot.entry, slot.device, self.compute_type)
         except BaseException as exc:
             # A load that failed half way may hold memory the budget does not count. The
             # traceback's frames still reference the partial model: clear their locals
@@ -564,6 +574,8 @@ class ModelPool:
         slot.load_secs = max(took, slot.load_secs or 0.0)
         slot.loaded = True
         self.stats.loads[slot.entry.id] += 1
+        metrics.MODEL_LOADED.labels(*_labels(slot)).set(1)
+        metrics.MODEL_LOAD_SECONDS.labels(*_labels(slot)).observe(took)
         log.info("Model %s loaded in %.1fs; %s", slot.entry.id, took, self)
 
     def _use(self, slot: _Slot) -> None:

@@ -15,6 +15,7 @@ from typing import Any
 
 from sqlalchemy import Connection
 
+from specivo_speech.core import metrics
 from specivo_speech.core.errors import ToolKilled
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
@@ -113,6 +114,17 @@ def job_cancelled(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, vi
     outbox.add(conn, tenant, event_type="job.cancelled", subject_id=job_id, payload={"job_id": str(job_id)})
 
 
+def _count(job: JobRow, status: str, code: str) -> None:
+    """``speech_job_failures_total`` (and a retry, or the job's end)."""
+    pool, kind = metrics.label(job.pool), metrics.label(job.type)
+    outcome = "retry" if status == "queued" else status
+    metrics.JOB_FAILURES.labels(kind, pool, metrics.label(code), outcome).inc()
+    if status == "queued":
+        metrics.RETRIES.labels(pool).inc()
+    else:
+        metrics.JOBS_FINISHED.labels(kind, status, pool).inc()
+
+
 def record_failure(
     job: JobRow, exc: BaseException, worker_id: uuid.UUID, config: QueueConfig
 ) -> jobs.FailureOutcome | None:
@@ -136,6 +148,7 @@ def record_failure(
         else:
             job_events.add(conn, tenant, job.id, "failed", {"attempts": outcome.attempts, "code": details["code"]})
             job_failed(conn, tenant, job.id, details)
+    _count(job, outcome.status, str(details["code"]))
     if outcome.status == "queued":
         log.warning("Job %s will be retried in %.0fs (attempt %d failed)", job.id, outcome.delay_secs, outcome.attempts)
     elif outcome.status == "cancelled":

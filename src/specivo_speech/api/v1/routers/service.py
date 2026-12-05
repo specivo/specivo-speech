@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter
+from fastapi.responses import Response
 
 from specivo_speech.api.blobs import Blobs
 from specivo_speech.api.v1.routers._contract import OPERATOR, READ, route
@@ -11,6 +12,7 @@ from specivo_speech.api.v1.schemas.health import Liveness, Readiness
 from specivo_speech.api.v1.schemas.service import Capabilities, ModelList
 from specivo_speech.api.v1.services import capabilities, status
 from specivo_speech.api.v1.settings import ApiSettings
+from specivo_speech.core import metrics
 from specivo_speech.store.engine import abegin
 
 # Outside /v1: probes of load balancers and orchestrators.
@@ -35,6 +37,36 @@ async def readyz(store: Blobs) -> Readiness:
     which check failed."""
     await status.check_ready(store)
     return Readiness()
+
+
+METRICS_ROUTE: dict = route(
+    scope=OPERATOR,
+    extra_responses={
+        200: {
+            "description": "The process's metrics in the Prometheus text format (version 0.0.4).",
+            "content": {"text/plain": {"schema": {"type": "string"}}},
+        }
+    },
+)
+
+
+async def get_metrics() -> Response:
+    """This process's metrics in the Prometheus text format: request counts and times, jobs
+    submitted, rate-limit refusals, error codes. The `operator` scope only. Labels carry no
+    id of a job, file or key and no content; the list of metrics is in the operator guide.
+    The same text, without a key, on `METRICS_PORT` when it is set."""
+    return Response(metrics.render(), media_type=metrics.CONTENT_TYPE)
+
+
+probes.add_api_route(
+    "/metrics",
+    get_metrics,
+    methods=["GET"],
+    summary="Metrics",
+    tags=["admin"],
+    response_class=Response,
+    **METRICS_ROUTE,
+)
 
 
 @router.get(

@@ -49,7 +49,7 @@ from typing import Any
 
 from specivo_speech.blob import scratch
 from specivo_speech.blob.base import BlobStore
-from specivo_speech.core import pools
+from specivo_speech.core import logs, metrics, pools, tracing
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
@@ -74,6 +74,22 @@ log = logging.getLogger("daemon.worker")
 
 CONVERSION = "conversion"
 EDIT = "edit"
+
+
+def _finished(job: JobRow, status: str) -> None:
+    metrics.JOBS_FINISHED.labels(metrics.label(job.type), status, metrics.label(job.pool)).inc()
+
+
+class Outcome:
+    """How one claim of a job ended on this worker (the ``outcome`` of its span)."""
+
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"  # an attempt failed: retried later, or the job failed
+    CANCELLED = "cancelled"
+    HANDED_OVER = "handed_over"
+    HANDED_BACK = "handed_back"
+    LOST = "lost"
+
 
 _MAX_RECONNECT_DELAY = 30.0
 
@@ -149,8 +165,19 @@ class Worker:
             scratch.touch(self.blobs.scratch_dir)
 
     def work_on(self, job: JobRow, shutdown: threading.Event | None = None) -> None:
+        started = time.monotonic()
+        with logs.bind_job(job.id), tracing.span("job", parent=job.trace_parent, job_id=str(job.id)) as span:
+            span.set("job.type", job.type)
+            span.set("job.pool", job.pool)
+            span.set("tenant.id", str(job.tenant_id))
+            span.set("job.attempt", job.attempts + 1)
+            outcome = self._supervised(job, shutdown or threading.Event())
+            span.set("outcome", outcome)
+        metrics.JOB_SECONDS.labels(metrics.label(job.type), metrics.label(job.pool)).observe(time.monotonic() - started)
+
+    def _supervised(self, job: JobRow, shutdown: threading.Event) -> str:
+        """Run the job in its thread under the supervisor; how it ended (``Outcome``)."""
         log.info("Processing job %s (tenant %s, pool %s)", job.id, job.tenant_id, job.pool)
-        shutdown = shutdown or threading.Event()
         thread = JobThread(lambda stop: self._process(job, stop), f"job-{job.id}")
         grace = Grace(self.config.shutdown_grace_secs, self.config.finish_grace_secs)
         heartbeat = claims.Heartbeat(
@@ -163,9 +190,9 @@ class Worker:
             self.abandoned, self.abandoned_thread = True, thread
             log.warning("Job %s still running at the end of the shutdown grace period; handing it back", job.id)
             self._hand_back(job)
-            return
+            return Outcome.HANDED_BACK
         try:
-            self._conclude(job, thread.error, thread.stop)
+            return self._conclude(job, thread.error, thread.stop)
         finally:
             self._back_to_idle()
 
@@ -179,27 +206,44 @@ class Worker:
         else:
             transcribe_job.process(job, self.manager, self.worker_id, self.blobs, stop)
 
-    def _conclude(self, job: JobRow, error: BaseException | None, stop: StopSignal) -> None:
+    def _conclude(self, job: JobRow, error: BaseException | None, stop: StopSignal) -> str:
+        """Record how the job's thread ended; that ending (``Outcome``)."""
         if error is None:
-            return
-        if isinstance(error, HandedOver) and error.status == "cancelled":
-            log.info("Job %s cancelled at its hand-over to pool %s", job.id, error.pool)
-        elif isinstance(error, HandedOver):
-            log.info("Job %s handed over to pool %s", job.id, error.pool)
-        elif isinstance(error, LostClaim) or stop.reason == LEASE_LOST:
-            log.warning("Job %s is no longer ours (lease lost, handed on or deleted); its result is dropped", job.id)
-        elif isinstance(error, StageStopped) and stop.reason == CANCELLED:
-            self._end_cancelled(job)
-        elif isinstance(error, StageStopped):
-            self._hand_back(job)
-        elif isinstance(error, MediaRefused):
+            _finished(job, "succeeded")
+            return Outcome.SUCCEEDED
+        stopped = self._stopped(job, error, stop)
+        if stopped is not None:
+            return stopped
+        if isinstance(error, MediaRefused):
             # A refused upload is the file's fault, not the service's: no traceback.
             log.info("Job %s refused its input: %s", job.id, error)
-            self._record_or_keep(job, error)
         else:
-            # The full text stays in this log; the job records a code and a fixed message.
-            log.error("Job %s failed: %s", job.id, error, exc_info=error)
-            self._record_or_keep(job, error)
+            # The stack without the exceptions' messages (they may quote content); the job
+            # records a code and a fixed message.
+            log.error("Job %s failed: %s\n%s", job.id, type(error).__name__, logs.stack_without_messages(error))
+        self._record_or_keep(job, error)
+        return Outcome.FAILED
+
+    def _stopped(self, job: JobRow, error: BaseException, stop: StopSignal) -> str | None:
+        """The ending of a job that stopped without failing (handed over or back, lost,
+        cancelled); None for a failure."""
+        if isinstance(error, HandedOver):
+            if error.status == "cancelled":
+                log.info("Job %s cancelled at its hand-over to pool %s", job.id, error.pool)
+                _finished(job, "cancelled")
+                return Outcome.CANCELLED
+            log.info("Job %s handed over to pool %s", job.id, error.pool)
+            return Outcome.HANDED_OVER
+        if isinstance(error, LostClaim) or stop.reason == LEASE_LOST:
+            log.warning("Job %s is no longer ours (lease lost, handed on or deleted); its result is dropped", job.id)
+            return Outcome.LOST
+        if not isinstance(error, StageStopped):
+            return None
+        if stop.reason == CANCELLED:
+            self._end_cancelled(job)
+            return Outcome.CANCELLED
+        self._hand_back(job)
+        return Outcome.HANDED_BACK
 
     def record_failure(self, job: JobRow, error: BaseException) -> None:
         outcome = failures.record_failure(job, error, self.worker_id, self.config)

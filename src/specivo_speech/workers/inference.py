@@ -286,8 +286,11 @@ class Job:
     stop: StopSignal
 
 
-def run(job: Job, planned: list[PlannedStage], audio: AudioRef, scratch_base: Path | None) -> RunResult:
-    """The job's stages (``stages``) on ``audio``; raises what the runner raises."""
+def run(
+    job: Job, planned: list[PlannedStage], audio: AudioRef, scratch_base: Path | None, device: str = ""
+) -> RunResult:
+    """The job's stages (``stages``) on ``audio``; raises what the runner raises.
+    ``device``: the worker's, for the stage metrics."""
     state = PipelineState(audio=audio, chunks=())
     with job_scratch(scratch_base, job.row.id) as scratch:
         runner = Runner(
@@ -296,6 +299,7 @@ def run(job: Job, planned: list[PlannedStage], audio: AudioRef, scratch_base: Pa
             stop=job.stop,
             scratch_dir=scratch,
             last_attempt=job.row.attempts + 1 >= job.row.max_attempts,
+            device=device,
         )
         return runner.run(planned, state)
 

@@ -280,7 +280,7 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
     """The job's stages through the runner (the model is loaded inside, untimed)."""
     job_plan = Plan.from_json(job.row.plan)
     planned = inference.stages(job_plan, manager, _audio_ref(audio), vad_options(), detection_policy())
-    result = inference.run(job, planned, _audio_ref(audio), scratch)
+    result = inference.run(job, planned, _audio_ref(audio), scratch, getattr(manager, "device", ""))
     record = result.record(StageName.RECOGNITION)
     transcribe_secs = (record.duration_ms or 0) / 1000 if record is not None else 0.0
     segments = assemble_segments(result.state, punctuated=job_plan.punctuation.status == planner.IN_RECOGNITION)

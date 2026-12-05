@@ -14,6 +14,8 @@ Routes:
   key check and error body as every ``/v1`` route (``api.v1.security.require``).
 - ``GET /healthz`` (the process answers) and ``GET /readyz`` (every pinned model warm and
   the database answering), no key.
+- ``GET /metrics`` (added in 0.3.0): the process's metrics, to a key with the ``operator``
+  scope (also on ``METRICS_PORT`` without a key, ``core.probe_server``).
 - ``POST /api/v1/recognize``, ``GET /api/v1/recognize/health``, ``GET /api/v1/recognize/status``:
   the 0.1.0 routes, deprecated in 0.2.0, with their 0.1.0 answers (``realtime.http``).
 
@@ -25,20 +27,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from specivo_speech.api.v1 import http as v1_http
 from specivo_speech.api.v1.errors import ErrorCode, FieldCode, FieldError, invalid_params, retry_later
 from specivo_speech.api.v1.readiness import ReadyCache
 from specivo_speech.api.v1.routers import recognize as contract
 from specivo_speech.api.v1.routers._contract import route
+from specivo_speech.api.v1.routers.service import METRICS_ROUTE, get_metrics
 from specivo_speech.api.v1.schemas.health import Liveness, Readiness
 from specivo_speech.api.v1.schemas.recognize import RecognizeQuery
 from specivo_speech.api.v1.security import require_recognize
+from specivo_speech.core import observability
 from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
 from specivo_speech.realtime import flow, http, usage
 from specivo_speech.realtime.pinned import PinnedModels, build
@@ -48,6 +53,9 @@ from specivo_speech.store import engine as store_engine
 log = logging.getLogger("realtime")
 
 _PROBE_TIMEOUT_SECS = 5.0
+
+# A readiness probe waits this long for the check on the event loop (then: not ready).
+READY_TIMEOUT_SECS = 3.0
 
 
 async def _database_answers() -> bool:
@@ -86,6 +94,7 @@ def create_app(
                 pass
         await app.state.abandoned_rows.close()  # before the engine goes: no row starts a new one
         if owns_engine:
+            app.state.observed.stop()
             await store_engine.dispose_async()
 
     app = v1_http.SpeechAPI(
@@ -104,6 +113,9 @@ def create_app(
 
     app.add_api_route("/healthz", healthz, methods=["GET"], response_model=Liveness, **route(scope=None))
     app.add_api_route("/readyz", readyz, methods=["GET"], response_model=Readiness, **route(scope=None))
+    app.add_api_route(
+        "/metrics", get_metrics, methods=["GET"], response_class=Response, include_in_schema=False, **METRICS_ROUTE
+    )
     app.add_api_route(http.RECOGNIZE_PATH, recognize, methods=["POST"], **contract.route_kwargs())
 
     # Deprecated in 0.2.0: the 0.1.0 routes, with their 0.1.0 answers.
@@ -131,8 +143,28 @@ async def _start(app: FastAPI) -> bool:
     # uploads), and a short wait for a connection, well inside a request's deadline.
     store_engine.configure(async_=store_engine.make_async_engine(pool_size=2, max_overflow=4, pool_timeout=3))
     app.state.models = models
+    app.state.observed = observability.start("realtime", app.state.settings, _ready_from_thread(app))
     app.state.loader = asyncio.create_task(asyncio.to_thread(app.state.models.load_and_warm_up))
     return True
+
+
+def _ready_from_thread(app: FastAPI) -> Callable[[], bool]:
+    """``/readyz`` of the probe server (``METRICS_PORT``, its own thread): every pinned
+    model warm and the database answering, as on the main port."""
+    loop = asyncio.get_running_loop()
+
+    def ready() -> bool:
+        models: PinnedModels | None = app.state.models
+        if models is None or not models.ready:
+            return False
+        future = asyncio.run_coroutine_threadsafe(DATABASE_READY.ready(), loop)
+        try:
+            return future.result(timeout=READY_TIMEOUT_SECS)
+        except TimeoutError:
+            future.cancel()
+            return False
+
+    return ready
 
 
 # -- probes -------------------------------------------------------------------------

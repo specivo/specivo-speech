@@ -21,6 +21,7 @@ dependencies = [
     "zstandard==0.25.0",        # transcripts are stored as zstd-compressed JSON
     "pyyaml==6.0.3",            # the model catalogue and ROUTING_RULES
     "cryptography==51.0.1",     # AES-GCM for secrets at rest (webhook signing secrets, SPEECH_SECRET_KEY)
+    "prometheus-client==0.26.0", # /metrics of every process (core.metrics); pure Python, no dependencies
 ]
 
 [project.urls]
@@ -124,6 +125,17 @@ dev = [
 # --------------------------------------------------------------------------
 s3 = [
     "boto3==1.44.18",
+]
+
+# --------------------------------------------------------------------------
+# OpenTelemetry tracing (core.tracing). Optional: without it, or with OTEL_ENABLED=false,
+# no span is made and nothing is exported. Spans go over OTLP/HTTP to
+# OTEL_EXPORTER_OTLP_ENDPOINT (read by the exporter itself).
+# --------------------------------------------------------------------------
+otel = [
+    "opentelemetry-api==1.46.1",
+    "opentelemetry-sdk==1.46.1",
+    "opentelemetry-exporter-otlp-proto-http==1.46.1",
 ]
 
 # --------------------------------------------------------------------------

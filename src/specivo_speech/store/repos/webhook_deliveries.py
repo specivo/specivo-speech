@@ -291,3 +291,11 @@ def prune(conn: Connection, older_than: datetime, batch: int = 1000) -> int:
     ``older_than`` (by their UUID v7 id). Pending ones (of a turned-off endpoint) stay."""
     old = select(_D.c.id).where(_D.c.id < time_bound(older_than, after=False), _D.c.status != _PENDING).limit(batch)
     return conn.execute(delete(_D).where(_D.c.id.in_(old.scalar_subquery()))).rowcount
+
+
+@cross_tenant
+def count_pending(conn: Connection, cap: int = 100_000) -> int:
+    """Pending deliveries of every tenant, counted up to ``cap`` (through the partial index
+    of the due ones: a long backlog costs at most ``cap`` index entries)."""
+    pending = select(webhook_deliveries.c.id).where(webhook_deliveries.c.status == "pending").limit(cap).subquery()
+    return int(conn.execute(select(func.count()).select_from(pending)).scalar_one())

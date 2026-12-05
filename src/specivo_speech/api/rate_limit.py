@@ -129,6 +129,8 @@ class Verdict:
     allowed: bool
     headers: dict[str, str]
     retry_after: int = 0
+    # The limits whose bucket was empty (``key``, ``tenant``).
+    refused_by: tuple[str, ...] = ()
 
 
 class Buckets:
@@ -152,14 +154,15 @@ class Buckets:
             return Verdict(True, {})
         now = self._clock()
         buckets = [(limit, self._bucket(limit, now)) for limit in limits]
-        empty = [bucket for _, bucket in buckets if not bucket.available(now)]
-        if not empty:
+        refused = [(limit, bucket) for limit, bucket in buckets if not bucket.available(now)]
+        if not refused:
             for _, bucket in buckets:
                 bucket.take()
         verdict_headers = headers(buckets)
-        if empty:
-            wait = max(bucket.wait_secs() for bucket in empty)
-            return Verdict(False, {**verdict_headers, "Retry-After": str(wait)}, wait)
+        if refused:
+            wait = max(bucket.wait_secs() for _, bucket in refused)
+            names = tuple(limit.name for limit, _ in refused)
+            return Verdict(False, {**verdict_headers, "Retry-After": str(wait)}, wait, names)
         return Verdict(True, verdict_headers)
 
     def clear(self) -> None:

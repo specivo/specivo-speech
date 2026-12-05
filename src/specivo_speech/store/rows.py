@@ -164,6 +164,8 @@ class JobRow:
     expires_at: datetime | None = None
     # The job's audio for the quotas: estimated at submit, probed by the media worker.
     audio_ms: int | None = None
+    # The W3C traceparent its spans continue (core.tracing).
+    trace_parent: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

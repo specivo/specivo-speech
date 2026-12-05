@@ -145,6 +145,161 @@
         ]
       }
     },
+    "/metrics": {
+      "get": {
+        "tags": [
+          "health",
+          "admin"
+        ],
+        "summary": "Metrics",
+        "description": "This process's metrics in the Prometheus text format: request counts and times, jobs\nsubmitted, rate-limit refusals, error codes. The `operator` scope only. Labels carry no\nid of a job, file or key and no content; the list of metrics is in the operator guide.\nThe same text, without a key, on `METRICS_PORT` when it is set.",
+        "operationId": "get_metrics_metrics_get",
+        "responses": {
+          "200": {
+            "description": "The process's metrics in the Prometheus text format (version 0.0.4).",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": [
+              "operator"
+            ]
+          }
+        ],
+        "x-required-scope": "operator",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ]
+      }
+    },
     "/v1/files": {
       "post": {
         "tags": [
@@ -11343,6 +11498,16 @@
             "title": "Expired Leases",
             "description": "Running jobs whose lease ran out (their worker stopped answering) and that the lease sweep has not put back yet. Above zero for long: no daemon runs the sweep."
           },
+          "queued_audio_secs": {
+            "type": "number",
+            "title": "Queued Audio Secs",
+            "description": "Added in 0.3.0. Audio of the queued jobs in seconds: the probed duration, or before the probe the input's size at `ADMISSION_AUDIO_KBPS`; jobs queued before 0.3.0 count 0."
+          },
+          "oldest_wait_secs": {
+            "type": "number",
+            "title": "Oldest Wait Secs",
+            "description": "Added in 0.3.0. How long the pool's longest-waiting claimable job has waited, in seconds, by the database's clock (since it became claimable in this pool: submitted, handed over, or its retry's backoff over); 0 when no job waits. Growing while `workers` is above zero: the pool is short of capacity."
+          },
           "workers": {
             "type": "integer",
             "title": "Workers",
@@ -11355,6 +11520,8 @@
           "queued",
           "running",
           "expired_leases",
+          "queued_audio_secs",
+          "oldest_wait_secs",
           "workers"
         ],
         "title": "PoolStatus",

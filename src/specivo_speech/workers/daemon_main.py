@@ -38,7 +38,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
-from specivo_speech.core import pools
+from specivo_speech.core import logs, metrics, observability, pools
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import DaemonSettings, load_daemon_settings
@@ -97,7 +97,7 @@ def wait_for_schema(settings: DaemonSettings, max_wait_secs: float = 60) -> None
 
 def main() -> None:
     """Run the daemon until SIGTERM or SIGINT."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    logs.configure("daemon", load_daemon_settings())  # the rest (metrics, tracing) once registered
     with _shutdown_on_signals():
         _run()
 
@@ -254,6 +254,9 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
     from specivo_speech.workers.daemon import Worker
 
     blobs = open_store(settings, scratch_dir=_scratch_dir(settings, config, worker_id))
+    observability.HEARTBEATS.max_age_secs = config.lease_secs
+    observed = observability.start("daemon", settings, observability.HEARTBEATS.ready)
+    metrics.track_memory(",".join(config.pools))
     report_state(worker_id, "idle", manager.loaded_ids() if manager is not None else [])
     worker = Worker(
         worker_id=worker_id,
@@ -275,6 +278,7 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
         if runner.kill_all():  # a tool of a job left running at shutdown
             log.warning("Killed media tools still running at shutdown")
         _mark_stopped(worker_id)
+        observed.stop()
         dispose_sync()
     log.info("Daemon stopped")
     if worker.abandoned:

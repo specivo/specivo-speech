@@ -63,6 +63,15 @@ class PoolStatus(ResponseModel):
         description="Running jobs whose lease ran out (their worker stopped answering) and that the lease sweep "
         "has not put back yet. Above zero for long: no daemon runs the sweep."
     )
+    queued_audio_secs: float = Field(
+        description="Added in 0.3.0. Audio of the queued jobs in seconds: the probed duration, or before the probe "
+        "the input's size at `ADMISSION_AUDIO_KBPS`; jobs queued before 0.3.0 count 0."
+    )
+    oldest_wait_secs: float = Field(
+        description="Added in 0.3.0. How long the pool's longest-waiting claimable job has waited, in seconds, by "
+        "the database's clock (since it became claimable in this pool: submitted, handed over, or its retry's "
+        "backoff over); 0 when no job waits. Growing while `workers` is above zero: the pool is short of capacity."
+    )
     workers: int = Field(
         description="The entries of `workers` that claim from the pool, in any state (`starting`, `draining` and "
         "`error` included) and of any kind. `GET /v1/capabilities` counts differently: there `pools` lists only "

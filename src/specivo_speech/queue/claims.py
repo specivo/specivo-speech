@@ -27,8 +27,10 @@ from collections.abc import Callable, Sequence
 
 from sqlalchemy import Connection
 
-from specivo_speech.core import pools
+from specivo_speech.core import metrics, pools
 from specivo_speech.core.errors import HandOverLimit
+from specivo_speech.core.observability import HEARTBEATS
+from specivo_speech.core.quotas import aged_priority
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.failures import job_cancelled
@@ -51,6 +53,10 @@ def report_state(
     given = {k: v for k, v in (("models", models), ("installed", installed)) if v is not None}
     with begin() as conn:
         workers.update_state(conn, worker_id, state=state, current_job_id=None, **given)
+    if state == "stopped":
+        HEARTBEATS.stopped()
+    else:
+        HEARTBEATS.beat()
 
 
 def claim(worker_id: uuid.UUID, config: QueueConfig, held: Sequence[str] = ()) -> JobRow | None:
@@ -66,9 +72,28 @@ def claim(worker_id: uuid.UUID, config: QueueConfig, held: Sequence[str] = ()) -
         job = claiming.claim_next(conn, config.pools, claimant)
         if job is not None:
             tenant = TenantContext(job.tenant_id)
-            job_events.add(conn, tenant, job.id, "claimed", {"worker_id": str(worker_id), "pool": job.pool})
+            waited = queue_wait_secs(job)
+            data = {"worker_id": str(worker_id), "pool": job.pool, "wait_ms": round(waited * 1000)}
+            job_events.add(conn, tenant, job.id, "claimed", data)
             workers.update_state(conn, worker_id, state="busy", current_job_id=job.id)
+    if job is not None:
+        _count_claim(job, waited, config.aging_secs)
     return job
+
+
+def queue_wait_secs(job: JobRow) -> float:
+    """How long the claimed job waited in its pool: from ``run_after`` (it became
+    claimable there) to its claim (``started_at``), both from the database's clock."""
+    if job.started_at is None:
+        return 0.0
+    return max(0.0, (job.started_at - job.run_after).total_seconds())
+
+
+def _count_claim(job: JobRow, waited: float, aging_secs: float) -> None:
+    pool, kind = metrics.label(job.pool), metrics.label(job.type)
+    metrics.QUEUE_WAIT.labels(kind, pool).observe(waited)
+    aged = aging_secs > 0 and aged_priority(job.priority, waited, aging_secs) > job.priority
+    metrics.JOB_CLAIMS.labels(pool, "true" if aged else "false").inc()
 
 
 def hand_back(job: JobRow, worker_id: uuid.UUID) -> bool:
@@ -82,6 +107,9 @@ def hand_back(job: JobRow, worker_id: uuid.UUID) -> bool:
             if outcome.status == "cancelled":
                 job_cancelled(conn, tenant, job.id, "hand_back")
     if outcome is not None:
+        metrics.HANDBACKS.labels(metrics.label(job.pool)).inc()
+        if outcome.status == "cancelled":
+            metrics.JOBS_FINISHED.labels(metrics.label(job.type), "cancelled", metrics.label(job.pool)).inc()
         log.info("Job %s handed back (now %s)", job.id, outcome.status)
     return outcome is not None
 
@@ -112,6 +140,7 @@ def end_cancelled(job: JobRow, worker_id: uuid.UUID) -> bool:
         if ours:
             job_cancelled(conn, tenant, job.id, "worker")
     if ours:
+        metrics.JOBS_FINISHED.labels(metrics.label(job.type), "cancelled", metrics.label(job.pool)).inc()
         log.info("Job %s cancelled", job.id)
     return ours
 
@@ -188,6 +217,7 @@ class Heartbeat:
         try:
             with begin() as conn:
                 workers.heartbeat(conn, self._worker_id)
+            HEARTBEATS.beat()
         except Exception as exc:
             log.warning("Worker heartbeat failed: %s", str(exc).strip()[:200])
         self._call_on_beat()
@@ -220,6 +250,7 @@ class Heartbeat:
         else:
             self.beats += 1
             self._last_ok = time.monotonic()
+            HEARTBEATS.beat()
             self._call_on_beat()
             if ours:
                 return True

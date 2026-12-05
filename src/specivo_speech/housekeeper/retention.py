@@ -45,6 +45,7 @@ from itertools import groupby
 from typing import Any
 
 from specivo_speech.blob.base import BlobStore
+from specivo_speech.core import metrics
 from specivo_speech.core.ids import time_bound
 from specivo_speech.core.retention import DAY, Limits
 from specivo_speech.core.tenant import TenantContext
@@ -107,6 +108,26 @@ def _finish(store: BlobStore, tenant: TenantContext, deletion: deletions.Deletio
     if deletion.receipt_id is not None:
         with begin(tenant) as conn:
             deletions.complete(conn, tenant, deletion.receipt_id, removed)
+
+
+# The rows of a run counted in ``speech_retention_deleted_total``, by kind.
+_DELETED_KINDS = (
+    "files",
+    "transcripts",
+    "jobs",
+    "tombstones",
+    "receipts",
+    "idempotency_keys",
+    "webhook_deliveries",
+    "tenants_purged",
+    "blobs_removed",
+)
+
+
+def _count(report: RetentionReport) -> None:
+    for kind in _DELETED_KINDS:
+        if amount := getattr(report, kind):
+            metrics.RETENTION_DELETED.labels(kind).inc(amount)
 
 
 class _Budget:
@@ -174,6 +195,7 @@ class RetentionSweeper:
         if budget.spent():
             report.complete = False
         log.info("Retention sweep: %s", report)
+        _count(report)
         if self.on_result is not None:
             self.on_result(not report.failed_steps and not report.errors)
         return report

@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from specivo_speech.core import metrics, tracing
 from specivo_speech.pipeline.drivers import DRIVERS, Carry, Route, RouteLoadFailed, halve_batch
 from specivo_speech.pipeline.records import FAILED, StageRecord
 from specivo_speech.pipeline.retry import RetryPolicy
@@ -203,6 +204,8 @@ class Runner:
     stop: Stopper
     scratch_dir: Path
     last_attempt: bool = True
+    # The worker's device, for the stage metrics (``speech_stage_*``).
+    device: str = ""
     policy: RetryPolicy = field(default_factory=RetryPolicy)
     clock: Callable[[], float] = time.monotonic
     _records: list[StageRecord] = field(default_factory=list)
@@ -335,15 +338,20 @@ class Runner:
         record = self._records[index].but(status="running", progress=0.0, key=key)
         started_event = {"stage": str(planned.stage), **({"model": record.model} if record.model else {})}
         self._set(index, record, ("stage_started", started_event))
-        try:
-            output, tries, elapsed = self._tries(index, planned, state)
-        except StageStopped:
-            raise
-        except RouteLoadFailed as exc:
-            raise exc.error from exc.error.__cause__
-        except Exception as exc:
-            self._failed(index, planned, exc)
-            return None, None
+        labels = (str(planned.stage), metrics.label(record.model), metrics.label(self.device))
+        with tracing.span("stage", stage=labels[0], model_id=labels[1], device=labels[2]) as span:
+            try:
+                output, tries, elapsed = self._tries(index, planned, state)
+            except StageStopped:
+                raise
+            except RouteLoadFailed as exc:
+                raise exc.error from exc.error.__cause__
+            except Exception as exc:
+                span.failed(exc, _failure_code(exc))
+                metrics.STAGE_FAILURES.labels(labels[0], labels[1], _failure_code(exc)).inc()
+                self._failed(index, planned, exc)
+                return None, None
+        _observe_speed(labels, elapsed, state.audio.duration_ms)
         data = codec.dump(planned.stage, output)
         self._save(planned, data)
         duration_ms = round(elapsed * 1000)
@@ -420,6 +428,22 @@ class Runner:
     def _report(self, index: int, progress: float) -> None:
         self._records[index] = self._records[index].but(progress=round(progress, 4))
         self.journal.progress(self._progress())
+
+
+def _failure_code(exc: Exception) -> str:
+    """A bounded code of a stage's failure: a permanent one's own code, else its kind."""
+    if isinstance(exc, PermanentStageError):
+        return metrics.label(exc.code)
+    if isinstance(exc, ResourceExhausted):
+        return "resource_exhausted"
+    return "transient" if isinstance(exc, TransientStageError) else "error"
+
+
+def _observe_speed(labels: tuple[str, str, str], elapsed: float, audio_ms: int | None) -> None:
+    """``speech_stage_duration_seconds`` and, on audio of known length, ``speech_stage_rtf``."""
+    metrics.STAGE_SECONDS.labels(*labels).observe(elapsed)
+    if audio_ms and audio_ms > 0:
+        metrics.STAGE_RTF.labels(*labels).observe(elapsed / (audio_ms / 1000))
 
 
 def _model_of(planned: PlannedStage) -> str | None:

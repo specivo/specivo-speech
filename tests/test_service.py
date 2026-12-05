@@ -20,6 +20,8 @@ from tests.conftest import auth_headers, operator_headers, other_headers, store_
 from tests.v1 import create_job
 
 STATUS_URL = "/v1/admin/status"
+# A pool with nothing queued (fields added in 0.3.0).
+IDLE = {"queued_audio_secs": 0.0, "oldest_wait_secs": 0.0}
 
 
 def _h(key: str) -> dict[str, str]:
@@ -184,8 +186,8 @@ class TestAdminStatus:
         assert data["database"]["status"] == "ok" and data["database"]["latency_ms"] >= 0
         assert (data["blob_store"]["kind"], data["blob_store"]["status"]) == ("local", "ok")
         assert data["pools"] == [
-            {"name": "media", "queued": 0, "running": 0, "expired_leases": 0, "workers": 0},
-            {"name": "inference", "queued": 0, "running": 0, "expired_leases": 0, "workers": 1},
+            {"name": "media", "queued": 0, "running": 0, "expired_leases": 0, "workers": 0, **IDLE},
+            {"name": "inference", "queued": 0, "running": 0, "expired_leases": 0, "workers": 1, **IDLE},
         ]
         (worker,) = data["workers"]
         assert (worker["kind"], worker["pools"], worker["state"], worker["version"]) == (
@@ -253,7 +255,8 @@ class TestAdminStatus:
         worker_id = helpers.register_inference_worker(pool="media", state="stopped")
         data = (await client.get(STATUS_URL, headers=operator_headers())).json()
         assert str(worker_id) not in [w["id"] for w in data["workers"]]
-        assert data["pools"][0] == {"name": "media", "queued": 0, "running": 0, "expired_leases": 0, "workers": 0}
+        empty = {"name": "media", "queued": 0, "running": 0, "expired_leases": 0, "workers": 0, **IDLE}
+        assert data["pools"][0] == empty
 
     async def test_backoff_and_suspended_tenants_count_as_queued(self, client: AsyncClient, south) -> None:
         from specivo_speech.store.repos import tenants as tenant_repo

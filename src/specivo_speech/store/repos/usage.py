@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy import Connection, func, insert, literal_column, null, select
 
+from specivo_speech.core import metrics
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.scope import tenant_scoped
 from specivo_speech.store.tables import usage_records
@@ -27,9 +28,18 @@ class Usage:
     device: str | None = None
 
 
+_MEDIA_KINDS = frozenset({"conversion", "edit"})
+
+
 @tenant_scoped
 def add(conn: Connection, tenant: TenantContext, record: Usage) -> None:
+    """The record, and its audio in ``speech_audio_seconds_processed_total`` (counted when
+    written: a transaction rolled back after it is still counted)."""
     conn.execute(insert(usage_records).values(tenant_id=tenant.tenant_id, **asdict(record)))
+    labels = (metrics.label(record.kind), metrics.label(record.model_id), "local", metrics.tenant(tenant.tenant_id))
+    metrics.AUDIO_PROCESSED.labels(*labels).inc(max(0, record.audio_ms) / 1000)
+    if record.kind in _MEDIA_KINDS:  # the media pool's own work (prepare counts in media_job)
+        metrics.MEDIA_SECONDS.labels(record.kind, labels[3]).inc(max(0, record.audio_ms) / 1000)
 
 
 # What the sums of ``sums`` may be grouped by.
