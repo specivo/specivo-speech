@@ -40,6 +40,31 @@ jobs:
         run: uv run --frozen ty check
       - name: Layer contracts (import-linter)
         run: uv run --frozen lint-imports
+      # Every locked distribution carries a sha256, git sources and actions are pinned to
+      # full commits, base images by digest; uv.lock matches pyproject.toml.
+      - name: Supply chain pins
+        run: |
+          uv run --frozen python scripts/check_supply_chain.py
+          uv lock --check
+
+  # The media tools' sandbox (Landlock and the launcher's seccomp filter) in the image the
+  # media worker runs, on the runner's kernel: under Docker's default seccomp profile and
+  # without it. A tool may not open a socket or start a process; threaded ffmpeg works.
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        seccomp: ["", "unconfined"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sandbox tests in the api image
+        env:
+          SECCOMP: ${{ matrix.seccomp }}
+        run: make sandbox-test SECCOMP="$SECCOMP"
 
   test:
     runs-on: ubuntu-latest

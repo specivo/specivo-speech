@@ -31,7 +31,7 @@ TARGET ?= cpu
 BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/release/*' | head -1)
 
 .PHONY: help install lint format test test-db-up test-db-down dev-up dev-down \
-	dev-key complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi openapi-compat transcript-schema time-map-schema coverage-doc \
+	dev-key supply-chain sandbox-test complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi openapi-compat transcript-schema time-map-schema coverage-doc \
 	dev-models-dir
 
 help:  ## List the targets
@@ -49,6 +49,7 @@ lint:  ## ruff, ruff format --check, ty, import-linter, generated files up to da
 	$(RUN) python -m specivo_speech.transcript.schema --check
 	$(RUN) python -m specivo_speech.core.timemap_schema --check
 	$(RUN) python -m specivo_speech.registry.coverage --check
+	@$(MAKE) --no-print-directory supply-chain
 	@$(MAKE) --no-print-directory openapi-compat
 
 # /v1 may only grow between releases: schemas/openapi-v1.json against the one at the last
@@ -106,10 +107,25 @@ dev-up: dev-models-dir  ## Start the dev stack: PostgreSQL :5454, API :8037 (PRO
 # refused. The dev key is the tenant's admin and the deployment's operator (/v1/admin/status).
 NAME ?= dev-admin-$(shell date +%Y%m%d%H%M%S)
 dev-key:  ## New admin + operator key of tenant "dev" (created when missing); label dev-admin-<timestamp>, or NAME=...
-	$(DEV_COMPOSE) exec api specivo-speech keys create --tenant dev --create-tenant --name "$(NAME)" --scopes admin --operator
+	$(DEV_COMPOSE) run --rm --no-deps migrate specivo-speech keys create --tenant dev --create-tenant --name "$(NAME)" --scopes admin --operator
 
 dev-down:  ## Stop the dev stack (volumes are kept)
 	$(DEV_COMPOSE) --profile realtime --profile daemon down
+
+supply-chain:  ## Lock hashes, action pins and image digests (scripts/check_supply_chain.py), and uv.lock current
+	$(RUN) python scripts/check_supply_chain.py
+	uv lock --check
+
+# The media sandbox inside the api image (Linux kernel of the Docker host): Landlock and
+# the seccomp filter, under Docker's default seccomp profile. SECCOMP=unconfined runs it
+# without the container's own filter.
+SANDBOX_IMAGE ?= specivo-speech-sandbox-test
+SECCOMP ?=
+sandbox-test:  ## The media sandbox tests in the api image (SECCOMP=unconfined: without Docker's profile)
+	docker build --target api -t $(SANDBOX_IMAGE) .
+	docker run --rm $(if $(SECCOMP),--security-opt seccomp=$(SECCOMP)) --cap-drop ALL --security-opt no-new-privileges:true \
+		--tmpfs /tmp:exec -v "$(CURDIR)/tests:/w/tests:ro" $(SANDBOX_IMAGE) sh -c \
+		'python "$$(ls /usr/local/lib/python3*/ensurepip/_bundled/pip-*.whl)/pip" install -q --no-cache-dir --target /tmp/pt pytest && PYTHONPATH=/tmp/pt:/w python -m pytest -q -c /dev/null --noconftest -p no:cacheprovider /w/tests/test_media_sandbox.py'
 
 complexity:  ## Functions above cognitive complexity 15 in the whole package (complexipy)
 	-$(RUN) complexipy src/specivo_speech --failed --sort desc --plain
