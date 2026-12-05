@@ -31,6 +31,7 @@ def _ignore_dotenv() -> None:
     for cls in (
         _settings_module.DatabaseSettings,
         _settings_module.BlobSettings,
+        _settings_module.BlobSweepSettings,
         _settings_module.ProxySettings,
         _settings_module.JobSettings,
         _settings_module.Settings,

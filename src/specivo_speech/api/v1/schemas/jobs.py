@@ -229,6 +229,12 @@ class TimeMap(ResponseModel):
 
 class JobResult(ResponseModel):
     transcript_id: uuid.UUID | None = Field(default=None, description="Transcriptions: the transcript.")
+    transcript_expires_at: datetime | None = Field(
+        default=None,
+        description="Transcriptions: when retention deletes the transcript (`request.expiry.transcript_days` after "
+        "it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript "
+        "is kept until deleted, or is already gone. Added in 0.3.0.",
+    )
     output_file_ids: list[uuid.UUID] | None = Field(
         default=None,
         description="Conversions: the output files (`role: converted`), one, or one per channel in channel order "

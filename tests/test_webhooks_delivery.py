@@ -95,6 +95,7 @@ async def test_a_receiver_gets_one_signed_event_per_job(client, receiver, test_s
     shown = (await client.get(f"/v1/jobs/{job_id}", headers=auth_headers())).json()
     assert body["data"] == {"job": shown}  # the job as GET /v1/jobs/{id} renders it
     assert shown["status"] == "succeeded" and shown["result"]["transcript_id"]
+    assert shown["result"]["transcript_expires_at"], "the transcript's expiry, as the API shows it (added in 0.3.0)"
 
     [delivery] = await _deliveries(client, job_id=job_id)
     assert (delivery["status"], delivery["attempts"], delivery["last_status_code"]) == ("succeeded", 1, 200)

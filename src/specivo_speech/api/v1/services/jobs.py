@@ -11,7 +11,7 @@ from sqlalchemy import Connection
 from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.v1 import paging
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, bad_request, not_found
-from specivo_speech.api.v1.render import job_event, job_resource
+from specivo_speech.api.v1.render import job_event, job_resource, transcript_ids
 from specivo_speech.api.v1.schemas.jobs import (
     JobEventList,
     JobEventQuery,
@@ -48,7 +48,8 @@ def _found(job: JobRow | None) -> JobRow:
 async def get(tenant: TenantContext, job_id: uuid.UUID) -> JobResource:
     async with abegin(tenant) as conn:
         job = _found(await conn.run_sync(jobs.get, tenant, job_id))
-    return job_resource(job)
+        expiries = await conn.run_sync(transcripts.expiries, tenant, transcript_ids([job]))
+    return job_resource(job, expiries)
 
 
 # -- list --------------------------------------------------------------------------
@@ -83,8 +84,9 @@ async def list_jobs(tenant: TenantContext, query: JobListQuery, settings: Settin
         scanned = await conn.run_sync(jobs.scan, tenant, bounds, budget)
         page = paging.select_page(scanned, limit=query.limit, read=budget, matches=_matches(query), key=lambda r: r.id)
         rows = await conn.run_sync(jobs.get_many, tenant, [r.id for r in page.rows])
+        expiries = await conn.run_sync(transcripts.expiries, tenant, transcript_ids(rows))
     cursor = paging.encode(page.next_position, filters) if page.next_position else None
-    return JobList(data=[job_resource(r) for r in rows], next_cursor=cursor)
+    return JobList(data=[job_resource(r, expiries) for r in rows], next_cursor=cursor)
 
 
 # -- cancel and retry --------------------------------------------------------------

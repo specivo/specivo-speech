@@ -15,15 +15,17 @@ defaults are the ones the processes used before they shared this module.
 - ``EngineSettings``: what the engines read when they load a model, and where the models
   live (``MODELS_DIR``, ``MODELS_READ_ONLY``; see ``core.models_dir``).
 - ``DatabaseSettings``: the connection alone, for the migration and key commands.
-- ``JobSettings``: routing rules and retries of jobs (API and daemon).
+- ``JobSettings``: routing rules and retries of jobs (API).
 - ``CatalogueSettings``: the model catalogue's deployment overlay (``MODELS_OVERLAY_DIR``).
 - ``QueueSettings``: leases, sweeps, retries, pools, shutdown and wake-ups (daemon).
 - ``MediaSettings``: what the media worker accepts, and the limits of ffmpeg and ffprobe.
 - ``SandboxSettings``: ``MEDIA_SANDBOX`` (daemon and realtime worker).
-- ``BlobSettings``: the blob store (local directory or S3) and its sweep (API and daemon).
+- ``BlobSettings``: the blob store, a local directory or S3 (API, daemons, housekeeper).
+- ``BlobSweepSettings``: the orphan sweep of the blob store (housekeeper only).
 - ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
 - ``WebhookSettings`` (in ``core.settings_webhooks``): the secret key, the egress rules,
-  the per-tenant webhook limits and webhook delivery (API and housekeeper).
+  the per-tenant webhook limits and webhook delivery (API and housekeeper; never the
+  daemons or the realtime worker).
 - ``RetentionSettings``: retention defaults and caps (API, housekeeper, ``tenants set``).
 - ``HousekeeperSettings``: the housekeeper process (sweeps, purges, webhook delivery).
 - ``QuotaSettings`` and ``MediaBudgetSettings`` (in ``core.settings_limits``, part of this
@@ -142,11 +144,12 @@ class DatabaseSettings(SettingsBase):
 
 
 class BlobSettings(SettingsBase):
-    """Where blobs live (uploads, transcripts): the API and the daemon share one store.
+    """Where blobs live (uploads, transcripts): the API, the daemons and the housekeeper
+    share one store.
 
     ``BLOB_STORE=local`` keeps them under ``BLOB_LOCAL_DIR`` (one host, or a volume all
     processes mount); ``s3`` in an S3-compatible bucket (required when workers run on
-    several hosts). The orphan sweep runs in the housekeeper.
+    several hosts). The orphan sweep's settings are ``BlobSweepSettings`` (housekeeper).
     """
 
     model_config = _COMMON
@@ -172,16 +175,6 @@ class BlobSettings(SettingsBase):
     # A CA bundle file for an endpoint whose certificate a private authority signed.
     s3_ca_bundle: str | None = Field(default=None, alias="S3_CA_BUNDLE")
 
-    # The orphan sweep (housekeeper; one at a time, in a thread of its own): every
-    # BLOB_SWEEP_SECS (0: off), at most BLOB_SWEEP_BATCH blobs and rows and
-    # BLOB_SWEEP_MAX_SECS per run. A blob without a row is deleted once it is older than
-    # BLOB_ORPHAN_GRACE_SECS: keep that above the longest upload plus clock skew between
-    # the hosts and the store (an S3 multipart object's time is when its upload began).
-    blob_sweep_secs: float = Field(default=3600.0, ge=0, alias="BLOB_SWEEP_SECS")
-    blob_orphan_grace_secs: float = Field(default=86400.0, ge=3600, alias="BLOB_ORPHAN_GRACE_SECS")
-    blob_sweep_batch: int = Field(default=1000, ge=1, le=100_000, alias="BLOB_SWEEP_BATCH")
-    blob_sweep_max_secs: float = Field(default=300.0, gt=0, alias="BLOB_SWEEP_MAX_SECS")
-
     @field_validator("s3_key_prefix")
     @classmethod
     def _prefix_shape(cls, v: str) -> str:
@@ -205,6 +198,23 @@ class BlobSettings(SettingsBase):
         import tempfile
 
         return os.path.join(tempfile.gettempdir(), "specivo-speech-scratch")
+
+
+class BlobSweepSettings(SettingsBase):
+    """The orphan sweep of the blob store: read by the housekeeper only (it runs the sweep
+    since 0.2.0; before 0.3.0 the API and the daemons checked these values too)."""
+
+    model_config = _COMMON
+
+    # One sweep at a time per deployment, in a thread of its own: every BLOB_SWEEP_SECS
+    # (0: off), at most BLOB_SWEEP_BATCH blobs and rows and BLOB_SWEEP_MAX_SECS per run. A
+    # blob without a row is deleted once it is older than BLOB_ORPHAN_GRACE_SECS: keep that
+    # above the longest upload plus clock skew between the hosts and the store (an S3
+    # multipart object's time is when its upload began).
+    blob_sweep_secs: float = Field(default=3600.0, ge=0, alias="BLOB_SWEEP_SECS")
+    blob_orphan_grace_secs: float = Field(default=86400.0, ge=3600, alias="BLOB_ORPHAN_GRACE_SECS")
+    blob_sweep_batch: int = Field(default=1000, ge=1, le=100_000, alias="BLOB_SWEEP_BATCH")
+    blob_sweep_max_secs: float = Field(default=300.0, gt=0, alias="BLOB_SWEEP_MAX_SECS")
 
 
 class ProxySettings(SettingsBase):
@@ -652,12 +662,19 @@ class DaemonSettings(
     MediaSettings,
     EngineSettings,
     BlobSettings,
-    JobSettings,
-    WebhookSettings,
     ObservabilitySettings,
     DatabaseSettings,
 ):
-    """The batch daemon."""
+    """The batch daemon (inference and media workers).
+
+    No webhook, egress or blob sweep settings (``WebhookSettings``, ``BlobSweepSettings``):
+    since 0.2.0 only the housekeeper delivers webhooks and sweeps blobs, and since 0.3.0 a
+    daemon neither reads nor checks those variables, so an invalid value there does not stop
+    it. A daemon makes no outbound request and seals nothing: it writes job events to the
+    outbox, which the housekeeper renders and signs. Nor ``JobSettings`` (``ROUTING_RULES``,
+    ``MAX_FILE_RETRIES``): the API plans a job and fixes its attempts at submit; the daemon
+    reads the catalogue overlay through ``EngineSettings``.
+    """
 
     model_config = _COMMON
 
@@ -690,7 +707,9 @@ class DaemonSettings(
         return tuple(self.warm_models.split(",")) if self.warm_models else ()
 
 
-class HousekeeperSettings(RetentionSettings, BlobSettings, WebhookSettings, ObservabilitySettings, DatabaseSettings):
+class HousekeeperSettings(
+    RetentionSettings, BlobSweepSettings, BlobSettings, WebhookSettings, ObservabilitySettings, DatabaseSettings
+):
     """The housekeeper process (``specivo_speech.housekeeper``). Added in 0.2.0."""
 
     model_config = _COMMON

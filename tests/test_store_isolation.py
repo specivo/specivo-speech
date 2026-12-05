@@ -556,6 +556,7 @@ MATRIX = {
     "job_events.list_for_job": (lambda c, t, d: job_events.list_for_job(c, t, d["job"]), []),
     "transcripts.get": (lambda c, t, d: transcripts.get(c, t, d["transcript"]), None),
     "transcripts.blob_keys": (lambda c, t, d: transcripts.blob_keys(c, t, [d["transcript"]]), set()),
+    "transcripts.expiries": (lambda c, t, d: transcripts.expiries(c, t, [d["transcript"]]), {}),
     "transcripts.is_stored": (
         lambda c, t, d: transcripts.is_stored(c, t, d["transcript"], d["transcript_key"]),
         False,
@@ -674,6 +675,8 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
         assert jobs.get(conn, north.context, north_data["failed"]) is not None
         transcript = transcripts.get(conn, north.context, north_data["transcript"])
         assert transcript is not None and transcript.deleted_at is None
+        expected = {north_data["transcript"]: transcript.expires_at} if transcript.expires_at else {}
+        assert transcripts.expiries(conn, north.context, [north_data["transcript"]]) == expected
         assert files.is_stored(conn, north.context, north_data["file"], north_data["file_key"])
         assert transcripts.blob_keys(conn, north.context, [north_data["transcript"]]) == {north_data["transcript_key"]}
         assert jobs.unfinished_ids(conn, north.context, [north_data["running"]]) == {north_data["running"]}
