@@ -16,13 +16,18 @@ from schemathesis.specs.openapi.checks import (
 )
 
 from specivo_speech.api.main import app
+from specivo_speech.api.v1 import openapi
 from specivo_speech.core.settings import get_settings
 from tests import helpers
 from tests.conftest import TEST_API_KEY, Tenant, get_test_settings, store_key
 
+# The document the app serves at /v1/openapi.json (api.v1.docs serves ``openapi.build()``).
+# Built here rather than fetched with ``from_asgi``: fetching runs the app's lifespan
+# (settings check, migrations) while pytest collects, before the test database is ready.
+# Requests still go to the app in-process: ``app=app`` in the call below.
 # POST /v1/recognize is in the document but served by the realtime worker, not this app
 # (tests/test_realtime*.py check its answers).
-schema = schemathesis.openapi.from_asgi("/v1/openapi.json", app).exclude(path="/v1/recognize")
+schema = schemathesis.openapi.from_dict(openapi.build()).exclude(path="/v1/recognize")
 
 CHECKS = [
     not_a_server_error,
@@ -46,4 +51,4 @@ def keyed(north: Tenant, tmp_path):
 @schema.parametrize()
 @settings(max_examples=30, deadline=None, derandomize=True, database=None, suppress_health_check=list(HealthCheck))
 def test_every_operation_answers_as_documented(case, keyed) -> None:
-    case.call_and_validate(headers={"Authorization": f"Bearer {TEST_API_KEY}"}, checks=CHECKS)
+    case.call_and_validate(app=app, headers={"Authorization": f"Bearer {TEST_API_KEY}"}, checks=CHECKS)
