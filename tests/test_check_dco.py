@@ -56,7 +56,7 @@ def test_a_commit_without_a_sign_off_fails(git_repo: Path) -> None:
     assert "2 of 3 commit(s)" in result.stderr
 
 
-def test_merge_commits_need_no_sign_off(git_repo: Path) -> None:
+def test_merge_commits_and_commits_merged_in_from_the_target_need_no_sign_off(git_repo: Path) -> None:
     _git(git_repo, "checkout", "-q", "-b", "work")
     _commit(git_repo, "a.txt", "feat: a\n\nSigned-off-by: Dev <dev@example.com>")
     _git(git_repo, "checkout", "-q", "main")
@@ -65,3 +65,10 @@ def test_merge_commits_need_no_sign_off(git_repo: Path) -> None:
     _git(git_repo, "merge", "-q", "--no-ff", "main", "-m", "Merge branch 'main' into work")
     result = _dco(git_repo)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_an_unknown_ref_is_an_error_not_a_pass(git_repo: Path) -> None:
+    script = ROOT / "scripts" / "check_dco.sh"
+    result = subprocess.run([str(script), "no-such-branch", "HEAD"], cwd=git_repo, capture_output=True, text=True)
+    assert result.returncode == 2
+    assert "unknown commit or ref: no-such-branch" in result.stderr

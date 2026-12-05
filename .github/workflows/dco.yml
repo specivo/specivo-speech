@@ -26,8 +26,10 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
 
+      # The range is the head commit minus everything on the target branch, so commits that
+      # the branch merged in from its target (pushed there unsigned) are not counted.
       - name: Every commit is signed off
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: scripts/check_dco.sh "$BASE_SHA" "$HEAD_SHA"
+        run: scripts/check_dco.sh "origin/$BASE_REF" "$HEAD_SHA"
