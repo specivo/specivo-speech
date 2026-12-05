@@ -56,6 +56,7 @@ from specivo_speech.api.v1.services.files import FileFields, new_file, readable
 from specivo_speech.blob.base import BlobStore, TenantBlobs
 from specivo_speech.core import pools, quotas
 from specivo_speech.core.ids import new_id
+from specivo_speech.core.retention import new_job_expiry, source_expiry
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.pipeline import planner
@@ -178,7 +179,7 @@ class _Submit:
         """``file``: the input's row as the caller read it (locked, or just created)."""
         _own, job_plan = _plan_now(conn, tenant, self.options, self.settings)
         retention = self.options.retention
-        expiry = retention_service.job_expiry(
+        expiry = new_job_expiry(
             retention_service.periods(conn, tenant, self.settings), retention.transcript_days if retention else None
         )
         file_id = file.id
@@ -292,7 +293,7 @@ def _upload_and_submit(
     conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, submit: _Submit
 ) -> JobRow:
     own = retention_service.periods(conn, tenant, submit.settings)
-    file = files.create(conn, tenant, new_file(stored, fields, retention_service.source_expiry(own, None)))
+    file = files.create(conn, tenant, new_file(stored, fields, source_expiry(own, None)))
     return submit(conn, tenant, file)
 
 

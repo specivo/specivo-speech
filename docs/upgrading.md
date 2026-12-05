@@ -200,10 +200,25 @@ Retention and the housekeeper (added in 0.2.0):
   receipts of the new causes and the transcript tombstones (a job whose transcript was deleted
   then answers `409 transcript_unavailable` for it). The downgrade refuses while a tenant is
   being purged: let the housekeeper finish first.
-- **Nothing stored before the upgrade expires.** Existing files, transcripts and jobs keep a
-  null expiry and are kept until deleted; there is no backfill. Jobs queued before the upgrade
-  and finishing after it keep their transcripts, outputs and records until deleted too. Delete old data through the API,
-  or purge a tenant, if you need it gone.
+- **Nothing stored before the upgrade expires on its own.** The migration leaves existing
+  files, transcripts and jobs without an expiry (kept until deleted), and so do jobs queued
+  before the upgrade for what they store. To expire them like new data, run the backfill once
+  the upgraded services run. Rows already past their date are then deleted at the
+  housekeeper's next sweep (within `HOUSEKEEPER_SWEEP_SECS`), so look first:
+
+  1. Set the `RETENTION_*` settings (and the tenants' own periods) you want to keep.
+  2. `specivo-speech retention backfill --dry-run` prints, per kind and tenant, how many rows
+     would get a date, how many of those are past it already (`past due`: deleted at the next
+     sweep), and the next date ahead. Nothing is changed.
+  3. Read it. If `past due` is more than you want to lose, raise the periods (step 1) and run
+     the dry run again, or back up the data first.
+  4. `specivo-speech retention backfill` stores the dates. It is safe to run again: rows that
+     have a date are never changed.
+  5. If it listed open jobs, run it again once they have ended: what a job running during
+     the backfill stores gets no date until then. Uploads and outputs stored from 0.2.0 on
+     without a period, and jobs that stored theirs, are never dated by it.
+
+  See [Retention and deletion](operators/retention.md#dating-data-from-before-020).
 - **New defaults delete data.** After the upgrade, new uploads go 24 hours after their last job,
   outputs after 7 days, transcripts after 30 days, job records after 90 days, receipts after
   365 days. Set the `RETENTION_*` settings before the upgrade if you need longer

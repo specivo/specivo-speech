@@ -28,6 +28,7 @@ from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_
 from specivo_speech.api.v1.services.files import readable
 from specivo_speech.core import conversions, edits, pools
 from specivo_speech.core.ids import new_id
+from specivo_speech.core.retention import new_job_expiry
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import files, job_events, jobs
@@ -110,7 +111,7 @@ class _Submit:
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
         _check_source(file, self.options)
         _check_against_media(file, self.options)
-        expiry = retention.job_expiry(retention.periods(conn, tenant, self.idem.settings))
+        expiry = new_job_expiry(retention.periods(conn, tenant, self.idem.settings))
         job = jobs.create(
             conn,
             tenant,

@@ -148,8 +148,66 @@ def job_expiry(periods: Periods, **overrides: int | None) -> dict[str, int | Non
 def stored_secs(request: Mapping[str, Any] | None, kind: str) -> int | None:
     """Seconds of one kind from a job's stored request (None: keep until deleted, also
     for jobs submitted before 0.2.0, which carry none)."""
-    expiry = (request or {}).get("expiry") or {}
+    return _expiry_secs((request or {}).get("expiry") or {}, kind)
+
+
+def _expiry_secs(expiry: Mapping[str, Any], kind: str) -> int | None:
     value = expiry.get(kind)
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
     return value * UNITS[kind]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceExpiry:
+    """What a new upload stores: seconds until it expires, and whether that counts again
+    from the end of each job that reads it."""
+
+    keep_secs: int | None
+    after_use: bool
+
+
+def source_expiry(periods: Periods, ttl_seconds: int | None = None) -> SourceExpiry:
+    """An upload's expiry: its own ``ttl_seconds`` (fixed), else the tenant's source
+    period, counted again from the end of each job that reads it."""
+    if ttl_seconds is not None:
+        return SourceExpiry(ttl_seconds, after_use=False)
+    keep = periods.secs("source_hours")
+    return SourceExpiry(keep, after_use=keep is not None)
+
+
+@dataclass(frozen=True, slots=True)
+class JobExpiry:
+    """What a job stores: ``request["expiry"]`` and the seconds its record is kept."""
+
+    request: dict[str, int | None]
+    retain_secs: int | None
+
+    def secs(self, kind: str) -> int | None:
+        """Seconds of one of ``JOB_KINDS`` (None: kept until deleted)."""
+        return _expiry_secs(self.request, kind)
+
+
+def new_job_expiry(periods: Periods, transcript_days: int | None = None) -> JobExpiry:
+    """What a job submitted now stores: the tenant's periods, a request's own
+    ``transcript_days`` (already checked against the cap) where it gave one."""
+    values = job_expiry(periods, transcript_days=transcript_days)
+    days = values["job_days"]
+    return JobExpiry(values, None if days is None else days * DAY)
+
+
+def stored_periods(request: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """The periods a job stored when it was submitted (0.2.0 on); None for a job
+    submitted before 0.2.0."""
+    stored = (request or {}).get("expiry")
+    return stored if isinstance(stored, Mapping) else None
+
+
+def job_periods(request: Mapping[str, Any] | None, retain_secs: int | None, periods: Periods) -> JobExpiry:
+    """The periods a stored job and what it made go by: those it stored when it was
+    submitted (``stored_periods``), else, for a job submitted before 0.2.0, those a job
+    of its tenant submitted now would store (``new_job_expiry``)."""
+    stored = stored_periods(request)
+    if stored is not None:
+        return JobExpiry(dict(stored), retain_secs)
+    return new_job_expiry(periods)

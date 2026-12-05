@@ -8,6 +8,7 @@
     specivo-speech tenants create NAME
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize
     specivo-speech models list | install MODEL_ID... | verify [MODEL_ID...]
+    specivo-speech retention backfill [--dry-run]
 
 Every subcommand has its own argument parser: ``--help`` prints its usage and exits
 before any process starts or any database connection is made, and an unknown argument
@@ -40,6 +41,7 @@ commands:
   tenants       manage tenants
   keys          manage the API keys of tenants
   models        list, install and verify models in the models directory (MODELS_DIR)
+  retention     date rows stored before 0.2.0 (backfill; --dry-run first)
 
 `specivo-speech COMMAND --help` describes a command.
 """
@@ -197,6 +199,12 @@ def _models(argv: Sequence[str]) -> int:
     return main(list(argv))
 
 
+def _retention(argv: Sequence[str]) -> int:
+    from specivo_speech.cli.retention import main
+
+    return main(list(argv))
+
+
 COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
     "api": _api,
     "daemon": _daemon,
@@ -206,6 +214,7 @@ COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
     "tenants": _tenants,
     "keys": _keys,
     "models": _models,
+    "retention": _retention,
 }
 
 

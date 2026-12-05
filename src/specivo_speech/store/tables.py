@@ -172,7 +172,9 @@ files = Table(
     _created_at(),
     _updated_at(),
     # An upload kept this long after its last job ended (added in 0.2.0): the expiry
-    # sweep moves expires_at on while jobs read it. Null: expires_at is fixed.
+    # sweep moves expires_at on while jobs read it. Null: expires_at is fixed; 0 with a
+    # null expires_at: an upload or output kept until deleted by its period (null with a
+    # null expires_at: stored before 0.2.0, for ``retention backfill``).
     Column("keep_after_use_secs", BigInt, nullable=True),
     UniqueConstraint("tenant_id", "id"),
     ForeignKeyConstraint(
