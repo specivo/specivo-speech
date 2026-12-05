@@ -39,8 +39,13 @@ plus an optional overlay directory of the deployment (`MODELS_OVERLAY_DIR`). An 
   language detection, window length (`max_chunk_ms`, which can only shorten the engine's
   window), use on the realtime path);
 - the devices it runs on, with the memory it holds loaded (`memory_mb`) and the working memory a
-  running job needs on top (`decode_mb`);
-- its licence (code, weights, attribution) and the licence class `use`;
+  running job needs on top (`decode_mb`), and where those figures come from: `measured: true`
+  when this model was measured on that device, `measured_as: <id>` (added in 0.3.0) when they
+  copy the measurement of another model of the same architecture and size, neither for an
+  estimate (every CUDA figure today). GigaAM's `decode_mb` is for a batch of 4 and a daemon
+  scales it with a larger `GIGAAM_BATCH_SIZE`;
+- its licence (code, weights, attribution), the licence class `use`, and its `status`
+  (`experimental` since 0.3.0 for a model whose weights state no licence we could verify);
 - its artifacts, pinned to a model hub commit or to URLs, with every file's size and sha256.
 
 The shipped catalogue has seven recognisers (`whisper-base`, `whisper-small`,

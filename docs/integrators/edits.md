@@ -48,6 +48,7 @@ runs, the job's stage is `editing`.
 | `stream` | Which audio stream, from 0, counting audio streams only | 0 |
 | `delete_source` | Delete the input when the job succeeds | `false` |
 | `priority` | 0 to 9, up to the tenant's maximum | 5 |
+| `webhook_endpoint_id` | The webhook endpoint that receives this job's events (added in 0.3.0, see [Webhooks](webhooks.md#which-endpoint-gets-an-event)) | The tenant's default, else every subscribed endpoint |
 | `client_ref`, `metadata` | Your own reference and JSON, returned unchanged | None |
 
 Ranges are in milliseconds of the file you send: `start_ms` inclusive, `end_ms` exclusive and
@@ -297,20 +298,35 @@ def map_range(spans: list[dict], start: int, end: int) -> tuple[int, int] | None
 `?relative_to=<file id>` it returns the map from an earlier file instead: when the edit's input
 was made from that file by conversions and edits, their maps are composed in order. The answer
 has the same format, with `source_file_id` the file you named and `job_ids` the jobs it is made
-of, oldest first.
+of, oldest first; `job_id` and `output_file_id` are still the edit's own. Without
+`relative_to`, or with the edit's own input, it returns the map in the job's `result.time_map`.
 
 ```sh
 curl -s -H "Authorization: Bearer $SPEECH_KEY" \
   "$SPEECH_URL/v1/edits/EDIT_ID/time-map?relative_to=UPLOAD_ID"
 ```
 
+```mermaid
+flowchart LR
+    U[Upload] -- conversion map --> C[Converted file]
+    C -- first edit's map --> E1[Edited file]
+    E1 -- second edit's map --> E2[Edited file]
+    U -. "time-map?relative_to=upload: the three maps composed" .-> E2
+```
+
+The service walks back from the edit's input through the files with role `converted` or
+`edited` and the succeeded jobs that wrote them, at most 32 steps. An upload's internal
+recognition copy is not part of a chain.
+
 - A moment that any step cut maps to that step's cut point; a stretch silenced by one edit and
   kept by the next stays `silence`.
+- When a step's output is a few milliseconds longer than the next step measured it (at most
+  50 ms), the extra stays audio; a larger difference maps to the end as `cut`.
 - The maps are kept with the job records, not the media: a chain stays known after its files
   are deleted, and ends where a job record is gone (retention, `DELETE /v1/jobs/{id}`).
-- `404` for a job that is not an edit, or one that failed or was cancelled; `409 job_active`
-  while it is queued or running; `422 invalid_params` on `relative_to` when the service has no
-  record of a chain from that file.
+- `404` for a job that is not an edit, another tenant's, or one that failed or was cancelled;
+  `409 job_active` while it is queued or running; `422 invalid_params` on `relative_to` when the
+  service has no record of a chain from that file (or the value is not a file id).
 
 You can also compose the maps yourself: map from the first source to the first output, then
 with the second job's map to its output.
@@ -373,7 +389,8 @@ its outputs), `delete_source`, and a job's `retention.source: delete_on_success`
 
 ## Deleting
 
-- **`DELETE /v1/jobs/{id}`** deletes the job and its output, never its input.
+- **`DELETE /v1/jobs/{id}`** deletes the job and its output, never its input. Since 0.3.0 its
+  `204` always carries a `Deletion-Receipt` header.
 - **`DELETE /v1/files/{output}`** deletes the output and keeps the job.
 - **Deleting the input** (`DELETE /v1/files/{input}`) keeps a finished edit's output.
 
@@ -384,7 +401,13 @@ At submit: `404` (no such file of your tenant), `409` `file_not_ready`, `file_de
 `invalid_params` (a field out of its rules, a `stream` the probed file lacks, a segment operation
 that cannot be resolved), `413 too_large` (a transcript too large to take segments from), `invalid_ranges`
 (overlapping ranges of different actions; once the file was probed, a range after its end or too
-short to verify), `priority_not_allowed`.
+short to verify), `priority_not_allowed`, `preset_unavailable` (added in 0.3.0: an explicit
+output preset whose encoder the media workers lack, see
+[Conversions](conversions.md#which-presets-this-deployment-can-write); with `output: same` it is
+checked only once the source's codec is known from a stored probe, otherwise by the worker),
+`503 busy` (no free render slot to read a transcript's segments). Added in 0.3.0, the tenant's
+limits: `429 queue_full`, `429 quota_exceeded`, `413 too_large` ([Rate limits and
+quotas](limits.md)).
 
 A failed job's `error.code`:
 
@@ -395,6 +418,7 @@ A failed job's `error.code`:
 | `beep_too_high` | `beep.frequency_hz` is above 45 % of the output's sample rate (a telephone recording at 8 kHz edited to `archive` takes at most 3600 Hz) |
 | `media_check_failed` | The output did not pass its checks (format, silence, beep, length) |
 | `stream_not_found` | The `stream` does not exist in the file |
+| `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder for the output's preset |
 | `unsupported_input`, `format_not_allowed`, `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` | As for [conversions](conversions.md#errors) |
 | `media_limit_exceeded` | A limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for the decoded audio the edit works on |
 | `media_failed`, `source_missing`, `invalid_request` | As for conversions |

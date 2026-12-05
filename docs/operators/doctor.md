@@ -34,7 +34,7 @@ Each is `pass`, `warn`, `fail` or `skip` (not applicable here, e.g. not Linux).
 | `sandbox_mode` | daemon, media, realtime | `MEDIA_SANDBOX=off` | `best_effort` |
 | `landlock` | daemon, media, realtime | ABI below 4 with `required` | ABI below 6; below 4 with `best_effort` |
 | `seccomp_filter` | daemon, media, realtime | the launcher's self-test fails, with `required` | it fails, with `best_effort` |
-| `ffmpeg_version` | daemon, media, realtime | `ffmpeg -version` fails | older than 7.1, or no version |
+| `ffmpeg_version` | daemon, media, realtime | `ffmpeg -version` fails | older than 7.1, or no version. The version is read by running `ffmpeg -version` through the media runner and its sandbox, as every tool run |
 | `database` | all | cannot connect | |
 | `schema` | all | not at this version's head | |
 | `db_role` | all | a superuser; the process's role lacks a right | the schema owner; another role than the process's; more rights than the matrix |

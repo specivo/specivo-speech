@@ -22,7 +22,10 @@ Every error of `/v1` has the same body:
 - `retryable` says whether the same request may succeed later. When the answer carries
   `Retry-After`, wait that many seconds.
 - `details` holds structured extras for some codes, for example `details.required_scope` on
-  `insufficient_scope` and `details.max_priority` on `priority_not_allowed`.
+  `insufficient_scope`, `details.max_priority` on `priority_not_allowed`, and since 0.3.0
+  `{quota, limit, used, unit}` on the quota and queue answers ([Rate limits and
+  quotas](limits.md)), `details.max_bytes` on a transcript too large to render and
+  `details.preset` on `preset_unavailable`.
 - `fields` lists invalid fields: where (`body`, `query`, `header`, `path`, `form`), which field,
   and a short `code`: `missing`, `unknown_field`, `invalid_type`, `invalid_value`, `too_short`,
   `too_long`, `out_of_range`, `invalid_json`.
@@ -33,7 +36,7 @@ Every error of `/v1` has the same body:
 
 | Status | Codes | Retry |
 |---|---|---|
-| 400 | `bad_request`: unparsable JSON or multipart, a bad cursor; `bad_audio` (recognize, added in 0.2.0): the body is not decodable audio | No |
+| 400 | `bad_request`: unparsable JSON or multipart, a bad cursor, both `job_id` and `file_id` on the webhook delivery list (added in 0.3.0); `bad_audio` (recognize, added in 0.2.0): the body is not decodable audio | No |
 | 401 | `unauthorized`: no key, or unknown, revoked, expired, or of a suspended tenant | No |
 | 403 | `insufficient_scope`, `address_not_allowed`, `forbidden` | No |
 | 404 | `not_found`: unknown id, or another tenant's | No |
@@ -41,10 +44,10 @@ Every error of `/v1` has the same body:
 | 408 | `request_timeout`: an upload arrived too slowly; the connection is closed | Yes |
 | 409 | `idempotency_key_reused`, `idempotency_key_in_progress`, `job_not_cancellable`, `job_not_retryable`, `job_active`, `file_in_use`, `file_not_ready`, `file_deleted`, `file_failed`, `transcript_not_ready`, `transcript_unavailable`, `webhook_endpoint_limit`, `webhook_endpoint_disabled`, `webhook_delivery_pending` (webhooks, added in 0.2.0), `model_not_loaded` (recognize, added in 0.2.0: a known model the realtime worker does not pin) | Only with `Retry-After` |
 | 410 | `transcript_expired`: the transcript was deleted by retention; `transcript_deleted`: it was deleted with `DELETE /v1/transcripts/{id}` (both added in 0.2.0, see [Retention](retention.md)) | No |
-| 413 | `too_large`: body, file or transcript rendering above the deployment's limit | No |
+| 413 | `too_large`: body, file or transcript rendering above the deployment's limit (`details.max_bytes` for a transcript); added in 0.3.0, with `details.quota`: a job whose audio alone passes an audio quota, or a tenant's storage quota (`storage_gb`) | No |
 | 415 | `unsupported_media_type` | No |
-| 422 | `invalid_params` (with `fields`), `unsupported_language`, `language_detection_unavailable` (added in 0.2.0), `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed`, `invalid_ranges` (edits, added in 0.2.0) | No |
-| 429 | `rate_limited`, `quota_exceeded`, `queue_full` (reserved; not raised in this release) | Yes, after `Retry-After` |
+| 422 | `invalid_params` (with `fields`), `unsupported_language`, `language_detection_unavailable` (added in 0.2.0), `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed`, `invalid_ranges` (edits, added in 0.2.0), `preset_unavailable` (conversions and edits, added in 0.3.0: the media workers' ffmpeg lacks the preset's encoder; `details.preset`) | No |
+| 429 | Added in 0.3.0. `rate_limited`: the key's or tenant's requests per minute, the webhook `test`/`redeliver` limit, or too many failed keys from your address; `queue_full`: the tenant's or the pool's queue limits (`Retry-After` fixed by the deployment, 60 seconds by default); `quota_exceeded`: the tenant's audio of the UTC day or month, or its recognize seconds of the UTC day (`Retry-After` until the next UTC day or month). See [Rate limits and quotas](limits.md) | Yes, after `Retry-After` |
 | 500 | `internal_error` | Yes |
 | 503 | `not_ready` (no inference worker, the database unavailable; recognize: the pinned models are loading), `busy` (too many uploads or renderings at once; no free database connection within the pool's wait; recognize: the model's waiting room is full), `webhooks_unavailable` (added in 0.2.0: the deployment has no secret key for webhooks) | Yes, after `Retry-After` |
 | 504 | `deadline_exceeded` (recognize, added in 0.2.0): no result within the deadline | Yes |
@@ -69,6 +72,8 @@ exception is written only to the server log.
 | `media_limit_exceeded` | Probing or converting hit a time or memory limit | Maybe, on a less busy deployment |
 | `media_check_failed`, `media_failed` | The media step failed | Per `retryable` |
 | `stream_not_found`, `clip_out_of_range`, `too_many_channels` | A [conversion](conversions.md) asked for a stream, clip or split the file does not have (added in 0.2.0) | No |
+| `preset_unavailable` | Added in 0.3.0. The media worker's ffmpeg lacks the encoder of the conversion's or edit's preset | No |
+| `quota_exceeded` | Added in 0.3.0. Transcriptions: once probed, the recording's real length took the tenant past its daily or monthly audio quota ([Rate limits and quotas](limits.md#admission-at-submit)) | Later, with `POST /v1/jobs/{id}/retry` |
 | `range_out_of_bounds`, `range_too_short`, `beep_too_high` | An [edit's](edits.md) range starts after the end of the recording, is too short to verify in the output's codec, or its beep is above the output's band (added in 0.2.0) | No |
 | `handover_limit` | The job moved between worker pools too often | Report it |
 | `model_not_installed` | A worker lacks a model the plan needs | After the operator installs it |

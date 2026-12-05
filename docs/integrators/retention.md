@@ -102,11 +102,13 @@ shows:
 - `blobs` and `blobs_removed`;
 - `deleted_at`, `completed_at`, and its own `expires_at`.
 
-You get the id of a receipt from the `Deletion-Receipt` header of your delete. Receipts of
-expiry are kept as an audit record, and are not announced by webhooks in this release.
+You get the id of a receipt from the `Deletion-Receipt` header of your delete. Since 0.3.0 the
+`job.deleted` and `file.deleted` [webhook events](webhooks.md#retention-events) carry the
+receipt's id and cause, for deletions by you and by expiry alike, and `file.expiring` comes
+before retention deletes a file. Transcript deletions and tenant purges are not announced.
 
 ## What's next
 
 - [Errors](errors.md): `410` and the other codes.
 - [Edits](edits.md): `delete_source` and the receipt in an edit's result.
-- [Webhooks](webhooks.md): be told when a job ends, before its transcript expires.
+- [Webhooks](webhooks.md): be told when a job ends, before a file expires, and when one is deleted.

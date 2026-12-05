@@ -34,16 +34,69 @@ the stage names) and `progress` goes from 0 to 1.
 
 A daemon claims from the pools in `WORKER_POOLS`. A claim is one short transaction:
 
-1. Select the best `queued` job of the pool whose `run_after` has passed and whose tenant is
-   active, in the order `priority DESC, run_after, id`, with `FOR UPDATE SKIP LOCKED`. Two
-   workers never get the same row and never wait for each other.
+1. Select the best claimable job of the pool with `FOR UPDATE SKIP LOCKED`. Two workers never
+   get the same row and never wait for each other.
 2. Set `status=running`, `claimed_by=<worker id>` and `lease_expires_at=now + JOB_LEASE_SECS`.
 
-The worker id is a random id per process start, registered in the `workers` table; no host name
-or process id is involved. Ids are UUID v7, so `id` order is age order. A partial index on
-queued jobs (`pool, priority DESC, run_after, id`) lets PostgreSQL read the head of the queue in
-order and stop at the first row it can lock, so a claim stays fast however many jobs wait. A
-worker with several pools looks at each pool's head and claims from the best one first.
+A job is **claimable** when it is `queued` in the pool, its `run_after` has passed, its tenant
+is active, and its tenant runs fewer jobs in that pool than its running limit. The worker id is
+a random id per process start, registered in the `workers` table; no host name or process id is
+involved. Ids are UUID v7, so `id` order is age order. A worker with several pools looks at each
+pool's head and claims from the best one first.
+
+### Order: priority with ageing
+
+Added in 0.3.0. Jobs are taken in the order of their **effective priority** (high first), then
+`run_after` (the time the job became claimable), then `id`. The effective priority is the job's
+`priority` (0 to 9) plus one for every `PRIORITY_AGING_MINUTES` (30) it has been claimable, at
+most 9. A low priority is delayed, never stuck behind a stream of higher ones. `0` turns ageing
+off, and the order is then the plain `priority DESC, run_after, id` of 0.1.0 and 0.2.0. Times are
+read on the database's clock. The `claimed` event records `wait_ms`, the wait from `run_after` to
+the claim.
+
+### The running limit
+
+Added in 0.3.0. A tenant runs at most `max_running_jobs` jobs at once in one pool: its own quota
+(`tenants set NAME --quota max_running_jobs=N`), else the deployment's `TENANT_MAX_RUNNING_JOBS`
+(0, no limit). The tenants at their limit are read once per claim, from the running jobs only;
+the queue read then skips their jobs row by row. The limit is soft: claims of one tenant at the
+same moment each see the count before the others, and may pass it by the number of such claims.
+
+### Tenant turns in the media pool
+
+Added in 0.3.0. On a media pool of one worker that runs one job at a time, the running limit
+never triggers (between two jobs the tenant runs none), and ageing does not reorder jobs of the
+same priority. So one tenant's queue of conversions would keep every other tenant's media work,
+a transcription's prepare stage included, waiting behind it. Each worker therefore remembers the
+last `CLAIM_TENANT_TURNS` (8; 0 turns it off; at most 64) tenants it served in the `media` pool.
+When the pool's best job belongs to one of them, the claim reads the best job of the other
+tenants and takes it when its effective priority is at least as high. The most recently served
+tenant is skipped longest, so waiting tenants are served round robin within a priority. The
+memory is per worker and is lost on a restart; several media workers do not share it. The
+`inference` pool keeps its order and its affinity.
+
+```mermaid
+flowchart TD
+  S["Claim in pool P"] --> L["Read the tenants at their running limit in P<br/>(running jobs only)"]
+  L --> H["Best claimable job: effective priority,<br/>then run_after, then id<br/>(skips those tenants and inactive ones)"]
+  H --> T{"pool is media and the job's tenant<br/>is among the last CLAIM_TENANT_TURNS served?"}
+  T -->|"no"| A{"inference pool with models loaded?"}
+  T -->|"yes"| O["Best job of the other tenants"]
+  O --> Q{"its effective priority at least as high?"}
+  Q -->|"yes"| C["Claim that job"]
+  Q -->|"no"| C2["Claim the head"]
+  A -->|"yes"| F["Affinity: best match among the head's<br/>priority in CLAIM_AFFINITY_WINDOW"]
+  A -->|"no"| C2
+  F --> C
+```
+
+Every read keeps the index-ordered plan of the partial index on queued jobs (`ix_jobs_claim`:
+`pool, priority DESC, run_after, id`): PostgreSQL reads the head of the queue in order and stops
+at the first row it can lock (`Limit -> LockRows -> Index Scan`), never a join, a sort or a count
+per queued row, so a claim stays fast however many jobs wait. With ageing, the claim reads the
+head of each of the ten priorities (one index probe each), picks the best by effective priority
+and claims it by id with `SKIP LOCKED`; when another worker took it meanwhile, it reads again. A
+test checks this plan on a queue of 20 000 jobs.
 
 **Affinity** (from 0.2.0). An inference worker that has models loaded first reads up to
 `CLAIM_AFFINITY_WINDOW` (32) of the pool's best claimable jobs. Among those with the head's
@@ -159,7 +212,7 @@ run at once. The dispatcher reuses the queue's patterns:
 ```mermaid
 flowchart LR
   J["Transaction that ends a job"] -->|"same commit"| O[("outbox_events")]
-  O -->|"fan-out: row lock, SKIP LOCKED"| D[("webhook_deliveries<br/>one per enabled,<br/>subscribed endpoint")]
+  O -->|"fan-out: row lock, SKIP LOCKED"| D[("webhook_deliveries<br/>one per endpoint<br/>the routing picks")]
   D -->|"claim due rows<br/>lease, per-endpoint cap"| S["send: egress check,<br/>signed POST"]
   S -->|"2xx"| OK["succeeded"]
   S -->|"else"| R{"retries left?"}
@@ -169,11 +222,18 @@ flowchart LR
 
 1. **Outbox.** The transaction that ends a job (`succeeded`, `failed` for good, `cancelled`)
    writes one `outbox_events` row, so an event exists exactly when the job's end is committed.
+   Since 0.3.0 a deletion writes `job.deleted` or `file.deleted` in its own transaction, and the
+   retention sweep writes `file.expiring`. A job's events carry the endpoint the job named
+   (`webhook_endpoint_id`), copied when the event is written, so they keep their routing even
+   after the job is deleted.
 2. **Fan-out.** Every `WEBHOOK_POLL_SECS` the dispatcher takes undispatched events one at a time
-   with `FOR UPDATE SKIP LOCKED`, renders the job as `GET /v1/jobs/{id}` would, inserts one
-   delivery per enabled endpoint of the tenant subscribed to the event type and registered
-   before the event happened, and marks the
-   event dispatched, all in one transaction. Two housekeepers never fan the same event out twice
+   with `FOR UPDATE SKIP LOCKED`, renders the job as `GET /v1/jobs/{id}` would, inserts the
+   deliveries, and marks the event dispatched, all in one transaction. Since 0.3.0 the
+   endpoints are chosen in this order: the endpoint the job named, alone (nothing when it is
+   disabled, deleted or not subscribed); else the tenant's default endpoint, alone, when it
+   subscribes to the type (nothing while it is disabled); else every enabled endpoint of the
+   tenant subscribed to the type. An endpoint never gets an event from before it was
+   registered. Two housekeepers never fan the same event out twice
    (a unique index on tenant, endpoint and event backs this up).
 3. **Claim.** Due deliveries (`next_attempt_at` passed) are claimed like jobs: the rows get a
    lease token and a lease of `WEBHOOK_TIMEOUT_SECS` plus 30 s, and the endpoint rows are
@@ -205,10 +265,10 @@ job. It loads no model and claims no job. Its threads:
 
 | Thread | Every | What it does |
 |---|---|---|
-| `retention-sweep` | `HOUSEKEEPER_SWEEP_SECS` (300 s) | Deletes expired files, transcripts, job records, old file tombstones, receipts, `Idempotency-Key` records, old webhook deliveries, and carries out tenant purges ([Retention and deletion](../operators/retention.md)) |
+| `retention-sweep` | `HOUSEKEEPER_SWEEP_SECS` (300 s) | Deletes expired files, transcripts, job records, old file tombstones, receipts, `Idempotency-Key` records, old webhook deliveries, and carries out tenant purges ([Retention and deletion](../operators/retention.md)). Since 0.3.0 it also writes the `file.expiring` events (step `expiry_notices`) and, as its last step, expires the audit log ([The audit log](../security/audit-log.md)) |
 | `blob-sweep` | `BLOB_SWEEP_SECS` (3600 s) | Removes blobs without a row ([Blob storage](../operators/blob-storage.md)) |
 | `webhooks` | `WEBHOOK_POLL_SECS` (2 s) | The dispatcher above |
-| heartbeat | 30 s | Keeps its `workers` row (`kind: housekeeper`) alive |
+| heartbeat | 15 s | Keeps its `workers` row (`kind: housekeeper`) alive and, since 0.3.0, refreshes the deployment-wide queue gauges (`speech_jobs_queued`, `speech_queue_oldest_wait_seconds`, ...): only the housekeeper exports them, so a dashboard never sums the same queue from several processes ([Monitoring](../operators/monitoring.md)) |
 
 Each sweep takes a PostgreSQL advisory lock for its run (`RETENTION_LOCK`, `BLOB_SWEEP_LOCK`), so
 only one housekeeper sweeps per interval; a second one skips. The retention sweep finds due
@@ -217,14 +277,22 @@ a transaction bound to that tenant and checks the expiry again under the row loc
 sweeps that overlap (behind a transaction pooler) still delete each row once. Every deletion
 goes through `store.repos.deletions` and writes a receipt.
 
+Since 0.3.0 every time decision that compares with a stored time uses the database's clock
+(`now()` in the same transaction): file and key expiry, the keep-after-use window, the wait for a
+file a job still reads, a key's `last_used_at` throttle and the purge's leftover check. A service
+host whose clock drifts from the database's no longer shifts them. Two comparisons stay on other
+clocks on purpose: the prunes that compare UUID v7 ids (webhook deliveries, outbox events,
+receipts) use the clock of the process that wrote the id, and the blob sweep compares the blob
+store's modification times, which `BLOB_ORPHAN_GRACE_SECS` covers.
+
 The daemons keep only lease recovery and the pruning of old worker rows: a job whose worker died
 is recovered by any live daemon, with or without a housekeeper.
 
 ## What is not built yet
 
-These are not part of the current release: per-tenant limits on running jobs inside the claim
-(fairness between tenants beyond priorities) and separate GPU and CPU pools chosen by the planner. Today there are two pools,
-`media` and `inference`.
+These are not part of the current release: separate GPU and CPU pools chosen by the planner
+(today there are two pools, `media` and `inference`, so a CPU daemon and a GPU machine claim from
+the same `inference` pool), and a weighted fair share between tenants in the `inference` pool.
 
 ## What's next
 

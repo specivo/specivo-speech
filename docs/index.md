@@ -20,10 +20,14 @@ running on your own hardware. No audio leaves your deployment.
   41 languages, pyannote diarization), installed and verified by one command, routed per
   language and quality tier, and kept loaded within a memory budget.
 - **Tenants and scoped keys**, so one deployment can serve several systems that never see each
-  other's data.
+  other's data, with quotas, rate limits and fair turns so that none of them crowds out the
+  others.
+- **Observable:** Prometheus metrics and probes for every process, JSON logs, optional
+  OpenTelemetry traces, and an audit log of operator and security actions. None of them carry
+  speech or transcript text.
 - **Built to run unattended:** jobs survive restarts and deploys, a hostile media file is
-  contained in a sandbox, and every release is gated by a vulnerability scan and ships signed
-  SBOMs.
+  contained in a sandbox, each process connects to the database with only the rights it needs,
+  and every release is gated by a vulnerability scan and ships signed SBOMs.
 
 The service is an API with no web interface. Its readers are developers: the docs explain how
 it works inside as much as how to call it.
@@ -49,7 +53,47 @@ build them from a release tag.
 
 Specivo Speech is licensed under the Apache License 2.0. Model weights are not part of the
 project; each model has its own licence, listed in
-[`MODELS.md`](https://github.com/specivo/specivo-speech/blob/main/MODELS.md).
+[`MODELS.md`](https://github.com/specivo/specivo-speech/blob/main/MODELS.md). The licences of
+the bundled third-party software are in
+[`NOTICE`](https://github.com/specivo/specivo-speech/blob/main/NOTICE) and
+[`THIRD-PARTY-NOTICES.md`](https://github.com/specivo/specivo-speech/blob/main/THIRD-PARTY-NOTICES.md)
+([Licences](development/licences.md)).
+
+Contributions are welcome under the terms of
+[`CONTRIBUTING.md`](https://github.com/specivo/specivo-speech/blob/main/CONTRIBUTING.md): every
+commit carries a `Signed-off-by` line (DCO). Report a vulnerability privately as
+[`SECURITY.md`](https://github.com/specivo/specivo-speech/blob/main/SECURITY.md) describes. The
+project follows a
+[code of conduct](https://github.com/specivo/specivo-speech/blob/main/CODE_OF_CONDUCT.md).
+
+## New in 0.3.0
+
+- **Quotas and fairness:** request rate limits per key and tenant with the IETF `RateLimit`
+  headers, a throttle on failed key lookups, admission control at submit (queue size, daily and
+  monthly audio, storage, realtime seconds), `GET /v1/usage` and `GET /v1/quotas`, priority
+  ageing, a per-tenant running limit, tenant turns in the media pool, and a fair waiting room in
+  the realtime worker ([Quotas and limits](operators/quotas.md)).
+- **Observability:** Prometheus metrics, liveness and readiness probes on every process, JSON
+  logs with request and job ids, optional OpenTelemetry tracing from the request through the
+  workers, and an example Grafana dashboard with alert rules ([Monitoring](operators/monitoring.md)).
+- **Hardening:** an [audit log](security/audit-log.md), a [database role per
+  process](security/database-roles.md), a seccomp filter around the media tools, and the
+  [`doctor` command](operators/doctor.md) with a [hardening checklist](operators/hardening.md).
+- **Deployment:** one host folder for the stored data, a GPU machine that joins an always-on
+  deployment as a remote pool and stops itself when idle ([The GPU machine](operators/gpu-machine.md)).
+- **Webhooks:** a per-job endpoint, a tenant default endpoint, `job.deleted`, `file.deleted` and
+  `file.expiring` events, immediate revocation of a rotated secret, and per-tenant egress
+  allowances ([Webhooks](integrators/webhooks.md)).
+- **Conversions and edits:** preset availability in `GET /v1/capabilities`, gaps filled with
+  silence, redaction by transcript segment, and the composed time map of a chain of conversions
+  and edits.
+- **Realtime:** `GET /v1/recognize/status`; the 0.1.0 routes under `/api/v1/recognize` are
+  removed.
+- **Jobs** show when their transcript expires (`result.transcript_expires_at`).
+
+Moving to 0.3.0 asks clients to use `/v1/recognize` and operators to set up the database
+roles: read [Upgrading to 0.3.0](upgrading.md#upgrading-to-030) first, and the
+[changelog](https://github.com/specivo/specivo-speech/blob/main/CHANGELOG.md) for the full list.
 
 ## New in 0.2.0
 

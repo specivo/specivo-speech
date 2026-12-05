@@ -11,8 +11,11 @@ your own hardware.
   cut time ranges, with a time map.
 - **Webhooks** signed with Standard Webhooks, and **retention** with deletion receipts and
   tenant purges.
-- **Tenants and scoped keys**, a sandbox for media tools, a model pool within a memory budget,
+- **Tenants and scoped keys** with quotas, rate limits and fair turns; an audit log and a
+  database role per process; a sandbox for media tools, a model pool within a memory budget,
   and a vulnerability-gated release with signed SBOMs.
+- **Monitoring:** Prometheus metrics and probes for every process, JSON logs and optional
+  OpenTelemetry tracing, with an example Grafana dashboard.
 
 **Status: early (0.x).** Since 0.1.0, the first release, the `/v1` API and the transcript format
 only gain fields, endpoints and values. Deployment and configuration may still change between

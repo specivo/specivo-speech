@@ -63,7 +63,30 @@ to the housekeeper. Metadata addresses stay refused even inside a listed network
 status code and the first 200 characters of each answer in its delivery log, and whether a
 connection failed or timed out. That is enough to probe services in the network. In a
 multi-tenant deployment, list only receivers every tenant may reach, never a network with
-databases or admin pages.
+databases or admin pages, or give each tenant its own allowance.
+
+### Per tenant
+
+Added in 0.3.0. An operator can narrow the private networks of one tenant:
+
+```sh
+specivo-speech tenants set north --egress-allow 10.20.0.0/24   # only this network
+specivo-speech tenants set south --egress-allow none           # public addresses only
+specivo-speech tenants set north --egress-allow default        # back to the deployment's rule
+```
+
+- A tenant's list can only narrow `EGRESS_ALLOW_CIDRS`: it is intersected with the deployment's
+  networks at every check, and the command refuses a network outside `EGRESS_ALLOW_CIDRS` (as the
+  command's own environment sets it). `specivo-speech tenants quotas NAME` shows it as
+  `egress_allow_cidrs`.
+- A tenant without its own list follows `EGRESS_TENANT_DEFAULT`: `inherit` (the default, the
+  0.2.0 behaviour) gives it all of `EGRESS_ALLOW_CIDRS`; `none` gives it no private network. A
+  multi-tenant deployment should set `none` and give each tenant that needs one its own list.
+- A malformed stored value allows no private network.
+- The allowance is checked when an endpoint is registered or its URL changes, and again before
+  every delivery, so narrowing it takes effect at the next attempt.
+- Each change is written to the [audit log](audit-log.md) as `tenant.settings_changed`, with
+  `egress_allow_cidrs` in its details (the list, or `"default"`).
 
 ## Where the requests come from
 
@@ -79,7 +102,8 @@ receivers use), and nothing on the private networks it does not need.
 ## Signed and content-free
 
 A webhook body carries the event and the job as `GET /v1/jobs/{id}` renders it: ids, statuses,
-error codes, `client_ref` and `metadata`. It never carries transcript text, audio or links to
+error codes, `client_ref` and `metadata`. The retention events added in 0.3.0 carry only ids, a
+cause, times and a receipt id. It never carries transcript text, audio or links to
 them. Each request is signed with the endpoint's own secret
 ([Verify the signature](../integrators/webhooks.md#verify-the-signature)); the secrets are
 stored encrypted with a key derived from `SPEECH_SECRET_KEY` (AES-256-GCM, bound to their tenant
