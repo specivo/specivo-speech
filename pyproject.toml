@@ -5,7 +5,7 @@ description = "Self-hosted speech-to-text HTTP service: batch transcription and 
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Specivo contributors" }]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
@@ -120,6 +120,7 @@ dev = [
     "ty>=1.1",
     "import-linter>=2.17",
     "complexipy>=9",
+    "packaging==26.1",           # scripts/third_party.py evaluates uv.lock's markers
     "openapi-spec-validator==0.9.0",
     "schemathesis==4.35.0",
     "jsonschema==4.26.0",        # the transcript documents of the tests against schemas/speech-transcript-1.json

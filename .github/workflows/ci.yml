@@ -46,6 +46,12 @@ jobs:
         run: |
           uv run --frozen python scripts/check_supply_chain.py
           uv lock --check
+      # Every locked dependency's licence is on the allowlist or a named exception, and
+      # THIRD-PARTY-NOTICES.md matches uv.lock (scripts/licences.toml, docs/development/licences.md).
+      - name: Licences
+        run: |
+          uv run --frozen python scripts/third_party.py check
+          uv run --frozen python scripts/third_party.py notices --check
 
   # The media tools' sandbox (Landlock and the launcher's seccomp filter) in the image the
   # media worker runs, on the runner's kernel: under Docker's default seccomp profile and

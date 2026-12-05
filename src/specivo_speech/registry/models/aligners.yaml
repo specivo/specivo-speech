@@ -269,6 +269,8 @@ models:
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
+    # Experimental while its terms are not a licence this catalogue classifies.
+    status: experimental
     licence:
       # The model card names no SPDX licence (`license: other`): use must follow the Danish
       # Parliament's terms for its broadcasts (ft.dk, "Deling og rettigheder"). A LicenseRef
@@ -459,9 +461,11 @@ models:
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
+    # Apache-2.0: the model card (README.md at the pinned commit) declares `license: apache-2.0`
+    # in its metadata block; the hub does not show it because a heading precedes the block.
     licence:
-      weights: null
-      attribution: "ifrz/wav2vec2-large-xlsr-galician on the Hugging Face Hub (licence not stated)."
+      weights: Apache-2.0
+      attribution: "ifrz/wav2vec2-large-xlsr-galician on the Hugging Face Hub (Apache-2.0)."
       terms_url: https://huggingface.co/ifrz/wav2vec2-large-xlsr-galician
     artifacts:
       - source: huggingface
@@ -497,6 +501,9 @@ models:
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
+    # No licence: neither the model card nor a licence file of the repository states one
+    # (checked 2026-12-05). Experimental until the publisher states a licence.
+    status: experimental
     licence:
       weights: null
       attribution: "imvladikon/wav2vec2-xls-r-300m-hebrew on the Hugging Face Hub (licence not stated)."
@@ -541,6 +548,9 @@ models:
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
+    # No licence: neither the model card nor a licence file of the repository states one
+    # (checked 2026-12-05). Experimental until the publisher states a licence.
+    status: experimental
     licence:
       weights: null
       attribution: "theainerd/Wav2Vec2-large-xlsr-hindi on the Hugging Face Hub (licence not stated)."
@@ -579,6 +589,9 @@ models:
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
+    # No licence: neither the model card nor a licence file of the repository states one
+    # (checked 2026-12-05). Experimental until the publisher states a licence.
+    status: experimental
     licence:
       weights: null
       attribution: "classla/wav2vec2-xls-r-parlaspeech-hr on the Hugging Face Hub (licence not stated)."
