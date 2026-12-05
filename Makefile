@@ -31,7 +31,7 @@ TARGET ?= cpu
 BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/release/*' | head -1)
 
 .PHONY: help install lint format test test-db-up test-db-down dev-up dev-down \
-	dev-key supply-chain sandbox-test complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi openapi-compat transcript-schema time-map-schema coverage-doc \
+	dev-key supply-chain licence-check third-party-notices sandbox-test complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi openapi-compat transcript-schema time-map-schema coverage-doc \
 	dev-models-dir
 
 help:  ## List the targets
@@ -40,7 +40,7 @@ help:  ## List the targets
 install:  ## Install the dev environment into .venv (server, CPU engines, dev tools)
 	uv sync --frozen $(EXTRAS)
 
-lint:  ## ruff, ruff format --check, ty, import-linter, generated files up to date, /v1 compatible (openapi-compat)
+lint:  ## ruff, ruff format --check, ty, import-linter, generated files up to date, supply chain, licences, /v1 compatible (openapi-compat)
 	$(RUN) ruff check .
 	$(RUN) ruff format --check .
 	$(RUN) ty check
@@ -50,6 +50,7 @@ lint:  ## ruff, ruff format --check, ty, import-linter, generated files up to da
 	$(RUN) python -m specivo_speech.core.timemap_schema --check
 	$(RUN) python -m specivo_speech.registry.coverage --check
 	@$(MAKE) --no-print-directory supply-chain
+	@$(MAKE) --no-print-directory licence-check
 	@$(MAKE) --no-print-directory openapi-compat
 
 # /v1 may only grow between releases: schemas/openapi-v1.json against the one at the last
@@ -115,6 +116,16 @@ dev-down:  ## Stop the dev stack (volumes are kept)
 supply-chain:  ## Lock hashes, action pins and image digests (scripts/check_supply_chain.py), and uv.lock current
 	$(RUN) python scripts/check_supply_chain.py
 	uv lock --check
+
+# Licences of the locked dependencies (scripts/licences.toml: the recorded SPDX expressions,
+# the allowlist and its named exceptions; docs/development/licences.md). Reads only uv.lock and
+# that file, plus the installed packages' declared licences, so it needs no network.
+licence-check:  ## Every locked dependency's licence is allowed, and THIRD-PARTY-NOTICES.md is current
+	$(RUN) python scripts/third_party.py check
+	$(RUN) python scripts/third_party.py notices --check
+
+third-party-notices:  ## Regenerate THIRD-PARTY-NOTICES.md from uv.lock and scripts/licences.toml
+	$(RUN) python scripts/third_party.py notices
 
 # The media sandbox inside the api image (Linux kernel of the Docker host): Landlock and
 # the seccomp filter, under Docker's default seccomp profile. SECCOMP=unconfined runs it

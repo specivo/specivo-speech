@@ -1,0 +1,304 @@
+# Licences of the locked dependencies, the allowlist and its exceptions.
+#
+# Read by scripts/third_party.py:
+#   make licence-check          every package in uv.lock has a licence here, and it is allowed
+#   make third-party-notices    writes THIRD-PARTY-NOTICES.md from uv.lock and this file
+# `make lint` runs both checks (the notices file must be current); so does the CI lint job.
+#
+# A new or upgraded dependency fails the check until its licence is recorded below. Read the
+# licence in the package's metadata or licence file (`.venv/lib/python3.13/site-packages/
+# <name>-<version>.dist-info/`), write its SPDX expression, then run `make third-party-notices`.
+# docs/development/licences.md explains the rules.
+
+# Licences allowed for any package, by family. An expression passes when every licence
+# joined by AND is allowed, and at least one side of each OR.
+[allow]
+MIT = ["MIT", "MIT-CMU"]
+BSD = ["BSD-2-Clause", "BSD-3-Clause", "0BSD"]
+Apache = ["Apache-2.0"]
+ISC = ["ISC"]
+# Python's own licence and those built on it (matplotlib's licence agreement is a PSF-2.0 text
+# with the name changed; it has no SPDX id).
+PSF = ["PSF-2.0", "Python-2.0", "CNRI-Python", "LicenseRef-Matplotlib"]
+MPL = ["MPL-2.0"]
+# Public-domain dedications and the zlib licence: permissive, no conditions beyond a notice.
+# They appear as bundled parts of numpy's wheels (Zlib, CC0-1.0).
+Permissive = ["Unlicense", "CC0-1.0", "Zlib"]
+
+# Packages allowed with a licence outside the allowlist. Each names its packages one by one and
+# the exact licence expression recorded for them under [packages]: when the recorded licence
+# changes, the exception no longer applies and the check fails until it is reviewed again.
+
+[[exception]]
+packages = ["psycopg", "psycopg-binary"]
+licence = "LGPL-3.0-only"
+reason = """The PostgreSQL driver. Used unmodified, installed as a separate package and \
+loaded at run time; the service links nothing of it statically and ships none of its source."""
+
+[[exception]]
+packages = ["av"]
+licence = "BSD-3-Clause AND LGPL-3.0-or-later AND GPL-2.0-or-later"
+reason = """PyAV, a dependency of faster-whisper (CPU and CUDA engines). The bindings are \
+BSD-3-Clause; its wheels bundle FFmpeg libraries built as LGPL-3.0-or-later, and libx264 and \
+libx265 (GPL-2.0-or-later). Used unmodified as a separate package; the bundled libraries are listed in THIRD-PARTY-NOTICES.md."""
+
+[[exception]]
+packages = ["soundfile"]
+licence = "BSD-3-Clause AND LGPL-2.1-or-later"
+reason = """python-soundfile is BSD-3-Clause; its wheels bundle libsndfile (LGPL-2.1-or-later), \
+used unmodified as a shared library."""
+
+[[exception]]
+packages = [
+    "nvidia-cublas-cu12",
+    "nvidia-cuda-cupti-cu12",
+    "nvidia-cuda-nvrtc-cu12",
+    "nvidia-cuda-runtime-cu12",
+    "nvidia-cudnn-cu12",
+    "nvidia-cufft-cu12",
+    "nvidia-cufile-cu12",
+    "nvidia-curand-cu12",
+    "nvidia-cusolver-cu12",
+    "nvidia-cusparse-cu12",
+    "nvidia-cusparselt-cu12",
+    "nvidia-nvjitlink-cu12",
+]
+licence = "LicenseRef-NVIDIA-Proprietary"
+reason = """CUDA runtime libraries that torch's CUDA wheels depend on; only the `daemon` extra \
+(the cuda image) installs them. Proprietary but redistributable under NVIDIA's licence \
+agreements, which come with each wheel."""
+
+# Native libraries that wheels carry inside them, for THIRD-PARTY-NOTICES.md. Each wheel's
+# own licence files (in its dist-info) hold the full texts.
+[bundled]
+av = """FFmpeg's libraries (libavcodec, libavformat, libavfilter, libavdevice, libavutil, \
+libswresample, libswscale), which report the licence "LGPL version 3 or later", built with \
+codec and support libraries that include libx264 and libx265 (GPL-2.0-or-later), libgnutls \
+(LGPL-2.1-or-later), libvpx, libopus, libvorbis, libmp3lame, libdav1d and libopenh264 \
+(checked in the 17.0.1 wheels for Linux x86_64 and macOS arm64). Used unmodified as shared \
+libraries of PyAV; the FFmpeg configure line is in `av._core.library_meta`."""
+soundfile = """libsndfile (LGPL-2.1-or-later), with its licence in `_soundfile_data/COPYING`."""
+numpy = """OpenBLAS and LAPACK (BSD-3-Clause), and on Linux and macOS the GCC runtime \
+libraries libgfortran, libgcc and libquadmath (GPL-3.0-or-later WITH GCC-exception-3.1); \
+listed in numpy's LICENSE.txt."""
+scipy = """OpenBLAS and LAPACK (BSD-3-Clause) and the GCC runtime libraries (GPL-3.0-or-later \
+WITH GCC-exception-3.1); listed in scipy's LICENSE.txt."""
+torch = """The third-party code listed in torch's LICENSE and NOTICE files (dist-info), among \
+them oneDNN (mkl-dnn, ideep). The CUDA wheels load NVIDIA's libraries from the nvidia-* \
+packages."""
+
+# Programs and files of the container images that are not Python packages.
+[[system]]
+name = "FFmpeg (ffmpeg, ffprobe)"
+licence = "GPL-2.0-or-later"
+note = """The Debian package installed by the Dockerfile's runtime stage (`apt-get install \
+ffmpeg`), built by Debian with FFmpeg's GPL parts enabled. Specivo Speech runs it as a \
+separate program and links none of it. The licence texts are in the image under \
+/usr/share/doc/ffmpeg/copyright; see also NOTICE."""
+source = "Debian's ffmpeg source package of the installed version, https://sources.debian.org/src/ffmpeg/"
+
+[[system]]
+name = "Python 3.13 and the Debian base system"
+licence = "PSF-2.0 (Python); various free licences (Debian packages)"
+note = """The official `python:3.13-slim` image (pinned by digest in the Dockerfile) and the \
+packages the runtime stage adds (`curl` and the dependencies of ffmpeg). Each Debian package's \
+licence is in the image under /usr/share/doc/<package>/copyright."""
+source = "https://github.com/docker-library/python and https://sources.debian.org/"
+
+[[system]]
+name = "NVIDIA CUDA libraries (cuda image only)"
+licence = "LicenseRef-NVIDIA-Proprietary"
+note = """Installed as the nvidia-* Python packages that torch's CUDA wheels depend on; the \
+cuda image has no CUDA base image. Redistributed under NVIDIA's licence agreements, which come \
+with each package. The GPU driver is the host's."""
+source = "https://pypi.org/user/nvidia/ (binary only)"
+
+# The SPDX expression of every package in uv.lock (one per name, whatever the version).
+[packages]
+aiohappyeyeballs = "PSF-2.0"
+aiohttp = "Apache-2.0 AND MIT"
+aiosignal = "Apache-2.0"
+alembic = "MIT"
+annotated-doc = "MIT"
+annotated-types = "MIT"
+antlr4-python3-runtime = "BSD-3-Clause"
+anyio = "MIT"
+asteroid-filterbanks = "MIT"
+attrs = "MIT"
+av = "BSD-3-Clause AND LGPL-3.0-or-later AND GPL-2.0-or-later"
+boto3 = "Apache-2.0"
+botocore = "Apache-2.0"
+certifi = "MPL-2.0"
+cffi = "MIT"
+charset-normalizer = "MIT"
+click = "BSD-3-Clause"
+colorama = "BSD-3-Clause"
+coloredlogs = "MIT"
+colorlog = "MIT"
+complexipy = "MIT"
+contourpy = "BSD-3-Clause"
+cryptography = "Apache-2.0 OR BSD-3-Clause"
+ctranslate2 = "MIT"
+cycler = "BSD-3-Clause"
+defusedxml = "PSF-2.0"
+einops = "MIT"
+fastapi = "MIT"
+faster-whisper = "MIT"
+filelock = "MIT"
+flatbuffers = "Apache-2.0"
+fonttools = "MIT"
+frozenlist = "Apache-2.0"
+fsspec = "BSD-3-Clause"
+gigaam = "MIT"
+googleapis-common-protos = "Apache-2.0"
+graphql-core = "MIT"
+greenlet = "MIT AND PSF-2.0"
+grimp = "BSD-2-Clause"
+grpcio = "Apache-2.0"
+h11 = "MIT"
+harfile = "MIT"
+hf-xet = "Apache-2.0"
+httpcore = "BSD-3-Clause"
+httptools = "MIT"
+httpx = "BSD-3-Clause"
+huggingface-hub = "Apache-2.0"
+humanfriendly = "MIT"
+hydra-core = "MIT"
+hypothesis = "MPL-2.0"
+hypothesis-graphql = "MIT"
+idna = "BSD-3-Clause"
+import-linter = "BSD-2-Clause"
+iniconfig = "MIT"
+jinja2 = "BSD-3-Clause"
+jmespath = "MIT"
+joblib = "BSD-3-Clause"
+jsonschema = "MIT"
+jsonschema-path = "Apache-2.0"
+jsonschema-rs = "MIT"
+jsonschema-specifications = "MIT"
+julius = "MIT"
+kiwisolver = "BSD-3-Clause"
+lazy-object-proxy = "BSD-2-Clause"
+lightning = "Apache-2.0"
+lightning-utilities = "Apache-2.0"
+mako = "MIT"
+markdown-it-py = "MIT"
+markupsafe = "BSD-3-Clause"
+matplotlib = "LicenseRef-Matplotlib"
+mdurl = "MIT"
+ml-dtypes = "Apache-2.0"
+mpmath = "BSD-3-Clause"
+multidict = "Apache-2.0"
+networkx = "BSD-3-Clause"
+nltk = "Apache-2.0"
+numpy = "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+nvidia-cublas-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-cuda-cupti-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-cuda-nvrtc-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-cuda-runtime-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-cudnn-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-cufft-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-cufile-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-curand-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-cusolver-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-cusparse-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-cusparselt-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-nccl-cu12 = "BSD-3-Clause"
+nvidia-nvjitlink-cu12 = "LicenseRef-NVIDIA-Proprietary"
+nvidia-nvtx-cu12 = "Apache-2.0"
+omegaconf = "BSD-3-Clause"
+onnx = "Apache-2.0"
+onnxruntime = "MIT"
+openapi-schema-validator = "BSD-3-Clause"
+openapi-spec-validator = "Apache-2.0"
+opentelemetry-api = "Apache-2.0"
+opentelemetry-exporter-http-transport = "Apache-2.0"
+opentelemetry-exporter-otlp = "Apache-2.0"
+opentelemetry-exporter-otlp-common = "Apache-2.0"
+opentelemetry-exporter-otlp-proto-common = "Apache-2.0"
+opentelemetry-exporter-otlp-proto-grpc = "Apache-2.0"
+opentelemetry-exporter-otlp-proto-http = "Apache-2.0"
+opentelemetry-proto = "Apache-2.0"
+opentelemetry-sdk = "Apache-2.0"
+opentelemetry-semantic-conventions = "Apache-2.0"
+optuna = "MIT"
+packaging = "Apache-2.0 OR BSD-2-Clause"
+pandas = "BSD-3-Clause"
+pathable = "Apache-2.0"
+pillow = "MIT-CMU"
+pluggy = "MIT"
+primepy = "MIT"
+prometheus-client = "Apache-2.0 AND BSD-2-Clause"
+propcache = "Apache-2.0"
+protobuf = "BSD-3-Clause"
+psutil = "BSD-3-Clause"
+psycopg = "LGPL-3.0-only"
+psycopg-binary = "LGPL-3.0-only"
+pyannote-audio = "MIT"
+pyannote-core = "MIT"
+pyannote-database = "MIT"
+pyannote-metrics = "MIT"
+pyannote-pipeline = "MIT"
+pyannoteai-sdk = "MIT"
+pycparser = "BSD-3-Clause"
+pydantic = "MIT"
+pydantic-core = "MIT"
+pydantic-settings = "MIT"
+pygments = "BSD-2-Clause"
+pyparsing = "MIT"
+pyrate-limiter = "MIT"
+pyreadline3 = "BSD-3-Clause"
+pytest = "MIT"
+pytest-asyncio = "Apache-2.0"
+python-dateutil = "Apache-2.0 AND BSD-3-Clause"
+python-dotenv = "BSD-3-Clause"
+python-multipart = "Apache-2.0"
+pytorch-lightning = "Apache-2.0"
+pytorch-metric-learning = "MIT"
+pyyaml = "MIT"
+referencing = "MIT"
+regex = "Apache-2.0 AND CNRI-Python"
+requests = "Apache-2.0"
+rfc3339-validator = "MIT"
+rich = "MIT"
+rpds-py = "MIT"
+ruff = "MIT"
+s3transfer = "Apache-2.0"
+safetensors = "Apache-2.0"
+schemathesis = "MIT"
+scikit-learn = "BSD-3-Clause"
+scipy = "BSD-3-Clause"
+sentencepiece = "Apache-2.0"
+setuptools = "MIT"
+six = "MIT"
+sortedcontainers = "Apache-2.0"
+soundfile = "BSD-3-Clause AND LGPL-2.1-or-later"
+sqlalchemy = "MIT"
+starlette = "BSD-3-Clause"
+sympy = "BSD-3-Clause"
+threadpoolctl = "BSD-3-Clause"
+tokenizers = "Apache-2.0"
+tomli = "MIT"
+torch = "BSD-3-Clause"
+torch-audiomentations = "MIT"
+torch-pitch-shift = "MIT"
+torchaudio = "BSD-2-Clause"
+torchcodec = "BSD-3-Clause"
+torchmetrics = "Apache-2.0"
+torchvision = "BSD-3-Clause"
+tqdm = "MPL-2.0 AND MIT"
+transformers = "Apache-2.0"
+triton = "MIT"
+ty = "MIT"
+typing-extensions = "PSF-2.0"
+typing-inspection = "MIT"
+tzdata = "Apache-2.0"
+urllib3 = "MIT"
+uvicorn = "BSD-3-Clause"
+uvloop = "MIT OR Apache-2.0"
+watchfiles = "MIT"
+websockets = "BSD-3-Clause"
+werkzeug = "BSD-3-Clause"
+whisperx = "BSD-2-Clause"
+yarl = "Apache-2.0"
+zstandard = "BSD-3-Clause"
