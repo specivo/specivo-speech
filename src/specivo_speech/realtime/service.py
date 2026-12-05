@@ -115,9 +115,21 @@ def join_recognitions(parts: list[tuple[float, Recognition]]) -> Recognition:
 
 
 class DeadlineExceeded(Exception):
-    def __init__(self, wait_ms: int = 0, inference_ms: int = 0) -> None:
+    """The caller's deadline passed while the model ran. ``finished`` (when set) resolves
+    to the milliseconds the abandoned recognition really took, once its thread ends."""
+
+    def __init__(self, wait_ms: int = 0, inference_ms: int = 0, finished: asyncio.Future[int] | None = None) -> None:
         super().__init__("deadline exceeded")
         self.wait_ms, self.inference_ms = wait_ms, inference_ms
+        self.finished = finished
+
+
+def _abandoned_done(finished: asyncio.Future[int], ms: int, request_id: str | None) -> None:
+    """The abandoned recognition's thread ended after ``ms``: say so in the log (a slow
+    model shows there and not only as deadline_exceeded), and resolve ``finished``."""
+    log.warning("request %s: abandoned recognition finished after %d ms", request_id or "-", ms)
+    if not finished.done():
+        finished.set_result(ms)
 
 
 class Gate:
@@ -406,16 +418,9 @@ class RecognizeService:
         except TimeoutError as exc:
             # Windows not started yet are skipped; the one running finishes first.
             abandoned.set()
-            # Answered already; say how long the abandoned inference really took, so a
-            # slow model shows in the logs and not only as deadline_exceeded.
-            task.add_done_callback(
-                lambda _t: log.warning(
-                    "request %s: abandoned recognition finished after %d ms",
-                    request_id or "-",
-                    int((loop.time() - t0) * 1000),
-                )
-            )
-            raise DeadlineExceeded(wait_ms, int((loop.time() - t0) * 1000)) from exc
+            finished: asyncio.Future[int] = loop.create_future()
+            task.add_done_callback(lambda _t: _abandoned_done(finished, int((loop.time() - t0) * 1000), request_id))
+            raise DeadlineExceeded(wait_ms, int((loop.time() - t0) * 1000), finished) from exc
         return result, wait_ms, int((loop.time() - t0) * 1000)
 
     def recognize_windows(

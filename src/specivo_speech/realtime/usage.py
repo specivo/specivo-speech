@@ -1,14 +1,25 @@
 """The usage record of a recognize call: who, which model, how much audio and compute.
 
-One row of ``usage_records`` (``kind`` ``recognize``) per answered call, written after the
-answer was sent (a background task of the response), so the database round trip adds
-nothing to the client's latency. No text, no audio, no file name. A failed write is logged
+One row of ``usage_records`` (``kind`` ``recognize``) per call that reached the model or
+its silence shortcut:
+
+- an answered call (200): written after the answer was sent (a background task of the
+  response), so the database round trip adds nothing to the client's latency;
+- a call answered 504 ``deadline_exceeded``: the model went on with it after the answer
+  (the gate stays taken until it ends), so it used the compute of an answered call. Its
+  row is written once that recognition really ends, with ``compute_ms`` the time it
+  really ran (``record_when_done``). A worker stopped before that writes no row.
+
+No row for a call refused before the model (401, 403, 408, 413, 415, 422, 503 ``busy``
+or ``not_ready``, bad audio). No text, no audio, no file name. A failed write is logged
 (with the request id only) and does not change the answer already sent.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from specivo_speech.api.auth import Principal
@@ -46,3 +57,21 @@ async def record(item: RecognizeUsage) -> None:
             await conn.run_sync(usage.add, tenant, entry)
     except Exception as exc:
         log.warning("request %s: usage record not written: %s", item.request_id, type(exc).__name__)
+
+
+# Rows of abandoned recognitions being written (kept referenced until they finish).
+_pending: set[asyncio.Task[None]] = set()
+
+
+def record_when_done(finished: asyncio.Future[int], usage_of: Callable[[int], RecognizeUsage]) -> None:
+    """Write the row of a recognition the caller no longer waits for (504), once
+    ``finished`` resolves to the milliseconds it really ran."""
+
+    def write(done: asyncio.Future[int]) -> None:
+        if done.cancelled():
+            return
+        task = asyncio.ensure_future(record(usage_of(done.result())))
+        _pending.add(task)
+        task.add_done_callback(_pending.discard)
+
+    finished.add_done_callback(write)

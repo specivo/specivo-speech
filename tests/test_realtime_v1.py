@@ -420,6 +420,69 @@ async def test_a_failed_usage_write_does_not_change_the_answer(db, recognize_key
     assert _usage_rows() == []
 
 
+async def test_a_deadline_exceeded_call_writes_its_row_when_the_model_is_done(db, north, recognize_key):
+    """504: the model went on after the answer, so the call has a row, written once the
+    recognition ends, with the compute it really took (not the part before the answer)."""
+    app, _ = _make(db, FakeRecognizer(delay=0.6), deadline_secs=0.2)
+    async with _client(app) as c:
+        resp = await c.post(URL, content=_wav(seconds=2), headers=_h(recognize_key))
+        assert resp.status_code == 504
+        assert _usage_rows() == []  # not before the model is done
+        await _until(lambda: len(_usage_rows()) == 1, secs=5.0)
+        legacy = await c.post("/api/v1/recognize", content=_wav(seconds=3), headers=_h(recognize_key))
+        assert legacy.status_code == 504
+        await _until(lambda: len(_usage_rows()) == 2, secs=5.0)
+    rows = _usage_rows()
+    assert [(r.kind, r.model_id, r.audio_ms) for r in rows] == [
+        ("recognize", "gigaam-v4-ctc", 2000),
+        ("recognize", "gigaam-v4-ctc", 3000),
+    ]
+    assert all(r.tenant_id == north.id and r.compute_ms >= 550 for r in rows)
+
+
+async def test_a_call_refused_as_busy_writes_no_row(db, recognize_key):
+    app, _ = _make(db, FakeRecognizer(delay=0.4), max_waiting=0)
+    async with _client(app) as c:
+        codes = sorted(
+            r.status_code
+            for r in await asyncio.gather(
+                c.post(URL, content=_wav(), headers=_h(recognize_key)),
+                c.post(URL, content=_wav(), headers=_h(recognize_key)),
+            )
+        )
+    assert codes == [200, 503]
+    await _until(lambda: len(_usage_rows()) >= 1, secs=5.0)
+    await asyncio.sleep(0.1)
+    assert len(_usage_rows()) == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "body_keys"),
+    [(URL, {"code", "message", "retryable", "details", "fields"}), ("/api/v1/recognize", {"code", "message"})],
+)
+async def test_no_free_database_connection_is_503_busy(db, recognize_key, monkeypatch, path, body_keys):
+    """Both routes answer a pool timeout as busy, each in its own error body."""
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+    from specivo_speech.api import auth
+
+    @asynccontextmanager
+    async def exhausted():
+        raise PoolTimeout("QueuePool limit reached, connection timed out")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(auth, "aread", exhausted)
+    app, _ = _make(db)
+    async with _client(app) as c:
+        resp = await c.post(path, content=_wav(), headers=_h(recognize_key))
+    assert resp.status_code == 503
+    assert set(resp.json()["error"]) == body_keys
+    assert resp.json()["error"]["code"] == "busy"
+    assert resp.headers["Retry-After"] == "5"
+
+
 # -- keep-warm across pinned models ---------------------------------------------------
 
 

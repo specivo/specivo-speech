@@ -3,7 +3,8 @@
 Ready check, routing, the body read into memory, the in-memory decode (at most
 ``_MAX_PARALLEL_DECODES`` at once, refused as ``busy`` beyond), the length check, the
 silence shortcut, the model behind its gate with the deadline, the answer. Nothing is
-written anywhere; the usage record goes out after the answer (``realtime.usage``).
+written anywhere; the usage record goes out after the answer, or for a 504 once the
+abandoned recognition ends (``realtime.usage``).
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,7 +20,7 @@ from fastapi import Request
 
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
 from specivo_speech.core.settings import RealtimeSettings
-from specivo_speech.realtime import audio
+from specivo_speech.realtime import audio, usage
 from specivo_speech.realtime.body import bad_audio, read_audio
 from specivo_speech.realtime.pinned import PinnedModels
 from specivo_speech.realtime.service import Busy, DeadlineExceeded, Recognition, RecognizeService
@@ -94,13 +96,18 @@ async def run(request: Request, params: Params, *, legacy: bool = False) -> Answ
         clock.deadline_secs = max(cfg.deadline_secs, cfg.long_deadline_secs)
         clock.deadline = start + clock.deadline_secs
 
+    principal, device, request_id = request.state.principal, models.device, request.state.request_id
+    audio_ms = decoded.duration_ms  # not ``decoded``: a 504's row must not keep the samples alive
+
+    def usage_of(compute_ms: int) -> RecognizeUsage:
+        return RecognizeUsage(principal, entry.id, audio_ms, compute_ms, device, request_id)
+
     if decoded.rms_dbfs() < cfg.silence_dbfs:
         result, wait_ms, inference_ms = Recognition(text="", text_raw="", language=language), 0, 0
     else:
-        result, wait_ms, inference_ms = await _infer(clock, service, decoded, language)
+        result, wait_ms, inference_ms = await _infer(clock, service, decoded, language, usage_of)
 
     timings = {**clock.timings, "wait": wait_ms, "inference": inference_ms, "total": clock.ms_since(start)}
-    principal = request.state.principal
     log.info(
         "request %s key=%s model=%s audio_ms=%d decode=%d wait=%d inference=%d total=%d",
         request.state.request_id,
@@ -112,11 +119,7 @@ async def run(request: Request, params: Params, *, legacy: bool = False) -> Answ
         inference_ms,
         timings["total"],
     )
-    body = _body(clock, entry, decoded, result, timings)
-    usage = RecognizeUsage(
-        principal, entry.id, decoded.duration_ms, inference_ms, models.device, request.state.request_id
-    )
-    return Answer(body, usage)
+    return Answer(_body(clock, entry, decoded, result, timings), usage_of(inference_ms))
 
 
 async def _read_body(request: Request, cfg: RealtimeSettings, clock: _Clock) -> bytes:
@@ -162,7 +165,11 @@ async def _decode(request: Request, cfg: RealtimeSettings, clock: _Clock) -> aud
 
 
 async def _infer(
-    clock: _Clock, service: RecognizeService, decoded: audio.DecodedAudio, language: str | None
+    clock: _Clock,
+    service: RecognizeService,
+    decoded: audio.DecodedAudio,
+    language: str | None,
+    usage_of: Callable[[int], RecognizeUsage],
 ) -> tuple[Recognition, int, int]:
     t_model = clock.loop.time()
     try:
@@ -174,6 +181,8 @@ async def _infer(
         raise _busy() from exc
     except DeadlineExceeded as exc:
         clock.timings["wait"], clock.timings["inference"] = exc.wait_ms, exc.inference_ms
+        if exc.finished is not None:
+            usage.record_when_done(exc.finished, usage_of)
         raise ApiError(
             504, ErrorCode.DEADLINE_EXCEEDED, f"No result within {clock.deadline_secs:g}s.", retryable=True
         ) from exc
