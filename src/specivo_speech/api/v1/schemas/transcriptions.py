@@ -50,7 +50,9 @@ RETENTION_SOURCE_TEXT = (
 )
 
 
-class Retention(RequestModel):
+class SourceOnlyRetention(RequestModel):
+    """The `retention` of a request that makes files (conversions): the source only."""
+
     source: SourceRetention = Field(default=SourceRetention.KEEP, description=RETENTION_SOURCE_TEXT)
 
 
@@ -62,7 +64,9 @@ TRANSCRIPT_DAYS_TEXT = (
 )
 
 
-class TranscriptionRetention(Retention):
+# The transcription request's `retention` keeps the component name `Retention` it had in
+# 0.1.0: inside /v1 a request property's schema may gain fields, never change its name.
+class Retention(SourceOnlyRetention):
     transcript_days: int | None = Field(default=None, ge=1, le=36500, description=TRANSCRIPT_DAYS_TEXT)
 
 
@@ -156,7 +160,7 @@ class TranscriptionOptions(RequestModel):
         description="0 to 9; higher runs first. Above the tenant's `max_priority` (5 unless the operator "
         "set another): 422 `priority_not_allowed` with `details.max_priority`.",
     )
-    retention: TranscriptionRetention | None = None
+    retention: Retention | None = None
     client_ref: ClientRef | None = None
     metadata: Metadata | None = None
 

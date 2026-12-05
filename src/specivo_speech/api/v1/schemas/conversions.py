@@ -14,7 +14,7 @@ import uuid
 from pydantic import Field
 
 from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel, ResponseModel, open_string
-from specivo_speech.api.v1.schemas.transcriptions import RETENTION_SOURCE_TEXT, Retention, SourceRetention
+from specivo_speech.api.v1.schemas.transcriptions import RETENTION_SOURCE_TEXT, SourceOnlyRetention, SourceRetention
 from specivo_speech.core.conversions import (
     MAX_CLIP_MS,
     MAX_STREAM_INDEX,
@@ -73,7 +73,7 @@ class ConversionOptions(RequestModel):
         le=9,
         description="0 to 9; higher runs first. Above the tenant's `max_priority`: 422 `priority_not_allowed`.",
     )
-    retention: Retention | None = None
+    retention: SourceOnlyRetention | None = None
     client_ref: ClientRef | None = None
     metadata: Metadata | None = None
 
