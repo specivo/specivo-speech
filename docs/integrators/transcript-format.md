@@ -8,6 +8,9 @@ request.
   generated from the service's own model, so the two cannot disagree.
 - Get it with `GET /v1/jobs/{id}/transcript` or `GET /v1/transcripts/{id}` (the id is the job's
   `result.transcript_id`).
+- The document carries no expiry, so its format stays the same. The job shows when retention
+  deletes it, in `result.transcript_expires_at` (added in 0.3.0; see
+  [Following a job](polling.md#job-status)).
 
 ## Example
 

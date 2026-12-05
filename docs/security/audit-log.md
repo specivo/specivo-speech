@@ -29,16 +29,23 @@ tenant and key names (a purge scrubs a tenant's name; its audit rows must not ke
 
 ## Actions
 
+There are 26 actions. A client reading the log should accept actions it does not know: more
+may be added.
+
 | Action | Written by | Details |
 |---|---|---|
-| `tenant.created`, `tenant.suspended`, `tenant.activated` | `specivo-speech tenants` | `default_language` |
-| `tenant.settings_changed` | `tenants set` | `quotas`, `retention` (names and values) |
+| `tenant.created`, `tenant.suspended`, `tenant.activated` | `specivo-speech tenants` (`tenant.created` also by `keys create --create-tenant`) | `default_language` |
+| `tenant.settings_changed` | `tenants set` | `quotas`, `retention` (names and values), `egress_allow_cidrs` (a list of networks, or `"default"`) |
 | `tenant.purge_requested` | `tenants purge` | |
 | `tenant.purged` | housekeeper | `receipt_id`, `counts`, `blobs`; a second row when a later sweep removed what the first left behind |
 | `key.created`, `key.revoked`, `key.limit_changed` | `specivo-speech keys` | `prefix`, `scopes`, `operator`, `expires_in_days`, `requests_per_minute` |
-| `webhook_endpoint.created`, `.updated`, `.deleted`, `.secret_rotated` | API | `events`, `fields` changed, `enabled` |
+| `webhook_endpoint.created`, `.updated` | API | `events`, `fields` (the names of the fields that changed, never their values), `enabled`, `default` |
+| `webhook_endpoint.deleted` | API | |
+| `webhook_endpoint.secret_rotated` | API | `previous_revoked` (the rotation also revoked the old secret) |
+| `webhook_endpoint.previous_secret_revoked` | API (`POST .../revoke-previous-secret`; nothing is written when there was no previous secret) | |
 | `webhook_endpoint.auto_disabled` | housekeeper | `failing_days` |
-| `file.deleted`, `transcript.deleted`, `job.deleted` | API | `receipt_id`, `files` |
+| `file.deleted`, `job.deleted` | API | `receipt_id`, `files` |
+| `transcript.deleted` | API | `receipt_id` |
 | `auth.throttled` | API, realtime worker | `wait_secs`; at most one row per client address (IPv6: per /64) a minute, and 30 rows a minute per process |
 | `auth.throttle_suppressed` | API, realtime worker | `rows`: how many `auth.throttled` rows the cap held back in the last minute |
 | `audit_log.read` | API | the filters, `limit`, `rows` |

@@ -14,6 +14,10 @@ specivo-speech tenants suspend acme
 specivo-speech tenants activate acme
 specivo-speech tenants set acme --transcript-days 180   # added in 0.2.0
 specivo-speech tenants purge acme --yes                 # added in 0.2.0
+specivo-speech tenants set acme --quota max_queued_jobs=200 --quota audio_hours_per_day=24   # added in 0.3.0
+specivo-speech tenants quotas acme                      # added in 0.3.0
+specivo-speech tenants usage acme --from 2026-11-01 --group-by day,kind   # added in 0.3.0
+specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
 ```
 
 - `--default-language` is used when a job names no language.
@@ -28,6 +32,20 @@ specivo-speech tenants purge acme --yes                 # added in 0.2.0
 - `purge` (added in 0.2.0) deletes the tenant and everything it stored. Its keys stop at once;
   the housekeeper deletes the data on its next sweep and leaves one receipt with the counts.
   Only `usage_records` are kept. It cannot be undone; `--yes` is required.
+- `--quota name=value` (added in 0.3.0, repeatable) sets one of the tenant's own quotas:
+  `max_priority`, `requests_per_minute`, `max_queued_jobs`, `max_queued_audio_hours`,
+  `max_running_jobs`, `audio_hours_per_day`, `audio_hours_per_month`,
+  `recognize_seconds_per_day` or `storage_gb`. `0` means no limit, `default` removes the
+  tenant's own value so the deployment's default applies. A tenant's own value wins, also when
+  it is higher than the default ([Quotas and limits](quotas.md)).
+- `tenants quotas` prints the tenant's own quotas and its egress allowance; an unset quota has
+  the deployment's default.
+- `tenants usage` sums the tenant's usage records: `--from` (default: the start of this UTC
+  month) and `--to` (exclusive, default: now) take an ISO date or time in UTC, `--group-by` a
+  comma list of `day`, `month`, `kind` and `model` (default `kind`).
+- `--egress-allow` (added in 0.3.0) narrows the private networks the tenant's webhooks may call:
+  a comma list of CIDRs inside `EGRESS_ALLOW_CIDRS`, `none` for public addresses only, or
+  `default` to follow `EGRESS_TENANT_DEFAULT` ([Outbound requests](../security/egress.md)).
 
 ## Keys
 
@@ -37,6 +55,8 @@ specivo-speech keys create --tenant acme --name dashboard --scopes read --expire
 specivo-speech keys create --tenant acme --create-tenant --name app --scopes batch,recognize
 specivo-speech keys list --tenant acme
 specivo-speech keys revoke ssk_AbCdEfGh --tenant acme
+specivo-speech keys create --tenant acme --name batch-job --scopes batch --requests-per-minute 60   # added in 0.3.0
+specivo-speech keys limit ssk_AbCdEfGh --requests-per-minute none                                   # added in 0.3.0
 ```
 
 - The key is printed once; the database keeps only its hash. Store it in the client's secret
@@ -47,6 +67,13 @@ specivo-speech keys revoke ssk_AbCdEfGh --tenant acme
 - `keys list` shows names, prefixes, scopes and dates, never the keys.
 - `keys revoke` takes the key's prefix (`ssk_` and the next 8 characters); with `--tenant` it
   refuses a key of another tenant.
+- `--requests-per-minute N` (added in 0.3.0) gives a key its own rate limit; `keys limit PREFIX
+  --requests-per-minute N|none` changes or removes it. Before 0.3.0 a key that carried a limit
+  was refused with `403 forbidden`; now the limit is enforced, and the answers carry the
+  `RateLimit` headers ([Rate limits and quotas](../integrators/limits.md)).
+- Expiry and "last used" are judged on the database's clock (since 0.3.0): `--expires-in-days`
+  counts from the database's now, and `keys list` shows `expired` once that time has passed
+  there.
 
 ## The operator's key
 
@@ -58,7 +85,12 @@ specivo-speech keys create --tenant ops --create-tenant --name status --operator
 ```
 
 `--scopes operator` is refused, and `admin` never implies it. Keep the operator's key in a
-tenant of its own and away from client systems.
+tenant of its own and away from client systems. Since 0.3.0 the same key reads the
+[audit log](../security/audit-log.md) (`GET /v1/admin/audit-log`), the realtime worker's status
+(`GET /v1/recognize/status`) and `GET /metrics` on the service ports
+([Monitoring](monitoring.md)).
+
+Every change made with `tenants` and `keys` writes a row to the audit log, with the actor `cli`.
 
 What scopes allow, and how tenants are kept apart in the code, is on
 [Tenants, keys and scopes](../security/tenants-and-keys.md).

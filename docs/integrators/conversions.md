@@ -49,6 +49,29 @@ like transcriptions.
 Metadata (titles, device names, locations), chapters, video, subtitles and data streams are
 never copied into an output.
 
+### Which presets this deployment can write
+
+Added in 0.3.0. A preset needs an encoder in the media workers' ffmpeg (`playback`: `libopus`,
+`playback-aac`: `aac`, `recognition` and `archive`: `flac`). Each media worker lists its
+encoders when it starts, and `GET /v1/capabilities` shows the result in `conversion_presets`:
+
+```json
+"conversion_presets": [
+  {"name": "playback", "status": "unavailable"},
+  {"name": "playback-aac", "status": "available"},
+  {"name": "recognition", "status": "available"},
+  {"name": "archive", "status": "available"}
+]
+```
+
+| `status` | Meaning |
+|---|---|
+| `available` | Every running media worker that checked has the encoder |
+| `unavailable` | At least one running media worker lacks it (any of them may take the job). A request for the preset answers `422 preset_unavailable` with `details.preset` |
+| `unknown` | No running media worker has checked (none runs, all run an older release, or the check failed). Requests are accepted and the job waits, as before |
+
+Both fields are open strings: treat an unknown value as unknown.
+
 ## Options
 
 | Field | Values | Default |
@@ -61,6 +84,7 @@ never copied into an output.
 | `start_ms`, `end_ms` | A clip, in milliseconds of the source; `end_ms` at least 100 ms after `start_ms` | The whole stream |
 | `priority` | 0 to 9, up to the tenant's maximum | 5 |
 | `retention` | `{"source": "keep"}` or `{"source": "delete_on_success"}` | `keep` |
+| `webhook_endpoint_id` | The webhook endpoint that receives this job's events (added in 0.3.0, see [Webhooks](webhooks.md#which-endpoint-gets-an-event)) | The tenant's default, else every subscribed endpoint |
 | `client_ref`, `metadata` | Your own reference and JSON, returned unchanged | None |
 
 - **`channels`:** `mono` mixes down to one channel. `keep` keeps the source's channels, at
@@ -81,8 +105,11 @@ The request is checked when you send it. A combination the preset does not take 
 for anything but `playback`, `loudness: speech` for `recognition` or `archive`,
 `channels: keep` for `recognition`, a clip shorter than 100 ms) and unknown fields are refused
 with `422 invalid_params`, naming the field. When the file was probed before (its `media` is
-set, see `GET /v1/files/{id}`), a `stream` it does not have and a `start_ms` at or after its end
-(audio-only files) are refused the same way; otherwise the job fails with `stream_not_found` or `clip_out_of_range`.
+set, see `GET /v1/files/{id}`), a `stream` it does not have (field `stream`) and a `start_ms` at
+or after its end (field `start_ms`) are refused the same way; otherwise the job fails with
+`stream_not_found` or `clip_out_of_range`. The end is held against `start_ms` only for an
+audio-only file whose duration is exact: the durations of AAC, MP3, MPEG-TS and AMR files are
+estimates, and since 0.3.0 the API skips them as the media worker does.
 
 ## Verification
 
@@ -101,7 +128,15 @@ Before the job succeeds, every output is checked:
    than its length. Never longer than the deployment's `MEDIA_MAX_DURATION_SECS`.
 
 The tolerance is 200 ms plus 0.5 % of the duration: encoders add or drop a few milliseconds at
-the edges, and the loudness filter adds up to about 100 ms.
+the edges, and the loudness filter adds up to about 100 ms. The decode counts the samples the
+output holds, not its timestamps.
+
+**Gaps in the source become silence** (since 0.3.0). When the source's timestamps jump (a
+recorder that paused, a damaged stream), the output holds silence for the gap, and an overlap is
+trimmed, so every output's declared length equals the audio it holds. A sample rate that changes
+mid-stream keeps every sample. Before 0.3.0 an audio-only source of exact length with a gap
+failed the FLAC presets with `media_check_failed`, and the WebM and M4A outputs declared the gap
+without holding audio for it; such a source now converts on every preset.
 
 A failed check fails the job with `media_check_failed` and keeps nothing: no output file, no
 blob.
@@ -145,13 +180,17 @@ A succeeded job's `result`:
 
 The input's own `media` is filled in by the first conversion or transcription that reads it
 (not by a clip of a file whose duration was not exact). Usage records count the audio of every
-output, so a `split` of a one-hour stereo recording counts two hours.
+output, so a `split` of a one-hour stereo recording counts two hours. Since 0.3.0 that is the
+decoded samples of the outputs, so silence filled into a gap is counted, but a gap no longer
+counts beyond what the output holds.
 
 ## Errors
 
 At submit: `404` (no such file of your tenant), `409` `file_not_ready`, `file_deleted`,
 `file_failed`, `idempotency_key_reused`, `idempotency_key_in_progress`, `415` (not JSON),
-`422` `invalid_params`, `priority_not_allowed`.
+`422` `invalid_params`, `priority_not_allowed`, `preset_unavailable` (added in 0.3.0); and the
+tenant's limits, added in 0.3.0: `429` `queue_full`, `quota_exceeded`, `413` `too_large` (storage
+at its quota, or a job larger than an audio quota; see [Rate limits and quotas](limits.md)).
 
 A failed job's `error.code`:
 
@@ -163,6 +202,7 @@ A failed job's `error.code`:
 | `stream_not_found` | The `stream` does not exist in the file |
 | `clip_out_of_range` | `start_ms` is after the end of the recording |
 | `too_many_channels` | `split` of a stream with more than 8 channels |
+| `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder for the preset |
 | `media_limit_exceeded` | A time, CPU, memory or size limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for all outputs together |
 | `media_check_failed` | An output did not pass its checks |
 | `media_failed` | A tool was killed twice, or no attempt was left |
@@ -171,8 +211,9 @@ A failed job's `error.code`:
 
 None is retried automatically (`retryable: false`). The same request fails the same way again,
 except `media_failed` and `media_limit_exceeded` (on a less busy deployment, or after the
-operator raised a limit). A deployment whose ffmpeg lacks the `libopus` or `aac` encoder fails
-those presets with `unsupported_input`, which then says nothing about the file.
+operator raised a limit). A deployment whose ffmpeg lacks a preset's encoder shows it in
+`conversion_presets` and refuses the request at submit; before 0.3.0 such a job failed with
+`unsupported_input`.
 
 ## Deleting
 

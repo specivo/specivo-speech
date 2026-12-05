@@ -35,95 +35,172 @@ that names both revisions and the command to run.
 - **Deployment can still change.** Settings, the compose examples and the images may still
   change between releases. Each change an operator must act on is listed here.
 
-## Upgrading to 0.3.0: the audit log, database roles, the seccomp filter
+## Upgrading to 0.3.0
 
-**Before you start, move realtime clients to `/v1/recognize`:** the 0.1.0 routes under
-`/api/v1/recognize` are gone ([details](#the-010-realtime-routes-are-removed)).
+0.3.0 adds quotas and admission control, metrics and tracing, the audit log, a database role
+per process, a seccomp filter around the media tools, a remote GPU pool with idle exit, webhook
+routing, and more ([New in 0.3.0](index.md#new-in-030)). It asks for one breaking change of
+clients and several steps of operators. Read the whole section before you start.
 
-Migration `0007_audit_log` adds the audit log, its settings row and the function that expires it.
-From this release each process should connect as a role of its own
-([Database roles](security/database-roles.md)). The steps, after the images are built:
+### Before you start
 
-1. **Migrate as the schema owner**: `specivo-speech migrate`.
-2. **Create the roles** as the schema owner (it needs `CREATEROLE`; else a DBA runs
-   `specivo-speech roles sql`), with a password per role:
+- **Move realtime clients to `/v1/recognize`.** The 0.1.0 routes under `/api/v1/recognize` are
+  gone ([details](#the-010-realtime-routes-are-removed)). Point a health check still on
+  `/api/v1/recognize/health` at `GET /readyz`.
+- **Back up** the database (`pg_dump`) and the blob store. The schema only moves forward; to go
+  back to 0.2.0 you restore the dump, or run `specivo-speech migrate --to 0004_retention` before
+  an older image starts.
+- **Note the image tags** you run now, for a rollback.
+
+### The migrations
+
+Five revisions, all run by one `specivo-speech migrate` (or at start with
+`MIGRATE_ON_START=true`). None of them backfills data, and each has a working downgrade.
+
+| Revision | Adds |
+|---|---|
+| `0005_quotas` | `jobs.audio_ms`, the job's audio for the quotas. Jobs queued before the upgrade count 0 until their probe |
+| `0006_job_trace` | `jobs.trace_parent`, the trace context of the request that created the job |
+| `0007_audit_log` | The audit log, its settings row and the function that expires it |
+| `0008_webhook_routing` | `jobs.webhook_endpoint_id`, `webhook_endpoints.is_default` (one default per tenant), `outbox_events.endpoint_id`, `files.expiry_notice_for` |
+| `0009_worker_encoders` | `workers.encoders`, the conversion encoders a media worker found |
+
+### Steps
+
+1. **Build the new images** from the tag and scan them. The `api` image now carries numpy (the
+   new `media` extra): the media worker of `local` and `gpu-vm` runs from it and did not start
+   without it. The `cpu` image sets `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072`.
+2. **Copy the new compose file** you started from (`deploy/<profile>/`) and re-apply your edits
+   (network names, limits, ports, image tag); diff it against what runs, do not overwrite
+   blindly. What changed:
+   - every service sets `METRICS_PORT=9400` and `METRICS_HOST=0.0.0.0` (not published), and the
+     daemons, the media worker and the housekeeper have a health check on it;
+   - a one-off migrate service (`migrate` in `local` and `gpu-vm`, `speech-migrate` in
+     `cpu-server`) runs `migrate` and `roles grant --create` at every `up`, and every service
+     connects as its own role with `MIGRATE_ON_START=false`; `make dev-key` runs through it;
+   - in `cpu-server` the daemon, the media worker, the realtime worker, `models` and
+     `speech-migrate` blank `SPEECH_SECRET_KEY` and `SPEECH_PREVIOUS_SECRET_KEYS`, and each
+     service blanks the passwords it must not hold;
+   - in `cpu-server` the realtime worker's `REALTIME_MEMORY_BUDGET_MB` is `2400` (was `2300`);
+   - `gpu-vm`'s daemon and `models` drop their capabilities and set `no-new-privileges`; the
+     daemon has no restart policy;
+   - `MODELS_HOST_DIR` is no longer in `.env.example`. A `.env` that still sets it keeps the
+     models there; remove the line to follow `SPEECH_DATA_DIR`.
+3. **Set the role passwords.** Put five new random passwords in `.env`:
+   `SPEECH_DB_PASSWORD_API`, `_WORKER`, `_MEDIA`, `_REALTIME` and `_HOUSEKEEPER` (or the `_FILE`
+   variants). Keep the schema owner's `POSTGRES_PASSWORD` for the migrate step and the
+   operator's commands only.
+4. **Review the settings** that 0.3.0 adds or changes ([Settings](operators/settings.md)):
+   - Behind a reverse proxy, list the proxy in `FORWARDED_ALLOW_IPS`: the new failed-key
+     throttle is keyed by client address, and without it every client shares the proxy's
+     address.
+   - Quotas you want ([Quotas and limits](operators/quotas.md)). Give `TENANT_AUDIO_HOURS_PER_DAY`
+     and `_PER_MONTH` the same values on the API and the media daemons, and
+     `TENANT_MAX_RUNNING_JOBS` on the daemons and the API.
+   - Give each media daemon its own `SCRATCH_DIR` volume; never share one between them.
+   - A realtime worker that pins `gigaam-v4-ctc` needs `REALTIME_MEMORY_BUDGET_MB` of at least
+     2400: at 2300 it stays not ready. GigaAM's CPU decode figure is now 950 MB (was 800) and a
+     daemon with `GIGAAM_BATCH_SIZE` above 4 counts it in proportion: check the daemon's budget.
+     `GIGAAM_BATCH_SIZE` must now be 1 to 256.
+   - GigaAM no longer sets torch to 2 threads for the whole process when `TORCH_NUM_THREADS` is
+     empty: set `TORCH_NUM_THREADS` to the container's CPUs if you relied on it (the
+     `cpu-server` example sets `2`).
+   - A deployment shared by several tenants should set `EGRESS_TENANT_DEFAULT=none` and give
+     each tenant that needs a private network its own allowance (`tenants set NAME
+     --egress-allow CIDRS`). The default, `inherit`, keeps the 0.2.0 behaviour.
+   - On an architecture other than x86_64 or aarch64, or under a container profile that blocks
+     `seccomp(2)`, set `MEDIA_SANDBOX=best_effort` (see step 9).
+5. **Stop the daemons.** Each hands its job back to the queue.
+6. **Migrate and create the roles** as the schema owner. It needs `CREATEROLE`; otherwise a DBA
+   runs the output of `specivo-speech roles sql`:
    ```
-   export SPEECH_DB_PASSWORD_API=... SPEECH_DB_PASSWORD_WORKER=... SPEECH_DB_PASSWORD_MEDIA=... \
-          SPEECH_DB_PASSWORD_REALTIME=... SPEECH_DB_PASSWORD_HOUSEKEEPER=...
+   specivo-speech migrate
    specivo-speech roles grant --create
    specivo-speech roles list        # every role "ok"
    ```
-   With the compose examples, put the five passwords in `.env` and `docker compose up` runs the
-   new one-off `migrate` service, which does steps 1 and 2.
-3. **Switch the services**: each gets `POSTGRES_USER=speech_<role>`, its password, and
-   `MIGRATE_ON_START=false` (the compose examples do this). Keep the owner's password for the
-   migrate step and the operator's commands only. `make dev-key` now runs through the migrate
-   service.
-4. **Check** each process: `specivo-speech doctor --process <api|daemon|media|realtime|housekeeper>`
-   in its container ([The doctor command](operators/doctor.md)). Fix every `fail`.
-5. **Media tools now run under a seccomp filter** as well as Landlock. With
+   With the compose examples, `docker compose up -d` runs the migrate service, which does both.
+7. **Start the API, then the workers**, each as its role (`POSTGRES_USER=speech_<role>`, its
+   password, `MIGRATE_ON_START=false`; the compose examples do this). Staying on the owner role
+   works, but then the processes can change the schema and the audit log, and the doctor warns.
+   Restart every media daemon, so it records its encoders: until one has, every conversion
+   preset shows `unknown` in `GET /v1/capabilities`.
+8. **Check.**
+   - `specivo-speech doctor --process <api|daemon|media|realtime|housekeeper>` in each container
+     ([The doctor command](operators/doctor.md)). Fix every `fail`; the warnings are your call.
+   - `GET /readyz`, then `GET /v1/admin/status` with the operator's key: every worker reports
+     `0.3.0`, and each media worker lists its `encoders`.
+   - `GET /v1/capabilities`: the models are listed and `conversion_presets` shows what this
+     deployment's ffmpeg can write.
+   - One upload with a transcript.
+9. **The seccomp filter.** Media tools now run under a seccomp filter as well as Landlock. With
    `MEDIA_SANDBOX=required` (the default on Linux) a process that runs tools refuses to start
-   when the filter cannot be installed (an architecture other than x86_64 or aarch64, or a
-   container profile that blocks `seccomp(2)`); Docker's default profile allows it. Set
-   `MEDIA_SANDBOX=best_effort` to run without it.
-6. Audit rows are kept 365 days: `specivo-speech audit retention DAYS` changes it (0 keeps every
-   row). Read them with `GET /v1/admin/audit-log` (operator key) or `specivo-speech audit list`.
+   when the filter cannot be installed. Docker's default profile allows it.
+10. **A proxy that routes exact paths** must also send `GET /v1/recognize/status` to the realtime
+    worker.
+11. **Optional:**
+    - scrape the probe ports and use the example dashboard and alerts in `deploy/observability/`
+      ([Monitoring](operators/monitoring.md)); tracing needs an image or install with the `otel`
+      extra, which the shipped images do not include;
+    - change the audit log's retention (365 days): `specivo-speech audit retention DAYS`, `0`
+      keeps every row;
+    - a data directory: set `SPEECH_DATA_DIR` to keep blobs (and PostgreSQL's data in `gpu-vm`
+      and `local`) in one host folder instead of named volumes
+      ([The data directory](operators/data-directory.md#moving-existing-volumes-into-the-folder));
+      leaving it unset changes nothing;
+    - idle exit and a remote GPU pool: `IDLE_EXIT_AFTER_SECS` (default `0`, off) and
+      `deploy/gpu-vm/compose.pool.yml` ([The GPU machine](operators/gpu-machine.md)).
 
-Staying on the owner role works (the doctor warns), but then the processes can change the schema
-and the audit log.
+### What changes without a step
 
-The deployment files changed too (the compose examples, `.env.example` and the `cpu` image):
+Clients and operators should know about these, though none needs an action.
 
-7. **Compose files.** Copy the new `deploy/` file you started from and re-apply your edits.
-   Every service now sets `METRICS_PORT=9400` (not published) and the daemons, the media worker
-   and the housekeeper have a health check on it. `gpu-vm`'s daemon drops its capabilities and
-   sets `no-new-privileges`. `MODELS_HOST_DIR` stays as it was; remove it from `.env` to follow
-   the new `SPEECH_DATA_DIR`.
-8. **Optional: a data directory.** Set `SPEECH_DATA_DIR` to keep blobs (and PostgreSQL's data in
-   `gpu-vm` and `local`) in one host folder instead of named volumes. Moving existing data is
-   shown on [The data directory](operators/data-directory.md#moving-existing-volumes-into-the-folder);
-   leaving it unset changes nothing.
-9. **Optional: idle exit and a remote GPU pool.** `IDLE_EXIT_AFTER_SECS` (default `0`, off) and
-   `deploy/gpu-vm/compose.pool.yml` are new ([The GPU machine](operators/gpu-machine.md)).
-10. **Rebuild the images.** The `api` image now carries numpy (the new `media` extra): the media
-    worker of `local` and `gpu-vm` runs from it and did not start without it. The `cpu` image sets `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072`;
-    a daemon run natively under systemd now finds its `MemoryMax=` for the model budget. Check
-    the budgets with the start-up log line `Model memory budget`
-    ([Memory sizing](operators/deployment-profiles.md#memory-sizing)).
-11. **Edits** need no step: `GET /v1/edits/{id}/time-map` and operations by transcript segment are
-    new ([Edits](integrators/edits.md#operations-by-transcript-segment)); no migration and no
-    setting. A media daemon still on 0.2.0 runs the new edit requests as before (it ignores the
-    stored `segments` record; the ranges are resolved by the API).
-12. **Memory figures and threads.** GigaAM's CPU `decode_mb` is now 950 (was 800), and a daemon
-    with `GIGAAM_BATCH_SIZE` above 4 counts it in proportion. A realtime worker that pins
-    `gigaam-v4-ctc` needs `REALTIME_MEMORY_BUDGET_MB` of at least 2400 (the `cpu-server` example
-    now sets `2400`, was `2300`; `mem_limit: 3500m` is unchanged): at 2300 it stays not ready.
-    GigaAM no longer sets torch to 2 threads for the whole process when `TORCH_NUM_THREADS` is
-    empty; set `TORCH_NUM_THREADS` to the container's `cpus` (the example does). Figures applied
-    to a model from another of its class now show `measured: false` and `measured_as: <id>` in
-    `GET /v1/capabilities`.
-13. **Realtime worker: fairness, status, pool settings.** No step is needed. The waiting room of
-    each pinned model is now shared fairly between tenants (a client that floods it loses its
-    newest waiting request to another tenant's, which answers `503 busy` as before), and the
-    model passes to tenants in turn. `GET /v1/recognize/status` (operator key) is new; route
-    `/v1/recognize/status` to the realtime worker at your proxy if it matches exact paths. The
-    database pools are now settings with the former values as defaults: `API_DB_POOL_SIZE` (10),
-    `API_DB_POOL_MAX_OVERFLOW` (20), `API_DB_POOL_TIMEOUT_SECS` (10), `REALTIME_DB_POOL_SIZE`
-    (2), `REALTIME_DB_POOL_MAX_OVERFLOW` (4), `REALTIME_DB_POOL_TIMEOUT_SECS` (3, shorter than
-    `RECOGNIZE_DEADLINE_SECONDS` or the worker refuses to start). `REALTIME_SHARED_GATE`
-    (default `false`) runs one recognition at a time over every pinned model
-    ([Settings](operators/settings.md#realtime-worker)).
-14. **Settings the daemons no longer check.** No step is needed. A daemon (inference or media)
-    no longer reads `SPEECH_SECRET_KEY`, `SPEECH_PREVIOUS_SECRET_KEYS`, `EGRESS_*`, `WEBHOOK_*`,
-    `BLOB_SWEEP_*`, `BLOB_ORPHAN_GRACE_SECS`, `ROUTING_RULES` or `MAX_FILE_RETRIES`, so an
-    invalid value there no longer stops it with exit code 2; the housekeeper (or, for the last
-    two, the API) still refuses one. The API no longer reads the `BLOB_SWEEP_*` settings
-    either. The realtime worker loads the API's settings, so it still checks the webhook, egress
-    and job settings. A `.env` shared by every service may keep them all. In `cpu-server` the
-    daemon, the media worker, the realtime worker, `models` and `speech-migrate` now blank
-    `SPEECH_SECRET_KEY` and `SPEECH_PREVIOUS_SECRET_KEYS` (as they blank the database passwords
-    they must not hold), so only the API and the housekeeper get the key
-    ([Settings](operators/settings.md#which-process-reads-what)).
+- **Limits on by default.** A tenant may queue at most 1000 jobs (`429 queue_full` beyond), failed
+  key lookups are throttled per client address (`429 rate_limited`), and ageing is on (a waiting
+  job's priority rises by one every 30 minutes). Every other quota is off until you set it. A key
+  that carries a rate limit is now limited, where 0.2.0 refused it with `403 forbidden`.
+- **Retry is admitted again.** `POST /v1/jobs/{id}/retry` passes the queue limits and audio
+  quotas like a new job.
+- **Tenants take turns in the media pool** (`CLAIM_TENANT_TURNS`, default 8), so one tenant's
+  conversions no longer hold back every other tenant's uploads. `0` restores the strict order.
+- **Conversions fill timestamp gaps with silence.** An audio-only input of exact length with a
+  gap now converts on every preset (before, the FLAC presets refused it with
+  `media_check_failed`), and usage counts the samples the outputs hold. A preset whose encoder
+  the deployment's ffmpeg lacks is refused at submit with `422 preset_unavailable`, no longer
+  failed in the queue as `unsupported_input`.
+- **Webhooks.** Existing endpoints are not the tenant's default, so events still go to every
+  subscribed endpoint until a default is set. The new events (`job.deleted`, `file.deleted`,
+  `file.expiring`) reach only endpoints that subscribe to them. `migrate` grants the housekeeper
+  the right to write the `file.expiring` notices. `DELETE /v1/jobs/{id}` now always returns a
+  `Deletion-Receipt`.
+- **Jobs show when their transcript expires**, in `result.transcript_expires_at`.
+- **The realtime worker** shares each model's waiting room fairly between tenants and hands the
+  model to tenants in turn; a request that loses its place answers `503 busy` as before. The
+  database pools are now settings whose defaults are the former fixed values: `API_DB_POOL_SIZE`
+  (10), `API_DB_POOL_MAX_OVERFLOW` (20), `API_DB_POOL_TIMEOUT_SECS` (10), `REALTIME_DB_POOL_SIZE`
+  (2), `REALTIME_DB_POOL_MAX_OVERFLOW` (4), `REALTIME_DB_POOL_TIMEOUT_SECS` (3, shorter than
+  `RECOGNIZE_DEADLINE_SECONDS` or the worker refuses to start). `REALTIME_SHARED_GATE` (default
+  `false`) runs one recognition at a time over every pinned model.
+- **Settings the daemons no longer check.** A daemon (inference or media) no longer reads
+  `SPEECH_SECRET_KEY`, `SPEECH_PREVIOUS_SECRET_KEYS`, `EGRESS_*`, `WEBHOOK_*`, `BLOB_SWEEP_*`,
+  `BLOB_ORPHAN_GRACE_SECS`, `ROUTING_RULES` or `MAX_FILE_RETRIES`, so an invalid value there no
+  longer stops it; the housekeeper (or, for the last two, the API) still refuses one. The API no
+  longer reads the `BLOB_SWEEP_*` settings. The realtime worker loads the API's settings, so it
+  still checks the webhook, egress and job settings. A `.env` shared by every service may keep
+  them all ([Settings](operators/settings.md#which-process-reads-what)).
+- **The database's clock** decides file and key expiry, a key's last use and a purge's leftover
+  check, so a service host whose clock drifts no longer shifts them.
+- **Memory figures.** Figures applied to a model from another of its class now show
+  `measured: false` and `measured_as: <id>` in `GET /v1/capabilities` and `GET /v1/models`.
+- **Models.** Four aligners whose weights' licence is unknown (Danish, Hebrew, Hindi, Croatian) are
+  `status: experimental`; they still install only with `--accept-licence`. The Galician aligner
+  is recorded as Apache-2.0 and no longer needs it.
+- **Edits.** `GET /v1/edits/{id}/time-map` and operations by transcript segment are new
+  ([Edits](integrators/edits.md#operations-by-transcript-segment)). A media daemon still on 0.2.0
+  runs the new edit requests as before (the API resolves the segments to ranges).
+- **Logs.** A failed job is logged with its stack and the exception types, no longer their
+  messages. A daemon run natively under systemd now finds its `MemoryMax=` for the model budget:
+  check the budgets with the start-up line `Model memory budget`
+  ([Memory sizing](operators/deployment-profiles.md#memory-sizing)).
 
 ### The 0.1.0 realtime routes are removed
 

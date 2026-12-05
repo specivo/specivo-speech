@@ -9,7 +9,8 @@ flowchart TB
   U["Uploaded file"] --> P["media/runner.py: the only code that starts a process"]
   P --> W["Whitelists: protocol file or pipe,<br/>plain containers, audio decoders only"]
   W --> L["Per run (Linux): rlimits, Landlock rules<br/>for exactly the files of this call,<br/>no TCP, no signals out"]
-  L --> T["ffprobe / ffmpeg"]
+  L --> S["Per run (Linux, 0.3.0): seccomp filter:<br/>no sockets, no new processes"]
+  S --> T["ffprobe / ffmpeg"]
   T --> K["After the run: the process group and<br/>anything it left behind are killed"]
   K --> O["Output copied out and checked again"]
   O --> C["Container: non-root, read-only root,<br/>no capabilities, pids and memory limits,<br/>network with the database only"]
@@ -20,7 +21,11 @@ flowchart TB
 ffmpeg and ffprobe run only through `media.runner.run_media_tool`. No other module starts a
 process, and a test checks the source for it. Every run uses:
 
-- argument templates with slots, never a shell;
+- argument templates with slots, never a shell, with exactly one input (`-i`). The only runs
+  without an input are the two queries `ffmpeg -version` and `ffmpeg -encoders` (since 0.3.0),
+  which read no file: a media worker runs `-encoders` once at start to record which conversion
+  presets its ffmpeg can write, and `doctor` reads the version. They go through the same runner,
+  launcher and sandbox;
 - whitelists of protocols (`file` for jobs, `pipe` for the realtime worker; no network
   protocols, no playlists or concat scripts), of containers and of codecs;
 - paths only inside the job's own scratch directory (made with mode 0700, removed on every way

@@ -31,6 +31,7 @@ marks those "checked".
 | [Connection pools](#connection-pools) | `API_DB_POOL_*` | | | `REALTIME_DB_POOL_*` (checks `API_DB_POOL_*`) | |
 | [API](#api) | yes | `MODELS_OVERLAY_DIR` | | checked; uses `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
 | [Behind a reverse proxy](#behind-a-reverse-proxy) | yes | | | yes | |
+| [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_AUDIO_HOURS_*` | | yes | |
 | [Blob store](#blob-store) | yes | yes | yes | checked | |
 | [Blob sweep](#blob-sweep) | | | yes | | |
 | [Job queue](#job-queue) | | yes | | | |
@@ -40,8 +41,9 @@ marks those "checked".
 | [Retention](#retention) | yes | | yes | checked | `tenants set` |
 | [Housekeeper](#housekeeper) | | | yes | | |
 | [Realtime worker](#realtime-worker) | | | | yes | |
+| [Logs, metrics and tracing](#logs-metrics-and-tracing) | yes | yes | yes | yes | |
 
-The log, metrics and tracing settings (`LOG_FORMAT`, `LOG_LEVEL`, `METRICS_PORT`, `OTEL_*`) are
+The log, metrics and tracing settings (`LOG_FORMAT`, `LOG_LEVEL`, `METRICS_*`, `OTEL_*`) are
 read by every process. The tenant quotas' defaults are read by the API and the realtime worker;
 the daemons read the running limit and the batch audio quotas among them (the media worker
 checks a file's audio once it is probed).
@@ -114,6 +116,40 @@ Read by the API and the realtime worker. The flags `--root-path`, `--proxy-heade
 | `PROXY_HEADERS` | `true` | Trust `X-Forwarded-For` and `X-Forwarded-Proto` from `FORWARDED_ALLOW_IPS` |
 | `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Comma-separated proxy addresses or networks. `*` trusts every peer: only safe when nothing but the proxy reaches the server and the proxy overwrites `X-Forwarded-For`. The client address also keys the throttle of failed keys (`AUTH_FAILURES_PER_MINUTE`): when the proxy is not listed here every client shares the proxy's address and one bucket; when the header can be forged a client can pick another's address |
 
+## Quotas and limits
+
+Added in 0.3.0. The deployment's defaults of the tenant quotas, the queue ceiling of a pool and
+the throttle of failed key lookups. A tenant's own quota (`specivo-speech tenants set NAME
+--quota name=value`) wins over the default, also when it is higher. `0` means no limit. Every
+limit is 0 to 10^9. [Quotas and limits](quotas.md) explains how they work together; clients see
+them as described in [Rate limits and quotas](../integrators/limits.md).
+
+Read by the API and the realtime worker. The daemons read `TENANT_MAX_RUNNING_JOBS` (the claim)
+and `TENANT_AUDIO_HOURS_PER_DAY` / `_PER_MONTH` (the media worker checks them again once its
+probe knows a transcription's length): give those the same values on the API and the daemons.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `TENANT_REQUESTS_PER_MINUTE` | `0` | Requests of one tenant (all its keys together) per minute, per API or realtime process. Quota `requests_per_minute` |
+| `TENANT_MAX_QUEUED_JOBS` | `1000` | Queued jobs of one tenant. One more is refused with 429 `queue_full`. Quota `max_queued_jobs` |
+| `TENANT_MAX_QUEUED_AUDIO_HOURS` | `0` | Audio of one tenant's queued jobs. Quota `max_queued_audio_hours` |
+| `TENANT_MAX_RUNNING_JOBS` | `0` | Daemons (and the API, for `GET /v1/quotas`). Running jobs of one tenant in one pool; the claim skips a tenant at its limit. Soft: claims at the same moment may pass it. 0 to 100000. Quota `max_running_jobs` |
+| `TENANT_AUDIO_HOURS_PER_DAY` | `0` | Batch audio of one tenant per UTC day: what ran plus what is queued or running. Quota `audio_hours_per_day` |
+| `TENANT_AUDIO_HOURS_PER_MONTH` | `0` | The same per UTC calendar month. Quota `audio_hours_per_month` |
+| `TENANT_RECOGNIZE_SECONDS_PER_DAY` | `0` | Realtime worker. Audio of `POST /v1/recognize` per UTC day. Quota `recognize_seconds_per_day` |
+| `TENANT_STORAGE_GB` | `0` | Stored files of one tenant in GB (10^9 bytes): uploads and conversion and edit outputs, not the internal recognition copies. Quota `storage_gb` |
+| `POOL_MAX_QUEUED_HOURS` | `0` | Queued audio of every tenant together in one pool. A job that would pass it gets 429 `queue_full`. Soft across tenants |
+| `QUEUE_FULL_RETRY_AFTER_SECS` | `60` | `Retry-After` of a 429 `queue_full` (1 to 3600) |
+| `ADMISSION_AUDIO_KBPS` | `128` | Bit rate an input counts at for the audio limits until the media worker has probed it (8 to 10000) |
+| `AUTH_FAILURES_PER_MINUTE` | `30` | Failed lookups of `ssk_` keys per client address and key prefix, per minute and process, before 429 `rate_limited`. Counted before the database is asked. `0` turns the throttle off |
+| `AUTH_FAILURE_BURST` | `10` | Failed lookups allowed at once before the per-minute rate applies (1 to 100000) |
+
+A tenant's `max_priority` quota (default 5, set with `tenants set NAME --max-priority N`) caps the
+priority its jobs may ask for; it has no deployment setting. The rate limits and the throttle are
+token buckets in each process's memory: with several API replicas a client gets up to replicas ×
+the limit. Behind a reverse proxy, list the proxy in [`FORWARDED_ALLOW_IPS`](#behind-a-reverse-proxy),
+or every client shares the proxy's address in the throttle.
+
 ## Blob store
 
 Read by the API, the daemons and the housekeeper. See [Blob storage](blob-storage.md).
@@ -166,6 +202,9 @@ recovery.
 | `RETRY_BACKOFF_SECS` | `60` | Wait before retrying a failed attempt, doubled per earlier failure |
 | `RETRY_BACKOFF_MAX_SECS` | `1800` | Longest wait |
 | `RETRY_BACKOFF_JITTER` | `0.2` | A random share (0 to 1) taken off each wait |
+| `PRIORITY_AGING_MINUTES` | `30` | Added in 0.3.0. A claimable job's priority counts one higher for every this many minutes it has waited, up to 9. `0` turns ageing off (0 to 10000) |
+| `CLAIM_TENANT_TURNS` | `8` | Added in 0.3.0. Media pool only: a worker remembers the last this many tenants it served and lets another tenant's job of the same effective priority go first, so tenants take turns. `0` keeps strict queue order (0 to 64) |
+| `TENANT_MAX_RUNNING_JOBS` | `0` | Added in 0.3.0. See [Quotas and limits](#quotas-and-limits) |
 
 Keep the container's stop grace period above `WORKER_SHUTDOWN_GRACE_SECS` plus
 `WORKER_FINISH_GRACE_SECS` plus about 10 s. The compose examples use 50 s.
@@ -321,6 +360,21 @@ webhook and retention settings.
 | `RECOGNIZE_KEEPWARM_SECS` | `60` | Seconds without a request before a short throw-away recognition keeps a pinned model resident (each model on its own). `0` turns it off |
 | `REALTIME_SHARED_GATE` | `false` | Added in 0.3.0. `true`: one gate for every pinned model, so one recognition runs at a time on the worker and `RECOGNIZE_MAX_WAITING` is one waiting room for all of them. For a CPU host where two models recognising at once both run slower and miss their deadline. Keep-warm runs only while nothing recognises or waits. `false`: a gate per model, as before |
 | `REALTIME_DB_POOL_*` | | See [Connection pools](#connection-pools) |
+
+## Logs, metrics and tracing
+
+Added in 0.3.0. Read by every process. [Monitoring](monitoring.md) lists the
+metrics, the probes, the example dashboard and the alert rules.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `LOG_FORMAT` | `text` | `text`: one line per record, with ` request_id=… job_id=…` when they are set. `json`: one JSON object per line |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
+| `METRICS_PORT` | `0` | Port of the process's probe server (`/metrics`, `/healthz`, `/readyz`, no key check). `0` starts none. The compose examples set `9400` and do not publish it |
+| `METRICS_HOST` | `127.0.0.1` | Address of the probe server. Set `0.0.0.0` in a container so Prometheus can reach it, and never publish the port |
+| `METRICS_TENANT_LABEL` | `false` | Add the tenant id (never its name) as the `tenant` label of `speech_audio_seconds_processed_total` and `speech_media_seconds_total` |
+| `OTEL_ENABLED` | `false` | Export OpenTelemetry spans over OTLP/HTTP. Needs the `otel` extra, which the images do not include yet; without it the process stops at start. The exporter reads the standard `OTEL_EXPORTER_OTLP_*` variables |
+| `OTEL_SERVICE_NAME` | empty | Empty means `specivo-speech-<process>` (`api`, `realtime`, `daemon`, `housekeeper`) |
 
 ## Removed settings
 

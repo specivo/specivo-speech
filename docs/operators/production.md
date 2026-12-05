@@ -44,6 +44,11 @@ docker build --target cpu -t specivo/specivo-speech:0.3.0-cpu .
 - Decide the retention periods (`RETENTION_*`) before clients store data: the defaults delete
   uploads 24 hours after their last job and transcripts after 30 days
   ([Retention and deletion](retention.md)).
+- Decide the tenant quotas before several tenants share the deployment: by default a tenant may
+  queue 1000 jobs and nothing else is limited ([Quotas and limits](quotas.md)). Behind a proxy,
+  list it in `FORWARDED_ALLOW_IPS`, so the failed-key throttle sees each client's address.
+- A deployment shared by several tenants: set `EGRESS_TENANT_DEFAULT=none` and give each tenant
+  that needs a private webhook receiver its own allowance ([Outbound requests](../security/egress.md)).
 - Settings: [Settings](settings.md).
 
 ## Database
@@ -159,7 +164,9 @@ bits or owners a network mount fakes; keep those in order yourself. See
   `WORKER_FINISH_GRACE_SECS` plus about 10 s (50 s in the compose examples), so a deploy hands
   jobs back instead of killing them.
 - Give each HTTP service its own health check: `GET /healthz` on the API,
-  `GET /readyz` on the realtime worker (every pinned model warm). The images declare none.
+  `GET /readyz` on the realtime worker (every pinned model warm). The images declare none. Since
+  0.3.0 the daemons and the housekeeper can have one too, on the probe port (`METRICS_PORT`), as
+  the compose examples do ([Monitoring](monitoring.md#the-probe-port)).
 - Keep at least one daemon running at all times: lease recovery runs in the daemons.
 - With a read-only root file system, give every container a small writable `/tmp`: the images
   point matplotlib's cache there (`MPLCONFIGDIR=/tmp/matplotlib`), as the compose examples do.
@@ -170,6 +177,8 @@ bits or owners a network mount fakes; keep those in order yourself. See
 
 ## Watch
 
+- Scrape the probe ports with Prometheus and start from the example dashboard and alert rules in
+  `deploy/observability/` ([Monitoring](monitoring.md)).
 - `GET /readyz` for load balancers; `GET /v1/admin/status` with the operator's key for the queue
   per pool and the live workers. `expired_leases` that stays above zero means no daemon is
   running the lease sweep; a worker with an older `version` than the API means a mixed release.
@@ -178,10 +187,11 @@ bits or owners a network mount fakes; keep those in order yourself. See
 - The logs carry ids, sizes, timings and error codes, never audio, text or file names. Ask
   clients for the `request_id` of a failed answer.
 - `No free database connection (request <id>)` (a WARNING of the API or the realtime worker)
-  means a request waited the pool's whole wait for a connection and was answered `503 busy`. The
-  pools are fixed: the API 10 connections plus 20 overflow with a 10 s wait, the realtime worker
-  2 plus 4 with a 3 s wait. Seen often, it means the database or its pooler is too slow or has
-  too few connections for the load.
+  means a request waited the pool's whole wait for a connection and was answered `503 busy`. By
+  default the API keeps 10 connections plus 20 overflow with a 10 s wait, the realtime worker
+  2 plus 4 with a 3 s wait; since 0.3.0 these are settings
+  ([Connection pools](settings.md#connection-pools)). Seen often, it means the database or its
+  pooler is too slow or has too few connections for the load.
 
 ## What's next
 

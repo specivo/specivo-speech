@@ -61,7 +61,13 @@ In compose, prefix the commands with `docker compose run --rm models` instead of
   no token.
 - **Licences.** Models whose weights are non-commercial (`CC-BY-NC*`) or have no clear licence
   install only with `--accept-licence MODEL_ID`, once you have checked that the licence allows
-  your use. `models list` shows each model's licence and class.
+  your use. `models list` shows each model's licence and class. Since 0.3.0 a model whose
+  weights state no licence we could verify is also marked `status: experimental`, which
+  `GET /v1/models` shows; it still installs only with `--accept-licence`, and routing treats it
+  as before. Today that is four aligners: `wav2vec2-xls-r-300m-ftspeech-da`,
+  `wav2vec2-xls-r-300m-hebrew`, `wav2vec2-large-xlsr-hindi` and `wav2vec2-xls-r-parlaspeech-hr`.
+  The Galician aligner (`wav2vec2-large-xlsr-galician`) is recorded as Apache-2.0 since 0.3.0
+  and needs no `--accept-licence`. Where each licence comes from is in `MODELS.md`.
 - An install is checked file by file against the pinned sha256, moved into place in one step,
   and recorded in `MODELS_DIR/<id>/installed.json`. `--force` installs again.
 - `HF_ENDPOINT` points `models install` at a mirror of the model hub with the same URL layout. It

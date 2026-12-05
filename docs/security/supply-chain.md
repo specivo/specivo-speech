@@ -2,7 +2,7 @@
 
 What runs in a deployment is the service's code, its locked dependencies, the base image, and
 the models. Models are covered on [Models and the overlay](models.md); this page covers the
-rest: how dependencies are pinned, the Trivy gate a release must pass, and the signed SBOMs that
+rest: how dependencies are pinned, how their licences are checked, the Trivy gate a release must pass, and the signed SBOMs that
 let you check what a release contains.
 
 ## Pinned inputs
@@ -22,6 +22,38 @@ let you check what a release contains.
   `uv lock --check` (the lock matches `pyproject.toml`).
 - **The built image** is scanned weekly as well (Trivy, report-only, the `image` job of
   `trivy.yml`), besides the release's blocking gate.
+
+## Licences and notices
+
+Added in 0.3.0. What a deployment runs must stay usable under the project's Apache-2.0 licence,
+so the licences are checked like the pins:
+
+- **Every locked dependency's licence is recorded** (`scripts/licences.toml`, as an SPDX
+  expression) and checked by `make licence-check`, part of `make lint` and the CI lint job. A
+  package without a recorded licence, or with one outside the allowlist (MIT, BSD, Apache-2.0,
+  ISC, MPL-2.0, the Python licences, Unlicense, CC0-1.0 and Zlib) and no named exception,
+  fails the check. The exceptions are named per package: psycopg (LGPL-3.0), PyAV (its bundled
+  FFmpeg libraries are LGPL, its bundled x264 and x265 are GPL), soundfile (the bundled
+  libsndfile, LGPL-2.1), and NVIDIA's CUDA packages (proprietary, redistributable; only in the
+  `cuda` image).
+- **`THIRD-PARTY-NOTICES.md`** is generated from the lock and that file, and the check fails
+  when it is stale. It lists every locked package with its version, licence and the extras that
+  install it, the native libraries bundled in wheels, and the image components that are not
+  Python packages.
+- **`NOTICE`** states the terms that reach beyond Apache-2.0: the images run Debian's ffmpeg, a
+  GPL-2.0-or-later build, as a separate program, and PyAV's wheels bundle the GPL x264 and x265
+  libraries.
+- **Every image carries the notices**: `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES.md` and
+  `MODELS.md` in `/usr/share/doc/specivo-speech/`. The Python package carries `LICENSE` and
+  `NOTICE`.
+- **Model weights** are not dependencies: each model's licence is in the catalogue and
+  `MODELS.md`, and a model whose licence could not be verified is `experimental`
+  ([Models](../operators/models.md)).
+- **Contributions** carry a Developer Certificate of Origin sign-off: a check on every pull
+  request fails when a commit has no `Signed-off-by` line (`CONTRIBUTING.md`).
+
+The details, the allowlist and how to add a dependency are in
+[Licences of dependencies](../development/licences.md).
 
 ## The release workflow
 
