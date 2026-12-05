@@ -33,7 +33,12 @@ base_tag=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --ci) ci=true; shift ;;
-    --base) base_tag="${2:?--base needs a tag}"; shift 2 ;;
+    --base)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "openapi-compat: --base needs a tag" >&2
+        exit 2
+      fi
+      base_tag="$2"; shift 2 ;;
     *) echo "openapi-compat: unknown argument '$1'" >&2; exit 2 ;;
   esac
 done
@@ -67,7 +72,7 @@ fi
 command -v "$oasdiff" >/dev/null 2>&1 || missing oasdiff
 command -v jq >/dev/null 2>&1 || missing jq
 
-installed="$("$oasdiff" --version 2>/dev/null | awk '{print $NF}')"
+installed="$("$oasdiff" --version 2>/dev/null | awk '{print $NF}' || true)"
 if [[ "$installed" != "$OASDIFF_VERSION" ]]; then
   if [[ "$ci" == true ]]; then
     say "oasdiff ${installed:-?} found, $OASDIFF_VERSION is pinned." >&2
@@ -78,12 +83,13 @@ fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-git show "$base_tag:$doc" > "$work/base.json"
+base="$work/openapi-v1@$base_tag.json"
+git show "$base_tag:$doc" > "$base"
 
 say "comparing $doc with $base_tag"
-"$oasdiff" breaking "$work/base.json" "$doc" --fail-on ERR
+"$oasdiff" breaking "$base" "$doc" --fail-on ERR
 
-"$oasdiff" diff "$work/base.json" "$doc" -f json > "$work/diff.json"
+"$oasdiff" diff "$base" "$doc" -f json > "$work/diff.json"
 # Scans the paths part only (the wire contract: operations, parameters, responses,
 # request and response properties, enum values). Entries removed from a "required" list
 # are compatible and skipped. Parameters are grouped by location in the diff

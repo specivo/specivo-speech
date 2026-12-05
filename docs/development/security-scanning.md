@@ -195,7 +195,8 @@ CI cannot drift:
   property as informational only, so this step is needed.
 
 The base is the tag found by `git describe --match 'v[0-9]*'` from the parent commit
-(`OPENAPI_BASE=vX.Y.Z` picks another one). With no earlier tag (the first release), or a
+(`OPENAPI_BASE=vX.Y.Z` picks another one; it must hold the document). On a tagged
+release commit the base is the tag before it, as in CI. With no earlier tag (the first release), or a
 tag without the document, the check skips. The removal scan covers the `paths` part of the
 diff (operations, parameters, responses, properties, enum values); removals from a
 `required` list are compatible and not counted. A refactor that renames a schema without
@@ -214,7 +215,7 @@ make openapi-compat OPENAPI_BASE=v0.1.0  # against another tag
 `make lint` runs it as its last step. On a developer machine the target never blocks for a
 missing tool: without oasdiff or jq, or without an earlier tag, it prints why it skipped
 and exits 0, and another oasdiff version than the pinned one gives a warning. In CI
-(`--ci`) a missing or other oasdiff fails the job. Run it on every branch that touches
+(`--ci`) a missing oasdiff or jq, or another oasdiff version, fails the job. Run it on every branch that touches
 `/v1` (routes, request or response models, the document).
 
 ## Publishing images (switched off)

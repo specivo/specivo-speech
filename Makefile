@@ -57,7 +57,7 @@ lint:  ## ruff, ruff format --check, ty, import-linter, generated files up to da
 # when oasdiff is not the version in scripts/oasdiff.pin. OPENAPI_BASE=vX.Y.Z picks the tag.
 OPENAPI_BASE ?=
 openapi-compat:  ## /v1 only grew since the last release tag (oasdiff; skips when not installed)
-	scripts/openapi_compat.sh $(if $(OPENAPI_BASE),--base "$(OPENAPI_BASE)")
+	@scripts/openapi_compat.sh $(if $(OPENAPI_BASE),--base "$(OPENAPI_BASE)")
 
 openapi:  ## Regenerate schemas/openapi-v1.json from the /v1 routers
 	$(RUN) python -m specivo_speech.api.v1.openapi
