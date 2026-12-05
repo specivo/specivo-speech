@@ -114,7 +114,7 @@ step that has already started is left to finish; a running ffmpeg or ffprobe is 
 
 ### Lease recovery
 
-Every daemon runs a housekeeping thread. Every `JOB_SWEEP_SECS` it finds running jobs whose
+Every daemon runs a lease recovery thread. Every `JOB_SWEEP_SECS` it finds running jobs whose
 lease has expired (through an index on running jobs; lease and heartbeat columns are never
 indexed, so their updates stay cheap) and recovers each in its own tenant's transaction, with
 the lease checked again under the row lock. Recovery takes at most one lease. A job that loses
@@ -152,8 +152,9 @@ timings, never content.
 
 ## Webhook delivery
 
-Added in 0.2.0. Every daemon with `WEBHOOK_DELIVERY_ENABLED` (the default) runs a webhook
-dispatcher thread next to its housekeeping. It reuses the queue's patterns:
+Added in 0.2.0. The housekeeper (`specivo-speech housekeeper`) runs the webhook dispatcher, unless
+`WEBHOOK_DELIVERY_ENABLED=false`; the daemons make no outbound requests. Several housekeepers may
+run at once. The dispatcher reuses the queue's patterns:
 
 ```mermaid
 flowchart LR
@@ -172,14 +173,14 @@ flowchart LR
    with `FOR UPDATE SKIP LOCKED`, renders the job as `GET /v1/jobs/{id}` would, inserts one
    delivery per enabled endpoint of the tenant subscribed to the event type and registered
    before the event happened, and marks the
-   event dispatched, all in one transaction. Two daemons never fan the same event out twice
+   event dispatched, all in one transaction. Two housekeepers never fan the same event out twice
    (a unique index on tenant, endpoint and event backs this up).
 3. **Claim.** Due deliveries (`next_attempt_at` passed) are claimed like jobs: the rows get a
    lease token and a lease of `WEBHOOK_TIMEOUT_SECS` plus 30 s, and the endpoint rows are
    locked while counting what is in flight, so no endpoint gets more than
-   `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` requests at once across all daemons. Only that many
+   `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` requests at once across all housekeepers. Only that many
    of each endpoint's due deliveries are looked at, so a backlog at one endpoint never hides
-   the others, and one tenant gets at most half of a daemon's `WEBHOOK_CONCURRENCY`. A daemon that dies
+   the others, and one tenant gets at most half of a housekeeper's `WEBHOOK_CONCURRENCY`. A housekeeper that dies
    mid-request leaves a lease that runs out; the delivery is then claimed again.
 4. **Send.** The URL is checked again ([Outbound requests](../security/egress.md)), the body is
    signed with the endpoint's secret (two signatures during a rotation), and the request runs
@@ -190,12 +191,34 @@ flowchart LR
    after `WEBHOOK_DISABLE_AFTER_DAYS` of failures only, the endpoint is turned off. Failures
    that are the deployment's fault (`secret_unavailable`, `internal_error`) use up retries but
    do not count against the endpoint.
-6. **Prune.** Once an hour, finished deliveries and dispatched outbox events older than
-   `WEBHOOK_DELIVERIES_KEEP_DAYS` are deleted in batches. Pending deliveries (of an endpoint
+6. **Prune.** The housekeeper's retention sweep deletes finished deliveries and dispatched
+   outbox events older than `WEBHOOK_DELIVERIES_KEEP_DAYS` in batches. Pending deliveries (of an endpoint
    that is turned off) are kept until they end.
 
 Delivery is at least once: a request that reached the receiver but whose answer was lost (a
-timeout, a daemon killed) is sent again with the same `webhook-id`.
+timeout, a housekeeper killed) is sent again with the same `webhook-id`.
+
+## The housekeeper
+
+Added in 0.2.0. `specivo-speech housekeeper` is a process of its own for the work that is not a
+job. It loads no model and claims no job. Its threads:
+
+| Thread | Every | What it does |
+|---|---|---|
+| `retention-sweep` | `HOUSEKEEPER_SWEEP_SECS` (300 s) | Deletes expired files, transcripts, job records, old file tombstones, receipts, `Idempotency-Key` records, old webhook deliveries, and carries out tenant purges ([Retention and deletion](../operators/retention.md)) |
+| `blob-sweep` | `BLOB_SWEEP_SECS` (3600 s) | Removes blobs without a row ([Blob storage](../operators/blob-storage.md)) |
+| `webhooks` | `WEBHOOK_POLL_SECS` (2 s) | The dispatcher above |
+| heartbeat | 30 s | Keeps its `workers` row (`kind: housekeeper`) alive |
+
+Each sweep takes a PostgreSQL advisory lock for its run (`RETENTION_LOCK`, `BLOB_SWEEP_LOCK`), so
+only one housekeeper sweeps per interval; a second one skips. The retention sweep finds due
+rows across tenants through partial indexes on `expires_at`, then deletes each tenant's rows in
+a transaction bound to that tenant and checks the expiry again under the row lock, so two
+sweeps that overlap (behind a transaction pooler) still delete each row once. Every deletion
+goes through `store.repos.deletions` and writes a receipt.
+
+The daemons keep only lease recovery and the pruning of old worker rows: a job whose worker died
+is recovered by any live daemon, with or without a housekeeper.
 
 ## What is not built yet
 

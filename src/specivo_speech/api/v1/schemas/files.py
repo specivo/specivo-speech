@@ -61,6 +61,14 @@ class FileUploadForm(RequestModel):
         "the file resource. Errors name the field inside it: `location: form`, `field: metadata.<key>`.",
         json_schema_extra={"contentMediaType": "application/json"},
     )
+    ttl_seconds: int | None = Field(
+        default=None,
+        ge=60,
+        description="Delete the file this many seconds after the upload, whether jobs used it or not (a file a "
+        "queued or running job reads waits for it). Without it, the file is kept the tenant's source period "
+        "(`RETENTION_SOURCE_HOURS` by default) after its last job ended. At most the deployment's cap "
+        "(`RETENTION_SOURCE_MAX_HOURS`; above it: 422 `invalid_params`, `out_of_range`). Added in 0.2.0.",
+    )
 
 
 class AudioStreamInfo(ResponseModel):
@@ -110,7 +118,11 @@ class FileResource(ResponseModel):
         "conversion that made the file, began."
     )
     expires_at: datetime | None = Field(
-        description="When the content is deleted by retention; null: kept until deleted. This release sets no expiry."
+        description="When the content is deleted by retention (the housekeeper deletes it within its sweep "
+        "interval after this). An upload's expiry moves on while jobs use it: it is kept the tenant's "
+        "`source_hours` after its last job ended, unless the upload gave `ttl_seconds` (then fixed). A "
+        "conversion's or an edit's output: `request.expiry.output_days` of its job. Recognition audio has "
+        "none: it goes with the file it was made from. Null: kept until deleted. Set since 0.2.0."
     )
     deleted_at: datetime | None
 

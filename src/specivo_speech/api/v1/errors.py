@@ -59,8 +59,9 @@ class ErrorCode(StrEnum):
     WEBHOOK_ENDPOINT_LIMIT = "webhook_endpoint_limit"  # the tenant has the most endpoints allowed
     WEBHOOK_ENDPOINT_DISABLED = "webhook_endpoint_disabled"  # a ping or redelivery to an endpoint that is off
     WEBHOOK_DELIVERY_PENDING = "webhook_delivery_pending"  # redeliver while it is still being attempted
-    # 410 (retention sets it; reserved now)
-    TRANSCRIPT_EXPIRED = "transcript_expired"
+    # 410 (added in 0.2.0)
+    TRANSCRIPT_EXPIRED = "transcript_expired"  # deleted by retention
+    TRANSCRIPT_DELETED = "transcript_deleted"  # deleted by DELETE /v1/transcripts/{id}
     # 413
     TOO_LARGE = "too_large"
     # 415
@@ -159,7 +160,8 @@ STATUS_DESCRIPTIONS: dict[int, str] = {
     408: "An upload arrived too slowly (`request_timeout`): below the deployment's minimum rate after a grace "
     "period. The connection is closed; retry, faster or from closer.",
     409: "A conflict with the state of a resource or of an idempotency key.",
-    410: "Gone for good (`transcript_expired`: deleted by retention).",
+    410: "Gone for good: a transcript deleted by retention (`transcript_expired`) or by "
+    "`DELETE /v1/transcripts/{id}` (`transcript_deleted`).",
     413: "Body, file or transcript to render above the deployment's limit (`too_large`).",
     415: "Content type not accepted by this route (`unsupported_media_type`).",
     422: "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",

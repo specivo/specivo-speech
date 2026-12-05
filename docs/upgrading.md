@@ -99,20 +99,18 @@ Webhooks (added in 0.2.0):
   `webhook_deliveries`. It runs with `specivo-speech migrate` (or at the API's start) and changes
   no existing table; `specivo-speech migrate --to 0001_baseline` removes them again.
 - **Set `SPEECH_SECRET_KEY`** (32 characters or more, `openssl rand -base64 48`) on the API and on
-  the daemons, as a secret. Without it, webhooks are unavailable (`503 webhooks_unavailable`) and
+  the housekeeper, as a secret. Without it, webhooks are unavailable (`503 webhooks_unavailable`) and
   everything else works as before.
-- **Daemons now make outbound HTTPS requests** to the endpoints tenants register. Allow egress to
-  the internet on the network of the daemon that delivers them, or set
-  `WEBHOOK_DELIVERY_ENABLED=false` on daemons that must not reach out (the media worker of the
-  `cpu-server` example sits on an internal network: keep delivery on the inference daemon, or run
-  a daemon with `WORKER_POOLS` you choose for it). Receivers on your own network need
-  `EGRESS_ALLOW_CIDRS` ([Outbound requests](security/egress.md)).
+- **The housekeeper makes outbound HTTPS requests** to the endpoints tenants register (see
+  "Retention and the housekeeper" below: delivery runs only there). Allow egress to the internet
+  on its network. Receivers on your own network need `EGRESS_ALLOW_CIDRS`
+  ([Outbound requests](security/egress.md)).
 - **A new scope, `webhooks`**, for keys that manage endpoints; `admin` keys have it already.
   Create keys for it with `specivo-speech keys create --scopes webhooks`.
 - **Jobs that ended before the upgrade** have outbox events too (`job.succeeded` and
   `job.failed`, and `job.cancelled`, since 0.1.0). An endpoint receives only events from after
-  its registration, so none of them is sent; the daemons mark them dispatched on their first
-  passes and delete them after `WEBHOOK_DELIVERIES_KEEP_DAYS`.
+  its registration, so none of them is sent; the housekeeper marks them dispatched on its first
+  passes and deletes them after `WEBHOOK_DELIVERIES_KEEP_DAYS`.
 
 Conversions (added in 0.2.0):
 
@@ -166,6 +164,63 @@ Edits and deletion (added in 0.2.0):
 - **Usage records** of kind `edit` are written per succeeded job.
 - **The time map** of a conversion gains `output_file_id`; its JSON Schema is checked in as
   `schemas/speech-time-map-1.json`.
+
+Retention and the housekeeper (added in 0.2.0):
+
+- **A new process, `specivo-speech housekeeper`**, delivers webhooks, deletes what has expired,
+  runs the blob sweep and carries out tenant purges. Every compose example has it
+  (`housekeeper`, or `speech-housekeeper` in `cpu-server`; in `deploy/local` under
+  `--profile daemon`). Add one to your own deployment: the `api` image is enough, with the
+  database settings, the blob store (the `blobs` volume with `BLOB_STORE=local`),
+  `SPEECH_SECRET_KEY`, the `WEBHOOK_*` and `EGRESS_*` settings and a way out to the receivers.
+  Without it jobs still run, but no webhook is delivered and nothing expires
+  ([Retention and deletion](operators/retention.md)).
+- **The daemons no longer deliver webhooks or sweep blobs.** `WEBHOOK_DELIVERY_ENABLED` and the
+  `BLOB_SWEEP_*` settings are read by the housekeeper only; remove them from the daemons'
+  environment. The daemons need no way out any more: the compose examples took the inference
+  daemon off the `default` network (`deploy/local` and `gpu-vm` put it on a new internal
+  network, `daemon_db`, with PostgreSQL; `cpu-server` puts it on the media worker's internal
+  network, `MEDIA_DB_NETWORK`, instead of `db_net`: `POSTGRES_HOST` must name the database on
+  that network, as for the media worker). With S3, give
+  the daemons a network that reaches the store. Deliveries queued before the upgrade are sent by
+  the housekeeper.
+- **A new migration, `0004_retention`**, adds `purge_settled` to tenants, `expires_at` to jobs, `keep_after_use_secs` to
+  files, `deleted_at` and `deleted_by` to transcripts, three columns to `deletion_receipts`
+  (`transcript_ids`, `job_ids`, `counts`), the causes `expiry` and `purge`, and partial indexes
+  on the expiry columns. It runs with `specivo-speech migrate` (or at the API's start).
+  `specivo-speech migrate --to 0003_deletion_receipts` removes them again, together with the
+  receipts of the new causes and the transcript tombstones (a job whose transcript was deleted
+  then answers `409 transcript_unavailable` for it). The downgrade refuses while a tenant is
+  being purged: let the housekeeper finish first.
+- **Nothing stored before the upgrade expires.** Existing files, transcripts and jobs keep a
+  null expiry and are kept until deleted; there is no backfill. Jobs queued before the upgrade
+  and finishing after it keep their transcripts, outputs and records until deleted too. Delete old data through the API,
+  or purge a tenant, if you need it gone.
+- **New defaults delete data.** After the upgrade, new uploads go 24 hours after their last job,
+  outputs after 7 days, transcripts after 30 days, job records after 90 days, receipts after
+  365 days. Set the `RETENTION_*` settings before the upgrade if you need longer
+  ([Settings](operators/settings.md#retention)), or give single tenants longer periods with
+  `specivo-speech tenants set NAME --transcript-days ...` up to the caps.
+- **New settings:** `RETENTION_SOURCE_HOURS`, `RETENTION_SOURCE_MAX_HOURS`,
+  `RETENTION_OUTPUT_DAYS`, `RETENTION_OUTPUT_MAX_DAYS`, `RETENTION_TRANSCRIPT_DAYS`,
+  `RETENTION_TRANSCRIPT_MAX_DAYS`, `RETENTION_JOB_DAYS`, `RETENTION_JOB_MAX_DAYS`,
+  `RETENTION_RECEIPT_DAYS`, `HOUSEKEEPER_SWEEP_SECS`, `HOUSEKEEPER_SWEEP_BATCH`,
+  `HOUSEKEEPER_SWEEP_MAX_SECS`. Give the `RETENTION_*` settings the same values on the API and
+  the housekeeper.
+- **New in `/v1`:** `DELETE /v1/transcripts/{id}`; `410 transcript_expired` and
+  `410 transcript_deleted` on `GET /v1/transcripts/{id}` and `GET /v1/jobs/{id}/transcript`;
+  `ttl_seconds` on `POST /v1/files`; `retention.transcript_days` on transcriptions; `expires_at`
+  on jobs (and filled in on files); `request.expiry` on jobs; receipt causes `expiry` and
+  `purge` with `transcript_ids`, `job_ids`, `counts` and `expires_at`
+  ([Retention](integrators/retention.md)).
+- **New commands:** `specivo-speech tenants purge NAME --yes` deletes a tenant and all its data
+  (except `usage_records`); `tenants set` takes `--source-hours`, `--output-days`,
+  `--transcript-days` and `--job-days`, and `--max-priority` is now optional.
+- **Versioned S3 buckets** keep deleted content as noncurrent versions. Use an unversioned
+  bucket, or a lifecycle rule that expires noncurrent versions and aborts incomplete multipart
+  uploads ([Retention and deletion](operators/retention.md#what-a-deletion-cannot-reach)).
+- **Upgrade order:** stop the daemons, migrate, start the API, then the daemons and the
+  housekeeper. `GET /v1/admin/status` lists the housekeeper among the workers.
 
 ## Upgrading to 0.1.0
 

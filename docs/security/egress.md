@@ -1,9 +1,9 @@
 # Outbound requests
 
 Added in 0.2.0. The only requests the service makes on a client's behalf are
-[webhook](../integrators/webhooks.md) deliveries: a tenant chooses a URL and a daemon POSTs to
+[webhook](../integrators/webhooks.md) deliveries: a tenant chooses a URL and the housekeeper POSTs to
 it. A URL chosen by a client is an invitation to server-side request forgery (SSRF): aiming the
-daemon at the database, the cloud's metadata service or an admin page on the private network.
+housekeeper at the database, the cloud's metadata service or an admin page on the private network.
 These rules keep a webhook on the public internet unless the operator says otherwise.
 
 ## The rules
@@ -36,7 +36,7 @@ They are checked when an endpoint is registered or its URL changed (a refusal is
   is decompressed.
 - **Bounded fan-out.** At most `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` endpoints per tenant,
   `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` requests in flight to one endpoint, and half of a
-  daemon's `WEBHOOK_CONCURRENCY` for one tenant, so one tenant's slow or hanging receivers
+  housekeeper's `WEBHOOK_CONCURRENCY` for one tenant, so one tenant's slow or hanging receivers
   cannot hold every other tenant's deliveries. Host lookups run in a pool of their own, with
   the attempt's deadline.
 
@@ -57,7 +57,7 @@ EGRESS_ALLOW_CIDRS=10.20.0.0/16,fd12:3456::/48
 ```
 
 List the narrowest networks you can (single hosts as `/32`), and give the setting to the API and
-to every daemon that delivers. Metadata addresses stay refused even inside a listed network.
+to the housekeeper. Metadata addresses stay refused even inside a listed network.
 
 **A listed network is open to every tenant's endpoints**, on any port, and a tenant sees the
 status code and the first 200 characters of each answer in its delivery log, and whether a
@@ -67,11 +67,14 @@ databases or admin pages.
 
 ## Where the requests come from
 
-Deliveries are sent by the daemons (`WEBHOOK_DELIVERY_ENABLED`, on by default), not by the API.
-The compose examples keep delivery on the inference daemon and turn it off on the media worker,
-whose network has no way out. Firewall rules for the daemons that deliver should allow outbound
-`443` (and whatever ports your receivers use), and nothing on the private networks they do not
-need.
+Since 0.2.0, deliveries are sent only by the housekeeper (`specivo-speech housekeeper`), never
+by the API, the inference daemon or the media worker. The housekeeper loads no model and reads
+no audio, so the one process that reaches out holds the least. The compose examples give only
+the housekeeper a way out (the `default` network); the inference daemon and the media worker sit
+on internal networks with PostgreSQL only (with S3, also a network that reaches the store).
+Firewall rules for the housekeeper should allow outbound `443` (and whatever ports your
+receivers use), and nothing on the private networks it does not need.
+`WEBHOOK_DELIVERY_ENABLED=false` on the housekeeper turns delivery off for the deployment.
 
 ## Signed and content-free
 

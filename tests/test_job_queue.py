@@ -620,6 +620,8 @@ class TestConstraints:
 class TestTenants:
     def test_a_deleted_tenant_is_a_scrubbed_tombstone(self, north: Tenant) -> None:
         with begin() as conn:
+            assert not tenants.mark_deleted(conn, north.id)  # only after a purge started
+            assert tenants.mark_deleting(conn, north.id)
             assert tenants.mark_deleted(conn, north.id)
             assert tenants.get_by_name(conn, "north") is None
             reused = tenants.create(conn, name="north")

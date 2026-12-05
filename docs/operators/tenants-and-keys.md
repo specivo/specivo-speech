@@ -12,6 +12,8 @@ specivo-speech tenants list
 specivo-speech tenants set acme --max-priority 7      # or: default (5)
 specivo-speech tenants suspend acme
 specivo-speech tenants activate acme
+specivo-speech tenants set acme --transcript-days 180   # added in 0.2.0
+specivo-speech tenants purge acme --yes                 # added in 0.2.0
 ```
 
 - `--default-language` is used when a job names no language.
@@ -19,6 +21,13 @@ specivo-speech tenants activate acme
   request gets `422 priority_not_allowed`.
 - `suspend` stops every key of the tenant at once (`401`), and its queued jobs wait unclaimed
   until `activate`.
+- `--source-hours`, `--output-days`, `--transcript-days` and `--job-days` (added in 0.2.0) give
+  the tenant its own retention periods, up to the deployment's caps; `default` goes back to the
+  deployment's value. `--max-priority` and these flags may be given alone or together
+  ([Retention and deletion](retention.md)).
+- `purge` (added in 0.2.0) deletes the tenant and everything it stored. Its keys stop at once;
+  the housekeeper deletes the data on its next sweep and leaves one receipt with the counts.
+  Only `usage_records` are kept. It cannot be undone; `--yes` is required.
 
 ## Keys
 

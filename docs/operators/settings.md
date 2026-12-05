@@ -8,8 +8,8 @@ below its minimum) stops the process at start with a message naming the variable
 `.env.example` in the repository lists the settings with comments. This page lists them by
 group, with their defaults. Each section names the processes that read it: the API
 (`specivo-speech api`), the daemons (`specivo-speech daemon`, inference and media workers), the
-realtime worker (`specivo-speech realtime`) and the commands (`migrate`, `tenants`, `keys`,
-`models`).
+housekeeper (`specivo-speech housekeeper`, added in 0.2.0), the realtime worker
+(`specivo-speech realtime`) and the commands (`migrate`, `tenants`, `keys`, `models`).
 
 ## Database
 
@@ -62,7 +62,9 @@ Read by the API and the realtime worker. The flags `--root-path`, `--proxy-heade
 
 ## Blob store
 
-Read by the API and the daemons. See [Blob storage](blob-storage.md).
+Read by the API, the daemons and the housekeeper. See [Blob storage](blob-storage.md). The
+`BLOB_SWEEP_*` settings are read by the housekeeper only (since 0.2.0; the daemons ran the
+sweep before).
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -179,28 +181,60 @@ turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 
 ## Webhooks
 
-Added in 0.2.0. Read by the API (registration checks) and the daemons (delivery). Give both the
-same values. See [Webhooks](../integrators/webhooks.md) for what clients see and
+Added in 0.2.0. Read by the API (registration checks) and the housekeeper (delivery). Give both
+the same values. The daemons make no outbound requests. See [Webhooks](../integrators/webhooks.md) for what clients see and
 [Outbound requests](../security/egress.md) for the egress rules.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `SPEECH_SECRET_KEY` | empty | The deployment's key that encrypts webhook signing secrets in the database (AES-256-GCM with a key derived from it). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a daemon without it does not deliver (it logs a warning at start) |
+| `SPEECH_SECRET_KEY` | empty | The deployment's key that encrypts webhook signing secrets in the database (AES-256-GCM with a key derived from it). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a housekeeper without it does not deliver (it logs a warning at start) |
 | `SPEECH_PREVIOUS_SECRET_KEYS` | empty | Earlier keys, comma-separated, still used to open secrets, so the key can be rotated: put the old key here, set the new one, then rotate each endpoint's secret |
 | `EGRESS_ALLOW_CIDRS` | empty | Networks (comma-separated CIDRs) a webhook may reach although they are not public, for example `10.20.0.0/16` for a receiver on your own network. Cloud metadata addresses stay refused |
 | `WEBHOOK_ALLOW_HTTP_LOOPBACK` | `false` | Accept plain `http` URLs whose host resolves only to loopback addresses (that also need `EGRESS_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |
 | `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` | `20` | Endpoints one tenant may register (1 to 1000) |
-| `WEBHOOK_DELIVERY_ENABLED` | `true` | Daemons: deliver webhooks from this daemon. Set `false` on daemons that should make no outbound requests (keep it on in at least one) |
+| `WEBHOOK_DELIVERY_ENABLED` | `true` | Housekeeper: deliver webhooks. Since 0.2.0 only the housekeeper reads it; `false` turns delivery off for the deployment (deliveries wait) |
 | `WEBHOOK_TIMEOUT_SECS` | `10` | One attempt: resolve, connect, send and read the answer, at most this long (1 to 60) |
 | `WEBHOOK_RETRY_SCHEDULE` | `10,60,300,1800,7200,21600,43200` | Seconds before each retry; one attempt more than delays. 1 to 20 delays, each at most 7 days |
-| `WEBHOOK_CONCURRENCY` | `8` | Requests one daemon sends at once; one tenant gets at most half of them |
-| `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` | `4` | Requests in flight to one endpoint across all daemons |
-| `WEBHOOK_POLL_SECS` | `2` | How often a daemon looks for new events and due deliveries |
+| `WEBHOOK_CONCURRENCY` | `8` | Requests one housekeeper sends at once; one tenant gets at most half of them |
+| `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` | `4` | Requests in flight to one endpoint across all housekeepers |
+| `WEBHOOK_POLL_SECS` | `2` | How often the housekeeper looks for new events and due deliveries |
 | `WEBHOOK_DISABLE_AFTER_DAYS` | `3` | An endpoint whose attempts have all failed this long is turned off (`disabled_reason: failing`) |
-| `WEBHOOK_DELIVERIES_KEEP_DAYS` | `30` | Finished deliveries and dispatched outbox events older than this are deleted (hourly). Pending deliveries are kept |
+| `WEBHOOK_DELIVERIES_KEEP_DAYS` | `30` | Finished deliveries and dispatched outbox events older than this are deleted by the housekeeper's retention sweep. Pending deliveries are kept |
 
 The secret key is a secret: give it like `POSTGRES_PASSWORD`, never in an image. Losing it makes
 the stored signing secrets unreadable: set a new key and rotate every endpoint's secret.
+
+## Retention
+
+Added in 0.2.0. Read by the API (the periods of new files and jobs, the caps of requests), the
+housekeeper (receipts, tombstones) and `specivo-speech tenants set` (the caps).
+[Retention and deletion](retention.md) explains them. `0` means kept until deleted. A default of
+`0` needs a cap of `0`, and a cap of `0` means no cap. A default above its cap stops the process
+at start.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `RETENTION_SOURCE_HOURS` | `24` | An upload is kept this long after its last job ended |
+| `RETENTION_SOURCE_MAX_HOURS` | `720` | The longest a tenant (`tenants set --source-hours`) or an upload (`ttl_seconds`) may ask for |
+| `RETENTION_OUTPUT_DAYS` | `7` | A conversion's or an edit's output, from when it was made |
+| `RETENTION_OUTPUT_MAX_DAYS` | `90` | The longest a tenant may ask for |
+| `RETENTION_TRANSCRIPT_DAYS` | `30` | A transcript, from when it was stored |
+| `RETENTION_TRANSCRIPT_MAX_DAYS` | `365` | The longest a tenant or a request (`retention.transcript_days`) may ask for |
+| `RETENTION_JOB_DAYS` | `90` | A job's record, from when the job ended |
+| `RETENTION_JOB_MAX_DAYS` | `365` | The longest a tenant may ask for. File tombstones are kept this long too (at least 7 days) |
+| `RETENTION_RECEIPT_DAYS` | `365` | Deletion receipts, from when they were written |
+
+## Housekeeper
+
+Added in 0.2.0. Read by `specivo-speech housekeeper`, with the database, blob store, webhook and
+retention settings.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `HOUSEKEEPER_SWEEP_SECS` | `300` | How often the retention sweep runs (expiry, receipts, idempotency keys, old deliveries, tenant purges) |
+| `HOUSEKEEPER_SWEEP_BATCH` | `500` | Rows per step and query (1 to 10000) |
+| `HOUSEKEEPER_SWEEP_MAX_SECS` | `120` | Longest retention sweep run; the rest waits for the next one |
+| `MIGRATE_ON_START` | `true` | Migrate at start, as the other processes do |
 
 ## Realtime worker
 

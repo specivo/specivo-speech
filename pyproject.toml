@@ -340,7 +340,13 @@ forbidden_modules = ["specivo_speech.engines", "specivo_speech.workers"]
 [[tool.importlinter.contracts]]
 name = "api reaches the tables only through the repositories"
 type = "forbidden"
-source_modules = ["specivo_speech.api", "specivo_speech.realtime", "specivo_speech.workers", "specivo_speech.cli"]
+source_modules = [
+    "specivo_speech.api",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+    "specivo_speech.housekeeper",
+]
 forbidden_modules = ["specivo_speech.store.tables"]
 allow_indirect_imports = true
 
@@ -404,6 +410,24 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "housekeeper (sweeps, purges, webhook delivery) imports no engine, worker, media tool or API route"
+type = "forbidden"
+source_modules = ["specivo_speech.housekeeper"]
+forbidden_modules = [
+    "specivo_speech.api.main",
+    "specivo_speech.api.v1.routers",
+    "specivo_speech.api.v1.services",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.pipeline",
+    "specivo_speech.stages",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.cli",
+    "fastapi",
+]
+
+[[tool.importlinter.contracts]]
 name = "core imports nothing else of the package"
 type = "forbidden"
 source_modules = ["specivo_speech.core"]
@@ -445,6 +469,7 @@ source_modules = [
     "specivo_speech.cli",
     "specivo_speech.core",
     "specivo_speech.engines",
+    "specivo_speech.housekeeper",
     "specivo_speech.media",
     "specivo_speech.queue",
     "specivo_speech.realtime",

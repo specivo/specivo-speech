@@ -52,6 +52,7 @@ API_ROUTES = API_OPEN | {
     ("POST", "/v1/conversions"),
     ("POST", "/v1/edits"),
     ("GET", "/v1/deletion-receipts/{receipt_id}"),
+    ("DELETE", "/v1/transcripts/{transcript_id}"),
 }
 
 REALTIME_OPEN = {

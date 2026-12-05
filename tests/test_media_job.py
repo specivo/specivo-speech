@@ -322,7 +322,8 @@ async def test_recognition_audio_as_input_goes_straight_to_inference(
     with begin() as conn:
         copy = files.recognition_copy(conn, north.context, uuid.UUID(file_id))
         source = files.get(conn, north.context, uuid.UUID(file_id))
-    assert copy is not None and source is not None and copy.expires_at == source.expires_at
+    # Recognition audio has no expiry of its own: it goes with its source (since 0.2.0).
+    assert copy is not None and source is not None and copy.expires_at is None
     resp = await transcribe(client, str(copy.id), language="en")
     job_id = resp.json()["id"]
     assert _job(north, job_id).pool == "inference"

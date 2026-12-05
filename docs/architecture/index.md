@@ -57,7 +57,7 @@ row in PostgreSQL:
 - **The blob store holds the bytes.** Uploads, the prepared recognition audio, stage
   checkpoints and transcripts are blobs under `t/<tenant_id>/...`; the keys contain only ids,
   never a client's file name. A blob is stored before its row is committed, and the row is the
-  truth: a sweep in the daemon removes blobs that have had no row for `BLOB_ORPHAN_GRACE_SECS`
+  truth: a sweep in the housekeeper removes blobs that have had no row for `BLOB_ORPHAN_GRACE_SECS`
   (24 hours). The store is a local directory (`BLOB_STORE=local`) or S3-compatible object
   storage (`BLOB_STORE=s3`); both pass the same contract tests.
 - **Workers register in the `workers` table.** Each daemon writes its pools, its state, the
@@ -76,7 +76,7 @@ row in PostgreSQL:
 | `transcripts` | One row per transcript; the document itself is a zstd-compressed blob |
 | `workers` | Live workers, their pools, state and models |
 | `idempotency_keys` | Responses of creates, replayed for 24 hours |
-| `outbox_events` | `job.succeeded`, `job.failed` and `job.cancelled`, written in the transaction that ends the job; the daemons' webhook dispatcher fans each one out (added in 0.2.0) |
+| `outbox_events` | `job.succeeded`, `job.failed` and `job.cancelled`, written in the transaction that ends the job; the housekeeper's webhook dispatcher fans each one out (added in 0.2.0) |
 | `webhook_endpoints`, `webhook_deliveries` | Added in 0.2.0. Each tenant's receivers (URL, events, sealed secret, health) and one row per event and endpoint: status, attempts, next attempt, lease, last answer. See [The queue](queue.md#webhook-delivery) |
 | `tenants`, `api_keys` | Who may call, with which scopes |
 
@@ -114,6 +114,7 @@ row in PostgreSQL:
 | `engines/` | One adapter per module: voice activity, Whisper and GigaAM recognition, alignment, diarization |
 | `registry/` | The model catalogue, what is installed, `models install` and `verify` |
 | `transcript/` | Transcript format version 1, its storage and the VTT, SRT and text exports |
+| `housekeeper/` | Added in 0.2.0. The housekeeper process: retention sweep, tenant purges, the blob sweep and webhook delivery loops |
 | `workers/` | The batch daemon and the job steps: prepare, conversion and edit jobs in the media pool, transcription in the inference pool |
 | `realtime/` | The realtime recognize worker |
 | `cli/` | The `specivo-speech` command |

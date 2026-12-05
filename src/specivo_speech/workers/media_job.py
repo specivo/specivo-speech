@@ -103,7 +103,6 @@ def _record(job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: Store
                     size=stored.blob.size,
                     sha256=stored.blob.sha256,
                     media=prepared.output.to_json(),
-                    expires_at=source.expires_at,
                 ),
             )
         copy_id = stored.file_id if existing is None else existing.id

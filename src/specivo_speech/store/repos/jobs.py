@@ -20,6 +20,11 @@ Every update by a worker is conditional on ``claimed_by``: a worker that lost it
 (its lease ran out and the sweep handed the job on) changes nothing. Whatever makes a
 job claimable now also wakes the pool's workers (``store.notify``), in the same
 transaction.
+
+A job's record expires ``retain_secs`` after it ended (added in 0.2.0): every statement
+that ends a job sets ``expires_at`` with ``finished_at`` (``_ended``), a retry clears it.
+The housekeeper deletes expired records (``store.repos.expiry``), never one whose
+transcript is still live.
 """
 
 from __future__ import annotations
@@ -60,6 +65,8 @@ class NewJob:
     max_attempts: int = 3
     client_ref: str | None = None
     metadata: dict[str, Any] | None = field(default=None)
+    # The record is kept this long after the job ends; None: until deleted.
+    retain_secs: int | None = None
 
 
 @dataclass(frozen=True)
@@ -137,10 +144,18 @@ def _mine(tenant: TenantContext, job_id: uuid.UUID, worker_id: uuid.UUID) -> tup
 
 _RELEASED = {"claimed_by": None, "lease_expires_at": None}
 
+
+def _ended() -> dict[str, Any]:
+    """The job ends now: ``finished_at``, and ``expires_at`` of its record (null when it
+    is kept until deleted)."""
+    return {"finished_at": utcnow(), "expires_at": utc_after(jobs.c.retain_secs)}
+
+
 # A way back to ``queued`` that ends the job instead when a cancel was requested.
 _REQUEUE_OR_CANCEL = {
     "status": case((jobs.c.cancel_requested, "cancelled"), else_="queued"),
     "finished_at": case((jobs.c.cancel_requested, utcnow()), else_=None),
+    "expires_at": case((jobs.c.cancel_requested, utc_after(jobs.c.retain_secs)), else_=None),
 }
 
 # Status values the partial indexes are defined on (ix_jobs_claim: queued,
@@ -169,6 +184,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewJob) -> JobRow:
             max_attempts=new.max_attempts,
             client_ref=new.client_ref,
             metadata=new.metadata,
+            retain_secs=new.retain_secs,
         )
         .returning(*_COLUMNS)
     )
@@ -270,7 +286,7 @@ def cancel(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> tuple[
         assert job is not None
         return "requested_before", job
     if status == "queued":
-        values: dict[str, Any] = {"status": "cancelled", "stage": None, "finished_at": utcnow()}
+        values: dict[str, Any] = {"status": "cancelled", "stage": None, **_ended()}
         outcome = "cancelled"
     elif status == "running":
         values = {"cancel_requested": True}
@@ -289,7 +305,7 @@ def end_cancelled(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *,
     stmt = (
         update(jobs)
         .where(*_mine(tenant, job_id, worker_id), jobs.c.cancel_requested)
-        .values(status="cancelled", stage=None, finished_at=utcnow(), updated_at=utcnow(), **_RELEASED)
+        .values(status="cancelled", stage=None, updated_at=utcnow(), **_ended(), **_RELEASED)
     )
     return changed(conn.execute(stmt))
 
@@ -333,6 +349,7 @@ def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow 
             run_after=utcnow(),
             started_at=None,
             finished_at=None,
+            expires_at=None,
             updated_at=utcnow(),
         )
         .returning(*_COLUMNS)
@@ -408,8 +425,8 @@ def succeed(
             progress=1.0,
             result=result,
             error=None,
-            finished_at=utcnow(),
             updated_at=utcnow(),
+            **_ended(),
             **_RELEASED,
         )
     )
@@ -440,14 +457,15 @@ def record_failure(
     values: dict[str, Any]
     if failure.retryable and attempts < max_attempts and cancel_requested:
         # It would go back to the queue, but its cancel was requested: it ends here.
-        values = {"status": "cancelled", "finished_at": utcnow(), "error": None}
+        values = {"status": "cancelled", "error": None, **_ended()}
         outcome = FailureOutcome("cancelled", attempts, None)
     elif failure.retryable and attempts < max_attempts:
         delay = failure.backoff(previous)
         values = {"status": "queued", "run_after": utc_after(delay), "finished_at": None, "error": failure.error}
+        values["expires_at"] = None
         outcome = FailureOutcome("queued", attempts, delay)
     else:
-        values = {"status": "failed", "finished_at": utcnow(), "error": failure.error}
+        values = {"status": "failed", "error": failure.error, **_ended()}
         outcome = FailureOutcome("failed", attempts, None)
     stmt = (
         update(jobs)
@@ -533,10 +551,10 @@ def recover_lease(
         return None
     losses, attempts, pool = current[0] + 1, current[1], current[2]
     if current[3]:
-        values: dict[str, Any] = {"status": "cancelled", "finished_at": utcnow()}
+        values: dict[str, Any] = {"status": "cancelled", **_ended()}
         outcome = LeaseOutcome("cancelled", losses, attempts)
     elif losses >= max_lease_losses:
-        values = {"status": "failed", "finished_at": utcnow(), "error": error}
+        values = {"status": "failed", "error": error, **_ended()}
         outcome = LeaseOutcome("failed", losses, attempts)
     else:
         values = {"status": "queued"}

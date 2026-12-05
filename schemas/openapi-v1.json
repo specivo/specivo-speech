@@ -3255,7 +3255,7 @@
           "jobs"
         ],
         "summary": "The transcript of a job",
-        "description": "The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the\njob is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it\nfailed or was cancelled.",
+        "description": "The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the\njob is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it\nfailed or was cancelled; 410 `transcript_expired` or `transcript_deleted` once the transcript was\ndeleted (added in 0.2.0).",
         "operationId": "get_job_transcript_v1_jobs__job_id__transcript_get",
         "security": [
           {
@@ -3493,6 +3493,21 @@
               }
             }
           },
+          "410": {
+            "description": "Gone for good: a transcript deleted by retention (`transcript_expired`) or by `DELETE /v1/transcripts/{id}` (`transcript_deleted`). Codes: `transcript_deleted`, `transcript_expired`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
           "413": {
             "description": "Body, file or transcript to render above the deployment's limit (`too_large`). Codes: `too_large`.",
             "content": {
@@ -3584,7 +3599,7 @@
           "transcripts"
         ],
         "summary": "Get a transcript",
-        "description": "`format=json` (the default) is the canonical document; `vtt`, `srt` and `txt` are exports\nderived on request. Views and exports are rendered: a tenant has a few renders in progress at\nonce (503 `busy` with `Retry-After` beyond them); a repeated request is served from a cache.",
+        "description": "`format=json` (the default) is the canonical document; `vtt`, `srt` and `txt` are exports\nderived on request. Views and exports are rendered: a tenant has a few renders in progress at\nonce (503 `busy` with `Retry-After` beyond them); a repeated request is served from a cache.\n410 `transcript_expired` once retention deleted it, `transcript_deleted` once it was deleted\n(added in 0.2.0).",
         "operationId": "get_transcript_v1_transcripts__transcript_id__get",
         "security": [
           {
@@ -3804,6 +3819,21 @@
               }
             }
           },
+          "410": {
+            "description": "Gone for good: a transcript deleted by retention (`transcript_expired`) or by `DELETE /v1/transcripts/{id}` (`transcript_deleted`). Codes: `transcript_deleted`, `transcript_expired`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
           "413": {
             "description": "Body, file or transcript to render above the deployment's limit (`too_large`). Codes: `too_large`.",
             "content": {
@@ -3887,6 +3917,168 @@
           }
         },
         "x-required-scope": "read"
+      },
+      "delete": {
+        "tags": [
+          "transcripts"
+        ],
+        "summary": "Delete a transcript",
+        "description": "Delete the transcript's content now, before its retention would. Its job stays (its\n`result.transcript_id` too); reading the transcript then answers 410 `transcript_deleted`. The\nanswer comes after the content is removed; `Deletion-Receipt` names the receipt. Deleting a deleted\ntranscript answers 204 again, without a receipt. Added in 0.2.0.",
+        "operationId": "delete_transcript_v1_transcripts__transcript_id__delete",
+        "security": [
+          {
+            "bearerAuth": [
+              "batch"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "transcript_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Transcript Id"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted.",
+            "headers": {
+              "Deletion-Receipt": {
+                "description": "The id of the deletion's receipt (`GET /v1/deletion-receipts/{id}`); absent when nothing was live to delete. Added in 0.2.0.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          }
+        },
+        "x-required-scope": "batch"
       }
     },
     "/v1/capabilities": {
@@ -6022,7 +6214,7 @@
           "files"
         ],
         "summary": "Get a deletion receipt",
-        "description": "A deletion of files: which were marked deleted (the one asked for first, then those that held the\nsame audio), why, who asked, how many stored contents were removed, and when. Receipts are kept\nafter the files are gone. Backups, copies a client downloaded, and blocks on the storage device are\nbeyond them.",
+        "description": "A deletion: which files were marked deleted (the one asked for first, then those that held the\nsame audio), which transcripts and job records went, why, who asked, how many stored contents were\nremoved, and when. Every deletion writes one, by a request or by the housekeeper (expiry, a purge).\nReceipts are kept after the content is gone, until their own `expires_at`. Backups, copies a client\ndownloaded, noncurrent versions in a versioned bucket, and blocks on the storage device are beyond\nthem.",
         "operationId": "get_deletion_receipt_v1_deletion_receipts__receipt_id__get",
         "security": [
           {
@@ -6917,12 +7109,14 @@
           "cause": {
             "type": "string",
             "title": "Cause",
-            "description": "`api`: `DELETE /v1/files/{id}`; `delete_source`: an edit; `retention`: a job's `retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` (its outputs). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`api`: `DELETE /v1/files/{id}` or `DELETE /v1/transcripts/{id}`; `delete_source`: an edit; `retention`: a job's `retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` (its outputs); `expiry`: the housekeeper, at the expiry (`expires_at`) of files, transcripts or job records; `purge`: the tenant's purge by the operator. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "api",
               "delete_source",
               "retention",
-              "job_delete"
+              "job_delete",
+              "expiry",
+              "purge"
             ]
           },
           "file_ids": {
@@ -6988,6 +7182,52 @@
             ],
             "title": "Completed At",
             "description": "When the blob removal ended; null while it runs."
+          },
+          "transcript_ids": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "title": "Transcript Ids",
+            "description": "The transcripts deleted (their rows stay as tombstones)."
+          },
+          "job_ids": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "title": "Job Ids",
+            "description": "The job records deleted by expiry."
+          },
+          "counts": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Counts",
+            "description": "A purge: the rows deleted, by kind. Null for every other cause."
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At",
+            "description": "When the receipt itself is deleted (the deployment's `RETENTION_RECEIPT_DAYS` after `deleted_at`); null: kept until deleted. Added in 0.2.0."
           }
         },
         "type": "object",
@@ -7003,7 +7243,7 @@
           "completed_at"
         ],
         "title": "DeletionReceipt",
-        "description": "What a deletion removed. Added in 0.2.0."
+        "description": "What a deletion removed. Added in 0.2.0. Every deletion writes one: the audit record\nof what went, why, and who asked."
       },
       "DeliveryStatus": {
         "type": "string",
@@ -7309,6 +7549,7 @@
               "webhook_endpoint_disabled",
               "webhook_delivery_pending",
               "transcript_expired",
+              "transcript_deleted",
               "too_large",
               "unsupported_media_type",
               "invalid_params",
@@ -7620,7 +7861,7 @@
               }
             ],
             "title": "Expires At",
-            "description": "When the content is deleted by retention; null: kept until deleted. This release sets no expiry."
+            "description": "When the content is deleted by retention (the housekeeper deletes it within its sweep interval after this). An upload's expiry moves on while jobs use it: it is kept the tenant's `source_hours` after its last job ended, unless the upload gave `ttl_seconds` (then fixed). A conversion's or an edit's output: `request.expiry.output_days` of its job. Recognition audio has none: it goes with the file it was made from. Null: kept until deleted. Set since 0.2.0."
           },
           "deleted_at": {
             "anyOf": [
@@ -7841,6 +8082,49 @@
         "title": "JobEventList",
         "description": "A page of a job's events, oldest first."
       },
+      "JobExpiry": {
+        "properties": {
+          "transcript_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Transcript Days",
+            "description": "The transcript, from when it is stored."
+          },
+          "output_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Days",
+            "description": "A conversion's or an edit's output files, from when they are made."
+          },
+          "job_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Days",
+            "description": "This job's record, from when the job ends."
+          }
+        },
+        "type": "object",
+        "title": "JobExpiry",
+        "description": "How long what the job makes is kept, fixed when it was submitted (the tenant's periods,\nor the request's `retention.transcript_days`). Null: kept until deleted. Added in 0.2.0."
+      },
       "JobList": {
         "properties": {
           "data": {
@@ -7989,6 +8273,17 @@
               }
             ],
             "description": "Edits. Added in 0.2.0."
+          },
+          "expiry": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobExpiry"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Retention of what the job makes; absent on jobs submitted before 0.2.0."
           }
         },
         "type": "object",
@@ -8134,6 +8429,19 @@
               }
             ],
             "title": "Finished At"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At",
+            "description": "When the job's record is deleted (`request.expiry.job_days` after `finished_at`; then 404). Null while the job is open, and when it is kept until deleted. A record whose transcript is still kept stays until the transcript goes. Added in 0.2.0."
           },
           "result": {
             "anyOf": [
@@ -10935,10 +11243,11 @@
           "kind": {
             "type": "string",
             "title": "Kind",
-            "description": "`inference`: it has a model pool (and by default claims `media` jobs too); `media`: ffmpeg only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`inference`: it has a model pool (and by default claims `media` jobs too); `media`: ffmpeg only; `housekeeper` (added in 0.2.0): webhook delivery and the retention sweeps, no pools. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "inference",
-              "media"
+              "media",
+              "housekeeper"
             ]
           },
           "pools": {
@@ -11481,6 +11790,20 @@
             "default": null,
             "description": "A JSON object as text (multipart has no JSON parts); the same limits as `metadata` on the file resource. Errors name the field inside it: `location: form`, `field: metadata.<key>`.",
             "title": "Metadata"
+          },
+          "ttl_seconds": {
+            "anyOf": [
+              {
+                "minimum": 60,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Delete the file this many seconds after the upload, whether jobs used it or not (a file a queued or running job reads waits for it). Without it, the file is kept the tenant's source period (`RETENTION_SOURCE_HOURS` by default) after its last job ended. At most the deployment's cap (`RETENTION_SOURCE_MAX_HOURS`; above it: 422 `invalid_params`, `out_of_range`). Added in 0.2.0.",
+            "title": "Ttl Seconds"
           }
         },
         "required": [
@@ -11723,7 +12046,7 @@
           "retention": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Retention"
+                "$ref": "#/components/schemas/TranscriptionRetention"
               },
               {
                 "type": "null"
@@ -11859,7 +12182,7 @@
           "retention": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Retention"
+                "$ref": "#/components/schemas/TranscriptionRetention"
               },
               {
                 "type": "null"
@@ -11907,6 +12230,33 @@
           "file_id"
         ],
         "title": "TranscriptionRequest",
+        "type": "object"
+      },
+      "TranscriptionRetention": {
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/SourceRetention",
+            "default": "keep",
+            "description": "`keep` (default): this job does not delete the file; the file's own expiry applies. `delete_on_success`: delete the input file's content as soon as this job succeeded (its row stays as `deleted`)."
+          },
+          "transcript_days": {
+            "anyOf": [
+              {
+                "maximum": 36500,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Days the transcript is kept after it is stored; then it is deleted (410 `transcript_expired`). Default: the tenant's period (the deployment's `RETENTION_TRANSCRIPT_DAYS` unless the tenant has its own). At most the deployment's cap (`RETENTION_TRANSCRIPT_MAX_DAYS`; above it: 422 `invalid_params`, `out_of_range`). Added in 0.2.0.",
+            "title": "Transcript Days"
+          }
+        },
+        "title": "TranscriptionRetention",
         "type": "object"
       }
     },

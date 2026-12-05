@@ -34,6 +34,7 @@ from sqlalchemy import Connection
 from specivo_speech.blob.base import BlobStore, TenantBlobs
 from specivo_speech.core import edits, timemap
 from specivo_speech.core.errors import FileInUse, InvalidJobRequest, MediaRefused, SourceMissing
+from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.edit import Edited, edit
 from specivo_speech.media.policy import MediaPolicy
@@ -155,7 +156,7 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> deletions.Deletio
             raise SourceMissing("the job's input file was deleted while it was edited")
         if source.media is None:
             files.set_media(conn, tenant, source.id, edited.source.to_json())
-        _create_output(conn, tenant, source, edited, stored)
+        _create_output(conn, job, source, edited, stored)
         deletion = _plan_deletion(conn, tenant, job) if done.options.delete_source else None
         if deletion is not None and deletion.receipt_id is not None:
             receipt = _receipt(deletion, deletions.get(conn, tenant, deletion.receipt_id))
@@ -197,12 +198,10 @@ def _remove_deleted(blobs: TenantBlobs, deletion: deletions.Deletion | None) -> 
         log.warning("Could not complete deletion receipt %s", deletion.receipt_id, exc_info=True)
 
 
-def _create_output(
-    conn: Connection, tenant: TenantContext, source: FileRow, edited: Edited, blob: StoredOutput
-) -> None:
+def _create_output(conn: Connection, job: JobRow, source: FileRow, edited: Edited, blob: StoredOutput) -> None:
     files.create_derived(
         conn,
-        tenant,
+        TenantContext(job.tenant_id),
         files.NewDerivedFile(
             id=blob.file_id,
             derived_from_id=source.id,
@@ -211,7 +210,7 @@ def _create_output(
             size=blob.blob.size,
             sha256=blob.blob.sha256,
             media=edited.output.info.to_json(),
-            expires_at=source.expires_at,
+            keep_secs=stored_secs(job.request, "output_days"),
         ),
     )
 

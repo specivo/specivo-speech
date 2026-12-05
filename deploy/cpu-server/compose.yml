@@ -1,5 +1,6 @@
-# CPU server profile: API, realtime worker, batch daemon (inference pool) and media
-# worker (media pool: ffmpeg on uploaded files) from the `cpu` image, on a shared host
+# CPU server profile: API, realtime worker, batch daemon (inference pool), media
+# worker (media pool: ffmpeg on uploaded files) and housekeeper (webhooks, retention)
+# from the `cpu` image, on a shared host
 # next to other services. An example; deployment is reworked later.
 #
 # - No published ports: clients join the network `speech_net` and call
@@ -15,7 +16,7 @@
 #   CPU weight, so the host's other services keep priority.
 # - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
 # - Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
-#   daemon and the media worker (BLOB_STORE=local). For S3-compatible object storage
+#   daemon, the media worker and the housekeeper (BLOB_STORE=local). For S3-compatible object storage
 #   instead, set in .env (see .env.example) and drop the `blobs` mounts:
 #     BLOB_STORE=s3
 #     S3_BUCKET=speech-blobs
@@ -135,8 +136,11 @@ services:
     volumes:
       - blobs:/data/blobs
       - ${MODELS_HOST_DIR:-./models}:/models:ro
-    # default: the way out for webhook deliveries (WEBHOOK_DELIVERY_ENABLED, on by default).
-    networks: [db_net, default]
+    # No way out: webhooks are delivered by speech-housekeeper (since 0.2.0). The internal
+    # database network of the workers (see speech-media), not db_net, which carries other
+    # services of the host and may route out. With BLOB_STORE=s3, attach the endpoint to
+    # it as for speech-media.
+    networks: [media_db_net]
     depends_on:
       speech-api: {condition: service_healthy}
 
@@ -156,6 +160,28 @@ services:
       - ${MODELS_HOST_DIR:-./models}:/models
     networks: [default]   # the internet; no database needed
 
+  speech-housekeeper:
+    <<: *common
+    # Webhook delivery, the retention and blob sweeps, tenant purges (added in 0.2.0).
+    # No model is loaded. The only service that reaches out (to webhook receivers):
+    # `default` is its way out. Run one; a second one is safe (the sweeps take turns,
+    # deliveries are leased). SIGTERM: attempts in flight finish (WEBHOOK_TIMEOUT_SECS),
+    # the sweeps stop between items.
+    command: ["specivo-speech", "housekeeper"]
+    stop_grace_period: 30s
+    cpus: 0.5
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpu_shares: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
+    volumes:
+      - blobs:/data/blobs   # BLOB_STORE=local: it deletes expired content
+    networks: [db_net, default]
+    depends_on:
+      speech-api: {condition: service_healthy}   # schema migrated
+
   speech-media:
     <<: *common
     # The media pool: probes uploads and prepares the audio the daemon transcribes. No
@@ -171,8 +197,6 @@ services:
     stop_grace_period: 50s
     environment:
       WORKER_POOLS: media
-      # No way out of its network: webhooks are delivered by the inference daemon.
-      WEBHOOK_DELIVERY_ENABLED: "false"
       SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
     cpus: 1

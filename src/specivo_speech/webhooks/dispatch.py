@@ -7,16 +7,18 @@ Every ``WEBHOOK_POLL_SECS`` (and as soon as an attempt finishes):
    one delivery is added per enabled endpoint subscribed to its type, with the body
    rendered once, and the event is marked dispatched in the same transaction.
 2. **Claim.** Due deliveries of enabled endpoints are claimed with a lease, at most
-   ``WEBHOOK_CONCURRENCY`` in flight in this daemon and
-   ``WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT`` per endpoint over every daemon.
+   ``WEBHOOK_CONCURRENCY`` in flight in this housekeeper and
+   ``WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT`` per endpoint over every housekeeper.
 3. **Attempt.** In a thread pool: sign, POST through ``egress.post`` (checked address,
    no redirects, ``WEBHOOK_TIMEOUT_SECS``), then record the outcome: a 2xx is
    ``succeeded``; anything else waits the next delay of ``WEBHOOK_RETRY_SCHEDULE``, and
    after the last one the delivery is ``failed``. An endpoint with nothing but failures
    for ``WEBHOOK_DISABLE_AFTER_DAYS`` is turned off (``failing``).
 
-Hourly, deliveries older than ``WEBHOOK_DELIVERIES_KEEP_DAYS`` are deleted. Several
-daemons running this loop at once is safe: the fan-out and the claim lock their rows, and
+Deliveries and outbox events older than ``WEBHOOK_DELIVERIES_KEEP_DAYS`` are deleted by
+the housekeeper's retention sweep (``prune``). Only the housekeeper runs this loop (since
+0.2.0; the daemons never make outbound calls). Several housekeepers running it at once is
+safe: the fan-out and the claim lock their rows, and
 every outcome is written only by the holder of the delivery's lease.
 
 Logs carry ids, attempt numbers, status and error codes; never a URL, body or secret.
@@ -48,7 +50,6 @@ log = logging.getLogger("daemon.webhooks")
 
 # The lease of an attempt: its timeout plus room to record the outcome.
 _LEASE_MARGIN_SECS = 30.0
-_PRUNE_EVERY_SECS = 3600.0
 _FAN_OUT_BATCH = 100
 
 
@@ -90,7 +91,7 @@ class DeliveryConfig:
 
     @property
     def per_tenant(self) -> int:
-        """Attempts one tenant may have running in this daemon: half its slots (at least
+        """Attempts one tenant may have running in this housekeeper: half its slots (at least
         one), so one tenant's slow receivers never hold them all."""
         return max(1, self.concurrency // 2)
 
@@ -236,6 +237,8 @@ def deliver_due(config: DeliveryConfig, batch: int = 50) -> list[Outcome]:
 
 
 def prune(keep_secs: float, batch: int = 1000, max_batches: int = 20) -> int:
+    """Delete deliveries and outbox events older than ``keep_secs`` (the housekeeper's
+    retention sweep), in bounded batches."""
     older_than = datetime.now(UTC) - timedelta(seconds=keep_secs)
     removed = 0
     for _ in range(max_batches):
@@ -262,7 +265,6 @@ class Dispatcher:
         self._pool = ThreadPoolExecutor(max_workers=config.concurrency, thread_name_prefix="webhook")
         self._in_flight: dict[Future[Outcome | None], uuid.UUID] = {}  # attempt -> its tenant
         self._thread = threading.Thread(target=self._run, name="webhooks", daemon=True)
-        self._next_prune = 0.0
         self.passes = 0
 
     def start(self) -> Dispatcher:
@@ -284,9 +286,6 @@ class Dispatcher:
         if free > 0:
             for claimed in claim(self.config, free, Counter(self._in_flight.values())):
                 self._in_flight[self._pool.submit(_deliver_logged, claimed, self.config)] = claimed.tenant_id
-        if time.monotonic() >= self._next_prune:
-            prune(self.config.keep_secs)
-            self._next_prune = time.monotonic() + _PRUNE_EVERY_SECS
         self.passes += 1
 
     def _run(self) -> None:

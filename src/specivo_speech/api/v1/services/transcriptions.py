@@ -39,6 +39,7 @@ from specivo_speech.api.v1.schemas.transcriptions import (
     TranscriptionRequest,
 )
 from specivo_speech.api.v1.services import capabilities, forms
+from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.api.v1.services.creates import (
     JOB,
@@ -120,6 +121,7 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
     inference worker runs) that refuses it. ``own``: the caller's tenant (its default
     language and quotas); ``snap``: what the running workers have installed."""
     _check_priority(options, own)
+    retention_service.check_transcript_days(settings, options.retention.transcript_days if options.retention else None)
     if snap.workers == 0:
         raise retry_later(503, ErrorCode.NOT_READY, "No inference worker is running; retry later.")
     mode = options.diarization if isinstance(options.diarization, DiarizationMode) else options.diarization.mode
@@ -175,6 +177,10 @@ class _Submit:
     def __call__(self, conn: Connection, tenant: TenantContext, file: FileRow) -> JobRow:
         """``file``: the input's row as the caller read it (locked, or just created)."""
         _own, job_plan = _plan_now(conn, tenant, self.options, self.settings)
+        retention = self.options.retention
+        expiry = retention_service.job_expiry(
+            retention_service.periods(conn, tenant, self.settings), retention.transcript_days if retention else None
+        )
         file_id = file.id
         # The media pool prepares the recognition audio first, unless it exists (a copy
         # made for an earlier job, or the file is recognition audio itself).
@@ -184,9 +190,10 @@ class _Submit:
             tenant,
             jobs.NewJob(
                 id=new_id(),
-                request=job_plan.request,
+                request={**job_plan.request, "expiry": expiry.request},
                 plan=job_plan.plan,
                 input_file_id=file_id,
+                retain_secs=expiry.retain_secs,
                 key_id=self.key_id,
                 pool=pools.INFERENCE if prepared else pools.MEDIA,
                 priority=self.options.priority,
@@ -284,7 +291,8 @@ class _Multipart:
 def _upload_and_submit(
     conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, submit: _Submit
 ) -> JobRow:
-    file = files.create(conn, tenant, new_file(stored, fields))
+    own = retention_service.periods(conn, tenant, submit.settings)
+    file = files.create(conn, tenant, new_file(stored, fields, retention_service.source_expiry(own, None)))
     return submit(conn, tenant, file)
 
 

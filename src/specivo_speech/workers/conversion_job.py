@@ -32,6 +32,7 @@ from typing import Any
 from specivo_speech.blob.base import BlobStore, TenantBlobs
 from specivo_speech.core import conversions, timemap
 from specivo_speech.core.errors import InvalidJobRequest, MediaRefused, SourceMissing
+from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.convert import Converted, convert
 from specivo_speech.media.policy import MediaPolicy
@@ -129,7 +130,7 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> None:
                     size=blob.blob.size,
                     sha256=blob.blob.sha256,
                     media=out.info.to_json(),
-                    expires_at=source.expires_at,
+                    keep_secs=stored_secs(job.request, "output_days"),
                 ),
             )
         usage.add(

@@ -73,7 +73,8 @@ live inference worker has.
 ## CPU server
 
 `deploy/cpu-server/compose.yml` runs `speech-api`, `speech-realtime`, `speech-daemon`
-(inference) and `speech-media` (media) from the `cpu` image, next to the host's other services:
+(inference), `speech-media` (media) and `speech-housekeeper` (webhooks and retention, added in
+0.2.0) from the `cpu` image, next to the host's other services:
 
 - **Networks.** It uses three external networks you create once: `db_net` (reaches your
   PostgreSQL), `speech_net` (where clients call `http://speech-api:8000` and
@@ -85,7 +86,10 @@ live inference worker has.
     docker network connect speech_media_db <postgres or pooler container>
     ```
 
-  Set `POSTGRES_HOST` to a name the database has on that network.
+  Set `POSTGRES_HOST` to a name the database has on that network. Since 0.2.0 the inference
+  daemon shares that internal network with the media worker (no way out), and only
+  `speech-housekeeper` is on the project's `default` network, its way out to webhook
+  receivers.
 - **Resources.** Hard memory limits (swap equal to memory), a raised out-of-memory score, and a
   low CPU weight for the batch daemon, so realtime requests and the host's other services keep
   priority. Adjust the `cpus` and `mem_limit` values to your server.
@@ -97,8 +101,8 @@ live inference worker has.
 
 ## GPU machine
 
-`deploy/gpu-vm/compose.yml` runs PostgreSQL, the API, a CUDA inference daemon and a media worker
-on one machine. It needs the NVIDIA container toolkit.
+`deploy/gpu-vm/compose.yml` runs PostgreSQL, the API, a CUDA inference daemon, a media worker
+and the housekeeper on one machine. It needs the NVIDIA container toolkit.
 
 - The API publishes `HTTP_PORT` (8000 by default). Put TLS in front of it.
 - Install models with `--device cuda` so converted models get the GPU quantization.
@@ -112,7 +116,7 @@ on one machine. It needs the NVIDIA container toolkit.
 `make dev-up` starts `deploy/local/compose.yml` as the compose project `specivo-speech-dev`:
 PostgreSQL on `127.0.0.1:5454`, the API on `127.0.0.1:8037`, and with
 `PROFILES="--profile realtime --profile daemon"` the realtime worker on `127.0.0.1:8038`, an
-inference daemon and a media worker. `make dev-key` makes a development key. See
+inference daemon, a media worker and the housekeeper. `make dev-key` makes a development key. See
 [Getting started](../getting-started.md).
 
 ## Upgrading

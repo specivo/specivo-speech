@@ -31,7 +31,7 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
 
 
 def test_every_documented_command_exists() -> None:
-    assert set(cli.COMMANDS) == {"api", "daemon", "realtime", "migrate", "tenants", "keys", "models"}
+    assert set(cli.COMMANDS) == {"api", "daemon", "housekeeper", "realtime", "migrate", "tenants", "keys", "models"}
     assert all(f"  {name}" in cli.USAGE for name in cli.COMMANDS)
 
 

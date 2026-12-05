@@ -19,6 +19,8 @@ so processes that do not migrate need no DDL rights: a multi-tenant deployment r
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from pathlib import Path
 
 from alembic import command
@@ -125,3 +127,25 @@ def move_to(revision: str, engine: Engine | None = None) -> None:
         downgrade(engine, revision)
     else:
         run_migrations(engine, revision)
+
+
+def wait_for_schema(migrate_on_start: bool, stop: threading.Event, max_wait_secs: float = 60) -> bool:
+    """At a daemon's start: wait until PostgreSQL answers (backing off up to 10 s), then
+    ``prepare_schema``. False when ``stop`` was set meanwhile (a signal during the start);
+    ``RuntimeError`` when the database is not ready within ``max_wait_secs``."""
+    from sqlalchemy.exc import OperationalError
+
+    deadline = time.monotonic() + max_wait_secs
+    delay = 1.0
+    while not stop.is_set():
+        try:
+            prepare_schema(migrate_on_start)
+            return True
+        except OperationalError as exc:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"PostgreSQL not ready after {max_wait_secs:.0f}s: {exc}") from exc
+            log.info("Waiting for PostgreSQL (%.0fs left)", remaining)
+            stop.wait(min(delay, remaining))
+            delay = min(delay * 2, 10.0)
+    return False

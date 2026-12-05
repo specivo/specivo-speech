@@ -22,7 +22,7 @@ from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldError, invali
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.edits import EditRequest
-from specivo_speech.api.v1.services import forms
+from specivo_speech.api.v1.services import forms, retention
 from specivo_speech.api.v1.services.conversions import check_priority, field_error
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
@@ -110,13 +110,15 @@ class _Submit:
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
         _check_source(file, self.options)
         _check_against_media(file, self.options)
+        expiry = retention.job_expiry(retention.periods(conn, tenant, self.idem.settings))
         job = jobs.create(
             conn,
             tenant,
             jobs.NewJob(
                 id=new_id(),
                 type=TYPE,
-                request={"edit": self.options.to_json()},
+                request={"edit": self.options.to_json(), "expiry": expiry.request},
+                retain_secs=expiry.retain_secs,
                 input_file_id=file.id,
                 key_id=self.key_id,
                 pool=pools.MEDIA,

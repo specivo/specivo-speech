@@ -7,10 +7,10 @@ needs them (``WARM_MODELS`` at start) and stay loaded within the memory budget
 (``engines.pool``); nothing is downloaded. A daemon whose pools are only ``media``
 (``WORKER_POOLS=media``) is a media worker: it never loads a model, and its row says
 ``kind = media``. Besides the worker loop the
-daemon runs the housekeeping loop that returns jobs with an expired lease to the queue
-and, in threads of their own, the blob sweep and the webhook loop (``webhooks.dispatch``;
-off with ``WEBHOOK_DELIVERY_ENABLED=false``). There is no separate housekeeper process
-yet. Each daemon has its own scratch directory, ``<SCRATCH_DIR>/<worker id>/``.
+daemon runs the lease recovery loop that returns jobs with an expired lease to the queue
+(``queue.recovery``). It makes no outbound calls: webhook delivery, the blob sweep and
+the retention sweeps run in the housekeeper process (``specivo_speech.housekeeper``,
+since 0.2.0). Each daemon has its own scratch directory, ``<SCRATCH_DIR>/<worker id>/``.
 
 SIGTERM and SIGINT stop claiming and hand the current job back (see ``workers.daemon``);
 a second one hands it back without waiting for the grace period. A signal during the
@@ -33,7 +33,6 @@ import signal
 import socket
 import sys
 import threading
-import time
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -90,24 +89,10 @@ def _shutdown_on_signals() -> Generator[None]:
 def wait_for_schema(settings: DaemonSettings, max_wait_secs: float = 60) -> None:
     """Wait until PostgreSQL answers, then migrate or check the schema. A stop signal
     ends the wait (``StartAborted``)."""
-    from sqlalchemy.exc import OperationalError
+    from specivo_speech.store.migrate import wait_for_schema as wait
 
-    from specivo_speech.store.migrate import prepare_schema
-
-    deadline = time.monotonic() + max_wait_secs
-    delay = 1.0
-    while True:
-        _check_stop()
-        try:
-            prepare_schema(settings.migrate_on_start)
-            return
-        except OperationalError as exc:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeError(f"PostgreSQL not ready after {max_wait_secs:.0f}s: {exc}") from exc
-            log.info("Waiting for PostgreSQL (%.0fs left)", remaining)
-            shutdown_flag.wait(min(delay, remaining))
-            delay = min(delay * 2, 10.0)
+    if not wait(settings.migrate_on_start, shutdown_flag, max_wait_secs):
+        raise StartAborted
 
 
 def main() -> None:
@@ -238,44 +223,6 @@ def _mark_stopped(worker_id: uuid.UUID) -> None:
         log.warning("Could not mark the worker stopped: %s", exc)
 
 
-# The first blob sweep waits this long after the start: a daemon in a restart loop does not sweep each time.
-_FIRST_BLOB_SWEEP_SECS = 60.0
-# How long shutdown waits for a blob sweep to end its current store call.
-_SWEEP_STOP_SECS = 15.0
-
-
-def _blob_sweep(settings: DaemonSettings, blobs: Any) -> Any:
-    """The blob sweep loop (not started), or None when ``BLOB_SWEEP_SECS`` is 0."""
-    from specivo_speech.blob.sweep import BlobSweeper, SweepLoop
-
-    if settings.blob_sweep_secs <= 0:
-        return None
-    sweeper = BlobSweeper(
-        blobs,
-        grace_secs=settings.blob_orphan_grace_secs,
-        batch=settings.blob_sweep_batch,
-        max_secs=settings.blob_sweep_max_secs,
-    )
-    return SweepLoop(
-        sweeper, settings.blob_sweep_secs, first_after_secs=min(_FIRST_BLOB_SWEEP_SECS, settings.blob_sweep_secs)
-    )
-
-
-def _webhooks(settings: DaemonSettings) -> Any:
-    """The webhook loop (``webhooks.dispatch``), unless WEBHOOK_DELIVERY_ENABLED=false or
-    the daemon has no SPEECH_SECRET_KEY (it could sign nothing: it leaves the deliveries to
-    daemons that can, instead of spending their attempts)."""
-    if not settings.webhook_delivery_enabled:
-        return None
-    from specivo_speech.webhooks.dispatch import DeliveryConfig, Dispatcher
-
-    config = DeliveryConfig.from_settings(settings)
-    if config.box is None:
-        log.warning("Webhook delivery is off in this daemon: SPEECH_SECRET_KEY is not set")
-        return None
-    return Dispatcher(config).start()
-
-
 def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID) -> str:
     """This daemon's scratch directory; the directories of workers that no longer run
     (stopped, unknown, or not seen for two leases; untouched for a lease) are removed first."""
@@ -297,7 +244,7 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
     from specivo_speech.blob.factory import open_store
     from specivo_speech.media import runner
     from specivo_speech.media.policy import MediaPolicy
-    from specivo_speech.queue.recovery import Housekeeper
+    from specivo_speech.queue.recovery import LeaseRecovery
     from specivo_speech.queue.wakeup import make_waiter
     from specivo_speech.store.engine import dispose_sync, sync_engine
     from specivo_speech.workers.daemon import Worker
@@ -314,19 +261,11 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
         hurry=hurry_flag,
         media_policy=MediaPolicy.from_settings(settings),
     )
-    housekeeper = Housekeeper(config).start()
-    webhooks = _webhooks(settings)
-    sweep = _blob_sweep(settings, blobs)
-    if sweep is not None:
-        sweep.start()
+    recovery = LeaseRecovery(config).start()
     try:
         worker.run(shutdown_flag)
     finally:
-        housekeeper.stop()
-        if webhooks is not None:
-            webhooks.stop()
-        if sweep is not None:
-            sweep.stop(_SWEEP_STOP_SECS)  # before the engine goes; a stuck one touches no database after
+        recovery.stop()
         worker.waiter.close()
         worker.finish_pending()
         if runner.kill_all():  # a tool of a job left running at shutdown
