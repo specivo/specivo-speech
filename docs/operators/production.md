@@ -62,7 +62,8 @@ docker build --target cpu -t specivo/specivo-speech:0.2.0-cpu .
 - **Behind PgBouncer in transaction mode**, set `QUEUE_LISTEN=false` on the daemons.
 - The services connect with a 10 s connect timeout and TCP keepalives. They set no statement
   timeout.
-- Back up the database and the blob store together: the rows point at the blobs.
+- Back up the database and the blob store together: the rows point at the blobs. With
+  [`SPEECH_DATA_DIR`](data-directory.md) the blobs are one folder on the host.
 
 ## Network and TLS
 
@@ -101,6 +102,9 @@ sandbox. Keep its container as locked down as the compose examples have it:
 - Run `specivo-speech doctor --process <name> --strict` in every container after a deployment
   or an upgrade ([The doctor command](doctor.md)); the audit log records operator and API
   changes ([The audit log](../security/audit-log.md)).
+
+The [Hardening checklist](hardening.md) maps every item of this section, and the container and
+network items, to the `doctor` check that verifies it.
 
 ## Operator-only directories
 

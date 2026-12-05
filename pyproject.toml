@@ -48,6 +48,14 @@ server = [
 ]
 
 # --------------------------------------------------------------------------
+# The media pool (ffmpeg jobs; no model): the edit jobs decode audio into arrays. The `api`
+# image target installs it next to `server`, so it also runs the media worker.
+# --------------------------------------------------------------------------
+media = [
+    "numpy==2.4.4",
+]
+
+# --------------------------------------------------------------------------
 # Batch daemon engines, CUDA. Torch is routed to the cu128 index when this extra is
 # active (see [tool.uv.sources]). Torch version is dictated by whisperx 3.8.5
 # (torch~=2.8.0). The `cuda` image target installs it.

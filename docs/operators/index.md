@@ -116,6 +116,9 @@ strings. When a client reports a problem, ask for the `request_id` of the answer
 
 - [Installation](installation.md)
 - [Deployment profiles](deployment-profiles.md)
+- [The data directory](data-directory.md)
+- [The GPU machine](gpu-machine.md)
+- [Hardening checklist](hardening.md)
 - [Settings](settings.md)
 - [Models](models.md)
 - [Blob storage](blob-storage.md)

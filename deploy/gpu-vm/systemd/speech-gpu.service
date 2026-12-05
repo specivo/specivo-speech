@@ -1,0 +1,42 @@
+# Example host unit: run the GPU daemon of compose.pool.yml (the remote pool; not the
+# standalone compose.yml, whose database and API must not stop with the daemon) and follow it.
+#
+# The daemon exits with code 0 when it has had no job for IDLE_EXIT_AFTER_SECS. This unit
+# then ends successfully, and speech-gpu-idle.service decides what the HOST does about it.
+# The service itself never powers anything off. A manual `systemctl stop` is not an idle
+# exit and triggers nothing.
+#
+# Install (as root, paths to your own):
+#   install -m 0644 speech-gpu.service speech-gpu-idle.service /etc/systemd/system/
+#   install -m 0755 run-gpu-daemon.sh /usr/local/sbin/
+#   systemctl daemon-reload && systemctl enable speech-gpu.service
+# Set IDLE_EXIT_AFTER_SECS in the .env next to the compose file (for example 900).
+[Unit]
+Description=Specivo Speech GPU daemon
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+# Starts the host's idle action only when this unit ends successfully (see run-gpu-daemon.sh).
+OnSuccess=speech-gpu-idle.service
+
+[Service]
+Type=simple
+# The directory of the compose file and its .env.
+WorkingDirectory=/opt/specivo-speech/deploy/gpu-vm
+Environment=COMPOSE_FILE=compose.pool.yml
+ExecStartPre=-/bin/rm -f /run/speech-gpu-idle
+ExecStart=/usr/local/sbin/run-gpu-daemon.sh
+# Hands the job back (the daemon's own grace period is 50 s in the compose file).
+ExecStop=/usr/bin/docker compose stop -t 60 daemon
+ExecStopPost=/usr/bin/docker compose rm -fsv daemon
+TimeoutStopSec=90
+# A crash (out of memory, a start error) must not leave a billed machine idle: start again,
+# a few times, then fail; point OnFailure= at a unit that alerts or stops the machine if you
+# want that instead.
+Restart=on-failure
+RestartSec=30
+StartLimitIntervalSec=900
+StartLimitBurst=3
+
+[Install]
+WantedBy=multi-user.target

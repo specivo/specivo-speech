@@ -265,6 +265,7 @@ def _serve(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID, 
         config=config,
         waiter=make_waiter(config, sync_engine()),
         idle_unload_secs=settings.model_idle_unload_secs,
+        idle_exit_secs=settings.idle_exit_after_secs,
         hurry=hurry_flag,
         media_policy=MediaPolicy.from_settings(settings),
     )

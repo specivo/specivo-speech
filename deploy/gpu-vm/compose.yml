@@ -1,5 +1,8 @@
-# GPU VM profile: PostgreSQL, the API, the CUDA batch daemon (inference pool), the
-# media worker (media pool) and the housekeeper on one rented GPU machine. Needs the NVIDIA container toolkit. An example; deployment is reworked later.
+# GPU VM profile, standalone: PostgreSQL, the API, the CUDA batch daemon (inference
+# pool), the media worker (media pool) and the housekeeper on one GPU machine. Needs the
+# NVIDIA container toolkit. To run only the GPU daemon and join an always-on deployment
+# instead, use compose.pool.yml next to this file. systemd/ holds example host units for
+# an on-demand machine (idle exit). Operator guide: docs/operators/gpu-machine.md.
 # Clients authenticate with scoped keys made by the key command, e.g.
 #   docker compose exec api specivo-speech keys create --tenant main --create-tenant --name uploader --scopes batch
 # PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
@@ -14,6 +17,17 @@
 #   S3_ADDRESSING_STYLE: path                  # virtual for AWS-style bucket host names
 #   S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
 #   S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+# Data directory (SPEECH_DATA_DIR): unset, the stored data lives in named Docker volumes
+# (blobs, postgres_data). Set it to an absolute host path (or one starting with ./, relative to this
+# file) and every service that shares data mounts a fixed layout under it instead:
+#   $SPEECH_DATA_DIR/blobs     uploads and transcripts (BLOB_STORE=local), /data/blobs
+#   $SPEECH_DATA_DIR/models    the models directory, /models (MODELS_HOST_DIR overrides it)
+#   $SPEECH_DATA_DIR/postgres  PostgreSQL's data (the postgres image sets its owner itself)
+# The folder must belong to the container user: create blobs and models in it (docker would
+# create them as root), then chown -R 10005:10005 on those two
+# (see docs/operators/data-directory.md, which also moves existing volumes into it and
+# overrides a single mount in compose.override.yml). The media worker's scratch stays a
+# named volume: it holds nothing worth keeping.
 # - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
 #   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
 #   (the default), never download, and load only installed models. Install them first
@@ -21,7 +35,7 @@
 #     docker compose run --rm models install MODEL_ID... [--device cpu|cuda]
 #     docker compose run --rm models list
 #     docker compose run --rm models verify
-#   The directory (${MODELS_HOST_DIR:-./models}, relative to this file) must belong to
+#   The directory (${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}, relative to this file) must belong to
 #   uid 10005, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR. Gated models
 #   (pyannote-community-1) need their terms accepted on the hub, `--accept-terms ID` and
 #   HF_TOKEN for that one command (`run --rm -e HF_TOKEN models install ...`). Models whose
@@ -46,6 +60,9 @@ x-db-env: &db-env
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
   MIGRATE_ON_START: "false"
+  # The probe port of every process (/metrics, /healthz, /readyz; no key): never published.
+  METRICS_PORT: "9400"
+  METRICS_HOST: 0.0.0.0
 
 x-owner-env: &owner-env
   <<: *db-env
@@ -65,7 +82,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-transcribe}
     volumes:
-      - postgres_data:/var/lib/postgresql
+      - ${SPEECH_DATA_DIR:-postgres_data}${SPEECH_DATA_DIR:+/postgres}:/var/lib/postgresql
     networks: [default, media_db, daemon_db]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transcribe}"]
@@ -99,7 +116,7 @@ services:
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
       ROUTING_RULES: ${ROUTING_RULES:-}
     volumes:
-      - blobs:/data/blobs
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     ports:
@@ -121,6 +138,9 @@ services:
     # default), plus WORKER_FINISH_GRACE_SECS (10 s) for a job storing its result; the
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
+    restart: "no"   # an idle exit must stay an exit
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     environment:
       <<: *db-env
       POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
@@ -129,9 +149,19 @@ services:
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
       MODELS_READ_ONLY: "true"
+      # Exit with code 0 after this many seconds without a job (0: never). The container
+      # does not restart (no restart policy); what the exit means for the machine is the
+      # host unit's decision (systemd/, see docs/operators/gpu-machine.md).
+      IDLE_EXIT_AFTER_SECS: ${IDLE_EXIT_AFTER_SECS:-0}
     volumes:
-      - blobs:/data/blobs
-      - ${MODELS_HOST_DIR:-./models}:/models:ro
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
+      - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     # An internal network with PostgreSQL only: the daemon makes no outbound calls
     # (webhooks go out from the housekeeper). With S3, add a network that reaches the
     # endpoint.
@@ -156,11 +186,13 @@ services:
       target: cuda
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     environment:
       DEVICE: ${DEVICE:-cuda}   # the quantization of a converted model follows it
       HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
     volumes:
-      - ${MODELS_HOST_DIR:-./models}:/models
+      - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models
 
   housekeeper:
     # Webhook delivery, the retention and blob sweeps, tenant purges (added in 0.2.0).
@@ -186,7 +218,13 @@ services:
     mem_limit: 512m
     memswap_limit: 512m
     volumes:
-      - blobs:/data/blobs   # BLOB_STORE=local: it deletes expired content
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs   # BLOB_STORE=local: it deletes expired content
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     depends_on:
       migrate: {condition: service_completed_successfully}
 
@@ -230,7 +268,13 @@ services:
       - media-scratch:/data/scratch
       # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
       # (read-write). With S3, drop this mount and add a network that reaches the endpoint.
-      - blobs:/data/blobs
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     # An internal network with PostgreSQL only: nothing else, no way out.
     networks: [media_db]
     depends_on:
