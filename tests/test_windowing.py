@@ -16,7 +16,7 @@ import wave
 import numpy as np
 import pytest
 
-from specivo_speech.core.settings import RealtimeSettings
+from specivo_speech.core.settings import ConfigurationError, RealtimeSettings
 from specivo_speech.pipeline import windowing
 from specivo_speech.realtime.service import (
     Recognition,
@@ -279,9 +279,9 @@ async def test_long_audio_gets_the_long_deadline_short_audio_keeps_its_own(db_se
 def test_limits_validated():
     assert RealtimeSettings().max_seconds == 45.0
     assert RealtimeSettings().window_secs == 22.0
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError):
         RealtimeSettings(RECOGNIZE_MAX_SECONDS=61)
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError):
         RealtimeSettings(RECOGNIZE_WINDOW_SECONDS=26)
-    with pytest.raises(ValueError):
+    with pytest.raises(ConfigurationError):
         RealtimeSettings(RECOGNIZE_WINDOW_SECONDS=5)

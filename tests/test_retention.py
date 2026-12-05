@@ -21,7 +21,7 @@ from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import retention
 from specivo_speech.core.ids import new_id
-from specivo_speech.core.settings import RetentionSettings
+from specivo_speech.core.settings import ConfigurationError, RetentionSettings
 from specivo_speech.housekeeper.retention import RetentionSweeper
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
@@ -190,7 +190,7 @@ class TestPolicy:
         ],
     )
     def test_a_default_beyond_its_cap_is_refused(self, values: dict[str, int]) -> None:
-        with pytest.raises(ValueError, match="RETENTION_"):
+        with pytest.raises(ConfigurationError, match="RETENTION_"):
             RetentionSettings(**values)  # ty: ignore[invalid-argument-type]
 
     def test_a_job_carries_its_periods(self) -> None:
