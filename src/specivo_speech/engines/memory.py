@@ -123,7 +123,9 @@ def own_cgroup_files(proc_cgroup: Path = PROC_CGROUP, root: Path = CGROUP_ROOT) 
             base = root / "memory"
         else:
             continue
-        parts = [p for p in path.split("/") if p and p != ".."]
+        parts = [p for p in path.split("/") if p]
+        if ".." in parts:  # outside this cgroup namespace: the path says nothing we can read
+            continue
         files.extend(base.joinpath(*parts[:depth], leaf) for depth in range(len(parts), 0, -1))
     return files
 

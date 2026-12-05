@@ -8,9 +8,12 @@ the stored data lives on the host.
 | unset (the default) | Named Docker volumes for blobs (and PostgreSQL's data, where the example runs its own PostgreSQL). The models directory is `./models` next to the compose file, as before |
 | set | A fixed folder layout under that path, bind-mounted into every service that shares the data |
 
+Remove `MODELS_HOST_DIR` from a `.env` copied from an older `.env.example` (it set `./models`):
+it wins over `SPEECH_DATA_DIR` for the models folder.
+
 Set it in the `.env` next to the compose file, or in the shell. Use an absolute path, or one that
-starts with `./` (relative to the compose file). A bare name such as `data` would be a named
-volume, not a folder.
+starts with `./` (relative to the compose file). A bare name such as `data` is read as a named
+volume, not a folder (compose then stops with an undefined volume).
 
 ## Layout
 

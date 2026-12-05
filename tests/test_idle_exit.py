@@ -113,3 +113,8 @@ def test_cgroup_v1_memory_controller(tmp_path: Path) -> None:
         tmp_path / "memory" / "system.slice" / "x.service" / "memory.limit_in_bytes",
         tmp_path / "memory" / "system.slice" / "memory.limit_in_bytes",
     ]
+
+
+def test_a_path_outside_the_cgroup_namespace_is_not_read(tmp_path: Path) -> None:
+    proc = _write(tmp_path / "proc_cgroup", "0::/../../other.slice\n")
+    assert memory.own_cgroup_files(proc, tmp_path) == []

@@ -23,7 +23,8 @@
 #   $SPEECH_DATA_DIR/blobs     uploads and transcripts (BLOB_STORE=local), /data/blobs
 #   $SPEECH_DATA_DIR/models    the models directory, /models (MODELS_HOST_DIR overrides it)
 #   $SPEECH_DATA_DIR/postgres  PostgreSQL's data (the postgres image sets its owner itself)
-# The folder must belong to the container user: mkdir -p, then chown -R 10005:10005 on it
+# The folder must belong to the container user: create blobs and models in it (docker would
+# create them as root), then chown -R 10005:10005 on those two
 # (see docs/operators/data-directory.md, which also moves existing volumes into it and
 # overrides a single mount in compose.override.yml). The media worker's scratch stays a
 # named volume: it holds nothing worth keeping.

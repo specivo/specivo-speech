@@ -1,6 +1,6 @@
 # Example host action after an idle exit of the GPU daemon: YOU decide what idle means for
 # this host. It runs only after speech-gpu.service ended on its own with exit code 0
-# (the marker file), never after a manual stop or a failure.
+# (the marker file), never after a stop, a redeploy or a failure.
 #
 # The default below powers the machine off, which on most cloud providers stops the
 # billing of a stopped instance (check yours: some bill until the instance is deleted).

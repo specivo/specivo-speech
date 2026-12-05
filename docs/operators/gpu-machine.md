@@ -85,10 +85,13 @@ machine is decided by a unit on the host. `deploy/gpu-vm/systemd/` holds an exam
 | File | What it does |
 |---|---|
 | `speech-gpu.service` | Starts the daemon through `run-gpu-daemon.sh` and follows it. Ends successfully when the daemon exits by itself with code 0; a manual `systemctl stop`, or a failure, is not an idle exit |
-| `run-gpu-daemon.sh` | `docker compose up -d daemon`, waits for the container, and marks an idle exit with `/run/speech-gpu-idle` |
+| `run-gpu-daemon.sh` | `docker compose up -d daemon`, waits for the container, and marks an idle exit (code 0 and the daemon's `IDLE_EXIT_AFTER_SECS` log line, so a stop or a redeploy is not taken for one) with `/run/speech-gpu-idle` |
 | `speech-gpu-idle.service` | Runs after an idle exit only, and powers the machine off. Replace its `ExecStart` for your provider (stop the instance through its CLI, scale a group to zero, or only log) |
 
-Install them as the comments in `speech-gpu.service` say, then `systemctl enable speech-gpu.service`.
+The units are for `compose.pool.yml`; with the standalone file the whole stack would stop with the
+daemon. A crash restarts the unit up to three times in 15 minutes (`Restart=on-failure`), then it
+fails: add an `OnFailure=` unit that alerts or stops the machine if an idle billed machine is a
+risk for you. Install them as the comments in `speech-gpu.service` say, then `systemctl enable speech-gpu.service`.
 Check what happens with `IDLE_EXIT_AFTER_SECS=60` and the `poweroff` line commented out for a
 log line, before you rely on it.
 

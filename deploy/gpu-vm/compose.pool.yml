@@ -12,7 +12,8 @@
 # - PostgreSQL reachable from this machine over a private link (VPN, private network or a
 #   tunnel), as POSTGRES_HOST / POSTGRES_PORT / POSTGRES_DB below. Never the public
 #   internet without TLS: libpq reads PGSSLMODE and PGSSLROOTCERT from the environment
-#   (set PGSSLMODE=verify-full and mount the CA file), so TLS needs no code setting.
+#   (verify-full against the system's certificate authorities by default below), so TLS
+#   needs no setting of the service itself.
 # - The role `speech_worker` (DB_ROLE_PREFIX) with its password in SPEECH_DB_PASSWORD_WORKER,
 #   made by `specivo-speech roles grant --create` on the always-on side. This file never
 #   holds the schema owner's password or any other role's.
@@ -35,8 +36,10 @@ x-daemon-env: &daemon-env
   POSTGRES_HOST: ${POSTGRES_HOST:?set POSTGRES_HOST to the database of the always-on deployment}
   POSTGRES_PORT: ${POSTGRES_PORT:-5432}
   MIGRATE_ON_START: "false"
-  # The probe port (/metrics, /healthz, /readyz; no key): reach it over the private link
-  # from your Prometheus, never publish it to the internet.
+  # The probe port (/metrics, /healthz, /readyz; no key) is not published: only containers
+  # on this Docker network reach it (the health check). To scrape it from another host,
+  # add `ports: ["<private-link-address>:9400:9400"]` bound to the private interface only,
+  # never to 0.0.0.0.
   METRICS_PORT: "9400"
   METRICS_HOST: 0.0.0.0
 
@@ -71,9 +74,11 @@ services:
       # Exit with code 0 after this many seconds without a job (0: never); what the exit
       # means for the machine is the host unit's decision (systemd/).
       IDLE_EXIT_AFTER_SECS: ${IDLE_EXIT_AFTER_SECS:-0}
-      # TLS to the database (libpq): e.g. PGSSLMODE=verify-full with PGSSLROOTCERT.
-      PGSSLMODE: ${PGSSLMODE:-prefer}
-      PGSSLROOTCERT: ${PGSSLROOTCERT:-}
+      # TLS to the database (libpq): verified against the system's certificate authorities
+      # by default. For a private authority mount its file and set PGSSLROOTCERT to its
+      # path; for a link that is private and already encrypted, PGSSLMODE=disable.
+      PGSSLMODE: ${PGSSLMODE:-verify-full}
+      PGSSLROOTCERT: ${PGSSLROOTCERT:-system}
     volumes:
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
     healthcheck:
