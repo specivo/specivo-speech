@@ -139,7 +139,9 @@ A succeeded job's `result`:
   (when `start_ms` > 0), a `keep` for the clip, and a `cut` after it (when the source is longer).
   `source_duration_ms` is null when the source's duration is not known: the duration a video's
   header states, or an estimate (raw AAC, MP3 without an index), is not measured by a clip. The
-  last span then ends where the output ends. The same format describes edits when they come.
+  last span then ends where the output ends. The same format describes
+  [edits](edits.md#the-time-map); its JSON Schema is `schemas/speech-time-map-1.json`. Since
+  0.2.0 the map also names `output_file_id` (null when a `split` made several outputs).
 
 The input's own `media` is filled in by the first conversion or transcription that reads it
 (not by a clip of a file whose duration was not exact). Usage records count the audio of every
@@ -179,9 +181,12 @@ those presets with `unsupported_input`, which then says nothing about the file.
   `409 job_active`; an output that another queued or running job reads answers
   `409 file_in_use`.
 - **`DELETE /v1/files/{output}`** deletes one output and keeps the job.
-- **Deleting the input** (`DELETE /v1/files/{input}`, or `retention.source:
-  delete_on_success`) does not delete a finished conversion's outputs: they belong to their job.
-  Delete the job, or the outputs, when you no longer need them.
+- **Deleting the input** (`DELETE /v1/files/{input}`) deletes its conversions too: they hold the
+  same audio, so a deleted recording leaves no copy behind (added in 0.2.0). An
+  [edit's](edits.md) output holds other audio and stays. `retention.source: delete_on_success`
+  deletes the input and its recognition audio, never a conversion.
+- Every deletion writes a receipt, named in the `Deletion-Receipt` header of the `204`
+  ([Deletion receipts](edits.md#deletion-receipts)).
 
 ## What's next
 

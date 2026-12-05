@@ -139,6 +139,34 @@ Conversions (added in 0.2.0):
   transcription too.
 - No schema change.
 
+Edits and deletion (added in 0.2.0):
+
+- **A new migration, `0003_deletion_receipts`**, adds the table `deletion_receipts`. It runs with
+  `specivo-speech migrate` (or at the API's start). It changes no existing table, but clears
+  `filename`, `client_ref`, `metadata` and `sha256` of files deleted before the upgrade, as
+  every deletion does from now on. `specivo-speech migrate --to 0002_webhooks` removes the table
+  again (and the receipts with it); the cleared values stay cleared.
+- **A new route, `POST /v1/edits`**, queues edit jobs (type `edit`) in the `media` pool, and
+  `GET /v1/deletion-receipts/{id}` reads receipts. Upgrade the media daemons together with the
+  API, as for conversions: a 0.1.x media worker hands an edit job on as a transcription and it
+  then fails (`invalid_request`). No new setting.
+- **`MEDIA_MAX_OUTPUT_BYTES` also caps an edit's decoded audio** (raw PCM in the scratch
+  directory: about 4.2 GB for 6 hours of stereo to `playback`, 8.3 GB to `archive` at 48 kHz).
+  Give the media worker's scratch volume that much room, or keep the default and long archive
+  edits fail with `media_limit_exceeded` ([Settings](operators/settings.md#media)).
+- **Deleting a file now deletes what holds its audio:** `DELETE /v1/files/{id}` also deletes the
+  file's conversions (`role: converted`), and theirs, as a recognition copy always was. A
+  client that keeps a conversion and deletes its source loses the conversion now: ask for
+  `retention.source: delete_on_success` on the conversion instead, which deletes the source and
+  its recognition audio and never a conversion.
+- **Deleted files become tombstones without `filename`, `client_ref`, `metadata` and `sha256`.**
+- **Every deletion writes a receipt**, and the `204` of `DELETE /v1/files/{id}` and
+  `DELETE /v1/jobs/{id}` carries a `Deletion-Receipt` header. The API answers a file delete after
+  the content was removed.
+- **Usage records** of kind `edit` are written per succeeded job.
+- **The time map** of a conversion gains `output_file_id`; its JSON Schema is checked in as
+  `schemas/speech-time-map-1.json`.
+
 ## Upgrading to 0.1.0
 
 0.1.0 is the first release. There is nothing to upgrade from: install it fresh.

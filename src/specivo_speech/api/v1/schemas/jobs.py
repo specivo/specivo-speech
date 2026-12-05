@@ -1,4 +1,4 @@
-"""Jobs: one resource for every kind of work (transcriptions, conversions; edits later)."""
+"""Jobs: one resource for every kind of work (transcriptions, conversions, edits)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from specivo_speech.api.v1.schemas.common import (
     open_string,
 )
 from specivo_speech.api.v1.schemas.conversions import ConversionSettings
+from specivo_speech.api.v1.schemas.edits import DeletionReceipt, EditRange, EditSettings, EditVerification
 from specivo_speech.api.v1.schemas.transcriptions import (
     RETENTION_SOURCE_TEXT,
     DiarizationMode,
@@ -55,6 +56,9 @@ JOB_ERROR_CODES = (
     "stream_not_found",
     "clip_out_of_range",
     "too_many_channels",
+    "range_out_of_bounds",
+    "range_too_short",
+    "beep_too_high",
     "handover_limit",
     "invalid_request",
     "model_not_installed",
@@ -86,10 +90,11 @@ EVENT_KINDS = (
     "stage_finished",
     "stage_restored",
     "converting",
+    "editing",
 )
 # Values of a job's `stage`: the media pool's `preparing`, then the adapter stages.
 PIPELINE_STAGES = ("vad", "language_id", "recognition", "alignment", "diarization", "punctuation")
-STAGES = ("preparing", "converting", *PIPELINE_STAGES)
+STAGES = ("preparing", "converting", "editing", *PIPELINE_STAGES)
 STAGE_STATUSES = ("pending", "running", "ok", "skipped", "failed")
 STAGE_REASONS = ("in_recognition", "not_requested", "not_needed", "unavailable", "failed")
 WARNING_CODES = (
@@ -103,6 +108,8 @@ WARNING_CODES = (
     "language_uncertain",
     "mixed_language_suspected",
     "languages_merged",
+    "range_clamped",
+    "source_in_use",
 )
 
 
@@ -146,15 +153,15 @@ class TranscriptionSettings(ResponseModel):
 
 
 class JobRequest(ResponseModel):
-    """The job's request, one member per job type (the member of the job's `type` is set).
-    Edits add `edit` beside them."""
+    """The job's request, one member per job type (the member of the job's `type` is set)."""
 
     transcription: TranscriptionSettings | None = None
     conversion: ConversionSettings | None = Field(default=None, description="Conversions. Added in 0.2.0.")
+    edit: EditSettings | None = Field(default=None, description="Edits. Added in 0.2.0.")
 
 
 class JobOutput(ResponseModel):
-    """One output file of a conversion and what it holds. Added in 0.2.0."""
+    """One output file of a conversion or an edit and what it holds. Added in 0.2.0."""
 
     file_id: uuid.UUID
     channel: int | None = Field(
@@ -169,7 +176,12 @@ class JobOutput(ResponseModel):
 
 
 class TimeMapSpan(ResponseModel):
-    kind: str = open_string(("keep", "cut"), "`keep`: the span is in the output; `cut`: it is not.")
+    kind: str = open_string(
+        ("keep", "cut", "silence", "beep"),
+        "`keep`: the source's audio is in the output; `silence` (edits): digital silence of the same length; "
+        "`beep` (edits): a tone of the same length; `cut`: not in the output (`out_start_ms` = `out_end_ms`). "
+        "Treat an unknown kind like `keep` when its output length equals its source length, else like `cut`.",
+    )
     src_start_ms: int
     src_end_ms: int
     out_start_ms: int
@@ -177,17 +189,21 @@ class TimeMapSpan(ResponseModel):
 
 
 class TimeMap(ResponseModel):
-    """Where a moment of the source is in the output (`format: speech-time-map`, version 1).
-    Spans follow the source in order without gaps: a time `t` in a `keep` span maps to
-    `out_start_ms + (t - src_start_ms)`, in a `cut` span to `out_start_ms`. Added in 0.2.0."""
+    """Where a moment of the source is in the output (`format: speech-time-map`, version 1; JSON
+    Schema `schemas/speech-time-map-1.json`). Spans follow the source in order without gaps: a time
+    `t` in a `keep`, `silence` or `beep` span maps to `out_start_ms + (t - src_start_ms)`, in a `cut`
+    span to `out_start_ms`. Added in 0.2.0."""
 
     format: str = open_string(("speech-time-map",), "The time map's format.")
     version: int
     job_id: uuid.UUID
     source_file_id: uuid.UUID | None
+    output_file_id: uuid.UUID | None = Field(
+        default=None, description="The output the map is for, when the job wrote one output."
+    )
     source_duration_ms: int | None = Field(description="Null when the source's duration is not known.")
     output_duration_ms: int
-    identity: bool = Field(description="True when no time moved: the output holds the whole source.")
+    identity: bool = Field(description="True when no time moved: every source time maps to itself.")
     spans: list[TimeMapSpan]
 
 
@@ -196,14 +212,27 @@ class JobResult(ResponseModel):
     output_file_ids: list[uuid.UUID] | None = Field(
         default=None,
         description="Conversions: the output files (`role: converted`), one, or one per channel in channel order "
-        "with `channels: split`. Added in 0.2.0.",
+        "with `channels: split`. Edits: the one output (`role: edited`). Added in 0.2.0.",
     )
     outputs: list[JobOutput] | None = Field(
         default=None,
-        description="Conversions: each output's format, in the order of `output_file_ids`. Added in 0.2.0.",
+        description="Conversions and edits: each output's format, in the order of `output_file_ids`. Added in 0.2.0.",
     )
     time_map: TimeMap | None = Field(
-        default=None, description="Conversions: the source's timeline on the outputs'. Added in 0.2.0."
+        default=None, description="Conversions and edits: the source's timeline on the outputs'. Added in 0.2.0."
+    )
+    applied: list[EditRange] | None = Field(
+        default=None,
+        description="Edits: the ranges as they ran, sorted, after merging, clamping and padding. Added in 0.2.0.",
+    )
+    verification: EditVerification | None = Field(
+        default=None, description="Edits: what the check of the output measured. Added in 0.2.0."
+    )
+    source_deleted: bool | None = Field(
+        default=None, description="Edits: the input was deleted (`delete_source`). Added in 0.2.0."
+    )
+    deletion_receipt: DeletionReceipt | None = Field(
+        default=None, description="Edits with `delete_source`: what was deleted. Added in 0.2.0."
     )
 
 
@@ -257,13 +286,13 @@ class JobStage(ResponseModel):
 
 class JobResource(ResponseModel):
     id: uuid.UUID
-    type: str = open_string(JobType, "`transcription`, `conversion` (added in 0.2.0); later `edit`.")
+    type: str = open_string(JobType, "`transcription`, `conversion` or `edit` (both added in 0.2.0).")
     status: JobStatus
     stage: str | None = open_string(
         STAGES,
         "The stage running now: a transcription's `preparing` in the media pool, then a pipeline stage; a "
-        "conversion's `converting` (added in 0.2.0). Null while the job is queued, between two stages, and "
-        "after it ended (see `stages` for what ran).",
+        "conversion's `converting`, an edit's `editing` (both added in 0.2.0). Null while the job is queued, "
+        "between two stages, and after it ended (see `stages` for what ran).",
     )
     progress: float | None = Field(
         default=None, ge=0, le=1, description="Overall progress of the transcription stages, 0 to 1; null before."

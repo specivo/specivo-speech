@@ -32,10 +32,11 @@ from specivo_speech.api.v1.services.creates import (
     upload_body_limit,
 )
 from specivo_speech.blob.base import BlobStore, TenantBlobs
+from specivo_speech.core.errors import FileInUse
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
-from specivo_speech.store.repos import files, jobs
+from specivo_speech.store.repos import deletions, files
 from specivo_speech.store.repos.idempotency import Created
 from specivo_speech.store.rows import FileRow
 
@@ -218,31 +219,43 @@ async def _stream(blobs: TenantBlobs, key: str) -> AsyncIterator[bytes]:
 # -- delete ------------------------------------------------------------------------
 
 
-def _delete(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> list[str]:
-    """Mark the file and its copies of the same audio (the recognition audio) deleted;
-    the blob keys to remove."""
-    # FOR UPDATE: waits for a job being created from the file (it holds FOR SHARE), so the
-    # job check below sees that job.
-    row = files.get(conn, tenant, file_id, lock="update")
-    if row is None:
+def _delete(
+    conn: Connection, tenant: TenantContext, file_id: uuid.UUID, key_id: uuid.UUID | None = None
+) -> deletions.Deletion:
+    """Mark the file, and what holds the same audio (its recognition audio and
+    conversions), deleted with a receipt; 404 when unknown, 409 ``file_in_use``."""
+    if files.get(conn, tenant, file_id) is None:
         raise not_found("file")
-    if row.status == FileStatus.DELETED:
-        return []
-    files.derived_copies(conn, tenant, file_id, lock="update")  # a job being created from a copy
-    if jobs.reads_file(conn, tenant, file_id):
-        raise ApiError(409, ErrorCode.FILE_IN_USE, "A queued or running job reads this file; cancel it first.")
-    files.mark_deleted(conn, tenant, file_id)
-    copies = files.delete_copies(conn, tenant, file_id)
-    return [key for key in (row.blob_key, *copies) if key]
+    try:
+        return deletions.delete_files(conn, tenant, [file_id], deletions.Asked("api", key_id=key_id))
+    except FileInUse:
+        raise ApiError(
+            409, ErrorCode.FILE_IN_USE, "A queued or running job reads this file; cancel it first."
+        ) from None
 
 
-async def delete(tenant: TenantContext, file_id: uuid.UUID, store: BlobStore) -> None:
-    async with abegin(tenant) as conn:
-        keys = await conn.run_sync(_delete, tenant, file_id)
+async def remove_blobs(tenant: TenantContext, store: BlobStore, deletion: deletions.Deletion) -> None:
+    """Remove a deletion's blobs, then record on its receipt how many went. A blob left
+    behind belongs to no live file: the blob sweep removes it later."""
     blobs = store.for_tenant(tenant)
-    for key in keys:
+    removed = 0
+    for key in deletion.keys:
         try:
             await blob_io(blobs.delete, key)
+            removed += 1
         except Exception as exc:
-            # The row says deleted already; a blob left behind is an orphan for the sweep.
-            log.warning("Could not remove the content of file %s: %s", file_id, str(exc).strip()[:200])
+            log.warning("Could not remove the content of a deleted file: %s", str(exc).strip()[:200])
+    if deletion.receipt_id is not None:
+        async with abegin(tenant) as conn:
+            await conn.run_sync(deletions.complete, tenant, deletion.receipt_id, removed)
+
+
+async def delete(
+    tenant: TenantContext, file_id: uuid.UUID, store: BlobStore, key_id: uuid.UUID | None = None
+) -> uuid.UUID | None:
+    """Delete the file and what goes with it; the receipt's id (None: it was deleted
+    already)."""
+    async with abegin(tenant) as conn:
+        deletion = await conn.run_sync(_delete, tenant, file_id, key_id)
+    await remove_blobs(tenant, store, deletion)
+    return deletion.receipt_id

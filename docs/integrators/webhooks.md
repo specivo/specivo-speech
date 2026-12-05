@@ -126,7 +126,8 @@ The body:
 - `data.job` is the job exactly as `GET /v1/jobs/{id}` renders it, at the moment the event was
   handed to the delivery queue (a second or two after the job ended): `status`, `error` of a
   failed job, `result.transcript_id` of a succeeded transcription (`result.output_file_ids` and
-  `result.time_map` of a succeeded [conversion](conversions.md), added in 0.2.0), your
+  `result.time_map` of a succeeded [conversion](conversions.md) or [edit](edits.md), with an
+  edit's `result.source_deleted` and `result.deletion_receipt`, added in 0.2.0), your
   `client_ref` and `metadata`.
 - A job deleted before its event was queued is sent as `{"id": ..., "status": ...}` only.
 - A `ping` carries `"data": {"endpoint_id": "..."}`.

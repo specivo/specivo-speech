@@ -223,9 +223,14 @@ class TestDelete:
 
         monkeypatch.setattr(LocalBlobStore, "_delete", broken)
         caplog.set_level("WARNING")
-        assert (await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())).status_code == 204
+        deleted = await client.delete(f"/v1/files/{file['id']}", headers=auth_headers())
+        assert deleted.status_code == 204
         assert (await client.get(f"/v1/files/{file['id']}", headers=auth_headers())).json()["status"] == "deleted"
         assert any("Could not remove the content" in r.getMessage() for r in caplog.records)
+        receipt = await client.get(
+            f"/v1/deletion-receipts/{deleted.headers['deletion-receipt']}", headers=auth_headers()
+        )
+        assert (receipt.json()["blobs"], receipt.json()["blobs_removed"]) == (1, 0)
 
 
 def _in_thread(fn, *args):

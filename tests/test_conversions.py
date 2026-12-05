@@ -390,17 +390,31 @@ async def test_delete_on_success_releases_the_source(client: AsyncClient, test_s
     assert (await _file(client, job["result"]["output_file_ids"][0]))["status"] == "ready"
 
 
-async def test_deleting_the_source_keeps_a_finished_conversion(
-    client: AsyncClient, test_settings, tmp_path: Path
+async def test_deleting_the_source_deletes_its_conversions_with_a_receipt(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
 ) -> None:
-    """Outputs belong to their job, not to their source."""
+    """A conversion holds the source's audio: deleting the source deletes it too, and the
+    receipt lists both (the source first)."""
     store = helpers.store_of(test_settings)
     source = await upload(client, media_samples.tone(tmp_path / "t.wav").read_bytes(), part_name="t.wav")
     resp = await _convert(client, source["id"], preset="archive")
     assert _worker(store).round(threading.Event())
     (output_id,) = (await _job(client, resp.json()["id"]))["result"]["output_file_ids"]
-    assert (await client.delete(f"/v1/files/{source['id']}", headers=auth_headers())).status_code == 204
-    assert (await _file(client, output_id))["status"] == "ready"
+    deleted = await client.delete(f"/v1/files/{source['id']}", headers=auth_headers())
+    assert deleted.status_code == 204
+    receipt = await client.get(f"/v1/deletion-receipts/{deleted.headers['deletion-receipt']}", headers=auth_headers())
+    assert receipt.status_code == 200, receipt.text
+    body = receipt.json()
+    assert (body["cause"], body["file_ids"], body["blobs"], body["blobs_removed"]) == (
+        "api",
+        [source["id"], output_id],
+        2,
+        2,
+    )
+    assert body["completed_at"] and body["key_id"]
+    gone = await _file(client, output_id)
+    assert gone["status"] == "deleted" and gone["filename"] is None
+    assert _file_keys(store, north) == []
 
 
 async def test_a_cancelled_queued_conversion_writes_nothing(client: AsyncClient, test_settings, north: Tenant) -> None:

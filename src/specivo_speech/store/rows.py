@@ -92,6 +92,20 @@ class FileRow:
 
 
 @dataclass(frozen=True, slots=True)
+class DeletionReceiptRow:
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    cause: str
+    key_id: uuid.UUID | None
+    job_id: uuid.UUID | None
+    file_ids: list[str]
+    blobs: int
+    blobs_removed: int
+    created_at: datetime
+    completed_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
 class JobRow:
     id: uuid.UUID
     tenant_id: uuid.UUID

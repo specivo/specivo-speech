@@ -84,9 +84,17 @@ def _result(row: JobRow) -> JobResult | None:
     if row.status != "succeeded" or not row.result:
         return None
     result = row.result
-    if row.type != "conversion":
+    keys = _RESULT_KEYS.get(row.type)
+    if keys is None:
         return JobResult(transcript_id=result.get("transcript_id"))
-    return JobResult.model_validate({k: result.get(k) for k in ("output_file_ids", "outputs", "time_map")})
+    return JobResult.model_validate({k: result.get(k) for k in keys})
+
+
+_MEDIA_RESULT = ("output_file_ids", "outputs", "time_map")
+_RESULT_KEYS = {
+    "conversion": _MEDIA_RESULT,
+    "edit": (*_MEDIA_RESULT, "applied", "verification", "source_deleted", "deletion_receipt"),
+}
 
 
 def _error(error: dict[str, Any] | None) -> JobError:

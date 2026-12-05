@@ -129,7 +129,7 @@ share `MEDIA_MAX_OUTPUT_BYTES` and twice one output's time.
 | `MEDIA_TOOL_MEMORY_MB` | `1024` | Address space of one tool run (Linux). `0` leaves only the container's limit |
 | `MEDIA_THREADS` | `2` | ffmpeg threads per conversion |
 | `MEDIA_MIN_BITRATE_KBPS` | `16` | Lowest bit rate of a real recording. A conversion never gets more time than the file's size could hold at this rate |
-| `MEDIA_MAX_OUTPUT_BYTES` | `4294967296` (4 GiB) | Added in 0.2.0. All outputs of one conversion job together; more fails the job with `media_limit_exceeded`. A 6-hour stereo archive copy needs about 3 GB; raise it for long multi-channel archives |
+| `MEDIA_MAX_OUTPUT_BYTES` | `4294967296` (4 GiB) | Added in 0.2.0. All outputs of one conversion job together; more fails the job with `media_limit_exceeded`. A 6-hour stereo archive copy needs about 3 GB; raise it for long multi-channel archives. For an [edit job](../integrators/edits.md), the raw PCM the edit works on: 16-bit at the output's rate and channels (32-bit for `archive`), sized from the time budget. A 6-hour stereo edit to `playback` needs about 4.2 GB, to `archive` at 48 kHz about 8.3 GB; the scratch disk needs that much free too |
 
 ## Models and engines
 

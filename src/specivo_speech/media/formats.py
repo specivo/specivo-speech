@@ -132,3 +132,7 @@ def looks_like_playlist(head: bytes) -> bool:
     """The file begins like a playlist or a manifest (refused before any tool runs)."""
     text = head.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
     return any(text.startswith(start.lower()) for start in _PLAYLIST_STARTS)
+
+
+# The encode of an edit: the raw PCM the worker wrote itself (no container is parsed).
+PCM_INPUT = InputGuard(protocols=("file",), demuxers=("s16le", "s32le"), decoders=("pcm_s16le", "pcm_s32le"))

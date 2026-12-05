@@ -69,6 +69,7 @@ exception is written only to the server log.
 | `media_limit_exceeded` | Probing or converting hit a time or memory limit | Maybe, on a less busy deployment |
 | `media_check_failed`, `media_failed` | The media step failed | Per `retryable` |
 | `stream_not_found`, `clip_out_of_range`, `too_many_channels` | A [conversion](conversions.md) asked for a stream, clip or split the file does not have (added in 0.2.0) | No |
+| `range_out_of_bounds`, `range_too_short`, `beep_too_high` | An [edit's](edits.md) range starts after the end of the recording, is too short to verify in the output's codec, or its beep is above the output's band (added in 0.2.0) | No |
 | `handover_limit` | The job moved between worker pools too often | Report it |
 | `model_not_installed` | A worker lacks a model the plan needs | After the operator installs it |
 | `no_speech` | No speech was found | No |
@@ -87,7 +88,8 @@ preferred stage that could not run or failed, or what detection was unsure of. C
 aligner), `alignment_unavailable`, `alignment_failed`, `diarization_unavailable`,
 `diarization_failed`, `punctuation_failed`, and added in 0.2.0 `language_id_failed`,
 `language_uncertain`, `mixed_language_suspected` and `languages_merged` (with `languages`). See
-[Languages](languages.md).
+[Languages](languages.md). An [edit](edits.md) may carry `range_clamped` (with `segments`) and
+`source_in_use` (added in 0.2.0).
 
 ## What's next
 

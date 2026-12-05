@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Specivo Speech API",
-    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`). A conversion job (`POST /v1/conversions`, added in\n0.2.0) turns a file into checked audio for playback, recognition or the archive. A short\nphrase is recognised synchronously by `POST /v1/recognize`, which the realtime worker serves.\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401), its networks (403 `address_not_allowed`), its limits (403 `forbidden`: this release\n  refuses a key that carries rate limits), the scope (403 `insufficient_scope`).\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention.\n",
+    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`). A conversion job (`POST /v1/conversions`, added in\n0.2.0) turns a file into checked audio for playback, recognition or the archive. An edit job\n(`POST /v1/edits`, added in 0.2.0) silences, beeps or cuts time ranges and proves the result,\nwith a time map (`schemas/speech-time-map-1.json`). A short\nphrase is recognised synchronously by `POST /v1/recognize`, which the realtime worker serves.\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401), its networks (403 `address_not_allowed`), its limits (403 `forbidden`: this release\n  refuses a key that carries rate limits), the scope (403 `insufficient_scope`).\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention.\n",
     "version": "0.1.0",
     "x-api-major": 1
   },
@@ -815,7 +815,7 @@
           "files"
         ],
         "summary": "Delete a file",
-        "description": "Delete the content now; the row stays as `deleted`. 409 `file_in_use` while a queued or\nrunning job reads it. Deleting a deleted file answers 204 again.",
+        "description": "Delete the content now, with every file that holds the same audio: its recognition audio and its\nconversions (`role: converted`), and theirs (added in 0.2.0). An edit's output holds other audio and\nstays. The rows stay as `deleted` tombstones without `filename`, `client_ref`, `metadata` and `sha256`.\n409 `file_in_use` while a queued or running job reads any of them. The answer comes after the\ncontent is removed; `Deletion-Receipt` names the receipt (added in 0.2.0). Deleting a deleted file\nanswers 204 again, without a receipt.",
         "operationId": "delete_file_v1_files__file_id__delete",
         "security": [
           {
@@ -844,8 +844,15 @@
         ],
         "responses": {
           "204": {
-            "description": "Successful Response",
+            "description": "Deleted.",
             "headers": {
+              "Deletion-Receipt": {
+                "description": "The id of the deletion's receipt (`GET /v1/deletion-receipts/{id}`); absent when nothing was live to delete. Added in 0.2.0.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
               }
@@ -1734,6 +1741,264 @@
         }
       }
     },
+    "/v1/edits": {
+      "post": {
+        "tags": [
+          "edits"
+        ],
+        "summary": "Create an edit job",
+        "description": "Remove parts of an uploaded file (`file_id`) by time range: `silence` (default), `beep` or `cut`,\nwith `pad_ms` and `fade_ms`, into one audio output (`output`: `same` or a conversion preset). A media\nworker decodes the stream once, edits the samples, encodes, and checks the output before the job\nsucceeds: every silenced range measures silent (no sample above -80 dBFS, less a guard at each edge\nfor lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.\n`result.output_file_ids` names the output (`role: edited`), `result.time_map` maps the source's\ntimeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input\nis deleted when the job succeeds (`result.deletion_receipt`). `DELETE /v1/jobs/{id}` deletes the\noutput, never the input. Answers 202 with the job and its `Location`.",
+        "operationId": "create_edit_v1_edits_post",
+        "security": [
+          {
+            "bearerAuth": [
+              "batch"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200,
+                  "pattern": "^[\\x21-\\x7e]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Makes a retry of this create safe for 24 hours. Same key, same operation and the same request: the first response's status with the resource as it is now (header `Idempotency-Replayed: true`; a file deleted since shows `deleted`, a deleted job answers 404). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`, before the body is read. Only a 2xx is remembered: after an error the key is free again. Printable ASCII, 1 to 200 characters; keys are per tenant and operation.",
+              "title": "Idempotency-Key"
+            },
+            "description": "Makes a retry of this create safe for 24 hours. Same key, same operation and the same request: the first response's status with the resource as it is now (header `Idempotency-Replayed: true`; a file deleted since shows `deleted`, a deleted job answers 404). Same key with a different request: 409 `idempotency_key_reused`. While the first request is still running: 409 `idempotency_key_in_progress` with `Retry-After`, before the body is read. Only a 2xx is remembered: after an error the key is free again. Printable ASCII, 1 to 200 characters; keys are per tenant and operation."
+          },
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The job, `type: edit`, `status: queued`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobResource"
+                }
+              }
+            },
+            "headers": {
+              "Location": {
+                "description": "The job: `/v1/jobs/{id}`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Idempotency-Replayed": {
+                "$ref": "#/components/headers/IdempotencyReplayed"
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request (`bad_request`): unparsable JSON or multipart, a bad cursor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "409": {
+            "description": "A conflict with the state of a resource or of an idempotency key. Codes: `file_deleted`, `file_failed`, `file_not_ready`, `idempotency_key_in_progress`, `idempotency_key_reused`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "415": {
+            "description": "Content type not accepted by this route (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`, `invalid_ranges`, `priority_not_allowed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          }
+        },
+        "x-required-scope": "batch",
+        "x-idempotent-create": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditRequest"
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/jobs": {
       "get": {
         "tags": [
@@ -2179,7 +2444,7 @@
           "jobs"
         ],
         "summary": "Delete a job",
-        "description": "Delete the job, its events, its transcript and its output files (a conversion's\n`result.output_file_ids`: marked `deleted`, their content removed). The input file is a resource of\nits own and stays. A queued or running job: 409 `job_active` (cancel it first). An output that a\nqueued or running job reads: 409 `file_in_use` (added in 0.2.0).",
+        "description": "Delete the job, its events, its transcript and its output files (a conversion's or an edit's\n`result.output_file_ids`: marked `deleted`, their content removed, with their recognition audio). The\ninput file is a resource of its own and stays. A queued or running job: 409 `job_active` (cancel it\nfirst). An output that a queued or running job reads: 409 `file_in_use` (added in 0.2.0). When outputs\nwere deleted, `Deletion-Receipt` names the receipt (added in 0.2.0).",
         "operationId": "delete_job_v1_jobs__job_id__delete",
         "security": [
           {
@@ -2208,8 +2473,15 @@
         ],
         "responses": {
           "204": {
-            "description": "Successful Response",
+            "description": "Deleted.",
             "headers": {
+              "Deletion-Receipt": {
+                "description": "The id of the deletion's receipt (`GET /v1/deletion-receipts/{id}`); absent when nothing was live to delete. Added in 0.2.0.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
               "X-Request-Id": {
                 "$ref": "#/components/headers/XRequestId"
               }
@@ -4150,6 +4422,21 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed request (`bad_request`): unparsable JSON or multipart, a bad cursor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
           "401": {
             "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
             "content": {
@@ -4494,6 +4781,21 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/WebhookEndpoint"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request (`bad_request`): unparsable JSON or multipart, a bad cursor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             },
@@ -5714,6 +6016,170 @@
         "x-required-scope": "webhooks"
       }
     },
+    "/v1/deletion-receipts/{receipt_id}": {
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Get a deletion receipt",
+        "description": "A deletion of files: which were marked deleted (the one asked for first, then those that held the\nsame audio), why, who asked, how many stored contents were removed, and when. Receipts are kept\nafter the files are gone. Backups, copies a client downloaded, and blocks on the storage device are\nbeyond them.",
+        "operationId": "get_deletion_receipt_v1_deletion_receipts__receipt_id__get",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "receipt_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Receipt Id"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletionReceipt"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), the client address is outside the key's networks (`address_not_allowed`), or the key cannot be used here (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          }
+        },
+        "x-required-scope": "read"
+      }
+    },
     "/v1/recognize": {
       "post": {
         "tags": [
@@ -6441,6 +6907,104 @@
         "title": "DatabaseHealth",
         "description": "The database. The status is read from it, so today a database that does not answer makes the operation\nfail with 503 `not_ready` and a 200 always says `ok`. Should a later release answer without it, it says\n`unavailable` and `pools` and `workers` are empty lists."
       },
+      "DeletionReceipt": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "cause": {
+            "type": "string",
+            "title": "Cause",
+            "description": "`api`: `DELETE /v1/files/{id}`; `delete_source`: an edit; `retention`: a job's `retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` (its outputs). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "api",
+              "delete_source",
+              "retention",
+              "job_delete"
+            ]
+          },
+          "file_ids": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "title": "File Ids",
+            "description": "The files marked deleted: the one asked for first, then those that held the same audio."
+          },
+          "key_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Id",
+            "description": "The key that asked, when a request did."
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id",
+            "description": "The job that deleted them, or whose outputs they were."
+          },
+          "blobs": {
+            "type": "integer",
+            "title": "Blobs",
+            "description": "Stored contents to remove."
+          },
+          "blobs_removed": {
+            "type": "integer",
+            "title": "Blobs Removed",
+            "description": "Removed when the receipt was completed; fewer than `blobs`: the rest is removed by the blob sweep within `BLOB_ORPHAN_GRACE_SECS` (no live file refers to it)."
+          },
+          "deleted_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Deleted At",
+            "description": "When the files were marked deleted."
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At",
+            "description": "When the blob removal ended; null while it runs."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "cause",
+          "file_ids",
+          "key_id",
+          "job_id",
+          "blobs",
+          "blobs_removed",
+          "deleted_at",
+          "completed_at"
+        ],
+        "title": "DeletionReceipt",
+        "description": "What a deletion removed. Added in 0.2.0."
+      },
       "DeliveryStatus": {
         "type": "string",
         "enum": [
@@ -6493,6 +7057,206 @@
           "mode"
         ],
         "title": "DiarizationSettings"
+      },
+      "EditBeep": {
+        "properties": {
+          "frequency_hz": {
+            "type": "integer",
+            "title": "Frequency Hz"
+          },
+          "level_db": {
+            "type": "integer",
+            "title": "Level Db"
+          }
+        },
+        "type": "object",
+        "required": [
+          "frequency_hz",
+          "level_db"
+        ],
+        "title": "EditBeep"
+      },
+      "EditOutputSettings": {
+        "properties": {
+          "preset": {
+            "type": "string",
+            "title": "Preset",
+            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or `mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "same",
+              "playback",
+              "playback-aac",
+              "recognition",
+              "archive"
+            ]
+          },
+          "container": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Container",
+            "description": "`playback`: the container asked for. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "webm",
+              "ogg"
+            ]
+          },
+          "channels": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Channels",
+            "description": "The channels asked for; null: the default. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "mono",
+              "keep",
+              "split"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "preset"
+        ],
+        "title": "EditOutputSettings"
+      },
+      "EditRange": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "description": "`silence` (default): the range becomes digital silence, the length is kept. `beep`: the range becomes a tone, the length is kept. `cut`: the range is removed; everything after it moves earlier. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "silence",
+              "beep",
+              "cut"
+            ]
+          },
+          "start_ms": {
+            "type": "integer",
+            "title": "Start Ms"
+          },
+          "end_ms": {
+            "type": "integer",
+            "title": "End Ms"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action",
+          "start_ms",
+          "end_ms"
+        ],
+        "title": "EditRange"
+      },
+      "EditSettings": {
+        "properties": {
+          "operations": {
+            "items": {
+              "$ref": "#/components/schemas/EditRange"
+            },
+            "type": "array",
+            "title": "Operations",
+            "description": "The ranges as given (see `result.applied` for what ran)."
+          },
+          "pad_ms": {
+            "type": "integer",
+            "title": "Pad Ms"
+          },
+          "fade_ms": {
+            "type": "integer",
+            "title": "Fade Ms"
+          },
+          "beep": {
+            "$ref": "#/components/schemas/EditBeep"
+          },
+          "output": {
+            "$ref": "#/components/schemas/EditOutputSettings"
+          },
+          "stream": {
+            "type": "integer",
+            "title": "Stream"
+          },
+          "delete_source": {
+            "type": "boolean",
+            "title": "Delete Source"
+          }
+        },
+        "type": "object",
+        "required": [
+          "operations",
+          "pad_ms",
+          "fade_ms",
+          "beep",
+          "output",
+          "stream",
+          "delete_source"
+        ],
+        "title": "EditSettings",
+        "description": "An edit as submitted: every default filled in. Added in 0.2.0."
+      },
+      "EditVerification": {
+        "properties": {
+          "silence_max_dbfs": {
+            "type": "number",
+            "title": "Silence Max Dbfs",
+            "description": "The threshold: no sample of a silenced window peaks above it."
+          },
+          "silence_peak_dbfs": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Silence Peak Dbfs",
+            "description": "The highest peak found in any silenced window; null for digital silence or no such range."
+          },
+          "beep_min_tone_share": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Beep Min Tone Share",
+            "description": "The smallest share of a beep window's energy at the tone's frequency; null without beeps."
+          },
+          "expected_duration_ms": {
+            "type": "integer",
+            "title": "Expected Duration Ms",
+            "description": "The source's decoded length less the cuts."
+          },
+          "decoded_duration_ms": {
+            "type": "integer",
+            "title": "Decoded Duration Ms",
+            "description": "The output's decoded length."
+          }
+        },
+        "type": "object",
+        "required": [
+          "silence_max_dbfs",
+          "silence_peak_dbfs",
+          "beep_min_tone_share",
+          "expected_duration_ms",
+          "decoded_duration_ms"
+        ],
+        "title": "EditVerification",
+        "description": "What the check of the output measured. Added in 0.2.0."
       },
       "ErrorBody": {
         "properties": {
@@ -6556,6 +7320,7 @@
               "diarization_unavailable",
               "format_unavailable",
               "priority_not_allowed",
+              "invalid_ranges",
               "rate_limited",
               "quota_exceeded",
               "queue_full",
@@ -6735,12 +7500,12 @@
           },
           "status": {
             "$ref": "#/components/schemas/FileStatus",
-            "description": "`ready` after an upload. `deleted`: the content is gone (deleted by the client, by `retention.source = delete_on_success` of a job, or by expiry); the row stays while jobs refer to it."
+            "description": "`ready` after an upload. `deleted`: the content is gone (deleted by the client, with a file it was made from, by `retention.source = delete_on_success` of a job, by an edit's `delete_source`, or by expiry); the row stays while jobs refer to it, without `filename`, `client_ref`, `metadata` and `sha256` (cleared in 0.2.0)."
           },
           "role": {
             "type": "string",
             "title": "Role",
-            "description": "`source` (an upload); `recognition`: the audio the recognisers get, made from a source by the media worker (FLAC, 16 kHz, mono; deleted with its source); `converted`: an output of a conversion job (added in 0.2.0; deleted with its job, not with its source); later `edited`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`source` (an upload); `recognition`: the audio the recognisers get, made from a source by the media worker (FLAC, 16 kHz, mono; deleted with its source); `converted`: an output of a conversion job (added in 0.2.0; deleted with its job, and with its source since it holds the same audio); `edited`: the output of an edit job (added in 0.2.0; deleted with its job, never with its source). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "source",
               "recognition",
@@ -6929,6 +7694,9 @@
               "stream_not_found",
               "clip_out_of_range",
               "too_many_channels",
+              "range_out_of_bounds",
+              "range_too_short",
+              "beep_too_high",
               "handover_limit",
               "invalid_request",
               "model_not_installed",
@@ -6959,6 +7727,7 @@
             "x-known-values": [
               "preparing",
               "converting",
+              "editing",
               "vad",
               "language_id",
               "recognition",
@@ -7016,7 +7785,8 @@
               "stage_retry",
               "stage_finished",
               "stage_restored",
-              "converting"
+              "converting",
+              "editing"
             ]
           },
           "data": {
@@ -7184,7 +7954,7 @@
           "duration_ms"
         ],
         "title": "JobOutput",
-        "description": "One output file of a conversion and what it holds. Added in 0.2.0."
+        "description": "One output file of a conversion or an edit and what it holds. Added in 0.2.0."
       },
       "JobRequest": {
         "properties": {
@@ -7208,11 +7978,22 @@
               }
             ],
             "description": "Conversions. Added in 0.2.0."
+          },
+          "edit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EditSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Edits. Added in 0.2.0."
           }
         },
         "type": "object",
         "title": "JobRequest",
-        "description": "The job's request, one member per job type (the member of the job's `type` is set).\nEdits add `edit` beside them."
+        "description": "The job's request, one member per job type (the member of the job's `type` is set)."
       },
       "JobResource": {
         "properties": {
@@ -7224,7 +8005,7 @@
           "type": {
             "type": "string",
             "title": "Type",
-            "description": "`transcription`, `conversion` (added in 0.2.0); later `edit`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`transcription`, `conversion` or `edit` (both added in 0.2.0). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "transcription",
               "conversion",
@@ -7244,10 +8025,11 @@
               }
             ],
             "title": "Stage",
-            "description": "The stage running now: a transcription's `preparing` in the media pool, then a pipeline stage; a conversion's `converting` (added in 0.2.0). Null while the job is queued, between two stages, and after it ended (see `stages` for what ran). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "The stage running now: a transcription's `preparing` in the media pool, then a pipeline stage; a conversion's `converting`, an edit's `editing` (both added in 0.2.0). Null while the job is queued, between two stages, and after it ended (see `stages` for what ran). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "preparing",
               "converting",
+              "editing",
               "vad",
               "language_id",
               "recognition",
@@ -7462,7 +8244,7 @@
               }
             ],
             "title": "Output File Ids",
-            "description": "Conversions: the output files (`role: converted`), one, or one per channel in channel order with `channels: split`. Added in 0.2.0."
+            "description": "Conversions: the output files (`role: converted`), one, or one per channel in channel order with `channels: split`. Edits: the one output (`role: edited`). Added in 0.2.0."
           },
           "outputs": {
             "anyOf": [
@@ -7477,7 +8259,7 @@
               }
             ],
             "title": "Outputs",
-            "description": "Conversions: each output's format, in the order of `output_file_ids`. Added in 0.2.0."
+            "description": "Conversions and edits: each output's format, in the order of `output_file_ids`. Added in 0.2.0."
           },
           "time_map": {
             "anyOf": [
@@ -7488,7 +8270,56 @@
                 "type": "null"
               }
             ],
-            "description": "Conversions: the source's timeline on the outputs'. Added in 0.2.0."
+            "description": "Conversions and edits: the source's timeline on the outputs'. Added in 0.2.0."
+          },
+          "applied": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/EditRange"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applied",
+            "description": "Edits: the ranges as they ran, sorted, after merging, clamping and padding. Added in 0.2.0."
+          },
+          "verification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EditVerification"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Edits: what the check of the output measured. Added in 0.2.0."
+          },
+          "source_deleted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Deleted",
+            "description": "Edits: the input was deleted (`delete_source`). Added in 0.2.0."
+          },
+          "deletion_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeletionReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Edits with `delete_source`: what was deleted. Added in 0.2.0."
           }
         },
         "type": "object",
@@ -7635,7 +8466,9 @@
               "language_id_failed",
               "language_uncertain",
               "mixed_language_suspected",
-              "languages_merged"
+              "languages_merged",
+              "range_clamped",
+              "source_in_use"
             ]
           },
           "stage": {
@@ -9046,6 +9879,19 @@
             ],
             "title": "Source File Id"
           },
+          "output_file_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output File Id",
+            "description": "The output the map is for, when the job wrote one output."
+          },
           "source_duration_ms": {
             "anyOf": [
               {
@@ -9065,7 +9911,7 @@
           "identity": {
             "type": "boolean",
             "title": "Identity",
-            "description": "True when no time moved: the output holds the whole source."
+            "description": "True when no time moved: every source time maps to itself."
           },
           "spans": {
             "items": {
@@ -9087,17 +9933,19 @@
           "spans"
         ],
         "title": "TimeMap",
-        "description": "Where a moment of the source is in the output (`format: speech-time-map`, version 1).\nSpans follow the source in order without gaps: a time `t` in a `keep` span maps to\n`out_start_ms + (t - src_start_ms)`, in a `cut` span to `out_start_ms`. Added in 0.2.0."
+        "description": "Where a moment of the source is in the output (`format: speech-time-map`, version 1; JSON\nSchema `schemas/speech-time-map-1.json`). Spans follow the source in order without gaps: a time\n`t` in a `keep`, `silence` or `beep` span maps to `out_start_ms + (t - src_start_ms)`, in a `cut`\nspan to `out_start_ms`. Added in 0.2.0."
       },
       "TimeMapSpan": {
         "properties": {
           "kind": {
             "type": "string",
             "title": "Kind",
-            "description": "`keep`: the span is in the output; `cut`: it is not. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`keep`: the source's audio is in the output; `silence` (edits): digital silence of the same length; `beep` (edits): a tone of the same length; `cut`: not in the output (`out_start_ms` = `out_end_ms`). Treat an unknown kind like `keep` when its output length equals its source length, else like `cut`. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "keep",
-              "cut"
+              "cut",
+              "silence",
+              "beep"
             ]
           },
           "src_start_ms": {
@@ -10176,6 +11024,37 @@
         "title": "WorkerStatus",
         "description": "A live worker: heard from within the last 300 seconds and not stopped."
       },
+      "Action": {
+        "enum": [
+          "silence",
+          "beep",
+          "cut"
+        ],
+        "title": "Action",
+        "type": "string"
+      },
+      "BeepOptions": {
+        "additionalProperties": false,
+        "properties": {
+          "frequency_hz": {
+            "default": 1000,
+            "maximum": 4000,
+            "minimum": 200,
+            "title": "Frequency Hz",
+            "type": "integer"
+          },
+          "level_db": {
+            "default": -18,
+            "description": "Peak level, dBFS.",
+            "maximum": -6,
+            "minimum": -60,
+            "title": "Level Db",
+            "type": "integer"
+          }
+        },
+        "title": "BeepOptions",
+        "type": "object"
+      },
       "Channels": {
         "enum": [
           "mono",
@@ -10350,6 +11229,201 @@
           "mode"
         ],
         "title": "Diarization",
+        "type": "object"
+      },
+      "EditOperation": {
+        "additionalProperties": false,
+        "description": "One range of the source, in milliseconds of the file given.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/Action",
+            "default": "silence",
+            "description": "`silence` (default): the range becomes digital silence, the length is kept. `beep`: the range becomes a tone, the length is kept. `cut`: the range is removed; everything after it moves earlier."
+          },
+          "start_ms": {
+            "description": "Start, inclusive.",
+            "maximum": 604799999,
+            "minimum": 0,
+            "title": "Start Ms",
+            "type": "integer"
+          },
+          "end_ms": {
+            "description": "End, exclusive; after `start_ms`.",
+            "maximum": 604800000,
+            "minimum": 1,
+            "title": "End Ms",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start_ms",
+          "end_ms"
+        ],
+        "title": "EditOperation",
+        "type": "object"
+      },
+      "EditOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "default": "same",
+            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or `mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "title": "Preset",
+            "type": "string",
+            "x-known-values": [
+              "same",
+              "playback",
+              "playback-aac",
+              "recognition",
+              "archive"
+            ]
+          },
+          "container": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Container"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`playback` only: `webm` (default) or `ogg`."
+          },
+          "channels": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Channels"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`keep` (default) or `mono`."
+          }
+        },
+        "title": "EditOutput",
+        "type": "object"
+      },
+      "EditRequest": {
+        "additionalProperties": false,
+        "description": "`application/json` body: the media is a file uploaded before (`POST /v1/files`).",
+        "properties": {
+          "operations": {
+            "description": "1 to 1000 ranges, in any order.",
+            "items": {
+              "$ref": "#/components/schemas/EditOperation"
+            },
+            "maxItems": 1000,
+            "minItems": 1,
+            "title": "Operations",
+            "type": "array"
+          },
+          "pad_ms": {
+            "default": 0,
+            "description": "0 to 2000, default 0. Widens every range on both sides, never past the recording's ends and never into a range of another action (they meet halfway). Word timings are not exact: when ranges come from word times, send 100 to 200.",
+            "maximum": 2000,
+            "minimum": 0,
+            "title": "Pad Ms",
+            "type": "integer"
+          },
+          "fade_ms": {
+            "default": 20,
+            "description": "0 to 500, default 20. The kept audio fades out before an edited range and back in after it (also at a cut's join), so the edit does not click and the range itself is edited from its first sample to its last; a beep's tone fades in and out inside its range.",
+            "maximum": 500,
+            "minimum": 0,
+            "title": "Fade Ms",
+            "type": "integer"
+          },
+          "beep": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BeepOptions"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The tone of `beep` ranges: 1000 Hz at -18 dBFS."
+          },
+          "output": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/EditOutput"
+              }
+            ],
+            "default": "same",
+            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or `mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only.",
+            "title": "Output"
+          },
+          "stream": {
+            "default": 0,
+            "description": "Which audio stream, counting audio streams only, from 0.",
+            "maximum": 255,
+            "minimum": 0,
+            "title": "Stream",
+            "type": "integer"
+          },
+          "delete_source": {
+            "default": false,
+            "description": "Default false. True: once the output passed its checks, the input file is deleted in the same step as the job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own output stays. Only for an uploaded file (`role: source`), else 422 `invalid_params`. `result.deletion_receipt` says what went. When another queued or running job reads one of those files, nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`.",
+            "title": "Delete Source",
+            "type": "boolean"
+          },
+          "priority": {
+            "default": 5,
+            "description": "0 to 9; higher runs first. Above the tenant's `max_priority`: 422 `priority_not_allowed`.",
+            "maximum": 9,
+            "minimum": 0,
+            "title": "Priority",
+            "type": "integer"
+          },
+          "client_ref": {
+            "anyOf": [
+              {
+                "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Ref"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON, no NUL characters), returned unchanged. Not searchable.",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Metadata"
+          },
+          "file_id": {
+            "description": "A `ready` file of the caller's tenant (else 404, or 409 `file_not_ready`). Ranges are on its timeline.",
+            "format": "uuid",
+            "title": "File Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operations",
+          "file_id"
+        ],
+        "title": "EditRequest",
         "type": "object"
       },
       "FileUploadForm": {

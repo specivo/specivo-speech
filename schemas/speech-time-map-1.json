@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Span": {
+      "additionalProperties": true,
+      "description": "One stretch of the source and where it is in the output.",
+      "properties": {
+        "kind": {
+          "description": "`keep`: the source's audio, unchanged (an edit may fade its edges next to an edited span). `silence`: digital silence, same length. `beep`: a tone, same length. `cut`: not in the output; `out_start_ms` = `out_end_ms`. Treat a kind you do not know like `keep` when its output length equals its source length, else like `cut`.",
+          "title": "Kind",
+          "type": "string",
+          "x-known-values": [
+            "keep",
+            "cut",
+            "silence",
+            "beep"
+          ]
+        },
+        "src_start_ms": {
+          "description": "Start in the source, milliseconds (inclusive).",
+          "minimum": 0,
+          "title": "Src Start Ms",
+          "type": "integer"
+        },
+        "src_end_ms": {
+          "description": "End in the source, milliseconds (exclusive).",
+          "minimum": 0,
+          "title": "Src End Ms",
+          "type": "integer"
+        },
+        "out_start_ms": {
+          "description": "Where the span starts in the output.",
+          "minimum": 0,
+          "title": "Out Start Ms",
+          "type": "integer"
+        },
+        "out_end_ms": {
+          "description": "Where it ends in the output; equal to `out_start_ms` for `cut`.",
+          "minimum": 0,
+          "title": "Out End Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "src_start_ms",
+        "src_end_ms",
+        "out_start_ms",
+        "out_end_ms"
+      ],
+      "title": "Span",
+      "type": "object"
+    }
+  },
+  "additionalProperties": true,
+  "description": "The time map of Specivo Speech, format version 1 (`\"format\": \"speech-time-map\"`, `\"version\": 1`): where each moment of a job's source file is in the job's output. Returned as `result.time_map` by every conversion and edit job. Times are integer milliseconds.\n\nRules beyond this schema: `spans` follow the source in order without gaps: the first starts at 0, each starts where the one before ended, and `src_end_ms > src_start_ms`. A source time `t` in a `keep`, `silence` or `beep` span maps to `out_start_ms + (t - src_start_ms)`; in a `cut` span to `out_start_ms` (every moment of a cut collapses to the cut point, and `out_start_ms` = `out_end_ms`). The output spans follow each other the same way. Map a range by mapping both ends; a range wholly inside cuts becomes empty. `identity` is true when no span is a `cut`.\n\nCompatibility: inside version 1 fields are only added. Ignore fields you do not know; treat an unknown `spans[].kind` (listed in `x-known-values`) like `keep` when its output length equals its source length, else like `cut`. A change that removes or redefines a field makes version 2.",
+  "properties": {
+    "format": {
+      "const": "speech-time-map",
+      "default": "speech-time-map",
+      "title": "Format",
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "job_id": {
+      "description": "The job that wrote the output (a conversion or an edit).",
+      "format": "uuid",
+      "title": "Job Id",
+      "type": "string"
+    },
+    "source_file_id": {
+      "anyOf": [
+        {
+          "format": "uuid",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The file the job read.",
+      "title": "Source File Id"
+    },
+    "output_file_id": {
+      "anyOf": [
+        {
+          "format": "uuid",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The output this map is for, when the job wrote one output. Null for a conversion with `channels: split` (every output shares the map).",
+      "title": "Output File Id"
+    },
+    "source_duration_ms": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The source's length; null when it was not measured (a clip of a video).",
+      "title": "Source Duration Ms"
+    },
+    "output_duration_ms": {
+      "description": "The output's length as decoded. Encoders may add a few milliseconds at the end, so it can differ slightly from the last span's `out_end_ms`.",
+      "minimum": 0,
+      "title": "Output Duration Ms",
+      "type": "integer"
+    },
+    "identity": {
+      "description": "True when no time moved: every source time maps to itself.",
+      "title": "Identity",
+      "type": "boolean"
+    },
+    "spans": {
+      "description": "In source order, without gaps, from 0.",
+      "items": {
+        "$ref": "#/$defs/Span"
+      },
+      "minItems": 1,
+      "title": "Spans",
+      "type": "array"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "job_id",
+    "source_file_id",
+    "source_duration_ms",
+    "output_duration_ms",
+    "identity",
+    "spans"
+  ],
+  "title": "TimeMap",
+  "type": "object"
+}

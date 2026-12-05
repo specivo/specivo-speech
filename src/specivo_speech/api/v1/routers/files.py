@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 
 from specivo_speech.api.blobs import Blobs
 from specivo_speech.api.v1.routers._contract import BATCH, READ, IdempotencyKey, route
+from specivo_speech.api.v1.routers.deletion_receipts import RECEIPT_HEADER
 from specivo_speech.api.v1.schemas.files import ContentQuery, FileList, FileListQuery, FileResource
 from specivo_speech.api.v1.security import Reader, Writer
 from specivo_speech.api.v1.services import files
@@ -119,10 +120,23 @@ async def get_file_content(
     status_code=status.HTTP_204_NO_CONTENT,
     response_class=Response,
     summary="Delete a file",
-    **route(scope=BATCH, errors={404: (), 409: ("file_in_use",), 422: ()}),
+    **route(
+        scope=BATCH,
+        errors={404: (), 409: ("file_in_use",), 422: ()},
+        extra_responses={204: {"description": "Deleted.", "headers": RECEIPT_HEADER}},
+    ),
 )
 async def delete_file(principal: Writer, store: Blobs, file_id: uuid.UUID) -> Response:
-    """Delete the content now; the row stays as `deleted`. 409 `file_in_use` while a queued or
-    running job reads it. Deleting a deleted file answers 204 again."""
-    await files.delete(principal.tenant, file_id, store)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    """Delete the content now, with every file that holds the same audio: its recognition audio and its
+    conversions (`role: converted`), and theirs (added in 0.2.0). An edit's output holds other audio and
+    stays. The rows stay as `deleted` tombstones without `filename`, `client_ref`, `metadata` and `sha256`.
+    409 `file_in_use` while a queued or running job reads any of them. The answer comes after the
+    content is removed; `Deletion-Receipt` names the receipt (added in 0.2.0). Deleting a deleted file
+    answers 204 again, without a receipt."""
+    receipt_id = await files.delete(principal.tenant, file_id, store, principal.key_id)
+    return _deleted(receipt_id)
+
+
+def _deleted(receipt_id: uuid.UUID | None) -> Response:
+    headers = {"Deletion-Receipt": str(receipt_id)} if receipt_id else None
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers=headers)

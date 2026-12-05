@@ -1,15 +1,18 @@
-"""Files: media the service holds (uploads, their recognition audio; conversions and edits later).
+"""Files: media the service holds (uploads, their recognition audio, conversions, edits).
 
 A derived file (``derived_from_id``) is made from another file of the same tenant: the
 ``recognition`` audio of an upload is one (at most one live copy per file: the unique
-index ``uq_files_recognition_copy``). A copy expires with its source, and deleting a
-file deletes its derived copies that hold the same audio (``derived_copies``).
+index ``uq_files_recognition_copy``), and so are the outputs of conversions and edits. A
+copy expires with its source. Deleting a file deletes what holds the same audio with it
+(``cascade``: its recognition audio and its conversions, and theirs); an edit's output
+holds other audio and stays. A deleted file stays as a tombstone: id, role, size, probe
+and times; its name, client reference, metadata and checksum are cleared.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -58,7 +61,9 @@ _COLUMNS = (
 )
 
 # Roles of the copies that hold a file's own audio: deleted with it.
-SAME_AUDIO_ROLES = ("recognition",)
+SAME_AUDIO_ROLES = ("recognition", "converted")
+# What a job's source retention takes along: a client's own conversions stay.
+RECOGNITION_ONLY = ("recognition",)
 
 
 @dataclass(frozen=True)
@@ -149,29 +154,48 @@ def recognition_copy(conn: Connection, tenant: TenantContext, file_id: uuid.UUID
 
 
 @tenant_scoped
-def derived_copies(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, lock: RowLock = None) -> list[FileRow]:
-    """The file's copies that hold its own audio (``SAME_AUDIO_ROLES``) and are not
-    deleted yet: they go when the file goes. ``lock="update"`` waits for a job being
-    created from a copy (it holds the copy ``FOR SHARE``), so a check after it sees
-    that job."""
+def derived_copies(
+    conn: Connection,
+    tenant: TenantContext,
+    file_ids: Collection[uuid.UUID],
+    lock: RowLock = None,
+    roles: Sequence[str] = SAME_AUDIO_ROLES,
+) -> list[FileRow]:
+    """The copies of these files that hold their audio (of ``roles``) and are not
+    deleted yet. ``lock="update"`` waits for a job being created from a copy (it
+    holds the copy ``FOR SHARE``), so a check after it sees that job."""
+    if not file_ids:
+        return []
     stmt = select(*_COLUMNS).where(
         files.c.tenant_id == tenant.tenant_id,
-        files.c.derived_from_id == file_id,
-        files.c.role.in_(SAME_AUDIO_ROLES),
+        files.c.derived_from_id.in_(list(file_ids)),
+        files.c.role.in_(list(roles)),
         files.c.status != "deleted",
     )
     return all_rows(conn, locked(stmt.order_by(files.c.id), lock), FileRow)
 
 
 @tenant_scoped
-def delete_copies(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> list[str]:
-    """Mark the file's same-audio copies deleted (the file itself is going); the blob
-    keys to remove once the transaction is committed."""
-    keys: list[str] = []
-    for copy in derived_copies(conn, tenant, file_id):
-        if mark_deleted(conn, tenant, copy.id) and copy.blob_key:
-            keys.append(copy.blob_key)
-    return keys
+def cascade(
+    conn: Connection,
+    tenant: TenantContext,
+    file_ids: Collection[uuid.UUID],
+    roles: Sequence[str] = SAME_AUDIO_ROLES,
+) -> list[FileRow]:
+    """Every live file that holds the same audio as these and goes with them: their
+    copies of ``roles``, and the copies of those, level by level. Locked ``FOR UPDATE``
+    (they are about to be deleted)."""
+    found: list[FileRow] = []
+    seen = set(file_ids)
+    level = list(file_ids)
+    # Until a level is empty: ``seen`` ends it (``derived_from`` makes a tree), however
+    # deep a chain of conversions of conversions goes.
+    while level:
+        copies = [c for c in derived_copies(conn, tenant, level, "update", roles) if c.id not in seen]
+        found += copies
+        seen.update(c.id for c in copies)
+        level = [c.id for c in copies]
+    return found
 
 
 @tenant_scoped
@@ -225,11 +249,20 @@ def get_many(conn: Connection, tenant: TenantContext, file_ids: Collection[uuid.
 
 @tenant_scoped
 def mark_deleted(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> bool:
-    """The content is gone; the row stays as a tombstone while jobs refer to it."""
+    """The content is gone; the row stays as a tombstone while jobs refer to it, without
+    the file's name, client reference, metadata or checksum."""
     stmt = (
         update(files)
         .where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id, files.c.status != "deleted")
-        .values(status="deleted", deleted_at=utcnow(), updated_at=utcnow())
+        .values(
+            status="deleted",
+            deleted_at=utcnow(),
+            updated_at=utcnow(),
+            filename=None,
+            client_ref=None,
+            metadata=None,
+            sha256=None,
+        )
     )
     return changed(conn.execute(stmt))
 

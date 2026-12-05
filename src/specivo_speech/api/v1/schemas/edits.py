@@ -1,0 +1,166 @@
+"""``POST /v1/edits``: the request, and the edit as a job shows it. Added in 0.2.0.
+
+Options and range rules are ``core.edits``. Unknown fields are refused with
+``422 invalid_params`` like everywhere in ``/v1``; ranges of different actions that
+overlap, a range that starts after the end of a recording whose length is known, and a
+range too short to verify in the output's codec are ``422 invalid_ranges``.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from pydantic import Field
+
+from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel, ResponseModel, open_string
+from specivo_speech.core import edits
+from specivo_speech.core.conversions import MAX_STREAM_INDEX, Channels, Container
+from specivo_speech.core.edits import Action
+
+ACTION_TEXT = (
+    "`silence` (default): the range becomes digital silence, the length is kept. `beep`: the range becomes a "
+    "tone, the length is kept. `cut`: the range is removed; everything after it moves earlier."
+)
+OUTPUT_TEXT = (
+    "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: "
+    "`playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC "
+    "for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset "
+    "name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or "
+    "`mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only."
+)
+PAD_TEXT = (
+    f"0 to {edits.MAX_PAD_MS}, default 0. Widens every range on both sides, never past the recording's ends and "
+    "never into a range of another action (they meet halfway). Word timings are not exact: when ranges come "
+    "from word times, send 100 to 200."
+)
+FADE_TEXT = (
+    f"0 to {edits.MAX_FADE_MS}, default {edits.DEFAULT_FADE_MS}. The kept audio fades out before an edited range "
+    "and back in after it (also at a cut's join), so the edit does not click and the range itself is edited "
+    "from its first sample to its last; a beep's tone fades in and out inside its range."
+)
+DELETE_SOURCE_TEXT = (
+    "Default false. True: once the output passed its checks, the input file is deleted in the same step as the "
+    "job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own "
+    "output stays. Only for an uploaded file (`role: source`), else 422 `invalid_params`. "
+    "`result.deletion_receipt` says what went. When another queued or running job reads one of those files, "
+    "nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`."
+)
+
+
+class EditOperation(RequestModel):
+    """One range of the source, in milliseconds of the file given."""
+
+    action: Action = Field(default=Action.SILENCE, description=ACTION_TEXT)
+    start_ms: int = Field(ge=0, le=edits.MAX_MS - 1, description="Start, inclusive.")
+    end_ms: int = Field(ge=1, le=edits.MAX_MS, description="End, exclusive; after `start_ms`.")
+
+
+class BeepOptions(RequestModel):
+    frequency_hz: int = Field(default=edits.DEFAULT_BEEP_HZ, ge=edits.MIN_BEEP_HZ, le=edits.MAX_BEEP_HZ)
+    level_db: int = Field(
+        default=edits.DEFAULT_BEEP_DB, ge=edits.MIN_BEEP_DB, le=edits.MAX_BEEP_DB, description="Peak level, dBFS."
+    )
+
+
+class EditOutput(RequestModel):
+    preset: str = open_string(edits.OUTPUT_PRESETS, OUTPUT_TEXT, default=edits.SAME)
+    container: Container | None = Field(default=None, description="`playback` only: `webm` (default) or `ogg`.")
+    channels: Channels | None = Field(default=None, description="`keep` (default) or `mono`.")
+
+
+class EditOptions(RequestModel):
+    operations: list[EditOperation] = Field(
+        min_length=1, max_length=edits.MAX_OPERATIONS, description="1 to 1000 ranges, in any order."
+    )
+    pad_ms: int = Field(default=0, ge=0, le=edits.MAX_PAD_MS, description=PAD_TEXT)
+    fade_ms: int = Field(default=edits.DEFAULT_FADE_MS, ge=0, le=edits.MAX_FADE_MS, description=FADE_TEXT)
+    beep: BeepOptions | None = Field(default=None, description="The tone of `beep` ranges: 1000 Hz at -18 dBFS.")
+    output: str | EditOutput = Field(default=edits.SAME, description=OUTPUT_TEXT)
+    stream: int = Field(
+        default=0, ge=0, le=MAX_STREAM_INDEX, description="Which audio stream, counting audio streams only, from 0."
+    )
+    delete_source: bool = Field(default=False, description=DELETE_SOURCE_TEXT)
+    priority: int = Field(
+        default=5,
+        ge=0,
+        le=9,
+        description="0 to 9; higher runs first. Above the tenant's `max_priority`: 422 `priority_not_allowed`.",
+    )
+    client_ref: ClientRef | None = None
+    metadata: Metadata | None = None
+
+
+class EditRequest(EditOptions):
+    """`application/json` body: the media is a file uploaded before (`POST /v1/files`)."""
+
+    file_id: uuid.UUID = Field(
+        description="A `ready` file of the caller's tenant (else 404, or 409 `file_not_ready`). Ranges are on "
+        "its timeline."
+    )
+
+
+class EditRange(ResponseModel):
+    action: str = open_string(Action, ACTION_TEXT)
+    start_ms: int
+    end_ms: int
+
+
+class EditBeep(ResponseModel):
+    frequency_hz: int
+    level_db: int
+
+
+class EditOutputSettings(ResponseModel):
+    preset: str = open_string(edits.OUTPUT_PRESETS, OUTPUT_TEXT)
+    container: str | None = open_string(Container, "`playback`: the container asked for.", default=None)
+    channels: str | None = open_string(Channels, "The channels asked for; null: the default.", default=None)
+
+
+class EditSettings(ResponseModel):
+    """An edit as submitted: every default filled in. Added in 0.2.0."""
+
+    operations: list[EditRange] = Field(description="The ranges as given (see `result.applied` for what ran).")
+    pad_ms: int
+    fade_ms: int
+    beep: EditBeep
+    output: EditOutputSettings
+    stream: int
+    delete_source: bool
+
+
+class EditVerification(ResponseModel):
+    """What the check of the output measured. Added in 0.2.0."""
+
+    silence_max_dbfs: float = Field(description="The threshold: no sample of a silenced window peaks above it.")
+    silence_peak_dbfs: float | None = Field(
+        description="The highest peak found in any silenced window; null for digital silence or no such range."
+    )
+    beep_min_tone_share: float | None = Field(
+        description="The smallest share of a beep window's energy at the tone's frequency; null without beeps."
+    )
+    expected_duration_ms: int = Field(description="The source's decoded length less the cuts.")
+    decoded_duration_ms: int = Field(description="The output's decoded length.")
+
+
+class DeletionReceipt(ResponseModel):
+    """What a deletion removed. Added in 0.2.0."""
+
+    id: uuid.UUID
+    cause: str = open_string(
+        ("api", "delete_source", "retention", "job_delete"),
+        "`api`: `DELETE /v1/files/{id}`; `delete_source`: an edit; `retention`: a job's "
+        "`retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` (its outputs).",
+    )
+    file_ids: list[uuid.UUID] = Field(
+        description="The files marked deleted: the one asked for first, then those that held the same audio."
+    )
+    key_id: uuid.UUID | None = Field(description="The key that asked, when a request did.")
+    job_id: uuid.UUID | None = Field(description="The job that deleted them, or whose outputs they were.")
+    blobs: int = Field(description="Stored contents to remove.")
+    blobs_removed: int = Field(
+        description="Removed when the receipt was completed; fewer than `blobs`: the rest is removed by the "
+        "blob sweep within `BLOB_ORPHAN_GRACE_SECS` (no live file refers to it)."
+    )
+    deleted_at: datetime = Field(description="When the files were marked deleted.")
+    completed_at: datetime | None = Field(description="When the blob removal ended; null while it runs.")

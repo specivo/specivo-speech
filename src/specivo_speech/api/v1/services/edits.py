@@ -1,0 +1,153 @@
+"""``POST /v1/edits``: check the request, then queue an edit job. Added in 0.2.0.
+
+The job runs in the ``media`` pool (``workers.edit_job``). Everything that can be
+refused now is refused with 422: a field out of its rules (``invalid_params``), ranges
+of different actions that overlap, and, when the file was probed before (its ``media``
+is set), a stream it does not have, a range that starts at or after the end of an
+audio-only recording, or a range too short to verify in the output's codec
+(``invalid_ranges``). The request is stored with every default filled in
+(``request.edit``).
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import Request
+from sqlalchemy import Connection
+
+from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldError, invalid_params
+from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
+from specivo_speech.api.v1.render import job_resource
+from specivo_speech.api.v1.schemas.edits import EditRequest
+from specivo_speech.api.v1.services import forms
+from specivo_speech.api.v1.services.conversions import check_priority, field_error
+from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
+from specivo_speech.api.v1.services.files import readable
+from specivo_speech.core import conversions, edits, pools
+from specivo_speech.core.ids import new_id
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.engine import abegin
+from specivo_speech.store.repos import files, job_events, jobs
+from specivo_speech.store.repos.idempotency import Created
+from specivo_speech.store.rows import FileRow, JobRow
+
+OPERATION = "edits.create"
+TYPE = "edit"
+_OPTION_FIELDS = ("operations", "pad_ms", "fade_ms", "beep", "output", "stream", "delete_source")
+
+
+def invalid_ranges(problems: edits.Problems) -> ApiError:
+    fields: list[FieldError] = [field_error(name, message) for name, message in problems]
+    return ApiError(422, ErrorCode.INVALID_RANGES, "The edit's ranges cannot be applied.", fields=fields)
+
+
+def options_of(body: EditRequest) -> edits.EditOptions:
+    """The edit with its defaults, or 422 naming every field that breaks a rule."""
+    try:
+        return edits.parse(body.model_dump(mode="json", include=set(_OPTION_FIELDS)))
+    except edits.InvalidRanges as exc:
+        raise invalid_ranges(exc.problems) from None
+    except edits.InvalidEdit as exc:
+        raise invalid_params(field_error(name, message) for name, message in exc.problems) from None
+
+
+def _stream_of(media: dict[str, Any], options: edits.EditOptions) -> dict[str, Any] | None:
+    streams = media.get("audio_streams")
+    if not isinstance(streams, list):
+        return None
+    if options.stream >= len(streams):
+        message = f"The file has {len(streams)} audio stream(s), counted from 0."
+        raise invalid_params([field_error("stream", message)])
+    stream = streams[options.stream]
+    return stream if isinstance(stream, dict) else None
+
+
+def _check_source(file: FileRow, options: edits.EditOptions) -> None:
+    """``delete_source`` deletes an upload with every copy made of it; a copy's own
+    upload would keep the audio, so it is refused for anything else."""
+    if options.delete_source and file.role != "source":
+        message = "Only an uploaded file can be deleted with its edit; this file was made from another one."
+        raise invalid_params([field_error("delete_source", message)])
+
+
+def _check_against_media(file: FileRow, options: edits.EditOptions) -> None:
+    """What the file's probe already tells: the stream exists, the ranges start inside an
+    audio-only recording, and each can be verified in the output's codec."""
+    media: dict[str, Any] = file.media or {}
+    stream = _stream_of(media, options)
+    duration = media.get("duration_ms")
+    # A video's or an estimated duration is its header's until decoded: the worker decides.
+    estimated = media.get("container") in conversions.ESTIMATED_DURATION_CONTAINERS
+    exact = isinstance(duration, int) and not media.get("has_video") and not estimated
+    problems = edits.out_of_bounds(options.ranges, duration) if exact and isinstance(duration, int) else []
+    if problems:
+        raise invalid_ranges(problems)
+    if options.output.preset == edits.SAME and stream is None:
+        return
+    codec = stream.get("codec") if stream else None
+    preset = edits.resolve(options.output, codec if isinstance(codec, str) else None, media.get("container")).preset
+    limit = duration if exact and isinstance(duration, int) else edits.MAX_MS
+    applied = edits.apply(options.ranges, options.pad_ms, limit)
+    short = edits.too_short(applied.ranges, edits.output_codec(preset), options.fade_ms)
+    if short:
+        raise invalid_ranges(short)
+
+
+@dataclass(frozen=True)
+class _Submit:
+    key_id: uuid.UUID
+    body: EditRequest
+    options: edits.EditOptions
+    idem: IdempotentCreate
+    request_hash: str
+
+    def __call__(self, conn: Connection, tenant: TenantContext) -> JobRow:
+        check_priority(conn, tenant, self.body.priority)
+        # FOR SHARE: a delete of the file waits until the job is in (and then refuses).
+        file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
+        _check_source(file, self.options)
+        _check_against_media(file, self.options)
+        job = jobs.create(
+            conn,
+            tenant,
+            jobs.NewJob(
+                id=new_id(),
+                type=TYPE,
+                request={"edit": self.options.to_json()},
+                input_file_id=file.id,
+                key_id=self.key_id,
+                pool=pools.MEDIA,
+                priority=self.body.priority,
+                max_attempts=self.idem.settings.max_file_retries + 1,
+                client_ref=self.body.client_ref,
+                metadata=self.body.metadata,
+            ),
+        )
+        job_events.add(conn, tenant, job.id, "created", {"input_file_id": str(file.id)})
+        self.idem.complete(conn, Created(JOB, job.id, 202, self.request_hash))
+        return job
+
+
+async def create(request: Request, tenant: TenantContext, key_id: uuid.UUID, idem: IdempotentCreate) -> Answer:
+    await idem.precheck()
+    if forms.media_type(request) != forms.JSON:
+        raise forms.unsupported({forms.JSON})
+    body = await forms.json_body(request, EditRequest)
+    options = options_of(body)
+    # What the request means, not how it was spelled (defaults filled in).
+    rest = body.model_dump(mode="json", exclude=set(_OPTION_FIELDS))
+    request_hash = fingerprint(OPERATION, {**rest, "edit": options.to_json()})
+    submit = _Submit(key_id, body, options, idem, request_hash)
+
+    async def create_job() -> Answer:
+        async with abegin(tenant) as conn:
+            job = await conn.run_sync(submit, tenant)
+        return Answer(202, job_resource(job), job_location(job.id))
+
+    async def known() -> str:
+        return request_hash
+
+    return await idempotent(idem, known_hash=request_hash, fingerprint_body=known, create=create_job)

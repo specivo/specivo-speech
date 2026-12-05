@@ -47,6 +47,10 @@ On Linux each tool run is started by a small launcher that, before running the t
       beforehand; the M4A output of the `playback-aac` preset may also be read back by the tool
       (the muxer moves its index to the front of the file it wrote: added in 0.2.0), and
       nothing else;
+    - an edit's decode (added in 0.2.0) may read its input and write one raw PCM file; its
+      encode may read that PCM file and write one output (an M4A output may also be read
+      back, as for `playback-aac` conversions); its check may read the output's checked copy
+      and write one PCM file;
     - a pipe run (realtime decoding) may touch no file;
     - nothing may be created, renamed, removed or listed anywhere;
     - with Landlock ABI 4 or later: no TCP bind or connect;
@@ -91,6 +95,21 @@ formats, and the options enter only as validated integers (the stream index, the
 fixed filter strings (`loudness`). No request string reaches a codec, a muxer, a filter graph or
 an option name.
 
+An edit job (added in 0.2.0, [Edits](../integrators/edits.md)) builds no filter graph from the
+request. Its ranges never reach ffmpeg: one run decodes the chosen stream to raw PCM (`-map
+0:a:N`, a fixed sample format, rate and channel count from the output preset, `-t` from the
+time budget), the worker applies the ranges to the samples itself (silence, the tone, the
+fades and the cuts, in Python on a memory map of that file), and a second run encodes the
+output from raw PCM. That encode allows only the raw `s16le` and `s32le` demuxers and the
+matching PCM decoders, and the file protocol: whatever the client's file holds never reaches
+it. The PCM files are adopted without following links (`O_NOFOLLOW`, a regular file with one
+link, within the size cap) before the worker reads or writes them. The output is then decoded
+once more to PCM (`-xerror`) and measured: silence, beep and length
+([Edits](../integrators/edits.md#verification)). The decoded PCM of one edit is capped by
+`MEDIA_MAX_OUTPUT_BYTES` (a source whose decoded audio would be larger fails with
+`media_limit_exceeded`), and the scratch room for it, the output and its checked copy is
+checked before the first run.
+
 The processes that start tools are non-dumpable: a process of the same user cannot read their
 memory or environment through `/proc` or attach to them.
 
@@ -108,6 +127,7 @@ header: FLAC, 16-bit PCM, 16 kHz, mono. Anything else fails the job with `unsupp
 | Not a whitelisted container or codec | `format_not_allowed` |
 | No audio stream, too many streams, too long, too large | `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` |
 | A conversion's stream, clip or split the file does not have (added in 0.2.0) | `stream_not_found`, `clip_out_of_range`, `too_many_channels` |
+| An edit's range after the end, or too short to measure (added in 0.2.0) | `range_out_of_bounds`, `range_too_short` |
 | An output that fails its checks | `media_check_failed` |
 | Killed from outside (SIGKILL) | Retried once |
 
@@ -138,7 +158,7 @@ Added in 0.2.0 for conversion jobs:
 | `MEDIA_TOOL_TIMEOUT_SECS`, `MEDIA_TOOL_TIMEOUT_FACTOR` | 60 s plus 0.5 × the duration |
 | `MEDIA_TOOL_MEMORY_MB` | 1024 |
 | `MEDIA_THREADS` | 2 |
-| `MEDIA_MAX_OUTPUT_BYTES` (added in 0.2.0) | 4 GiB, all outputs of one conversion job |
+| `MEDIA_MAX_OUTPUT_BYTES` (added in 0.2.0) | 4 GiB, all outputs of one conversion job; the decoded audio of one edit job |
 
 ## The container
 

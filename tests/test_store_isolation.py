@@ -30,6 +30,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store import guard
 from specivo_speech.store.engine import abegin, async_engine, begin
 from specivo_speech.store.repos import (
+    deletions,
     files,
     idempotency,
     job_events,
@@ -53,6 +54,7 @@ from tests import helpers
 from tests.conftest import Tenant
 
 REPOSITORIES: tuple[ModuleType, ...] = (
+    deletions,
     files,
     idempotency,
     job_events,
@@ -279,6 +281,7 @@ def test_every_tenant_table_is_marked() -> None:
         "idempotency_keys",
         "webhook_endpoints",
         "webhook_deliveries",
+        "deletion_receipts",
     }
     assert all(t.info.get("tenant_scoped") for t in TENANT_TABLES)
 
@@ -383,6 +386,8 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
             ),
         )
         key, _ = keys.create(conn, north.context, name="k", scopes=["batch"])
+        gone = _file(conn, north)
+        receipt = deletions.delete_files(conn, north.context, [gone.id], deletions.Asked("api", key_id=key.id))
         job = _job(conn, north, file.id, key.id)
         job_events.add(conn, north.context, job.id, "created")
     claimed = helpers.claim()
@@ -420,6 +425,7 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
         "running": running.id,
         "failed": failed.id,
         "file_key": file.blob_key,
+        "receipt": receipt.receipt_id,
         "transcript_key": _transcript_key(north, transcript_id),
     }
 
@@ -449,8 +455,14 @@ MATRIX = {
     "files.is_stored": (lambda c, t, d: files.is_stored(c, t, d["file"], d["file_key"]), False),
     "files.set_media": (lambda c, t, d: files.set_media(c, t, d["file"], {"duration_ms": 1}), False),
     "files.recognition_copy": (lambda c, t, d: files.recognition_copy(c, t, d["file"]), None),
-    "files.derived_copies": (lambda c, t, d: files.derived_copies(c, t, d["file"]), []),
-    "files.delete_copies": (lambda c, t, d: files.delete_copies(c, t, d["file"]), []),
+    "files.derived_copies": (lambda c, t, d: files.derived_copies(c, t, [d["file"]]), []),
+    "files.cascade": (lambda c, t, d: files.cascade(c, t, [d["file"]]), []),
+    "deletions.delete_files": (
+        lambda c, t, d: deletions.delete_files(c, t, [d["file"]], deletions.Asked("api")).receipt_id,
+        None,
+    ),
+    "deletions.get": (lambda c, t, d: deletions.get(c, t, d["receipt"]), None),
+    "deletions.complete": (lambda c, t, d: deletions.complete(c, t, d["receipt"], 0), False),
     "jobs.get": (lambda c, t, d: jobs.get(c, t, d["job"]), None),
     "jobs.list_recent": (lambda c, t, d: jobs.list_recent(c, t), []),
     "jobs.delete": (lambda c, t, d: jobs.delete(c, t, d["job"]), False),

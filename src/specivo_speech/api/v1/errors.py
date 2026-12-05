@@ -75,6 +75,7 @@ class ErrorCode(StrEnum):
     DIARIZATION_UNAVAILABLE = "diarization_unavailable"
     FORMAT_UNAVAILABLE = "format_unavailable"
     PRIORITY_NOT_ALLOWED = "priority_not_allowed"
+    INVALID_RANGES = "invalid_ranges"  # edits: ranges that conflict, or with the recording (added in 0.2.0)
     # 429 (quotas and rate limits come later; the codes are reserved now)
     RATE_LIMITED = "rate_limited"
     QUOTA_EXCEEDED = "quota_exceeded"

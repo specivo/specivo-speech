@@ -1,7 +1,8 @@
 """Worker loop of the batch daemon: claim, process, record, one job at a time.
 
 What a claimed job runs depends on its type and the pool it was claimed from: a
-conversion (always in ``media``) runs ``workers.conversion_job`` (ffmpeg, no model); a
+conversion (always in ``media``) runs ``workers.conversion_job`` and an edit (always in
+``media``) ``workers.edit_job`` (ffmpeg, no model); a
 transcription in ``media`` runs the ``prepare`` stage (``workers.media_job``: ffmpeg, no
 model), in any other pool the recognition (``workers.transcribe_job``: the model, no
 ffmpeg). A stage that ends with
@@ -59,7 +60,7 @@ from specivo_speech.queue.wakeup import PollingWaiter, Waiter
 from specivo_speech.stages.errors import StageStopped
 from specivo_speech.store.engine import db_unreachable
 from specivo_speech.store.rows import JobRow
-from specivo_speech.workers import conversion_job, inference, media_job, transcribe_job
+from specivo_speech.workers import conversion_job, edit_job, inference, media_job, transcribe_job
 from specivo_speech.workers.steps import HandedOver, LostClaim
 from specivo_speech.workers.supervisor import (
     Ending,
@@ -72,6 +73,7 @@ from specivo_speech.workers.supervisor import (
 log = logging.getLogger("daemon.worker")
 
 CONVERSION = "conversion"
+EDIT = "edit"
 
 _MAX_RECONNECT_DELAY = 30.0
 
@@ -170,6 +172,8 @@ class Worker:
     def _process(self, job: JobRow, stop: StopSignal) -> None:
         if job.type == CONVERSION:
             conversion_job.process(job, self.worker_id, self.blobs, self.media_policy, stop)
+        elif job.type == EDIT:
+            edit_job.process(job, self.worker_id, self.blobs, self.media_policy, stop)
         elif job.pool == pools.MEDIA:
             media_job.process(job, self.worker_id, self.blobs, self.media_policy, stop)
         else:

@@ -131,6 +131,40 @@ that lost the job writes nothing; the outputs' blobs are removed again when the 
 fails. A check that fails, or any refusal, fails the job with a fixed code and keeps no output.
 `DELETE /v1/jobs/{id}` deletes the outputs with the job; the input stays.
 
+## An edit job
+
+*Added in 0.2.0.* An edit (`POST /v1/edits`, see [Edits](../integrators/edits.md)) is a job of
+type `edit` that also stays in the `media` pool.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API
+    participant DB as PostgreSQL
+    participant B as Blob store
+    participant M as Media worker
+
+    C->>A: POST /v1/edits {file_id, operations, ...}
+    A->>A: check the ranges (and the file's probe, when it has one), or 422 now
+    A->>DB: insert the job (type edit, pool media, request.edit), NOTIFY speech_jobs_media
+    A-->>C: 202 job queued
+    M->>DB: claim, lease starts, stage editing
+    M->>B: copy the input into the job's scratch directory
+    M->>M: ffmpeg decodes the stream to raw PCM; the worker edits the samples
+    M->>M: ffmpeg encodes from raw PCM; probe, decode and measure the output
+    M->>B: store the output
+    M->>DB: one transaction: job succeeded with result, output file row (role edited), probe on the input, usage, outbox job.succeeded; with delete_source the tombstones and their receipt
+    M->>B: with delete_source: remove the deleted files' blobs
+    M->>DB: complete the receipt (how many went, when)
+```
+
+The edit itself never reaches ffmpeg: no filter graph is built from the request. ffmpeg only
+decodes to raw PCM and encodes from it; the ranges are applied in Python on the decoded samples
+(`media/edit_audio.py`). With `delete_source`, the files are marked deleted in the finishing
+transaction and their blobs removed right after it commits, as every deletion does: a blob that
+cannot be removed belongs to no live file, and the blob sweep removes it. A failed commit
+therefore never leaves a live file without its content.
+
 ## When something goes wrong
 
 | What happens | Where it is handled | Result |

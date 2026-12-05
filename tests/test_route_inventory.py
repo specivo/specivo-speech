@@ -50,6 +50,8 @@ API_ROUTES = API_OPEN | {
     ("GET", "/v1/webhook-deliveries/{delivery_id}"),
     ("POST", "/v1/webhook-deliveries/{delivery_id}/redeliver"),
     ("POST", "/v1/conversions"),
+    ("POST", "/v1/edits"),
+    ("GET", "/v1/deletion-receipts/{receipt_id}"),
 }
 
 REALTIME_OPEN = {

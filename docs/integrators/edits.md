@@ -1,0 +1,340 @@
+# Edits
+
+*Added in 0.2.0.*
+
+An edit job removes parts of a recording by time range: it silences them, covers them with a
+beep, or cuts them out. Use it to take names, card numbers or anything else out of a call
+before you keep or share it. A media worker writes the output and measures it before the job
+succeeds, so a job never reports a range as removed that it did not check. Every edit returns a
+time map, so you can move your own timestamps (a transcript, notes, chapters) to the output.
+
+## Create an edit
+
+Upload the file first (`POST /v1/files`), then:
+
+```sh
+curl -s -H "Authorization: Bearer $SPEECH_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: edit-$(uuidgen)" \
+  -d '{
+        "file_id": "FILE_ID",
+        "operations": [
+          {"start_ms": 61250, "end_ms": 64900},
+          {"action": "beep", "start_ms": 130400, "end_ms": 131100},
+          {"action": "cut", "start_ms": 0, "end_ms": 4000}
+        ],
+        "pad_ms": 150,
+        "delete_source": true
+      }' \
+  "$SPEECH_URL/v1/edits"
+```
+
+The answer is `202` with the job (`type: edit`, `status: queued`) and its `Location`,
+`/v1/jobs/{id}`. The key needs the `batch` scope. The body is JSON only (`415` otherwise).
+Follow the job as any other ([Following a job](polling.md)) or register a
+[webhook](webhooks.md): edits send `job.succeeded`, `job.failed` and `job.cancelled`. While it
+runs, the job's stage is `editing`.
+
+## Options
+
+| Field | Values | Default |
+|---|---|---|
+| `operations` | 1 to 1000 ranges `{action, start_ms, end_ms}`, in any order | Required |
+| `operations[].action` | `silence`, `beep`, `cut` | `silence` |
+| `pad_ms` | 0 to 2000: widens every range on both sides | 0 |
+| `fade_ms` | 0 to 500: fades of the kept audio at each range | 20 |
+| `beep` | `{frequency_hz: 200..4000, level_db: -60..-6}` | 1000 Hz at -18 dBFS |
+| `output` | `same`, a preset name, or `{preset, container, channels}` | `same` |
+| `stream` | Which audio stream, from 0, counting audio streams only | 0 |
+| `delete_source` | Delete the input when the job succeeds | `false` |
+| `priority` | 0 to 9, up to the tenant's maximum | 5 |
+| `client_ref`, `metadata` | Your own reference and JSON, returned unchanged | None |
+
+Ranges are in milliseconds of the file you send: `start_ms` inclusive, `end_ms` exclusive and
+after `start_ms`.
+
+### Actions
+
+- **`silence`** turns the range into digital silence. The length of the recording is kept, so
+  every timestamp stays where it was.
+- **`beep`** replaces the range with a sine tone (`beep`), so a listener hears that something
+  was removed. The tone fades in and out inside the range. The length is kept.
+- **`cut`** removes the range: everything after it moves earlier. Use the time map to move
+  your timestamps.
+
+### How ranges are applied
+
+The worker sorts the ranges and applies these rules. `result.applied` lists the ranges as they
+ran.
+
+- **Ranges of the same action** that overlap or touch are merged into one.
+- **Ranges of different actions must not overlap** (touching is fine). An overlap is refused
+  with `422 invalid_ranges`, naming the later range.
+- **`pad_ms`** widens every range on both sides, never past the start or the end of the
+  recording and never into a range of another action: two padded ranges of different actions
+  meet halfway between them. Word timings from a transcript are not exact to the millisecond:
+  when your ranges come from word times, send `pad_ms` 100 to 200.
+- **A range that ends after the recording** ends with it. The job succeeds with the warning
+  `range_clamped` (`segments` says how many).
+- **A range that starts at or after the end** of the recording fails the job with
+  `range_out_of_bounds`. When the file was probed before (its `media` is set and it has no
+  video), it is refused at once with `422 invalid_ranges`.
+
+### Fades
+
+The kept audio fades out over `fade_ms` before each range and back in after it, also at the join
+of a cut, so the edit does not click. The fade lies in the kept audio, never in the range: a
+silenced range is silent from its first sample to its last, and a cut removes exactly its
+length. A kept stretch shorter than two fades fades over half its length on each side. At the
+start or end of the recording there is nothing to fade. `fade_ms: 0` switches fades off.
+
+### The output
+
+- **`same`** (default) keeps the source's codec where the service writes it: an Opus source
+  becomes `playback` (WebM from Matroska or WebM, else Ogg), an AAC source `playback-aac`.
+  Anything else becomes lossless `archive` FLAC (16-bit from 16-bit PCM and telephone codecs,
+  else 24-bit), so an edit of a WAV, FLAC or MP3 file loses
+  nothing more.
+- **A preset** (`playback`, `playback-aac`, `recognition`, `archive`) picks the format as for a
+  [conversion](conversions.md#presets). As an object, `container` (`webm` or `ogg`,
+  `playback` only) and `channels` (`keep` or `mono`; recognition audio is always mono) refine it.
+  `split` is not offered.
+- **Channels** are kept by default (at most 2 for the playback presets, 8 for the archive).
+  Every channel is edited.
+- The output is audio only, without the source's metadata. Opus is written in VoIP mode, which
+  keeps a silenced range silent to its edges.
+
+## Verification
+
+The worker decodes the source once, edits the samples, encodes the output, then decodes the
+output again and measures it. The job succeeds only when every check passes:
+
+1. **Format.** One audio stream with the output preset's codec, sample rate and channels, which
+   decodes from start to end (`-xerror`), and whose header agrees with what it holds (as for
+   [conversions](conversions.md#verification)).
+2. **Silence.** In every `silence` range, no sample of any channel peaks above **-80 dBFS**.
+   Lossy codecs spread a little sound over the edge of a range, so the measure leaves out a
+   guard at each edge: **60 ms for Opus, 20 ms for AAC, none for FLAC**.
+3. **Beep.** In every `beep` range (inside its tone fades and the guard, at most one second at
+   its middle), at least **90 %** of the energy is at the tone's frequency, and the level is
+   within **3 dB** of `level_db`.
+4. **Length.** The output's decoded length is the source's decoded length less the cuts,
+   within **50 ms**.
+
+A range has to be long enough to measure: twice the guard plus 10 ms (130 ms for Opus, 50 ms
+for AAC, 1 ms for FLAC), plus twice the tone fade for a beep. A shorter range fails the job with
+`range_too_short` (or `422 invalid_ranges` at once, when the file was probed before). Pick
+`output: archive`, or a longer `pad_ms`, for very short ranges.
+
+`result.verification` reports what was measured:
+
+```json
+{"silence_max_dbfs": -80, "silence_peak_dbfs": -91.4, "beep_min_tone_share": 0.97,
+ "expected_duration_ms": 1820300, "decoded_duration_ms": 1820310}
+```
+
+`silence_peak_dbfs` is the loudest peak found in any silenced window (null for digital silence
+or no silenced range); `beep_min_tone_share` the smallest tone share of any beep (null without
+beeps). A failed check fails the job with `media_check_failed` and keeps nothing: no output
+file, no blob, and the source is not deleted.
+
+## Results
+
+A succeeded job's `result`:
+
+```json
+{
+  "output_file_ids": ["0193b340-1c2d-7e3f-8a4b-5c6d7e8f9a0b"],
+  "outputs": [{"file_id": "0193b340-1c2d-7e3f-8a4b-5c6d7e8f9a0b", "channel": null, "container": "webm",
+               "codec": "opus", "sample_rate": 48000, "channels": 1, "bitrate_kbps": 32,
+               "duration_ms": 1820300}],
+  "applied": [
+    {"action": "cut", "start_ms": 0, "end_ms": 4150},
+    {"action": "silence", "start_ms": 61100, "end_ms": 65050},
+    {"action": "beep", "start_ms": 130250, "end_ms": 131250}
+  ],
+  "verification": {"...": "..."},
+  "time_map": {"...": "see below"},
+  "source_deleted": true,
+  "deletion_receipt": {"id": "0193b341-...", "cause": "delete_source", "file_ids": ["0193b2f0-..."],
+                       "blobs": 1, "blobs_removed": 1, "...": "..."}
+}
+```
+
+- **`output_file_ids`** names the output, a file of its own (`GET /v1/files/{id}`,
+  `GET /v1/files/{id}/content`): `role: edited`, `derived_from` the input, `media` its probe.
+  It expires with the input (the input's `expires_at`).
+- **`applied`** lists the ranges as they ran: sorted, merged, padded and clamped.
+- **`source_deleted`** and **`deletion_receipt`**: see [Deleting the source](#deleting-the-source).
+  `deletion_receipt` is the receipt as the job succeeded (`completed_at` null: the contents are
+  being removed); `GET /v1/deletion-receipts/{id}` shows how many went, and when.
+
+Usage records of kind `edit` count the output's audio.
+
+## The time map
+
+The time map says where a moment of the source is in the output. Its format is
+`speech-time-map`, version 1; its JSON Schema is
+[`schemas/speech-time-map-1.json`](https://github.com/specivo/specivo-speech/blob/main/schemas/speech-time-map-1.json),
+shared by edits and [conversions](conversions.md#results).
+
+```json
+{
+  "format": "speech-time-map", "version": 1,
+  "job_id": "0193b33f-0a0b-7c0d-8e0f-101112131415",
+  "source_file_id": "0193b2f0-5b11-7aa0-8f3e-1c9d4b7a6e52",
+  "output_file_id": "0193b340-1c2d-7e3f-8a4b-5c6d7e8f9a0b",
+  "source_duration_ms": 10000, "output_duration_ms": 8500, "identity": false,
+  "spans": [
+    {"kind": "keep",    "src_start_ms": 0,    "src_end_ms": 2000,  "out_start_ms": 0,    "out_end_ms": 2000},
+    {"kind": "silence", "src_start_ms": 2000, "src_end_ms": 3000,  "out_start_ms": 2000, "out_end_ms": 3000},
+    {"kind": "keep",    "src_start_ms": 3000, "src_end_ms": 5000,  "out_start_ms": 3000, "out_end_ms": 5000},
+    {"kind": "cut",     "src_start_ms": 5000, "src_end_ms": 6500,  "out_start_ms": 5000, "out_end_ms": 5000},
+    {"kind": "keep",    "src_start_ms": 6500, "src_end_ms": 10000, "out_start_ms": 5000, "out_end_ms": 8500}
+  ]
+}
+```
+
+- **Spans** follow the source in order without gaps, from 0 to `source_duration_ms`, and the
+  output in order from 0 to `output_duration_ms`.
+- **`keep`, `silence` and `beep`** are linear: a time `t` in the span maps to
+  `out_start_ms + (t - src_start_ms)`. Silence and beep spans keep their length; they say what
+  happened there.
+- **`cut`** has no length in the output: every `t` in it maps to its `out_start_ms`, the join.
+- **`identity`** is true when the output's timeline is the source's (an edit without cuts, a
+  whole conversion): every time stays where it is.
+- `output_file_id` names the output (null for a conversion with several outputs: they share one
+  map); `source_duration_ms` is the source's decoded length.
+
+The worked example above: a source of 10 s with a silence from 2.0 to 3.0 s and a cut from 5.0
+to 6.5 s.
+
+| Source time | Span | Output time |
+|---|---|---|
+| 1500 | keep | 1500 |
+| 2500 | silence | 2500 (silent now) |
+| 4999 | keep | 4999 |
+| 5000 | cut | 5000 (the join) |
+| 6000 | cut | 5000 (removed) |
+| 6500 | keep | 5000 |
+| 9000 | keep | 7500 |
+
+### Moving your timestamps
+
+To move a time: find the span with `src_start_ms <= t < src_end_ms` (the last span also takes
+`t == src_end_ms`), then apply its rule. To move a range (a transcript segment, a word), move
+both ends; a range that lies wholly in a cut was removed, so drop it. A range that straddles a
+cut becomes shorter by the part cut.
+
+```python
+from bisect import bisect_right
+
+
+def map_time(spans: list[dict], t: int) -> int:
+    """A source time in milliseconds to the output's timeline."""
+    starts = [s["src_start_ms"] for s in spans]
+    span = spans[max(bisect_right(starts, t) - 1, 0)]
+    if span["kind"] == "cut":
+        return span["out_start_ms"]
+    return span["out_start_ms"] + (t - span["src_start_ms"])
+
+
+def map_range(spans: list[dict], start: int, end: int) -> tuple[int, int] | None:
+    """A source range to the output's; None when nothing of it is left."""
+    out = (map_time(spans, start), map_time(spans, end))
+    return out if out[0] < out[1] else None
+```
+
+Edits on an output chain: map from the first source to the first output, then with the second
+job's map to its output.
+
+## Deleting the source
+
+With `delete_source: true`, the input file is deleted in the same transaction in which the job
+succeeds, after the output passed every check. With it go the files that hold its audio: its
+recognition copy and its conversions (`role: converted`), and theirs, however deep. The edit's
+own output holds other audio and stays. The rows stay as `deleted` tombstones without
+`filename`, `client_ref`, `metadata` and `sha256`; their contents are removed from the blob
+store right after the job's success is committed. A content that cannot be removed then belongs
+to no live file, and the blob sweep removes it within `BLOB_ORPHAN_GRACE_SECS`. A job that fails
+deletes nothing.
+
+`delete_source` is accepted only for an uploaded file (`role: source`). A file made from another
+one (a conversion, an edit's output) shares its audio with that upload, which would stay: such a
+request is refused with `422 invalid_params` on `delete_source`. Edit the upload instead, or
+delete it yourself.
+
+When another queued or running job reads one of those files, nothing is deleted: the job still
+succeeds, with `result.source_deleted: false` and the warning `source_in_use`. Delete the input
+yourself when that job is done.
+
+### Deletion receipts
+
+Every deletion of files writes a receipt: `DELETE /v1/files/{id}`, `DELETE /v1/jobs/{id}` (for
+its outputs), `delete_source`, and a job's `retention.source: delete_on_success`. Read it with
+`GET /v1/deletion-receipts/{id}` (scope `read`):
+
+```json
+{
+  "id": "0193b341-7a2b-7c3d-9e4f-50607080a0b0",
+  "cause": "delete_source",
+  "file_ids": ["0193b2f0-5b11-7aa0-8f3e-1c9d4b7a6e52", "0193b2f1-..."],
+  "key_id": "0193a000-...",
+  "job_id": "0193b33f-0a0b-7c0d-8e0f-101112131415",
+  "blobs": 2, "blobs_removed": 2,
+  "deleted_at": "2026-12-05T10:15:02.120Z",
+  "completed_at": "2026-12-05T10:15:02.120Z"
+}
+```
+
+- **`cause`**: `api`, `delete_source`, `retention` or `job_delete`.
+- **`file_ids`**: the file asked for first, then those that held the same audio.
+- **`blobs`** stored contents were to be removed, **`blobs_removed`** were. Fewer removed means a
+  storage call failed; the rest belongs to no live file and the blob sweep removes it within
+  `BLOB_ORPHAN_GRACE_SECS`.
+- The `204` of `DELETE /v1/files/{id}` and `DELETE /v1/jobs/{id}` names the receipt in a
+  `Deletion-Receipt` header (absent when nothing was live to delete).
+- `blobs_removed` counts what the deletion itself removed; contents the blob sweep removed later
+  are not added to it.
+- A job's `retention.source: delete_on_success` deletes the input and its recognition audio,
+  never a conversion of it: those are the client's own (`DELETE /v1/files/{id}` and
+  `delete_source` take them along).
+- Receipts are kept when the files are gone (this release does not expire them). They say nothing about backups, copies you
+  downloaded, or blocks on the storage device.
+
+## Deleting
+
+- **`DELETE /v1/jobs/{id}`** deletes the job and its output, never its input.
+- **`DELETE /v1/files/{output}`** deletes the output and keeps the job.
+- **Deleting the input** (`DELETE /v1/files/{input}`) keeps a finished edit's output.
+
+## Errors
+
+At submit: `404` (no such file of your tenant), `409` `file_not_ready`, `file_deleted`,
+`file_failed`, `idempotency_key_reused`, `idempotency_key_in_progress`, `415` (not JSON), `422`
+`invalid_params` (a field out of its rules, a `stream` the probed file lacks), `invalid_ranges`
+(overlapping ranges of different actions; once the file was probed, a range after its end or too
+short to verify), `priority_not_allowed`.
+
+A failed job's `error.code`:
+
+| Code | Why |
+|---|---|
+| `range_out_of_bounds` | A range starts at or after the end of the recording |
+| `range_too_short` | A range is too short to verify in the output's codec |
+| `beep_too_high` | `beep.frequency_hz` is above 45 % of the output's sample rate (a telephone recording at 8 kHz edited to `archive` takes at most 3600 Hz) |
+| `media_check_failed` | The output did not pass its checks (format, silence, beep, length) |
+| `stream_not_found` | The `stream` does not exist in the file |
+| `unsupported_input`, `format_not_allowed`, `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` | As for [conversions](conversions.md#errors) |
+| `media_limit_exceeded` | A limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for the decoded audio the edit works on |
+| `media_failed`, `source_missing`, `invalid_request` | As for conversions |
+
+None is retried automatically.
+
+## What's next
+
+- [Conversions](conversions.md)
+- [Following a job](polling.md)
+- [Webhooks](webhooks.md)
+- [Errors](errors.md)
+- [The media sandbox](../security/media-sandbox.md)
