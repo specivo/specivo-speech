@@ -11,7 +11,7 @@ failure leaves no output behind.
 
 The result: ``output_file_ids`` (one, or one per channel in channel order with
 ``split``), ``outputs`` (each one's format and source channel), and a ``time_map``
-(``media.timemap``) from the input's timeline to the outputs' (the identity, or the
+(``core.timemap``) from the input's timeline to the outputs' (the identity, or the
 clip).
 
 Outcomes are those of the media pool (``workers.media_steps``): a refusal fails the job
@@ -30,10 +30,9 @@ from pathlib import Path
 from typing import Any
 
 from specivo_speech.blob.base import BlobStore, TenantBlobs
-from specivo_speech.core import conversions
+from specivo_speech.core import conversions, timemap
 from specivo_speech.core.errors import InvalidJobRequest, MediaRefused, SourceMissing
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.media import timemap
 from specivo_speech.media.convert import Converted, convert
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.store.engine import begin, commit_outcome_unknown
@@ -85,9 +84,9 @@ def result_of(
         {"file_id": file_id, "channel": out.channel, **out.format.describe(), "duration_ms": out.info.duration_ms}
         for file_id, out in zip(ids, converted.outputs, strict=True)
     ]
+    only = stored[0].file_id if len(stored) == 1 else None
     mapped = timemap.for_conversion(
-        job_id=job.id,
-        source_file_id=job.input_file_id,
+        timemap.Ids(job.id, job.input_file_id, only),
         source_duration_ms=converted.source.duration_ms if converted.source_duration_known else None,
         output_duration_ms=converted.outputs[0].info.duration_ms or 0,
         clip_start_ms=(options.start_ms or 0) if options.clipped else None,
@@ -215,5 +214,5 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
                 for blob in stored:
                     remove_quietly(blobs, blob.key)
             raise
-    release_source(blobs, job, source, request.source_retention)
+    release_source(blobs, job, source, request.source_retention, keep=[s.file_id for s in stored])
     log.info("Job %s converted (%d outputs, %.1fs of tools)", job.id, len(stored), converted.tool_secs)

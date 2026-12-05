@@ -84,14 +84,17 @@ class MediaInfo(ResponseModel):
 class FileResource(ResponseModel):
     id: uuid.UUID
     status: FileStatus = Field(
-        description="`ready` after an upload. `deleted`: the content is gone (deleted by the client, by "
-        "`retention.source = delete_on_success` of a job, or by expiry); the row stays while jobs refer to it."
+        description="`ready` after an upload. `deleted`: the content is gone (deleted by the client, with a "
+        "file it was made from, by `retention.source = delete_on_success` of a job, by an edit's `delete_source`, "
+        "or by expiry); the row stays while jobs refer to it, without `filename`, `client_ref`, `metadata` and "
+        "`sha256` (cleared in 0.2.0)."
     )
     role: str = open_string(
         FileRole,
         "`source` (an upload); `recognition`: the audio the recognisers get, made from a source by the media "
         "worker (FLAC, 16 kHz, mono; deleted with its source); `converted`: an output of a conversion job "
-        "(added in 0.2.0; deleted with its job, not with its source); later `edited`.",
+        "(added in 0.2.0; deleted with its job, and with its source since it holds the same audio); `edited`: the "
+        "output of an edit job (added in 0.2.0; deleted with its job, never with its source).",
     )
     derived_from: uuid.UUID | None = Field(default=None, description="The file this one was made from.")
     media: MediaInfo | None = Field(

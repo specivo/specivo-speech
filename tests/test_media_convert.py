@@ -12,11 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from specivo_speech.core import conversions
+from specivo_speech.core import conversions, timemap
 from specivo_speech.core.conversions import Channels, InvalidOptions, Preset
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media import convert as media_convert
-from specivo_speech.media import timemap
 from specivo_speech.media.convert import Expectation, Target, check_output, convert, targets, template
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import AudioStream, MediaInfo
@@ -432,7 +431,7 @@ def test_hostile_inputs_are_refused_as_before(work: Path) -> None:
 def test_a_whole_conversion_maps_as_the_identity() -> None:
     job, source = uuid.uuid4(), uuid.uuid4()
     mapped = timemap.for_conversion(
-        job_id=job, source_file_id=source, source_duration_ms=2000, output_duration_ms=2010, clip_start_ms=None
+        timemap.Ids(job, source), source_duration_ms=2000, output_duration_ms=2010, clip_start_ms=None
     )
     assert mapped["identity"] and mapped["format"] == "speech-time-map" and mapped["version"] == 1
     assert mapped["spans"] == [
@@ -442,7 +441,7 @@ def test_a_whole_conversion_maps_as_the_identity() -> None:
 
 def test_a_clip_maps_with_cuts_before_and_after() -> None:
     mapped = timemap.for_conversion(
-        job_id=uuid.uuid4(), source_file_id=None, source_duration_ms=3000, output_duration_ms=1500, clip_start_ms=500
+        timemap.Ids(uuid.uuid4(), None), source_duration_ms=3000, output_duration_ms=1500, clip_start_ms=500
     )
     assert not mapped["identity"]
     assert [

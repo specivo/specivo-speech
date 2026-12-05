@@ -195,7 +195,7 @@ async def test_hostile_files_fail_with_a_fixed_code_and_leave_nothing(
     assert resp.json()["error"]["code"] == code
     assert sorted(i.key for i in store.list("t/")) == before, "no partial output"
     with begin() as conn:
-        assert files.derived_copies(conn, north.context, uuid.UUID(file_id)) == []
+        assert files.derived_copies(conn, north.context, [uuid.UUID(file_id)]) == []
     assert store.scratch_dir is None or list(store.scratch_dir.iterdir()) == []
 
 
@@ -268,7 +268,7 @@ async def test_two_jobs_on_one_file_share_one_copy_and_delete_it_with_the_source
     for _ in range(2):
         assert _worker(store, ("media",)).round(threading.Event())
     with begin() as conn:
-        copies = files.derived_copies(conn, north.context, uuid.UUID(file_id))
+        copies = files.derived_copies(conn, north.context, [uuid.UUID(file_id)])
     assert len(copies) == 1
     assert len([i for i in store.list(f"t/{north.id}/") if "/files/" in i.key]) == 2  # upload + one copy
 
@@ -307,7 +307,7 @@ async def test_a_source_deleted_while_it_is_prepared_leaves_no_copy(
     job = _job(north, job_id)
     assert (job.status, job.error["code"]) == ("failed", "source_missing")
     with begin() as conn:
-        assert files.derived_copies(conn, north.context, uuid.UUID(file_id)) == []
+        assert files.derived_copies(conn, north.context, [uuid.UUID(file_id)]) == []
     assert sorted(i.key for i in store.list("t/")) == before, "the converted audio is not kept"
 
 
@@ -333,7 +333,7 @@ async def test_recognition_audio_as_input_goes_straight_to_inference(
     assert _job(north, job_id).status == "succeeded" and manager.seen == [(16000, 1, "FLAC")] * 2
     assert "preparing" not in _kinds(north, job_id)
     with begin() as conn:
-        assert files.derived_copies(conn, north.context, copy.id) == []
+        assert files.derived_copies(conn, north.context, [copy.id]) == []
 
 
 def test_a_job_moved_between_pools_too_often_fails(north: Tenant) -> None:
@@ -524,7 +524,7 @@ async def test_two_jobs_recording_their_copies_at_once_share_one(
     assert {_job(north, first).pool, _job(north, second).pool} == {"inference"}
     assert {_job(north, first).status, _job(north, second).status} == {"queued"}
     with begin() as conn:
-        assert len(files.derived_copies(conn, north.context, uuid.UUID(file_id))) == 1
+        assert len(files.derived_copies(conn, north.context, [uuid.UUID(file_id)])) == 1
     assert len([i for i in store.list(f"t/{north.id}/") if "/files/" in i.key]) == 2  # upload + one copy
 
 

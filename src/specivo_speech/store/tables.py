@@ -604,4 +604,29 @@ idempotency_keys = Table(
     info=TENANT,
 )
 
+DELETION_CAUSES = ("api", "delete_source", "retention", "job_delete")
+
+# What a deletion removed, kept after the content is gone (added in 0.2.0). Ids and
+# counts only, never a name or a checksum.
+deletion_receipts = Table(
+    "deletion_receipts",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    Column("cause", Text, nullable=False),
+    # No foreign keys: a receipt outlives the key and the job.
+    _uuid("key_id"),
+    _uuid("job_id"),
+    # The files marked deleted: the one asked for first, then what went with it.
+    Column("file_ids", JSONType, nullable=False),
+    Column("blobs", Integer, nullable=False, server_default=text("0")),
+    Column("blobs_removed", Integer, nullable=False, server_default=text("0")),
+    _created_at(),
+    Column("completed_at", UTCDateTime(), nullable=True),
+    UniqueConstraint("tenant_id", "id"),
+    CheckConstraint(_in("cause", DELETION_CAUSES), name="cause"),
+    CheckConstraint("blobs >= 0 AND blobs_removed >= 0 AND blobs_removed <= blobs", name="blobs"),
+    info=TENANT,
+)
+
 TENANT_TABLES = tuple(t for t in metadata.sorted_tables if t.info.get("tenant_scoped"))

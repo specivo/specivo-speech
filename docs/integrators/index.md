@@ -126,5 +126,7 @@ The complete contract is the [API reference](../api-reference.md), generated fro
 - [Following a job](polling.md)
 - [Webhooks](webhooks.md): be told when a job ends
 - [Conversions](conversions.md): playback copies, recognition audio, archive copies (added in 0.2.0)
+- [Edits](edits.md): silence, beep or cut time ranges, verified; time maps; deleting the source
+  with a receipt (added in 0.2.0)
 - [Languages](languages.md): detection, candidate lists, recordings that switch language
 - [Transcript format](transcript-format.md)

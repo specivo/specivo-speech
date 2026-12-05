@@ -202,6 +202,13 @@ Rules:
   memory, output and stderr, a scrubbed environment, the process group killed on
   every way out). No other module starts a process (`tests/test_media_runner.py`
   checks the source).
+- **Deleting files:** every deletion of a file's content goes through
+  `store.repos.deletions.delete_files` (the file and what holds its audio, refused while a
+  job reads one, tombstones without name or checksum, a receipt); the caller removes the
+  blobs and completes the receipt. An edit's ranges never reach ffmpeg: it decodes to raw
+  PCM, `media/edit_audio.py` edits the samples, and the encode reads raw PCM only
+  (`formats.PCM_INPUT`). One time-map format (`core/timemap.py`, schema
+  `schemas/speech-time-map-1.json`, `make time-map-schema`) serves conversions and edits.
 
 ## Build and test
 

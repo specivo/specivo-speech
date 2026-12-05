@@ -79,6 +79,7 @@ class TestCreateFromAFile:
                 "retention": {"source": "keep"},
             },
             "conversion": None,  # the member of another job type (added in 0.2.0)
+            "edit": None,
         }
 
     async def test_the_tenants_default_language_applies(self, client: AsyncClient) -> None:

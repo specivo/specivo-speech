@@ -99,6 +99,8 @@ class OutputFormat:
     bitrate_kbps: int | None = None
     muxer_options: tuple[str, ...] = ()
     rereads_output: bool = False
+    # Fixed encoder options (an edit's Opus runs in VoIP mode: see ``media.edit``).
+    encoder_options: tuple[str, ...] = ()
 
     @property
     def max_bytes_per_sec(self) -> int:
@@ -242,7 +244,7 @@ def template(options: Options, target: Target, max_secs: float, threads: int) ->
     args += ["-c:a", fmt.encoder]
     if fmt.bitrate_kbps is not None:
         args += ["-b:a", f"{fmt.bitrate_kbps}k"]
-    return [*args, *fmt.muxer_options, "-f", fmt.muxer, OUTPUT]
+    return [*args, *fmt.encoder_options, *fmt.muxer_options, "-f", fmt.muxer, OUTPUT]
 
 
 # -- what the output must hold --------------------------------------------------------
@@ -275,7 +277,7 @@ class Expectation:
         return cls(max_ms=max_ms, exact_ms=length, clip_ms=clip)
 
 
-def _check_format(fmt: OutputFormat, out: MediaInfo) -> None:
+def check_format(fmt: OutputFormat, out: MediaInfo) -> None:
     if out.stream_count != 1 or len(out.audio) != 1:
         raise MediaRefused("media_check_failed", "stream count")
     got = out.audio[0]
@@ -301,7 +303,7 @@ def _check_duration(out: MediaInfo, decoded: int, expect: Expectation) -> None:
 def check_output(fmt: OutputFormat, out: MediaInfo, decoded: int, expect: Expectation) -> None:
     """The output is what the format promises and holds the audio it should, else a
     ``MediaRefused`` (``media_check_failed``, ``duration_too_long``)."""
-    _check_format(fmt, out)
+    check_format(fmt, out)
     _check_duration(out, decoded, expect)
 
 
@@ -333,10 +335,11 @@ def exact_duration(info: MediaInfo) -> bool:
     return info.duration_ms is not None and not info.duration_estimated and not info.has_video
 
 
-def _choose_stream(info: MediaInfo, options: Options) -> AudioStream:
-    if options.stream >= len(info.audio):
-        raise MediaRefused("stream_not_found", f"stream {options.stream} of {len(info.audio)}")
-    return info.audio[options.stream]
+def choose_stream(info: MediaInfo, index: int) -> AudioStream:
+    """The audio stream ``index`` (counting audio streams from 0); ``stream_not_found``."""
+    if index >= len(info.audio):
+        raise MediaRefused("stream_not_found", f"stream {index} of {len(info.audio)}")
+    return info.audio[index]
 
 
 def _check_clip(info: MediaInfo, options: Options) -> None:
@@ -404,7 +407,7 @@ def _past_end(run: _Run, exc: MediaRefused) -> MediaRefused:
     return exc
 
 
-def _refusal(exc: ToolFailed) -> MediaRefused:
+def refusal(exc: ToolFailed) -> MediaRefused:
     log.debug("ffmpeg refused a file: %s", exc.result.stderr[-2000:])
     if exc.reason in LIMIT_REASONS:
         return MediaRefused("media_limit_exceeded", f"conversion {exc.reason}")
@@ -432,13 +435,13 @@ def _one(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Ou
     except ToolFailed as exc:
         if exc.reason == "signal":
             raise
-        raise _refusal(exc) from exc
+        raise refusal(exc) from exc
     checked = Path(tempfile.mkdtemp(prefix="checked-", dir=workdir))
     copy = take_output(written, checked, max_bytes)
     written.unlink()
     run.allowance.spend(copy.stat().st_size, result.seconds)
     try:
-        info = _probe_output(copy, run.policy, run.stop)
+        info = probe_output(copy, run.policy, run.stop)
     except MediaRefused as exc:
         raise _past_end(run, exc) from exc
     decoded = decoded_ms(copy, run.policy, secs, run.stop)
@@ -448,7 +451,7 @@ def _one(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Ou
     return Output(copy, info.with_duration(decoded), fmt, target.channel), result.seconds
 
 
-def _probe_output(path: Path, policy: MediaPolicy, stop: Callable[[], bool] | None) -> MediaInfo:
+def probe_output(path: Path, policy: MediaPolicy, stop: Callable[[], bool] | None) -> MediaInfo:
     """The probe of an output the service wrote: one it cannot read failed its check."""
     try:
         return media_probe.probe(path, path.parent, policy, stop)
@@ -480,7 +483,7 @@ def convert(
         raise MediaRefused("file_too_large")
     info = media_probe.probe(source, workdir, policy, stop)
     media_probe.check(info, policy)
-    stream = _choose_stream(info, options)
+    stream = choose_stream(info, options.stream)
     _check_clip(info, options)
     planned = targets(options, stream)
     secs = policy.budget_secs(info, source.stat().st_size)

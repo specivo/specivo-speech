@@ -37,7 +37,7 @@ TYPE = "conversion"
 _OPTION_FIELDS = ("preset", "container", "channels", "loudness", "stream", "start_ms", "end_ms")
 
 
-def _field(field: str, message: str) -> FieldError:
+def field_error(field: str, message: str) -> FieldError:
     return FieldError(location="body", field=field, code=FieldCode.INVALID_VALUE, message=message)
 
 
@@ -46,7 +46,7 @@ def options_of(body: ConversionRequest) -> conversions.Options:
     try:
         return conversions.parse(body.model_dump(mode="json", include=set(_OPTION_FIELDS)))
     except conversions.InvalidOptions as exc:
-        raise invalid_params(_field(field, message) for field, message in exc.problems) from None
+        raise invalid_params(field_error(field, message) for field, message in exc.problems) from None
 
 
 def _check_against_media(file: FileRow, options: conversions.Options) -> None:
@@ -55,7 +55,7 @@ def _check_against_media(file: FileRow, options: conversions.Options) -> None:
     streams = media.get("audio_streams")
     problems: list[FieldError] = []
     if isinstance(streams, list) and options.stream >= len(streams):
-        problems.append(_field("stream", f"The file has {len(streams)} audio stream(s), counted from 0."))
+        problems.append(field_error("stream", f"The file has {len(streams)} audio stream(s), counted from 0."))
     duration = media.get("duration_ms")
     # A video's duration is its header's until a conversion measured it: the worker decides.
     if (
@@ -64,12 +64,12 @@ def _check_against_media(file: FileRow, options: conversions.Options) -> None:
         and options.start_ms is not None
         and options.start_ms >= duration
     ):
-        problems.append(_field("start_ms", f"The recording is {duration} ms long; start before its end."))
+        problems.append(field_error("start_ms", f"The recording is {duration} ms long; start before its end."))
     if problems:
         raise invalid_params(problems)
 
 
-def _check_priority(conn: Connection, tenant: TenantContext, priority: int) -> None:
+def check_priority(conn: Connection, tenant: TenantContext, priority: int) -> None:
     own = tenants.get_own(conn, tenant)
     allowed = quotas.max_priority(own.quotas if own else None)
     if priority > allowed:
@@ -86,7 +86,7 @@ class _Submit:
     request_hash: str
 
     def __call__(self, conn: Connection, tenant: TenantContext) -> JobRow:
-        _check_priority(conn, tenant, self.body.priority)
+        check_priority(conn, tenant, self.body.priority)
         # FOR SHARE: a delete of the file waits until the job is in (and then refuses).
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
         _check_against_media(file, self.options)

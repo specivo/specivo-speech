@@ -1,0 +1,407 @@
+"""Edits: remove parts of a recording by time range. The options, the range rules and
+the verification windows, shared by the API (which refuses a bad request with 422) and
+the media worker (which runs the stored request). Values only: no tool, no I/O.
+
+An edit takes ranges on the source's timeline, each with an action:
+
+- ``silence`` (the default): the range becomes digital silence; the length is kept.
+- ``beep``: the range becomes a tone (``beep.frequency_hz``, ``beep.level_db``); the
+  length is kept.
+- ``cut``: the range is removed; everything after it moves earlier.
+
+How the ranges are applied (``apply``):
+
+1. Ranges of different actions must not overlap (touching is fine): ``InvalidRanges``.
+   Overlapping or touching ranges of the same action are merged. The order of the
+   request does not matter.
+2. A range that starts at or after the end of the recording is refused
+   (``range_out_of_bounds``); one that ends after it is clamped to it (a warning).
+3. ``pad_ms`` widens every range on both sides, never past 0 or the end, and never
+   into a range of another action: where two padded ranges of different actions would
+   overlap, they meet halfway between the ranges as given. Padded ranges of the same
+   action that touch are merged.
+
+Fades (``fade_ms``) are put in the kept audio next to an edited range: the audio fades
+out before it and back in after it, so the range itself is silent from its first to
+its last sample. A beep's tone fades in and out inside its range.
+
+Verification (in ``media.edit``) measures every ``silence`` and ``beep`` range in the
+decoded output, leaving out a guard at each edge where a lossy codec spreads the
+neighbouring audio (``GUARD_MS``), and for a beep its tone's fades. A range whose
+measured window would be shorter than ``MIN_MEASURED_MS`` cannot be verified and is
+refused (``range_too_short``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+from specivo_speech.core import conversions
+from specivo_speech.core.conversions import Channels, Container, Preset
+
+MAX_OPERATIONS = 1000
+MAX_PAD_MS = 2000
+MAX_FADE_MS = 500
+DEFAULT_FADE_MS = 20
+MIN_BEEP_HZ = 200
+MAX_BEEP_HZ = 4000
+DEFAULT_BEEP_HZ = 1000
+MIN_BEEP_DB = -60
+MAX_BEEP_DB = -6
+DEFAULT_BEEP_DB = -18
+# Ranges are on a timeline no longer than any deployment accepts.
+MAX_MS = conversions.MAX_CLIP_MS
+
+# A silenced range is silent when no sample of its measured window, on any channel,
+# peaks above this (dBFS).
+SILENCE_MAX_DBFS = -80.0
+# A beep's window must hold this share of its energy at the tone's frequency, and its
+# level must be within this many dB of the tone's.
+BEEP_MIN_TONE_SHARE = 0.9
+BEEP_LEVEL_TOLERANCE_DB = 3.0
+# A cut output's length: the source's minus the cuts, within this.
+CUT_TOLERANCE_MS = 50
+# The edge of a range left out of the measurement, by output codec: how far a lossy
+# codec spreads the audio next to the range into it (measured on white noise at -1
+# dBFS next to the range: Opus in VoIP mode decays below -84 dBFS within 50 ms, AAC-LC
+# within 5 ms; FLAC is exact).
+GUARD_MS = {"opus": 60, "aac": 20, "flac": 0}
+# The shortest window a lossy output is measured over.
+MIN_MEASURED_MS = 10
+
+
+class Action(StrEnum):
+    SILENCE = "silence"
+    BEEP = "beep"
+    CUT = "cut"
+
+
+SAME = "same"
+OUTPUT_PRESETS = (SAME, *(p.value for p in Preset))
+
+
+@dataclass(frozen=True, order=True)
+class Range:
+    """A range of the source in whole milliseconds, ``[start_ms, end_ms)``."""
+
+    start_ms: int
+    end_ms: int
+    action: Action = Action.SILENCE
+
+    def to_json(self) -> dict[str, Any]:
+        return {"action": str(self.action), "start_ms": self.start_ms, "end_ms": self.end_ms}
+
+    @property
+    def length_ms(self) -> int:
+        return self.end_ms - self.start_ms
+
+
+@dataclass(frozen=True)
+class Beep:
+    frequency_hz: int = DEFAULT_BEEP_HZ
+    level_db: int = DEFAULT_BEEP_DB
+
+
+@dataclass(frozen=True)
+class Output:
+    """The output's format as asked: a preset, or ``same`` (resolved against the source
+    by ``resolve``)."""
+
+    preset: str = SAME
+    container: Container | None = None
+    channels: Channels | None = None  # None: ``keep``, except ``mono`` for recognition
+
+
+@dataclass(frozen=True)
+class EditOptions:
+    """An edit as it runs: every default filled in."""
+
+    ranges: tuple[Range, ...]
+    pad_ms: int = 0
+    fade_ms: int = DEFAULT_FADE_MS
+    beep: Beep = field(default_factory=Beep)
+    output: Output = field(default_factory=Output)
+    stream: int = 0
+    delete_source: bool = False
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "operations": [r.to_json() for r in self.ranges],
+            "pad_ms": self.pad_ms,
+            "fade_ms": self.fade_ms,
+            "beep": {"frequency_hz": self.beep.frequency_hz, "level_db": self.beep.level_db},
+            "output": {
+                "preset": self.output.preset,
+                "container": str(self.output.container) if self.output.container else None,
+                "channels": str(self.output.channels) if self.output.channels else None,
+            },
+            "stream": self.stream,
+            "delete_source": self.delete_source,
+        }
+
+
+Problems = list[tuple[str, str]]
+
+
+class InvalidEdit(ValueError):
+    """The options break a rule: ``problems`` holds ``(field, message)`` pairs."""
+
+    def __init__(self, problems: Problems) -> None:
+        super().__init__("; ".join(f"{name}: {message}" for name, message in problems))
+        self.problems = problems
+
+
+class InvalidRanges(InvalidEdit):
+    """The ranges conflict with each other or with the recording."""
+
+
+# -- parsing --------------------------------------------------------------------------------
+
+
+def _int(value: object, name: str, bounds: tuple[int, int], problems: Problems) -> int:
+    low, high = bounds
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        problems.append((name, f"An integer from {low} to {high}."))
+        return low
+    return value
+
+
+def _choice[E: StrEnum](kind: type[E], value: object, name: str, problems: Problems) -> E | None:
+    if value is None:
+        return None
+    try:
+        return kind(str(value))
+    except ValueError:
+        problems.append((name, f"One of {', '.join(v.value for v in kind)}."))
+        return None
+
+
+def _range(given: object, index: int, problems: Problems) -> Range | None:
+    name = f"operations[{index}]"
+    if not isinstance(given, Mapping):
+        problems.append((name, "An object with `start_ms` and `end_ms`."))
+        return None
+    action = _choice(Action, given.get("action") or Action.SILENCE, f"{name}.action", problems)
+    start = _int(given.get("start_ms"), f"{name}.start_ms", (0, MAX_MS - 1), problems)
+    end = _int(given.get("end_ms"), f"{name}.end_ms", (1, MAX_MS), problems)
+    if end <= start:
+        problems.append((f"{name}.end_ms", "After `start_ms`."))
+        return None
+    return Range(start, end, action or Action.SILENCE)
+
+
+def _ranges(given: object, problems: Problems) -> tuple[Range, ...]:
+    if not isinstance(given, Sequence) or isinstance(given, str | bytes) or not 1 <= len(given) <= MAX_OPERATIONS:
+        problems.append(("operations", f"A list of 1 to {MAX_OPERATIONS} ranges."))
+        return ()
+    found = [_range(item, i, problems) for i, item in enumerate(given)]
+    return tuple(r for r in found if r is not None)
+
+
+def _output(given: object, problems: Problems) -> Output:
+    """``"same"``, a preset name, or ``{"preset", "container", "channels"}``."""
+    if given is None or isinstance(given, str):
+        given = {"preset": given or SAME}
+    if not isinstance(given, Mapping):
+        problems.append(("output", "A preset name or an object with `preset`."))
+        return Output()
+    preset = str(given.get("preset") or SAME)
+    if preset not in OUTPUT_PRESETS:
+        problems.append(("output.preset", f"One of {', '.join(OUTPUT_PRESETS)}."))
+        preset = SAME
+    container = _choice(Container, given.get("container"), "output.container", problems)
+    channels = _choice(Channels, given.get("channels"), "output.channels", problems)
+    if container is not None and preset != Preset.PLAYBACK:
+        problems.append(("output.container", "Only the `playback` preset has a choice of container."))
+    if channels == Channels.SPLIT:
+        problems.append(("output.channels", "An edit writes one output: `mono` or `keep`."))
+    if channels == Channels.KEEP and preset == Preset.RECOGNITION:
+        problems.append(("output.channels", "Recognition audio is mono."))
+    return Output(preset=preset, container=container, channels=channels)
+
+
+def parse(given: Mapping[str, Any]) -> EditOptions:
+    """The options of a request (``request.edit`` of a job, or the API body as plain
+    values) with the defaults filled in; ``InvalidEdit`` lists every problem, and
+    ``InvalidRanges`` when only the ranges conflict. Unknown keys are ignored (the API
+    refuses them before this)."""
+    problems: Problems = []
+    ranges = _ranges(given.get("operations"), problems)
+    beep: Mapping[str, Any] = given.get("beep") or {}
+    options = EditOptions(
+        ranges=ranges,
+        pad_ms=_int(given.get("pad_ms", 0), "pad_ms", (0, MAX_PAD_MS), problems),
+        fade_ms=_int(given.get("fade_ms", DEFAULT_FADE_MS), "fade_ms", (0, MAX_FADE_MS), problems),
+        beep=Beep(
+            frequency_hz=_int(
+                beep.get("frequency_hz", DEFAULT_BEEP_HZ), "beep.frequency_hz", (MIN_BEEP_HZ, MAX_BEEP_HZ), problems
+            ),
+            level_db=_int(beep.get("level_db", DEFAULT_BEEP_DB), "beep.level_db", (MIN_BEEP_DB, MAX_BEEP_DB), problems),
+        ),
+        output=_output(given.get("output"), problems),
+        stream=_int(given.get("stream", 0), "stream", (0, conversions.MAX_STREAM_INDEX), problems),
+        delete_source=given.get("delete_source") is True,
+    )
+    if problems:
+        raise InvalidEdit(problems)
+    conflicts = conflicting(options.ranges)
+    if conflicts:
+        raise InvalidRanges(conflicts)
+    return options
+
+
+# -- the ranges ---------------------------------------------------------------------------
+
+
+def conflicting(ranges: Sequence[Range]) -> Problems:
+    """Ranges of different actions that overlap (by their index in ``ranges``)."""
+    order = sorted(range(len(ranges)), key=lambda i: ranges[i])
+    problems: Problems = []
+    furthest: dict[Action, int] = {}  # per action, the range seen so far that ends last
+    for i in order:
+        current = ranges[i]
+        for action, j in furthest.items():
+            if action != current.action and ranges[j].end_ms > current.start_ms:
+                problems.append((f"operations[{i}]", f"Overlaps operations[{j}] ({ranges[j].action})."))
+        j = furthest.get(current.action, -1)
+        if j < 0 or ranges[j].end_ms < current.end_ms:
+            furthest[current.action] = i
+    return problems
+
+
+def out_of_bounds(ranges: Sequence[Range], duration_ms: int) -> Problems:
+    """Ranges that start at or after the end of a recording ``duration_ms`` long."""
+    return [
+        (f"operations[{i}].start_ms", f"The recording is {duration_ms} ms long; start before its end.")
+        for i, r in enumerate(ranges)
+        if r.start_ms >= duration_ms
+    ]
+
+
+def _merge(ranges: Iterable[Range]) -> list[Range]:
+    """Sorted ranges with the overlapping or touching ones of the same action merged
+    (ranges of different actions never overlap here)."""
+    merged: list[Range] = []
+    for r in sorted(ranges):
+        last = merged[-1] if merged else None
+        if last is not None and last.action == r.action and r.start_ms <= last.end_ms:
+            merged[-1] = Range(last.start_ms, max(last.end_ms, r.end_ms), r.action)
+        else:
+            merged.append(r)
+    return merged
+
+
+def _halfway(left: Range, right: Range) -> int:
+    return left.end_ms + (right.start_ms - left.end_ms) // 2
+
+
+def _limits(ranges: Sequence[Range], duration_ms: int) -> list[tuple[int, int]]:
+    """How far each range may grow: to halfway to the nearest range of another action
+    on each side (the gap after the last range of its own action before it), within
+    ``[0, duration_ms]``."""
+    count = len(ranges)
+    low = [0] * count
+    high = [duration_ms] * count
+    for i in range(1, count):
+        prev, cur = ranges[i - 1], ranges[i]
+        low[i] = _halfway(prev, cur) if prev.action != cur.action else low[i - 1]
+    for i in range(count - 2, -1, -1):
+        cur, nxt = ranges[i], ranges[i + 1]
+        high[i] = _halfway(cur, nxt) if cur.action != nxt.action else high[i + 1]
+    return list(zip(low, high, strict=True))
+
+
+@dataclass(frozen=True)
+class Applied:
+    """The ranges as they run: sorted, merged, padded and clamped."""
+
+    ranges: tuple[Range, ...]
+    clamped: int  # ranges that ended after the recording and were clamped
+
+
+def apply(ranges: Sequence[Range], pad_ms: int, duration_ms: int) -> Applied:
+    """The ranges of an edit of a recording ``duration_ms`` long, as the module
+    docstring says. ``InvalidRanges`` when ranges of different actions overlap or a
+    range starts at or after the end."""
+    problems = conflicting(ranges) + out_of_bounds(ranges, duration_ms)
+    if problems:
+        raise InvalidRanges(problems)
+    clamped = sum(1 for r in ranges if r.end_ms > duration_ms)
+    given = _merge(Range(r.start_ms, min(r.end_ms, duration_ms), r.action) for r in ranges)
+    padded = [
+        Range(max(r.start_ms - pad_ms, low), min(r.end_ms + pad_ms, high), r.action)
+        for r, (low, high) in zip(given, _limits(given, duration_ms), strict=True)
+    ]
+    return Applied(ranges=tuple(_merge(padded)), clamped=clamped)
+
+
+def total_cut_ms(ranges: Iterable[Range]) -> int:
+    return sum(r.length_ms for r in ranges if r.action == Action.CUT)
+
+
+# -- the output -------------------------------------------------------------------------
+
+
+def resolve(output: Output, codec: str | None, container: str | None) -> conversions.Options:
+    """The preset an edit writes: the one asked for, or for ``same`` the one that keeps
+    the source's codec: Opus → ``playback`` (WebM from Matroska or WebM, else Ogg), AAC →
+    ``playback-aac``, anything else → ``archive`` (lossless FLAC). Channels ``keep``
+    unless asked otherwise (recognition audio is mono)."""
+    preset_container = output.container
+    if output.preset != SAME:
+        preset = Preset(output.preset)
+    elif codec == "opus":
+        preset = Preset.PLAYBACK
+        names = (container or "").split(",")
+        preset_container = Container.WEBM if {"webm", "matroska"} & set(names) else Container.OGG
+    elif codec == "aac":
+        preset = Preset.PLAYBACK_AAC
+    else:
+        preset = Preset.ARCHIVE
+    if preset == Preset.PLAYBACK and preset_container is None:
+        preset_container = conversions.DEFAULT_CONTAINER
+    default = Channels.MONO if preset == Preset.RECOGNITION else Channels.KEEP
+    return conversions.Options(preset=preset, container=preset_container, channels=output.channels or default)
+
+
+def output_codec(preset: Preset) -> str:
+    """The codec a preset writes, as a probe names it."""
+    return {Preset.PLAYBACK: "opus", Preset.PLAYBACK_AAC: "aac"}.get(preset, "flac")
+
+
+def tone_fade_ms(r: Range, fade_ms: int) -> int:
+    """The fade in and out of a beep's tone, inside its range."""
+    return min(fade_ms, r.length_ms // 4)
+
+
+def measured_window(r: Range, guard_ms: int, fade_ms: int) -> tuple[int, int]:
+    """The part of a ``silence`` or ``beep`` range (on the output's timeline) that is
+    measured: the range less the codec's guard at each edge, and a beep's tone fades."""
+    edge = guard_ms + (tone_fade_ms(r, fade_ms) if r.action == Action.BEEP else 0)
+    return r.start_ms + edge, r.end_ms - edge
+
+
+def too_short(ranges: Iterable[Range], codec: str, fade_ms: int) -> Problems:
+    """``silence`` and ``beep`` ranges that cannot be verified in an output of ``codec``:
+    their measured window is shorter than ``MIN_MEASURED_MS`` (1 ms for a lossless
+    output)."""
+    guard = GUARD_MS.get(codec, max(GUARD_MS.values()))
+    least = MIN_MEASURED_MS if guard else 1
+    problems: Problems = []
+    for r in ranges:
+        if r.action == Action.CUT:
+            continue
+        start, end = measured_window(r, guard, fade_ms)
+        if end - start < least:
+            need = r.length_ms + least - (end - start)
+            problems.append(
+                (
+                    "operations",
+                    f"The {r.action} range {r.start_ms}-{r.end_ms} ms is too short to verify in {codec}: "
+                    f"at least {need} ms after padding (raise `pad_ms` or choose a lossless output).",
+                )
+            )
+    return problems

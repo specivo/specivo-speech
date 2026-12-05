@@ -33,7 +33,7 @@ While it runs:
 
 - `stage` is `preparing` (the media worker probes and converts the upload), then `vad`,
   `recognition`, `alignment`, `diarization`; a [conversion](conversions.md) shows `converting`
-  (added in 0.2.0);
+  and an [edit](edits.md) `editing` (added in 0.2.0);
 - `progress` goes from 0 to 1, weighted by stage, with recognition the largest share;
 - `stages[]` lists each planned stage with its status, model, tries and duration;
 - `attempt` and `max_attempts` count the tries of the whole job.

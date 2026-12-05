@@ -223,11 +223,13 @@ def scan(conn: Connection, tenant: TenantContext, bounds: ScanBounds, budget: in
 
 
 @tenant_scoped
-def reads_file(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> bool:
-    """A queued or running job reads the file: its input is the file, a live
-    recognition copy of the file, or, when the file is such a copy, the file it was
-    made from (a job of the source reads the copy; a job of the copy keeps its source,
-    which goes with the copy)."""
+def reads_file(
+    conn: Connection, tenant: TenantContext, file_id: uuid.UUID, except_job: uuid.UUID | None = None
+) -> bool:
+    """A queued or running job (other than ``except_job``) reads the file: its input is
+    the file, a live recognition copy of the file, or, when the file is such a copy, the
+    file it was made from (a job of the source reads the copy; a job of the copy keeps
+    its source, which goes with the copy)."""
     mine = files.c.tenant_id == tenant.tenant_id
     recognition = files.c.role == "recognition"
     copies = select(files.c.id).where(
@@ -243,6 +245,8 @@ def reads_file(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> b
         jobs.c.input_file_id.in_(ids),
         jobs.c.status.in_([_QUEUED, _RUNNING]),
     )
+    if except_job is not None:
+        stmt = stmt.where(jobs.c.id != except_job)
     return conn.execute(stmt.limit(1)).first() is not None
 
 

@@ -21,13 +21,15 @@ from specivo_speech.api.v1.schemas.jobs import (
     JobStatus,
 )
 from specivo_speech.api.v1.services.creates import Answer, job_location
+from specivo_speech.api.v1.services.files import remove_blobs
 from specivo_speech.blob.base import BlobStore
+from specivo_speech.core.errors import FileInUse
 from specivo_speech.core.ids import time_bound
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.failures import job_cancelled
 from specivo_speech.store.engine import abegin
-from specivo_speech.store.repos import files, job_events, jobs, transcripts
+from specivo_speech.store.repos import deletions, files, job_events, jobs, transcripts
 from specivo_speech.store.repos.jobs import ScanBounds, ScannedJob
 from specivo_speech.store.rows import JobRow
 
@@ -135,56 +137,59 @@ async def retry(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
 
 
 def _output_ids(job: JobRow) -> list[uuid.UUID]:
-    """The files a job wrote (a conversion's ``result.output_file_ids``)."""
+    """The files a job wrote (a conversion's or an edit's ``result.output_file_ids``)."""
     found = (job.result or {}).get("output_file_ids") or []
     return [uuid.UUID(str(file_id)) for file_id in found]
 
 
-_OUTPUT_ROLE = "converted"
+_OUTPUT_ROLES = ("converted", "edited")
 
 
-def _delete_outputs(conn: Connection, tenant: TenantContext, job: JobRow) -> list[str]:
-    """Mark the job's outputs deleted (and their recognition copies); the blob keys to
-    remove. 409 ``file_in_use`` while a queued or running job reads one of them."""
-    keys: list[str] = []
-    for file_id in _output_ids(job):
-        output = files.get(conn, tenant, file_id, lock="update")
-        if output is None or output.status == "deleted" or output.role != _OUTPUT_ROLE:
-            continue
-        if output.derived_from_id != job.input_file_id:  # never the input, nor a copy of another file
-            continue
-        files.derived_copies(conn, tenant, file_id, lock="update")  # a job being created from a copy
-        if jobs.reads_file(conn, tenant, file_id):
-            message = "A queued or running job reads an output of this job; cancel it first."
-            raise ApiError(409, ErrorCode.FILE_IN_USE, message)
-        files.mark_deleted(conn, tenant, file_id)
-        keys += [key for key in (output.blob_key, *files.delete_copies(conn, tenant, file_id)) if key]
-    return keys
+def _outputs(conn: Connection, tenant: TenantContext, job: JobRow) -> list[uuid.UUID]:
+    """The job's live outputs: files of an output role made from the job's input (never
+    the input, nor a file of another job's source)."""
+    found = files.get_many(conn, tenant, _output_ids(job))
+    return [
+        f.id
+        for f in found
+        if f.status != "deleted" and f.role in _OUTPUT_ROLES and f.derived_from_id == job.input_file_id
+    ]
 
 
-def _delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> set[str]:
+def _delete(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, key_id: uuid.UUID | None
+) -> tuple[set[str], deletions.Deletion]:
     job = _found(jobs.get(conn, tenant, job_id, lock="update"))
     transcript_id = (job.result or {}).get("transcript_id")
     keys = transcripts.blob_keys(conn, tenant, [uuid.UUID(transcript_id)]) if transcript_id else set()
     if job.status in _OPEN:
         raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
-    keys |= set(_delete_outputs(conn, tenant, job))
+    asked = deletions.Asked("job_delete", key_id=key_id, job_id=job_id)
+    try:
+        deletion = deletions.delete_files(conn, tenant, _outputs(conn, tenant, job), asked)
+    except FileInUse:
+        message = "A queued or running job reads an output of this job; cancel it first."
+        raise ApiError(409, ErrorCode.FILE_IN_USE, message) from None
     if not jobs.delete(conn, tenant, job_id):  # conditional on status: never an open job
         raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
-    return keys
+    return keys, deletion
 
 
-async def delete(tenant: TenantContext, job_id: uuid.UUID, store: BlobStore) -> None:
+async def delete(
+    tenant: TenantContext, job_id: uuid.UUID, store: BlobStore, key_id: uuid.UUID | None = None
+) -> uuid.UUID | None:
     """The job, its events, its transcript and its output files go; the input file stays
-    (a resource of its own)."""
+    (a resource of its own). The receipt of the outputs' deletion, when there were any."""
     async with abegin(tenant) as conn:
-        keys = await conn.run_sync(_delete, tenant, job_id)
+        keys, deletion = await conn.run_sync(_delete, tenant, job_id, key_id)
     blobs = store.for_tenant(tenant)
     for key in keys:
         try:
             await blob_io(blobs.delete, key)
         except Exception as exc:
-            log.warning("Could not remove a transcript or output of job %s: %s", job_id, str(exc).strip()[:200])
+            log.warning("Could not remove a transcript of job %s: %s", job_id, str(exc).strip()[:200])
+    await remove_blobs(tenant, store, deletion)
+    return deletion.receipt_id
 
 
 # -- history -----------------------------------------------------------------------
