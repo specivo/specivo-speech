@@ -102,18 +102,30 @@ The deployment files changed too (the compose examples, `.env.example` and the `
     empty; set `TORCH_NUM_THREADS` to the container's `cpus` (the example does). Figures applied
     to a model from another of its class now show `measured: false` and `measured_as: <id>` in
     `GET /v1/capabilities`.
+13. **Realtime worker: fairness, status, pool settings.** No step is needed. The waiting room of
+    each pinned model is now shared fairly between tenants (a client that floods it loses its
+    newest waiting request to another tenant's, which answers `503 busy` as before), and the
+    model passes to tenants in turn. `GET /v1/recognize/status` (operator key) is new; route
+    `/v1/recognize/status` to the realtime worker at your proxy if it matches exact paths. The
+    database pools are now settings with the former values as defaults: `API_DB_POOL_SIZE` (10),
+    `API_DB_POOL_MAX_OVERFLOW` (20), `API_DB_POOL_TIMEOUT_SECS` (10), `REALTIME_DB_POOL_SIZE`
+    (2), `REALTIME_DB_POOL_MAX_OVERFLOW` (4), `REALTIME_DB_POOL_TIMEOUT_SECS` (3, shorter than
+    `RECOGNIZE_DEADLINE_SECONDS` or the worker refuses to start). `REALTIME_SHARED_GATE`
+    (default `false`) runs one recognition at a time over every pinned model
+    ([Settings](operators/settings.md#realtime-worker)).
 
 ### The 0.1.0 realtime routes are removed
 
 `POST /api/v1/recognize`, `GET /api/v1/recognize/health` and `GET /api/v1/recognize/status`,
 deprecated in 0.2.0, are removed: the realtime worker answers them `404 not_found`. It serves
-`POST /v1/recognize`, `GET /healthz`, `GET /readyz` and `GET /metrics`.
+`POST /v1/recognize`, `GET /v1/recognize/status` (new in 0.3.0), `GET /healthz`, `GET /readyz`
+and `GET /metrics`.
 
 | 0.1.0 route | Use instead |
 |---|---|
 | `POST /api/v1/recognize` | `POST /v1/recognize` |
 | `GET /api/v1/recognize/health` | `GET /readyz` |
-| `GET /api/v1/recognize/status` | No `/v1` route yet. `GET /readyz` tells whether every pinned model is warm; the worker's metrics (`GET /metrics` with an `operator` key, or `METRICS_PORT`) and its log show the rest |
+| `GET /api/v1/recognize/status` | `GET /v1/recognize/status` with an `operator` key: per pinned model `ready`, `waiting`, `busy`, `idle_secs` and `load_error`, and the decode and body slots in use |
 
 To move a client written for 0.1.0:
 

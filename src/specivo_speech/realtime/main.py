@@ -12,6 +12,8 @@ Routes:
 
 - ``POST /v1/recognize`` (added in 0.2.0): the ``/v1`` contract (``api.v1.routers.recognize``),
   key check and error body as every ``/v1`` route (``api.v1.security.require``).
+- ``GET /v1/recognize/status`` (added in 0.3.0): the pinned models, gates and slots of this
+  worker, to a key with the ``operator`` scope (``realtime.status``).
 - ``GET /healthz`` (the process answers) and ``GET /readyz`` (every pinned model warm and
   the database answering), no key.
 - ``GET /metrics`` (added in 0.3.0): the process's metrics, to a key with the ``operator``
@@ -41,10 +43,10 @@ from specivo_speech.api.v1.routers import recognize as contract
 from specivo_speech.api.v1.routers._contract import route
 from specivo_speech.api.v1.routers.service import METRICS_ROUTE, get_metrics
 from specivo_speech.api.v1.schemas.health import Liveness, Readiness
-from specivo_speech.api.v1.schemas.recognize import RecognizeQuery
+from specivo_speech.api.v1.schemas.recognize import RecognizeQuery, RecognizeStatus
 from specivo_speech.core import observability
 from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
-from specivo_speech.realtime import flow, http, usage
+from specivo_speech.realtime import flow, http, status, usage
 from specivo_speech.realtime.pinned import PinnedModels, build
 from specivo_speech.realtime.service import RecognizeService
 from specivo_speech.store import engine as store_engine
@@ -105,8 +107,8 @@ def create_app(
     )
     app.state.models = models if models is not None else (PinnedModels.of(service) if service else None)
     app.state.settings = settings or get_realtime_settings()
-    app.state.decode_slots = asyncio.Semaphore(flow.MAX_PARALLEL_DECODES)
-    app.state.body_slots = asyncio.Semaphore(flow.MAX_PARALLEL_BODIES)
+    app.state.decode_slots = flow.Slots(flow.MAX_PARALLEL_DECODES)
+    app.state.body_slots = flow.Slots(flow.MAX_PARALLEL_BODIES)
     app.state.abandoned_rows = usage.AbandonedRows()
     http.install(app)
 
@@ -116,6 +118,7 @@ def create_app(
         "/metrics", get_metrics, methods=["GET"], response_class=Response, include_in_schema=False, **METRICS_ROUTE
     )
     app.add_api_route(http.RECOGNIZE_PATH, recognize, methods=["POST"], **contract.route_kwargs())
+    app.add_api_route(http.STATUS_PATH, recognize_status, methods=["GET"], **contract.status_route_kwargs())
     return app
 
 
@@ -132,8 +135,10 @@ async def _start(app: FastAPI) -> bool:
 
     await asyncio.to_thread(prepare_schema, api_settings.migrate_on_start)
     # Key lookups and usage records only: a small pool (the API's default is sized for
-    # uploads), and a short wait for a connection, well inside a request's deadline.
-    store_engine.configure(async_=store_engine.make_async_engine(pool_size=2, max_overflow=4, pool_timeout=3))
+    # uploads), and a short wait for a connection, well inside a request's deadline
+    # (REALTIME_DB_POOL_*, core.settings_database).
+    pool = app.state.settings.realtime_pool_options()
+    store_engine.configure(async_=store_engine.make_async_engine(**pool))
     app.state.models = models
     app.state.observed = observability.start("realtime", app.state.settings, _ready_from_thread(app))
     app.state.loader = asyncio.create_task(asyncio.to_thread(app.state.models.load_and_warm_up))
@@ -177,6 +182,12 @@ async def readyz(request: Request) -> Readiness:
 
 
 # -- /v1/recognize ------------------------------------------------------------------
+
+
+async def recognize_status(request: Request) -> RecognizeStatus:
+    """The worker's pinned models, gates and slots (``realtime.status``); the `operator` scope."""
+    state = request.app.state
+    return status.snapshot(state.models, state.settings, state.decode_slots, state.body_slots)
 
 
 async def recognize(

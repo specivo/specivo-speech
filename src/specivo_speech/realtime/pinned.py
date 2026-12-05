@@ -6,6 +6,12 @@ never unloaded, checked together against ``REALTIME_MEMORY_BUDGET_MB`` /
 ``REALTIME_GPU_MEMORY_BUDGET_MB``, loaded only from ``MODELS_DIR``), then each is warmed up
 by its ``RecognizeService``, which keeps the gate, the waiting limit, the windowing and the
 keep-warm of one model. The worker is ready only when every pinned model is.
+
+With ``REALTIME_SHARED_GATE`` the pinned models share the first one's gate: one recognition
+runs at a time on the worker, the waiting room (``RECOGNIZE_MAX_WAITING``) is one for all of
+them, and its tenants' shares and turns count over every model. Keep-warm is unchanged: it
+takes the gate only when it is free and nobody waits, so with a shared gate it never runs
+while any model recognises.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ class PinnedModels:
         entries: Sequence[ModelEntry],
         prepare: Callable[[], None] | None = None,
         device: str = "cpu",
+        shared_gate: bool = False,
     ) -> None:
         if not services or len(services) != len(entries):
             raise ValueError("one service per pinned model, at least one")
@@ -37,6 +44,9 @@ class PinnedModels:
         for service in services:
             service.peers = [s for s in services if s is not service]
             service.keep_warm_decode_lock = services[0].keep_warm_decode_lock
+            if shared_gate:
+                service.gate = services[0].gate
+        self.shared_gate = shared_gate
         self.device = device
         self._prepare = prepare
         self._load_error: str | None = None
@@ -58,12 +68,19 @@ class PinnedModels:
         return all(s.ready for s in self.services.values())
 
     @property
+    def prepare_error(self) -> str | None:
+        """Why loading the pinned models through the pool failed (every model stays not
+        ready); None when it did not."""
+        return self._load_error
+
+    @property
     def load_error(self) -> str | None:
         return self._load_error or next((s.load_error for s in self.services.values() if s.load_error), None)
 
     @property
     def waiting(self) -> int:
-        return sum(s.gate.waiting for s in self.services.values())
+        """Requests waiting for a gate, over every pinned model."""
+        return sum(s.waiting for s in self.services.values())
 
     @property
     def idle_secs(self) -> float:
@@ -151,4 +168,4 @@ def build(cfg: RealtimeSettings) -> PinnedModels:
         )
         for entry in entries
     ]
-    return PinnedModels(services, entries, prepare=pool.load_warm, device=cfg.device)
+    return PinnedModels(services, entries, prepare=pool.load_warm, device=cfg.device, shared_gate=cfg.shared_gate)

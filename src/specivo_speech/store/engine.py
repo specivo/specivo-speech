@@ -111,9 +111,13 @@ def sync_engine() -> Engine:
 
 
 def async_engine() -> AsyncEngine:
+    """The configured async engine, else one with the API's pool (``API_DB_POOL_*``); the
+    realtime worker configures its own (``REALTIME_DB_POOL_*``)."""
     global _async
     if _async is None:
-        _async = make_async_engine(pool_size=10, max_overflow=20, pool_timeout=10)
+        from specivo_speech.core.settings import get_settings
+
+        _async = make_async_engine(**get_settings().api_pool_options())
     return _async
 
 
