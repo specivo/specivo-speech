@@ -132,13 +132,17 @@ refused at submit with `422 model_unavailable`. Size each worker for the models 
   job still runs, but slower. With `0`, the budget is 75 % of `mem_limit`.
 - **`speech-realtime`.** `REALTIME_MEMORY_BUDGET_MB` must hold every pinned model
   (`REALTIME_MODELS`) together, and `mem_limit` the budget plus the process. The example pins
-  `gigaam-v4-ctc` (1900 MB) in a budget of `2000` and `mem_limit: 2g`. A pinned model that does
+  `gigaam-v4-ctc` in a budget of `2000` and `mem_limit: 2g`: its 1900 MB is a measured peak
+  of the whole process, so little room is needed beyond it. A pinned model that does
   not fit keeps the worker not ready (`/readyz` 503) with a log line that says why.
 - **Threads.** Keep `WHISPER_THREADS` at most the container's `cpus` (the example sets `2` on
   both workers); lower `WHISPER_BATCH_SIZE` to lower the decode peak.
 
-The catalogue figures are estimates, and some are high (the CPU figure of `whisper-small` is a
-decode peak). Once you have measured a model on your hardware, correct its figure in a catalogue
+The catalogue figures are estimates. Some are high (the CPU figure of `whisper-small` is a
+measured decode peak), and some are low: the CPU figures of `whisper-medium` (5000 MB) and
+`whisper-large-v3-turbo` (6000 MB) are unmeasured and below small's measured peak, so they fit
+the example's budget but can exceed its `mem_limit`. Measure a model before you run it under a
+tight limit. Once you have measured a model on your hardware, correct its figure in a catalogue
 overlay (`MODELS_OVERLAY_DIR`, see
 [Models](models.md#adding-or-changing-models-the-overlay)) instead of raising the limits.
 

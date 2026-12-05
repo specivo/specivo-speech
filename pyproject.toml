@@ -87,8 +87,9 @@ daemon-cpu = [
 ]
 
 # --------------------------------------------------------------------------
-# GigaAM only, no WhisperX: a small CPU image for the realtime worker and a GigaAM
-# daemon. The `cpu` image target installs it with `server`. Torch from pytorch-cpu.
+# GigaAM only, no WhisperX and no Silero VAD: a small CPU image for a realtime worker
+# that pins only GigaAM (`--build-arg CPU_ENGINE_EXTRA=gigaam`; the `cpu` target's default
+# is daemon-cpu). No batch job runs on it. Torch from pytorch-cpu.
 # --------------------------------------------------------------------------
 gigaam = [
     "gigaam==1.0.0",

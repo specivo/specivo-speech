@@ -143,11 +143,13 @@ services:
       # against this budget, and a model larger than the budget is not offered at all.
       # One job uses its recogniser, Silero VAD (50) and, with word timings, the aligner
       # of its language (wav2vec2-base-960h-en: 1000), plus pyannote-community-1 (1500)
-      # with speakers. 8600 MB holds whisper-small (7500) with the VAD and the English
-      # aligner. mem_limit is the budget plus about 1.5 GB for the process itself
-      # (libraries, audio, buffers). Smaller server: whisper-base (1500) with the VAD
-      # and an aligner fits WORKER_MEMORY_BUDGET_MB=2600 and mem_limit 4g. Larger
-      # models: the figures are in MODELS.md and GET /v1/capabilities.
+      # with speakers. These values are for whisper-small (7500, measured): 8600 MB holds
+      # it with the VAD and the English aligner, and mem_limit is the budget plus about
+      # 1.5 GB for the process itself (libraries, audio, buffers). On a smaller server run
+      # whisper-base (1500): WORKER_MEMORY_BUDGET_MB=2600 and mem_limit 4g. The CPU
+      # figures of whisper-medium and whisper-large-v3-turbo are unmeasured estimates
+      # below small's measured peak: measure them and correct them in a catalogue
+      # overlay before running them under this budget (MODELS.md has every figure).
       WORKER_MEMORY_BUDGET_MB: "8600"
     cpus: 2
     mem_limit: 10g

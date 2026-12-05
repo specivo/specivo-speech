@@ -5,7 +5,7 @@ directory when one is there. An empty variable counts as unset, so the default a
 the process cannot accept (a bad pool name, a heartbeat longer than half the lease, a grace period
 below its minimum, a number that is not a number) stops the process or command at start with
 `specivo-speech: invalid settings` and one line per variable, and exit code 2. The message names
-the variables, never their values. Before 0.2.0 a value of the wrong type ended in a traceback
+the variables and never shows a secret's value. Before 0.2.0 a value of the wrong type ended in a traceback
 with exit code 1.
 
 `.env.example` in the repository lists the settings with comments. This page lists them by

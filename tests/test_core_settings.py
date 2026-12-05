@@ -308,6 +308,22 @@ def test_an_invalid_value_is_a_configuration_error_naming_the_variable(clean_env
     assert "s3cr3t" not in message, "values are never shown (one may be a secret)"
 
 
+def test_a_secret_is_not_kept_in_the_error_chain(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("SPEECH_SECRET_KEY", "shortS3CRETvalue")
+    with pytest.raises(ConfigurationError, match="SPEECH_SECRET_KEY") as caught:
+        Settings()
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert "shortS3CRETvalue" not in str(caught.value)
+
+
+def test_tenants_set_reports_an_invalid_retention_setting(clean_env: pytest.MonkeyPatch) -> None:
+    from specivo_speech.cli import keys
+
+    clean_env.setenv("RETENTION_TRANSCRIPT_DAYS", "abc")
+    with pytest.raises(ConfigurationError, match="RETENTION_TRANSCRIPT_DAYS"):
+        keys._retention_values({"transcript_days": "5"})
+
+
 def test_a_validator_message_is_not_repeated_after_the_variable(clean_env: pytest.MonkeyPatch) -> None:
     clean_env.setenv("WORKER_POOLS", "Not A Pool")
     with pytest.raises(ConfigurationError) as caught:

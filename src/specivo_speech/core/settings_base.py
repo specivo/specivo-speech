@@ -1,8 +1,10 @@
 """The base of every settings class (``core.settings``) and its error.
 
-A value that does not validate becomes a ``ConfigurationError`` that names the variables,
-never their values (one may be a secret). The command prints it and exits with code 2
-(``cli.main``), as for every other setting that stops a start, instead of a traceback.
+A value that does not validate becomes a ``ConfigurationError`` that names the variables
+and says what is wrong. Pydantic's own input is left out (it may be a secret), and so is the
+original error (``from None``: its text carries the input), so no traceback or log line
+can show a secret either. The command prints it and exits with code 2 (``cli.main``), as
+for every other setting that stops a start.
 """
 
 from __future__ import annotations
@@ -26,9 +28,9 @@ class SettingsBase(BaseSettings):
         try:
             super().__init__(**values)
         except ValidationError as exc:
-            raise ConfigurationError(describe(exc)) from exc
+            raise ConfigurationError(describe(exc)) from None
         except SettingsError as exc:
-            raise ConfigurationError(f"{_INVALID} {exc}") from exc
+            raise ConfigurationError(f"{_INVALID} {exc}") from None
 
 
 def describe(exc: ValidationError) -> str:

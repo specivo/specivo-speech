@@ -246,8 +246,8 @@ Images, the compose examples and settings errors (changed in 0.2.0):
 - **An invalid setting ends with exit code 2.** A value of the wrong type or out of range (for
   example `POSTGRES_PORT=abc` or `MEDIA_SANDBOX=strict`) now stops every command (`api`, `daemon`,
   `realtime`, `housekeeper`, `migrate`, `tenants`, `keys`, `models`) with
-  `specivo-speech: invalid settings` and one line per variable, never its value, and exit
-  code 2. 0.1.0 printed a traceback and exited with 1. A supervisor that restarts on any non-zero
+  `specivo-speech: invalid settings` and one line per variable (never a secret's value),
+  and exit code 2. 0.1.0 printed a traceback and exited with 1. A supervisor that restarts on any non-zero
   exit code needs no change.
 
 ## Upgrading to 0.1.0
