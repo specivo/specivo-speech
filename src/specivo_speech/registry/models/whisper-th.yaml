@@ -25,7 +25,11 @@ models:
       word_timings: none
       punctuation: true
       language_detection: false
-      max_chunk_ms: 30000
+      # Shorter than Whisper's 30 s window: when speech fills a whole window to its end,
+      # this fine-tune drops or invents the last sentence (measured on a 30 s Thai
+      # reference recording; two chunks cut at a pause decode it almost exactly). The
+      # chunk planner then cuts at an earlier pause (docs/operators/models.md).
+      max_chunk_ms: 20000
       batching: true
     devices:
       - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 10000}

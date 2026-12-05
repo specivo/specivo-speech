@@ -137,6 +137,9 @@ class FakeHost:
     def adapter(self, kind: str, model_id: str | None = None) -> Any:
         return self._adapters[kind]
 
+    def recognizer_capabilities(self, model_id: str) -> RecognizerCapabilities:
+        return self._adapters["recognizer"].capabilities()
+
     def load(self, kind: str, model_id: str | None = None) -> None:
         if kind != "recognizer":
             return

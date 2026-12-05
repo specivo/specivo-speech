@@ -267,3 +267,36 @@ def test_through_a_pool_that_fits_one_model_the_stages_take_turns(audio: AudioRe
         "the recogniser makes room for the aligner after recognition"
     )
     assert pool.used_mb() <= budget
+
+
+WHISPER_WINDOW_MS = 30_000
+
+
+def test_a_thai_large_plan_never_fills_a_whole_whisper_window(tmp_path: Path) -> None:
+    """The Thai large model drops the end of speech that fills a whole 30 s window, so its
+    catalogue entry asks for shorter chunks; the real pool and Whisper adapter (made, not
+    loaded) apply it. Pauses that would join into full windows and one long stretch
+    without a pause both give chunks shorter than the window."""
+    from specivo_speech.engines.pool import ModelPool
+    from specivo_speech.stages.types import Region
+
+    pool = ModelPool(device="cpu", compute_type="int8", catalogue=catalogue.cached(), models_dir=tmp_path)
+    window = pool.recognizer_capabilities("whisper-th-large-v3-combined").max_chunk_ms
+    assert window is not None and window < WHISPER_WINDOW_MS
+    assert pool.recognizer_capabilities("whisper-small").max_chunk_ms == WHISPER_WINDOW_MS, "others keep 30 s"
+
+    duration_ms = 150_000
+    path = tmp_path / "speech.flac"
+    noise = np.random.default_rng(7).uniform(-0.3, 0.3, 16 * duration_ms).astype("float32")
+    soundfile.write(str(path), noise, 16000, format="FLAC", subtype="PCM_16")
+    audio = AudioRef(path=path, duration_ms=duration_ms)
+    installed = ("whisper-th-large-v3-combined", "silero-vad-v6")
+    (vad, *_) = plan(_plan("whisper-th-large-v3-combined", "th", installed=installed), pool, audio)
+    assert vad.then is not None and vad.then.policy.max_chunk_ms == window
+
+    # 9.6 s of speech and 0.4 s of pause, eight times (would join into 30 s windows),
+    # then 65 s without a pause (forced cuts).
+    regions = (*(Region(i * 10_000, i * 10_000 + 9_600) for i in range(8)), Region(82_000, 147_000))
+    chunks = vad.then(PipelineState(audio=audio, chunks=(), regions=regions)).chunks
+    assert chunks and max(c.end_ms - c.start_ms for c in chunks) <= window
+    assert (chunks[0].start_ms, chunks[-1].end_ms) == (0, 147_000)
