@@ -56,6 +56,7 @@ class Action(enum.StrEnum):
     WEBHOOK_ENDPOINT_DELETED = "webhook_endpoint.deleted"
     WEBHOOK_ENDPOINT_SECRET_ROTATED = "webhook_endpoint.secret_rotated"
     WEBHOOK_ENDPOINT_AUTO_DISABLED = "webhook_endpoint.auto_disabled"
+    WEBHOOK_ENDPOINT_PREVIOUS_SECRET_REVOKED = "webhook_endpoint.previous_secret_revoked"
     FILE_DELETED = "file.deleted"
     TRANSCRIPT_DELETED = "transcript.deleted"
     JOB_DELETED = "job.deleted"
@@ -77,13 +78,14 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
     Action.TENANT_CREATED: frozenset({"default_language"}),
     Action.TENANT_SUSPENDED: frozenset(),
     Action.TENANT_ACTIVATED: frozenset(),
-    Action.TENANT_SETTINGS_CHANGED: frozenset({"quotas", "retention"}),
+    Action.TENANT_SETTINGS_CHANGED: frozenset({"quotas", "retention", "egress_allow_cidrs"}),
     Action.TENANT_PURGE_REQUESTED: frozenset(),
     Action.TENANT_PURGED: frozenset({"receipt_id", "counts", "blobs"}),
-    Action.WEBHOOK_ENDPOINT_CREATED: frozenset({"events", "enabled"}),
-    Action.WEBHOOK_ENDPOINT_UPDATED: frozenset({"fields", "enabled"}),
+    Action.WEBHOOK_ENDPOINT_CREATED: frozenset({"events", "enabled", "default"}),
+    Action.WEBHOOK_ENDPOINT_UPDATED: frozenset({"fields", "enabled", "default"}),
     Action.WEBHOOK_ENDPOINT_DELETED: frozenset(),
-    Action.WEBHOOK_ENDPOINT_SECRET_ROTATED: frozenset(),
+    Action.WEBHOOK_ENDPOINT_SECRET_ROTATED: frozenset({"previous_revoked"}),
+    Action.WEBHOOK_ENDPOINT_PREVIOUS_SECRET_REVOKED: frozenset(),
     Action.WEBHOOK_ENDPOINT_AUTO_DISABLED: frozenset({"failing_days"}),
     Action.FILE_DELETED: frozenset({"receipt_id", "files"}),
     Action.TRANSCRIPT_DELETED: frozenset({"receipt_id"}),

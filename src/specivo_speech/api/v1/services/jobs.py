@@ -32,6 +32,7 @@ from specivo_speech.queue.failures import job_cancelled
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import deletions, files, job_events, jobs, transcripts
 from specivo_speech.store.repos.audit import Action
+from specivo_speech.store.repos.expiry import GoneJob
 from specivo_speech.store.repos.jobs import ScanBounds, ScannedJob
 from specivo_speech.store.rows import JobRow
 
@@ -176,6 +177,8 @@ def _delete(
         raise ApiError(409, ErrorCode.FILE_IN_USE, message) from None
     if not jobs.delete(conn, tenant, job_id):  # conditional on status: never an open job
         raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
+    gone = [GoneJob(job_id, job.webhook_endpoint_id)]
+    deletions.announce_jobs(conn, tenant, gone, deletions.Asked("api", key_id=key_id), deletion.receipt_id)
     audit_trail.record(
         conn, Action.JOB_DELETED, tenant, ("job", job_id), receipt_id=deletion.receipt_id, files=len(deletion.file_ids)
     )

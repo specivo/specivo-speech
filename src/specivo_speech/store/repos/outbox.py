@@ -24,6 +24,33 @@ from specivo_speech.store.tables import outbox_events
 from specivo_speech.store.types import utcnow
 
 
+@dataclass(frozen=True, slots=True)
+class NewEvent:
+    """An event to write. ``endpoint_id``: the endpoint it goes to, when the writer knows
+    it (else the fan-out decides: the job's endpoint, the tenant's default, or all)."""
+
+    type: str
+    subject_id: uuid.UUID | None
+    payload: dict[str, Any]
+    endpoint_id: uuid.UUID | None = None
+
+
+@tenant_scoped
+def write(conn: Connection, tenant: TenantContext, event: NewEvent) -> uuid.UUID:
+    event_id = new_id()
+    conn.execute(
+        insert(outbox_events).values(
+            **identity(event_id),
+            tenant_id=tenant.tenant_id,
+            type=event.type,
+            subject_id=event.subject_id,
+            payload=event.payload,
+            endpoint_id=event.endpoint_id,
+        )
+    )
+    return event_id
+
+
 @tenant_scoped
 def add(
     conn: Connection,
@@ -33,13 +60,7 @@ def add(
     subject_id: uuid.UUID | None,
     payload: dict[str, Any],
 ) -> uuid.UUID:
-    event_id = new_id()
-    conn.execute(
-        insert(outbox_events).values(
-            **identity(event_id), tenant_id=tenant.tenant_id, type=event_type, subject_id=subject_id, payload=payload
-        )
-    )
-    return event_id
+    return write(conn, tenant, NewEvent(event_type, subject_id, payload))
 
 
 @dataclass(frozen=True, slots=True)

@@ -38,7 +38,7 @@ from specivo_speech.api.v1.schemas.transcriptions import (
     TranscriptionOptions,
     TranscriptionRequest,
 )
-from specivo_speech.api.v1.services import admission, capabilities, forms
+from specivo_speech.api.v1.services import admission, capabilities, forms, webhooks
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.api.v1.services.creates import (
@@ -190,6 +190,7 @@ class _Submit:
         expiry = new_job_expiry(
             retention_service.periods(conn, tenant, self.settings), retention.transcript_days if retention else None
         )
+        webhooks.check_job_endpoint(conn, tenant, self.options.webhook_endpoint_id)
         job = jobs.create(
             conn,
             tenant,
@@ -205,6 +206,7 @@ class _Submit:
                 primary_model_id=job_plan.model_id,
                 max_attempts=self.settings.max_file_retries + 1,
                 client_ref=self.options.client_ref,
+                webhook_endpoint_id=self.options.webhook_endpoint_id,
                 metadata=self.options.metadata,
                 audio_ms=audio_ms,
             ),

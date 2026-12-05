@@ -24,6 +24,8 @@ waits for the next run). A row that fails is logged and skipped; the others go o
 5. **Receipts** older than ``RETENTION_RECEIPT_DAYS``.
 6. Expired ``Idempotency-Key`` records.
 7. **Webhook deliveries** and outbox events older than ``WEBHOOK_DELIVERIES_KEEP_DAYS``.
+8. **Expiry notices** (added in 0.3.0, ``housekeeper.notices``): ``file.expiring`` events
+   for files that expire within ``WEBHOOK_FILE_EXPIRING_HOURS``.
 
 Every step finds its rows across tenants (``@cross_tenant``, through a partial index on
 the expiry) and deletes each tenant's rows in a transaction of that tenant, checking the
@@ -49,7 +51,7 @@ from specivo_speech.core import metrics
 from specivo_speech.core.ids import time_bound
 from specivo_speech.core.retention import DAY, Limits
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.housekeeper import purge
+from specivo_speech.housekeeper import notices, purge
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import audit, clock, deletions, expiry, files, idempotency, transcripts
 from specivo_speech.webhooks import dispatch
@@ -74,6 +76,7 @@ class RetentionReport:
     receipts: int = 0
     idempotency_keys: int = 0
     webhook_deliveries: int = 0
+    expiry_notices: int = 0  # file.expiring events written
     tenants_purged: int = 0
     leftovers: int = 0  # purged tenants with rows or blobs of requests that were in flight
     blobs_removed: int = 0
@@ -169,6 +172,15 @@ class _Budget:
         return (self.stop is not None and self.stop.is_set()) or time.monotonic() > self.deadline
 
 
+@dataclass(frozen=True)
+class WebhookRetention:
+    """The sweep's webhook steps: deliveries kept ``keep_secs`` (None: not pruned), and
+    ``file.expiring`` notices ``expiring_notice_secs`` before an expiry (0: none)."""
+
+    keep_secs: float | None = None
+    expiring_notice_secs: float = 0.0
+
+
 class RetentionSweeper:
     """One retention run (``run_once``); ``blob.sweep.SweepLoop`` runs it periodically."""
 
@@ -179,13 +191,13 @@ class RetentionSweeper:
         *,
         batch: int = 500,
         max_secs: float = 120.0,
-        webhook_keep_secs: float | None = None,
+        webhooks: WebhookRetention | None = None,
     ) -> None:
         self.store = store
         self.limits = limits
         self.batch = batch
         self.max_secs = max_secs
-        self.webhook_keep_secs = webhook_keep_secs
+        self.webhooks = webhooks or WebhookRetention()
         # Told after each run whether every step succeeded (the worker row's health).
         self.on_result: Callable[[bool], None] | None = None
 
@@ -206,6 +218,7 @@ class RetentionSweeper:
             ("receipts", self._receipts),
             ("idempotency_keys", self._idempotency_keys),
             ("webhook_deliveries", self._webhook_deliveries),
+            ("expiry_notices", self._expiry_notices),
             ("audit_log", self._audit_log),
         ]
 
@@ -415,5 +428,12 @@ class RetentionSweeper:
                 return
 
     def _webhook_deliveries(self, report: RetentionReport, budget: _Budget) -> None:
-        if self.webhook_keep_secs is not None:
-            report.webhook_deliveries += dispatch.prune(self.webhook_keep_secs, batch=self.batch)
+        if self.webhooks.keep_secs is not None:
+            report.webhook_deliveries += dispatch.prune(self.webhooks.keep_secs, batch=self.batch)
+
+    # -- 8. expiry notices -----------------------------------------------------------
+
+    def _expiry_notices(self, report: RetentionReport, budget: _Budget) -> None:
+        written, failed = notices.notify_expiring(self.webhooks.expiring_notice_secs, self.batch, budget.spent)
+        report.expiry_notices += written
+        report.errors += failed

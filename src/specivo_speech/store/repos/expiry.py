@@ -23,6 +23,15 @@ from specivo_speech.store.tables import jobs, transcripts
 from specivo_speech.store.types import utcnow
 
 
+@dataclass(frozen=True, slots=True)
+class GoneJob:
+    """A deleted job record: its id and the webhook endpoint it named (its ``job.deleted``
+    event goes there)."""
+
+    id: uuid.UUID
+    webhook_endpoint_id: uuid.UUID | None = None
+
+
 @dataclass(frozen=True)
 class Due:
     tenant_id: uuid.UUID
@@ -51,10 +60,10 @@ def expired_jobs(conn: Connection, limit: int, exclude: Collection[uuid.UUID] = 
 
 
 @tenant_scoped
-def delete_expired_jobs(conn: Connection, tenant: TenantContext, job_ids: Sequence[uuid.UUID]) -> list[uuid.UUID]:
+def delete_expired_jobs(conn: Connection, tenant: TenantContext, job_ids: Sequence[uuid.UUID]) -> list[GoneJob]:
     """Delete those of these jobs whose record has expired and that have no live
     transcript (a transcript kept longer keeps its job); their events and transcript
-    tombstones go with them. Returns the ids deleted."""
+    tombstones go with them. Returns the jobs deleted (with their webhook endpoint)."""
     if not job_ids:
         return []
     ids = list(job_ids)
@@ -77,6 +86,6 @@ def delete_expired_jobs(conn: Connection, tenant: TenantContext, job_ids: Sequen
             jobs.c.expires_at <= utcnow(),
             jobs.c.status.notin_(("queued", "running")),
         )
-        .returning(jobs.c.id)
+        .returning(jobs.c.id, jobs.c.webhook_endpoint_id)
     )
-    return list(conn.execute(stmt).scalars())
+    return [GoneJob(r.id, r.webhook_endpoint_id) for r in conn.execute(stmt)]

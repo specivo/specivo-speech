@@ -176,6 +176,9 @@ files = Table(
     # null expires_at: an upload or output kept until deleted by its period (null with a
     # null expires_at: stored before 0.2.0, for ``retention backfill``).
     Column("keep_after_use_secs", BigInt, nullable=True),
+    # The ``expires_at`` a ``file.expiring`` event was written for (added in 0.3.0): an
+    # expiry moved later gets a new notice.
+    Column("expiry_notice_for", UTCDateTime(), nullable=True),
     UniqueConstraint("tenant_id", "id"),
     ForeignKeyConstraint(
         ["tenant_id", "derived_from_id"],
@@ -282,6 +285,10 @@ jobs = Table(
     Column("audio_ms", BigInt, nullable=True),
     # The W3C traceparent the job's spans continue (added in 0.3.0; core.tracing). Null: none.
     Column("trace_parent", Text, nullable=True),
+    # The webhook endpoint the job's events go to (added in 0.3.0); null: the tenant's
+    # default endpoint, else every subscribed one. No foreign key: a deleted endpoint
+    # leaves the id, and the job's events then go nowhere. Never queried: no index.
+    _uuid("webhook_endpoint_id"),
     UniqueConstraint("tenant_id", "id"),
     # Purge deletes a tenant's jobs before its keys: NO ACTION, no index on key_id.
     ForeignKeyConstraint(
@@ -506,6 +513,9 @@ outbox_events = Table(
     Column("payload", JSONType, nullable=False),
     _created_at(),
     Column("dispatched_at", UTCDateTime(), nullable=True),
+    # The webhook endpoint the event goes to, when its writer knows it (added in 0.3.0:
+    # ``job.deleted``, whose job is gone at fan-out). No foreign key.
+    _uuid("endpoint_id"),
     UniqueConstraint("tenant_id", "id"),
     Index(
         "ix_outbox_events_undispatched",
@@ -538,12 +548,22 @@ webhook_endpoints = Table(
     Column("failing_since", UTCDateTime(), nullable=True),
     _created_at(),
     _updated_at(),
+    # The tenant's default endpoint (added in 0.3.0): the events of jobs that name no
+    # endpoint, and of files, go to it alone. At most one per tenant.
+    Column("is_default", Boolean, nullable=False, server_default=text("false")),
     UniqueConstraint("tenant_id", "id"),
     CheckConstraint("length(url) BETWEEN 1 AND 2048", name="url_length"),
     CheckConstraint("description IS NULL OR length(description) <= 200", name="description_length"),
     CheckConstraint("disabled_reason IS NULL OR disabled_reason IN ('api', 'failing')", name="disabled_reason"),
     CheckConstraint("enabled = (disabled_reason IS NULL)", name="enabled_reason"),
     CheckConstraint("(previous_secret IS NULL) = (previous_secret_expires_at IS NULL)", name="previous_secret"),
+    Index(
+        "uq_webhook_endpoints_default",
+        "tenant_id",
+        unique=True,
+        postgresql_where=text("is_default"),
+        sqlite_where=text("is_default"),
+    ),
     info=TENANT,
 )
 

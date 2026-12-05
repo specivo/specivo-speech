@@ -22,7 +22,7 @@ from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldError, invali
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.edits import EditRequest
-from specivo_speech.api.v1.services import admission, forms, retention
+from specivo_speech.api.v1.services import admission, forms, retention, webhooks
 from specivo_speech.api.v1.services.conversions import check_priority, field_error
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
@@ -116,6 +116,7 @@ class _Submit:
         admission.admit(conn, tenant, self.idem.settings, pools=(pools.MEDIA,), audio_ms=audio_ms)
         admission.check_storage(conn, tenant, self.idem.settings, 1)  # its output adds to the stored files
         expiry = new_job_expiry(retention.periods(conn, tenant, self.idem.settings))
+        webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
         job = jobs.create(
             conn,
             tenant,
@@ -130,6 +131,7 @@ class _Submit:
                 priority=self.body.priority,
                 max_attempts=self.idem.settings.max_file_retries + 1,
                 client_ref=self.body.client_ref,
+                webhook_endpoint_id=self.body.webhook_endpoint_id,
                 metadata=self.body.metadata,
                 audio_ms=audio_ms,
             ),

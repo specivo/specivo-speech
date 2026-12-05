@@ -166,6 +166,8 @@ class JobRow:
     audio_ms: int | None = None
     # The W3C traceparent its spans continue (core.tracing).
     trace_parent: str | None = None
+    # The webhook endpoint its events go to; None: the tenant's default, else every subscribed one.
+    webhook_endpoint_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +247,8 @@ class WebhookEndpointRow:
     failing_since: datetime | None
     created_at: datetime
     updated_at: datetime
+    # The tenant's default endpoint (events of jobs that name none, and of files).
+    is_default: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,3 +281,5 @@ class OutboxEventRow:
     subject_id: uuid.UUID | None
     payload: dict[str, Any]
     created_at: datetime
+    # The endpoint it goes to when its writer knew it (``job.deleted``).
+    endpoint_id: uuid.UUID | None = None

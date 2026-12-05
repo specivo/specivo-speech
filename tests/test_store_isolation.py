@@ -478,6 +478,11 @@ MATRIX = {
         None,
     ),
     "files.last_use": (lambda c, t, d: files.last_use(c, t, d["file"]), None),
+    "files.expiring": (lambda c, t, d: files.expiring(c, t, 10 * 365 * 86400, 10), []),
+    "files.mark_expiry_noticed": (
+        lambda c, t, d: files.mark_expiry_noticed(c, t, d["file"], datetime(2100, 1, 1, tzinfo=UTC)),
+        False,
+    ),
     "files.extend_expiry": (
         lambda c, t, d: files.extend_expiry(c, t, d["file"], datetime(2100, 1, 1, tzinfo=UTC)),
         False,
@@ -570,6 +575,11 @@ MATRIX = {
     "tenants.get_own": (lambda c, t, d: tenants.get_own(c, t).name, "south"),  # ty: ignore[missing-union-attribute]
     "outbox.take": (lambda c, t, d: outbox.take(c, t, d["event"]), None),
     "outbox.mark_dispatched": (lambda c, t, d: outbox.mark_dispatched(c, t, d["event"]), False),
+    "webhook_endpoints.clear_default": (lambda c, t, d: webhook_endpoints.clear_default(c, t), 0),
+    "webhook_endpoints.revoke_previous_secret": (
+        lambda c, t, d: webhook_endpoints.revoke_previous_secret(c, t, d["endpoint"]),
+        None,
+    ),
     "webhook_endpoints.get": (lambda c, t, d: webhook_endpoints.get(c, t, d["endpoint"]), None),
     "webhook_endpoints.list_for_tenant": (lambda c, t, d: webhook_endpoints.list_for_tenant(c, t), []),
     "webhook_endpoints.count": (lambda c, t, d: webhook_endpoints.count(c, t), 0),
@@ -587,8 +597,8 @@ MATRIX = {
         ),
         None,
     ),
-    "webhook_endpoints.subscribed": (
-        lambda c, t, d: webhook_endpoints.subscribed(c, t, "job.succeeded", datetime.now(UTC)),
+    "webhook_endpoints.targets": (
+        lambda c, t, d: webhook_endpoints.targets(c, t, "job.succeeded", datetime.now(UTC)),
         [],
     ),
     "webhook_endpoints.record_health": (
@@ -621,12 +631,14 @@ WRITERS = {
     "transcripts.create",
     "usage.add",
     "outbox.add",
+    "outbox.write",
     "keys.create",
     "keys.touch_last_used",
     "idempotency.claim",
     "webhook_endpoints.create",
     "webhook_deliveries.add",
     "deletions.record_jobs",
+    "deletions.announce_jobs",
     "deletions.record_purge",
 }
 

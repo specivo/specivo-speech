@@ -36,6 +36,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import Connection
+
 from specivo_speech.core import metrics
 from specivo_speech.core.ids import id_time
 from specivo_speech.core.release import release_version
@@ -45,6 +47,7 @@ from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import audit, jobs, outbox, webhook_deliveries, webhook_endpoints
 from specivo_speech.store.repos.outbox import PendingEvent
 from specivo_speech.store.repos.webhook_deliveries import Claimed, ClaimLimits, NewDelivery, Outcome
+from specivo_speech.store.rows import JobRow, OutboxEventRow, WebhookEndpointRow
 from specivo_speech.webhooks import egress, events, signing
 
 log = logging.getLogger("daemon.webhooks")
@@ -108,6 +111,19 @@ _DEPLOYMENT_FAULTS = frozenset({"secret_unavailable", "internal_error"})
 # -- 1. fan-out ---------------------------------------------------------------------
 
 
+def _job_of(conn: Connection, tenant: TenantContext, event: OutboxEventRow) -> JobRow | None:
+    """The job a job status event is about, as it is now (None: gone, or not such an event)."""
+    if event.type not in events.JOB_STATUS_EVENTS or event.subject_id is None:
+        return None
+    return jobs.get(conn, tenant, event.subject_id)
+
+
+def _body(event: OutboxEventRow, job: JobRow | None) -> str:
+    if event.type in events.JOB_STATUS_EVENTS and event.subject_id is not None:
+        return events.job_body(event.type, event.id, event.subject_id, job)
+    return events.data_body(event.type, event.id, event.payload)
+
+
 def _fan_out_one(found: PendingEvent) -> int:
     tenant = TenantContext(found.tenant_id)
     made = 0
@@ -115,14 +131,19 @@ def _fan_out_one(found: PendingEvent) -> int:
         event = outbox.take(conn, tenant, found.id)
         if event is None:  # dispatched meanwhile, or another housekeeper has it
             return 0
-        subscribable = event.type in events.SUBSCRIBABLE
-        endpoints = webhook_endpoints.subscribed(conn, tenant, event.type, id_time(event.id)) if subscribable else []
-        if endpoints and event.subject_id is not None:
-            job = jobs.get(conn, tenant, event.subject_id)
-            body = events.job_body(event.type, event.id, event.subject_id, job)
+        endpoints: list[WebhookEndpointRow] = []
+        job: JobRow | None = None
+        if event.type in events.SUBSCRIBABLE:
+            job = _job_of(conn, tenant, event)
+            # The job's own endpoint (as it is now, or as the writer knew it), else the default.
+            named = event.endpoint_id or (job.webhook_endpoint_id if job is not None else None)
+            endpoints = webhook_endpoints.targets(conn, tenant, event.type, id_time(event.id), named)
+        if endpoints:
+            body = _body(event, job)
             for endpoint in endpoints:
-                new = NewDelivery(endpoint.id, event.id, event.type, event.subject_id, body)
-                webhook_deliveries.add(conn, tenant, new)
+                webhook_deliveries.add(
+                    conn, tenant, NewDelivery(endpoint.id, event.id, event.type, event.subject_id, body)
+                )
                 made += 1
         outbox.mark_dispatched(conn, tenant, event.id)
     return made
@@ -171,7 +192,8 @@ def _send(claimed: Claimed, config: DeliveryConfig) -> tuple[int | None, str | N
     headers = signing.headers(keys, str(claimed.event_id), int(time.time()), body)
     headers |= {"Content-Type": "application/json", "User-Agent": f"specivo-speech-webhooks/{release_version()}"}
     try:
-        answer = egress.post(claimed.url, body, headers, policy=config.policy, timeout=config.timeout_secs)
+        policy = config.policy.for_tenant(claimed.tenant_policy)
+        answer = egress.post(claimed.url, body, headers, policy=policy, timeout=config.timeout_secs)
     except (egress.EgressRefused, egress.SendFailed) as exc:
         return None, exc.code, None
     except Exception as exc:  # anything else is a failed attempt too, so the schedule applies

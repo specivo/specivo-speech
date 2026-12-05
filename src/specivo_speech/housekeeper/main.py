@@ -180,7 +180,7 @@ def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Calla
     """The retention sweep loop (not started); ``on_result`` learns after each run
     whether every step succeeded."""
     from specivo_speech.blob.sweep import SweepLoop
-    from specivo_speech.housekeeper.retention import RetentionSweeper
+    from specivo_speech.housekeeper.retention import RetentionSweeper, WebhookRetention
     from specivo_speech.store.engine import sync_engine
     from specivo_speech.store.locks import RETENTION_LOCK, SessionLock
 
@@ -189,7 +189,10 @@ def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Calla
         settings.retention_limits(),
         batch=settings.housekeeper_sweep_batch,
         max_secs=settings.housekeeper_sweep_max_secs,
-        webhook_keep_secs=settings.webhook_deliveries_keep_days * 86400,
+        webhooks=WebhookRetention(
+            keep_secs=settings.webhook_deliveries_keep_days * 86400,
+            expiring_notice_secs=settings.webhook_file_expiring_hours * 3600,
+        ),
     )
     sweeper.on_result = on_result
     every = settings.housekeeper_sweep_secs

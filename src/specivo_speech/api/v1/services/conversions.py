@@ -21,7 +21,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.conversions import ConversionRequest
 from specivo_speech.api.v1.schemas.transcriptions import SourceRetention
-from specivo_speech.api.v1.services import admission, forms
+from specivo_speech.api.v1.services import admission, forms, webhooks
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
@@ -99,6 +99,7 @@ class _Submit:
         retention = self.body.retention.source if self.body.retention else SourceRetention.KEEP
         request = {"conversion": {**self.options.to_json(), "retention": {"source": str(retention)}}}
         expiry = new_job_expiry(retention_service.periods(conn, tenant, self.idem.settings))
+        webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
         job = jobs.create(
             conn,
             tenant,
@@ -113,6 +114,7 @@ class _Submit:
                 priority=self.body.priority,
                 max_attempts=self.idem.settings.max_file_retries + 1,
                 client_ref=self.body.client_ref,
+                webhook_endpoint_id=self.body.webhook_endpoint_id,
                 metadata=self.body.metadata,
                 audio_ms=audio_ms,
             ),

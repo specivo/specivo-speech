@@ -6073,7 +6073,7 @@
           "webhooks"
         ],
         "summary": "Register a webhook endpoint",
-        "description": "The URL is checked now (scheme, and every address the host resolves to) and again at every\ndelivery; a refused one is 422 `invalid_params` on `url`. The answer carries the signing secret\n(`whsec_...`) once: store it. No `Idempotency-Key`: a repeated request makes a second endpoint\n(delete the one you do not use).",
+        "description": "The URL is checked now (scheme, and every address the host resolves to, against the deployment's\negress allowance narrowed to the tenant's own) and again at every delivery; a refused one is 422\n`invalid_params` on `url`. The answer carries the signing secret\n(`whsec_...`) once: store it. No `Idempotency-Key`: a repeated request makes a second endpoint\n(delete the one you do not use).",
         "operationId": "create_endpoint_v1_webhook_endpoints_post",
         "requestBody": {
           "content": {
@@ -6946,7 +6946,7 @@
           "webhooks"
         ],
         "summary": "Rotate the signing secret",
-        "description": "A new secret, shown once. For 24 hours deliveries carry two signatures (new and old) in\n`webhook-signature`, so the receiver can switch without missing one.",
+        "description": "A new secret, shown once. For 24 hours deliveries carry two signatures (new and old) in\n`webhook-signature`, so the receiver can switch without missing one; with\n`{\"revoke_previous\": true}` (added in 0.3.0) the old secret stops signing at once.",
         "operationId": "rotate_secret_v1_webhook_endpoints__endpoint_id__rotate_secret_post",
         "security": [
           {
@@ -6973,6 +6973,23 @@
             "$ref": "#/components/parameters/Traceparent"
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WebhookSecretRotation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -7146,13 +7163,219 @@
         "x-required-scope": "webhooks"
       }
     },
+    "/v1/webhook-endpoints/{endpoint_id}/revoke-previous-secret": {
+      "post": {
+        "tags": [
+          "webhooks"
+        ],
+        "summary": "Stop the previous signing secret now",
+        "description": "After a rotation, the replaced secret stops signing now instead of 24 hours after the\nrotation (`previous_secret_expires_at` becomes null). Nothing changes without one. Added in 0.3.0.",
+        "operationId": "revoke_previous_secret_v1_webhook_endpoints__endpoint_id__revoke_previous_secret_post",
+        "security": [
+          {
+            "bearerAuth": [
+              "webhooks"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "endpoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Endpoint Id"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookEndpoint"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "x-required-scope": "webhooks"
+      }
+    },
     "/v1/webhook-endpoints/{endpoint_id}/test": {
       "post": {
         "tags": [
           "webhooks"
         ],
         "summary": "Send a ping event",
-        "description": "Queue a `ping` event to this endpoint (signed like every event); follow the delivery to see\nthe receiver's answer.",
+        "description": "Queue a `ping` event to this endpoint (signed like every event); follow the delivery to see\nthe receiver's answer. `test` and `redeliver` together are limited per tenant (the deployment's\n`WEBHOOK_SENDS_PER_MINUTE`, 10 by default; bucket `webhook_sends` in the `RateLimit` headers):\nbeyond it 429 `rate_limited` with `Retry-After`.",
         "operationId": "test_endpoint_v1_webhook_endpoints__endpoint_id__test_post",
         "security": [
           {
@@ -7310,7 +7533,7 @@
             }
           },
           "429": {
-            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`). Codes: `rate_limited`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7388,7 +7611,7 @@
           "webhooks"
         ],
         "summary": "List webhook deliveries",
-        "description": "Newest first; filter by `job_id`, `endpoint_id` and `status`. Kept 30 days by default.",
+        "description": "Newest first; filter by `job_id` or `file_id` (not both: 400), `endpoint_id` and `status`. Kept 30 days\nby default.",
         "operationId": "list_deliveries_v1_webhook_deliveries_get",
         "security": [
           {
@@ -7448,6 +7671,25 @@
               ],
               "title": "Job Id"
             }
+          },
+          {
+            "name": "file_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Deliveries of `file.*` events about this file. Not with `job_id`. Added in 0.3.0.",
+              "title": "File Id"
+            },
+            "description": "Deliveries of `file.*` events about this file. Not with `job_id`. Added in 0.3.0."
           },
           {
             "name": "endpoint_id",
@@ -7873,7 +8115,7 @@
           "webhooks"
         ],
         "summary": "Send a delivery again",
-        "description": "A new delivery of the same event (the same `webhook-id` and body, a fresh signature) to the\nsame endpoint, with a fresh retry schedule. Only once the original has ended (`succeeded` or\n`failed`): else 409 `webhook_delivery_pending`.",
+        "description": "A new delivery of the same event (the same `webhook-id` and body, a fresh signature) to the\nsame endpoint, with a fresh retry schedule. Only once the original has ended (`succeeded` or\n`failed`): else 409 `webhook_delivery_pending`. Limited with `test` (`WEBHOOK_SENDS_PER_MINUTE`):\n429 `rate_limited`.",
         "operationId": "redeliver_v1_webhook_deliveries__delivery_id__redeliver_post",
         "security": [
           {
@@ -8031,7 +8273,7 @@
             }
           },
           "429": {
-            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`). Codes: `rate_limited`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9283,6 +9525,7 @@
               "webhook_endpoint.deleted",
               "webhook_endpoint.secret_rotated",
               "webhook_endpoint.auto_disabled",
+              "webhook_endpoint.previous_secret_revoked",
               "file.deleted",
               "transcript.deleted",
               "job.deleted",
@@ -11045,6 +11288,19 @@
               }
             ],
             "title": "Metadata"
+          },
+          "webhook_endpoint_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Webhook Endpoint Id",
+            "description": "The webhook endpoint the job's events go to, as the request named it (null: the tenant's default, else every endpoint). Added in 0.3.0."
           }
         },
         "type": "object",
@@ -13551,6 +13807,9 @@
               "job.succeeded",
               "job.failed",
               "job.cancelled",
+              "job.deleted",
+              "file.expiring",
+              "file.deleted",
               "ping"
             ]
           },
@@ -13565,7 +13824,20 @@
               }
             ],
             "title": "Job Id",
-            "description": "The job the event is about (null for `ping`)."
+            "description": "The job a `job.*` event is about (null for other events)."
+          },
+          "file_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Id",
+            "description": "The file a `file.*` event is about (null for other events). Added in 0.3.0."
           },
           "status": {
             "type": "string",
@@ -13738,7 +14010,10 @@
             "x-known-values": [
               "job.succeeded",
               "job.failed",
-              "job.cancelled"
+              "job.cancelled",
+              "job.deleted",
+              "file.expiring",
+              "file.deleted"
             ]
           },
           "enabled": {
@@ -13787,6 +14062,12 @@
             "title": "Failing Since",
             "description": "Start of the current run of failed deliveries, if any."
           },
+          "default": {
+            "type": "boolean",
+            "title": "Default",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone. Without a default they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "default": false
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -13831,10 +14112,10 @@
               "$ref": "#/components/schemas/WebhookEvent"
             },
             "type": "array",
-            "maxItems": 3,
+            "maxItems": 6,
             "minItems": 1,
             "title": "Events",
-            "description": "The event types this endpoint receives."
+            "description": "The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, by a client or its expiry). Their `data` holds ids, the cause and times only."
           },
           "description": {
             "anyOf": [
@@ -13850,6 +14131,12 @@
               }
             ],
             "title": "Description"
+          },
+          "default": {
+            "type": "boolean",
+            "title": "Default",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone. Without a default they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -13903,9 +14190,9 @@
                   "$ref": "#/components/schemas/WebhookEvent"
                 },
                 "type": "array",
-                "maxItems": 3,
+                "maxItems": 6,
                 "minItems": 1,
-                "description": "The event types this endpoint receives."
+                "description": "The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, by a client or its expiry). Their `data` holds ids, the cause and times only."
               },
               {
                 "type": "null"
@@ -13938,6 +14225,18 @@
               }
             ],
             "title": "Enabled"
+          },
+          "default": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default",
+            "description": "`true`: make it the tenant's default endpoint; `false`: no longer the default."
           }
         },
         "additionalProperties": false,
@@ -13977,7 +14276,10 @@
             "x-known-values": [
               "job.succeeded",
               "job.failed",
-              "job.cancelled"
+              "job.cancelled",
+              "job.deleted",
+              "file.expiring",
+              "file.deleted"
             ]
           },
           "enabled": {
@@ -14026,6 +14328,12 @@
             "title": "Failing Since",
             "description": "Start of the current run of failed deliveries, if any."
           },
+          "default": {
+            "type": "boolean",
+            "title": "Default",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone. Without a default they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "default": false
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -14064,10 +14372,27 @@
         "enum": [
           "job.succeeded",
           "job.failed",
-          "job.cancelled"
+          "job.cancelled",
+          "job.deleted",
+          "file.expiring",
+          "file.deleted"
         ],
         "title": "WebhookEvent",
         "description": "An event type an endpoint can receive."
+      },
+      "WebhookSecretRotation": {
+        "properties": {
+          "revoke_previous": {
+            "type": "boolean",
+            "title": "Revoke Previous",
+            "description": "`true`: the current secret (and any earlier one) stops signing at once, for a secret that leaked; deliveries carry only the new signature. `false` (default): it keeps signing for 24 hours.",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "WebhookSecretRotation",
+        "description": "Optional body of `rotate-secret` (added in 0.3.0)."
       },
       "Word": {
         "properties": {
@@ -14398,6 +14723,20 @@
             "default": null,
             "title": "Metadata"
           },
+          "webhook_endpoint_id": {
+            "anyOf": [
+              {
+                "description": "A webhook endpoint of the tenant (`POST /v1/webhook-endpoints`) that receives this job's events instead of the tenant's default endpoint (or, without a default, every endpoint). Its event list still applies; a deleted endpoint gets nothing. Unknown id: 422 `invalid_params`. Added in 0.3.0.",
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Webhook Endpoint Id"
+          },
           "file_id": {
             "description": "A `ready` file of the caller's tenant (else 404, or 409 `file_not_ready`).",
             "format": "uuid",
@@ -14606,6 +14945,20 @@
             ],
             "default": null,
             "title": "Metadata"
+          },
+          "webhook_endpoint_id": {
+            "anyOf": [
+              {
+                "description": "A webhook endpoint of the tenant (`POST /v1/webhook-endpoints`) that receives this job's events instead of the tenant's default endpoint (or, without a default, every endpoint). Its event list still applies; a deleted endpoint gets nothing. Unknown id: 422 `invalid_params`. Added in 0.3.0.",
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Webhook Endpoint Id"
           },
           "file_id": {
             "description": "A `ready` file of the caller's tenant (else 404, or 409 `file_not_ready`). Ranges are on its timeline.",
@@ -14996,6 +15349,20 @@
             ],
             "default": null,
             "title": "Metadata"
+          },
+          "webhook_endpoint_id": {
+            "anyOf": [
+              {
+                "description": "A webhook endpoint of the tenant (`POST /v1/webhook-endpoints`) that receives this job's events instead of the tenant's default endpoint (or, without a default, every endpoint). Its event list still applies; a deleted endpoint gets nothing. Unknown id: 422 `invalid_params`. Added in 0.3.0.",
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Webhook Endpoint Id"
           }
         },
         "title": "TranscriptionOptions",
@@ -15132,6 +15499,20 @@
             ],
             "default": null,
             "title": "Metadata"
+          },
+          "webhook_endpoint_id": {
+            "anyOf": [
+              {
+                "description": "A webhook endpoint of the tenant (`POST /v1/webhook-endpoints`) that receives this job's events instead of the tenant's default endpoint (or, without a default, every endpoint). Its event list still applies; a deleted endpoint gets nothing. Unknown id: 422 `invalid_params`. Added in 0.3.0.",
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Webhook Endpoint Id"
           },
           "file_id": {
             "description": "A `ready` file of the caller's tenant (else 404, or 409 `file_not_ready`).",

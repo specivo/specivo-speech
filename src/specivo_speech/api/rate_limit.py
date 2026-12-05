@@ -119,7 +119,7 @@ class Table[K: Hashable, V]:
 class Limit:
     """One bucket a request draws from: its policy name, whose it is, the rate."""
 
-    name: str  # "key" or "tenant"
+    name: str  # "key", "tenant" or "webhook_sends" (``api.v1.security``)
     owner: Hashable
     per_minute: int
 
@@ -174,6 +174,14 @@ def headers(buckets: list[tuple[Limit, TokenBucket]]) -> dict[str, str]:
     policy = ", ".join(f'"{limit.name}";q={limit.per_minute};w={WINDOW_SECS}' for limit, _ in buckets)
     state = ", ".join(f'"{limit.name}";r={int(bucket.tokens)};t={bucket.full_in_secs()}' for limit, bucket in buckets)
     return {"RateLimit-Policy": policy, "RateLimit": state}
+
+
+def merge_headers(first: Mapping[str, str] | None, second: Mapping[str, str]) -> dict[str, str]:
+    """``RateLimit-Policy`` and ``RateLimit`` of two checks of one request as one list each."""
+    merged = dict(first or {})
+    for name, value in second.items():
+        merged[name] = f"{merged[name]}, {value}" if merged.get(name) else value
+    return merged
 
 
 def key_per_minute(rate_limits: Mapping[str, Any] | None) -> int:

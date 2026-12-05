@@ -13,7 +13,14 @@ from datetime import datetime
 
 from pydantic import Field
 
-from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel, ResponseModel, open_string
+from specivo_speech.api.v1.schemas.common import (
+    ClientRef,
+    Metadata,
+    RequestModel,
+    ResponseModel,
+    WebhookEndpointId,
+    open_string,
+)
 from specivo_speech.core import edits
 from specivo_speech.core.conversions import MAX_STREAM_INDEX, Channels, Container
 from specivo_speech.core.edits import Action
@@ -89,6 +96,7 @@ class EditOptions(RequestModel):
     )
     client_ref: ClientRef | None = None
     metadata: Metadata | None = None
+    webhook_endpoint_id: WebhookEndpointId | None = None
 
 
 class EditRequest(EditOptions):

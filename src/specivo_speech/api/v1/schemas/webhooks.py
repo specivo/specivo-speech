@@ -27,6 +27,9 @@ class WebhookEvent(StrEnum):
     JOB_SUCCEEDED = "job.succeeded"
     JOB_FAILED = "job.failed"
     JOB_CANCELLED = "job.cancelled"
+    JOB_DELETED = "job.deleted"
+    FILE_EXPIRING = "file.expiring"
+    FILE_DELETED = "file.deleted"
 
 
 EVENT_TYPES = (*SUBSCRIBABLE, PING)
@@ -49,8 +52,20 @@ Description = Annotated[
 ]
 Events = Annotated[
     list[WebhookEvent],
-    Field(min_length=1, max_length=len(SUBSCRIBABLE), description="The event types this endpoint receives."),
+    Field(
+        min_length=1,
+        max_length=len(SUBSCRIBABLE),
+        description="The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was "
+        "deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; "
+        "the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, "
+        "by a client or its expiry). Their `data` holds ids, the cause and times only.",
+    ),
 ]
+DEFAULT_TEXT = (
+    "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and "
+    "file events, go to the default alone. Without a default they go to every endpoint that receives them. "
+    "Making one the default makes the previous default an ordinary endpoint."
+)
 
 
 def _unique(events: list[WebhookEvent] | None) -> list[WebhookEvent] | None:
@@ -63,6 +78,7 @@ class WebhookEndpointCreate(RequestModel):
     url: WebhookUrl
     events: Events
     description: Description | None = None
+    default: bool = Field(default=False, description=DEFAULT_TEXT)
 
     _check_events = field_validator("events")(_unique)
 
@@ -75,8 +91,21 @@ class WebhookEndpointUpdate(RequestModel):
     events: Events | None = None
     description: Description | None = None
     enabled: bool | None = None
+    default: bool | None = Field(
+        default=None, description="`true`: make it the tenant's default endpoint; `false`: no longer the default."
+    )
 
     _check_events = field_validator("events")(_unique)
+
+
+class WebhookSecretRotation(RequestModel):
+    """Optional body of `rotate-secret` (added in 0.3.0)."""
+
+    revoke_previous: bool = Field(
+        default=False,
+        description="`true`: the current secret (and any earlier one) stops signing at once, for a secret that "
+        "leaked; deliveries carry only the new signature. `false` (default): it keeps signing for 24 hours.",
+    )
 
 
 class DisabledReason(StrEnum):
@@ -101,6 +130,7 @@ class WebhookEndpoint(ResponseModel):
         description="After a rotation: when the old secret stops signing (deliveries carry both signatures until then)."
     )
     failing_since: datetime | None = Field(description="Start of the current run of failed deliveries, if any.")
+    default: bool = Field(default=False, description=DEFAULT_TEXT)
     created_at: datetime
     updated_at: datetime
 
@@ -144,7 +174,10 @@ class WebhookDelivery(ResponseModel):
     endpoint_id: uuid.UUID
     event_id: uuid.UUID = Field(description="The `webhook-id` header: the same on every attempt and redelivery.")
     event_type: str = open_string(EVENT_TYPES, "The event type.")
-    job_id: uuid.UUID | None = Field(description="The job the event is about (null for `ping`).")
+    job_id: uuid.UUID | None = Field(description="The job a `job.*` event is about (null for other events).")
+    file_id: uuid.UUID | None = Field(
+        default=None, description="The file a `file.*` event is about (null for other events). Added in 0.3.0."
+    )
     status: str = open_string(
         DeliveryStatus,
         "`pending` (an attempt is due or running), `succeeded` (a 2xx answer), `failed` (the retry schedule ran out).",
@@ -167,5 +200,8 @@ class WebhookDeliveryQuery(ListQuery):
     """Filters of `GET /v1/webhook-deliveries`; all optional, combined with AND."""
 
     job_id: uuid.UUID | None = None
+    file_id: uuid.UUID | None = Field(
+        default=None, description="Deliveries of `file.*` events about this file. Not with `job_id`. Added in 0.3.0."
+    )
     endpoint_id: uuid.UUID | None = None
     status: DeliveryStatus | None = None

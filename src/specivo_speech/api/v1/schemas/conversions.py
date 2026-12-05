@@ -13,7 +13,14 @@ import uuid
 
 from pydantic import Field
 
-from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel, ResponseModel, open_string
+from specivo_speech.api.v1.schemas.common import (
+    ClientRef,
+    Metadata,
+    RequestModel,
+    ResponseModel,
+    WebhookEndpointId,
+    open_string,
+)
 from specivo_speech.api.v1.schemas.transcriptions import RETENTION_SOURCE_TEXT, SourceOnlyRetention, SourceRetention
 from specivo_speech.core.conversions import (
     MAX_CLIP_MS,
@@ -76,6 +83,7 @@ class ConversionOptions(RequestModel):
     retention: SourceOnlyRetention | None = None
     client_ref: ClientRef | None = None
     metadata: Metadata | None = None
+    webhook_endpoint_id: WebhookEndpointId | None = None
 
 
 class ConversionRequest(ConversionOptions):

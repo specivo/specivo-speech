@@ -9,6 +9,7 @@
     specivo-speech tenants quotas NAME       # the tenant's own quotas
     specivo-speech tenants usage NAME [--from 2026-12-01] [--to 2027-01-01] [--group-by day,kind]
     specivo-speech tenants set NAME --transcript-days 90 --source-hours 72   # retention
+    specivo-speech tenants set NAME --egress-allow 10.20.0.0/24   # webhooks: "none", "default"
     specivo-speech tenants purge NAME --yes  # delete every file, job, key of a tenant
 
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize [--create-tenant]
@@ -27,6 +28,12 @@ Retention (added in 0.2.0): ``--source-hours``, ``--output-days``, ``--transcrip
 (``RETENTION_*_MAX_*``); 0 keeps until deleted (only where the cap is 0); "default"
 removes the tenant's value. ``purge`` marks the tenant ``deleting``: its keys stop at
 once, and the housekeeper deletes its data and blobs, then leaves a scrubbed tombstone.
+
+Egress (added in 0.3.0): ``--egress-allow`` sets the private networks the tenant's webhooks
+may call: a comma list of CIDRs, each inside the deployment's ``EGRESS_ALLOW_CIDRS`` (as this
+command's environment sets it); ``none``: public addresses only; ``default``: the
+deployment's ``EGRESS_TENANT_DEFAULT`` (all of ``EGRESS_ALLOW_CIDRS``, or none). The
+services narrow it to the deployment's allowance again at every check, so it never widens it.
 
 ``--operator`` makes a key of the deployment's operator (``GET /v1/admin/status``: every
 tenant's open jobs by pool, the live workers, database and blob store health). Give it to
@@ -61,7 +68,7 @@ def tenants_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--default-language", default=None, help="language code used when a job names none")
     sub.add_parser("list", help="list tenants")
-    p = sub.add_parser("set", help="set a tenant's quotas and retention")
+    p = sub.add_parser("set", help="set a tenant's quotas, retention and egress allowance")
     p.add_argument("name")
     p.add_argument(
         "--max-priority",
@@ -84,7 +91,16 @@ def tenants_parser() -> argparse.ArgumentParser:
         + "; ".join(f"{q.name}: {q.text}" for q in quotas.QUOTAS.values())
         + ". 0: no limit; 'default': the deployment's default",
     )
-    p = sub.add_parser("quotas", help="show a tenant's own quotas (unset ones have the deployment's default)")
+    p.add_argument(
+        "--egress-allow",
+        default=None,
+        metavar="CIDRS",
+        help="private networks the tenant's webhooks may call: comma list of CIDRs inside EGRESS_ALLOW_CIDRS; "
+        "'none': public addresses only; 'default': EGRESS_TENANT_DEFAULT",
+    )
+    p = sub.add_parser(
+        "quotas", help="show a tenant's own quotas and egress allowance (unset ones have the deployment's default)"
+    )
     p.add_argument("name")
     p = sub.add_parser("usage", help="sums of a tenant's usage records (UTC)")
     p.add_argument("name")
@@ -210,11 +226,12 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
     from specivo_speech.store.repos import tenants
 
     given = {kind: getattr(args, kind) for kind in KINDS if getattr(args, kind) is not None}
-    if args.max_priority is None and not given and not args.quota:
-        return _fail("give --quota, --max-priority or a retention period (--transcript-days, ...)")
+    if args.max_priority is None and not given and not args.quota and args.egress_allow is None:
+        return _fail("give --quota, --max-priority, --egress-allow or a retention period (--transcript-days, ...)")
     try:
         retention = _retention_values(given)
         values = _quota_values(args)
+        egress = _egress_value(args.egress_allow)
     except ValueError as exc:
         return _fail(str(exc))
     row = tenants.get_by_name(conn, args.name)
@@ -224,6 +241,8 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
         tenants.set_quota(conn, row.id, name, value)
     for kind, value in retention.items():
         tenants.set_retention(conn, row.id, kind, value)
+    if egress is not _UNCHANGED:
+        tenants.set_policy(conn, row.id, EGRESS_KEY, egress)
     _audit(
         conn,
         "tenant.settings_changed",
@@ -231,8 +250,42 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
         ("tenant", str(row.id)),
         quotas=values or None,
         retention=retention or None,
+        egress_allow_cidrs=None if egress is _UNCHANGED else ("default" if egress is None else egress),
     )
     return 0
+
+
+# ``tenants.policy`` key of the egress allowance (``webhooks.egress.TENANT_POLICY_KEY``).
+EGRESS_KEY = "egress_allow_cidrs"
+_UNCHANGED: Any = object()
+
+
+def _egress_value(text: str | None) -> Any:
+    """``--egress-allow`` as the value to store: a list of CIDRs (``none``: an empty list),
+    None for ``default``, ``_UNCHANGED`` when not given. ``ValueError`` for a network that
+    is not a CIDR or lies outside the deployment's ``EGRESS_ALLOW_CIDRS``."""
+    if text is None:
+        return _UNCHANGED
+    word = text.strip().lower()
+    if word == "default":
+        return None
+    if word == "none":
+        return []
+    from specivo_speech.core.settings_webhooks import WebhookSettings
+    from specivo_speech.webhooks.egress import parse_networks, within_any
+
+    try:
+        networks = parse_networks([part for part in text.split(",") if part.strip()])
+        allowed = parse_networks(WebhookSettings().egress_allow_cidrs)
+    except ValueError as exc:
+        raise ValueError(f"--egress-allow: {exc}") from None
+    outside = [str(n) for n in networks if not within_any(n, allowed)]
+    if outside or not networks:
+        raise ValueError(
+            "--egress-allow: each network must lie inside EGRESS_ALLOW_CIDRS"
+            + (f" (not: {', '.join(outside)})" if outside else " (give at least one, or 'none')")
+        )
+    return [str(n) for n in networks]
 
 
 def _quota_values(args: argparse.Namespace) -> dict[str, int | float | None]:
@@ -276,6 +329,8 @@ def _show(conn: Any, args: argparse.Namespace) -> int:
         for name in quotas.QUOTAS:
             own = quotas.own_value(row.quotas, name)
             print(f"{name:28} {'default' if own is None else own}")
+        egress = row.policy.get(EGRESS_KEY)
+        print(f"{EGRESS_KEY:28} {'default' if egress is None else (','.join(egress) or 'none')}")
         return 0
     return _usage(conn, row.id, args)
 

@@ -50,6 +50,7 @@ API_ROUTES = API_OPEN | {
     ("PATCH", "/v1/webhook-endpoints/{endpoint_id}"),
     ("DELETE", "/v1/webhook-endpoints/{endpoint_id}"),
     ("POST", "/v1/webhook-endpoints/{endpoint_id}/rotate-secret"),
+    ("POST", "/v1/webhook-endpoints/{endpoint_id}/revoke-previous-secret"),
     ("POST", "/v1/webhook-endpoints/{endpoint_id}/test"),
     ("GET", "/v1/webhook-deliveries"),
     ("GET", "/v1/webhook-deliveries/{delivery_id}"),

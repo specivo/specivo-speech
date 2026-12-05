@@ -37,7 +37,7 @@ runs a job's stages), `cli/`. Tests in
 Rules:
 
 - **Settings:** every environment variable is read in `core/settings.py` (with its parts
-  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py` and `core/settings_security.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py` and `core/settings_webhooks.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
@@ -207,14 +207,17 @@ Rules:
   owned by uid 10005). `tests/test_models_dir_escape.py` checks that loading writes
   nothing elsewhere and downloads nothing.
 - **Webhooks:** every outbound request goes through `webhooks.egress.post` after
-  `egress.check` (https only, every resolved address public or in `EGRESS_ALLOW_CIDRS`,
-  metadata addresses always refused, connect to the checked address, no redirects, one
+  `egress.check` (https only, every resolved address public or in the tenant's allowance:
+  `EGRESS_ALLOW_CIDRS` narrowed by its own `tenants.policy` list, `EgressPolicy.for_tenant`,
+  which never widens it; metadata addresses always refused, connect to the checked address, no redirects, one
   deadline, a bounded answer). Endpoint secrets are sealed with `core.secrets.SecretBox`
   (key from `SPEECH_SECRET_KEY`), shown once at create or rotation, never logged or
   returned again. Payloads carry ids and statuses, never transcript text. A job's end
-  writes its outbox event in the same transaction; the housekeeper's `Dispatcher` fans
-  events out to `webhook_deliveries` and sends them with leases, like the job queue. The
-  daemons make no outbound requests.
+  writes its outbox event in the same transaction, and so does every deletion through
+  `deletions` (`file.deleted`, `job.deleted`); the housekeeper's `Dispatcher` fans
+  events out to `webhook_deliveries` (to the job's own endpoint, else the tenant's default,
+  else every subscribed one: `webhook_endpoints.targets`) and sends them with leases, like
+  the job queue. The daemons make no outbound requests.
 - **Database roles and the audit log:** each process connects as its own role
   (`store/roles.py`: `MATRIX`, every right of every role; `specivo-speech roles grant`;
   `migrate` grants again after an upgrade). A new query that needs a right a role lacks fails

@@ -132,6 +132,7 @@ AUDIT_ACTIONS = (
     "webhook_endpoint.deleted",
     "webhook_endpoint.secret_rotated",
     "webhook_endpoint.auto_disabled",
+    "webhook_endpoint.previous_secret_revoked",
     "file.deleted",
     "transcript.deleted",
     "job.deleted",

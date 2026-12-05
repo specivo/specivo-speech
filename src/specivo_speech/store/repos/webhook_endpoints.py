@@ -17,7 +17,7 @@ from sqlalchemy import Connection, delete, func, insert, select, update
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import RowLock, all_rows, changed, identity, locked, one, one_or_none
 from specivo_speech.store.rows import WebhookEndpointRow
-from specivo_speech.store.scope import tenant_scoped
+from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import webhook_endpoints
 from specivo_speech.store.types import utc_after, utcnow
 
@@ -35,6 +35,7 @@ class NewEndpoint:
     description: str | None
     events: list[str]
     secret: str  # sealed
+    is_default: bool = False
 
 
 @tenant_scoped
@@ -48,6 +49,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewEndpoint) -> Webhook
             description=new.description,
             events=new.events,
             secret=new.secret,
+            is_default=new.is_default,
         )
         .returning(*_T.c)
     )
@@ -74,7 +76,17 @@ def count(conn: Connection, tenant: TenantContext) -> int:
 
 
 # The columns a client may change (PATCH); the service checks the values.
-CHANGEABLE = frozenset({"url", "description", "events", "enabled", "disabled_reason", "failing_since"})
+CHANGEABLE = frozenset({"url", "description", "events", "enabled", "disabled_reason", "failing_since", "is_default"})
+
+
+@tenant_scoped
+def clear_default(conn: Connection, tenant: TenantContext, *, keep: uuid.UUID | None = None) -> int:
+    """No endpoint of the tenant is its default any more (but ``keep``); call before making
+    another one the default, with the tenant's row locked."""
+    stmt = update(_T).where(_T.c.tenant_id == tenant.tenant_id, _T.c.is_default.is_(True))
+    if keep is not None:
+        stmt = stmt.where(_T.c.id != keep)
+    return conn.execute(stmt.values(is_default=False, updated_at=utcnow())).rowcount
 
 
 @tenant_scoped
@@ -119,15 +131,49 @@ def rotate_secret(
     return one_or_none(conn, stmt, WebhookEndpointRow)
 
 
+def _receives(row: WebhookEndpointRow, event_type: str, happened_at: datetime) -> bool:
+    return row.enabled and event_type in (row.events or []) and row.created_at <= happened_at
+
+
 @tenant_scoped
-def subscribed(
-    conn: Connection, tenant: TenantContext, event_type: str, happened_at: datetime
+def targets(
+    conn: Connection, tenant: TenantContext, event_type: str, happened_at: datetime, named: uuid.UUID | None = None
 ) -> list[WebhookEndpointRow]:
-    """The tenant's enabled endpoints that receive ``event_type`` and existed when it
-    happened (an endpoint never gets events from before it was registered)."""
-    stmt = select(_T).where(_T.c.tenant_id == tenant.tenant_id, _T.c.enabled.is_(True)).order_by(_T.c.id)
+    """The endpoints an event goes to: the one it names (``named``: the job's endpoint),
+    else the tenant's default endpoint, else every endpoint; of those, the ones that are
+    enabled, receive ``event_type`` and existed when it happened (an endpoint never gets
+    events from before it was registered). A named endpoint that is gone, or a default
+    that is off or does not receive the type, gets the event alone: nothing is sent."""
+    stmt = select(_T).where(_T.c.tenant_id == tenant.tenant_id).order_by(_T.c.id)
     rows = all_rows(conn, stmt, WebhookEndpointRow)
-    return [r for r in rows if event_type in (r.events or []) and r.created_at <= happened_at]
+    if named is not None:
+        rows = [r for r in rows if r.id == named]
+    elif any(r.is_default for r in rows):
+        rows = [r for r in rows if r.is_default]
+    return [r for r in rows if _receives(r, event_type, happened_at)]
+
+
+@cross_tenant
+def tenants_receiving(conn: Connection, event_type: str) -> list[uuid.UUID]:
+    """Tenants with at least one enabled endpoint that receives ``event_type`` (a tenant
+    has a few endpoints, a deployment few tenants: the filter on the type is in Python,
+    portable over the JSON column)."""
+    stmt = select(_T.c.tenant_id, _T.c.events).where(_T.c.enabled.is_(True))
+    return sorted({r.tenant_id for r in conn.execute(stmt) if event_type in (r.events or [])}, key=str)
+
+
+@tenant_scoped
+def revoke_previous_secret(
+    conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID
+) -> WebhookEndpointRow | None:
+    """The previous secret stops signing now (nothing changes without one)."""
+    stmt = (
+        update(_T)
+        .where(*_own(tenant, endpoint_id))
+        .values(previous_secret=None, previous_secret_expires_at=None, updated_at=utcnow())
+        .returning(*_T.c)
+    )
+    return one_or_none(conn, stmt, WebhookEndpointRow)
 
 
 @dataclass(frozen=True, slots=True)
