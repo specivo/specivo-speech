@@ -31,7 +31,7 @@ TARGET ?= cpu
 BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/release/*' | head -1)
 
 .PHONY: help install lint format test test-db-up test-db-down dev-up dev-down \
-	dev-key complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi transcript-schema time-map-schema coverage-doc \
+	dev-key complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi openapi-compat transcript-schema time-map-schema coverage-doc \
 	dev-models-dir
 
 help:  ## List the targets
@@ -40,7 +40,7 @@ help:  ## List the targets
 install:  ## Install the dev environment into .venv (server, CPU engines, dev tools)
 	uv sync --frozen $(EXTRAS)
 
-lint:  ## ruff, ruff format --check, ty, import-linter, OpenAPI document, transcript and time map schemas and coverage page up to date
+lint:  ## ruff, ruff format --check, ty, import-linter, generated files up to date, /v1 compatible (openapi-compat)
 	$(RUN) ruff check .
 	$(RUN) ruff format --check .
 	$(RUN) ty check
@@ -49,6 +49,15 @@ lint:  ## ruff, ruff format --check, ty, import-linter, OpenAPI document, transc
 	$(RUN) python -m specivo_speech.transcript.schema --check
 	$(RUN) python -m specivo_speech.core.timemap_schema --check
 	$(RUN) python -m specivo_speech.registry.coverage --check
+	@$(MAKE) --no-print-directory openapi-compat
+
+# /v1 may only grow between releases: schemas/openapi-v1.json against the one at the last
+# release tag (oasdiff breaking + the removal scan), the same script as the ci.yml job
+# openapi-compat. Skips (exit 0) without oasdiff or jq, or without an earlier tag; warns
+# when oasdiff is not the version in scripts/oasdiff.pin. OPENAPI_BASE=vX.Y.Z picks the tag.
+OPENAPI_BASE ?=
+openapi-compat:  ## /v1 only grew since the last release tag (oasdiff; skips when not installed)
+	scripts/openapi_compat.sh $(if $(OPENAPI_BASE),--base "$(OPENAPI_BASE)")
 
 openapi:  ## Regenerate schemas/openapi-v1.json from the /v1 routers
 	$(RUN) python -m specivo_speech.api.v1.openapi

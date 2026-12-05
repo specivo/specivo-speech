@@ -102,32 +102,12 @@ jobs:
           # Tags and the history to find the last release tag.
           fetch-depth: 0
 
-      - name: Find the last release tag
-        id: base
-        run: |
-          # HEAD^ so that a release tag's own commit is compared with the tag before it.
-          tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)"
-          if [ -z "$tag" ] || ! git cat-file -e "$tag:schemas/openapi-v1.json" 2>/dev/null; then
-            echo "No earlier release tag with schemas/openapi-v1.json: breaking-change check skipped."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "Comparing with $tag"
-          git show "$tag:schemas/openapi-v1.json" > "$RUNNER_TEMP/openapi-base.json"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "run=true" >> "$GITHUB_OUTPUT"
-
+      # The tag and the oasdiff version come from the script and scripts/oasdiff.pin, which
+      # `make openapi-compat` uses too. Without an earlier tag the script skips.
       - name: Install oasdiff
-        if: steps.base.outputs.run == 'true'
-        env:
-          # Keep in step with the local command in docs/development/security-scanning.md.
-          OASDIFF_VERSION: "1.41.0"
-          # SHA-256 of oasdiff_1.41.0_linux_amd64.tar.gz, copied from the release's
-          # checksums.txt. Pinned here, not read from the same release, so a replaced
-          # release cannot pass.
-          OASDIFF_SHA256: "96365453163118e6503eb71742643d9ee67f91aedbaadd1a1ce9c6213e3b71c7"
         run: |
           set -euo pipefail
+          . scripts/oasdiff.pin
           dir="$RUNNER_TEMP/oasdiff"
           mkdir -p "$dir"
           base_url="https://github.com/oasdiff/oasdiff/releases/download/v${OASDIFF_VERSION}"
@@ -136,31 +116,9 @@ jobs:
           tar xzf "$dir/oasdiff.tar.gz" -C "$dir" oasdiff
           "$dir/oasdiff" --version
 
-      # Inside /v1 only additions are allowed (the API description says so). `breaking`
-      # catches the changes oasdiff rates as errors; it does not count removing an optional
-      # response field (an info entry), so the second step fails on any removal in the diff.
-      - name: Breaking changes in /v1 since the last release
-        if: steps.base.outputs.run == 'true'
-        run: |
-          "$RUNNER_TEMP/oasdiff/oasdiff" breaking \
-            "$RUNNER_TEMP/openapi-base.json" schemas/openapi-v1.json --fail-on ERR
-
-      - name: Removals in /v1 since the last release
-        if: steps.base.outputs.run == 'true'
+      # Inside /v1 only additions are allowed (the API description says so): oasdiff
+      # breaking, then a scan that fails on any removal (see the script).
+      - name: Breaking changes and removals in /v1 since the last release
         env:
-          BASE_TAG: ${{ steps.base.outputs.tag }}
-        run: |
-          set -euo pipefail
-          "$RUNNER_TEMP/oasdiff/oasdiff" diff \
-            "$RUNNER_TEMP/openapi-base.json" schemas/openapi-v1.json -f json > "$RUNNER_TEMP/openapi-diff.json"
-          # Scans the paths part only (the wire contract: operations, parameters, responses,
-          # request and response properties, enum values). Entries removed from a "required"
-          # list are compatible and skipped. Parameters are grouped by location in the diff
-          # ({"query": [...]}), hence the inner flattening.
-          removals='def rem: if type == "object" then (to_entries[] | if .key == "required" then empty elif .key == "deleted" then (if (.value | type) == "object" then .value[][] else .value[] end) else (.value | rem) end) else empty end; [.paths | rem]'
-          if [ "$(jq -c "$removals | length" "$RUNNER_TEMP/openapi-diff.json")" != "0" ]; then
-            echo "Removals in /v1 since $BASE_TAG:" >&2
-            jq -r "$removals | .[]" "$RUNNER_TEMP/openapi-diff.json" >&2
-            exit 1
-          fi
-          echo "No removals in /v1 since $BASE_TAG."
+          OASDIFF: ${{ runner.temp }}/oasdiff/oasdiff
+        run: scripts/openapi_compat.sh --ci
