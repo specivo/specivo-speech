@@ -4,6 +4,16 @@ A self-hosted speech-to-text HTTP service: batch transcription of audio and vide
 and realtime recognition of short phrases, on a CPU or a GPU, with the models running on
 your own hardware.
 
+- **Batch transcription** of uploaded files into JSON with word times and speakers, or WebVTT,
+  SubRip and text; languages detected and routed per file or per stretch of speech.
+- **Realtime recognition** of short audio (`POST /v1/recognize`) with several models kept warm.
+- **Conversions and edits:** verified playback, recognition and archive copies; silence, beep or
+  cut time ranges, with a time map.
+- **Webhooks** signed with Standard Webhooks, and **retention** with deletion receipts and
+  tenant purges.
+- **Tenants and scoped keys**, a sandbox for media tools, a model pool within a memory budget,
+  and a vulnerability-gated release with signed SBOMs.
+
 **Status: 0.2.0.** Since 0.1.0, the first release, the `/v1` API and the transcript format only gain
 fields, endpoints and values from here on. Deployment and configuration may still change
 between releases. No container images are published: build them from a release tag.

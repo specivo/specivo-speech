@@ -37,143 +37,136 @@ that names both revisions and the command to run.
 
 ## Upgrading to 0.2.0
 
-Languages (added in 0.2.0):
+0.2.0 adds a process (the housekeeper), three migrations and settings whose defaults delete
+data, so plan the upgrade instead of only swapping images. The `/v1` API and the transcript
+format only gained fields, endpoints and values; clients keep working, except that the 0.1.0
+realtime routes are deprecated and go in 0.3.0. The steps, in order:
 
-- **`language: auto` detects in a stage of its own** and then routes the detected language to its
-  own recogniser, so an `auto` job may now run a model of one language (a Thai or Russian model
-  when it is installed) where 0.1.0 ran the multilingual model. Pin `models.recognition` to keep
-  one model. Jobs queued before the upgrade run as planned then (detection inside the
-  recogniser).
-- **`language: auto` without a recogniser that detects the language** now runs the one installed
-  language; otherwise it is still refused with `422 unsupported_language`, now with
-  `details.reason: detection_unavailable`.
-- **Upgrade every inference worker together with the API.** A 0.1.x worker that claims a job
-  planned by 0.2.0 ignores the new `language_id` stage and the per-language routes and runs the
-  whole file with one recogniser. Stop the 0.1.x workers before the 0.2.0 API takes jobs.
-- **Chunks and punctuation follow every recogniser a job may route to.** With detection, a job
-  is cut for the shortest window among them (GigaAM: 25 s instead of Whisper's 30 s when both
-  are installed), and punctuation counts as done by the recogniser only when all of them
-  punctuate (all built-in recognisers do).
-- **Jobs in flight redo their stages** after the upgrade (their checkpoint keys changed); no
-  data is lost. A change of a `LANGUAGE_*` setting likewise runs a job's detection again.
-- **New settings** with defaults that need no action: `LANGUAGE_UNCERTAIN_SHARE`,
-  `LANGUAGE_MIXED_SHARE`, `LANGUAGE_MIN_RUN_MS`, `LANGUAGE_MIN_CONFIDENCE`, `LANGUAGE_ISLAND_MS`,
-  `LANGUAGE_ISLAND_CONFIDENCE`, `MAX_LANGUAGES` ([Settings](operators/settings.md)).
-- No schema change and no data to convert.
+1. **Decide how long data is kept.** From 0.2.0 new uploads, outputs, transcripts and job records
+   expire by default (24 hours after an upload's last job, 7, 30 and 90 days). Set the
+   `RETENTION_*` settings, and plan each tenant's own periods, before the new API takes requests
+   ([Retention and the housekeeper](#retention-and-the-housekeeper)).
+2. **Build the images** from the tag `v0.2.0`. The `cpu` image now carries every CPU engine
+   ([Images, the compose examples and settings](#images-the-compose-examples-and-settings)).
+3. **Change the environment:**
+   - remove `DEVICE` and `COMPUTE_TYPE` from a `.env` copied from the 0.1.0 example on CPU hosts;
+   - set `SPEECH_SECRET_KEY` on the API and the housekeeper ([Webhooks](#webhooks));
+   - remove the `WEBHOOK_*`, `EGRESS_*`, `SPEECH_SECRET_KEY`, `SPEECH_PREVIOUS_SECRET_KEYS` and
+     `BLOB_SWEEP_*` settings from the daemons: they no longer use them, but a 0.2.0 daemon still
+     checks their values and stops with exit code 2 on an invalid one;
+   - check the memory budgets, `WHISPER_BATCH_SIZE`, `TORCH_NUM_THREADS` and the containers'
+     memory limits ([The model pool and memory](#the-model-pool-and-memory));
+   - on the realtime worker, give it the API's `FORWARDED_ALLOW_IPS`, and set `REALTIME_MODELS`
+     to pin several models (`REALTIME_MODEL` still works); its database role needs `INSERT` on
+     `usage_records` ([Realtime recognition](#realtime-recognition));
+   - with your own ffmpeg build, check it has the `libopus` and `aac` encoders, and give the
+     media worker's scratch volume room for `MEDIA_MAX_OUTPUT_BYTES`
+     ([Conversions](#conversions), [Edits and deletion](#edits-and-deletion));
+   - add `0.0.0.0/0` to any key whose `allowed_cidrs` holds `::/0` meaning every client.
+4. **Add the housekeeper service** and give only it a way out to webhook receivers; take the
+   inference daemon off networks with egress. In `cpu-server` it moves to the media worker's
+   network (`MEDIA_DB_NETWORK`), so its `POSTGRES_HOST` must name the database on that network;
+   with S3, the daemons still need a network that reaches the store. Use an unversioned bucket,
+   or a lifecycle rule that expires noncurrent versions.
+5. **Install the models** the realtime worker pins, if they are new to it.
+6. **Stop every 0.1.x daemon and the realtime worker.** A 0.1.x worker must not claim jobs the
+   0.2.0 API plans: it would fail conversion and edit jobs and ignore language routing.
+7. **Migrate:** `specivo-speech migrate` applies `0002_webhooks`, `0003_deletion_receipts` and
+   `0004_retention` (or let the API do it at start).
+8. **Start the API, then the daemons, the realtime worker and the housekeeper.** At the reverse
+   proxy, route `/v1/recognize` to the realtime worker, and point its health check at `/readyz`.
+9. **Check** `GET /readyz` and `GET /v1/admin/status`: every worker reports `0.2.0`, and the
+   housekeeper is listed.
+10. **Date the data stored before 0.2.0**, if it should expire too:
+    `specivo-speech retention backfill --dry-run`, read it, then run it without `--dry-run`, and
+    again once the open jobs it listed have ended
+    ([Retention and the housekeeper](#retention-and-the-housekeeper)).
+11. **Move realtime clients** from `/api/v1/recognize` to `/v1/recognize` before 0.3.0.
 
-Realtime recognition (added in 0.2.0):
+The sections below give the details of each change.
 
-- **`POST /v1/recognize` replaces `POST /api/v1/recognize`.** The new route is part of `/v1` and
-  its OpenAPI document, with the `/v1` key check and error body (`retryable`, `details`,
-  `insufficient_scope` for a missing scope, `internal_error`, `model_unavailable` and
-  `unsupported_language` where 0.1.0 answered `invalid_params`, unknown query parameters
-  refused). The realtime worker still serves it: route `/v1/recognize` at your reverse proxy to
-  the realtime worker, the rest of `/v1` to the API.
-- **The 0.1.0 routes are deprecated, not removed.** `POST /api/v1/recognize`,
-  `GET /api/v1/recognize/health` and `GET /api/v1/recognize/status` keep their 0.1.0 answers
-  (body, codes, ignored unknown query parameters) and add a `Deprecation` header and a `Link` to
-  the successor. They will be removed in a later minor release; move clients to `/v1/recognize`
-  ([Realtime recognition](integrators/realtime.md#deprecated-routes)).
-- **Health check:** point the realtime worker's probe at `GET /readyz` (every pinned model warm
-  and the database answering) instead of `GET /api/v1/recognize/health`. The `cpu-server`
-  example does. `GET /healthz` answers as soon as the process runs.
-- **Several pinned models:** `REALTIME_MODELS` (comma-separated) replaces `REALTIME_MODEL`, which
-  still works when `REALTIME_MODELS` is empty. Requests pick a model with `model`, or by
-  `language`. `whisper-base` and `whisper-small` may now be pinned (they need the default `cpu`
-  image, or the `cuda` image; not a `cpu` image built with `CPU_ENGINE_EXTRA=gigaam`). Install every pinned model
-  first. New settings: `REALTIME_MEMORY_BUDGET_MB`, `REALTIME_GPU_MEMORY_BUDGET_MB`,
-  `REALTIME_COMPUTE_TYPE` ([Settings](operators/settings.md#realtime-worker)); the defaults need
-  no action.
-- **Behind a proxy:** give the realtime worker the same `FORWARDED_ALLOW_IPS` as the API (the
-  proxy's address), or keys with `allowed_cidrs` are checked against the proxy's address.
-- **Legacy status:** `GET /api/v1/recognize/status` shows `waiting`, `idle_secs` and
-  `load_error` only to a key with the `operator` scope.
-- **Usage records:** each answered recognize call now writes one row to `usage_records` (`kind`
-  `recognize`); the table exists since 0.1.0, so there is no migration. The realtime worker's
-  database role needs `INSERT` on `usage_records`, which the data-rights role of
-  [Production](operators/production.md) already has. A call answered `504 deadline_exceeded`
-  writes one too, once the model has finished it.
-- **A saturated database pool is 503, not 500.** When no database connection is free within the
-  pool's wait, the API and the realtime worker answer `503 busy` with `Retry-After: 5` and log
-  `No free database connection (request <id>)`. Clients that retry on 503 need no change.
-- **IPv4 clients of a dual-stack listener** (`::ffff:a.b.c.d`) are now matched against a key's
-  IPv4 `allowed_cidrs`; before, they were refused. In turn, an IPv6 network such as `::/0` no
-  longer matches them: a key meant for every client needs `0.0.0.0/0` as well as `::/0` (or no
-  `allowed_cidrs` at all).
+### Images, the compose examples and settings
 
-Webhooks (added in 0.2.0):
+- **The `cpu` image carries every CPU engine by default.** `CPU_ENGINE_EXTRA` now defaults to
+  `daemon-cpu` (Whisper, the aligners, pyannote, Silero VAD and GigaAM); 0.1.0 defaulted to
+  `gigaam`, which could run no batch job. Drop `--build-arg CPU_ENGINE_EXTRA=daemon-cpu` from
+  your build commands (it still works). To keep the smaller realtime-only image, build with
+  `--build-arg CPU_ENGINE_EXTRA=gigaam`. The image is larger than the 0.1.0 default.
+- **`.env.example` no longer sets `DEVICE` and `COMPUTE_TYPE`**: each image sets its own
+  (`cpu`/`int8`, `cuda`/`float16`). A `.env` copied from the 0.1.0 example still has
+  `DEVICE=cuda` and `COMPUTE_TYPE=float16`: remove both lines, or keep them only on a GPU host.
+  The `cpu-server` example now sets `DEVICE: cpu` on the realtime worker as well as the daemon,
+  so a shared `.env` cannot move it to a GPU; drop a `DEVICE=cpu` you added as a workaround if
+  you like.
+- **`deploy/local`** runs the housekeeper in every stack (no profile needed), and its realtime
+  worker has the `/readyz` health check of `cpu-server` and waits for a healthy API.
+- **An invalid setting ends with exit code 2.** A value of the wrong type or out of range (for
+  example `POSTGRES_PORT=abc` or `MEDIA_SANDBOX=strict`) now stops every command (`api`, `daemon`,
+  `realtime`, `housekeeper`, `migrate`, `tenants`, `keys`, `models`) with
+  `specivo-speech: invalid settings` and one line per variable (never a secret's value),
+  and exit code 2. 0.1.0 printed a traceback and exited with 1. A supervisor that restarts on any non-zero
+  exit code needs no change.
 
-- **A new migration, `0002_webhooks`**, adds the tables `webhook_endpoints` and
-  `webhook_deliveries`. It runs with `specivo-speech migrate` (or at the API's start) and changes
-  no existing table; `specivo-speech migrate --to 0001_baseline` removes them again.
-- **Set `SPEECH_SECRET_KEY`** (32 characters or more, `openssl rand -base64 48`) on the API and on
-  the housekeeper, as a secret. Without it, webhooks are unavailable (`503 webhooks_unavailable`) and
-  everything else works as before.
-- **The housekeeper makes outbound HTTPS requests** to the endpoints tenants register (see
-  "Retention and the housekeeper" below: delivery runs only there). Allow egress to the internet
-  on its network. Receivers on your own network need `EGRESS_ALLOW_CIDRS`
-  ([Outbound requests](security/egress.md)).
-- **A new scope, `webhooks`**, for keys that manage endpoints; `admin` keys have it already.
-  Create keys for it with `specivo-speech keys create --scopes webhooks`.
-- **Jobs that ended before the upgrade** have outbox events too (`job.succeeded` and
-  `job.failed`, and `job.cancelled`, since 0.1.0). An endpoint receives only events from after
-  its registration, so none of them is sent; the housekeeper marks them dispatched on its first
-  passes and deletes them after `WEBHOOK_DELIVERIES_KEEP_DAYS`.
+### The model pool and memory
 
-Conversions (added in 0.2.0):
+- **Inference daemons keep several models loaded** (added in 0.2.0), within a memory budget:
+  `WORKER_MEMORY_BUDGET_MB` for the CPU and Apple MPS, `WORKER_GPU_MEMORY_BUDGET_MB` for CUDA. `0`,
+  the default, means 75 % of the container's memory limit (or of the machine's memory) and 90 % of
+  the card. A model that cannot fit beside the warm models is not registered as loadable, so on a
+  small container the default may leave out a model that 0.1.0 ran: the planner then answers
+  `422 model_unavailable` (or `alignment_unavailable`) when no worker has it. Set the budget
+  yourself in that case, when several processes share one host or card (each derives its default
+  alone), and for a native service limited by a systemd `MemoryMax=` (not detected). The daemon
+  logs its budget and where it came from at start
+  ([Memory budget and warm models](operators/models.md#memory-budget-and-warm-models)).
+- **`MODEL_IDLE_UNLOAD_SECS` counts per model.** When a worker finds no job, each model (warm
+  ones excepted) unused that long is unloaded; 0.1.0 released all models once the worker had
+  been idle that long. The default, `0`, still keeps them loaded.
+- **New settings** whose defaults need no action: `WARM_MODELS` (loaded at start and never
+  unloaded; one that cannot load or fit stops the daemon with exit code 2), `ALIGNERS_KEPT` (2),
+  `CLAIM_AFFINITY_MAX_SKIP_SECS` (120) and `CLAIM_AFFINITY_WINDOW` (32).
+- **Jobs of one priority may finish out of submission order.** An inference worker prefers a job
+  whose models it has loaded, by up to `CLAIM_AFFINITY_MAX_SKIP_SECS` beyond the oldest job's
+  turn. Priorities are never reordered; `0` turns affinity off
+  ([The queue](architecture/queue.md#claim)).
+- **Memory figures and the budget.** The catalogue's `memory_mb` now means what a loaded model
+  holds, and a new `decode_mb` is the working memory a running job needs on top; the model pool
+  counts the first for every loaded model and reserves the largest `decode_mb` of the running
+  job's models. Both were measured on a CPU (`GET /v1/capabilities` shows `decode_mb`, a new
+  optional field; the CUDA figures are still estimates). Whisper's `decode_mb` is for
+  `WHISPER_BATCH_SIZE=16` and the pool scales it with your setting. **Check your budgets:** a model
+  is only offered when `memory_mb` plus `decode_mb` fits `WORKER_MEMORY_BUDGET_MB`, and a
+  whisper-small now needs 1150 + 8400 MB at the default batch (the old figure, 7500 MB, was a decode
+  peak). Lower `WHISPER_BATCH_SIZE` (4 costs a CPU nothing) or raise the budget; the
+  [memory sizing](operators/deployment-profiles.md#memory-sizing) lists the numbers. A catalogue
+  overlay that corrects `devices` must restate `decode_mb` too (it replaces the list).
+- **An out-of-memory retry halves the batch in use.** In 0.1.0 a recogniser that ran out of
+  memory retried with 8 chunks at once (half of 16) whatever its batch was, so with
+  `WHISPER_BATCH_SIZE=4` the retry decoded more than the first try. Now it halves the batch that
+  ran out (4, then 2, then 1). No Whisper decode exceeds `WHISPER_BATCH_SIZE`, the batch the
+  model pool reserves decode memory for; GigaAM likewise never exceeds `GIGAAM_BATCH_SIZE`.
+  Nothing to do.
+- **`cpu-server` daemon and realtime memory.** `speech-daemon` has `mem_limit: 10g` (was
+  `2560m`), `WORKER_MEMORY_BUDGET_MB: "8600"`, `WHISPER_THREADS: "2"`, `TORCH_NUM_THREADS: "2"`,
+  `WHISPER_BATCH_SIZE: "4"` and `cpus: 2` (was 1.5): enough for `whisper-small` with the VAD, the
+  English aligner and pyannote. With the old limit the daemon registered no Whisper model larger
+  than `whisper-base`. `speech-realtime` has `REALTIME_MEMORY_BUDGET_MB: "2300"` and
+  `mem_limit: 3500m` (was `2000` and `2g`; `memswap_limit` follows) for `gigaam-v4-ctc`, and `TORCH_NUM_THREADS: "2"`. Size the
+  limits to the models you run; a smaller server runs `whisper-base` with a budget of `3200` and
+  `mem_limit: 5g`.
+- **`TORCH_NUM_THREADS` applies to the whole process.** The daemon and the realtime worker apply it
+  to torch at start, so the aligners and pyannote obey the container's CPU allowance, not only
+  GigaAM. Set it to the container's `cpus` if you limit them. The images set `MPLCONFIGDIR=/tmp/matplotlib`,
+  so a read-only models directory no longer logs a matplotlib cache warning (the container needs a
+  writable `/tmp`, as the examples have).
+- **A catalogue entry's `max_chunk_ms` now sets a model's chunk length.** `whisper-th-large-v3-combined`
+  gets chunks of at most 20 s instead of 30 s, so it no longer drops the end of speech that fills
+  a whole window. A job with language detection whose plan may route Thai to that model is cut
+  into 20 s chunks whatever language it turns out to be, which costs some recognition time.
+  Nothing to do; a deployment that sends Thai to `whisper-base` or `whisper-small` may set
+  `max_chunk_ms: 20000` on them in the overlay ([Chunk length](operators/models.md#chunk-length)).
 
-- **A new route, `POST /v1/conversions`**, queues conversion jobs (type `conversion`) in the
-  `media` pool. Every daemon whose `WORKER_POOLS` includes `media` runs them; nothing to
-  configure. Upgrade the media daemons together with the API: a 0.1.x media worker that claims
-  a conversion job takes it for a transcription's prepare stage and hands it on, and the job
-  then fails (`invalid_request`). Stop the 0.1.x workers before the 0.2.0 API takes conversions.
-- **ffmpeg needs the `libopus` and `aac` encoders** (the `playback` and `playback-aac`
-  presets). The Debian package in the images has both. With your own ffmpeg build, check
-  `ffmpeg -hide_banner -encoders | grep -E 'libopus|aac'`; without them those presets fail with
-  `unsupported_input`.
-- **The sandbox grants one more right**, only to the `playback-aac` conversion: the tool may
-  read back the M4A file it wrote (to move the index to the front). No other run changes
-  ([The media sandbox](security/media-sandbox.md)).
-- **Usage records** of kind `conversion` are written per succeeded job (no migration).
-- **`DELETE /v1/jobs/{id}`** now also deletes a conversion's output files, and answers `409
-  file_in_use` while another queued or running job reads one of them.
-- **A new setting, `MEDIA_MAX_OUTPUT_BYTES`** (default 4 GiB): all outputs of one conversion
-  job together. The default needs no action; raise it if you archive long multi-channel
-  recordings ([Settings](operators/settings.md#media)).
-- **An ffmpeg run that hits its output size limit** and reports "File too large" now fails
-  with `media_limit_exceeded` instead of `unsupported_input`, in the prepare stage of a
-  transcription too.
-- No schema change.
-
-Edits and deletion (added in 0.2.0):
-
-- **A new migration, `0003_deletion_receipts`**, adds the table `deletion_receipts`. It runs with
-  `specivo-speech migrate` (or at the API's start). It changes no existing table, but clears
-  `filename`, `client_ref`, `metadata` and `sha256` of files deleted before the upgrade, as
-  every deletion does from now on. `specivo-speech migrate --to 0002_webhooks` removes the table
-  again (and the receipts with it); the cleared values stay cleared.
-- **A new route, `POST /v1/edits`**, queues edit jobs (type `edit`) in the `media` pool, and
-  `GET /v1/deletion-receipts/{id}` reads receipts. Upgrade the media daemons together with the
-  API, as for conversions: a 0.1.x media worker hands an edit job on as a transcription and it
-  then fails (`invalid_request`). No new setting.
-- **`MEDIA_MAX_OUTPUT_BYTES` also caps an edit's decoded audio** (raw PCM in the scratch
-  directory: about 4.2 GB for 6 hours of stereo to `playback`, 8.3 GB to `archive` at 48 kHz).
-  Give the media worker's scratch volume that much room, or keep the default and long archive
-  edits fail with `media_limit_exceeded` ([Settings](operators/settings.md#media)).
-- **Deleting a file now deletes what holds its audio:** `DELETE /v1/files/{id}` also deletes the
-  file's conversions (`role: converted`), and theirs, as a recognition copy always was. A
-  client that keeps a conversion and deletes its source loses the conversion now: ask for
-  `retention.source: delete_on_success` on the conversion instead, which deletes the source and
-  its recognition audio and never a conversion.
-- **Deleted files become tombstones without `filename`, `client_ref`, `metadata` and `sha256`.**
-- **Every deletion writes a receipt**, and the `204` of `DELETE /v1/files/{id}` and
-  `DELETE /v1/jobs/{id}` carries a `Deletion-Receipt` header. The API answers a file delete after
-  the content was removed.
-- **Usage records** of kind `edit` are written per succeeded job.
-- **The time map** of a conversion gains `output_file_id`; its JSON Schema is checked in as
-  `schemas/speech-time-map-1.json`.
-
-Retention and the housekeeper (added in 0.2.0):
+### Retention and the housekeeper
 
 - **A new process, `specivo-speech housekeeper`**, delivers webhooks, deletes what has expired,
   runs the blob sweep and carries out tenant purges. Every compose example runs it by default
@@ -245,57 +238,141 @@ Retention and the housekeeper (added in 0.2.0):
 - **Upgrade order:** stop the daemons, migrate, start the API, then the daemons and the
   housekeeper. `GET /v1/admin/status` lists the housekeeper among the workers.
 
-Images, the compose examples and settings errors (changed in 0.2.0):
+### Webhooks
 
-- **The `cpu` image carries every CPU engine by default.** `CPU_ENGINE_EXTRA` now defaults to
-  `daemon-cpu` (Whisper, the aligners, pyannote, Silero VAD and GigaAM); 0.1.0 defaulted to
-  `gigaam`, which could run no batch job. Drop `--build-arg CPU_ENGINE_EXTRA=daemon-cpu` from
-  your build commands (it still works). To keep the smaller realtime-only image, build with
-  `--build-arg CPU_ENGINE_EXTRA=gigaam`. The image is larger than the 0.1.0 default.
-- **`.env.example` no longer sets `DEVICE` and `COMPUTE_TYPE`**: each image sets its own
-  (`cpu`/`int8`, `cuda`/`float16`). A `.env` copied from the 0.1.0 example still has
-  `DEVICE=cuda` and `COMPUTE_TYPE=float16`: remove both lines, or keep them only on a GPU host.
-  The `cpu-server` example now sets `DEVICE: cpu` on the realtime worker as well as the daemon,
-  so a shared `.env` cannot move it to a GPU; drop a `DEVICE=cpu` you added as a workaround if
-  you like.
-- **Memory figures and the budget.** The catalogue's `memory_mb` now means what a loaded model
-  holds, and a new `decode_mb` is the working memory a running job needs on top; the model pool
-  counts the first for every loaded model and reserves the largest `decode_mb` of the running
-  job's models. Both were measured on a CPU (`GET /v1/capabilities` shows `decode_mb`, a new
-  optional field; the CUDA figures are still estimates). Whisper's `decode_mb` is for
-  `WHISPER_BATCH_SIZE=16` and the pool scales it with your setting. **Check your budgets:** a model
-  is only offered when `memory_mb` plus `decode_mb` fits `WORKER_MEMORY_BUDGET_MB`, and a
-  whisper-small now needs 1150 + 8400 MB at the default batch (the old figure, 7500 MB, was a decode
-  peak). Lower `WHISPER_BATCH_SIZE` (4 costs a CPU nothing) or raise the budget; the
-  [memory sizing](operators/deployment-profiles.md#memory-sizing) lists the numbers. A catalogue
-  overlay that corrects `devices` must restate `decode_mb` too (it replaces the list).
-- **An out-of-memory retry halves the batch in use.** In 0.1.0 a recogniser that ran out of
-  memory retried with 8 chunks at once (half of 16) whatever its batch was, so with
-  `WHISPER_BATCH_SIZE=4` the retry decoded more than the first try. Now it halves the batch that
-  ran out (4, then 2, then 1). No Whisper decode exceeds `WHISPER_BATCH_SIZE`, the batch the
-  model pool reserves decode memory for; GigaAM likewise never exceeds `GIGAAM_BATCH_SIZE`.
-  Nothing to do.
-- **`cpu-server` daemon and realtime memory.** `speech-daemon` has `mem_limit: 10g` (was
-  `2560m`), `WORKER_MEMORY_BUDGET_MB: "8600"`, `WHISPER_THREADS: "2"`, `TORCH_NUM_THREADS: "2"`,
-  `WHISPER_BATCH_SIZE: "4"` and `cpus: 2` (was 1.5): enough for `whisper-small` with the VAD, the
-  English aligner and pyannote. With the old limit the daemon registered no Whisper model larger
-  than `whisper-base`. `speech-realtime` has `REALTIME_MEMORY_BUDGET_MB: "2300"` and
-  `mem_limit: 3500m` (was `2000` and `2g`; `memswap_limit` follows) for `gigaam-v4-ctc`, and `TORCH_NUM_THREADS: "2"`. Size the
-  limits to the models you run; a smaller server runs `whisper-base` with a budget of `3200` and
-  `mem_limit: 5g`.
-- **`TORCH_NUM_THREADS` applies to the whole process.** The daemon and the realtime worker apply it
-  to torch at start, so the aligners and pyannote obey the container's CPU allowance, not only
-  GigaAM. Set it to the container's `cpus` if you limit them. The images set `MPLCONFIGDIR=/tmp/matplotlib`,
-  so a read-only models directory no longer logs a matplotlib cache warning (the container needs a
-  writable `/tmp`, as the examples have).
-- **`deploy/local`** runs the housekeeper in every stack (no profile needed), and its realtime
-  worker has the `/readyz` health check of `cpu-server` and waits for a healthy API.
-- **An invalid setting ends with exit code 2.** A value of the wrong type or out of range (for
-  example `POSTGRES_PORT=abc` or `MEDIA_SANDBOX=strict`) now stops every command (`api`, `daemon`,
-  `realtime`, `housekeeper`, `migrate`, `tenants`, `keys`, `models`) with
-  `specivo-speech: invalid settings` and one line per variable (never a secret's value),
-  and exit code 2. 0.1.0 printed a traceback and exited with 1. A supervisor that restarts on any non-zero
-  exit code needs no change.
+- **A new migration, `0002_webhooks`**, adds the tables `webhook_endpoints` and
+  `webhook_deliveries`. It runs with `specivo-speech migrate` (or at the API's start) and changes
+  no existing table; `specivo-speech migrate --to 0001_baseline` removes them again.
+- **Set `SPEECH_SECRET_KEY`** (32 characters or more, `openssl rand -base64 48`) on the API and on
+  the housekeeper, as a secret. Without it, webhooks are unavailable (`503 webhooks_unavailable`) and
+  everything else works as before.
+- **The housekeeper makes outbound HTTPS requests** to the endpoints tenants register (delivery runs only
+  there; see [Retention and the housekeeper](#retention-and-the-housekeeper)). Allow egress to the internet
+  on its network. Receivers on your own network need `EGRESS_ALLOW_CIDRS`
+  ([Outbound requests](security/egress.md)).
+- **A new scope, `webhooks`**, for keys that manage endpoints; `admin` keys have it already.
+  Create keys for it with `specivo-speech keys create --scopes webhooks`.
+- **Jobs that ended before the upgrade** have outbox events too (`job.succeeded` and
+  `job.failed`, and `job.cancelled`, since 0.1.0). An endpoint receives only events from after
+  its registration, so none of them is sent; the housekeeper marks them dispatched on its first
+  passes and deletes them after `WEBHOOK_DELIVERIES_KEEP_DAYS`.
+
+### Conversions
+
+- **A new route, `POST /v1/conversions`**, queues conversion jobs (type `conversion`) in the
+  `media` pool. Every daemon whose `WORKER_POOLS` includes `media` runs them; nothing to
+  configure. Upgrade the media daemons together with the API: a 0.1.x media worker that claims
+  a conversion job takes it for a transcription's prepare stage and hands it on, and the job
+  then fails (`invalid_request`). Stop the 0.1.x workers before the 0.2.0 API takes conversions.
+- **ffmpeg needs the `libopus` and `aac` encoders** (the `playback` and `playback-aac`
+  presets). The Debian package in the images has both. With your own ffmpeg build, check
+  `ffmpeg -hide_banner -encoders | grep -E 'libopus|aac'`; without them those presets fail with
+  `unsupported_input`.
+- **The sandbox grants one more right**, only to the `playback-aac` conversion: the tool may
+  read back the M4A file it wrote (to move the index to the front). No other run changes
+  ([The media sandbox](security/media-sandbox.md)).
+- **Usage records** of kind `conversion` are written per succeeded job (no migration).
+- **`DELETE /v1/jobs/{id}`** now also deletes a conversion's output files, and answers `409
+  file_in_use` while another queued or running job reads one of them.
+- **A new setting, `MEDIA_MAX_OUTPUT_BYTES`** (default 4 GiB): all outputs of one conversion
+  job together. The default needs no action; raise it if you archive long multi-channel
+  recordings ([Settings](operators/settings.md#media)).
+- **An ffmpeg run that hits its output size limit** and reports "File too large" now fails
+  with `media_limit_exceeded` instead of `unsupported_input`, in the prepare stage of a
+  transcription too.
+- No schema change.
+
+### Edits and deletion
+
+- **A new migration, `0003_deletion_receipts`**, adds the table `deletion_receipts`. It runs with
+  `specivo-speech migrate` (or at the API's start). It changes no existing table, but clears
+  `filename`, `client_ref`, `metadata` and `sha256` of files deleted before the upgrade, as
+  every deletion does from now on. `specivo-speech migrate --to 0002_webhooks` removes the table
+  again (and the receipts with it); the cleared values stay cleared.
+- **A new route, `POST /v1/edits`**, queues edit jobs (type `edit`) in the `media` pool, and
+  `GET /v1/deletion-receipts/{id}` reads receipts. Upgrade the media daemons together with the
+  API, as for conversions: a 0.1.x media worker hands an edit job on as a transcription and it
+  then fails (`invalid_request`). No new setting.
+- **`MEDIA_MAX_OUTPUT_BYTES` also caps an edit's decoded audio** (raw PCM in the scratch
+  directory: about 4.2 GB for 6 hours of stereo to `playback`, 8.3 GB to `archive` at 48 kHz).
+  Give the media worker's scratch volume that much room, or keep the default and long archive
+  edits fail with `media_limit_exceeded` ([Settings](operators/settings.md#media)).
+- **Deleting a file now deletes what holds its audio:** `DELETE /v1/files/{id}` also deletes the
+  file's conversions (`role: converted`), and theirs, as a recognition copy always was. A
+  client that keeps a conversion and deletes its source loses the conversion now: ask for
+  `retention.source: delete_on_success` on the conversion instead, which deletes the source and
+  its recognition audio and never a conversion.
+- **Deleted files become tombstones without `filename`, `client_ref`, `metadata` and `sha256`.**
+- **Every deletion writes a receipt**, and the `204` of `DELETE /v1/files/{id}` and
+  `DELETE /v1/jobs/{id}` carries a `Deletion-Receipt` header. The API answers a file delete after
+  the content was removed.
+- **Usage records** of kind `edit` are written per succeeded job.
+- **The time map** of a conversion gains `output_file_id`; its JSON Schema is checked in as
+  `schemas/speech-time-map-1.json`.
+
+### Languages
+
+- **`language: auto` detects in a stage of its own** and then routes the detected language to its
+  own recogniser, so an `auto` job may now run a model of one language (a Thai or Russian model
+  when it is installed) where 0.1.0 ran the multilingual model. Pin `models.recognition` to keep
+  one model. Jobs queued before the upgrade run as planned then (detection inside the
+  recogniser).
+- **`language: auto` without a recogniser that detects the language** now runs the one installed
+  language; otherwise it is still refused with `422 unsupported_language`, now with
+  `details.reason: detection_unavailable`.
+- **Upgrade every inference worker together with the API.** A 0.1.x worker that claims a job
+  planned by 0.2.0 ignores the new `language_id` stage and the per-language routes and runs the
+  whole file with one recogniser. Stop the 0.1.x workers before the 0.2.0 API takes jobs.
+- **Chunks and punctuation follow every recogniser a job may route to.** With detection, a job
+  is cut for the shortest window among them (GigaAM: 25 s instead of Whisper's 30 s when both
+  are installed), and punctuation counts as done by the recogniser only when all of them
+  punctuate (all built-in recognisers do).
+- **Jobs in flight redo their stages** after the upgrade (their checkpoint keys changed); no
+  data is lost. A change of a `LANGUAGE_*` setting likewise runs a job's detection again.
+- **New settings** with defaults that need no action: `LANGUAGE_UNCERTAIN_SHARE`,
+  `LANGUAGE_MIXED_SHARE`, `LANGUAGE_MIN_RUN_MS`, `LANGUAGE_MIN_CONFIDENCE`, `LANGUAGE_ISLAND_MS`,
+  `LANGUAGE_ISLAND_CONFIDENCE`, `MAX_LANGUAGES` ([Settings](operators/settings.md)).
+- No schema change and no data to convert.
+
+### Realtime recognition
+
+- **`POST /v1/recognize` replaces `POST /api/v1/recognize`.** The new route is part of `/v1` and
+  its OpenAPI document, with the `/v1` key check and error body (`retryable`, `details`,
+  `insufficient_scope` for a missing scope, `internal_error`, `model_unavailable` and
+  `unsupported_language` where 0.1.0 answered `invalid_params`, unknown query parameters
+  refused). The realtime worker still serves it: route `/v1/recognize` at your reverse proxy to
+  the realtime worker, the rest of `/v1` to the API.
+- **The 0.1.0 routes are deprecated, not removed.** `POST /api/v1/recognize`,
+  `GET /api/v1/recognize/health` and `GET /api/v1/recognize/status` keep their 0.1.0 answers
+  (body, codes, ignored unknown query parameters) and add a `Deprecation` header and a `Link` to
+  the successor. They are removed in 0.3.0; move clients to `/v1/recognize` before then
+  ([Realtime recognition](integrators/realtime.md#deprecated-routes)).
+- **Health check:** point the realtime worker's probe at `GET /readyz` (every pinned model warm
+  and the database answering) instead of `GET /api/v1/recognize/health`. The `cpu-server`
+  example does. `GET /healthz` answers as soon as the process runs.
+- **Several pinned models:** `REALTIME_MODELS` (comma-separated) replaces `REALTIME_MODEL`, which
+  still works when `REALTIME_MODELS` is empty. Requests pick a model with `model`, or by
+  `language`. `whisper-base` and `whisper-small` may now be pinned (they need the default `cpu`
+  image, or the `cuda` image; not a `cpu` image built with `CPU_ENGINE_EXTRA=gigaam`). Install every pinned model
+  first. New settings: `REALTIME_MEMORY_BUDGET_MB`, `REALTIME_GPU_MEMORY_BUDGET_MB`,
+  `REALTIME_COMPUTE_TYPE` ([Settings](operators/settings.md#realtime-worker)); the defaults need
+  no action.
+- **Behind a proxy:** give the realtime worker the same `FORWARDED_ALLOW_IPS` as the API (the
+  proxy's address), or keys with `allowed_cidrs` are checked against the proxy's address.
+- **Legacy status:** `GET /api/v1/recognize/status` shows `waiting`, `idle_secs` and
+  `load_error` only to a key with the `operator` scope.
+- **Usage records:** each answered recognize call now writes one row to `usage_records` (`kind`
+  `recognize`); the table exists since 0.1.0, so there is no migration. The realtime worker's
+  database role needs `INSERT` on `usage_records`, which the data-rights role of
+  [Production](operators/production.md) already has. A call answered `504 deadline_exceeded`
+  writes one too, once the model has finished it.
+- **A saturated database pool is 503, not 500.** When no database connection is free within the
+  pool's wait, the API and the realtime worker answer `503 busy` with `Retry-After: 5` and log
+  `No free database connection (request <id>)`. Clients that retry on 503 need no change.
+- **IPv4 clients of a dual-stack listener** (`::ffff:a.b.c.d`) are now matched against a key's
+  IPv4 `allowed_cidrs`; before, they were refused. In turn, an IPv6 network such as `::/0` no
+  longer matches them: a key meant for every client needs `0.0.0.0/0` as well as `::/0` (or no
+  `allowed_cidrs` at all).
 
 ## Upgrading to 0.1.0
 

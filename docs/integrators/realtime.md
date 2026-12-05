@@ -146,8 +146,8 @@ Calls refused before the model write none: 401, 403, 408, 413, 415, 422, `400 ba
 
 ## Deprecated routes
 
-*Deprecated in 0.2.0.* The 0.1.0 routes still work, with their 0.1.0 answers, and will be removed
-in a later minor release:
+*Deprecated in 0.2.0.* The 0.1.0 routes still work, with their 0.1.0 answers, and are removed in
+0.3.0. They send no `Sunset` header; this page and the upgrade notes are the announcement:
 
 | 0.1.0 route | Use instead |
 |---|---|
