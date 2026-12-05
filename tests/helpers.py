@@ -173,7 +173,7 @@ def set_run_after(job_id: uuid.UUID, secs_ago: float) -> None:
     """Make a job claimable since ``secs_ago`` seconds (negative: not before that long
     from now), read from the database's clock, the one the claim compares against. The
     app's clock may differ from it (a database in a VM, in another container or on
-    another host), so a test never builds a ``run_after`` or a lease from ``datetime.now``."""
+    another host), so a test should not build a ``run_after`` or a lease from ``datetime.now``."""
     from sqlalchemy import update
 
     from specivo_speech.store import guard

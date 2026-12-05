@@ -410,7 +410,8 @@ class TestFailure:
         assert outcome is not None and outcome.status == "queued" and outcome.delay_secs is not None
         assert 80 <= outcome.delay_secs <= 100
         waits = _get(north, job_id).run_after - started
-        assert timedelta(seconds=79) < waits < timedelta(seconds=101)
+        # the stored wait is the reported delay plus the time the call took
+        assert timedelta(0) <= waits - timedelta(seconds=outcome.delay_secs) < timedelta(seconds=5)
 
     def test_a_permanent_failure_fails_at_once(self, north: Tenant) -> None:
         job_id = _job(north)
