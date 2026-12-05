@@ -23,9 +23,12 @@ from specivo_speech.stages.types import AudioRef, RecSegment
 BASE = catalogue.cached()
 
 
-def _sized(base: str, new_id: str, mb: int) -> ModelEntry:
-    """A catalogue entry like ``base`` with id ``new_id`` that needs ``mb`` on any device."""
-    devices = tuple(Device(device=d, compute_types=("int8",), memory_mb=mb) for d in ("cpu", "cuda"))
+def _sized(base: str, new_id: str, mb: int, decode_mb: int | None = None) -> ModelEntry:
+    """A catalogue entry like ``base`` with id ``new_id`` that holds ``mb`` on any device
+    once loaded and needs ``decode_mb`` more while it decodes."""
+    devices = tuple(
+        Device(device=d, compute_types=("int8",), memory_mb=mb, decode_mb=decode_mb) for d in ("cpu", "cuda")
+    )
     return BASE.require(base).model_copy(update={"id": new_id, "devices": devices})
 
 
@@ -33,6 +36,8 @@ def _entries() -> Catalogue:
     items = [
         _sized("whisper-base", "rec-a", 1000),
         _sized("whisper-base", "rec-b", 1000),
+        _sized("whisper-base", "dec-a", 1000, decode_mb=1500),
+        _sized("whisper-base", "dec-b", 1000, decode_mb=800),
         _sized("gigaam-v4-ctc", "rec-c", 3000),
         _sized("wav2vec2-base-960h-en", "align-en", 500),
         _sized("wav2vec2-large-xlsr-53-russian", "align-ru", 500),
@@ -188,6 +193,58 @@ def test_a_model_that_cannot_fit_beside_the_warm_ones(rig: Rig) -> None:
     with pytest.raises(ModelDoesNotFit, match="rec-c needs 3000 MB"):
         p.load("recognizer", "rec-c")
     assert p.loaded_ids() == ["rec-a"], "a warm model is never evicted"
+
+
+def test_a_load_leaves_room_for_the_decode_working_memory_of_the_job(rig: Rig) -> None:
+    p = rig.pool(host_mb=3000)
+    p.load("recognizer", "rec-b")
+    rig.tick()
+    p.expect(["dec-a"])  # holds 1000 once loaded, needs 1500 more to decode
+    p.load("recognizer", "dec-a")
+    assert 1000 + 1000 + 1500 > 3000
+    assert p.loaded_ids() == ["dec-a"] and dict(p.stats.evictions) == {"rec-b": 1}
+    assert p.used_mb() == 1000, "only the loaded memory is counted as used"
+
+
+def test_decode_memory_of_models_outside_the_job_is_not_reserved(rig: Rig) -> None:
+    p = rig.pool(host_mb=3000)
+    p.load("recognizer", "dec-a")  # outside the job below
+    p.expect(["rec-a", "rec-b"])
+    p.load("recognizer", "rec-a")
+    p.load("recognizer", "rec-b")
+    assert p.loaded_ids() == ["dec-a", "rec-a", "rec-b"] and not p.stats.evictions, "dec-a's 1500 MB is not reserved"
+
+
+def test_the_job_reserves_its_largest_decode_memory_not_the_sum(rig: Rig) -> None:
+    p = rig.pool(host_mb=3500)
+    p.expect(["dec-a", "dec-b"])  # decode 1500 and 800: the stages run one after the other
+    p.load("recognizer", "dec-a")
+    p.load("recognizer", "dec-b")  # 1000 + 1000 + max(1500, 800) = 3500 fits
+    assert p.loaded_ids() == ["dec-a", "dec-b"] and not p.stats.evictions
+
+
+def test_a_whisper_models_decode_memory_follows_the_batch_size(rig: Rig) -> None:
+    # dec-a: 1000 MB loaded, 1500 MB to decode a batch of 16; with a batch of 8 it is 750.
+    full = rig.pool(host_mb=3200)
+    full.load("recognizer", "rec-b")
+    full.expect(["dec-a"])
+    full.load("recognizer", "dec-a")
+    assert full.loaded_ids() == ["dec-a"], "1000 + 1000 + 1500 > 3200: rec-b makes room"
+    half = rig.pool(host_mb=3200, whisper_batch_size=8)
+    half.load("recognizer", "rec-b")
+    half.expect(["dec-a"])
+    half.load("recognizer", "dec-a")
+    assert half.loaded_ids() == ["dec-a", "rec-b"], "1000 + 1000 + 750 fits"
+    assert pool.decode_mb(BASE.require("silero-vad-v6"), "cpu", whisper_batch_size=1) == 520, "only Whisper scales"
+    assert pool.decode_mb(BASE.require("whisper-small"), "cpu", whisper_batch_size=1) == 525
+
+
+def test_a_model_whose_decode_never_fits_is_not_loadable(rig: Rig) -> None:
+    p = rig.pool(host_mb=2400)  # 1000 + 1500 > 2400
+    assert "dec-a" not in p.loadable() and "dec-b" in p.loadable() and "rec-a" in p.loadable()
+    with pytest.raises(ModelDoesNotFit, match="dec-a needs 1000 MB and 1500 MB to decode"):
+        p.load("recognizer", "dec-a")
+    assert p.loaded_ids() == []
 
 
 def test_warm_models_are_pinned_and_must_fit(rig: Rig) -> None:

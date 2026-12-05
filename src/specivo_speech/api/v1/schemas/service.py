@@ -27,7 +27,14 @@ class ModelLicence(ResponseModel):
 class ModelDevice(ResponseModel):
     device: str = open_string(("cuda", "cpu", "mps"), "Where it runs.")
     compute_types: list[str]
-    memory_mb: int = Field(description="Memory it needs there; an estimate unless `measured`.")
+    memory_mb: int = Field(
+        description="Memory the loaded model holds there (weights and runtime); an estimate unless `measured`."
+    )
+    decode_mb: int | None = Field(
+        default=None,
+        description="Working memory a running job needs on top of `memory_mb`, for a recording of several minutes; "
+        "null when not stated. An estimate unless `measured`.",
+    )
     rtf: float | None = Field(description="Processing time over audio time; an estimate unless `measured`.")
     measured: bool
 

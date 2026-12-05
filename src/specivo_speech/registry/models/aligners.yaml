@@ -5,6 +5,11 @@
 # BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
 # other id is unknown. Shipped entries never set `use`; an overlay may. `models install`
 # installs non_commercial and unknown models only with `--accept-licence <id>`.
+# Memory (see docs/development/measuring-model-memory.md): `memory_mb` is what the loaded
+# model holds, `decode_mb` the working memory a running job needs on top (reserved by the
+# model pool for the running job's models only). The CPU figures are measured by model
+# class (architecture and size) with int8 CTranslate2 or float32 torch on arm64, plus a margin
+# of about 10 %; the CUDA figures are estimates (`measured` is false).
 
 # Forced aligners (WhisperX's wav2vec2 alignment): word timings for recognisers without
 # their own. One per language; the planner picks the one that covers the job's language.
@@ -20,7 +25,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 1000}
-      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured: true}
     licence:
       code: BSD-2-Clause
       weights: MIT
@@ -45,7 +50,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 1000}
-      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured: true}
     licence:
       code: BSD-2-Clause
       weights: CC-BY-NC-4.0
@@ -70,7 +75,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 1000}
-      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured: true}
     licence:
       code: BSD-2-Clause
       weights: CC-BY-NC-4.0
@@ -95,7 +100,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 1000}
-      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured: true}
     licence:
       code: BSD-2-Clause
       weights: CC-BY-NC-4.0
@@ -120,7 +125,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 1000}
-      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured: true}
     licence:
       code: BSD-2-Clause
       weights: CC-BY-NC-4.0
@@ -145,7 +150,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-arabic on the Hugging Face Hub (Apache-2.0)."
@@ -180,7 +185,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "softcatala/wav2vec2-large-xlsr-catala on the Hugging Face Hub (Apache-2.0)."
@@ -218,7 +223,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "comodoro/wav2vec2-xls-r-300m-cs-250 on the Hugging Face Hub (Apache-2.0)."
@@ -262,7 +267,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       # The model card names no SPDX licence (`license: other`): use must follow the Danish
       # Parliament's terms for its broadcasts (ft.dk, "Deling og rettigheder"). A LicenseRef
@@ -306,7 +311,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-greek on the Hugging Face Hub (Apache-2.0)."
@@ -341,7 +346,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "stefan-it/wav2vec2-large-xlsr-53-basque on the Hugging Face Hub (Apache-2.0)."
@@ -379,7 +384,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-persian on the Hugging Face Hub (Apache-2.0)."
@@ -414,7 +419,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-finnish on the Hugging Face Hub (Apache-2.0)."
@@ -452,7 +457,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: null
       attribution: "ifrz/wav2vec2-large-xlsr-galician on the Hugging Face Hub (licence not stated)."
@@ -490,7 +495,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: null
       attribution: "imvladikon/wav2vec2-xls-r-300m-hebrew on the Hugging Face Hub (licence not stated)."
@@ -534,7 +539,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: null
       attribution: "theainerd/Wav2Vec2-large-xlsr-hindi on the Hugging Face Hub (licence not stated)."
@@ -572,7 +577,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: null
       attribution: "classla/wav2vec2-xls-r-parlaspeech-hr on the Hugging Face Hub (licence not stated)."
@@ -607,7 +612,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-hungarian on the Hugging Face Hub (Apache-2.0)."
@@ -642,7 +647,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-japanese on the Hugging Face Hub (Apache-2.0)."
@@ -677,7 +682,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "xsway/wav2vec2-large-xlsr-georgian on the Hugging Face Hub (Apache-2.0)."
@@ -715,7 +720,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "kresnik/wav2vec2-large-xlsr-korean on the Hugging Face Hub (Apache-2.0)."
@@ -750,7 +755,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jimregan/wav2vec2-large-xlsr-latvian-cv on the Hugging Face Hub (Apache-2.0)."
@@ -788,7 +793,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "gvs/wav2vec2-large-xlsr-malayalam on the Hugging Face Hub (Apache-2.0)."
@@ -826,7 +831,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-dutch on the Hugging Face Hub (Apache-2.0)."
@@ -864,7 +869,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 5000}
-      - {device: cpu, compute_types: [float32], memory_mb: 5000}
+      - {device: cpu, compute_types: [float32], memory_mb: 4600, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "NbAiLab/nb-wav2vec2-1b-nynorsk on the Hugging Face Hub (Apache-2.0)."
@@ -908,7 +913,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 5000}
-      - {device: cpu, compute_types: [float32], memory_mb: 5000}
+      - {device: cpu, compute_types: [float32], memory_mb: 4600, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "NbAiLab/nb-wav2vec2-1b-bokmaal-v2 on the Hugging Face Hub (Apache-2.0)."
@@ -952,7 +957,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-polish on the Hugging Face Hub (Apache-2.0)."
@@ -990,7 +995,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-portuguese on the Hugging Face Hub (Apache-2.0)."
@@ -1028,7 +1033,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "gigant/romanian-wav2vec2 on the Hugging Face Hub (Apache-2.0)."
@@ -1072,7 +1077,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-russian on the Hugging Face Hub (Apache-2.0)."
@@ -1110,7 +1115,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "comodoro/wav2vec2-xls-r-300m-sk-cv8 on the Hugging Face Hub (Apache-2.0)."
@@ -1151,7 +1156,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "anton-l/wav2vec2-large-xlsr-53-slovenian on the Hugging Face Hub (Apache-2.0)."
@@ -1189,7 +1194,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: CC0-1.0
       attribution: "KBLab/wav2vec2-large-voxrex-swedish on the Hugging Face Hub (CC0-1.0)."
@@ -1227,7 +1232,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "anuragshas/wav2vec2-large-xlsr-53-telugu on the Hugging Face Hub (Apache-2.0)."
@@ -1265,7 +1270,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: CC-BY-SA-4.0
       attribution: "airesearch/wav2vec2-large-xlsr-53-th on the Hugging Face Hub (CC-BY-SA-4.0)."
@@ -1303,7 +1308,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "Khalsuu/filipino-wav2vec2-l-xls-r-300m-official on the Hugging Face Hub (Apache-2.0)."
@@ -1344,7 +1349,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: CC-BY-4.0
       attribution: "mpoyraz/wav2vec2-xls-r-300m-cv7-turkish on the Hugging Face Hub (CC-BY-4.0)."
@@ -1385,7 +1390,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "Yehor/wav2vec2-xls-r-300m-uk-with-small-lm on the Hugging Face Hub (Apache-2.0)."
@@ -1429,7 +1434,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "kingabzpro/wav2vec2-large-xls-r-300m-Urdu on the Hugging Face Hub (Apache-2.0)."
@@ -1476,7 +1481,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 1000}
-      - {device: cpu, compute_types: [float32], memory_mb: 1000}
+      - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured: true}
     licence:
       weights: CC-BY-NC-4.0
       attribution: "nguyenvulebinh/wav2vec2-base-vi-vlsp2020 on the Hugging Face Hub (CC-BY-NC-4.0)."
@@ -1520,7 +1525,7 @@ models:
     capabilities: *aligner-capabilities
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 2500}
-      - {device: cpu, compute_types: [float32], memory_mb: 2500}
+      - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
       attribution: "jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn on the Hugging Face Hub (Apache-2.0)."

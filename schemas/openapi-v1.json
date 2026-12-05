@@ -9026,7 +9026,19 @@
           "memory_mb": {
             "type": "integer",
             "title": "Memory Mb",
-            "description": "Memory it needs there; an estimate unless `measured`."
+            "description": "Memory the loaded model holds there (weights and runtime); an estimate unless `measured`."
+          },
+          "decode_mb": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decode Mb",
+            "description": "Working memory a running job needs on top of `memory_mb`, for a recording of several minutes; null when not stated. An estimate unless `measured`."
           },
           "rtf": {
             "anyOf": [

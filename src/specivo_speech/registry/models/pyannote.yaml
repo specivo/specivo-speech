@@ -5,6 +5,11 @@
 # BSD, CC0, CC-BY and CC-BY-SA are commercial, CC-BY-NC-* is non_commercial, no id or any
 # other id is unknown. Shipped entries never set `use`; an overlay may. `models install`
 # installs non_commercial and unknown models only with `--accept-licence <id>`.
+# Memory (see docs/development/measuring-model-memory.md): `memory_mb` is what the loaded
+# model holds, `decode_mb` the working memory a running job needs on top (reserved by the
+# model pool for the running job's models only). The CPU figures are measured by model
+# class (architecture and size) with int8 CTranslate2 or float32 torch on arm64, plus a margin
+# of about 10 %; the CUDA figures are estimates (`measured` is false).
 
 models:
   # Gated on the hub: accept its terms there, then
@@ -18,7 +23,7 @@ models:
       overlap: true
     devices:
       - {device: cuda, compute_types: [float32], memory_mb: 1500}
-      - {device: cpu, compute_types: [float32], memory_mb: 1500}
+      - {device: cpu, compute_types: [float32], memory_mb: 150, decode_mb: 5200, measured: true}
     licence:
       code: MIT
       weights: CC-BY-4.0
