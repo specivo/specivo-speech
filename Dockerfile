@@ -100,9 +100,6 @@ RUN python -m pip uninstall -y --no-input pip \
     && mkdir -p /data/blobs /data/scratch /models \
     && chown -R 10005:10005 /data /home/app /models \
     && chmod 0700 /data/scratch
-# The project's licence, notices and the third-party list (with ffmpeg's terms) ship in
-# every image.
-COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md MODELS.md /usr/share/doc/specivo-speech/
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     HOME=/home/app \
@@ -114,6 +111,9 @@ EXPOSE 8000
 
 FROM runtime AS api
 COPY --from=build-api /opt/venv /opt/venv
+# The project's licence, notices and the third-party list (with ffmpeg's terms); after the
+# venv, so a change to them does not copy the venv layer again.
+COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md MODELS.md /usr/share/doc/specivo-speech/
 USER 10005:10005
 # No image-level probe in any target: the process is chosen by the command, and each
 # image runs more than one kind (this one also runs the media daemon, which has no HTTP
@@ -125,6 +125,8 @@ CMD ["specivo-speech", "api"]
 
 FROM runtime AS cuda
 COPY --from=build-cuda /opt/venv /opt/venv
+# Licence and notices: see the api target.
+COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md MODELS.md /usr/share/doc/specivo-speech/
 ENV DEVICE=cuda \
     COMPUTE_TYPE=float16
 USER 10005:10005
@@ -135,6 +137,8 @@ CMD ["specivo-speech", "daemon"]
 # Last, so a plain `docker build .` gives the CPU image.
 FROM runtime AS cpu
 COPY --from=build-cpu /opt/venv /opt/venv
+# Licence and notices: see the api target.
+COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md MODELS.md /usr/share/doc/specivo-speech/
 # glibc's allocator: at most two arenas and a low trim threshold, so the freed memory of
 # an unloaded model goes back to the system instead of staying in per-thread arenas (the
 # container's memory limit counts it). Override in the compose environment to tune.
