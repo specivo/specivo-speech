@@ -160,8 +160,11 @@ models:
       max_chunk_ms: 20000
 ```
 
+`max_chunk_ms` applies to transcription jobs. The realtime worker cuts its own windows
+(22 s by default) and does not read it.
+
 The catalogue and the overlay are read at start: a changed `max_chunk_ms` applies after the
-workers restart.
+processes that read the catalogue (the API and the workers) restart.
 
 ## Devices
 

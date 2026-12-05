@@ -138,6 +138,7 @@ class FakeHost:
         return self._adapters[kind]
 
     def recognizer_capabilities(self, model_id: str) -> RecognizerCapabilities:
+        # One fake recogniser for every model: no catalogue window applies.
         return self._adapters["recognizer"].capabilities()
 
     def load(self, kind: str, model_id: str | None = None) -> None:

@@ -359,13 +359,17 @@ class ModelPool:
     def recognizer_capabilities(self, model_id: str) -> RecognizerCapabilities:
         """What the recogniser ``model_id`` does (its adapter made, not loaded). Its
         catalogue entry's ``max_chunk_ms`` shortens the adapter's window when it is lower:
-        a model that decodes the end of a full window badly gets shorter chunks."""
+        a model that decodes the end of a full window badly gets shorter chunks. A longer
+        value, or one on a recogniser without a window (whole file), is ignored."""
         slot = self._slot("recognizer", model_id)
         caps: RecognizerCapabilities = slot.adapter.capabilities()
         listed = slot.entry.capability("max_chunk_ms")
-        if listed and caps.max_chunk_ms and int(listed) < caps.max_chunk_ms:
-            caps = replace(caps, max_chunk_ms=int(listed))
-        return caps
+        if listed is None or caps.max_chunk_ms is None:
+            return caps
+        if listed >= caps.max_chunk_ms:
+            log.debug("max_chunk_ms %s of %s ignored: the engine's window is %s", listed, model_id, caps.max_chunk_ms)
+            return caps
+        return replace(caps, max_chunk_ms=listed)
 
     def aligner(self, models: Mapping[str, str], *, skip_uncovered: bool = False) -> PooledAligner:
         """The aligner of a job: the plan's model per language, each one loaded through

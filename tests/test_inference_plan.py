@@ -300,3 +300,28 @@ def test_a_thai_large_plan_never_fills_a_whole_whisper_window(tmp_path: Path) ->
     chunks = vad.then(PipelineState(audio=audio, chunks=(), regions=regions)).chunks
     assert chunks and max(c.end_ms - c.start_ms for c in chunks) <= window
     assert (chunks[0].start_ms, chunks[-1].end_ms) == (0, 147_000)
+
+
+def test_a_catalogue_window_only_shortens_the_engines_window(tmp_path: Path) -> None:
+    """An overlay ``max_chunk_ms`` longer than Whisper's window is ignored, and so is one on
+    a recogniser that takes the whole file (no window)."""
+    from importlib import resources
+
+    from specivo_speech.engines.pool import ModelPool
+    from specivo_speech.stages.types import RecognizerCapabilities
+
+    shipped = resources.files("specivo_speech.registry") / "models"
+    builtin = [(f.name, f.read_text()) for f in shipped.iterdir() if f.name.endswith(".yaml")]
+    overlay = "models:\n  - id: whisper-small\n    capabilities: {max_chunk_ms: 40000}\n"
+    cat = catalogue.build(builtin, [("overlay.yaml", overlay)])
+
+    class WholeFile:
+        def capabilities(self) -> RecognizerCapabilities:
+            return RecognizerCapabilities(whole_file_only=True, max_chunk_ms=None)
+
+    pool = ModelPool(device="cpu", compute_type="int8", catalogue=cat, models_dir=tmp_path)
+    assert pool.recognizer_capabilities("whisper-small").max_chunk_ms == WHISPER_WINDOW_MS
+    whole = ModelPool(
+        device="cpu", compute_type="int8", catalogue=cat, models_dir=tmp_path, adapters={"faster-whisper": WholeFile}
+    )
+    assert whole.recognizer_capabilities("whisper-th-large-v3-combined").max_chunk_ms is None

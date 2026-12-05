@@ -98,6 +98,7 @@ models:
         (TINY.replace("punctuation: true", "speakers: true"), "capabilities a recognizer does not have"),
         (TINY.replace("punctuation: true", "max_chunk_ms: 500"), "max_chunk_ms is whole milliseconds"),
         (TINY.replace("punctuation: true", "max_chunk_ms: 20s"), "max_chunk_ms is whole milliseconds"),
+        (TINY.replace("punctuation: true", "max_chunk_ms: true"), "max_chunk_ms is whole milliseconds"),
         (TINY.replace("0123456789abcdef0123456789abcdef01234567", "main"), "40-digit commit revision"),
         (TINY.replace("path: model.bin", "path: ../model.bin"), "relative path"),
         (TINY + TINY.replace("models:\n", ""), "listed twice"),
