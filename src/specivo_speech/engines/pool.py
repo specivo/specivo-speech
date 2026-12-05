@@ -164,12 +164,17 @@ class Budget:
         cls,
         host_mb: int,
         gpu_mb: int,
-        limit: Callable[[], memory.MemoryLimit | None] = memory.memory_limit,
+        limit: Callable[[], memory.MemoryLimit | None] | None = memory.memory_limit,
+        setting: str = "WORKER_MEMORY_BUDGET_MB",
     ) -> Budget:
-        """``host_mb`` / ``gpu_mb`` as configured; 0 derives them."""
+        """``host_mb`` / ``gpu_mb`` as configured (``setting`` names the host one in the
+        log); 0 means ``GPU_SHARE`` of the card, and for the host ``HOST_SHARE`` of what
+        ``limit`` finds, or no limit when ``limit`` is None (the realtime worker)."""
         gpu = gpu_mb if gpu_mb > 0 else None
         if host_mb > 0:
-            return cls(host_mb, gpu, "WORKER_MEMORY_BUDGET_MB")
+            return cls(host_mb, gpu, setting)
+        if limit is None:
+            return cls(None, gpu)
         found = limit()
         if found is None:
             return cls(None, gpu, "no limit (the memory size is unknown)")

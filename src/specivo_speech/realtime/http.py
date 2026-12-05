@@ -20,6 +20,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from specivo_speech.api.v1 import http as v1_http
@@ -76,6 +77,11 @@ async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
     return render(request, invalid_params(field_errors(list(exc.errors()))))
 
 
+async def _pool_timeout(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, PoolTimeout)
+    return render(request, v1_http.pool_exhausted(request))
+
+
 async def _unexpected(request: Request, exc: Exception) -> JSONResponse:
     log.error("request %s failed: %s", v1_http.request_id_of(request.scope), type(exc).__name__)
     return render(request, ApiError(500, ErrorCode.INTERNAL_ERROR, "Unexpected server error.", retryable=True))
@@ -86,6 +92,7 @@ def install(app: FastAPI) -> None:
     v1_http.install(app)
     app.add_exception_handler(ApiError, _api_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
+    app.add_exception_handler(PoolTimeout, _pool_timeout)
     app.add_exception_handler(Exception, _unexpected)
     app.add_middleware(RecognizeLog)
 

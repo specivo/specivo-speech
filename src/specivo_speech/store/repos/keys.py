@@ -36,6 +36,9 @@ _KEY_COLUMNS = (
 # something is wrong with the random source.
 _PREFIX_ATTEMPTS = 5
 
+# ``last_used_at`` changes at most this often per key.
+LAST_USED_EVERY_SECS = 60
+
 
 class PrefixCollision(RuntimeError):
     pass
@@ -85,13 +88,15 @@ def list_for_tenant(conn: Connection, tenant: TenantContext) -> list[KeyRow]:
 
 @tenant_scoped
 def touch_last_used(conn: Connection, tenant: TenantContext, key_id: uuid.UUID) -> None:
-    """Record use, at most once a minute per key (busy keys cause no write per request)."""
+    """Record use, at most once every ``LAST_USED_EVERY_SECS`` per key (busy keys cause no
+    write per request)."""
     stmt = (
         update(api_keys)
         .where(
             api_keys.c.tenant_id == tenant.tenant_id,
             api_keys.c.id == key_id,
-            or_(api_keys.c.last_used_at.is_(None), api_keys.c.last_used_at < utc_after(-60)),
+            api_keys.c.revoked_at.is_(None),
+            or_(api_keys.c.last_used_at.is_(None), api_keys.c.last_used_at < utc_after(-LAST_USED_EVERY_SECS)),
         )
         .values(last_used_at=utcnow())
     )

@@ -84,6 +84,7 @@ def create_app(
                 await keepwarm
             except asyncio.CancelledError:
                 pass
+        await app.state.abandoned_rows.close()  # before the engine goes: no row starts a new one
         if owns_engine:
             await store_engine.dispose_async()
 
@@ -98,6 +99,7 @@ def create_app(
     app.state.settings = settings or get_realtime_settings()
     app.state.decode_slots = asyncio.Semaphore(flow.MAX_PARALLEL_DECODES)
     app.state.body_slots = asyncio.Semaphore(flow.MAX_PARALLEL_BODIES)
+    app.state.abandoned_rows = usage.AbandonedRows()
     http.install(app)
 
     app.add_api_route("/healthz", healthz, methods=["GET"], response_model=Liveness, **route(scope=None))

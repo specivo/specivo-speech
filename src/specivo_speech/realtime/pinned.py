@@ -135,10 +135,9 @@ def build(cfg: RealtimeSettings) -> PinnedModels:
     entries = [model_entry(model_id) for model_id in ids]
     engine = load_engine_settings()
     apply_torch_threads(engine.torch_num_threads)  # before any model loads
-    budget = Budget(
-        cfg.memory_budget_mb or None,
-        cfg.gpu_memory_budget_mb or None,
-        "REALTIME_MEMORY_BUDGET_MB" if cfg.memory_budget_mb else "no limit",
+    # 0 on the host: no check (the container's limit is the operator's sizing)
+    budget = Budget.from_settings(
+        cfg.memory_budget_mb, cfg.gpu_memory_budget_mb, limit=None, setting="REALTIME_MEMORY_BUDGET_MB"
     )
     pool = ModelPool(
         device=cfg.device,

@@ -14,6 +14,8 @@ Paths are matched on the route path (``route_path``): without ``ROOT_PATH``'s pr
 a deployment under a path prefix gets the same headers and limits.
 - Every error, also FastAPI's validation errors, an unknown path (404), a wrong method
   (405 with ``Allow``) and an unexpected exception (500), answers with ``ErrorBody``.
+- No free database connection within the pool's wait (``pool_timeout``) answers 503
+  ``busy`` with ``Retry-After``, not 500: the request was fine, the service is saturated.
 """
 
 from __future__ import annotations
@@ -26,10 +28,11 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import DataError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from specivo_speech.api.v1.errors import ApiError, ErrorCode, bad_request, field_errors, invalid_params
+from specivo_speech.api.v1.errors import ApiError, ErrorCode, bad_request, field_errors, invalid_params, retry_later
 from specivo_speech.core.ids import new_id
 
 log = logging.getLogger("api")
@@ -146,6 +149,18 @@ async def _data_error(request: Request, exc: Exception) -> JSONResponse:
     return error_response(ApiError(400, ErrorCode.BAD_REQUEST, message, retryable=False), rid)
 
 
+def pool_exhausted(request: Request) -> ApiError:
+    """The answer when no database connection was free within the pool's wait. Logged
+    once per request (the request id only), so a saturated pool shows in the logs."""
+    log.warning("No free database connection (request %s)", request_id_of(request.scope))
+    return retry_later(503, ErrorCode.BUSY, "The service is busy; retry shortly.")
+
+
+async def _pool_timeout(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, PoolTimeout)
+    return error_response(pool_exhausted(request), request_id_of(request.scope))
+
+
 async def _unexpected(request: Request, exc: Exception) -> JSONResponse:
     rid = request_id_of(request.scope)
     log.error("Unexpected error (request %s)", rid, exc_info=exc)
@@ -167,4 +182,5 @@ def install(app: FastAPI) -> None:
     app.add_exception_handler(RequestValidationError, _validation_error)
     app.add_exception_handler(StarletteHTTPException, _http_error)
     app.add_exception_handler(DataError, _data_error)
+    app.add_exception_handler(PoolTimeout, _pool_timeout)
     app.add_exception_handler(Exception, _unexpected)

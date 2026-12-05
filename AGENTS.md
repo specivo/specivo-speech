@@ -57,7 +57,8 @@ Rules:
 - **Store:** SQLAlchemy Core, no ORM. `store/tables.py` is the schema; only the
   repositories in `store/repos/` touch the tables. A repository function is a plain sync
   function on a `Connection`; the caller owns the transaction (`store.engine.begin()` in
-  the daemon and the commands, `abegin()` plus `conn.run_sync(...)` in the API). Every
+  the daemon and the commands, `abegin()` plus `conn.run_sync(...)` in the API; `aread()`,
+  autocommit, only for a single read that needs no transaction, never for a write). Every
   public repository function is marked `@tenant_scoped` (takes `(conn, tenant:
   TenantContext, ...)` and filters every tenant table on `tenant_id`) or `@cross_tenant`
   (deliberate, e.g. authentication and the claim). The tenant guard (`store/guard.py`)

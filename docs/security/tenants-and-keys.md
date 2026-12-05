@@ -55,6 +55,22 @@ which behind a proxy comes from `X-Forwarded-For` when the proxy is trusted
 key needs a loopback peer and no `X-Forwarded-For` or `Forwarded` header, so it never works
 through a proxy. The `keys` command does not set these restrictions in this release.
 
+An IPv4-mapped IPv6 client address (`::ffff:192.0.2.10`, what a dual-stack listener reports for
+an IPv4 client) is matched as the IPv4 address it carries: it is inside `192.0.2.0/24`, and
+`::ffff:127.0.0.1` counts as loopback for a `local_only` key. A stored network written in the
+mapped form (`::ffff:192.0.2.0/120`) is read as the IPv4 network it maps (`192.0.2.0/24`). Any
+other IPv6 network, `::/0` included, matches IPv6 clients only. Before 0.2.0 a mapped address
+matched no IPv4 network, so such a client was refused.
+
+Keys are not cached: every request looks its key up in the database, so a revoked or expired
+key, or a key of a suspended tenant, is refused from the next request on, by the API and the
+realtime worker alike. The lookup is one read outside a transaction. A key's last use
+(`last_used` in `keys list`) is recorded only after the key passed every check above, so a
+refused request never updates it, and at most once a minute per key, so a busy key costs no
+write per request. That write is best effort: when it fails or takes over half a second (a
+saturated database pool), it is given up, logged as `last use of key <prefix> not recorded`,
+and the request goes on.
+
 ## Tenant isolation in the code
 
 Isolation is not one check at the edge. Three layers each hold on their own, and each is

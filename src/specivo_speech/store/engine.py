@@ -158,6 +158,16 @@ async def abegin(tenant: TenantContext | None = None) -> AsyncGenerator[AsyncCon
             yield conn
 
 
+@asynccontextmanager
+async def aread() -> AsyncGenerator[AsyncConnection]:
+    """A pooled connection in autocommit, for one read that needs no transaction (the
+    authentication lookup): it saves the BEGIN and COMMIT round trips (the pool's pre-ping
+    on checkout stays). SQLAlchemy resets the isolation level when the connection goes back
+    to the pool. Never write through it; a unit of work uses ``abegin``."""
+    async with async_engine().connect() as conn:
+        yield await conn.execution_options(isolation_level="AUTOCOMMIT")
+
+
 def db_unreachable(exc: BaseException) -> bool:
     """A lost or refused connection (worth waiting for), not a failed statement."""
     return isinstance(exc, OperationalError) or commit_outcome_unknown(exc)

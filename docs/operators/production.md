@@ -151,6 +151,11 @@ bits or owners a network mount fakes; keep those in order yourself. See
   running the lease sweep; a worker with an older `version` than the API means a mixed release.
 - The logs carry ids, sizes, timings and error codes, never audio, text or file names. Ask
   clients for the `request_id` of a failed answer.
+- `No free database connection (request <id>)` (a WARNING of the API or the realtime worker)
+  means a request waited the pool's whole wait for a connection and was answered `503 busy`. The
+  pools are fixed: the API 10 connections plus 20 overflow with a 10 s wait, the realtime worker
+  2 plus 4 with a 3 s wait. Seen often, it means the database or its pooler is too slow or has
+  too few connections for the load.
 
 ## What's next
 

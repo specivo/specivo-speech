@@ -241,8 +241,7 @@ class WhisperRecognizer:
         if language is None:
             with out_of_memory_as_exhausted("detecting the language"):
                 found = model.languages(pcm)
-            allowed = [code for code, _ in found if not self._languages or code in self._languages]
-            language = allowed[0] if allowed else (self._languages or (found[0][0],))[0]
+            language = _best_language(found, (), self._languages)
         with out_of_memory_as_exhausted("recognising"):
             [text] = model.transcribe([pcm], language)
         return _SPACES.sub(" ", text).strip(), language
@@ -272,10 +271,18 @@ class WhisperRecognizer:
         pcm = np.concatenate(pieces) if pieces else recognition_audio.read_pcm(audio.path, 0, MAX_CHUNK_MS)
         with out_of_memory_as_exhausted("detecting the language"):
             found = model.languages(pcm)
-        allowed = [(code, p) for code, p in found if not options.candidates or code in options.candidates]
-        if self._languages:
-            allowed = [(code, p) for code, p in allowed if code in self._languages] or [(self._languages[0], 0.0)]
-        return allowed[0][0] if allowed else (options.candidates[0] if options.candidates else found[0][0])
+        return _best_language(found, options.candidates, self._languages)
+
+
+def _best_language(found: Sequence[tuple[str, float]], candidates: Sequence[str], own: Sequence[str]) -> str:
+    """The best-scored language of ``found`` (best first) among the request's
+    ``candidates`` and the model's ``own`` languages (each when given). Nothing allowed
+    scored: the model's first language; a model of every language: the first candidate,
+    else the best score."""
+    allowed = [code for code, _ in found if not candidates or code in candidates]
+    if own:
+        allowed = [code for code in allowed if code in own] or [own[0]]
+    return allowed[0] if allowed else (candidates[0] if candidates else found[0][0])
 
 
 def _span(
