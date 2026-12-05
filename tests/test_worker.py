@@ -319,14 +319,13 @@ def test_releasing_the_source_never_fails_a_succeeded_job(
 
 
 def _expire_all_leases() -> None:
-    from datetime import UTC, datetime, timedelta
-
     from sqlalchemy import update
 
     from specivo_speech.store.tables import jobs as jobs_table
+    from specivo_speech.store.types import utc_after
 
     with guard.unguarded(), begin() as conn:
-        conn.execute(update(jobs_table).values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+        conn.execute(update(jobs_table).values(lease_expires_at=utc_after(-1)))
 
 
 def _recover_by_sweep() -> None:

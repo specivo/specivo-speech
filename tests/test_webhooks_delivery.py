@@ -22,6 +22,7 @@ from httpx import AsyncClient
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import outbox, webhook_deliveries
+from specivo_speech.store.types import utc_after, utcnow
 from specivo_speech.webhooks import dispatch, signing
 from specivo_speech.webhooks.egress import EgressPolicy
 from tests import helpers, v1
@@ -195,7 +196,7 @@ async def test_after_a_rotation_both_secrets_sign_for_a_day(client, receiver):
     _verified(endpoint, request)
     _verified(rotated, request)
     # Once the old one expires, only the new one signs.
-    set_endpoint(endpoint["id"], previous_secret_expires_at=datetime.now(UTC) - timedelta(seconds=1))
+    set_endpoint(endpoint["id"], previous_secret_expires_at=utc_after(-1))
     await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
     dispatch.deliver_due(config())
     assert len(receiver.received[1].headers["webhook-signature"].split(" ")) == 1
@@ -213,7 +214,7 @@ async def test_backoff_follows_the_schedule_and_then_gives_up(client, receiver, 
     cfg = config(schedule=(10.0, 60.0))
 
     for attempt, wait in ((1, 10.0), (2, 60.0)):
-        before = datetime.now(UTC)
+        before = helpers.db_now()
         [outcome] = dispatch.deliver_due(cfg)
         assert outcome.retry_in == wait
         [delivery] = await _deliveries(client, job_id=job_id)
@@ -338,7 +339,7 @@ async def test_a_lost_lease_records_nothing(client, receiver, north: Tenant):
     cfg = config()
     [first] = dispatch.claim(cfg, 10)
     assert dispatch.claim(cfg, 10) == []  # held
-    set_delivery(first.id, lease_expires_at=datetime.now(UTC) - timedelta(seconds=1), next_attempt_at=datetime.now(UTC))
+    set_delivery(first.id, lease_expires_at=utc_after(-1), next_attempt_at=utcnow())
     [second] = dispatch.claim(cfg, 10)  # the lease ran out: another housekeeper takes it
     assert second.id == first.id and second.lease_token != first.lease_token
     outcome = webhook_deliveries.Outcome(True, 200, None, None)
