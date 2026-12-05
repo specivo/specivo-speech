@@ -269,6 +269,12 @@ Images, the compose examples and settings errors (changed in 0.2.0):
   peak). Lower `WHISPER_BATCH_SIZE` (4 costs a CPU nothing) or raise the budget; the
   [memory sizing](operators/deployment-profiles.md#memory-sizing) lists the numbers. A catalogue
   overlay that corrects `devices` must restate `decode_mb` too (it replaces the list).
+- **An out-of-memory retry halves the batch in use.** In 0.1.0 a recogniser that ran out of
+  memory retried with 8 chunks at once (half of 16) whatever its batch was, so with
+  `WHISPER_BATCH_SIZE=4` the retry decoded more than the first try. Now it halves the batch that
+  ran out (4, then 2, then 1). No Whisper decode exceeds `WHISPER_BATCH_SIZE`, the batch the
+  model pool reserves decode memory for; GigaAM likewise never exceeds `GIGAAM_BATCH_SIZE`.
+  Nothing to do.
 - **`cpu-server` daemon and realtime memory.** `speech-daemon` has `mem_limit: 10g` (was
   `2560m`), `WORKER_MEMORY_BUDGET_MB: "8600"`, `WHISPER_THREADS: "2"`, `TORCH_NUM_THREADS: "2"`,
   `WHISPER_BATCH_SIZE: "4"` and `cpus: 2` (was 1.5): enough for `whisper-small` with the VAD, the

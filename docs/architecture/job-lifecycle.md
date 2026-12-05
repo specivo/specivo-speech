@@ -169,7 +169,7 @@ therefore never leaves a live file without its content.
 
 | What happens | Where it is handled | Result |
 |---|---|---|
-| A stage hits a transient error (out of memory, a timeout) | The stage runner, in place | Up to 3 tries in all (2 retries) with backoff; out of memory halves the batch |
+| A stage hits a transient error (out of memory, a timeout) | The stage runner, in place | Up to 3 tries in all (2 retries) with backoff; out of memory halves the batch in use, down to 1 |
 | The job fails with a transient error | The queue | Back to `queued` with `attempts + 1` and a backoff (60 s doubling, at most 30 min), up to `max_attempts` |
 | The file is unreadable, has no audio, or is too long | The media worker | `failed` at once with a permanent code (`unsupported_input`, `no_audio_stream`, `duration_too_long`, ...) |
 | The worker gets SIGTERM (a deploy, a restart) | The worker | The job is handed back: `queued` again, no attempt spent |

@@ -221,12 +221,12 @@ class WhisperRecognizer:
         groups: dict[str, list[Chunk]] = {}
         for chunk in chunks:
             groups.setdefault(chunk.language or detected or "en", []).append(chunk)
-        size = options.batch_size or self.batch_size or DEFAULT_BATCH_SIZE
+        size = batching.effective_size(options.batch_size, self.batch_size or DEFAULT_BATCH_SIZE)
         for language, own in groups.items():
             for batch in batching.by_length(own, size):
                 ctx.check()
                 pcms = [recognition_audio.read_pcm(audio.path, c.start_ms, c.end_ms) for c in batch]
-                with out_of_memory_as_exhausted("recognising"):
+                with out_of_memory_as_exhausted("recognising", batch_size=len(batch)):
                     texts = model.transcribe(pcms, language)
                 for chunk, text in zip(batch, texts, strict=True):
                     yield _chunk_result(chunk, text, language)

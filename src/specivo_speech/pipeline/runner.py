@@ -386,7 +386,7 @@ class Runner:
         self, index: int, planned: PlannedStage, exc: TransientStageError, attempt: int, carry: Carry
     ) -> None:
         if isinstance(exc, ResourceExhausted):
-            halve_batch(carry, planned.options)
+            halve_batch(carry, exc)
         delay = self.policy.delay(attempt, exc)
         code = "resource_exhausted" if isinstance(exc, ResourceExhausted) else "transient"
         data = {"stage": str(planned.stage), "try": attempt + 1, "delay_secs": round(delay, 3), "code": code}

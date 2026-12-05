@@ -61,15 +61,15 @@ def is_out_of_memory(exc: BaseException) -> bool:
 
 
 @contextmanager
-def out_of_memory_as_exhausted(what: str) -> Generator[None]:
+def out_of_memory_as_exhausted(what: str, batch_size: int | None = None) -> Generator[None]:
     """Turn a library's out-of-memory error inside the block into ``ResourceExhausted``
     (retried in place with a smaller batch, or on another device); any other error
-    passes through."""
+    passes through. ``batch_size``: the batch the block decodes, which the retry halves."""
     try:
         yield
     except RuntimeError as exc:
         if is_out_of_memory(exc):
-            raise ResourceExhausted(f"out of device memory while {what}") from exc
+            raise ResourceExhausted(f"out of device memory while {what}", batch_size=batch_size) from exc
         raise
 
 

@@ -196,6 +196,38 @@ def test_whisper_subset_stops_and_out_of_memory(tmp_path: Path, ctx: KitContext,
         list(failing.recognize(audio, CHUNKS, RecognizeOptions(), ctx=ctx))
 
 
+@pytest.mark.parametrize(("requested", "expected"), [(None, [2, 1]), (8, [2, 1]), (1, [1, 1, 1])])
+def test_whisper_never_decodes_more_than_its_own_batch(
+    tmp_path: Path, ctx: KitContext, requested: int | None, expected: list[int]
+) -> None:
+    """The model pool reserved decode memory for the worker's batch (2 here): a larger
+    request is capped at it, a smaller one (a retry after running out) is kept."""
+    fake = FakeWhisper()
+    list(_whisper(fake).recognize(_audio(tmp_path), CHUNKS, RecognizeOptions(batch_size=requested), ctx=ctx))
+    assert [len(batch) for batch, _ in fake.calls] == expected
+
+
+def test_whisper_out_of_memory_names_the_batch_in_use(tmp_path: Path, ctx: KitContext) -> None:
+    failing = _whisper(FakeWhisper(fail=RuntimeError("CUDA failed: out of memory")))
+    with pytest.raises(ResourceExhausted) as caught:
+        list(failing.recognize(_audio(tmp_path), CHUNKS, RecognizeOptions(batch_size=16), ctx=ctx))
+    assert caught.value.batch_size == 2
+
+
+def test_whisper_out_of_memory_while_detecting_names_no_batch(tmp_path: Path, ctx: KitContext) -> None:
+    """Detection is not batched: a smaller batch would not help, so the error names none."""
+    fake = FakeWhisper()
+
+    def overflow(pcm: Any) -> list[tuple[str, float]]:
+        raise RuntimeError("CUDA failed: out of memory")
+
+    fake.languages = overflow
+    chunks = [Chunk(c.index, c.start_ms, c.end_ms) for c in CHUNKS]
+    with pytest.raises(ResourceExhausted) as caught:
+        list(_whisper(fake).recognize(_audio(tmp_path), chunks, RecognizeOptions(), ctx=ctx))
+    assert caught.value.batch_size is None
+
+
 def test_whisper_keeps_the_detected_language_for_a_retry_of_the_rest(
     tmp_path: Path, ctx: KitContext, monkeypatch, caplog
 ) -> None:
@@ -274,8 +306,19 @@ def test_gigaam_out_of_memory_is_resource_exhausted(tmp_path: Path, ctx: KitCont
         raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
 
     fake.recognize = overflow
-    with pytest.raises(ResourceExhausted):
+    with pytest.raises(ResourceExhausted) as caught:
         list(_gigaam(fake).recognize(_audio(tmp_path), CHUNKS, RecognizeOptions(), ctx=ctx))
+    assert caught.value.batch_size == 2, "the batch in use, which the retry halves"
+
+
+@pytest.mark.parametrize(("requested", "expected"), [(16, [2, 1]), (1, [1, 1, 1])])
+def test_gigaam_never_decodes_more_than_its_own_batch(
+    tmp_path: Path, ctx: KitContext, requested: int, expected: list[int]
+) -> None:
+    fake = FakeGigaAM()
+    chunks = [Chunk(c.index, c.start_ms, c.end_ms, language="ru") for c in CHUNKS]
+    list(_gigaam(fake).recognize(_audio(tmp_path), chunks, RecognizeOptions(batch_size=requested), ctx=ctx))
+    assert [len(b) for b in fake.batches] == expected
 
 
 def test_gigaam_capabilities_and_the_realtime_call() -> None:
