@@ -192,15 +192,18 @@ UDP, Unix sockets with a path or netlink; the filter closes them, and every way 
   `mount` and the new mount API, `chroot`, `pivot_root`; `bpf`, `perf_event_open`,
   `userfaultfd`, the keyring calls, module and `kexec` calls, `open_by_handle_at`;
   `memfd_create`, `memfd_secret`: `EPERM`.
-- `kill` and `tgkill` only to the tool itself; `prlimit64` only on itself; `personality` only to
-  read it: else `EPERM`.
+- `kill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` only to the tool itself;
+  `prlimit64` only on itself; `personality` only to read it; `fcntl` not with `F_SETOWN`,
+  `F_SETSIG` or `F_SETOWN_EX` (a signal to another process when a pipe becomes ready): else
+  `EPERM`.
 - Another architecture's calls (32-bit compat, x32) kill the process.
 - Everything else is allowed (`execve` of the tool itself included: it comes after the filter).
 
 Filters exist for x86_64 and aarch64. With `MEDIA_SANDBOX=required`, a machine of another
 architecture, or a filter the kernel refuses (a container profile that blocks `seccomp(2)`),
 stops the run before the tool starts; a process that runs tools checks this at start with the
-launcher's self-test (`python -I -S media/launcher.py --self-test`) and refuses to start.
+launcher's self-test (`python -I -S media/launcher.py --self-test`: a Unix and a UDP socket,
+`clone3`, `fork` and a queued signal to its parent must all be refused) and refuses to start.
 `best_effort` warns and goes on without it.
 
 `make sandbox-test` runs the sandbox tests inside the `api` image (Docker's default seccomp

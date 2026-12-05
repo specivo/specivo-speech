@@ -21,7 +21,9 @@ PASS, WARN, FAIL, SKIP = Status.PASS, Status.WARN, Status.FAIL, Status.SKIP
         (True, "127.0.0.1, 0.0.0.0/0", FAIL),
         (True, "::/0", FAIL),
         (True, "203.0.113.0/24", PASS),  # documentation range: not global
-        (True, "0.0.0.0/1", WARN),  # half of the IPv4 space: public
+        (True, "0.0.0.0/1", FAIL),  # half of the IPv4 space
+        (True, "128.0.0.0/1,10.0.0.0/8", FAIL),
+        (True, "2000::/8", WARN),  # public, though not that wide
         (True, "not-an-address", WARN),
         (True, "127.0.0.1", PASS),
         (True, "10.0.0.0/8,172.16.0.0/12", PASS),

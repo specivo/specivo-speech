@@ -33,6 +33,10 @@ def forwarded_allow_ips(proxy_headers: bool, value: str) -> Result:
     nets = _networks(value)
     if nets is None:
         return warned(name, "FORWARDED_ALLOW_IPS holds a value that is not an address or network")
+    # Wider than any private range (10.0.0.0/8, fc00::/7): close to every peer.
+    broad = [str(n) for n in nets if n.prefixlen < (8 if n.version == 4 else 7)]
+    if broad:
+        return failed(name, f"FORWARDED_ALLOW_IPS trusts networks this wide: {', '.join(broad[:3])}")
     public = [str(n) for n in nets if n.is_global]
     if public:
         return warned(name, f"FORWARDED_ALLOW_IPS trusts public networks ({', '.join(public[:3])})")

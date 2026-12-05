@@ -62,6 +62,10 @@ The process roles ([Database roles](database-roles.md)) may insert rows, and onl
 the database does not set: they cannot choose `id`, `at` or `db_role`, and none of them may
 update, delete or truncate. Only the API reads it.
 
+A process role chooses `actor_kind`, `action` and the rest itself: a process taken over could
+write a row that looks like an operator's command. `db_role` it cannot choose; read a row's
+origin from it (operator commands run as the schema owner).
+
 Rows go only through `audit_log_expire(batch)`, a `SECURITY DEFINER` function of the schema
 owner with a fixed `search_path`, which the housekeeper's role alone may run: it deletes rows
 older than `audit_settings.retention_days` (365 by default; 0 keeps every row; never less than 30

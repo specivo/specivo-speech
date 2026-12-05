@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from sqlalchemy import Connection, text
 
 from specivo_speech.doctor import Result, failed, passed, skipped, warned
+
+if TYPE_CHECKING:
+    from specivo_speech.store.roles import Drift
 
 # The database role each process should connect as (``store.roles``).
 ROLE_OF = {"api": "api", "daemon": "worker", "media": "media", "realtime": "realtime", "housekeeper": "housekeeper"}
@@ -52,12 +56,17 @@ def role(conn: Connection, process: str, me: Connected, prefix: str) -> Result:
         return warned(name, f"connects as the schema owner ({me.user}): use {expected} (`specivo-speech roles`)")
     if me.user != expected:
         return warned(name, f"connects as {me.user}, not {expected}: the rights were not checked")
-    drift = roles.drift(conn, ROLE_OF[process], me.user)
+    return _judge_drift(name, me.user, roles.drift(conn, ROLE_OF[process], me.user))
+
+
+def _judge_drift(name: str, user: str, drift: Drift) -> Result:
+    if drift.escalation:
+        return failed(name, f"{user} can reach beyond its rights: {', '.join(drift.escalation[:5])}")
     if drift.lacking:
-        return failed(name, f"{me.user} lacks {', '.join(drift.lacking[:5])}: run `specivo-speech roles grant`")
+        return failed(name, f"{user} lacks {', '.join(drift.lacking[:5])}: run `specivo-speech roles grant`")
     if drift.extra:
-        return warned(name, f"{me.user} holds more than it needs: {', '.join(drift.extra[:5])}")
-    return passed(name, f"connects as {me.user} with exactly its rights")
+        return warned(name, f"{user} holds more than it needs: {', '.join(drift.extra[:5])}")
+    return passed(name, f"connects as {user} with exactly its rights")
 
 
 def owner(me: Connected) -> Result:

@@ -233,7 +233,10 @@ _LD_ABS, _JEQ, _JGE, _JSET, _RET = 0x20, 0x15, 0x35, 0x45, 0x06
 # struct seccomp_data: int nr; __u32 arch; __u64 instruction_pointer; __u64 args[6]
 # (little endian on both architectures: the low half of args[0] is at offset 16). The
 # arguments checked here are ints (pid_t, flags, persona), so the low half is the value.
-_OFF_NR, _OFF_ARCH, _OFF_ARG0_LOW = 0, 4, 16
+_OFF_NR, _OFF_ARCH, _OFF_ARG0_LOW, _OFF_ARG1_LOW = 0, 4, 16, 24
+# fcntl commands that make the kernel signal another process: F_SETOWN, F_SETSIG,
+# F_SETOWN_EX (with O_ASYNC on a pipe the parent reads).
+_FCNTL_SIGNAL_CMDS = (8, 10, 15)
 _X32_SYSCALL_BIT = 0x40000000
 
 
@@ -249,6 +252,9 @@ _NR: dict[str, tuple[int | None, int | None]] = {
     "io_uring_register": (427, 427),
     "kill": (62, 129),
     "tgkill": (234, 131),
+    "rt_sigqueueinfo": (129, 138),
+    "rt_tgsigqueueinfo": (297, 240),
+    "fcntl": (72, 25),
     "prlimit64": (302, 261),
     "personality": (135, 92),
     # Denied (EPERM) from here on.
@@ -361,6 +367,16 @@ def _one_of(nr: int, values: tuple[int, ...]) -> list[Instruction]:
     return block
 
 
+def _none_of(nr: int, values: tuple[int, ...]) -> list[Instruction]:
+    """Syscall ``nr``: EPERM when the low half of its second argument is one of
+    ``values``, else allowed; any other syscall skips the block."""
+    n = len(values)
+    block: list[Instruction] = [(_JEQ, 0, n + 3, nr), (_LD_ABS, 0, 0, _OFF_ARG1_LOW)]
+    block += [(_JEQ, n - i, 0, value) for i, value in enumerate(values)]
+    block += [(_RET, 0, 0, _RET_ALLOW), (_RET, 0, 0, _RET_ERRNO | _EPERM)]
+    return block
+
+
 def seccomp_program(arch_name: str, pid: int) -> list[Instruction]:
     """The filter as ``(code, jt, jf, k)`` instructions for a tool whose process id is
     ``pid`` (the launcher's: ``exec`` keeps it). In this order:
@@ -372,8 +388,9 @@ def seccomp_program(arch_name: str, pid: int) -> list[Instruction]:
     3. ``clone3`` and io_uring: ``ENOSYS`` (``clone3``'s flags are in memory a filter
        cannot read; glibc falls back to ``clone``);
     4. the ``deny`` list: ``EPERM``;
-    5. ``kill`` and ``tgkill`` only to ``pid``; ``prlimit64`` only on 0 or ``pid``;
-       ``personality`` only 0 or the query; else ``EPERM``;
+    5. ``kill``, ``tgkill``, ``rt_sigqueueinfo`` and ``rt_tgsigqueueinfo`` only to
+       ``pid``; ``prlimit64`` only on 0 or ``pid``; ``personality`` only 0 or the query;
+       ``fcntl`` not with ``F_SETOWN``, ``F_SETSIG`` or ``F_SETOWN_EX``; else ``EPERM``;
     6. ``clone`` only with ``CLONE_THREAD`` and no flag beyond a thread's, else ``EPERM``;
     7. everything else: allowed.
     """
@@ -396,6 +413,9 @@ def seccomp_program(arch_name: str, pid: int) -> list[Instruction]:
             prog += [(_JEQ, 0, 1, number), (_RET, 0, 0, verdict)]
     prog += _one_of(nr_of("kill"), (pid,))
     prog += _one_of(nr_of("tgkill"), (pid,))
+    prog += _one_of(nr_of("rt_sigqueueinfo"), (pid,))
+    prog += _one_of(nr_of("rt_tgsigqueueinfo"), (pid,))
+    prog += _none_of(nr_of("fcntl"), _FCNTL_SIGNAL_CMDS)
     prog += _one_of(nr_of("prlimit64"), (0, pid))
     prog += _one_of(nr_of("personality"), (0, _PERSONALITY_QUERY))
     # clone: the flags are the first argument on both architectures.
@@ -501,6 +521,15 @@ def self_test() -> int:
             held.append(True)
         else:
             held.append(False)
+    # A queued signal to the parent (signal 0: harmless should the filter let it through).
+    siginfo = (ctypes.c_int * 32)(0, 0, -1)  # si_signo, si_errno, si_code = SI_QUEUE
+    queued = libc.syscall(
+        ctypes.c_long(_nr_of(seccomp_arch() or "x86_64", "rt_sigqueueinfo")),
+        ctypes.c_int(os.getppid()),
+        ctypes.c_int(0),
+        siginfo,
+    )
+    held.append(queued == -1 and ctypes.get_errno() == _EPERM)
     # clone3 must answer ENOSYS (glibc then falls back to clone, which the filter checks).
     clone3 = ctypes.c_long(_nr_of(seccomp_arch() or "x86_64", "clone3"))
     held.append(libc.syscall(clone3, None, ctypes.c_size_t(0)) == -1 and ctypes.get_errno() == _ENOSYS)

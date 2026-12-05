@@ -328,22 +328,58 @@ def apply(
             report.missing.append(name)
             continue
         for statement in grant_statements(role, name, quote):
-            conn.execute(text(statement))
+            conn.exec_driver_sql(statement)
         report.granted.append(name)
     if report.granted and owns_database(conn):
         database = conn.execute(text("SELECT current_database()")).scalar_one()
         for statement in database_statements(database, report.granted, quote):
-            conn.execute(text(statement))
+            conn.exec_driver_sql(statement)
         report.database_restricted = True
     return report
 
 
 @dataclass(frozen=True)
 class Drift:
-    """How a role's rights differ from the matrix: rights it lacks, rights it has beyond."""
+    """How a role's rights differ from the matrix: rights it lacks, rights it has beyond,
+    and ``escalation``: attributes or role memberships (``SET ROLE`` works even without
+    INHERIT) that give it more than any table grant could."""
 
     lacking: list[str]
     extra: list[str]
+    escalation: list[str] = field(default_factory=list)
+
+
+_ATTRIBUTES = ("rolsuper", "rolcreatedb", "rolcreaterole", "rolreplication", "rolbypassrls")
+
+
+def _escalation(conn: Connection, name: str) -> list[str]:
+    row = conn.execute(
+        text(f"SELECT {', '.join(_ATTRIBUTES)} FROM pg_roles WHERE rolname = :who"), {"who": name}
+    ).one_or_none()
+    found = [f"attribute {attr[3:].upper()}" for attr, held in zip(_ATTRIBUTES, row or (), strict=False) if held]
+    members = conn.execute(
+        text(
+            "SELECT g.rolname FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid "
+            "JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = :who ORDER BY 1"
+        ),
+        {"who": name},
+    )
+    return found + [f"member of {group}" for (group,) in members]
+
+
+def _standing_extra(conn: Connection, name: str, schema: str) -> list[str]:
+    """Rights beyond the tables: CREATE on the schema (objects the owner's sessions could
+    pick up), CREATE or TEMPORARY on the database."""
+    row = conn.execute(
+        text(
+            "SELECT has_schema_privilege(:who, :schema, 'CREATE'), "
+            "has_database_privilege(:who, current_database(), 'CREATE'), "
+            "has_database_privilege(:who, current_database(), 'TEMPORARY')"
+        ),
+        {"who": name, "schema": schema},
+    ).one()
+    labels = (f"CREATE on schema {schema}", "CREATE on the database", "TEMPORARY on the database")
+    return [label for label, held in zip(labels, row, strict=True) if held]
 
 
 _PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
@@ -387,7 +423,7 @@ def drift(conn: Connection, role: str, name: str, schema: str = "public") -> Dri
     """Compare what ``name`` may do on the schema's tables (``has_table_privilege``,
     ``has_column_privilege``) and functions with ``MATRIX[role]`` and ``EXECUTE``."""
     functions = _function_drift(conn, role, name, schema)
-    lacking, extra = list(functions.lacking), list(functions.extra)
+    lacking, extra = list(functions.lacking), list(functions.extra) + _standing_extra(conn, name, schema)
     for table, cols in sorted(_table_columns(conn, schema).items()):
         grant = MATRIX[role].get(table, Grant())
         held = _held(conn, name, f"{schema}.{table}", cols)
@@ -395,7 +431,7 @@ def drift(conn: Connection, role: str, name: str, schema: str = "public") -> Dri
             wanted = _wanted(grant, privilege, cols)
             lacking += _named(privilege, table, wanted - held[privilege])
             extra += _named(privilege, table, held[privilege] - wanted)
-    return Drift(sorted(lacking), sorted(extra))
+    return Drift(sorted(lacking), sorted(extra), _escalation(conn, name))
 
 
 def _wanted(grant: Grant, privilege: str, cols: list[str]) -> set[str]:

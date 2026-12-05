@@ -25,7 +25,7 @@ ROLE_PREFIX_PATTERN = re.compile(r"^[a-z_][a-z0-9_]{0,30}$")
 
 
 def check_prefix(prefix: str) -> str:
-    if not ROLE_PREFIX_PATTERN.match(prefix):
+    if not ROLE_PREFIX_PATTERN.fullmatch(prefix):
         raise ValueError(
             "DB_ROLE_PREFIX must be lower-case letters, digits and _ (at most 31), not starting with a digit"
         )

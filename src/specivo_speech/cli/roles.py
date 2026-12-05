@@ -141,11 +141,12 @@ def _list(conn: Any, prefix: str) -> int:
             print(f"{name:24} missing")
             continue
         found = role_matrix.drift(conn, role, name)
-        if not found.lacking and not found.extra:
+        if not found.lacking and not found.extra and not found.escalation:
             print(f"{name:24} ok")
             continue
         status = 1
-        print(f"{name:24} differs: lacks {', '.join(found.lacking) or '-'}; beyond: {', '.join(found.extra) or '-'}")
+        beyond = ", ".join(found.escalation + found.extra) or "-"
+        print(f"{name:24} differs: lacks {', '.join(found.lacking) or '-'}; beyond: {beyond}")
     return status
 
 

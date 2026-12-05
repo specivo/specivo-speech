@@ -19,7 +19,7 @@ Each is `pass`, `warn`, `fail` or `skip` (not applicable here, e.g. not Linux).
 | Check | Processes | Fails when | Warns when |
 |---|---|---|---|
 | `environment` | all | | `ENVIRONMENT=development` |
-| `forwarded_allow_ips` | api, realtime | `*`, `0.0.0.0/0` or `::/0` with `PROXY_HEADERS` on | a public network is trusted, or a value is not an address |
+| `forwarded_allow_ips` | api, realtime | `*`, or a network wider than /8 (IPv6: /7), with `PROXY_HEADERS` on | a public network is trusted, or a value is not an address |
 | `secret_key` | api, housekeeper | | `SPEECH_SECRET_KEY` unset |
 | `egress_allow_cidrs` | api, housekeeper | every address allowed | internal networks allowed |
 | `api_docs` | api | | `API_DOCS_ENABLED=true` |

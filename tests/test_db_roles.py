@@ -279,3 +279,40 @@ def test_the_guard_works_out_the_rights_a_statement_needs() -> None:
     assert role_guard.missing("media", {"api_keys": {"SELECT"}}) == ["SELECT on api_keys"]
     assert role_guard.missing("api", {"api_keys": {"UPDATE(scopes)"}}) == ["UPDATE(scopes) on api_keys"]
     assert role_guard.missing("api", {"audit_log_expire": {"EXECUTE"}}) == ["EXECUTE on audit_log_expire"]
+
+
+def test_a_membership_or_attribute_beyond_the_matrix_fails_the_check(granted: dict[str, str], store_engines) -> None:
+    """A NOINHERIT member of the owner holds no table right itself, yet ``SET ROLE`` reaches
+    everything: the check names it, and the doctor fails."""
+    from specivo_speech.doctor import Status
+    from specivo_speech.doctor import database as checks
+
+    media = granted["media"]
+    with guard.unguarded(), store_engines.begin() as conn:
+        owner = conn.execute(text("SELECT current_user")).scalar_one()
+        conn.execute(text(f'GRANT "{owner}" TO "{media}"'))
+        conn.execute(text(f'ALTER ROLE "{media}" CREATEDB'))
+    try:
+        with guard.unguarded(), store_engines.connect() as conn:
+            found = roles.drift(conn, "media", media)
+            assert found.escalation == ["attribute CREATEDB", f"member of {owner}"]
+            assert (found.lacking, found.extra) == ([], [])
+        eng = _engine_as(media)
+        try:
+            with guard.unguarded(), eng.connect() as conn:
+                result = checks.role(conn, "media", checks.who(conn), PREFIX)
+        finally:
+            eng.dispose()
+        assert result.status == Status.FAIL and owner in result.detail
+    finally:
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text(f'REVOKE "{owner}" FROM "{media}"'))
+            conn.execute(text(f'ALTER ROLE "{media}" NOCREATEDB'))
+
+
+@pytest.mark.parametrize("prefix", ["speech_\n", "Speech_", "1speech_", "speech-"])
+def test_a_role_prefix_outside_the_pattern_is_refused(prefix: str) -> None:
+    from specivo_speech.core.settings_security import check_prefix
+
+    with pytest.raises(ValueError, match="DB_ROLE_PREFIX"):
+        check_prefix(prefix)

@@ -121,11 +121,13 @@ supply-chain:  ## Lock hashes, action pins and image digests (scripts/check_supp
 # without the container's own filter.
 SANDBOX_IMAGE ?= specivo-speech-sandbox-test
 SECCOMP ?=
+# pytest for the in-image run, at uv.lock's versions (wheels only, no dependency resolution).
+SANDBOX_PYTEST = pytest==9.2.0 pluggy==1.6.0 iniconfig==2.3.0 packaging==26.1 pygments==2.20.0
 sandbox-test:  ## The media sandbox tests in the api image (SECCOMP=unconfined: without Docker's profile)
 	docker build --target api -t $(SANDBOX_IMAGE) .
 	docker run --rm $(if $(SECCOMP),--security-opt seccomp=$(SECCOMP)) --cap-drop ALL --security-opt no-new-privileges:true \
 		--tmpfs /tmp:exec -v "$(CURDIR)/tests:/w/tests:ro" $(SANDBOX_IMAGE) sh -c \
-		'python "$$(ls /usr/local/lib/python3*/ensurepip/_bundled/pip-*.whl)/pip" install -q --no-cache-dir --target /tmp/pt pytest && PYTHONPATH=/tmp/pt:/w python -m pytest -q -c /dev/null --noconftest -p no:cacheprovider /w/tests/test_media_sandbox.py'
+		'python "$$(ls /usr/local/lib/python3*/ensurepip/_bundled/pip-*.whl)/pip" install -q --no-cache-dir --only-binary=:all: --no-deps --target /tmp/pt $(SANDBOX_PYTEST) && PYTHONPATH=/tmp/pt:/w python -m pytest -q -c /dev/null --noconftest -p no:cacheprovider /w/tests/test_media_sandbox.py'
 
 complexity:  ## Functions above cognitive complexity 15 in the whole package (complexipy)
 	-$(RUN) complexipy src/specivo_speech --failed --sort desc --plain

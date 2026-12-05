@@ -178,9 +178,9 @@ def test_the_filter_exists_for_amd64_and_arm64_only(machine: str, name: str | No
     assert launcher.seccomp_arch(machine) == name
 
 
-def _run(program: list[tuple[int, int, int, int]], nr: int, arch: int, arg0: int = 0) -> int:
+def _run(program: list[tuple[int, int, int, int]], nr: int, arch: int, arg0: int = 0, arg1: int = 0) -> int:
     """A tiny classic-BPF interpreter for the instructions the filter uses."""
-    data = {0: nr, 4: arch, 16: arg0 & 0xFFFFFFFF}
+    data = {0: nr, 4: arch, 16: arg0 & 0xFFFFFFFF, 24: arg1 & 0xFFFFFFFF}
     acc, pc = 0, 0
     while True:
         code, jt, jf, k = program[pc]
@@ -199,11 +199,11 @@ PID = 4321
 THREAD = 0x003D0F00  # glibc's pthread_create flags
 
 
-def _verdict(arch_name: str, name: str, arg0: int = 0) -> int:
+def _verdict(arch_name: str, name: str, arg0: int = 0, arg1: int = 0) -> int:
     program = launcher.seccomp_program(arch_name, PID)
     nr = launcher._NR[name][launcher._ARCH_INDEX[arch_name]]
     assert nr is not None
-    return _run(program, nr, launcher._AUDIT_ARCH[arch_name], arg0)
+    return _run(program, nr, launcher._AUDIT_ARCH[arch_name], arg0, arg1)
 
 
 @pytest.mark.parametrize("arch_name", ["x86_64", "aarch64"])
@@ -230,6 +230,10 @@ def _verdict(arch_name: str, name: str, arg0: int = 0) -> int:
         ("kill", 0, ERR | 1),
         ("tgkill", PID, ALLOW),
         ("tgkill", PID + 1, ERR | 1),
+        ("rt_sigqueueinfo", PID, ALLOW),
+        ("rt_sigqueueinfo", PID + 1, ERR | 1),  # sigqueue to another process (SI_QUEUE)
+        ("rt_tgsigqueueinfo", PID, ALLOW),
+        ("rt_tgsigqueueinfo", PID + 1, ERR | 1),
         ("prlimit64", 0, ALLOW),  # getrlimit/setrlimit on itself
         ("prlimit64", PID, ALLOW),
         ("prlimit64", 1, ERR | 1),
@@ -239,6 +243,16 @@ def _verdict(arch_name: str, name: str, arg0: int = 0) -> int:
 )
 def test_the_filter_program_decides_each_call(arch_name: str, name: str, arg0: int, verdict: int) -> None:
     assert _verdict(arch_name, name, arg0) == verdict
+
+
+@pytest.mark.parametrize("arch_name", ["x86_64", "aarch64"])
+@pytest.mark.parametrize(
+    ("cmd", "verdict"),
+    [(1, ALLOW), (3, ALLOW), (4, ALLOW), (1030, ALLOW), (8, ERR | 1), (10, ERR | 1), (15, ERR | 1)],
+)
+def test_fcntl_may_not_point_signals_at_another_process(arch_name: str, cmd: int, verdict: int) -> None:
+    """F_GETFD, F_GETFL, F_SETFL, F_DUPFD_CLOEXEC pass; F_SETOWN, F_SETSIG, F_SETOWN_EX do not."""
+    assert _verdict(arch_name, "fcntl", 3, cmd) == verdict
 
 
 @pytest.mark.parametrize("name", ["fork", "vfork"])

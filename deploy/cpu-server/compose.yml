@@ -29,9 +29,9 @@
 #   speech_housekeeper) with data rights only and MIGRATE_ON_START=false. Set the
 #   roles' passwords in .env: SPEECH_DB_PASSWORD_API, _REALTIME, _WORKER, _MEDIA,
 #   _HOUSEKEEPER. The owner needs CREATEROLE for --create (or a DBA runs the output of
-#   `specivo-speech roles sql`). Note: env_file hands the whole .env, owner password
-#   included, to every container; keep the owner's password out of .env (export it in
-#   the shell for `docker compose up speech-migrate` only) where that matters.
+#   `specivo-speech roles sql`). env_file hands the whole .env to every container:
+#   x-no-db-secrets blanks the owner's and every role's password in each service but
+#   speech-migrate, and each service sets only its own role's password.
 # - Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
 #   daemon, the media worker and the housekeeper (BLOB_STORE=local). For S3-compatible object storage
 #   instead, set in .env (see .env.example) and drop the `blobs` mounts:
@@ -74,7 +74,19 @@ x-common: &common
     driver: json-file
     options: {max-size: 10m, max-file: "3", compress: "true"}
 
+# env_file passes every line of .env; these blank the database passwords a service must
+# not hold (an empty value is "not set").
+x-no-db-secrets: &no-db-secrets
+  POSTGRES_PASSWORD: ""
+  POSTGRES_PASSWORD_FILE: ""
+  SPEECH_DB_PASSWORD_API: ""
+  SPEECH_DB_PASSWORD_WORKER: ""
+  SPEECH_DB_PASSWORD_MEDIA: ""
+  SPEECH_DB_PASSWORD_REALTIME: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
+
 x-role-env: &role-env
+  <<: *no-db-secrets
   MIGRATE_ON_START: "false"
 
 services:
@@ -215,6 +227,7 @@ services:
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
     environment:
+      <<: *no-db-secrets
       MODELS_DIR: /models
       DEVICE: cpu
     volumes:
