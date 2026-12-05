@@ -20,7 +20,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import file_resource
 from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel
 from specivo_speech.api.v1.schemas.files import FileList, FileListQuery, FileName, FileResource, FileStatus
-from specivo_speech.api.v1.services import forms, retention
+from specivo_speech.api.v1.services import admission, forms, retention
 from specivo_speech.api.v1.services.creates import (
     FILE,
     Answer,
@@ -103,9 +103,11 @@ class _Create:
         upload = await self.reader.read()
         fields = file_fields(upload.texts)
         retention.check_ttl(self.settings, fields.ttl_seconds)
+        tenant = self.blobs.tenant
+        async with abegin(tenant) as conn:  # a tenant at its storage quota: before the upload is stored
+            await conn.run_sync(admission.check_storage, tenant, self.settings, 1)
         stored = await store_upload(self.blobs, upload.file, self.settings.max_upload_bytes)
         request_hash = fields.fingerprint(stored.size, stored.sha256)
-        tenant = self.blobs.tenant
         try:
             async with abegin(tenant) as conn:
                 row = await conn.run_sync(self._insert, tenant, stored, fields, request_hash)
@@ -117,6 +119,7 @@ class _Create:
     def _insert(
         self, conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, request_hash: str
     ) -> FileRow:
+        admission.check_storage(conn, tenant, self.settings, stored.size)
         own = retention.periods(conn, tenant, self.settings)
         row = files.create(conn, tenant, new_file(stored, fields, source_expiry(own, fields.ttl_seconds)))
         self.idem.complete(conn, Created(FILE, row.id, 201, request_hash))

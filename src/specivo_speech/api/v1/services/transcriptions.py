@@ -38,7 +38,7 @@ from specivo_speech.api.v1.schemas.transcriptions import (
     TranscriptionOptions,
     TranscriptionRequest,
 )
-from specivo_speech.api.v1.services import capabilities, forms
+from specivo_speech.api.v1.services import admission, capabilities, forms
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.api.v1.services.creates import (
@@ -177,15 +177,19 @@ class _Submit:
 
     def __call__(self, conn: Connection, tenant: TenantContext, file: FileRow) -> JobRow:
         """``file``: the input's row as the caller read it (locked, or just created)."""
+        file_id = file.id
+        # The media pool prepares the recognition audio first, unless it exists (a copy
+        # made for an earlier job, or the file is recognition audio itself).
+        copy = files.recognition_copy(conn, tenant, file_id) if file.role != "recognition" else file
+        prepared = copy is not None
+        audio_ms = admission.estimated_audio_ms(copy or file, self.settings)
+        route = (pools.INFERENCE,) if prepared else (pools.MEDIA, pools.INFERENCE)
+        admission.admit(conn, tenant, self.settings, pools=route, audio_ms=audio_ms)
         _own, job_plan = _plan_now(conn, tenant, self.options, self.settings)
         retention = self.options.retention
         expiry = new_job_expiry(
             retention_service.periods(conn, tenant, self.settings), retention.transcript_days if retention else None
         )
-        file_id = file.id
-        # The media pool prepares the recognition audio first, unless it exists (a copy
-        # made for an earlier job, or the file is recognition audio itself).
-        prepared = file.role == "recognition" or files.recognition_copy(conn, tenant, file_id) is not None
         job = jobs.create(
             conn,
             tenant,
@@ -202,6 +206,7 @@ class _Submit:
                 max_attempts=self.settings.max_file_retries + 1,
                 client_ref=self.options.client_ref,
                 metadata=self.options.metadata,
+                audio_ms=audio_ms,
             ),
         )
         job_events.add(conn, tenant, job.id, "created", {"input_file_id": str(file_id)})
@@ -275,7 +280,7 @@ class _Multipart:
         settings = self.idem.settings
         # Refuse what cannot run before the upload is stored.
         async with abegin(self.tenant) as conn:
-            await conn.run_sync(_plan_now, self.tenant, options, settings)
+            await conn.run_sync(_precheck, self.tenant, options, settings)
         stored = await store_upload(self.blobs, (await self.reader.read()).file, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
         submit = _Submit(self.key_id, options, settings, self.idem, request_hash)
@@ -289,9 +294,18 @@ class _Multipart:
         return _answer(job)
 
 
+def _precheck(conn: Connection, tenant: TenantContext, options: TranscriptionOptions, settings: Settings) -> None:
+    """Before an upload is received: the request can run, the queue takes a job, and the
+    tenant has room for a byte more."""
+    admission.admit(conn, tenant, settings, pools=(pools.MEDIA, pools.INFERENCE), audio_ms=None)
+    admission.check_storage(conn, tenant, settings, 1)
+    _plan_now(conn, tenant, options, settings)
+
+
 def _upload_and_submit(
     conn: Connection, tenant: TenantContext, stored: StoredUpload, fields: FileFields, submit: _Submit
 ) -> JobRow:
+    admission.check_storage(conn, tenant, submit.settings, stored.size)
     own = retention_service.periods(conn, tenant, submit.settings)
     file = files.create(conn, tenant, new_file(stored, fields, source_expiry(own, None)))
     return submit(conn, tenant, file)

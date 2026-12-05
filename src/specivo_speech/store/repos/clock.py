@@ -11,14 +11,25 @@ a time has passed reads "now" here, inside its transaction, instead of using
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, func, literal_column, select
 
 from specivo_speech.store.scope import cross_tenant
-from specivo_speech.store.types import utcnow
+from specivo_speech.store.types import UTCDateTime, utcnow
 
 
 @cross_tenant
 def now(conn: Connection) -> datetime:
     """The database's current time (timezone-aware UTC)."""
     return conn.execute(select(utcnow())).scalar_one()
+
+
+_ONE = {"day": "interval '1 day'", "month": "interval '1 month'"}
+
+
+@cross_tenant
+def next_period(conn: Connection, period: Literal["day", "month"]) -> datetime:
+    """When the next UTC day or month starts, on the database's clock (PostgreSQL)."""
+    later = utcnow() + literal_column(_ONE[period])
+    return conn.execute(select(func.date_trunc(period, later, "UTC", type_=UTCDateTime()))).scalar_one()

@@ -36,8 +36,8 @@ runs a job's stages), `cli/`. Tests in
 
 Rules:
 
-- **Settings:** every environment variable is read in `core/settings.py` and nowhere
-  else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+- **Settings:** every environment variable is read in `core/settings.py` (with its parts
+  `core/settings_base.py` and `core/settings_limits.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
@@ -87,6 +87,18 @@ Rules:
   watched by `workers/supervisor.py`; it checks `stop.check()` before each slow step.
   Never index lease or heartbeat columns; sweeps find expired leases through
   `ix_jobs_running`.
+  The claim (`store/repos/claiming.py`) orders by effective priority (ageing,
+  `PRIORITY_AGING_MINUTES`), then `run_after`, then id, and skips jobs of a tenant at its
+  running limit per pool; every filter is per row (correlated `EXISTS`), so each read keeps
+  the index-ordered plan of `ix_jobs_claim` (`Limit -> LockRows -> Index Scan`).
+- **Limits:** tenant quotas live in `tenants.quotas` (names and defaults in
+  `core/quotas.py`; a tenant's own value wins over the `TENANT_*` setting; 0 is no
+  limit). Request rate limits and the throttle of failed key lookups are in-process token
+  buckets (`api/rate_limit.py`), applied by the key check (`api/v1/security.py`), which
+  leaves the `RateLimit` headers for `api/v1/http.py`. Admission control and the audio and
+  storage quotas run in the inserting transaction with the tenant's row locked
+  (`api/v1/services/admission.py`); a new create calls `admission.admit` before
+  `jobs.create`. Compare periods on the database's clock (`store/repos/clock.py`).
 - **Blobs:** uploads and transcripts live in the blob store (`blob/`), never in paths
   the code builds. `blob/keys.py` is the only place keys are made (`t/<tenant_id>/...`,
   ids only, never a client file name). The interface is synchronous; the API calls it
@@ -110,7 +122,10 @@ Rules:
   a file for ffmpeg or an engine uses `materialise(key, stop.check)`: a copy for S3 in
   the daemon's own `<SCRATCH_DIR>/<worker id>/`, removed on every way out of the
   block; a daemon killed meanwhile leaves it, and the next daemon start removes the
-  directories of workers that no longer run (`blob/scratch.py`). Only
+  directories of workers that no longer run (`blob/scratch.py`). The media worker's room check
+  before a copy is per daemon, not a reservation: each media daemon gets a scratch volume
+  of its own (decided in 0.3.0; the compose examples give each its own volume), and
+  `SCRATCH_DIR` is never shared between media daemons. Only
   `blob/local.py` touches blob files on disk and only `blob/s3.py` imports boto3 (the
   optional extra `s3`, installed in every image). Both stores pass the same contract
   tests (`tests/test_blob_contract.py`).

@@ -44,7 +44,7 @@ from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import Prepared, prepare_recognition
 from specivo_speech.media.presets import RECOGNITION
 from specivo_speech.store.engine import begin, commit_outcome_unknown
-from specivo_speech.store.repos import files, job_events
+from specivo_speech.store.repos import files, job_events, jobs
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.workers.media_steps import StoredOutput, copy_in, run_tools, store_output
 from specivo_speech.workers.steps import HandedOver, hand_over, input_file, job_scratch, remove_quietly, set_stage
@@ -67,6 +67,9 @@ def _room_needed(size: int, policy: MediaPolicy) -> int:
 
 
 def _check_room(work: Path, size: int, policy: MediaPolicy) -> None:
+    """Enough free room for this file in this daemon's scratch. Not a reservation: two
+    daemons sharing a scratch volume could both pass and together fill it (their
+    conversions then fail and are retried), so each media daemon has a volume of its own."""
     free = shutil.disk_usage(work).free
     if free < _room_needed(size, policy):
         raise ScratchFull(f"scratch has {free} bytes free, the file needs {_room_needed(size, policy)}")
@@ -106,6 +109,8 @@ def _record(job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: Store
                 ),
             )
         copy_id = stored.file_id if existing is None else existing.id
+        if prepared.output.duration_ms is not None:  # the quotas count it from now on
+            jobs.set_audio_ms(conn, tenant, job.id, worker_id=worker_id, audio_ms=prepared.output.duration_ms)
         job_events.add(
             conn,
             tenant,

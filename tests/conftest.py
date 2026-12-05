@@ -189,6 +189,14 @@ def _stored_transcripts_are_valid(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _fresh_rate_limits() -> None:
+    """The in-process token buckets and the failed-key throttle start empty for every test."""
+    from specivo_speech.api import rate_limit
+
+    rate_limit.clear()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_readiness() -> None:
     """``/readyz`` (API and realtime) reuses its result for two seconds: every test probes afresh."""
     from specivo_speech.api.v1.services.status import READY

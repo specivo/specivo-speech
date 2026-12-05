@@ -22,7 +22,7 @@ from specivo_speech.store.tables import metadata
 from tests.conftest import database_settings, reset_schema
 
 # The newest revision.
-HEAD = "0004_retention"
+HEAD = "0005_quotas"
 
 CATALOG = {
     "constraints": """
@@ -407,6 +407,36 @@ def test_the_retention_revision_upgrades_and_downgrades_with_data(store_engines:
         with guard.unguarded(), store_engines.connect() as conn:
             assert [r[0] for r in conn.execute(text("SELECT id FROM transcripts"))] == [ids["transcript"]]
             assert [r[0] for r in conn.execute(text("SELECT id FROM deletion_receipts"))] == [ids["receipt"]]
+            assert conn.execute(text("SELECT count(*) FROM jobs")).scalar() == 1
+        migrate.move_to(HEAD, store_engines)
+        assert migrate.current_revision(store_engines) == HEAD
+    finally:
+        reset_schema(store_engines)
+
+
+def test_the_quotas_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0005 on a database of 0004 with a queued job: its audio length stays unknown (null);
+    the downgrade drops the column and keeps the job; the upgrade runs again."""
+    from specivo_speech.core.ids import new_id
+
+    ids = {"tenant": new_id(), "job": new_id()}
+    try:
+        migrate.downgrade(store_engines, "0004_retention")
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text("INSERT INTO tenants (id, name, created_at) VALUES (:tenant, 'north', now())"), ids)
+            conn.execute(
+                text(
+                    "INSERT INTO jobs (id, tenant_id, type, status, pool, request, created_at, updated_at) "
+                    "VALUES (:job, :tenant, 'transcription', 'queued', 'media', '{}', now(), now())"
+                ),
+                ids,
+            )
+        migrate.move_to(HEAD, store_engines)
+        with guard.unguarded(), store_engines.begin() as conn:
+            assert conn.execute(text("SELECT audio_ms FROM jobs")).scalar() is None
+            conn.execute(text("UPDATE jobs SET audio_ms = 60000"))
+        migrate.downgrade(store_engines, "0004_retention")
+        with guard.unguarded(), store_engines.connect() as conn:
             assert conn.execute(text("SELECT count(*) FROM jobs")).scalar() == 1
         migrate.move_to(HEAD, store_engines)
         assert migrate.current_revision(store_engines) == HEAD

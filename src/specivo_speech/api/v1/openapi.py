@@ -33,6 +33,7 @@ from specivo_speech.api.v1.routers import (
     service,
     transcriptions,
     transcripts,
+    usage,
     webhooks,
 )
 from specivo_speech.api.v1.schemas.conversions import ConversionRequest
@@ -60,8 +61,15 @@ phrase is recognised synchronously by `POST /v1/recognize`, which the realtime w
   names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);
   `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,
   never implied by `admin`). The checks run in this order, before any lookup: the key
-  (401), its networks (403 `address_not_allowed`), its limits (403 `forbidden`: this release
-  refuses a key that carries rate limits), the scope (403 `insufficient_scope`).
+  (401; an address with too many failed keys gets 429 `rate_limited` first), its networks
+  (403 `address_not_allowed`), its rate limits (429 `rate_limited`), the scope (403
+  `insufficient_scope`).
+- **Limits** (added in 0.3.0): a key's or tenant's requests per minute answer 429
+  `rate_limited`; every answer to such a key carries the IETF `RateLimit-Policy` and
+  `RateLimit` headers. A submit past the tenant's queue limits answers 429 `queue_full`,
+  past its daily or monthly audio 429 `quota_exceeded`; an upload past its storage 413
+  `too_large` with `details.quota`. Every 429 has `Retry-After`. `GET /v1/quotas` shows
+  the limits and what is used, `GET /v1/usage` the usage sums.
 - **Errors:** every error status has the same body (`ErrorBody`); clients switch on
   `error.code` and treat an unknown code by its status. Invalid fields come as
   `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,
@@ -96,6 +104,7 @@ ROUTERS: tuple[APIRouter, ...] = (
     webhooks.endpoints,
     webhooks.deliveries,
     deletion_receipts.router,
+    usage.router,
 )
 
 EXTRA_MODELS = (
@@ -113,6 +122,8 @@ _REQUEST_ID_HEADER = {"$ref": "#/components/headers/XRequestId"}
 _RETRY_AFTER_HEADER = {"$ref": "#/components/headers/RetryAfter"}
 _REPLAYED_HEADER = {"$ref": "#/components/headers/IdempotencyReplayed"}
 _ALLOW_HEADER = {"$ref": "#/components/headers/Allow"}
+_RATE_LIMIT_HEADER = {"$ref": "#/components/headers/RateLimit"}
+_RATE_LIMIT_POLICY_HEADER = {"$ref": "#/components/headers/RateLimitPolicy"}
 
 
 def contract_app() -> FastAPI:
@@ -172,6 +183,18 @@ def _headers() -> dict[str, Any]:
             "description": "The methods the path takes.",
             "schema": {"type": "string"},
         },
+        "RateLimit": {
+            "description": "Only for a key or tenant with a requests-per-minute limit (IETF RateLimit header "
+            "fields): per policy the requests left now and the seconds until the limit is whole again, e.g. "
+            '`"key";r=59;t=1, "tenant";r=599;t=1`.',
+            "schema": {"type": "string"},
+        },
+        "RateLimitPolicy": {
+            "description": "Only for a key or tenant with a requests-per-minute limit: each policy's quota and "
+            'window in seconds, e.g. `"key";q=60;w=60, "tenant";q=600;w=60`. `key`: the key\'s own limit; '
+            "`tenant`: all keys of the tenant together (per API process).",
+            "schema": {"type": "string"},
+        },
         "IdempotencyReplayed": {
             "description": "`true`: the answer of an earlier request with the same key (its status, the "
             "resource as it is now).",
@@ -217,6 +240,9 @@ def _finish_operation(operation: dict[str, Any]) -> None:
             headers["Retry-After"] = _RETRY_AFTER_HEADER
         if code == 405:
             headers["Allow"] = _ALLOW_HEADER
+        if scope and code not in (401, 405):
+            headers["RateLimit"] = _RATE_LIMIT_HEADER
+            headers["RateLimit-Policy"] = _RATE_LIMIT_POLICY_HEADER
         if replayable and 200 <= code < 300:
             headers["Idempotency-Replayed"] = _REPLAYED_HEADER
 

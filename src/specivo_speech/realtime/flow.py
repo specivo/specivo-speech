@@ -18,14 +18,18 @@ from typing import Any
 
 from fastapi import Request
 
+from specivo_speech.api.auth import Principal
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
-from specivo_speech.core.settings import RealtimeSettings
+from specivo_speech.api.v1.services import admission
+from specivo_speech.core import quotas
+from specivo_speech.core.settings import RealtimeSettings, get_settings
 from specivo_speech.realtime import audio, usage
 from specivo_speech.realtime.body import bad_audio, read_audio
 from specivo_speech.realtime.pinned import PinnedModels
 from specivo_speech.realtime.service import Busy, DeadlineExceeded, Recognition, RecognizeService
 from specivo_speech.realtime.usage import RecognizeUsage
 from specivo_speech.registry.catalogue import ModelEntry
+from specivo_speech.store.engine import abegin
 
 log = logging.getLogger("realtime")
 
@@ -51,6 +55,16 @@ class Params:
 class Answer:
     body: dict[str, Any]
     usage: RecognizeUsage
+
+
+async def _within_quota(principal: Principal) -> None:
+    """429 ``quota_exceeded`` once the tenant's recognize audio of the UTC day reached its
+    ``recognize_seconds_per_day`` (``api.v1.services.admission``); no query without one."""
+    settings = get_settings()
+    if not quotas.limit(principal.tenant_quotas, quotas.RECOGNIZE_SECONDS_PER_DAY, settings):
+        return
+    async with abegin(principal.tenant) as conn:
+        await conn.run_sync(admission.check_recognize, principal.tenant, principal.tenant_quotas, settings)
 
 
 def _busy() -> ApiError:
@@ -85,6 +99,7 @@ async def run(request: Request, params: Params, *, legacy: bool = False) -> Answ
 
     if models is None or not models.ready:
         raise retry_later(503, ErrorCode.NOT_READY, "The models are loading.", 5)
+    await _within_quota(request.state.principal)
     service, entry, language = models.route(params.model, params.language, legacy=legacy)
 
     decoded = await _decode(request, cfg, clock)

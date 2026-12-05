@@ -3,9 +3,9 @@
 Keys live in ``api_keys`` and are made with ``specivo-speech keys``. There is no other
 kind of key, and no header or parameter that selects a tenant: the key decides.
 
-The ``/v1`` routes check keys with ``api.v1.security.require(scope)``; the realtime
-worker uses ``authenticate`` and ``check_restrictions`` directly to answer in its own
-error format. Both apply the key's own restrictions the same way.
+The ``/v1`` routes (also those of the realtime worker) check keys with
+``api.v1.security.require(scope)``, which adds the throttle of failed lookups and the
+rate limits (``api.rate_limit``).
 
 **Client address.** ``request.client.host`` is the TCP peer, or, with ``PROXY_HEADERS``
 on and the peer in ``FORWARDED_ALLOW_IPS``, the address uvicorn takes from
@@ -62,6 +62,8 @@ class Principal:
     allowed_cidrs: tuple[str, ...] | None = None
     local_only: bool = False
     rate_limits: dict[str, Any] | None = field(default=None, hash=False, compare=False)
+    # The tenant's quotas as read with the key (its requests per minute; ``core.quotas``).
+    tenant_quotas: dict[str, Any] | None = field(default=None, hash=False, compare=False)
     # The key's ``last_used_at`` was under a minute old at authentication, on the
     # database's clock: ``record_use`` skips the write.
     used_recently: bool = field(default=False, hash=False, compare=False)
@@ -91,6 +93,7 @@ async def authenticate(token: str | None) -> Principal | None:
         allowed_cidrs=tuple(row.allowed_cidrs) if row.allowed_cidrs is not None else None,
         local_only=row.local_only,
         rate_limits=row.rate_limits,
+        tenant_quotas=row.tenant_quotas,
         used_recently=row.used_recently,
     )
 
@@ -114,7 +117,6 @@ class Restriction(StrEnum):
     """Why a valid key may not be used for this request."""
 
     ADDRESS = "address_not_allowed"
-    RATE_LIMITS = "rate_limits_unsupported"
 
 
 _LOOPBACK = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
@@ -123,12 +125,9 @@ _FORWARDING_HEADERS = ("x-forwarded-for", "forwarded")
 
 def check_restrictions(principal: Principal, host: str | None, headers: Mapping[str, str]) -> Restriction | None:
     """The key's own restrictions on this request, checked after authentication and before
-    the scope: its networks, then its rate limits (which this release cannot enforce, so a
-    key that carries them is refused rather than used without them)."""
+    the scope: its networks. (Its rate limits are counted by ``api.rate_limit``.)"""
     if not address_allowed(principal, host, headers):
         return Restriction.ADDRESS
-    if principal.rate_limits:
-        return Restriction.RATE_LIMITS
     return None
 
 

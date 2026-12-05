@@ -38,6 +38,9 @@ API_ROUTES = API_OPEN | {
     ("GET", "/v1/capabilities"),
     ("GET", "/v1/models"),
     ("GET", "/v1/admin/status"),
+    # Added in 0.3.0.
+    ("GET", "/v1/usage"),
+    ("GET", "/v1/quotas"),
     # Added in 0.2.0.
     ("POST", "/v1/webhook-endpoints"),
     ("GET", "/v1/webhook-endpoints"),

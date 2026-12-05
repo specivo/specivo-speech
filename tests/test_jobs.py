@@ -404,10 +404,10 @@ class TestCancel:
 
 
 def _claimable() -> bool:
-    from specivo_speech.store.repos import jobs as job_repo
+    from specivo_speech.store.repos import claiming
 
     with begin() as conn:
-        return job_repo.claim_next(conn, pools=("inference",), worker_id=helpers.WORKER, lease_secs=60) is not None
+        return claiming.claim_next(conn, ("inference",), claiming.Claimant(helpers.WORKER, 60)) is not None
 
 
 class TestRetry:

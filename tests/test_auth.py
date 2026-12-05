@@ -98,11 +98,13 @@ class TestForbidden:
         finally:
             app.dependency_overrides.clear()
 
-    async def test_a_key_with_rate_limits_is_refused(self, client: AsyncClient, north: Tenant) -> None:
+    async def test_a_key_with_rate_limits_is_served_with_the_headers(self, client: AsyncClient, north: Tenant) -> None:
         key_id = store_key(north, NORTH_READ, ["read"], name="read")
         _set_key(north, key_id, rate_limits={"requests_per_minute": 60})
         resp = await client.get("/v1/models", headers=_h(NORTH_READ))
-        assert (resp.status_code, resp.json()["error"]["code"]) == (403, "forbidden")
+        assert resp.status_code == 200
+        assert resp.headers["RateLimit-Policy"] == '"key";q=60;w=60'
+        assert resp.headers["RateLimit"].startswith('"key";r=59;')
 
     async def test_a_local_only_key_from_loopback(self, client: AsyncClient, north: Tenant) -> None:
         key_id = store_key(north, NORTH_READ, ["read"], name="read")
@@ -387,10 +389,9 @@ class TestLastUsed:
         ("limits", "path", "code"),
         [
             ({"allowed_cidrs": ["192.0.2.0/24"]}, "/v1/models", "address_not_allowed"),
-            ({"rate_limits": {"requests_per_minute": 60}}, "/v1/models", "forbidden"),
             ({}, "/v1/admin/status", "insufficient_scope"),
         ],
-        ids=["address", "rate-limits", "scope"],
+        ids=["address", "scope"],
     )
     async def test_a_refused_key_is_not_marked_used(
         self, client: AsyncClient, north: Tenant, limits, path: str, code: str

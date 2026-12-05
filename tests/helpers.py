@@ -14,7 +14,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.pipeline.records import StageRecord
 from specivo_speech.stages.types import RecSegment, Word
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import jobs
+from specivo_speech.store.repos import claiming, jobs
 from specivo_speech.store.rows import JobRow
 from specivo_speech.transcript import build
 from specivo_speech.workers.transcribe_job import _finish, _write_transcript
@@ -35,7 +35,7 @@ def claim(
     worker_id: uuid.UUID = WORKER, lease_secs: float = 300, pools: tuple[str, ...] = ("inference", "media")
 ) -> JobRow:
     with begin() as conn:
-        job = jobs.claim_next(conn, pools=pools, worker_id=worker_id, lease_secs=lease_secs)
+        job = claiming.claim_next(conn, pools, claiming.Claimant(worker_id, lease_secs))
     assert job is not None, "nothing to claim"
     return job
 

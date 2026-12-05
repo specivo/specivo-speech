@@ -20,7 +20,7 @@ from specivo_speech.store import engine as store_engine
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.notify import PgListener, channel
-from specivo_speech.store.repos import jobs, tenants
+from specivo_speech.store.repos import claiming, jobs, tenants
 from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.store.tables import outbox_events
 from specivo_speech.store.tables import tenants as tenants_table
@@ -54,7 +54,7 @@ def _expire_leases() -> None:
 
 def _claim_or_none(worker: uuid.UUID = helpers.WORKER, pools: tuple[str, ...] = ("inference",)):
     with begin() as conn:
-        return jobs.claim_next(conn, pools=pools, worker_id=worker, lease_secs=300)
+        return claiming.claim_next(conn, pools, claiming.Claimant(worker, 300))
 
 
 def _recover(max_lease_losses: int = 3) -> list:
@@ -170,9 +170,9 @@ def _planned(
 
 
 def _claim_holding(*held: str, max_skip: float = 120, window: int = 32, pools: tuple[str, ...] = ("inference",)):
-    affinity = jobs.Affinity(frozenset(held), max_skip, window)
+    affinity = claiming.Affinity(frozenset(held), max_skip, window)
     with begin() as conn:
-        job = jobs.claim_next(conn, pools=pools, worker_id=helpers.WORKER, lease_secs=300, affinity=affinity)
+        job = claiming.claim_next(conn, pools, claiming.Claimant(helpers.WORKER, 300, affinity))
     return job.id if job is not None else None
 
 
@@ -255,16 +255,16 @@ class TestAffinity:
     def test_a_job_taken_meanwhile_falls_back_to_the_best(self, north: Tenant, monkeypatch: pytest.MonkeyPatch) -> None:
         head = _planned(north, "whisper-small", ago=30)
         affine = _planned(north, "gigaam-v4-ctc", ago=20)
-        real = jobs._affine_choice
+        real = claiming._affine_choice
 
-        def taken_meanwhile(conn, pool, affinity):
-            chosen = real(conn, pool, affinity)
+        def taken_meanwhile(conn, pool, affinity, policy):
+            chosen = real(conn, pool, affinity, policy)
             assert chosen == affine
             with guard.unguarded():
                 conn.execute(update(jobs_table).where(jobs_table.c.id == affine).values(run_after=utc_after(3600)))
             return chosen
 
-        monkeypatch.setattr(jobs, "_affine_choice", taken_meanwhile)
+        monkeypatch.setattr(claiming, "_affine_choice", taken_meanwhile)
         assert _claim_holding("gigaam-v4-ctc") == head
 
 

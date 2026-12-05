@@ -58,6 +58,13 @@ class KeyRow:
 
 
 @dataclass(frozen=True, slots=True)
+class KeyAuth(KeyRow):
+    """A key as authentication reads it: with its tenant's quotas (the rate limits)."""
+
+    tenant_quotas: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class KeyListing:
     """A key with its tenant's name, for the command line (never the key itself)."""
 
