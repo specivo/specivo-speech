@@ -4,11 +4,11 @@ index-ordered plan both keep."""
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
 
+from specivo_speech.core import quotas
 from specivo_speech.core.ids import new_id
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
@@ -31,8 +31,6 @@ def _claim(policy: claiming.ClaimPolicy, pools: tuple[str, ...] = ("inference",)
 
 
 class TestEffectivePriority:
-    NOW = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
-
     @pytest.mark.parametrize(
         ("priority", "waited_secs", "aging_secs", "expected"),
         [
@@ -46,8 +44,7 @@ class TestEffectivePriority:
         ],
     )
     def test_one_level_per_period_waited(self, priority, waited_secs, aging_secs, expected) -> None:
-        run_after = self.NOW - timedelta(seconds=waited_secs)
-        assert claiming.effective_priority(priority, run_after, self.NOW, aging_secs) == expected
+        assert quotas.aged_priority(priority, waited_secs, aging_secs) == expected
 
 
 class TestAgeing:

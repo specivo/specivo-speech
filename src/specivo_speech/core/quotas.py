@@ -91,6 +91,15 @@ def max_priority(quotas: Mapping[str, Any] | None) -> int:
     return int(value) if value is not None else DEFAULT_MAX_PRIORITY
 
 
+def aged_priority(priority: int, waited_secs: float, aging_secs: float) -> int:
+    """A queued job's effective priority: one more for every ``aging_secs`` it has been
+    claimable (``waited_secs``, on the database's clock), at most ``TOP_PRIORITY``; 0 or
+    less ``aging_secs``: no ageing."""
+    if aging_secs <= 0:
+        return priority
+    return min(TOP_PRIORITY, priority + int(max(0.0, waited_secs) // aging_secs))
+
+
 def parse(name: str, text: str) -> int | float | None:
     """A value given on the command line: None for ``default`` (remove the tenant's own
     value). ``ValueError`` names what is allowed."""

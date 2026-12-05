@@ -61,7 +61,7 @@ def pool_queued_audio_ms(conn: Connection, pool: str) -> int:
     return int(conn.execute(stmt).scalar_one())
 
 
-def period_start(period: Period) -> ColumnElement[datetime]:
+def _period_start(period: Period) -> ColumnElement[datetime]:
     """The start of the current UTC day or month on the database's clock (SQL)."""
     return func.date_trunc(period, utcnow(), "UTC", type_=UTCDateTime())
 
@@ -73,7 +73,7 @@ def used_audio_ms(conn: Connection, tenant: TenantContext, period: Period, *, re
     kind = usage_records.c.kind == RECOGNIZE_KIND if recognize else usage_records.c.kind != RECOGNIZE_KIND
     stmt = select(func.coalesce(func.sum(usage_records.c.audio_ms), 0)).where(
         usage_records.c.tenant_id == tenant.tenant_id,
-        usage_records.c.at >= period_start(period),
+        usage_records.c.at >= _period_start(period),
         kind,
     )
     return int(conn.execute(stmt).scalar_one())

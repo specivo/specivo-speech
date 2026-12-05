@@ -30,7 +30,7 @@ from typing import Any
 from sqlalchemy import Connection, Select, case, exists, func, literal_column, or_, select, union_all, update
 
 from specivo_speech.core.pools import MEDIA as MEDIA_POOL
-from specivo_speech.core.quotas import MAX_RUNNING_JOBS, PRIORITY_RANGE, TOP_PRIORITY
+from specivo_speech.core.quotas import MAX_RUNNING_JOBS, PRIORITY_RANGE, aged_priority
 from specivo_speech.store.repos import clock
 from specivo_speech.store.repos._rows import one_or_none
 from specivo_speech.store.repos.jobs import COLUMNS
@@ -111,22 +111,13 @@ class Head:
         return (-self.effective, self.run_after, self.id)
 
 
-def effective_priority(priority: int, run_after: datetime, now: datetime, aging_secs: float) -> int:
-    """``priority`` plus one per ``aging_secs`` claimable, at most 9 (``now``: the
-    database's clock)."""
-    if aging_secs <= 0:
-        return priority
-    waited = max(0.0, (now - run_after).total_seconds())
-    return min(TOP_PRIORITY, priority + int(waited // aging_secs))
-
-
 def _level_heads(conn: Connection, pool: str, policy: ClaimPolicy) -> list[Any]:
     """The first claimable job of each priority (one index probe per priority)."""
     probes = [_claimable(pool, policy).where(jobs.c.priority == level).subquery() for level in PRIORITY_RANGE]
     return list(conn.execute(union_all(*(select(probe) for probe in probes))))
 
 
-def best_head(conn: Connection, pool: str, policy: ClaimPolicy) -> Head | None:
+def _best_head(conn: Connection, pool: str, policy: ClaimPolicy) -> Head | None:
     """The pool's best claimable job by effective priority (strict order without ageing)."""
     if policy.aging_secs <= 0:
         row = conn.execute(_claimable(pool, policy)).first()
@@ -137,7 +128,13 @@ def best_head(conn: Connection, pool: str, policy: ClaimPolicy) -> Head | None:
     now = clock.now(conn)
     strict = max(rows, key=lambda r: r.priority)
     heads = [
-        Head(r.id, r.priority, effective_priority(r.priority, r.run_after, now, policy.aging_secs), r.run_after, False)
+        Head(
+            r.id,
+            r.priority,
+            aged_priority(r.priority, (now - r.run_after).total_seconds(), policy.aging_secs),
+            r.run_after,
+            False,
+        )
         for r in rows
     ]
     best = min(heads, key=Head.key)
@@ -252,7 +249,7 @@ class Claimant:
             job = self.take(conn, pool, head.id)
             if job is not None:
                 return job
-            head = best_head(conn, pool, self.policy)
+            head = _best_head(conn, pool, self.policy)
         return self.strict(conn, pool)
 
 
@@ -268,7 +265,7 @@ def claim_next(conn: Connection, pools: Sequence[str], claimant: Claimant) -> Jo
     """
     if len(pools) == 1 and claimant.policy.aging_secs <= 0:
         return claimant.strict(conn, pools[0])
-    heads = [(head, pool) for pool in pools if (head := best_head(conn, pool, claimant.policy)) is not None]
+    heads = [(head, pool) for pool in pools if (head := _best_head(conn, pool, claimant.policy)) is not None]
     for head, pool in sorted(heads, key=lambda item: item[0].key()):
         job = claimant.aged(conn, pool, head)
         if job is not None:
