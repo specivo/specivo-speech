@@ -200,7 +200,7 @@ async def test_webhook_endpoint_changes_are_audited_with_the_request(client: Asy
     assert {(r.tenant_id, r.target_kind, r.target_id, r.actor_kind) for r in rows} == {
         (north.id, "webhook_endpoint", endpoint, "key")
     }
-    assert rows[0].details == {"events": ["job.succeeded"], "enabled": True}
+    assert rows[0].details == {"events": ["job.succeeded"], "enabled": True, "default": False}
     assert rows[1].details == {"fields": ["description", "disabled_reason", "enabled"], "enabled": False}
     assert rows[1].request_id == "req-123" and rows[1].ip == "127.0.0.1" and rows[1].actor_key_id is not None
     stored = repr([r.details for r in rows])

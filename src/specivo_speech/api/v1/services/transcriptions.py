@@ -38,7 +38,7 @@ from specivo_speech.api.v1.schemas.transcriptions import (
     TranscriptionOptions,
     TranscriptionRequest,
 )
-from specivo_speech.api.v1.services import admission, capabilities, forms
+from specivo_speech.api.v1.services import admission, capabilities, forms, webhooks
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.api.v1.services.creates import (
@@ -184,6 +184,7 @@ class _Submit:
         prepared = copy is not None
         audio_ms = admission.estimated_audio_ms(copy or file, self.settings)
         route = (pools.INFERENCE,) if prepared else (pools.MEDIA, pools.INFERENCE)
+        webhooks.check_job_endpoint(conn, tenant, self.options.webhook_endpoint_id)
         admission.admit(conn, tenant, self.settings, pools=route, audio_ms=audio_ms)
         _own, job_plan = _plan_now(conn, tenant, self.options, self.settings)
         retention = self.options.retention
@@ -205,6 +206,7 @@ class _Submit:
                 primary_model_id=job_plan.model_id,
                 max_attempts=self.settings.max_file_retries + 1,
                 client_ref=self.options.client_ref,
+                webhook_endpoint_id=self.options.webhook_endpoint_id,
                 metadata=self.options.metadata,
                 audio_ms=audio_ms,
             ),
@@ -285,6 +287,7 @@ class _Multipart:
         filename, options = await self._fields()
         async with abegin(self.tenant) as conn:
             await conn.run_sync(_plan_now, self.tenant, options, settings)
+            await conn.run_sync(webhooks.check_job_endpoint, self.tenant, options.webhook_endpoint_id)
         stored = await store_upload(self.blobs, (await self.reader.read()).file, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
         submit = _Submit(self.key_id, options, settings, self.idem, request_hash)

@@ -50,8 +50,10 @@ def test_settings(tmp_path):
     return local_settings(tmp_path)
 
 
-def _sweeper(store: BlobStore, limits: retention.Limits = DEFAULT_LIMITS, **kw: Any) -> RetentionSweeper:
-    return RetentionSweeper(store, limits, **{"batch": 50, **kw})
+def _sweeper(
+    store: BlobStore, limits: retention.Limits = DEFAULT_LIMITS, batch: int = 50, **kw: Any
+) -> RetentionSweeper:
+    return RetentionSweeper(store, limits, batch=batch, **kw)
 
 
 def _set(table: Any, row_id: uuid.UUID, **values: Any) -> None:

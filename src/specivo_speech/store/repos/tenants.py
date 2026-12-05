@@ -85,6 +85,21 @@ def set_retention(conn: Connection, tenant_id: uuid.UUID, kind: str, value: int 
 
 
 @cross_tenant
+def set_policy(conn: Connection, tenant_id: uuid.UUID, name: str, value: Any) -> bool:
+    """Set one entry of a tenant's ``policy`` (e.g. its egress allowance, checked by the
+    caller); None removes it (the deployment's default applies). The row is locked for
+    the read and the write, so a concurrent change of another entry is not lost."""
+    row = one_or_none(conn, select(tenants).where(tenants.c.id == tenant_id).with_for_update(), TenantRow)
+    if row is None or row.status == "deleted":
+        return False
+    policy = {k: v for k, v in row.policy.items() if k != name}
+    if value is not None:
+        policy[name] = value
+    stmt = update(tenants).where(tenants.c.id == tenant_id).values(policy=policy, updated_at=utcnow())
+    return changed(conn.execute(stmt))
+
+
+@cross_tenant
 def mark_deleting(conn: Connection, tenant_id: uuid.UUID) -> bool:
     """Start a purge: the tenant's keys stop at once and its queued jobs are no longer
     claimed; the housekeeper deletes its data, then ``mark_deleted``."""

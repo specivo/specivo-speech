@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import Connection
@@ -19,6 +20,7 @@ from specivo_speech.api.v1.errors import (
     ErrorCode,
     FieldCode,
     FieldError,
+    bad_request,
     invalid_params,
     not_found,
     retry_later,
@@ -40,7 +42,7 @@ from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
-from specivo_speech.store.repos import webhook_deliveries, webhook_endpoints
+from specivo_speech.store.repos import tenants, webhook_deliveries, webhook_endpoints
 from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.repos.webhook_deliveries import DeliveryFilter, NewDelivery
 from specivo_speech.store.repos.webhook_endpoints import NewEndpoint, Rotation
@@ -67,9 +69,16 @@ def _box(settings: Settings) -> SecretBox:
 _NOT_CALLABLE = "The URL's host does not resolve to an address this deployment calls."
 
 
-async def _check_url(url: str, settings: Settings) -> None:
+async def _policy(tenant: TenantContext, settings: Settings) -> egress.EgressPolicy:
+    """The deployment's egress allowance narrowed to the tenant's own (``tenants set --egress-allow``)."""
+    async with abegin(tenant) as conn:
+        row = await conn.run_sync(tenants.get_own, tenant)
+    return egress.EgressPolicy.from_settings(settings).for_tenant(row.policy if row is not None else None)
+
+
+async def _check_url(url: str, settings: Settings, tenant: TenantContext) -> None:
     """The registration check, off the event loop (it resolves the host)."""
-    policy = egress.EgressPolicy.from_settings(settings)
+    policy = await _policy(tenant, settings)
     try:
         await asyncio.to_thread(egress.check_url, url, policy)
     except egress.EgressRefused as exc:
@@ -96,18 +105,29 @@ def _with_secret(row: WebhookEndpointRow, secret: bytes) -> WebhookEndpointWithS
 
 
 def _create(conn: Connection, tenant: TenantContext, new: NewEndpoint, limit: int) -> WebhookEndpointRow:
+    # The tenant's row is locked first, so concurrent creates count one after the other
+    # (the cap holds) and at most one of them makes itself the default.
+    tenants.get_own(conn, tenant, lock=True)
     if webhook_endpoints.count(conn, tenant) >= limit:
         raise ApiError(409, ErrorCode.WEBHOOK_ENDPOINT_LIMIT, f"A tenant may have at most {limit} webhook endpoints.")
+    if new.is_default:
+        webhook_endpoints.clear_default(conn, tenant)
     row = webhook_endpoints.create(conn, tenant, new)
     audit_trail.record(
-        conn, Action.WEBHOOK_ENDPOINT_CREATED, tenant, ("webhook_endpoint", row.id), events=new.events, enabled=True
+        conn,
+        Action.WEBHOOK_ENDPOINT_CREATED,
+        tenant,
+        ("webhook_endpoint", row.id),
+        events=new.events,
+        enabled=True,
+        default=new.is_default,
     )
     return row
 
 
 async def create(tenant: TenantContext, body: WebhookEndpointCreate, settings: Settings) -> WebhookEndpointWithSecret:
     box = _box(settings)
-    await _check_url(body.url, settings)
+    await _check_url(body.url, settings, tenant)
     endpoint_id, secret = new_id(), signing.new_secret()
     new = NewEndpoint(
         id=endpoint_id,
@@ -115,6 +135,7 @@ async def create(tenant: TenantContext, body: WebhookEndpointCreate, settings: S
         description=body.description,
         events=[e.value for e in body.events],
         secret=signing.seal(box, secret, tenant.tenant_id, endpoint_id),
+        is_default=body.default,
     )
     async with abegin(tenant) as conn:
         row = await conn.run_sync(_create, tenant, new, settings.webhook_max_endpoints_per_tenant)
@@ -132,7 +153,7 @@ async def list_endpoints(tenant: TenantContext) -> WebhookEndpointList:
     return WebhookEndpointList(data=[webhook_endpoint(r) for r in rows])
 
 
-_NOT_NULL = ("url", "events", "enabled")
+_NOT_NULL = ("url", "events", "enabled", "default")
 
 
 def _changes(body: WebhookEndpointUpdate) -> dict[str, Any]:
@@ -150,6 +171,8 @@ def _changes(body: WebhookEndpointUpdate) -> dict[str, Any]:
         given |= {"enabled": False, "disabled_reason": "api"}
     if "url" in given:  # a new receiver starts with a clean record
         given["failing_since"] = None
+    if "default" in given:
+        given["is_default"] = given.pop("default")
     return given
 
 
@@ -158,7 +181,7 @@ async def update(
 ) -> WebhookEndpoint:
     changes = _changes(body)
     if "url" in changes:
-        await _check_url(changes["url"], settings)
+        await _check_url(changes["url"], settings, tenant)
     if not changes:
         return await get(tenant, endpoint_id)
     async with abegin(tenant) as conn:
@@ -169,16 +192,21 @@ async def update(
 def _update(
     conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID, changes: dict[str, Any]
 ) -> WebhookEndpointRow | None:
-    row = webhook_endpoints.update_fields(conn, tenant, endpoint_id, changes)
-    if row is not None:
-        audit_trail.record(
-            conn,
-            Action.WEBHOOK_ENDPOINT_UPDATED,
-            tenant,
-            ("webhook_endpoint", endpoint_id),
-            fields=sorted(changes),
-            enabled=changes.get("enabled"),
-        )
+    if changes.get("is_default") is True:  # the tenant's row first, as every create locks it
+        tenants.get_own(conn, tenant, lock=True)
+        # Locked, 404 before anything changes: a concurrent delete cannot leave no default.
+        _endpoint(webhook_endpoints.get(conn, tenant, endpoint_id, lock="update"))
+        webhook_endpoints.clear_default(conn, tenant, keep=endpoint_id)
+    row = _endpoint(webhook_endpoints.update_fields(conn, tenant, endpoint_id, changes))  # 404 rolls back
+    audit_trail.record(
+        conn,
+        Action.WEBHOOK_ENDPOINT_UPDATED,
+        tenant,
+        ("webhook_endpoint", endpoint_id),
+        fields=sorted(changes),
+        enabled=changes.get("enabled"),
+        default=changes.get("is_default"),
+    )
     return row
 
 
@@ -202,27 +230,57 @@ def _opens(box: SecretBox, row: WebhookEndpointRow) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class _NewSecret:
+    sealed: str
+    revoke_previous: bool
+
+
 def _rotate(
-    conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID, sealed: str, box: SecretBox
+    conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID, new: _NewSecret, box: SecretBox
 ) -> WebhookEndpointRow:
     row = _endpoint(webhook_endpoints.get(conn, tenant, endpoint_id, lock="update"))
     # A current secret sealed under a key that is gone could not sign: it is not kept.
-    previous = row.secret if _opens(box, row) else None
-    rotation = Rotation(secret=sealed, previous=previous, keep_secs=signing.PREVIOUS_SECRET_SECS)
+    previous = row.secret if _opens(box, row) and not new.revoke_previous else None
+    rotation = Rotation(secret=new.sealed, previous=previous, keep_secs=signing.PREVIOUS_SECRET_SECS)
     rotated = _endpoint(webhook_endpoints.rotate_secret(conn, tenant, endpoint_id, rotation))
-    audit_trail.record(conn, Action.WEBHOOK_ENDPOINT_SECRET_ROTATED, tenant, ("webhook_endpoint", endpoint_id))
+    audit_trail.record(
+        conn,
+        Action.WEBHOOK_ENDPOINT_SECRET_ROTATED,
+        tenant,
+        ("webhook_endpoint", endpoint_id),
+        previous_revoked=new.revoke_previous,
+    )
     return rotated
 
 
-async def rotate_secret(tenant: TenantContext, endpoint_id: uuid.UUID, settings: Settings) -> WebhookEndpointWithSecret:
+async def rotate_secret(
+    tenant: TenantContext, endpoint_id: uuid.UUID, settings: Settings, revoke_previous: bool = False
+) -> WebhookEndpointWithSecret:
     """A new secret; the current one keeps signing for 24 hours (a third secret is never
-    kept: a rotation within that time drops the oldest)."""
+    kept: a rotation within that time drops the oldest), or, with ``revoke_previous``,
+    stops at once."""
     box = _box(settings)
     secret = signing.new_secret()
-    sealed = signing.seal(box, secret, tenant.tenant_id, endpoint_id)
+    new = _NewSecret(signing.seal(box, secret, tenant.tenant_id, endpoint_id), revoke_previous)
     async with abegin(tenant) as conn:
-        row = await conn.run_sync(_rotate, tenant, endpoint_id, sealed, box)
+        row = await conn.run_sync(_rotate, tenant, endpoint_id, new, box)
     return _with_secret(row, secret)
+
+
+def _revoke_previous(conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID) -> WebhookEndpointRow:
+    before = _endpoint(webhook_endpoints.get(conn, tenant, endpoint_id, lock="update"))
+    row = webhook_endpoints.revoke_previous_secret(conn, tenant, endpoint_id)
+    if row is None:  # no previous secret: nothing changes, nothing is recorded
+        return before
+    audit_trail.record(conn, Action.WEBHOOK_ENDPOINT_PREVIOUS_SECRET_REVOKED, tenant, ("webhook_endpoint", endpoint_id))
+    return row
+
+
+async def revoke_previous_secret(tenant: TenantContext, endpoint_id: uuid.UUID) -> WebhookEndpoint:
+    """The secret a rotation replaced stops signing now (a no-op without one)."""
+    async with abegin(tenant) as conn:
+        return webhook_endpoint(await conn.run_sync(_revoke_previous, tenant, endpoint_id))
 
 
 def _enabled(row: WebhookEndpointRow) -> WebhookEndpointRow:
@@ -243,15 +301,30 @@ async def test(tenant: TenantContext, endpoint_id: uuid.UUID) -> WebhookDelivery
         return webhook_delivery(await conn.run_sync(_ping, tenant, endpoint_id))
 
 
+# -- a job's endpoint ---------------------------------------------------------------
+
+
+def check_job_endpoint(conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID | None) -> None:
+    """A job's ``webhook_endpoint_id`` must name an endpoint of the tenant (enabled or
+    not): else 422 ``invalid_params`` on ``webhook_endpoint_id``."""
+    if endpoint_id is None or webhook_endpoints.get(conn, tenant, endpoint_id) is not None:
+        return
+    message = "No webhook endpoint of this tenant has this id."
+    error = FieldError(location="body", field="webhook_endpoint_id", code=FieldCode.INVALID_VALUE, message=message)
+    raise invalid_params([error])
+
+
 # -- deliveries ---------------------------------------------------------------------
 
 
 async def list_deliveries(tenant: TenantContext, query: WebhookDeliveryQuery) -> WebhookDeliveryList:
+    if query.job_id is not None and query.file_id is not None:
+        raise bad_request("Pass either job_id or file_id, not both.")
     filters = paging.digest(query.model_dump(mode="json", exclude={"limit", "cursor"}))
     before = paging.decode_id(query.cursor, filters)
     where = DeliveryFilter(
         endpoint_id=query.endpoint_id,
-        subject_id=query.job_id,
+        subject_id=query.job_id or query.file_id,
         status=query.status.value if query.status else None,
     )
     async with abegin(tenant) as conn:

@@ -78,6 +78,7 @@ def job_resource(row: JobRow) -> JobResource:
         warnings=[JobWarning.model_validate(w) for w in row.warnings or []],
         client_ref=row.client_ref,
         metadata=row.metadata,
+        webhook_endpoint_id=row.webhook_endpoint_id,
     )
 
 
@@ -123,6 +124,7 @@ def webhook_endpoint(row: WebhookEndpointRow) -> WebhookEndpoint:
         disabled_reason=row.disabled_reason,
         previous_secret_expires_at=row.previous_secret_expires_at,
         failing_since=row.failing_since,
+        default=row.is_default,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -134,7 +136,8 @@ def webhook_delivery(row: WebhookDeliveryRow) -> WebhookDelivery:
         endpoint_id=row.endpoint_id,
         event_id=row.event_id,
         event_type=row.event_type,
-        job_id=row.subject_id,
+        job_id=row.subject_id if row.event_type.startswith("job.") else None,
+        file_id=row.subject_id if row.event_type.startswith("file.") else None,
         status=row.status,
         attempts=row.attempts,
         next_attempt_at=row.next_attempt_at if row.status == "pending" else None,

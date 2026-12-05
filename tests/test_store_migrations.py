@@ -22,7 +22,7 @@ from specivo_speech.store.tables import metadata
 from tests.conftest import database_settings, reset_schema
 
 # The newest revision.
-HEAD = "0007_audit_log"
+HEAD = "0008_webhook_routing"
 
 CATALOG = {
     "constraints": """
@@ -438,6 +438,55 @@ def test_the_quotas_revision_upgrades_and_downgrades_with_data(store_engines: En
         migrate.downgrade(store_engines, "0004_retention")
         with guard.unguarded(), store_engines.connect() as conn:
             assert conn.execute(text("SELECT count(*) FROM jobs")).scalar() == 1
+        migrate.move_to(HEAD, store_engines)
+        assert migrate.current_revision(store_engines) == HEAD
+    finally:
+        reset_schema(store_engines)
+
+
+def test_the_webhook_routing_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0008 on a database of 0007 with an endpoint, a job and an event: none is the default,
+    names an endpoint or is routed; the downgrade drops the columns and keeps the rows."""
+    from specivo_speech.core.ids import new_id
+
+    ids = {"tenant": new_id(), "job": new_id(), "endpoint": new_id(), "event": new_id()}
+    try:
+        migrate.downgrade(store_engines, "0007_audit_log")
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text("INSERT INTO tenants (id, name, created_at) VALUES (:tenant, 'north', now())"), ids)
+            conn.execute(
+                text(
+                    "INSERT INTO webhook_endpoints (id, tenant_id, url, events, secret, created_at) "
+                    "VALUES (:endpoint, :tenant, 'https://example.com/h', '[\"job.succeeded\"]', 'v1.k.s', now())"
+                ),
+                ids,
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO jobs (id, tenant_id, type, status, pool, request, created_at, updated_at) "
+                    "VALUES (:job, :tenant, 'transcription', 'queued', 'media', '{}', now(), now())"
+                ),
+                ids,
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO outbox_events (id, tenant_id, type, subject_id, payload, created_at) "
+                    "VALUES (:event, :tenant, 'job.succeeded', :job, '{}', now())"
+                ),
+                ids,
+            )
+        migrate.move_to(HEAD, store_engines)
+        with guard.unguarded(), store_engines.begin() as conn:
+            assert conn.execute(text("SELECT is_default FROM webhook_endpoints")).scalar() is False
+            assert conn.execute(text("SELECT webhook_endpoint_id FROM jobs")).scalar() is None
+            assert conn.execute(text("SELECT endpoint_id FROM outbox_events")).scalar() is None
+            conn.execute(text("UPDATE webhook_endpoints SET is_default = true"))
+            conn.execute(text("UPDATE jobs SET webhook_endpoint_id = :endpoint"), ids)
+            conn.execute(text("UPDATE outbox_events SET endpoint_id = :endpoint"), ids)
+        migrate.downgrade(store_engines, "0007_audit_log")
+        with guard.unguarded(), store_engines.connect() as conn:
+            for table in ("webhook_endpoints", "jobs", "outbox_events"):
+                assert conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 1  # noqa: S608
         migrate.move_to(HEAD, store_engines)
         assert migrate.current_revision(store_engines) == HEAD
     finally:

@@ -21,7 +21,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.conversions import ConversionRequest
 from specivo_speech.api.v1.schemas.transcriptions import SourceRetention
-from specivo_speech.api.v1.services import admission, forms
+from specivo_speech.api.v1.services import admission, forms, webhooks
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
@@ -93,6 +93,7 @@ class _Submit:
         admission.lock_tenant(conn, tenant)  # tenant, then file: the order every submit locks in
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
         _check_against_media(file, self.options)
+        webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
         audio_ms = admission.estimated_audio_ms(file, self.idem.settings)
         admission.admit(conn, tenant, self.idem.settings, pools=(pools.MEDIA,), audio_ms=audio_ms)
         admission.check_storage(conn, tenant, self.idem.settings, 1)  # its output adds to the stored files
@@ -113,6 +114,7 @@ class _Submit:
                 priority=self.body.priority,
                 max_attempts=self.idem.settings.max_file_retries + 1,
                 client_ref=self.body.client_ref,
+                webhook_endpoint_id=self.body.webhook_endpoint_id,
                 metadata=self.body.metadata,
                 audio_ms=audio_ms,
             ),

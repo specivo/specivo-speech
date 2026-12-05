@@ -7,7 +7,8 @@ Rules (the security design, section "Outbound requests"):
 - The host is resolved once and **every** address is checked; the connection is made to
   a checked address, never by a second lookup, so a name that resolves differently a
   moment later (DNS rebinding) cannot redirect it.
-- Refused unless ``EGRESS_ALLOW_CIDRS`` lists them: loopback, private ranges, link-local,
+- Refused unless the allowance lists them (``EGRESS_ALLOW_CIDRS``, narrowed per tenant
+  by ``for_tenant``, added in 0.3.0): loopback, private ranges, link-local,
   carrier-grade NAT, multicast, reserved and unspecified addresses, and the same hidden
   in IPv6 (IPv4-mapped, IPv4-compatible, 6to4, Teredo, NAT64). Cloud metadata addresses
   are refused even when listed.
@@ -27,10 +28,10 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -69,17 +70,68 @@ class SendFailed(Exception):
         self.code = code
 
 
+# The key of ``tenants.policy`` that holds a tenant's own egress allowance: a list of
+# CIDRs (an empty list: public addresses only). Absent: ``EGRESS_TENANT_DEFAULT``.
+TENANT_POLICY_KEY = "egress_allow_cidrs"
+
+
+def intersect(own: Sequence[IPNetwork], allowed: Sequence[IPNetwork]) -> tuple[IPNetwork, ...]:
+    """The networks in both lists: for each pair that overlaps, the smaller one (CIDR
+    blocks either nest or are apart)."""
+    found: list[IPNetwork] = []
+    for a in own:
+        for b in allowed:
+            smaller = a if _within(a, b) else (b if _within(b, a) else None)
+            if smaller is not None and smaller not in found:
+                found.append(smaller)
+    return tuple(found)
+
+
+def _within(inner: IPNetwork, outer: IPNetwork) -> bool:
+    return (
+        inner.version == outer.version
+        and int(inner.network_address) >= int(outer.network_address)
+        and int(inner.broadcast_address) <= int(outer.broadcast_address)
+    )
+
+
+def within_any(network: IPNetwork, allowed: Sequence[IPNetwork]) -> bool:
+    """``network`` lies inside one of ``allowed``."""
+    return any(_within(network, outer) for outer in allowed)
+
+
+def parse_networks(values: Sequence[str]) -> tuple[IPNetwork, ...]:
+    """CIDRs as networks (host bits are cleared); ``ValueError`` for one that is not."""
+    return tuple(ipaddress.ip_network(str(v).strip(), strict=False) for v in values)
+
+
 @dataclass(frozen=True, slots=True)
 class EgressPolicy:
     allow: tuple[IPNetwork, ...] = ()
     http_loopback: bool = False
+    # A tenant without its own allowance gets ``allow`` (True) or nothing (False).
+    tenant_inherits: bool = True
 
     @classmethod
     def from_settings(cls, settings: Any) -> EgressPolicy:
         return cls(
             allow=tuple(ipaddress.ip_network(c) for c in settings.egress_allow_cidrs),
             http_loopback=bool(settings.webhook_allow_http_loopback),
+            tenant_inherits=settings.egress_tenant_default == "inherit",
         )
+
+    def for_tenant(self, tenant_policy: Mapping[str, Any] | None) -> EgressPolicy:
+        """The allowance of one tenant (``tenants.policy``): its own list narrowed to the
+        deployment's, never wider; without one, the deployment's or nothing
+        (``EGRESS_TENANT_DEFAULT``). A malformed stored value allows nothing private."""
+        own = tenant_policy.get(TENANT_POLICY_KEY) if isinstance(tenant_policy, Mapping) else None
+        if own is None:
+            return self if self.tenant_inherits else replace(self, allow=())
+        try:
+            networks = parse_networks(own) if isinstance(own, list) else ()
+        except ValueError:
+            networks = ()
+        return replace(self, allow=intersect(networks, self.allow))
 
 
 @dataclass(frozen=True, slots=True)

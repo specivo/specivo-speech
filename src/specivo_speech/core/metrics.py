@@ -82,7 +82,8 @@ HTTP_ERRORS = Counter(
 )
 RATE_LIMIT_REFUSALS = Counter(
     "speech_rate_limit_refusals_total",
-    "429 rate_limited answers by the limit that refused: key, tenant or failed_keys (the throttle of failed lookups).",
+    "429 rate_limited answers by the limit that refused: key, tenant, failed_keys (the throttle of failed "
+    "lookups) or webhook_sends (test and redeliver).",
     ("limit",),
     registry=REGISTRY,
 )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 
 from sqlalchemy import Connection
 
@@ -32,6 +33,7 @@ from specivo_speech.queue.failures import job_cancelled
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import deletions, files, job_events, jobs, transcripts
 from specivo_speech.store.repos.audit import Action
+from specivo_speech.store.repos.expiry import GoneJob
 from specivo_speech.store.repos.jobs import ScanBounds, ScannedJob
 from specivo_speech.store.rows import JobRow
 
@@ -176,6 +178,11 @@ def _delete(
         raise ApiError(409, ErrorCode.FILE_IN_USE, message) from None
     if not jobs.delete(conn, tenant, job_id):  # conditional on status: never an open job
         raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
+    gone, by_api = [GoneJob(job_id, job.webhook_endpoint_id)], deletions.Asked("api", key_id=key_id)
+    if deletion.receipt_id is None:  # no outputs went with it: the job's own receipt
+        deletion = replace(deletion, receipt_id=deletions.record_jobs(conn, tenant, gone, by_api))
+    else:
+        deletions.announce_jobs(conn, tenant, gone, by_api, deletion.receipt_id)
     audit_trail.record(
         conn, Action.JOB_DELETED, tenant, ("job", job_id), receipt_id=deletion.receipt_id, files=len(deletion.file_ids)
     )
@@ -186,7 +193,7 @@ async def delete(
     tenant: TenantContext, job_id: uuid.UUID, store: BlobStore, key_id: uuid.UUID | None = None
 ) -> uuid.UUID | None:
     """The job, its events, its transcript and its output files go; the input file stays
-    (a resource of its own). The receipt of the outputs' deletion, when there were any."""
+    (a resource of its own). The receipt: of the outputs' deletion, or else of the job's."""
     async with abegin(tenant) as conn:
         keys, deletion = await conn.run_sync(_delete, tenant, job_id, key_id)
     blobs = store.for_tenant(tenant)

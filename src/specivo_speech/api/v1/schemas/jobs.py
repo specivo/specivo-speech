@@ -352,6 +352,11 @@ class JobResource(ResponseModel):
     warnings: list[JobWarning]
     client_ref: ClientRef | None
     metadata: Metadata | None
+    webhook_endpoint_id: uuid.UUID | None = Field(
+        default=None,
+        description="The webhook endpoint the job's events go to, as the request named it (null: the tenant's "
+        "default, else every endpoint). Added in 0.3.0.",
+    )
 
 
 class JobEvent(ResponseModel):

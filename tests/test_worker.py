@@ -139,7 +139,8 @@ def test_a_job_runs_to_success(north: Tenant, blobs: BlobStore) -> None:
     assert transcript["segment_count"] == 1 and transcript["duration_ms"] == 1500
     (usage,) = _table(usage_records)
     assert (usage["kind"], usage["audio_ms"], usage["model_id"]) == ("transcription", 1500, "whisper-small")
-    assert [e["type"] for e in _table(outbox_events)] == ["job.succeeded"]
+    # job.succeeded, then file.deleted of the source the job's retention removed
+    assert [e["type"] for e in _table(outbox_events)] == ["job.succeeded", "file.deleted"]
     # retention delete_on_success: the source content is gone, its row is a tombstone
     with begin() as conn:
         source = files.get(conn, north.context, job.input_file_id)

@@ -127,7 +127,31 @@ require_operator = require("operator")
 require_recognize = require("recognize")
 require_webhooks = require("webhooks")
 
+WebhookAdmin = Annotated[Principal, Depends(require_webhooks)]
+
+# The bucket of `test` and `redeliver` (``WEBHOOK_SENDS_PER_MINUTE``), per tenant.
+WEBHOOK_SENDS = "webhook_sends"
+
+
+async def require_webhook_send(request: Request, principal: WebhookAdmin, settings: ApiSettings) -> Principal:
+    """A key with ``webhooks`` whose tenant has a token left for one more `test` or
+    `redeliver` (they make the deployment call a receiver now), or 429 ``rate_limited``
+    with ``Retry-After``; the bucket shows in the ``RateLimit`` headers as ``webhook_sends``."""
+    per_minute = settings.webhook_sends_per_minute
+    if per_minute <= 0:
+        return principal
+    verdict = rate_limit.BUCKETS.check([rate_limit.Limit(WEBHOOK_SENDS, principal.tenant.tenant_id, per_minute)])
+    shown = {k: v for k, v in verdict.headers.items() if k != "Retry-After"}
+    request.state.rate_limit_headers = rate_limit.merge_headers(
+        getattr(request.state, "rate_limit_headers", None), shown
+    )
+    if not verdict.allowed:
+        metrics.RATE_LIMIT_REFUSALS.labels(WEBHOOK_SENDS).inc()
+        raise _rate_limited(verdict.retry_after, {**request.state.rate_limit_headers})
+    return principal
+
+
 Reader = Annotated[Principal, Depends(require_read)]
 Writer = Annotated[Principal, Depends(require_batch)]
 Operator = Annotated[Principal, Depends(require_operator)]
-WebhookAdmin = Annotated[Principal, Depends(require_webhooks)]
+WebhookSender = Annotated[Principal, Depends(require_webhook_send)]

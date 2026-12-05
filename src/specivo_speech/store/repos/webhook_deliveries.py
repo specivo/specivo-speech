@@ -15,6 +15,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import Connection, and_, case, delete, func, insert, select, tuple_, update
 
@@ -23,7 +24,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none
 from specivo_speech.store.rows import WebhookDeliveryRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
-from specivo_speech.store.tables import webhook_deliveries, webhook_endpoints
+from specivo_speech.store.tables import tenants, webhook_deliveries, webhook_endpoints
 from specivo_speech.store.types import utc_after, utcnow
 
 _D = webhook_deliveries
@@ -109,6 +110,8 @@ class Claimed:
     url: str
     secret: str  # sealed
     previous_secret: str | None  # sealed; only while it is still valid
+    # The tenant's ``tenants.policy`` (its own egress allowance, ``webhooks.egress``).
+    tenant_policy: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,8 +233,10 @@ def claim_due(conn: Connection, limits: ClaimLimits) -> list[Claimed]:
             _E.c.url,
             _E.c.secret,
             case((previous_valid, _E.c.previous_secret), else_=None).label("previous_secret"),
+            tenants.c.policy.label("tenant_policy"),
         )
         .join(_E, and_(_E.c.tenant_id == _D.c.tenant_id, _E.c.id == _D.c.endpoint_id))
+        .join(tenants, tenants.c.id == _D.c.tenant_id)
         .where(_D.c.id.in_(chosen))
         .order_by(_D.c.id)
     )

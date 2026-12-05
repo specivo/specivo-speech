@@ -147,7 +147,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "idempotency_keys": g("SD"),
         "job_events": g("SD"),
         "jobs": g("SUD"),
-        "outbox_events": g("SUD"),
+        "outbox_events": g("SIUD"),
         "tenants": g("SU"),
         "transcripts": g("SUD"),
         "usage_records": _READ,

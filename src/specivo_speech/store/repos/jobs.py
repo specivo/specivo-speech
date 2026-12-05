@@ -74,6 +74,8 @@ class NewJob:
     audio_ms: int | None = None
     # The trace the job's spans continue: the creating request's (core.tracing).
     trace_parent: str | None = field(default_factory=tracing.current_traceparent)
+    # The webhook endpoint the job's events go to (the request's ``webhook_endpoint_id``).
+    webhook_endpoint_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -195,6 +197,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewJob) -> JobRow:
             retain_secs=new.retain_secs,
             audio_ms=new.audio_ms,
             trace_parent=tracing.valid_traceparent(new.trace_parent),
+            webhook_endpoint_id=new.webhook_endpoint_id,
         )
         .returning(*COLUMNS)
     )

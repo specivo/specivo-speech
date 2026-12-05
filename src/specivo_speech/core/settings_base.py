@@ -9,9 +9,9 @@ for every other setting that stops a start.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import ValidationError
+from pydantic import BeforeValidator, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
 # The configuration of every settings class: .env read, unknown variables ignored, an
@@ -22,6 +22,19 @@ COMMON_CONFIG = SettingsConfigDict(
     extra="ignore",
     env_ignore_empty=True,
 )
+
+_FALSE = ("0", "false", "no", "off")
+
+
+def _env_flag(value: Any) -> Any:
+    """The daemon's flag rule: anything but 0/false/no/off (any case) is true."""
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE
+    return value
+
+
+# A boolean read with the daemon's lenient rule (see ``_env_flag``).
+EnvFlag = Annotated[bool, BeforeValidator(_env_flag)]
 
 _INVALID = "invalid settings (environment or .env):"
 
