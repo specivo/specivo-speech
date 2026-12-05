@@ -45,9 +45,10 @@ flowchart LR
 |---|---|---|
 | A tenant reads another tenant's data | A key belongs to one tenant; every query filters on it, checked by a statement guard in the tests; composite foreign keys; blob keys under the tenant's prefix | [Tenants, keys and scopes](tenants-and-keys.md) |
 | A key leaks or is guessed | Random 256-bit keys, stored as SHA-256 hashes, shown once; scopes; per-key networks; expiry; revocation; tenant suspension | [Tenants, keys and scopes](tenants-and-keys.md) |
-| A hostile media file exploits a decoder | ffmpeg and ffprobe run only through one function, with whitelists, resource limits and a Landlock sandbox per run, in a worker that holds no model and reaches only the database | [The media sandbox](media-sandbox.md) |
+| A hostile media file exploits a decoder | ffmpeg and ffprobe run only through one function, with whitelists, resource limits, a Landlock sandbox and a seccomp filter per run, in a worker that holds no model and reaches only the database | [The media sandbox](media-sandbox.md) |
 | A tampered model runs code in a worker | Pinned revisions and sha256 for every file, install by one command, read-only workers that never download, a models directory and overlay only the operator can change | [Models and the overlay](models.md) |
 | A compromised dependency or base image | Locked dependencies, pinned base images, a Trivy gate on every release, signed SBOMs with build provenance | [Supply chain](supply-chain.md) |
+| A taken-over process reads or changes data beyond its job | Each process connects as a database role with only its rights; changes are recorded in an append-only audit log | [Database roles](database-roles.md), [The audit log](audit-log.md) |
 | Floods of uploads, slow uploads, huge transcripts | Size limits before the body is read, concurrency limits per process and tenant, a minimum upload rate, bounded transcript rendering | [Using the API](../integrators/index.md) |
 | A webhook URL aimed at the deployment's own network (SSRF) | `https` only, every resolved address checked and connected to directly (no second lookup), private and metadata addresses refused, no redirects, bounded time and answer size | [Outbound requests](egress.md) |
 | Forged or replayed webhook calls | Standard Webhooks signatures (HMAC-SHA256 over id, timestamp and body), per-endpoint secrets shown once and stored sealed with a key derived from `SPEECH_SECRET_KEY` (AES-256-GCM), so a database dump alone does not reveal them | [Webhooks](../integrators/webhooks.md#verify-the-signature), [Outbound requests](egress.md#signed-and-content-free) |
@@ -129,3 +130,5 @@ error codes, `client_ref` and `metadata`), never transcript text or audio.
 - [Outbound requests](egress.md)
 - [Retention and deletion](retention-and-deletion.md)
 - [Supply chain](supply-chain.md)
+- [Database roles](database-roles.md)
+- [The audit log](audit-log.md)

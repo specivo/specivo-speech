@@ -28,7 +28,7 @@ from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util.exc import CommandError
-from sqlalchemy import Engine
+from sqlalchemy import Connection, Engine, text
 from sqlalchemy.pool import NullPool
 
 log = logging.getLogger("migrate")
@@ -72,8 +72,48 @@ def _run(engine: Engine | None, fn, *args: str) -> None:
 
 
 def run_migrations(engine: Engine | None = None, revision: str = "head") -> None:
-    """Upgrade to ``revision`` (default: the newest)."""
+    """Upgrade to ``revision`` (default: the newest); at the newest, grant the process
+    roles that exist their rights again (``refresh_grants``)."""
     _run(engine, command.upgrade, revision)
+    if revision == "head":
+        refresh_grants(engine)
+
+
+def refresh_grants(engine: Engine | None = None) -> list[str]:
+    """Grant every process role that exists (``store.roles``, ``DB_ROLE_PREFIX``) exactly
+    its rights, so a table a migration added is covered; the roles granted. PostgreSQL
+    only; nothing when no role exists."""
+    from specivo_speech.core.settings_security import RoleSettings
+    from specivo_speech.store import roles
+
+    eng, own = _engine(engine)
+    try:
+        if eng.dialect.name != "postgresql":
+            return []
+        with eng.begin() as conn:
+            if not _owns_schema(conn):
+                return []  # a data role (MIGRATE_ON_START at head): only the owner grants
+            # The migrations' lock: processes starting together grant one after the other.
+            conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
+            report = roles.apply(conn, RoleSettings().db_role_prefix)
+        if report.granted:
+            log.info("Granted the process roles their rights: %s", ", ".join(report.granted))
+        return report.granted
+    finally:
+        if own:
+            eng.dispose()
+
+
+def _owns_schema(conn: Connection) -> bool:
+    """Whether the connected role owns the tables (holds the owner's rights)."""
+    owner = conn.execute(
+        text(
+            "SELECT pg_has_role(current_user, c.relowner, 'USAGE') FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = current_schema() AND c.relname = 'alembic_version'"
+        )
+    ).scalar_one_or_none()
+    return bool(owner)
 
 
 def downgrade(engine: Engine | None = None, revision: str = "base") -> None:

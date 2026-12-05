@@ -21,7 +21,17 @@
 #   jobs every QUEUE_POLL_SECS instead of waiting for a notification.
 # - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
 #   CPU weight, so the host's other services keep priority.
-# - POSTGRES_PASSWORD in .env is required; the processes refuse to start without it.
+# - Database roles (0.3.0): POSTGRES_USER and POSTGRES_PASSWORD in .env are the schema
+#   owner's, used only by the one-off `speech-migrate` service (run at every `up`): it
+#   migrates and grants each process its own role (`specivo-speech roles grant
+#   --create`). Every other service connects as its role (DB_ROLE_PREFIX, default
+#   speech_: speech_api, speech_realtime, speech_worker, speech_media,
+#   speech_housekeeper) with data rights only and MIGRATE_ON_START=false. Set the
+#   roles' passwords in .env: SPEECH_DB_PASSWORD_API, _REALTIME, _WORKER, _MEDIA,
+#   _HOUSEKEEPER. The owner needs CREATEROLE for --create (or a DBA runs the output of
+#   `specivo-speech roles sql`). env_file hands the whole .env to every container:
+#   x-no-db-secrets blanks the owner's and every role's password in each service but
+#   speech-migrate, and each service sets only its own role's password.
 # - Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
 #   daemon, the media worker and the housekeeper (BLOB_STORE=local). For S3-compatible object storage
 #   instead, set in .env (see .env.example) and drop the `blobs` mounts:
@@ -64,12 +74,38 @@ x-common: &common
     driver: json-file
     options: {max-size: 10m, max-file: "3", compress: "true"}
 
+# env_file passes every line of .env; these blank the database passwords a service must
+# not hold (an empty value is "not set").
+x-no-db-secrets: &no-db-secrets
+  POSTGRES_PASSWORD: ""
+  POSTGRES_PASSWORD_FILE: ""
+  SPEECH_DB_PASSWORD_API: ""
+  SPEECH_DB_PASSWORD_WORKER: ""
+  SPEECH_DB_PASSWORD_MEDIA: ""
+  SPEECH_DB_PASSWORD_REALTIME: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
+
+x-role-env: &role-env
+  <<: *no-db-secrets
+  MIGRATE_ON_START: "false"
+
 services:
+  speech-migrate:
+    <<: *common
+    restart: "no"
+    command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
+    read_only: true
+    networks: [db_net]
+
   speech-api:
     <<: *common
     command: ["specivo-speech", "api"]
     environment:
-      MIGRATE_ON_START: "true"
+      <<: *role-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}api
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
+    depends_on:
+      speech-migrate: {condition: service_completed_successfully}
     cpus: 0.5
     mem_limit: 512m
     memswap_limit: 512m
@@ -87,6 +123,9 @@ services:
     <<: *common
     command: ["specivo-speech", "realtime"]
     environment:
+      <<: *role-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}realtime
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:?set SPEECH_DB_PASSWORD_REALTIME}
       REALTIME_PORT: "8000"
       DEVICE: cpu   # here, not in .env: environment wins over env_file
       MODELS_DIR: /models
@@ -117,7 +156,7 @@ services:
       - /tmp:size=64m,mode=0700,uid=10005,gid=10005
     networks: [db_net, speech_net]
     depends_on:
-      speech-api: {condition: service_healthy}   # schema migrated before keys are read
+      speech-migrate: {condition: service_completed_successfully}
     healthcheck:
       # Ready: every pinned model (REALTIME_MODELS) loaded and warm, the database answering.
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
@@ -136,6 +175,9 @@ services:
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
     environment:
+      <<: *role-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in speech-media
       DEVICE: cpu
       COMPUTE_TYPE: int8
@@ -173,7 +215,7 @@ services:
     # it as for speech-media.
     networks: [media_db_net]
     depends_on:
-      speech-api: {condition: service_healthy}
+      speech-migrate: {condition: service_completed_successfully}
 
   models:
     <<: *common
@@ -185,6 +227,7 @@ services:
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
     environment:
+      <<: *no-db-secrets
       MODELS_DIR: /models
       DEVICE: cpu
     volumes:
@@ -199,6 +242,10 @@ services:
     # deliveries are leased). SIGTERM: attempts in flight finish (WEBHOOK_TIMEOUT_SECS),
     # the sweeps stop between items.
     command: ["specivo-speech", "housekeeper"]
+    environment:
+      <<: *role-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:?set SPEECH_DB_PASSWORD_HOUSEKEEPER}
     stop_grace_period: 30s
     cpus: 0.5
     mem_limit: 512m
@@ -211,7 +258,7 @@ services:
       - blobs:/data/blobs   # BLOB_STORE=local: it deletes expired content
     networks: [db_net, default]
     depends_on:
-      speech-api: {condition: service_healthy}   # schema migrated
+      speech-migrate: {condition: service_completed_successfully}
 
   speech-media:
     <<: *common
@@ -227,6 +274,9 @@ services:
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
     environment:
+      <<: *role-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}media
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
@@ -258,7 +308,7 @@ services:
     # that forwards only to it) to this network as well, never a network with a way out.
     networks: [media_db_net]
     depends_on:
-      speech-api: {condition: service_healthy}
+      speech-migrate: {condition: service_completed_successfully}
 
 volumes:
   blobs:

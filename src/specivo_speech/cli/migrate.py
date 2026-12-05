@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import logging
 
+log = logging.getLogger(__name__)
+
 
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="specivo-speech migrate", description="Apply database schema migrations.")
@@ -35,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.status:
             print(f"current: {migrate.current_revision() or '-'}\nhead:    {migrate.head_revision()}")
             return 0
+        before = migrate.current_revision()
         if args.to:
             migrate.move_to(args.to)
         else:
@@ -42,5 +45,25 @@ def main(argv: list[str] | None = None) -> int:
     except migrate.MigrationError as exc:
         logging.getLogger("migrate").error("%s", exc)
         return 1
-    print(f"Schema at {migrate.current_revision() or 'base'}.")
+    after = migrate.current_revision()
+    if after is not None and after != before and after == migrate.head_revision():
+        try:
+            _record(before, after)
+        except Exception:  # the schema is migrated: the missing row must not say otherwise
+            log.exception("The schema is migrated, but its audit row could not be written")
+    print(f"Schema at {after or 'base'}.")
     return 0
+
+
+def _record(before: str | None, after: str) -> None:
+    """An audit row for the upgrade (the audit log exists from ``0007_audit_log`` on)."""
+    from specivo_speech.store.engine import begin
+    from specivo_speech.store.repos import audit
+
+    with begin() as conn:
+        audit.record(
+            conn,
+            audit.AuditEntry(
+                audit.Action.SCHEMA_MIGRATED, "cli", details={"from_revision": before or "base", "to_revision": after}
+            ),
+        )

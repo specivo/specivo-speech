@@ -34,12 +34,14 @@ from specivo_speech.api.v1.schemas.webhooks import (
     WebhookEndpointUpdate,
     WebhookEndpointWithSecret,
 )
+from specivo_speech.api.v1.services import audit_trail
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import webhook_deliveries, webhook_endpoints
+from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.repos.webhook_deliveries import DeliveryFilter, NewDelivery
 from specivo_speech.store.repos.webhook_endpoints import NewEndpoint, Rotation
 from specivo_speech.store.rows import WebhookDeliveryRow, WebhookEndpointRow
@@ -96,7 +98,11 @@ def _with_secret(row: WebhookEndpointRow, secret: bytes) -> WebhookEndpointWithS
 def _create(conn: Connection, tenant: TenantContext, new: NewEndpoint, limit: int) -> WebhookEndpointRow:
     if webhook_endpoints.count(conn, tenant) >= limit:
         raise ApiError(409, ErrorCode.WEBHOOK_ENDPOINT_LIMIT, f"A tenant may have at most {limit} webhook endpoints.")
-    return webhook_endpoints.create(conn, tenant, new)
+    row = webhook_endpoints.create(conn, tenant, new)
+    audit_trail.record(
+        conn, Action.WEBHOOK_ENDPOINT_CREATED, tenant, ("webhook_endpoint", row.id), events=new.events, enabled=True
+    )
+    return row
 
 
 async def create(tenant: TenantContext, body: WebhookEndpointCreate, settings: Settings) -> WebhookEndpointWithSecret:
@@ -156,15 +162,36 @@ async def update(
     if not changes:
         return await get(tenant, endpoint_id)
     async with abegin(tenant) as conn:
-        row = await conn.run_sync(webhook_endpoints.update_fields, tenant, endpoint_id, changes)
+        row = await conn.run_sync(_update, tenant, endpoint_id, changes)
     return webhook_endpoint(_endpoint(row))
+
+
+def _update(
+    conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID, changes: dict[str, Any]
+) -> WebhookEndpointRow | None:
+    row = webhook_endpoints.update_fields(conn, tenant, endpoint_id, changes)
+    if row is not None:
+        audit_trail.record(
+            conn,
+            Action.WEBHOOK_ENDPOINT_UPDATED,
+            tenant,
+            ("webhook_endpoint", endpoint_id),
+            fields=sorted(changes),
+            enabled=changes.get("enabled"),
+        )
+    return row
+
+
+def _delete(conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID) -> None:
+    if not webhook_endpoints.delete_endpoint(conn, tenant, endpoint_id):
+        raise not_found("webhook endpoint")
+    audit_trail.record(conn, Action.WEBHOOK_ENDPOINT_DELETED, tenant, ("webhook_endpoint", endpoint_id))
 
 
 async def delete(tenant: TenantContext, endpoint_id: uuid.UUID) -> None:
     """The endpoint and its delivery log go; pending deliveries are never sent."""
     async with abegin(tenant) as conn:
-        if not await conn.run_sync(webhook_endpoints.delete_endpoint, tenant, endpoint_id):
-            raise not_found("webhook endpoint")
+        await conn.run_sync(_delete, tenant, endpoint_id)
 
 
 def _opens(box: SecretBox, row: WebhookEndpointRow) -> bool:
@@ -182,8 +209,9 @@ def _rotate(
     # A current secret sealed under a key that is gone could not sign: it is not kept.
     previous = row.secret if _opens(box, row) else None
     rotation = Rotation(secret=sealed, previous=previous, keep_secs=signing.PREVIOUS_SECRET_SECS)
-    rotated = webhook_endpoints.rotate_secret(conn, tenant, endpoint_id, rotation)
-    return _endpoint(rotated)
+    rotated = _endpoint(webhook_endpoints.rotate_secret(conn, tenant, endpoint_id, rotation))
+    audit_trail.record(conn, Action.WEBHOOK_ENDPOINT_SECRET_ROTATED, tenant, ("webhook_endpoint", endpoint_id))
+    return rotated
 
 
 async def rotate_secret(tenant: TenantContext, endpoint_id: uuid.UUID, settings: Settings) -> WebhookEndpointWithSecret:

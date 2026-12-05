@@ -42,14 +42,30 @@
 #   Only the operator may be able to change it or the models directory: owned by
 #   10005 or root, no group or other write (sudo chmod -R go-w DIR), else the
 #   services refuse to start and name the paths.
+# Database roles (added in 0.3.0): the one-off `migrate` service connects as the schema
+# owner (POSTGRES_USER), migrates and grants each process its role (`specivo-speech roles
+# grant --create`); every other service connects as its own role with data rights only
+# and MIGRATE_ON_START=false. Development passwords below; set SPEECH_DB_PASSWORD_<ROLE>
+# to change them (the migrate service gives a role its password when it creates it, or
+# with `roles grant --rotate`).
 x-db-env: &db-env
+  DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
   # The development database password is accepted only here.
   ENVIRONMENT: development
-  POSTGRES_USER: ${POSTGRES_USER:-transcribe}
-  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpassword}
   POSTGRES_DB: ${POSTGRES_DB:-transcribe}
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
+  MIGRATE_ON_START: "false"
+
+x-owner-env: &owner-env
+  <<: *db-env
+  POSTGRES_USER: ${POSTGRES_USER:-transcribe}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpassword}
+  SPEECH_DB_PASSWORD_API: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
+  SPEECH_DB_PASSWORD_WORKER: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
+  SPEECH_DB_PASSWORD_MEDIA: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
+  SPEECH_DB_PASSWORD_REALTIME: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
+  SPEECH_DB_PASSWORD_HOUSEKEEPER: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
 
 services:
   postgres:
@@ -69,6 +85,21 @@ services:
       timeout: 5s
       retries: 10
 
+  migrate:
+    # One-off at every `up`: the schema to this version, then the roles and their rights.
+    # Also the operator's commands: `run --rm migrate specivo-speech keys ...`.
+    build:
+      context: ../..
+      target: api
+    command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
+    environment:
+      <<: *owner-env
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
   api:
     build:
       context: ../..
@@ -76,14 +107,18 @@ services:
     command: ["specivo-speech", "api"]
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}api
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
       ROUTING_RULES: ${ROUTING_RULES:-}
     volumes:
       - blobs:/data/blobs
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
       - "127.0.0.1:${DEV_HTTP_PORT:-8037}:8000"
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
       interval: 30s
@@ -99,6 +134,8 @@ services:
     command: ["specivo-speech", "realtime"]
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}realtime
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
       REALTIME_PORT: "8000"
       MODELS_READ_ONLY: "true"
     volumes:
@@ -115,7 +152,7 @@ services:
     ports:
       - "127.0.0.1:${DEV_REALTIME_PORT:-8038}:8000"
     depends_on:
-      api: {condition: service_healthy}   # schema migrated before keys are read
+      migrate: {condition: service_completed_successfully}
     healthcheck:
       # Ready: every pinned model (REALTIME_MODELS) loaded and warm, the database answering.
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
@@ -136,6 +173,8 @@ services:
     stop_grace_period: 50s
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
       DEVICE: cpu
       COMPUTE_TYPE: int8
       TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-}
@@ -149,7 +188,7 @@ services:
     # endpoint.
     networks: [daemon_db]
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
 
   models:
     # One-off: installs models into the models directory (the only service that writes
@@ -179,6 +218,8 @@ services:
     stop_grace_period: 30s
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=10005,gid=10005
@@ -191,7 +232,7 @@ services:
     volumes:
       - blobs:/data/blobs   # BLOB_STORE=local: it deletes expired content
     depends_on:
-      api: {condition: service_healthy}   # schema migrated
+      migrate: {condition: service_completed_successfully}
 
   media:
     profiles: [daemon]
@@ -211,6 +252,8 @@ services:
     stop_grace_period: 50s
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}media
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
@@ -236,7 +279,7 @@ services:
     # An internal network with PostgreSQL only: nothing else, no way out.
     networks: [media_db]
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
 
 volumes:
   postgres_data:

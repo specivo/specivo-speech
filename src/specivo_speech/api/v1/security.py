@@ -28,11 +28,11 @@ from typing import Annotated
 from fastapi import Depends, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from specivo_speech.api import rate_limit
+from specivo_speech.api import rate_limit, throttle_audit
 from specivo_speech.api.auth import KEY_CHECKS, Principal, Restriction, authenticate, check_restrictions, record_use
 from specivo_speech.api.v1.errors import ApiError, ErrorCode
 from specivo_speech.api.v1.settings import ApiSettings
-from specivo_speech.core import keys, metrics
+from specivo_speech.core import actor, keys, metrics
 from specivo_speech.core.settings import Settings
 
 _bearer = HTTPBearer(auto_error=False, description="An API key, `ssk_...`.")
@@ -64,6 +64,7 @@ async def _authenticated(token: str | None, host: str | None, settings: Settings
     wait = rate_limit.AUTH_FAILURES.refused(attempt, budget)
     if wait is not None:
         metrics.RATE_LIMIT_REFUSALS.labels("failed_keys").inc()
+        await throttle_audit.throttled(host, wait)
         raise _rate_limited(wait)
     principal = await authenticate(token)
     if principal is None:
@@ -112,6 +113,7 @@ def require(scope: str) -> Callable[..., Awaitable[Principal]]:
             )
         await record_use(principal)
         request.state.principal = principal
+        actor.set_actor(actor.Actor(principal.key_id, host))
         return principal
 
     check.__name__ = f"require_{scope}"

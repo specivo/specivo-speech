@@ -1,0 +1,278 @@
+"""The audit log: who changed what (added in 0.3.0).
+
+One append-only row per audited action (``Action``), written in the transaction of the
+change it records, so a change and its row commit together. A row holds ids, the
+actor, the client address and request id of an API call, and ``details``: per action an
+allow-list of keys whose values are numbers, booleans, short id-like strings, or lists
+and flat maps of those (``AuditEntry`` refuses anything else). Never transcript text,
+file names, URLs, client references, metadata, or tenant and key names (a purge scrubs
+the tenant's name; its audit rows must not keep it).
+
+Writers: the CLI (key, tenant, retention, migration and grant changes), the API (webhook
+endpoint changes, deletions, failed-key throttling, reads of the audit log) and the
+housekeeper (automatic disabling of webhook endpoints, retention runs, purges). The
+database adds ``id``, ``at`` and ``db_role`` (the service roles may not set them).
+Every row is also logged (logger ``audit``), a copy outside the database.
+
+Reading is deployment-wide (``GET /v1/admin/audit-log``, scope ``operator``;
+``specivo-speech audit list``). Rows go only through ``audit_log_expire`` (migration
+``0007_audit_log``), after ``audit_settings.retention_days``, set by the schema owner
+(``set_retention``).
+"""
+
+from __future__ import annotations
+
+import enum
+import ipaddress
+import logging
+import re
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import Connection, func, insert, select, update
+
+from specivo_speech.store.repos._rows import all_rows
+from specivo_speech.store.scope import cross_tenant
+from specivo_speech.store.tables import audit_log, audit_settings
+
+log = logging.getLogger("audit")
+
+
+class Action(enum.StrEnum):
+    KEY_CREATED = "key.created"
+    KEY_REVOKED = "key.revoked"
+    KEY_LIMIT_CHANGED = "key.limit_changed"
+    TENANT_CREATED = "tenant.created"
+    TENANT_SUSPENDED = "tenant.suspended"
+    TENANT_ACTIVATED = "tenant.activated"
+    TENANT_SETTINGS_CHANGED = "tenant.settings_changed"
+    TENANT_PURGE_REQUESTED = "tenant.purge_requested"
+    TENANT_PURGED = "tenant.purged"
+    WEBHOOK_ENDPOINT_CREATED = "webhook_endpoint.created"
+    WEBHOOK_ENDPOINT_UPDATED = "webhook_endpoint.updated"
+    WEBHOOK_ENDPOINT_DELETED = "webhook_endpoint.deleted"
+    WEBHOOK_ENDPOINT_SECRET_ROTATED = "webhook_endpoint.secret_rotated"
+    WEBHOOK_ENDPOINT_AUTO_DISABLED = "webhook_endpoint.auto_disabled"
+    FILE_DELETED = "file.deleted"
+    TRANSCRIPT_DELETED = "transcript.deleted"
+    JOB_DELETED = "job.deleted"
+    AUTH_THROTTLED = "auth.throttled"
+    AUTH_THROTTLE_SUPPRESSED = "auth.throttle_suppressed"
+    AUDIT_LOG_READ = "audit_log.read"
+    AUDIT_LOG_EXPIRED = "audit_log.expired"
+    AUDIT_RETENTION_CHANGED = "audit_log.retention_changed"
+    RETENTION_RUN = "retention.run"
+    SCHEMA_MIGRATED = "schema.migrated"
+    ROLES_GRANTED = "roles.granted"
+
+
+# The keys ``details`` may carry, per action.
+DETAIL_KEYS: dict[Action, frozenset[str]] = {
+    Action.KEY_CREATED: frozenset({"prefix", "scopes", "operator", "expires_in_days", "requests_per_minute"}),
+    Action.KEY_REVOKED: frozenset({"prefix"}),
+    Action.KEY_LIMIT_CHANGED: frozenset({"prefix", "requests_per_minute"}),
+    Action.TENANT_CREATED: frozenset({"default_language"}),
+    Action.TENANT_SUSPENDED: frozenset(),
+    Action.TENANT_ACTIVATED: frozenset(),
+    Action.TENANT_SETTINGS_CHANGED: frozenset({"quotas", "retention"}),
+    Action.TENANT_PURGE_REQUESTED: frozenset(),
+    Action.TENANT_PURGED: frozenset({"receipt_id", "counts", "blobs"}),
+    Action.WEBHOOK_ENDPOINT_CREATED: frozenset({"events", "enabled"}),
+    Action.WEBHOOK_ENDPOINT_UPDATED: frozenset({"fields", "enabled"}),
+    Action.WEBHOOK_ENDPOINT_DELETED: frozenset(),
+    Action.WEBHOOK_ENDPOINT_SECRET_ROTATED: frozenset(),
+    Action.WEBHOOK_ENDPOINT_AUTO_DISABLED: frozenset({"failing_days"}),
+    Action.FILE_DELETED: frozenset({"receipt_id", "files"}),
+    Action.TRANSCRIPT_DELETED: frozenset({"receipt_id"}),
+    Action.JOB_DELETED: frozenset({"receipt_id", "files"}),
+    Action.AUTH_THROTTLED: frozenset({"wait_secs"}),
+    Action.AUTH_THROTTLE_SUPPRESSED: frozenset({"rows"}),
+    Action.AUDIT_LOG_READ: frozenset({"tenant_id", "action", "limit", "rows"}),
+    Action.AUDIT_LOG_EXPIRED: frozenset({"rows", "retention_days"}),
+    Action.AUDIT_RETENTION_CHANGED: frozenset({"retention_days"}),
+    Action.RETENTION_RUN: frozenset(
+        {
+            "files",
+            "transcripts",
+            "jobs",
+            "tombstones",
+            "receipts",
+            "idempotency_keys",
+            "webhook_deliveries",
+            "tenants_purged",
+            "blobs_removed",
+            "errors",
+        }
+    ),
+    Action.SCHEMA_MIGRATED: frozenset({"from_revision", "to_revision"}),
+    Action.ROLES_GRANTED: frozenset({"roles", "created", "passwords_set"}),
+}
+
+ACTOR_KINDS = ("key", "cli", "system")
+# A string value in ``details``: an id, a code, a name of a setting or scope; nothing a
+# client wrote (those never match: no spaces, at most 64 characters).
+_TOKEN = re.compile(r"^[A-Za-z0-9_.:@/+-]{1,64}$")
+_NAME = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+_MAX_LIST = 64
+_SCALARS = (bool, int, float)
+
+
+class InvalidAuditEntry(ValueError):
+    """An entry whose details break the allow-list (a bug, never input)."""
+
+
+def _scalar(value: Any) -> bool:
+    if value is None or isinstance(value, _SCALARS):
+        return True
+    return isinstance(value, str) and bool(_TOKEN.match(value))
+
+
+def _clean(value: Any) -> Any:
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if _scalar(value):
+        return value
+    if isinstance(value, (list, tuple)) and len(value) <= _MAX_LIST:
+        items = [str(v) if isinstance(v, uuid.UUID) else v for v in value]
+        if all(_scalar(v) for v in items):
+            return items
+    if isinstance(value, Mapping) and len(value) <= _MAX_LIST:
+        if all(isinstance(k, str) and _NAME.match(k) and _scalar(v) for k, v in value.items()):
+            return dict(value)
+    raise InvalidAuditEntry("an audit detail holds something other than ids, numbers and setting names")
+
+
+def _address(ip: str | None) -> str | None:
+    if not ip:
+        return None
+    try:
+        return str(ipaddress.ip_address(ip))
+    except ValueError:
+        return None  # not an address (a test client, a Unix socket): not recorded
+
+
+@dataclass(frozen=True)
+class AuditEntry:
+    action: Action
+    actor_kind: str
+    tenant_id: uuid.UUID | None = None
+    actor_key_id: uuid.UUID | None = None
+    target_kind: str | None = None
+    target_id: str | None = None
+    ip: str | None = None
+    request_id: str | None = None
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+    def checked_details(self) -> dict[str, Any]:
+        allowed = DETAIL_KEYS[Action(self.action)]
+        unknown = set(self.details) - allowed
+        if unknown:
+            raise InvalidAuditEntry(f"details of {self.action} may not carry {sorted(unknown)}")
+        return {k: _clean(v) for k, v in self.details.items()}
+
+    def values(self) -> dict[str, Any]:
+        if self.actor_kind not in ACTOR_KINDS:
+            raise InvalidAuditEntry(f"unknown actor kind {self.actor_kind!r}")
+        if self.target_id is not None and not _TOKEN.match(self.target_id):
+            raise InvalidAuditEntry("an audit target is an id")
+        return {
+            "tenant_id": self.tenant_id,
+            "actor_kind": self.actor_kind,
+            "actor_key_id": self.actor_key_id,
+            "action": str(self.action),
+            "target_kind": self.target_kind,
+            "target_id": self.target_id,
+            "ip": _address(self.ip),
+            "request_id": (self.request_id or None) and self.request_id[:128],
+            "details": self.checked_details(),
+        }
+
+
+@cross_tenant
+def record(conn: Connection, entry: AuditEntry) -> None:
+    """Write ``entry`` in the caller's transaction, and log it."""
+    values = entry.values()
+    # Inline: no RETURNING of the generated id (only the API's role may read the log).
+    conn.execute(insert(audit_log).inline().values(**values))
+    log.info(
+        "audit action=%s actor=%s key=%s tenant=%s target=%s:%s request_id=%s",
+        values["action"],
+        values["actor_kind"],
+        values["actor_key_id"] or "-",
+        values["tenant_id"] or "-",
+        values["target_kind"] or "-",
+        values["target_id"] or "-",
+        values["request_id"] or "-",
+    )
+
+
+@dataclass(frozen=True)
+class AuditRow:
+    id: int
+    at: datetime
+    db_role: str
+    tenant_id: uuid.UUID | None
+    actor_kind: str
+    actor_key_id: uuid.UUID | None
+    action: str
+    target_kind: str | None
+    target_id: str | None
+    ip: str | None
+    request_id: str | None
+    details: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class AuditFilter:
+    tenant_id: uuid.UUID | None = None
+    action: str | None = None
+    since: datetime | None = None
+    until: datetime | None = None
+    before_id: int | None = None
+
+
+@cross_tenant
+def page(conn: Connection, where: AuditFilter, limit: int) -> list[AuditRow]:
+    """Rows newest first (by id), at most ``limit``."""
+    t = audit_log
+    stmt = select(*t.c).order_by(t.c.id.desc()).limit(limit)
+    conditions = [
+        (where.tenant_id, lambda v: t.c.tenant_id == v),
+        (where.action, lambda v: t.c.action == v),
+        (where.since, lambda v: t.c.at >= v),
+        (where.until, lambda v: t.c.at < v),
+        (where.before_id, lambda v: t.c.id < v),
+    ]
+    for value, condition in conditions:
+        if value is not None:
+            stmt = stmt.where(condition(value))
+    return all_rows(conn, stmt, AuditRow)
+
+
+@cross_tenant
+def retention_days(conn: Connection) -> int | None:
+    """``audit_settings.retention_days`` (schema owner only); None when the row is missing."""
+    return conn.execute(select(audit_settings.c.retention_days).where(audit_settings.c.id == 1)).scalar_one_or_none()
+
+
+@cross_tenant
+def set_retention(conn: Connection, days: int) -> None:
+    """Keep audit rows ``days`` days (0: keep every row; else 30 to 36500). Schema owner
+    only. LookupError when the settings row is missing (a schema before 0007)."""
+    if days != 0 and not 30 <= days <= 36500:
+        raise ValueError("the audit log is kept 0 (for ever) or 30 to 36500 days")
+    done = conn.execute(update(audit_settings).where(audit_settings.c.id == 1).values(retention_days=days))
+    if done.rowcount != 1:
+        raise LookupError("the audit settings row is missing: run `specivo-speech migrate`")
+
+
+@cross_tenant
+def expire(conn: Connection, batch: int) -> int:
+    """Delete at most ``batch`` rows past the retention through ``audit_log_expire`` (the
+    housekeeper; PostgreSQL only, 0 elsewhere); how many went."""
+    if conn.dialect.name != "postgresql":
+        return 0
+    return int(conn.execute(select(func.audit_log_expire(batch))).scalar_one())

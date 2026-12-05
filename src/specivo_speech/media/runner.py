@@ -295,12 +295,40 @@ def sweep_orphans() -> int:
                     os.kill(pid, signal.SIGKILL)
         if not strays:
             return swept
-        for pid in strays:
-            with contextlib.suppress(ChildProcessError):
-                os.waitpid(pid, 0)
+        stuck = _reap_killed(strays, time.monotonic() + _REAP_DEADLINE_SECS)
         swept += len(strays)
+        if stuck:
+            # Killed but not dead yet (uninterruptible sleep, e.g. on a hung file system):
+            # never block the job's thread on them; a later sweep reaps them.
+            log.error("%d processes a media tool left behind did not die after SIGKILL; reaped later", len(stuck))
+            return swept
     log.error("Processes left behind by a media tool are still being started after %d rounds", _SWEEP_ROUNDS)
     return swept
+
+
+# How long one sweep waits for the processes it killed to die before it goes on.
+_REAP_DEADLINE_SECS = 5.0
+_REAP_POLL_SECS = 0.01
+
+
+def _reap_killed(pids: list[int], deadline: float) -> list[int]:
+    """Reap ``pids`` (already sent SIGKILL) without blocking: ``WNOHANG`` until each is
+    collected or ``deadline`` (``time.monotonic``) passes; the ones still not reaped."""
+    waiting = list(pids)
+    while waiting:
+        left = []
+        for pid in waiting:
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                continue  # reaped elsewhere, or not our child any more
+            if done == 0:
+                left.append(pid)
+        waiting = left
+        if not waiting or time.monotonic() >= deadline:
+            break
+        time.sleep(_REAP_POLL_SECS)
+    return waiting
 
 
 def _inside(workdir: Path, candidate: Path, *, must_exist: bool) -> Path:

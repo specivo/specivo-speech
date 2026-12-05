@@ -693,4 +693,56 @@ deletion_receipts = Table(
     info=TENANT,
 )
 
+# The audit log (added in 0.3.0): who changed what, append-only for every process. Not
+# a tenant table: ``tenant_id`` is the tenant acted on (null: deployment-wide), and the
+# rows outlive the tenant (a purge leaves them). No foreign keys, so nothing cascades
+# into it. Ids, counts and setting names only: never text, names, URLs or metadata.
+# ``id`` and ``at`` come from the database and ``db_role`` is the connected role
+# (``current_user``): the service roles may insert every other column only, so they
+# cannot backdate a row or claim another role's rows (``store.roles``). Rows are deleted
+# only by ``audit_log_expire()`` (``0007_audit_log``), after ``audit_settings``.
+AUDIT_ACTOR_KINDS = ("key", "cli", "system")
+
+audit_log = Table(
+    "audit_log",
+    metadata,
+    Column("id", BigInt, Identity(always=True), primary_key=True),
+    Column("at", UTCDateTime(), nullable=False, server_default=utcnow()),
+    Column("db_role", Text, nullable=False, server_default=text("CURRENT_USER")),
+    _uuid("tenant_id"),
+    Column("actor_kind", Text, nullable=False),
+    # The key that acted (``api_keys.id``; kind ``key``).
+    _uuid("actor_key_id"),
+    Column("action", Text, nullable=False),
+    Column("target_kind", Text, nullable=True),
+    Column("target_id", Text, nullable=True),
+    # The client address as the API saw it (after trusted proxy headers).
+    Column("ip", Text, nullable=True),
+    # The request id: the client's ``X-Request-ID`` when it sent a valid one.
+    Column("request_id", Text, nullable=True),
+    Column("details", JSONType, nullable=False, server_default=text("'{}'")),
+    CheckConstraint(_in("actor_kind", AUDIT_ACTOR_KINDS), name="actor_kind"),
+    # Actions grow: named in code (``store.repos.audit.Action``); here only their shape.
+    CheckConstraint("action ~ '^[a-z][a-z_]*\\.[a-z][a-z_]*$'", name="action_format"),
+    CheckConstraint(
+        "length(coalesce(target_kind, '')) <= 40 AND length(coalesce(target_id, '')) <= 100 "
+        "AND length(coalesce(ip, '')) <= 64 AND length(coalesce(request_id, '')) <= 128",
+        name="lengths",
+    ),
+    Index("ix_audit_log_at", "at"),
+    Index("ix_audit_log_tenant_id_id", "tenant_id", "id"),
+)
+
+# The audit log's own policy, one row, written only by the schema owner
+# (``specivo-speech audit retention``): rows older than ``retention_days`` (0: keep
+# them all, else at least 30) go. The service roles cannot read or change it.
+audit_settings = Table(
+    "audit_settings",
+    metadata,
+    Column("id", SmallInteger, primary_key=True, autoincrement=False),
+    Column("retention_days", Integer, nullable=False, server_default=text("365")),
+    CheckConstraint("id = 1", name="one_row"),
+    CheckConstraint("retention_days = 0 OR retention_days BETWEEN 30 AND 36500", name="retention_days"),
+)
+
 TENANT_TABLES = tuple(t for t in metadata.sorted_tables if t.info.get("tenant_scoped"))

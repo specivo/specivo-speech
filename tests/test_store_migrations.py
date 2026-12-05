@@ -22,7 +22,7 @@ from specivo_speech.store.tables import metadata
 from tests.conftest import database_settings, reset_schema
 
 # The newest revision.
-HEAD = "0006_job_trace"
+HEAD = "0007_audit_log"
 
 CATALOG = {
     "constraints": """

@@ -37,7 +37,7 @@ runs a job's stages), `cli/`. Tests in
 Rules:
 
 - **Settings:** every environment variable is read in `core/settings.py` (with its parts
-  `core/settings_base.py`, `core/settings_limits.py` and `core/settings_observability.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py` and `core/settings_security.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
@@ -215,11 +215,22 @@ Rules:
   writes its outbox event in the same transaction; the housekeeper's `Dispatcher` fans
   events out to `webhook_deliveries` and sends them with leases, like the job queue. The
   daemons make no outbound requests.
+- **Database roles and the audit log:** each process connects as its own role
+  (`store/roles.py`: `MATRIX`, every right of every role; `specivo-speech roles grant`;
+  `migrate` grants again after an upgrade). A new query that needs a right a role lacks fails
+  its test (`tests/role_guard.py`, installed on every test engine; it attributes a statement to
+  a process by the calling module, `process_of`): add the right to `MATRIX` only when the
+  process really needs it, and a new table gets its rows in `MATRIX`. Audited changes write
+  `store.repos.audit.record` in the change's transaction (the API through
+  `api/v1/services/audit_trail.py`); details are ids, counts and setting names from the
+  action's allow-list, never content. Inserts into `audit_log` stay `inline()` (no RETURNING:
+  the service roles may not read it). Rows go only through the owner's `audit_log_expire`.
 - **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
   (argument templates with slots, no shell, whitelists of protocols, containers and
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,
   memory, output and stderr, a scrubbed environment, the process group killed on
-  every way out). No other module starts a process (`tests/test_media_runner.py`
+  every way out; on Linux under Landlock and the launcher's seccomp filter: no socket, no new
+  process). No other module starts a process (`tests/test_media_runner.py`
   checks the source).
 - **Deleting files:** every deletion of a file's content goes through
   `store.repos.deletions.delete_files` (the file and what holds its audio, refused while a
@@ -270,6 +281,8 @@ make dev-up / dev-down        # dev stack (project specivo-speech-dev); PROFILES
 make dev-key [NAME=..]        # a new admin + operator key of tenant "dev" (created when missing); keys only via `specivo-speech keys`
 make complexity               # cognitive complexity of the whole package (complexipy)
 make complexity-diff          # structure check of this change against the base branch
+make supply-chain             # lock hashes, action pins, image digests, uv.lock current (part of lint)
+make sandbox-test [SECCOMP=unconfined]  # the media sandbox tests inside the api image (Docker)
 make trivy-fs                 # Trivy: lockfile, Dockerfile, secrets
 make trivy-image [TARGET=api] # build the image and scan it, as the release gate does (large)
 make sbom [TARGET=..] [IMAGE=..]  # CycloneDX SBOM of a local image

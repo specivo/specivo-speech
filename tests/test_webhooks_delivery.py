@@ -251,6 +251,15 @@ async def test_an_endpoint_failing_for_three_days_is_turned_off(client, receiver
     resp = await client.patch(f"/v1/webhook-endpoints/{endpoint['id']}", json={"enabled": True}, headers=auth_headers())
     assert resp.json()["enabled"] and resp.json()["failing_since"] is None and resp.json()["disabled_reason"] is None
     assert [o.ok for o in dispatch.deliver_due(config())] == [True]
+    from tests.test_audit_log import audit_rows
+
+    [disabled] = audit_rows("webhook_endpoint.auto_disabled")
+    assert (disabled.actor_kind, disabled.target_id, disabled.details) == (
+        "system",
+        endpoint["id"],
+        {"failing_days": 3.0},
+    )
+    assert [r.details["enabled"] for r in audit_rows("webhook_endpoint.updated")] == [True]
 
 
 async def test_a_success_clears_the_failure_run(client, receiver, test_settings):

@@ -312,7 +312,9 @@ from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import prepare_recognition
 
 sandbox.harden_process()
-runner.configure("required")
+# "off": with Landlock and seccomp the tool could not fork at all (the self-test checks
+# that); the sweep after the run is the layer under them and is tested on its own.
+runner.configure("off")
 work = Path(sys.argv[1])
 prepared = prepare_recognition(work / "input", work, MediaPolicy(threads=1))
 checked = prepared.path.read_bytes()
@@ -339,16 +341,13 @@ print(json.dumps({
 def test_a_process_a_tool_leaves_behind_is_killed_and_the_checked_copy_is_stored(
     tmp_path: Path, work: Path, how: str
 ) -> None:
-    _needs_landlock(4)
     real = shutil.which("ffmpeg")
     if real is None or shutil.which("ffprobe") is None:
         raise pytest.skip.Exception("no ffmpeg")
     tools = tmp_path / "tools"
     tools.mkdir()
     fake = tools / "ffmpeg"
-    # The escapee runs inside the runner's real sandbox, which executes only from the system
-    # directories: a Python outside them (uv, pyenv) would never start, leave nothing behind,
-    # and the sweep below would have nothing to kill. The system one, where there is one.
+    # The system Python, where there is one: the escapee then needs nothing from the venv.
     escapee_python = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else PYTHON
     fake.write_text(_FAKE_FFMPEG.format(python=escapee_python, how=how, ffmpeg=real))
     fake.chmod(0o755)
@@ -475,3 +474,109 @@ def test_a_child_reads_the_environment_of_an_ordinary_parent() -> None:
 def test_a_child_cannot_read_the_environment_of_a_hardened_parent() -> None:
     words = _read_parent_environ(harden=True).split()
     assert words[0] != "0" and words[-1] == "True"
+
+
+# -- seccomp ---------------------------------------------------------------------------------------
+
+
+def _needs_seccomp() -> None:
+    if launcher.seccomp_arch() is None:
+        raise pytest.skip.Exception("no seccomp filter for this machine")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM)",  # UDP (DNS too)
+        "import socket; socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)",
+        "import socket; socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",  # a Unix socket with a path
+        "import socket; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)",
+        "import socket; socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)",  # netlink
+        "import socket; socket.socketpair()",
+    ],
+)
+@pytest.mark.parametrize("sandbox", ["required", "best_effort"])
+def test_the_tool_opens_no_socket_of_any_kind(work: Path, code: str, sandbox: str) -> None:
+    _needs_landlock(4)
+    _needs_seccomp()
+    done = _python(work, code, sandbox=sandbox)
+    assert done.returncode != 0 and "PermissionError" in done.stderr, done.stderr
+
+
+def test_a_unix_socket_by_path_is_out_of_reach(work: Path, tmp_path: Path) -> None:
+    """A listening Unix socket on a path the tool could name: no connection."""
+    _needs_landlock(4)
+    _needs_seccomp()
+    path = str(tmp_path / "service.sock")
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(path)
+        server.listen(1)
+        done = _python(work, f"import socket; s = socket.socket(socket.AF_UNIX); s.connect({path!r})")
+    assert done.returncode != 0 and "PermissionError" in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import os; os.fork()",
+        "import os; os.posix_spawn('/bin/true', ['true'], {})",
+        "import subprocess; subprocess.run(['/bin/true'])",
+        "import os; os.kill(1, 0)",  # no signal to another process (even a probe)
+        "import os; os.setpriority(os.PRIO_PROCESS, os.getppid(), 19)",
+    ],
+)
+def test_the_tool_starts_no_process_and_touches_no_other(work: Path, code: str) -> None:
+    _needs_landlock(4)
+    _needs_seccomp()
+    done = _python(work, code)
+    assert done.returncode != 0 and ("PermissionError" in done.stderr or "OSError" in done.stderr), done.stderr
+
+
+def test_the_tool_may_start_threads_and_signal_itself(work: Path) -> None:
+    _needs_landlock(4)
+    _needs_seccomp()
+    code = """
+    import os, signal, threading
+    signal.signal(signal.SIGUSR1, lambda *a: print("signalled"))
+    t = threading.Thread(target=lambda: print("thread"))
+    t.start(); t.join()
+    os.kill(os.getpid(), signal.SIGUSR1)
+    """
+    done = _python(work, code)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["thread", "signalled"]
+
+
+def test_ffmpeg_decodes_with_threads_under_the_filter(work: Path) -> None:
+    """The real decoder with two threads, through the runner, with the sandbox required."""
+    _needs_landlock(4)
+    _needs_seccomp()
+    from specivo_speech.media import formats, runner
+
+    if shutil.which("ffmpeg") is None:
+        raise pytest.skip.Exception("no ffmpeg")
+    source = _tone_wav(work / "tone.wav", secs=2)
+    before = runner.sandbox_mode()
+    runner.configure("required")
+    try:
+        limits = runner.ToolLimits(wall_secs=30, cpu_secs=30, memory_bytes=1024**3, output_bytes=16 * 1024 * 1024)
+        call = runner.ToolCall(
+            runner.Tool.FFMPEG,
+            ["-threads", "2", "-i", runner.INPUT, "-vn", "-map", "0:a:0", "-ac", "1", "-f", "s16le", runner.PIPE_OUT],
+            formats.FILE_PROBE,
+            limits,
+        )
+        result = runner.run_media_tool(call, runner.ToolIO(work, input_path=source))
+    finally:
+        runner.configure(before)
+    assert len(result.stdout) == 2 * 16000 * 2
+
+
+def test_the_launcher_self_test_passes() -> None:
+    """What the start-up check and ``doctor`` run: the sandbox is set up and the filter refuses."""
+    _needs_landlock(4)
+    _needs_seccomp()
+    from specivo_speech.media import sandbox
+
+    result = sandbox.self_test()
+    assert result.ok, result.detail

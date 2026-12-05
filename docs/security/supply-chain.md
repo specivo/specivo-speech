@@ -14,6 +14,14 @@ let you check what a release contains.
   and no secret is a build argument.
 - **CI tools** that are downloaded (Trivy, oasdiff) are pinned to a version, and the oasdiff
   archive to a SHA-256.
+- **GitHub Actions** are pinned to full commit SHAs.
+- **Checked on every change** (added in 0.3.0): `make supply-chain`, part of `make lint` and the
+  CI lint job, runs `scripts/check_supply_chain.py` (every registry distribution in `uv.lock` has
+  a sha256, git sources are pinned to a full commit, every `uses:` of a workflow is a 40-hex SHA,
+  every base image and `*_IMAGE` argument of the `Dockerfile` is pinned by digest) and
+  `uv lock --check` (the lock matches `pyproject.toml`).
+- **The built image** is scanned weekly as well (Trivy, report-only, the `image` job of
+  `trivy.yml`), besides the release's blocking gate.
 
 ## The release workflow
 

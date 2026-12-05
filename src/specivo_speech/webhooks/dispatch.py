@@ -42,7 +42,7 @@ from specivo_speech.core.release import release_version
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import jobs, outbox, webhook_deliveries, webhook_endpoints
+from specivo_speech.store.repos import audit, jobs, outbox, webhook_deliveries, webhook_endpoints
 from specivo_speech.store.repos.outbox import PendingEvent
 from specivo_speech.store.repos.webhook_deliveries import Claimed, ClaimLimits, NewDelivery, Outcome
 from specivo_speech.webhooks import egress, events, signing
@@ -201,6 +201,16 @@ def record(claimed: Claimed, outcome: Outcome, config: DeliveryConfig) -> bool:
         health = webhook_endpoints.record_health(
             conn, tenant, claimed.endpoint_id, ok=outcome.ok, disable_after_secs=config.disable_after_secs
         )
+        if health.disabled:
+            entry = audit.AuditEntry(
+                audit.Action.WEBHOOK_ENDPOINT_AUTO_DISABLED,
+                "system",
+                tenant_id=claimed.tenant_id,
+                target_kind="webhook_endpoint",
+                target_id=str(claimed.endpoint_id),
+                details={"failing_days": round(config.disable_after_secs / 86400, 1)},
+            )
+            audit.record(conn, entry)
     number = claimed.attempts + 1
     if outcome.ok:
         log.info("Webhook delivery %s succeeded (attempt %d, status %s)", claimed.id, number, outcome.status_code)

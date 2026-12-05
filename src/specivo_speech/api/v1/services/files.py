@@ -20,7 +20,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import file_resource
 from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel
 from specivo_speech.api.v1.schemas.files import FileList, FileListQuery, FileName, FileResource, FileStatus
-from specivo_speech.api.v1.services import admission, forms, retention
+from specivo_speech.api.v1.services import admission, audit_trail, forms, retention
 from specivo_speech.api.v1.services.creates import (
     FILE,
     Answer,
@@ -38,6 +38,7 @@ from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import deletions, files
+from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.repos.idempotency import Created
 from specivo_speech.store.rows import FileRow
 
@@ -252,11 +253,21 @@ def _delete(
     if files.get(conn, tenant, file_id) is None:
         raise not_found("file")
     try:
-        return deletions.delete_files(conn, tenant, [file_id], deletions.Asked("api", key_id=key_id))
+        deletion = deletions.delete_files(conn, tenant, [file_id], deletions.Asked("api", key_id=key_id))
     except FileInUse:
         raise ApiError(
             409, ErrorCode.FILE_IN_USE, "A queued or running job reads this file; cancel it first."
         ) from None
+    if deletion.receipt_id is not None:
+        audit_trail.record(
+            conn,
+            Action.FILE_DELETED,
+            tenant,
+            ("file", file_id),
+            receipt_id=deletion.receipt_id,
+            files=len(deletion.file_ids),
+        )
+    return deletion
 
 
 async def remove_blobs(tenant: TenantContext, store: BlobStore, deletion: deletions.Deletion) -> None:

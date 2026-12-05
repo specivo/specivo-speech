@@ -35,12 +35,27 @@
 #   Only the operator may be able to change it or the models directory: owned by
 #   10005 or root, no group or other write (sudo chmod -R go-w DIR), else the
 #   services refuse to start and name the paths.
+# Database roles (0.3.0): POSTGRES_USER/POSTGRES_PASSWORD are the schema owner's, given
+# only to the one-off `migrate` service (run at every `up`: migrate, then `roles grant
+# --create`); each other service connects as its own role (speech_api, speech_worker,
+# speech_media, speech_housekeeper) with data rights only. Set SPEECH_DB_PASSWORD_API,
+# _WORKER, _MEDIA, _HOUSEKEEPER (and _REALTIME, unused here) in .env.
 x-db-env: &db-env
-  POSTGRES_USER: ${POSTGRES_USER:-transcribe}
-  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+  DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
   POSTGRES_DB: ${POSTGRES_DB:-transcribe}
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
+  MIGRATE_ON_START: "false"
+
+x-owner-env: &owner-env
+  <<: *db-env
+  POSTGRES_USER: ${POSTGRES_USER:-transcribe}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+  SPEECH_DB_PASSWORD_API: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
+  SPEECH_DB_PASSWORD_WORKER: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
+  SPEECH_DB_PASSWORD_MEDIA: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}
+  SPEECH_DB_PASSWORD_REALTIME: ${SPEECH_DB_PASSWORD_REALTIME:?set SPEECH_DB_PASSWORD_REALTIME}
+  SPEECH_DB_PASSWORD_HOUSEKEEPER: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:?set SPEECH_DB_PASSWORD_HOUSEKEEPER}
 
 services:
   postgres:
@@ -58,20 +73,39 @@ services:
       timeout: 5s
       retries: 10
 
+  migrate:
+    # One-off at every `up`: the schema, then the roles and their rights; also the
+    # operator's commands (`run --rm migrate specivo-speech keys ...`).
+    build:
+      context: ../..
+      target: api
+    command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
+    environment:
+      <<: *owner-env
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
   api:
     build:
       context: ../..
       target: api
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}api
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
       ROUTING_RULES: ${ROUTING_RULES:-}
     volumes:
       - blobs:/data/blobs
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
       - "${HTTP_PORT:-8000}:8000"
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
       interval: 30s
@@ -89,6 +123,8 @@ services:
     stop_grace_period: 50s
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
       DEVICE: ${DEVICE:-cuda}
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
@@ -101,7 +137,7 @@ services:
     # endpoint.
     networks: [daemon_db]
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
     deploy:
       resources:
         reservations:
@@ -138,6 +174,8 @@ services:
     stop_grace_period: 30s
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:?set SPEECH_DB_PASSWORD_HOUSEKEEPER}
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=10005,gid=10005
@@ -150,7 +188,7 @@ services:
     volumes:
       - blobs:/data/blobs   # BLOB_STORE=local: it deletes expired content
     depends_on:
-      api: {condition: service_healthy}   # schema migrated
+      migrate: {condition: service_completed_successfully}
 
   media:
     # The media pool: probes uploads and prepares the audio the daemon transcribes
@@ -169,6 +207,8 @@ services:
     stop_grace_period: 50s
     environment:
       <<: *db-env
+      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}media
+      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
@@ -194,7 +234,7 @@ services:
     # An internal network with PostgreSQL only: nothing else, no way out.
     networks: [media_db]
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
 
 volumes:
   postgres_data:
