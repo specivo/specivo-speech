@@ -115,8 +115,23 @@ def test_no_response_schema_is_closed(doc):
 
 def test_request_schemas_are_closed(doc):
     schemas = doc["components"]["schemas"]
-    for name in ("TranscriptionRequest", "TranscriptionOptions", "Diarization", "Retention", "ModelPins"):
+    for name in (
+        "TranscriptionRequest",
+        "TranscriptionOptions",
+        "Diarization",
+        "Retention",
+        "SourceOnlyRetention",
+        "ModelPins",
+    ):
         assert schemas[name]["additionalProperties"] is False, name
+
+
+def test_transcription_retention_keeps_its_0_1_0_component_name(doc):
+    """The schema of a request property keeps its name inside /v1 (oasdiff rates a new name as
+    breaking): `TranscriptionRequest.retention` stays `Retention`, which only gains fields."""
+    retention = doc["components"]["schemas"]["TranscriptionRequest"]["properties"]["retention"]
+    assert {"$ref": "#/components/schemas/Retention"} in retention["anyOf"]
+    assert "transcript_days" in doc["components"]["schemas"]["Retention"]["properties"]
 
 
 # The enum policy (see the document's description): closed enums in responses are only

@@ -11487,7 +11487,7 @@
           "retention": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Retention"
+                "$ref": "#/components/schemas/SourceOnlyRetention"
               },
               {
                 "type": "null"
@@ -11901,9 +11901,37 @@
             "$ref": "#/components/schemas/SourceRetention",
             "default": "keep",
             "description": "`keep` (default): this job does not delete the file; the file's own expiry applies. `delete_on_success`: delete the input file's content as soon as this job succeeded (its row stays as `deleted`)."
+          },
+          "transcript_days": {
+            "anyOf": [
+              {
+                "maximum": 36500,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Days the transcript is kept after it is stored; then it is deleted (410 `transcript_expired`). Default: the tenant's period (the deployment's `RETENTION_TRANSCRIPT_DAYS` unless the tenant has its own). At most the deployment's cap (`RETENTION_TRANSCRIPT_MAX_DAYS`; above it: 422 `invalid_params`, `out_of_range`). Added in 0.2.0.",
+            "title": "Transcript Days"
           }
         },
         "title": "Retention",
+        "type": "object"
+      },
+      "SourceOnlyRetention": {
+        "additionalProperties": false,
+        "description": "The `retention` of a request that makes files (conversions): the source only.",
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/SourceRetention",
+            "default": "keep",
+            "description": "`keep` (default): this job does not delete the file; the file's own expiry applies. `delete_on_success`: delete the input file's content as soon as this job succeeded (its row stays as `deleted`)."
+          }
+        },
+        "title": "SourceOnlyRetention",
         "type": "object"
       },
       "Tier": {
@@ -12058,7 +12086,7 @@
           "retention": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/TranscriptionRetention"
+                "$ref": "#/components/schemas/Retention"
               },
               {
                 "type": "null"
@@ -12194,7 +12222,7 @@
           "retention": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/TranscriptionRetention"
+                "$ref": "#/components/schemas/Retention"
               },
               {
                 "type": "null"
@@ -12242,33 +12270,6 @@
           "file_id"
         ],
         "title": "TranscriptionRequest",
-        "type": "object"
-      },
-      "TranscriptionRetention": {
-        "additionalProperties": false,
-        "properties": {
-          "source": {
-            "$ref": "#/components/schemas/SourceRetention",
-            "default": "keep",
-            "description": "`keep` (default): this job does not delete the file; the file's own expiry applies. `delete_on_success`: delete the input file's content as soon as this job succeeded (its row stays as `deleted`)."
-          },
-          "transcript_days": {
-            "anyOf": [
-              {
-                "maximum": 36500,
-                "minimum": 1,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Days the transcript is kept after it is stored; then it is deleted (410 `transcript_expired`). Default: the tenant's period (the deployment's `RETENTION_TRANSCRIPT_DAYS` unless the tenant has its own). At most the deployment's cap (`RETENTION_TRANSCRIPT_MAX_DAYS`; above it: 422 `invalid_params`, `out_of_range`). Added in 0.2.0.",
-            "title": "Transcript Days"
-          }
-        },
-        "title": "TranscriptionRetention",
         "type": "object"
       }
     },
