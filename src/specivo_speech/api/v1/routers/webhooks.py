@@ -110,7 +110,7 @@ async def delete_endpoint(principal: WebhookAdmin, endpoint_id: uuid.UUID) -> Re
     "/{endpoint_id}/rotate-secret",
     response_model=WebhookEndpointWithSecret,
     summary="Rotate the signing secret",
-    **route(scope=WEBHOOKS, errors={404: (), 422: (), **_UNAVAILABLE}),
+    **route(scope=WEBHOOKS, errors={400: (), 404: (), 422: (), **_UNAVAILABLE}),
 )
 async def rotate_secret(
     principal: WebhookAdmin,
