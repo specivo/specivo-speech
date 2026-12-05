@@ -111,7 +111,10 @@ Keep the container's stop grace period above `WORKER_SHUTDOWN_GRACE_SECS` plus
 ## Media
 
 Read by daemons with the `media` pool. `MEDIA_SANDBOX` is also read by the realtime worker. See
-[The media sandbox](../security/media-sandbox.md).
+[The media sandbox](../security/media-sandbox.md). The same limits apply to the prepare stage of
+a transcription and to [conversion jobs](../integrators/conversions.md) (added in 0.2.0): each
+output of a conversion, and its decode check, gets the time and CPU limits of a conversion; its
+size is capped at the preset's largest size for `MEDIA_MAX_DURATION_SECS`.
 
 | Setting | Default | Meaning |
 |---|---|---|

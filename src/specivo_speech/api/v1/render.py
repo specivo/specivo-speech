@@ -83,7 +83,10 @@ def job_resource(row: JobRow) -> JobResource:
 def _result(row: JobRow) -> JobResult | None:
     if row.status != "succeeded" or not row.result:
         return None
-    return JobResult(transcript_id=row.result.get("transcript_id"))
+    result = row.result
+    if row.type != "conversion":
+        return JobResult(transcript_id=result.get("transcript_id"))
+    return JobResult.model_validate({k: result.get(k) for k in ("output_file_ids", "outputs", "time_map")})
 
 
 def _error(error: dict[str, Any] | None) -> JobError:

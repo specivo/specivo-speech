@@ -221,6 +221,56 @@ def test_ffprobe_works_under_the_sandbox(work: Path) -> None:
     assert json.loads(result.stdout)["streams"][0]["sample_rate"] == "16000"
 
 
+def test_a_readwrite_grant_reads_its_output_back_and_nothing_more(work: Path) -> None:
+    """``readwrite`` (the M4A muxer's ``+faststart``): the output may be read back; the
+    input stays read only and nothing is created, removed or listed."""
+    _needs_landlock()
+    grants = [[str(work / "input"), "read"], [str(work / "output"), "readwrite"]]
+    done = _python(work, "open('output', 'w').write('ok'); print(open('output').read())", grants=grants)
+    assert done.returncode == 0 and done.stdout.strip() == "ok", done.stderr
+    for code in ("open('input', 'w').write('x')", "open('new', 'w').write('x')", "import os; os.listdir('.')"):
+        done = _python(work, code, grants=grants)
+        assert done.returncode != 0 and "PermissionError" in done.stderr, code
+    assert sorted(p.name for p in work.iterdir()) == ["input", "output"]
+
+
+def test_launcher_refuses_an_unknown_grant(work: Path) -> None:
+    _needs_landlock()
+    done = _python(work, "pass", grants=[[str(work / "output"), "execute"]])
+    assert done.returncode == launcher.SETUP_FAILED and "unknown grant" in done.stderr
+
+
+def _tone_wav(target: Path, secs: int = 1) -> Path:
+    rate, frames = 16000, 16000 * secs
+    header = b"RIFF" + (36 + frames * 2).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little")
+    header += (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + rate.to_bytes(4, "little")
+    header += (rate * 2).to_bytes(4, "little") + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+    samples = b"".join(((i * 37) % 2000 - 1000).to_bytes(2, "little", signed=True) for i in range(frames))
+    target.write_bytes(header + b"data" + (frames * 2).to_bytes(4, "little") + samples)
+    return target
+
+
+@pytest.mark.parametrize("preset", ["playback", "playback-aac", "archive"])
+def test_every_preset_converts_and_is_checked_under_the_sandbox(work: Path, preset: str) -> None:
+    """The conversion, the output probe and the decode check, with Landlock required."""
+    _needs_landlock()
+    from specivo_speech.core import conversions
+    from specivo_speech.media import convert, runner
+    from specivo_speech.media.policy import MediaPolicy
+
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        raise pytest.skip.Exception("no ffmpeg")
+    source = _tone_wav(work / "tone.wav")
+    before = runner.sandbox_mode()
+    runner.configure("required")
+    try:
+        done = convert.convert(source, work, conversions.parse({"preset": preset}), MediaPolicy(threads=1))
+    finally:
+        runner.configure(before)
+    (out,) = done.outputs
+    assert out.info.audio[0].codec == out.format.codec and abs((out.info.duration_ms or 0) - 1000) < 200
+
+
 # -- what a tool leaves behind ---------------------------------------------------------------------
 
 # A fake ffmpeg: it starts a process that leaves the tool's session (``setsid``, so

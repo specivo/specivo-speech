@@ -134,17 +134,44 @@ async def retry(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
 # -- delete ------------------------------------------------------------------------
 
 
+def _output_ids(job: JobRow) -> list[uuid.UUID]:
+    """The files a job wrote (a conversion's ``result.output_file_ids``)."""
+    found = (job.result or {}).get("output_file_ids") or []
+    return [uuid.UUID(str(file_id)) for file_id in found]
+
+
+def _delete_outputs(conn: Connection, tenant: TenantContext, job: JobRow) -> list[str]:
+    """Mark the job's outputs deleted (and their recognition copies); the blob keys to
+    remove. 409 ``file_in_use`` while a queued or running job reads one of them."""
+    keys: list[str] = []
+    for file_id in _output_ids(job):
+        output = files.get(conn, tenant, file_id, lock="update")
+        if output is None or output.status == "deleted" or output.derived_from_id != job.input_file_id:
+            continue
+        files.derived_copies(conn, tenant, file_id, lock="update")  # a job being created from a copy
+        if jobs.reads_file(conn, tenant, file_id):
+            message = "A queued or running job reads an output of this job; cancel it first."
+            raise ApiError(409, ErrorCode.FILE_IN_USE, message)
+        files.mark_deleted(conn, tenant, file_id)
+        keys += [key for key in (output.blob_key, *files.delete_copies(conn, tenant, file_id)) if key]
+    return keys
+
+
 def _delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> set[str]:
     job = _found(jobs.get(conn, tenant, job_id, lock="update"))
     transcript_id = (job.result or {}).get("transcript_id")
     keys = transcripts.blob_keys(conn, tenant, [uuid.UUID(transcript_id)]) if transcript_id else set()
+    if job.status in _OPEN:
+        raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
+    keys |= set(_delete_outputs(conn, tenant, job))
     if not jobs.delete(conn, tenant, job_id):  # conditional on status: never an open job
         raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
     return keys
 
 
 async def delete(tenant: TenantContext, job_id: uuid.UUID, store: BlobStore) -> None:
-    """The job, its events and its transcript go; the input file stays (a resource of its own)."""
+    """The job, its events, its transcript and its output files go; the input file stays
+    (a resource of its own)."""
     async with abegin(tenant) as conn:
         keys = await conn.run_sync(_delete, tenant, job_id)
     blobs = store.for_tenant(tenant)
@@ -152,7 +179,7 @@ async def delete(tenant: TenantContext, job_id: uuid.UUID, store: BlobStore) -> 
         try:
             await blob_io(blobs.delete, key)
         except Exception as exc:
-            log.warning("Could not remove a transcript of job %s: %s", job_id, str(exc).strip()[:200])
+            log.warning("Could not remove a transcript or output of job %s: %s", job_id, str(exc).strip()[:200])
 
 
 # -- history -----------------------------------------------------------------------

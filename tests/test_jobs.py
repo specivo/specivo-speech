@@ -77,7 +77,8 @@ class TestCreateFromAFile:
                 "word_timings": "preferred",
                 "diarization": {"mode": "preferred"},
                 "retention": {"source": "keep"},
-            }
+            },
+            "conversion": None,  # the member of another job type (added in 0.2.0)
         }
 
     async def test_the_tenants_default_language_applies(self, client: AsyncClient) -> None:
@@ -503,7 +504,8 @@ class TestTranscript:
         job = await create_job(client)
         transcript_id = _succeed(test_settings)
         done = await _get(client, job["id"])
-        assert (done["status"], done["result"]) == ("succeeded", {"transcript_id": str(transcript_id)})
+        assert (done["status"], done["result"]["transcript_id"]) == ("succeeded", str(transcript_id))
+        assert done["result"]["output_file_ids"] is None  # a conversion's (added in 0.2.0)
         by_job = await client.get(f"/v1/jobs/{job['id']}/transcript", headers=auth_headers())
         by_id = await client.get(f"/v1/transcripts/{transcript_id}", headers=auth_headers())
         assert by_job.status_code == by_id.status_code == 200

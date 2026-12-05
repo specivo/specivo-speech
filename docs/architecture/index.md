@@ -11,7 +11,7 @@ routing and the deployment profiles.
 | Command | Process | Talks to | Carries |
 |---|---|---|---|
 | `specivo-speech api` | The HTTP API (`/v1`) | PostgreSQL, blob store | Runs no model, ffmpeg or ffprobe |
-| `specivo-speech daemon` | Batch worker: claims jobs of its pools (`WORKER_POOLS`) | PostgreSQL, blob store, models directory (read only) | ffmpeg for the `media` pool, the engines for the `inference` pool |
+| `specivo-speech daemon` | Batch worker: claims jobs of its pools (`WORKER_POOLS`) | PostgreSQL, blob store, models directory (read only) | ffmpeg for the `media` pool (a transcription's prepare stage, conversion jobs), the engines for the `inference` pool |
 | `specivo-speech realtime` | Synchronous recognition of short audio (`POST /v1/recognize`) with several pinned models | PostgreSQL (key lookup and usage records), models directory (read only) | One engine, ffmpeg for decoding through pipes |
 | `specivo-speech migrate` | Applies the database schema (Alembic) | PostgreSQL | |
 | `specivo-speech tenants`, `keys` | Operator commands for tenants and API keys | PostgreSQL | |
@@ -71,7 +71,7 @@ row in PostgreSQL:
 |---|---|
 | `jobs` | The queue: status, pool, plan, stage records, lease, attempts, hand-backs, lease losses, cancel flag, result or error |
 | `job_events` | A job's history (`created`, `claimed`, `prepared`, `handed_over`, `stage_finished`, `handed_back`, `lease_lost`, ...), shown by `GET /v1/jobs/{id}/events` |
-| `files` | Uploads and the prepared recognition copies derived from them, with the probe result |
+| `files` | Uploads, the prepared recognition copies derived from them and the outputs of conversion jobs (added in 0.2.0), with the probe result |
 | `transcripts` | One row per transcript; the document itself is a zstd-compressed blob |
 | `workers` | Live workers, their pools, state and models |
 | `idempotency_keys` | Responses of creates, replayed for 24 hours |
@@ -107,13 +107,13 @@ row in PostgreSQL:
 | `store/` | Tables, engines, repositories, the tenant guard, Alembic migrations |
 | `blob/` | The blob store: key layout, local directory, S3, orphan sweep, scratch copies |
 | `queue/` | Claims, leases, heartbeats, hand-back, lease recovery, failures and backoff, wake-ups |
-| `media/` | The one path that starts ffmpeg and ffprobe, its policy and sandbox |
+| `media/` | The one path that starts ffmpeg and ffprobe, its policy and sandbox; probe, prepare, conversions with their output checks and time maps (added in 0.2.0) |
 | `stages/` | Stage protocols, their types and errors, the checkpoint codec |
 | `pipeline/` | The stage runner, the planner, the chunk planner, assembly into one timeline |
 | `engines/` | One adapter per module: voice activity, Whisper and GigaAM recognition, alignment, diarization |
 | `registry/` | The model catalogue, what is installed, `models install` and `verify` |
 | `transcript/` | Transcript format version 1, its storage and the VTT, SRT and text exports |
-| `workers/` | The batch daemon and the job steps |
+| `workers/` | The batch daemon and the job steps: prepare and conversion jobs in the media pool, transcription in the inference pool |
 | `realtime/` | The realtime recognize worker |
 | `cli/` | The `specivo-speech` command |
 

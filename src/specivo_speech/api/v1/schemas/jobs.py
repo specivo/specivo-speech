@@ -1,4 +1,4 @@
-"""Jobs: one resource for every kind of work (transcriptions now; conversions and edits later)."""
+"""Jobs: one resource for every kind of work (transcriptions, conversions; edits later)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from specivo_speech.api.v1.schemas.common import (
     ResponseModel,
     open_string,
 )
+from specivo_speech.api.v1.schemas.conversions import ConversionSettings
 from specivo_speech.api.v1.schemas.transcriptions import (
     RETENTION_SOURCE_TEXT,
     DiarizationMode,
@@ -51,6 +52,9 @@ JOB_ERROR_CODES = (
     "media_limit_exceeded",
     "media_check_failed",
     "media_failed",
+    "stream_not_found",
+    "clip_out_of_range",
+    "too_many_channels",
     "handover_limit",
     "invalid_request",
     "model_not_installed",
@@ -81,10 +85,11 @@ EVENT_KINDS = (
     "stage_retry",
     "stage_finished",
     "stage_restored",
+    "converting",
 )
 # Values of a job's `stage`: the media pool's `preparing`, then the adapter stages.
 PIPELINE_STAGES = ("vad", "language_id", "recognition", "alignment", "diarization", "punctuation")
-STAGES = ("preparing", *PIPELINE_STAGES)
+STAGES = ("preparing", "converting", *PIPELINE_STAGES)
 STAGE_STATUSES = ("pending", "running", "ok", "skipped", "failed")
 STAGE_REASONS = ("in_recognition", "not_requested", "not_needed", "unavailable", "failed")
 WARNING_CODES = (
@@ -142,13 +147,64 @@ class TranscriptionSettings(ResponseModel):
 
 class JobRequest(ResponseModel):
     """The job's request, one member per job type (the member of the job's `type` is set).
-    Conversions and edits add `conversion` and `edit` beside it."""
+    Edits add `edit` beside them."""
 
     transcription: TranscriptionSettings | None = None
+    conversion: ConversionSettings | None = Field(default=None, description="Conversions. Added in 0.2.0.")
+
+
+class JobOutput(ResponseModel):
+    """One output file of a conversion and what it holds. Added in 0.2.0."""
+
+    file_id: uuid.UUID
+    channel: int | None = Field(
+        default=None, description="With `channels: split`: the source channel it holds, from 0; else null."
+    )
+    container: str = Field(description="`webm`, `ogg`, `m4a` or `flac`.")
+    codec: str = Field(description="As a probe names it: `opus`, `aac`, `flac`.")
+    sample_rate: int
+    channels: int
+    bitrate_kbps: int | None = Field(default=None, description="The target bit rate of a lossy codec.")
+    duration_ms: int | None = Field(description="Decoded from the output itself when it was checked.")
+
+
+class TimeMapSpan(ResponseModel):
+    kind: str = open_string(("keep", "cut"), "`keep`: the span is in the output; `cut`: it is not.")
+    src_start_ms: int
+    src_end_ms: int
+    out_start_ms: int
+    out_end_ms: int
+
+
+class TimeMap(ResponseModel):
+    """Where a moment of the source is in the output (`format: speech-time-map`, version 1).
+    Spans follow the source in order without gaps: a time `t` in a `keep` span maps to
+    `out_start_ms + (t - src_start_ms)`, in a `cut` span to `out_start_ms`. Added in 0.2.0."""
+
+    format: str = Field(description="`speech-time-map`.")
+    version: int
+    job_id: uuid.UUID
+    source_file_id: uuid.UUID | None
+    source_duration_ms: int | None = Field(description="Null when the source's duration is not known.")
+    output_duration_ms: int
+    identity: bool = Field(description="True when no time moved: the output holds the whole source.")
+    spans: list[TimeMapSpan]
 
 
 class JobResult(ResponseModel):
     transcript_id: uuid.UUID | None = Field(default=None, description="Transcriptions: the transcript.")
+    output_file_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        description="Conversions: the output files (`role: converted`), one, or one per channel in channel order "
+        "with `channels: split`. Added in 0.2.0.",
+    )
+    outputs: list[JobOutput] | None = Field(
+        default=None,
+        description="Conversions: each output's format, in the order of `output_file_ids`. Added in 0.2.0.",
+    )
+    time_map: TimeMap | None = Field(
+        default=None, description="Conversions: the source's timeline on the outputs'. Added in 0.2.0."
+    )
 
 
 class JobError(ResponseModel):
@@ -201,12 +257,13 @@ class JobStage(ResponseModel):
 
 class JobResource(ResponseModel):
     id: uuid.UUID
-    type: str = open_string(JobType, "`transcription`; later `conversion`, `edit`.")
+    type: str = open_string(JobType, "`transcription`, `conversion` (added in 0.2.0); later `edit`.")
     status: JobStatus
     stage: str | None = open_string(
         STAGES,
-        "The stage running now: `preparing` in the media pool, then a pipeline stage. Null while the job is "
-        "queued, between two stages, and after it ended (see `stages` for what ran).",
+        "The stage running now: a transcription's `preparing` in the media pool, then a pipeline stage; a "
+        "conversion's `converting` (added in 0.2.0). Null while the job is queued, between two stages, and "
+        "after it ended (see `stages` for what ran).",
     )
     progress: float | None = Field(
         default=None, ge=0, le=1, description="Overall progress of the transcription stages, 0 to 1; null before."

@@ -447,8 +447,8 @@ def test_a_conversion_may_write_only_the_output_file_the_runner_created(
     created: list[bool] = []
     real_grants = runner._grants
 
-    def spy(args, paths):
-        grants = real_grants(args, paths)
+    def spy(args, paths, **kw):
+        grants = real_grants(args, paths, **kw)
         created.append(output.is_file() and output.stat().st_size == 0 and output.stat().st_mode & 0o777 == 0o600)
         return grants
 
@@ -457,6 +457,20 @@ def test_a_conversion_may_write_only_the_output_file_the_runner_created(
     config = _launch_config(monkeypatch, call, ToolIO(work, input_path=sample, output_path=output))
     assert created == [True]  # before the tool started
     assert config["grants"] == [[str(sample.resolve()), "read"], [str(output.resolve()), "write"]]
+    assert output.stat().st_size > 0
+
+
+def test_a_call_that_rereads_its_output_may_read_that_one_file_back(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The M4A muxer's ``+faststart`` reads its own output back: that file gets read and
+    write, nothing else changes."""
+    sample = media_samples.tone(work / "input")
+    output = work / "out.m4a"
+    args = ["-i", INPUT, "-c:a", "aac", "-movflags", "+faststart", "-f", "mp4", OUTPUT]
+    call = ToolCall(Tool.FFMPEG, args, formats.FILE_DECODE, LIMITS, rereads_output=True)
+    config = _launch_config(monkeypatch, call, ToolIO(work, input_path=sample, output_path=output))
+    assert config["grants"] == [[str(sample.resolve()), "read"], [str(output.resolve()), "readwrite"]]
     assert output.stat().st_size > 0
 
 

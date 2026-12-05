@@ -23,8 +23,9 @@ process (``tests/test_media_runner.py``). Rules:
   ``PR_SET_PDEATHSIG``, and Landlock (``MEDIA_SANDBOX``, ``media/sandbox.py``; ``required``
   on Linux until ``configure`` says otherwise). Rights per call: a probe reads its
   input file; a conversion reads its input and writes and truncates the output file
-  the runner created for it (no file is created, renamed or removed by the tool); a
-  pipe run touches no file. No TCP connection. Then it ``exec``s the tool.
+  the runner created for it (no file is created, renamed or removed by the tool; a
+  call that says ``rereads_output``, the M4A muxer moving its index to the front, may
+  read that one file back); a pipe run touches no file. No TCP connection. Then it ``exec``s the tool.
 - **Output:** the caller takes the output with ``take_output`` (a copy, opened without
   following links, into a directory no call was granted, after everything the tool
   started is gone) and checks and keeps that copy.
@@ -375,6 +376,9 @@ class ToolCall:
     args: Sequence[Arg]
     guard: InputGuard
     limits: ToolLimits
+    # The tool reads back the output it wrote (the MP4 muxer's ``+faststart`` moves the
+    # index to the front): the output file is granted read as well as write.
+    rereads_output: bool = False
 
 
 @dataclass(frozen=True)
@@ -404,14 +408,14 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
         raise UnsafeInvocation("standard input is given exactly when the template reads PIPE_IN")
     paths = _Paths(base, io.input_path, io.output_path)
     argv = [_executable(call.program), *_common_flags(call.program, call.args), *_fill(call.args, paths, call.guard)]
-    command = _Command(argv, base, _grants(call.args, paths))
+    command = _Command(argv, base, _grants(call.args, paths, rereads=call.rereads_output))
     return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
 
 
-def _grants(args: Sequence[Arg], paths: _Paths) -> list[list[str]]:
+def _grants(args: Sequence[Arg], paths: _Paths, *, rereads: bool = False) -> list[list[str]]:
     """What this one call may touch (Landlock): read its input file, write and truncate
     its output file, which is created here (empty, mode 0600) so the tool needs no right
-    to create one. A pipe run gets nothing."""
+    to create one; ``rereads``: read that output file too. A pipe run gets nothing."""
     grants: list[list[str]] = []
     if INPUT in args and paths.input_path is not None:
         grants.append([str(paths.input_path.resolve()), "read"])
@@ -419,7 +423,7 @@ def _grants(args: Sequence[Arg], paths: _Paths) -> list[list[str]]:
         output = paths.output_path.resolve()
         fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         os.close(fd)
-        grants.append([str(output), "write"])
+        grants.append([str(output), "readwrite" if rereads else "write"])
     return grants
 
 

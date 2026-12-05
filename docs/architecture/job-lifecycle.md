@@ -1,6 +1,6 @@
 # A job's life
 
-This page follows one transcription from the upload to the transcript: which process does what,
+This page follows one transcription from the upload to the transcript, and then a conversion: which process does what,
 and what each step writes. The client side of the same flow is in
 [Using the API](../integrators/index.md).
 
@@ -100,6 +100,36 @@ final status, then reads `GET /v1/jobs/{id}/transcript` (or `GET /v1/transcripts
 full JSON is streamed as stored; views (a time range, without words) and the VTT, SRT and text
 exports are rendered on request in a bounded thread pool and cached. See
 [Following a job](../integrators/polling.md).
+
+## A conversion job
+
+*Added in 0.2.0.* A conversion (`POST /v1/conversions`, see
+[Conversions](../integrators/conversions.md)) is a job of type `conversion` that stays in the
+`media` pool from start to end; no inference worker ever sees it.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API
+    participant DB as PostgreSQL
+    participant B as Blob store
+    participant M as Media worker
+
+    C->>A: POST /v1/conversions {file_id, preset, ...}
+    A->>A: check the options (and the file's probe, when it has one), or 422 now
+    A->>DB: insert the job (type conversion, pool media, request.conversion), NOTIFY speech_jobs_media
+    A-->>C: 202 job queued
+    M->>DB: claim, lease starts, stage converting
+    M->>B: copy the input into the job's scratch directory
+    M->>M: probe; ffmpeg per output in the sandbox; probe, decode and check each output
+    M->>B: store the outputs
+    M->>DB: job succeeded with result, output file rows (role converted), probe on the input, usage, outbox job.succeeded
+```
+
+The finishing transaction writes the job's result first, conditional on the claim, so a worker
+that lost the job writes nothing; the outputs' blobs are removed again when the transaction
+fails. A check that fails, or any refusal, fails the job with a fixed code and keeps no output.
+`DELETE /v1/jobs/{id}` deletes the outputs with the job; the input stays.
 
 ## When something goes wrong
 

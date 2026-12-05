@@ -15,7 +15,8 @@ In order:
 3. **Landlock** (Linux 5.13+, ``sandbox`` ``required`` or ``best_effort``): the tool may
    execute and read the system's program and library directories, read the dynamic
    linker's cache, and touch the files of this one call (``grants``): read its input,
-   write and truncate the output file the runner created for it. Nothing else on the
+   write and truncate the output file the runner created for it (``readwrite``: and
+   read it back, for the M4A muxer's ``+faststart``). Nothing else on the
    file system: it creates, renames and removes no file, not even in its job
    directory (no ``/proc`` of other processes, no blob store, no secrets). From ABI 4
    it may neither bind nor connect TCP sockets; from ABI 6 it cannot signal processes
@@ -66,8 +67,13 @@ _SCOPE_ABSTRACT_UNIX_SOCKET, _SCOPE_SIGNAL = 1 << 0, 1 << 1
 _SYSTEM_EXEC_DIRS = ("/usr", "/lib", "/lib64", "/lib32", "/bin")
 _SYSTEM_READ_FILES = ("/etc/ld.so.cache", "/etc/localtime", "/dev/null", "/dev/urandom")
 # The rights a call grants on its own files: read its input, write and truncate an
-# output the runner created (never create, rename or remove a file).
-_GRANTS = {"read": _READ_FILE | _READ_DIR, "write": _WRITE_FILE | _TRUNCATE}
+# output the runner created (never create, rename or remove a file); ``readwrite`` also
+# reads that output back (the MP4 muxer's ``+faststart`` pass over its own output).
+_GRANTS = {
+    "read": _READ_FILE | _READ_DIR,
+    "write": _WRITE_FILE | _TRUNCATE,
+    "readwrite": _READ_FILE | _WRITE_FILE | _TRUNCATE,
+}
 
 
 # The ABI versions that add TCP rules and scoping. ``required`` needs NETWORK_ABI.
@@ -155,7 +161,7 @@ def _add_rule(libc: ctypes.CDLL, ruleset: int, target: str, access: int) -> None
 
 def apply_landlock(libc: ctypes.CDLL, abi: int, exec_dirs: list[str], grants: list[list[str]]) -> None:
     """Restrict this process (and the tool it becomes) as the module docstring says.
-    ``grants``: ``[path, "read" | "write"]`` pairs, the files of this one call."""
+    ``grants``: ``[path, "read" | "write" | "readwrite"]`` pairs, the files of this one call."""
     if any(right not in _GRANTS for _, right in grants):
         raise SetupError("unknown grant")
     handled = _fs_rights(abi)

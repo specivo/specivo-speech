@@ -60,7 +60,7 @@ from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.transcript import build, storage, v1
 from specivo_speech.workers import inference
-from specivo_speech.workers.steps import LostClaim, hand_over, input_file, remove_quietly
+from specivo_speech.workers.steps import LostClaim, hand_over, input_file, release_source, remove_quietly
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.job")
@@ -185,33 +185,6 @@ def _finish(
     job_events.add(conn, tenant, job.id, "succeeded", {"transcript_id": str(transcript.id)})
 
 
-def _release_source(blobs: TenantBlobs, job: JobRow, file: FileRow) -> None:
-    """After success: drop the uploaded content, and its recognition audio, when the
-    request's retention says so, and no other queued or running job reads the file (the
-    last of them releases it, when its own retention says so).
-
-    The job has succeeded (committed) already: a failure here is logged, never reported
-    as the job's failure.
-    """
-    if Settings.of(job).source_retention != "delete_on_success":
-        return
-    tenant = blobs.tenant
-    try:
-        with begin(tenant) as conn:
-            # FOR UPDATE: waits for a job being created from the file, so the check sees it.
-            files.get(conn, tenant, file.id, lock="update")
-            files.derived_copies(conn, tenant, file.id, lock="update")  # and from one of its copies
-            if jobs.reads_file(conn, tenant, file.id):
-                log.info("Job %s succeeded; its source stays for the other jobs that read it", job.id)
-                return
-            files.mark_deleted(conn, tenant, file.id)
-            keys = [file.blob_key or "", *files.delete_copies(conn, tenant, file.id)]
-        for key in keys:
-            blobs.delete(key)
-    except Exception as exc:
-        log.warning("Job %s succeeded, but its source could not be released: %s", job.id, exc)
-
-
 def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, stop: StopSignal | None = None) -> None:
     """Run a claimed job to success. Raises on failure (the caller records it), and
     ``StopRequested`` when it stopped at a safe point."""
@@ -245,7 +218,7 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
             remove_quietly(blobs, transcript.blob_key)
         raise
     inference.drop_work(blobs, job.id)
-    _release_source(blobs, job, file)
+    release_source(blobs, job, file, Settings.of(job).source_retention)
     log.info(
         "Job %s succeeded in %.1fs (model=%s language=%s)",
         job.id,

@@ -1,8 +1,10 @@
 """Worker loop of the batch daemon: claim, process, record, one job at a time.
 
-What a claimed job runs depends on the pool it was claimed from: ``media`` runs the
-``prepare`` stage (``workers.media_job``: ffmpeg, no model), any other pool the
-recognition (``workers.transcribe_job``: the model, no ffmpeg). A stage that ends with
+What a claimed job runs depends on its type and the pool it was claimed from: a
+conversion (always in ``media``) runs ``workers.conversion_job`` (ffmpeg, no model); a
+transcription in ``media`` runs the ``prepare`` stage (``workers.media_job``: ffmpeg, no
+model), in any other pool the recognition (``workers.transcribe_job``: the model, no
+ffmpeg). A stage that ends with
 the job handed over to another pool (``HandedOver``) is neither a success nor a failure
 of the job here.
 
@@ -57,7 +59,7 @@ from specivo_speech.queue.wakeup import PollingWaiter, Waiter
 from specivo_speech.stages.errors import StageStopped
 from specivo_speech.store.engine import db_unreachable
 from specivo_speech.store.rows import JobRow
-from specivo_speech.workers import inference, media_job, transcribe_job
+from specivo_speech.workers import conversion_job, inference, media_job, transcribe_job
 from specivo_speech.workers.steps import HandedOver, LostClaim
 from specivo_speech.workers.supervisor import (
     Ending,
@@ -68,6 +70,8 @@ from specivo_speech.workers.supervisor import (
 )
 
 log = logging.getLogger("daemon.worker")
+
+CONVERSION = "conversion"
 
 _MAX_RECONNECT_DELAY = 30.0
 
@@ -164,7 +168,9 @@ class Worker:
             self._back_to_idle()
 
     def _process(self, job: JobRow, stop: StopSignal) -> None:
-        if job.pool == pools.MEDIA:
+        if job.type == CONVERSION:
+            conversion_job.process(job, self.worker_id, self.blobs, self.media_policy, stop)
+        elif job.pool == pools.MEDIA:
             media_job.process(job, self.worker_id, self.blobs, self.media_policy, stop)
         else:
             transcribe_job.process(job, self.manager, self.worker_id, self.blobs, stop)

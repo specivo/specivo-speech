@@ -88,11 +88,13 @@ async def retry_job(principal: Writer, job_id: uuid.UUID) -> JSONResponse:
     status_code=status.HTTP_204_NO_CONTENT,
     response_class=Response,
     summary="Delete a job",
-    **route(scope=BATCH, errors={404: (), 409: ("job_active",), 422: ()}),
+    **route(scope=BATCH, errors={404: (), 409: ("job_active", "file_in_use"), 422: ()}),
 )
 async def delete_job(principal: Writer, store: Blobs, job_id: uuid.UUID) -> Response:
-    """Delete the job, its events and its transcript. The input file is a resource of its own and
-    stays. A queued or running job: 409 `job_active` (cancel it first)."""
+    """Delete the job, its events, its transcript and its output files (a conversion's
+    `result.output_file_ids`: marked `deleted`, their content removed). The input file is a resource of
+    its own and stays. A queued or running job: 409 `job_active` (cancel it first). An output that a
+    queued or running job reads: 409 `file_in_use` (added in 0.2.0)."""
     await jobs.delete(principal.tenant, job_id, store)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

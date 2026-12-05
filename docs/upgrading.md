@@ -114,6 +114,25 @@ Webhooks (added in 0.2.0):
   its registration, so none of them is sent; the daemons mark them dispatched on their first
   passes and delete them after `WEBHOOK_DELIVERIES_KEEP_DAYS`.
 
+Conversions (added in 0.2.0):
+
+- **A new route, `POST /v1/conversions`**, queues conversion jobs (type `conversion`) in the
+  `media` pool. Every daemon whose `WORKER_POOLS` includes `media` runs them; nothing to
+  configure. Upgrade the media daemons together with the API: a 0.1.x media worker that claims
+  a conversion job takes it for a transcription's prepare stage and hands it on, and the job
+  then fails (`invalid_request`). Stop the 0.1.x workers before the 0.2.0 API takes conversions.
+- **ffmpeg needs the `libopus` and `aac` encoders** (the `playback` and `playback-aac`
+  presets). The Debian package in the images has both. With your own ffmpeg build, check
+  `ffmpeg -hide_banner -encoders | grep -E 'libopus|aac'`; without them those presets fail with
+  `unsupported_input`.
+- **The sandbox grants one more right**, only to the `playback-aac` conversion: the tool may
+  read back the M4A file it wrote (to move the index to the front). No other run changes
+  ([The media sandbox](security/media-sandbox.md)).
+- **Usage records** of kind `conversion` are written per succeeded job (no migration).
+- **`DELETE /v1/jobs/{id}`** now also deletes a conversion's output files, and answers `409
+  file_in_use` while another queued or running job reads one of them.
+- No schema change, no new setting.
+
 ## Upgrading to 0.1.0
 
 0.1.0 is the first release. There is nothing to upgrade from: install it fresh.

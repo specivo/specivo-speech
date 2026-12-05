@@ -1,4 +1,4 @@
-"""Files: media the service holds (an upload, later also fetched URLs and job outputs)."""
+"""Files: media the service holds (uploads and job outputs; later also fetched URLs)."""
 
 from __future__ import annotations
 
@@ -90,7 +90,8 @@ class FileResource(ResponseModel):
     role: str = open_string(
         FileRole,
         "`source` (an upload); `recognition`: the audio the recognisers get, made from a source by the media "
-        "worker (FLAC, 16 kHz, mono; deleted with its source); later `converted`, `edited`.",
+        "worker (FLAC, 16 kHz, mono; deleted with its source); `converted`: an output of a conversion job "
+        "(added in 0.2.0; deleted with its job, not with its source); later `edited`.",
     )
     derived_from: uuid.UUID | None = Field(default=None, description="The file this one was made from.")
     media: MediaInfo | None = Field(

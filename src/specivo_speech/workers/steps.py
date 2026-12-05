@@ -87,3 +87,30 @@ def job_scratch(base: Path | None, job_id: uuid.UUID) -> Generator[Path]:
         yield directory.resolve()
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+
+
+def release_source(blobs: TenantBlobs, job: JobRow, file: FileRow, retention: str) -> None:
+    """After success: drop the input's content, and its recognition audio, when the
+    request's retention is ``delete_on_success`` and no other queued or running job reads
+    the file (the last of them releases it, when its own retention says so).
+
+    The job has succeeded (committed) already: a failure here is logged, never reported
+    as the job's failure.
+    """
+    if retention != "delete_on_success":
+        return
+    tenant = blobs.tenant
+    try:
+        with begin(tenant) as conn:
+            # FOR UPDATE: waits for a job being created from the file, so the check sees it.
+            files.get(conn, tenant, file.id, lock="update")
+            files.derived_copies(conn, tenant, file.id, lock="update")  # and from one of its copies
+            if jobs.reads_file(conn, tenant, file.id):
+                log.info("Job %s succeeded; its source stays for the other jobs that read it", job.id)
+                return
+            files.mark_deleted(conn, tenant, file.id)
+            keys = [file.blob_key or "", *files.delete_copies(conn, tenant, file.id)]
+        for key in keys:
+            blobs.delete(key)
+    except Exception as exc:
+        log.warning("Job %s succeeded, but its source could not be released: %s", job.id, exc)
