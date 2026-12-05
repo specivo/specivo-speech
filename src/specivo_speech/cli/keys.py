@@ -138,6 +138,24 @@ def _connect() -> Any:
     return begin()
 
 
+def _audit(
+    conn: Any, action: str, tenant_id: Any = None, target: tuple[str, str] | None = None, **details: Any
+) -> None:
+    """An audit row for an operator's change, in the change's transaction."""
+    from specivo_speech.store.repos import audit
+
+    kind, target_id = target if target is not None else (None, None)
+    entry = audit.AuditEntry(
+        audit.Action(action),
+        "cli",
+        tenant_id=tenant_id,
+        target_kind=kind,
+        target_id=target_id,
+        details={k: v for k, v in details.items() if v is not None},
+    )
+    audit.record(conn, entry)
+
+
 def _fail(message: str) -> int:
     print(f"error: {message}", file=sys.stderr)
     return 1
@@ -149,10 +167,7 @@ def tenants_main(argv: list[str] | None = None) -> int:
 
     with _connect() as conn:
         if args.cmd == "create":
-            if tenants.get_by_name(conn, args.name) is not None:
-                return _fail(f"a tenant named {args.name!r} exists")
-            row = tenants.create(conn, name=args.name, default_language=args.default_language)
-            print(row.id)
+            return _create_tenant(conn, args)
         elif args.cmd == "list":
             for row in tenants.list_all(conn):
                 print(f"{row.name:24} {row.status:10} max_priority={quotas.max_priority(row.quotas)} {row.id}")
@@ -163,10 +178,31 @@ def tenants_main(argv: list[str] | None = None) -> int:
         elif args.cmd == "purge":
             return _purge(conn, args)
         else:
-            row = tenants.get_by_name(conn, args.name)
-            if row is None:
-                return _fail(f"no tenant named {args.name!r}")
-            tenants.set_status(conn, row.id, "active" if args.cmd == "activate" else "suspended")
+            return _set_status(conn, args)
+    return 0
+
+
+def _create_tenant(conn: Any, args: argparse.Namespace) -> int:
+    from specivo_speech.store.repos import tenants
+
+    if tenants.get_by_name(conn, args.name) is not None:
+        return _fail(f"a tenant named {args.name!r} exists")
+    row = tenants.create(conn, name=args.name, default_language=args.default_language)
+    _audit(conn, "tenant.created", row.id, ("tenant", str(row.id)), default_language=args.default_language)
+    print(row.id)
+    return 0
+
+
+def _set_status(conn: Any, args: argparse.Namespace) -> int:
+    from specivo_speech.store.repos import tenants
+
+    row = tenants.get_by_name(conn, args.name)
+    if row is None:
+        return _fail(f"no tenant named {args.name!r}")
+    status = "active" if args.cmd == "activate" else "suspended"
+    tenants.set_status(conn, row.id, status)
+    action = "tenant.activated" if status == "active" else "tenant.suspended"
+    _audit(conn, action, row.id, ("tenant", str(row.id)))
     return 0
 
 
@@ -188,6 +224,14 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
         tenants.set_quota(conn, row.id, name, value)
     for kind, value in retention.items():
         tenants.set_retention(conn, row.id, kind, value)
+    _audit(
+        conn,
+        "tenant.settings_changed",
+        row.id,
+        ("tenant", str(row.id)),
+        quotas=values or None,
+        retention=retention or None,
+    )
     return 0
 
 
@@ -275,6 +319,7 @@ def _purge(conn: Any, args: argparse.Namespace) -> int:
         return _fail(f"no tenant named {args.name!r}")
     if not tenants.mark_deleting(conn, row.id):
         return _fail(f"tenant {args.name!r} is being purged already")
+    _audit(conn, "tenant.purge_requested", row.id, ("tenant", str(row.id)))
     print(f"tenant {args.name} ({row.id}) marked for purge; the housekeeper deletes its data")
     return 0
 
@@ -294,6 +339,7 @@ def _create_key(conn: Any, args: argparse.Namespace) -> int:
     tenant = tenants.get_by_name(conn, args.tenant)
     if tenant is None and args.create_tenant:
         tenant = tenants.create(conn, name=args.tenant)
+        _audit(conn, "tenant.created", tenant.id, ("tenant", str(tenant.id)))
     if tenant is None:
         return _fail(f"no tenant named {args.tenant!r}; create it with `specivo-speech tenants create {args.tenant}`")
     context = TenantContext(tenant.id)
@@ -303,6 +349,17 @@ def _create_key(conn: Any, args: argparse.Namespace) -> int:
     row, key = keys.create(conn, context, name=args.name, scopes=scopes, expires_in_secs=expires_in)
     if rpm:
         keys.set_rate_limits(conn, row.prefix, {"requests_per_minute": rpm})
+    _audit(
+        conn,
+        "key.created",
+        tenant.id,
+        ("key", str(row.id)),
+        prefix=row.prefix,
+        scopes=scopes,
+        operator=args.operator,
+        expires_in_days=args.expires_in_days,
+        requests_per_minute=rpm or None,
+    )
     print(key)
     print(_STORE_HINT, file=sys.stderr)
     return 0
@@ -325,8 +382,24 @@ def _limit(conn: Any, args: argparse.Namespace) -> int:
     limits = None if raw in ("none", "0") else {"requests_per_minute": int(raw)}
     if not keys.set_rate_limits(conn, args.prefix, limits):
         return _fail(f"no active key with prefix {args.prefix!r}")
+    _audit(
+        conn,
+        "key.limit_changed",
+        _tenant_id_of(conn, args.prefix),
+        ("key_prefix", args.prefix),
+        prefix=args.prefix,
+        requests_per_minute=limits["requests_per_minute"] if limits else 0,
+    )
     print(f"key {args.prefix}: " + (f"{raw} requests per minute" if limits else "no rate limit"))
     return 0
+
+
+def _tenant_id_of(conn: Any, prefix: str) -> Any:
+    from specivo_speech.store.repos import keys, tenants
+
+    owner = keys.owner_of_prefix(conn, prefix)
+    row = tenants.get_by_name(conn, owner) if owner is not None else None
+    return row.id if row is not None else None
 
 
 def _revoke(conn: Any, args: argparse.Namespace) -> int:
@@ -337,7 +410,9 @@ def _revoke(conn: Any, args: argparse.Namespace) -> int:
         return _fail(f"no active key with prefix {args.prefix!r}")
     if args.tenant is not None and owner != args.tenant:
         return _fail(f"key {args.prefix!r} belongs to tenant {owner!r}, not {args.tenant!r}; nothing revoked")
+    tenant_id = _tenant_id_of(conn, args.prefix)
     keys.revoke_by_prefix(conn, args.prefix)
+    _audit(conn, "key.revoked", tenant_id, ("key_prefix", args.prefix), prefix=args.prefix)
     print(f"revoked {args.prefix} of tenant {owner}")
     return 0
 

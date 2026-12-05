@@ -5613,6 +5613,309 @@
         ]
       }
     },
+    "/v1/admin/audit-log": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Read the audit log",
+        "description": "Who changed what, newest first, over every tenant: key and tenant changes, webhook endpoint changes\nand automatic disabling, deletions through the API, purges, retention runs, throttled key lookups,\nmigrations and grants. Entries hold ids and counts, never content. The `operator` scope only. Every read\nadds an `audit_log.read` entry. Entries are kept for the deployment's audit retention (365 days unless\nthe operator changed it with `specivo-speech audit retention`). Added in 0.3.0.",
+        "operationId": "admin_audit_log_v1_admin_audit_log_get",
+        "security": [
+          {
+            "bearerAuth": [
+              "operator"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "description": "Page size, at most 200.",
+              "default": 50,
+              "title": "Limit"
+            },
+            "description": "Page size, at most 200."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 512,
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`next_cursor` of the previous page. Opaque; valid only with the same filters (else 400 `bad_request`).",
+              "title": "Cursor"
+            },
+            "description": "`next_cursor` of the previous page. Opaque; valid only with the same filters (else 400 `bad_request`)."
+          },
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 64,
+                  "pattern": "^[a-z][a-z_]*\\.[a-z][a-z_]*$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Action"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Entries recorded at or after this time.",
+              "title": "Since"
+            },
+            "description": "Entries recorded at or after this time."
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Entries recorded before this time.",
+              "title": "Until"
+            },
+            "description": "Entries recorded before this time."
+          },
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_AuditEntry_"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request (`bad_request`): unparsable JSON or multipart, a bad cursor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "x-required-scope": "operator"
+      }
+    },
     "/v1/webhook-endpoints": {
       "get": {
         "tags": [
@@ -8948,6 +9251,164 @@
         ],
         "title": "AudioStreamInfo"
       },
+      "AuditEntry": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id",
+            "description": "Increases with every entry; the order of the log."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "At",
+            "description": "When the action was recorded, on the database's clock."
+          },
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "description": "What happened, `<object>.<verb>`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "key.created",
+              "key.revoked",
+              "key.limit_changed",
+              "tenant.created",
+              "tenant.suspended",
+              "tenant.activated",
+              "tenant.settings_changed",
+              "tenant.purge_requested",
+              "tenant.purged",
+              "webhook_endpoint.created",
+              "webhook_endpoint.updated",
+              "webhook_endpoint.deleted",
+              "webhook_endpoint.secret_rotated",
+              "webhook_endpoint.auto_disabled",
+              "file.deleted",
+              "transcript.deleted",
+              "job.deleted",
+              "auth.throttled",
+              "auth.throttle_suppressed",
+              "audit_log.read",
+              "audit_log.expired",
+              "audit_log.retention_changed",
+              "retention.run",
+              "schema.migrated",
+              "roles.granted"
+            ]
+          },
+          "actor_kind": {
+            "type": "string",
+            "title": "Actor Kind",
+            "description": "`key`: an API request (`actor_key_id`, `ip`, `request_id`); `cli`: an operator's `specivo-speech` command; `system`: the service itself (the housekeeper, the key check's throttle). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "key",
+              "cli",
+              "system"
+            ]
+          },
+          "actor_key_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor Key Id",
+            "description": "The API key of the request, for `key`."
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id",
+            "description": "The tenant the action concerns; null for deployment-wide ones."
+          },
+          "target_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Kind",
+            "description": "What the action concerns: `key`, `tenant`, `file`, ..."
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id",
+            "description": "Its id (a key's public prefix for `key_prefix`)."
+          },
+          "ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ip",
+            "description": "The client address as the API saw it (after a trusted proxy's forwarding header)."
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id",
+            "description": "The request's id (`X-Request-Id`). A client may choose it: use it to find log lines, not as proof."
+          },
+          "db_role": {
+            "type": "string",
+            "title": "Db Role",
+            "description": "The database role that wrote the entry: which process did it."
+          },
+          "details": {
+            "type": "object",
+            "title": "Details",
+            "description": "Per action: ids, counts and setting names."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "at",
+          "action",
+          "actor_kind",
+          "actor_key_id",
+          "tenant_id",
+          "target_kind",
+          "target_id",
+          "ip",
+          "request_id",
+          "db_role",
+          "details"
+        ],
+        "title": "AuditEntry",
+        "description": "One audited action. Holds ids, counts and setting names, never content: no transcript text, file\nnames, URLs, client references, metadata, or tenant and key names."
+      },
       "BlobStoreHealth": {
         "properties": {
           "status": {
@@ -11418,6 +11879,35 @@
           "recognition"
         ],
         "title": "ModelSettings"
+      },
+      "Page_AuditEntry_": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "type": "array",
+            "title": "Data"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor",
+            "description": "Pass as `cursor` (with the same filters) for the next page; null only on the last page. A page may be short, even empty, while this is set."
+          }
+        },
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor"
+        ],
+        "title": "Page[AuditEntry]"
       },
       "Page_WebhookDelivery_": {
         "properties": {

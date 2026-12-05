@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from typing import Annotated
+
+from fastapi import APIRouter, Query
 from fastapi.responses import Response
 
 from specivo_speech.api.blobs import Blobs
 from specivo_speech.api.v1.routers._contract import OPERATOR, READ, route
-from specivo_speech.api.v1.schemas.admin import AdminStatus
+from specivo_speech.api.v1.schemas.admin import AdminStatus, AuditLogPage, AuditLogQuery
 from specivo_speech.api.v1.schemas.health import Liveness, Readiness
 from specivo_speech.api.v1.schemas.service import Capabilities, ModelList
-from specivo_speech.api.v1.services import capabilities, status
+from specivo_speech.api.v1.services import audit_log, capabilities, status
 from specivo_speech.api.v1.settings import ApiSettings
 from specivo_speech.core import metrics
 from specivo_speech.store.engine import abegin
@@ -109,3 +111,19 @@ async def admin_status(settings: ApiSettings, store: Blobs) -> AdminStatus:
     The `operator` scope only: a tenant's `admin` key gets 403. A blob store that does not answer
     is reported as `unavailable`; a database that does not answer is 503 `not_ready`."""
     return await status.admin_status(settings, store)
+
+
+@router.get(
+    "/admin/audit-log",
+    response_model=AuditLogPage,
+    summary="Read the audit log",
+    tags=["admin"],
+    **route(scope=OPERATOR, errors={400: (), 422: ()}, query=True),
+)
+async def admin_audit_log(query: Annotated[AuditLogQuery, Query()]) -> AuditLogPage:
+    """Who changed what, newest first, over every tenant: key and tenant changes, webhook endpoint changes
+    and automatic disabling, deletions through the API, purges, retention runs, throttled key lookups,
+    migrations and grants. Entries hold ids and counts, never content. The `operator` scope only. Every read
+    adds an `audit_log.read` entry. Entries are kept for the deployment's audit retention (365 days unless
+    the operator changed it with `specivo-speech audit retention`). Added in 0.3.0."""
+    return await audit_log.page(query)

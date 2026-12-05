@@ -1,0 +1,94 @@
+"""``specivo-speech audit``: the audit log (added in 0.3.0).
+
+    specivo-speech audit list [--tenant ID] [--action ACTION] [--since T] [--limit 50] [--json]
+    specivo-speech audit retention            # how long rows are kept
+    specivo-speech audit retention 730        # keep 730 days (0: for ever; else 30 to 36500)
+
+Run as the schema owner (the role that runs ``migrate``). Rows are newest first. A row
+holds ids, counts and setting names, never content. The housekeeper deletes rows past the
+retention (365 days by default), at most 30 days younger; nothing else deletes them.
+Reading through ``GET /v1/admin/audit-log`` (an ``operator`` key) is recorded as
+``audit_log.read``; reading here is not (the owner can read the table anyway).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import uuid
+from dataclasses import asdict
+from datetime import datetime
+from typing import Any
+
+
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="specivo-speech audit", description="The audit log (run as the schema owner). Settings: POSTGRES_*."
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list", help="rows, newest first")
+    p.add_argument("--tenant", type=uuid.UUID, help="a tenant's id")
+    p.add_argument("--action", help="e.g. key.created")
+    p.add_argument("--since", type=datetime.fromisoformat, help="ISO time, e.g. 2026-12-01T00:00:00+00:00")
+    p.add_argument("--until", type=datetime.fromisoformat, help="ISO time")
+    p.add_argument("--limit", type=int, default=50, help="at most this many rows (default 50, at most 1000)")
+    p.add_argument("--json", action="store_true", help="one JSON object per line")
+    p = sub.add_parser("retention", help="show or set how many days rows are kept")
+    p.add_argument("days", nargs="?", type=int, help="0 keeps every row; else 30 to 36500")
+    return ap
+
+
+def _line(row: Any) -> str:
+    target = f"{row.target_kind}:{row.target_id}" if row.target_kind else "-"
+    actor = f"key:{row.actor_key_id}" if row.actor_key_id else row.actor_kind
+    details = json.dumps(row.details, sort_keys=True, separators=(",", ":"))
+    return (
+        f"{row.id:>8} {row.at.isoformat(timespec='seconds')} {row.action:32} {actor:42} "
+        f"tenant={row.tenant_id or '-'} target={target} ip={row.ip or '-'} role={row.db_role} {details}"
+    )
+
+
+def _list(conn: Any, args: argparse.Namespace) -> int:
+    from specivo_speech.store.repos import audit
+
+    if not 1 <= args.limit <= 1000:
+        print("error: --limit is 1 to 1000", file=sys.stderr)
+        return 2
+    where = audit.AuditFilter(tenant_id=args.tenant, action=args.action, since=args.since, until=args.until)
+    for row in audit.page(conn, where, args.limit):
+        if args.json:
+            print(json.dumps(asdict(row), default=str, sort_keys=True))
+        else:
+            print(_line(row))
+    return 0
+
+
+def _retention(conn: Any, days: int | None) -> int:
+    from specivo_speech.store.repos import audit
+
+    if days is None:
+        current = audit.retention_days(conn)
+        print("audit rows kept for ever" if current == 0 else f"audit rows kept {current} days")
+        return 0
+    try:
+        audit.set_retention(conn, days)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    audit.record(conn, audit.AuditEntry(audit.Action.AUDIT_RETENTION_CHANGED, "cli", details={"retention_days": days}))
+    print("audit rows kept for ever" if days == 0 else f"audit rows kept {days} days")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    from specivo_speech.core.settings import load_database_settings
+
+    load_database_settings().require_database_password()
+    from specivo_speech.store.engine import begin
+
+    with begin() as conn:
+        if args.cmd == "list":
+            return _list(conn, args)
+        return _retention(conn, args.days)
