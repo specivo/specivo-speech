@@ -21,6 +21,9 @@ from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import get_settings
 from specivo_speech.store import engine
 
+# A readiness probe waits this long for the check on the event loop (then: not ready).
+READY_TIMEOUT_SECS = 3.0
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -40,10 +43,12 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(prepare_schema, settings.migrate_on_start)
 
     observed = observability.start("api", settings, _ready_from_thread(asyncio.get_running_loop()))
-    yield
-    observed.stop()
-    close_blob_io()
-    await engine.dispose_async()
+    try:
+        yield
+    finally:
+        observed.stop()
+        close_blob_io()
+        await engine.dispose_async()
 
 
 def _ready_from_thread(loop: asyncio.AbstractEventLoop) -> Callable[[], bool]:
@@ -52,7 +57,12 @@ def _ready_from_thread(loop: asyncio.AbstractEventLoop) -> Callable[[], bool]:
 
     def ready() -> bool:
         store = get_blob_store(_settings())
-        return asyncio.run_coroutine_threadsafe(status.READY.ready(store), loop).result(timeout=15)
+        future = asyncio.run_coroutine_threadsafe(status.READY.ready(store), loop)
+        try:
+            return future.result(timeout=READY_TIMEOUT_SECS)
+        except TimeoutError:
+            future.cancel()
+            return False
 
     return ready
 

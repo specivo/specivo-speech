@@ -218,8 +218,9 @@ class Worker:
             # A refused upload is the file's fault, not the service's: no traceback.
             log.info("Job %s refused its input: %s", job.id, error)
         else:
-            # The full text stays in this log; the job records a code and a fixed message.
-            log.error("Job %s failed: %s", job.id, error, exc_info=error)
+            # The stack without the exceptions' messages (they may quote content); the job
+            # records a code and a fixed message.
+            log.error("Job %s failed: %s\n%s", job.id, type(error).__name__, logs.stack_without_messages(error))
         self._record_or_keep(job, error)
         return Outcome.FAILED
 

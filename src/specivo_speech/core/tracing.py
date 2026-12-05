@@ -153,7 +153,7 @@ class Span:
 
         self.set("error.type", type(error).__name__)
         self.set("error.code", code)
-        self._span.set_status(Status(StatusCode.ERROR))
+        self._span.set_status(Status(StatusCode.ERROR, type(error).__name__))
 
 
 @contextmanager
@@ -169,7 +169,10 @@ def span(name: str, *, parent: str | None = None, server: bool = False, **attrib
 
     context = _state.propagator.extract({"traceparent": parent}) if valid_traceparent(parent) else None
     kind = SpanKind.SERVER if server else SpanKind.INTERNAL
-    with tracer.start_as_current_span(name, context=context, kind=kind, record_exception=False) as current:
+    # Neither the exception (an event) nor its message (the status description) is
+    # recorded: either could quote content. ``failed`` records the type.
+    start = tracer.start_as_current_span
+    with start(name, context=context, kind=kind, record_exception=False, set_status_on_exception=False) as current:
         handle = Span(current)
         for key, value in attributes.items():
             handle.set(key.replace("_", "."), value)

@@ -132,6 +132,7 @@ class ExpiredLease:
     id: uuid.UUID
     tenant_id: uuid.UUID
     pool: str = pools.MEDIA
+    type: str = "transcription"
 
 
 @dataclass(frozen=True)
@@ -596,7 +597,7 @@ def expired_leases(conn: Connection, limit: int = 100) -> list[ExpiredLease]:
     left alone.
     """
     stmt = (
-        select(jobs.c.id, jobs.c.tenant_id, jobs.c.pool)
+        select(jobs.c.id, jobs.c.tenant_id, jobs.c.pool, jobs.c.type)
         .where(jobs.c.status == _RUNNING, jobs.c.lease_expires_at < utcnow())
         .order_by(jobs.c.lease_expires_at)
         .limit(limit)

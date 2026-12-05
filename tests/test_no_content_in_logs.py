@@ -12,6 +12,7 @@ The test fails when the marker, or any slice of the audio's bytes, reaches one o
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import threading
@@ -37,7 +38,7 @@ from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import workers
 from specivo_speech.webhooks import dispatch
 from specivo_speech.workers.daemon import Worker
-from tests import helpers, media_samples
+from tests import helpers, media_samples, v1
 from tests.conftest import auth_headers, operator_headers
 from tests.fake_host import FakeHost
 from tests.test_realtime import FakeRecognizer, _client, _h, _make, create_key
@@ -155,7 +156,7 @@ def _marked_audio(directory: Path) -> bytes:
 def _audio_slices(audio: bytes) -> list[str]:
     """Pieces of the audio's samples as a log line could show them (hex, repr)."""
     middle = audio[len(audio) // 2 : len(audio) // 2 + 24]
-    return [middle.hex(), repr(middle)[2:-1], middle[:12].hex()]
+    return [middle.hex(), repr(middle)[2:-1], middle[:12].hex(), base64.b64encode(middle).decode()]
 
 
 def _leaks(texts: Sequence[str], needles: Sequence[str]) -> list[str]:
@@ -172,6 +173,8 @@ def _span_texts(exporter: InMemorySpanExporter) -> list[str]:
         out.append(span.name)
         out.append(json.dumps(dict(span.attributes or {}), default=str))
         out += [json.dumps({"name": e.name, **dict(e.attributes or {})}, default=str) for e in span.events]
+        out.append(span.status.description or "")
+        out.append(json.dumps(dict(span.resource.attributes), default=str))
     return out
 
 
@@ -236,7 +239,8 @@ async def test_no_content_reaches_logs_metrics_or_spans(
 
     needles = [MARK, *_audio_slices(audio)]
     texts = list(captured.texts())
-    assert len(captured.records) > 20, "the flow logged almost nothing: the capture is broken"
+    loggers = {record.name for record in captured.records}
+    assert {"daemon.worker", "daemon.media", "housekeeper.retention", "realtime"} <= loggers, loggers
     assert _leaks(texts, needles) == []
     span_texts = _span_texts(spans)
     assert any(name == "job" for name in span_texts) and any(name == "stage" for name in span_texts)
@@ -248,6 +252,47 @@ def test_the_service_never_logs_through_httpx() -> None:
     """What makes leaving the test client's ``httpx`` records out of the capture safe."""
     source = Path(__file__).parent.parent / "src" / "specivo_speech"
     assert not [p for p in source.rglob("*.py") if "httpx" in p.read_text(encoding="utf-8")]
+
+
+class _FailingHost(FakeHost):
+    """A model pool whose recogniser fails with the marker in its message."""
+
+    def __init__(self) -> None:
+        super().__init__(expect_bytes=None)
+
+        def recognize(audio, chunks, options, *, ctx):
+            raise RuntimeError(f"engine broke on {SPOKEN}")
+
+        self._adapters["recognizer"].recognize = recognize
+
+
+async def test_a_failure_whose_message_quotes_content_reaches_no_log_span_or_metric(
+    client: AsyncClient, north, test_settings, tmp_path: Path, captured: _Records, spans
+) -> None:
+    """An engine error that quotes the transcript: the stage runner reports its type,
+    spans keep the type and never the message (status description included), metrics
+    carry codes only."""
+    store = helpers.store_of(test_settings)
+    file = await v1.upload(client, content=_marked_audio(tmp_path), part_name=FILE_NAME)
+    resp = await client.post(
+        "/v1/transcriptions", json={"file_id": file["id"], "language": "en"}, headers=auth_headers()
+    )
+    assert resp.status_code == 202, resp.text
+    assert _worker(store, ("media",)).round(threading.Event())
+    assert _worker(store, ("inference",), _FailingHost()).round(threading.Event())
+    finished = spans.get_finished_spans()
+    assert any(s.attributes and "error.type" in s.attributes for s in finished)
+    assert any(record.levelno >= logging.WARNING for record in captured.records)
+    assert _leaks(list(captured.texts()), [MARK]) == []
+    assert _leaks(_span_texts(spans), [MARK]) == []
+    assert _leaks([metrics.render().decode()], [MARK]) == []
+
+
+def test_no_service_logger_hides_its_records() -> None:
+    """The capture above sees what reaches the root logger: no module of the service
+    turns propagation off (uvicorn's access log has its own filter, ``cli._NoQueryString``)."""
+    source = Path(__file__).parent.parent / "src" / "specivo_speech"
+    assert not [p for p in source.rglob("*.py") if "propagate" in p.read_text(encoding="utf-8")]
 
 
 def test_the_capture_catches_a_leak(captured: _Records) -> None:

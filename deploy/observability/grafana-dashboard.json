@@ -182,7 +182,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (pool) (speech_jobs_queued)",
+          "expr": "max by (pool) (speech_jobs_queued)",
           "legendFormat": "queued {{pool}}"
         },
         {
@@ -191,7 +191,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (pool) (speech_jobs_running)",
+          "expr": "max by (pool) (speech_jobs_running)",
           "legendFormat": "running {{pool}}"
         }
       ]
@@ -237,7 +237,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (pool) (speech_queued_audio_seconds)",
+          "expr": "max by (pool) (speech_queued_audio_seconds)",
           "legendFormat": "{{pool}}"
         }
       ]
@@ -329,7 +329,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (pool, kind) (speech_workers_alive)",
+          "expr": "max by (pool, kind) (speech_workers_alive)",
           "legendFormat": "{{pool}} ({{kind}})"
         }
       ]

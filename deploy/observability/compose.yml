@@ -2,7 +2,7 @@
 # configuration and alert rules, and Grafana with the example dashboard.
 #
 # Run it next to a deployment on the same Docker network (the speech services set
-# METRICS_PORT=9400 and METRICS_HOST=0.0.0.0):
+# METRICS_PORT=9400 and METRICS_HOST=0.0.0.0, and never publish that port):
 #
 #   docker compose -f deploy/observability/compose.yml -p speech-observability up -d
 #

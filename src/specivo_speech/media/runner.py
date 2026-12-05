@@ -424,6 +424,9 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
         except SandboxFailed:
             result = "sandbox"
             raise
+        except BaseException:
+            result = "error"
+            raise
         finally:
             span.set("media.result", result)
             metrics.MEDIA_TOOL_RUNS.labels(operation, metrics.label(result)).inc()

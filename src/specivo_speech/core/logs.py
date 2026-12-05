@@ -25,6 +25,7 @@ import contextvars
 import json
 import logging
 import sys
+import traceback
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -123,3 +124,21 @@ def configure(process: str, settings: ObservabilitySettings) -> None:
         root.removeHandler(old)
     root.addHandler(handler)
     root.setLevel(settings.log_level)
+
+
+def stack_without_messages(error: BaseException) -> str:
+    """The traceback of ``error`` and the exceptions it was raised from, with each
+    exception's type in place of its message: an engine's or a tool's message can quote
+    what it was working on (transcript text, a file's tags), the frames cannot."""
+    chain: list[BaseException] = []
+    current: BaseException | None = error
+    while current is not None and all(current is not seen for seen in chain):
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    parts: list[str] = []
+    for exc in reversed(chain):
+        if parts:
+            parts.append("\nwhich led to:\n")
+        parts += traceback.format_tb(exc.__traceback__)
+        parts.append(f"{type(exc).__module__}.{type(exc).__qualname__}\n")
+    return "".join(parts)

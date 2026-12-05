@@ -1,5 +1,6 @@
 # Example alert rules for Specivo Speech; thresholds are starting points, tune them to
-# the deployment's audio and hardware.
+# the deployment's audio and hardware. The queue gauges come from the housekeeper; with
+# more than one housekeeper each exports the same values, so take max, never sum.
 groups:
   - name: specivo-speech
     rules:
@@ -10,19 +11,20 @@ groups:
         annotations:
           summary: "Jobs of pool {{ $labels.pool }} have waited over 15 minutes"
       - alert: SpeechNoLiveWorker
-        expr: sum by (pool) (speech_jobs_queued) > 0 and on (pool) sum by (pool) (speech_workers_alive) == 0
+        # A pool with no live worker may have no speech_workers_alive series at all.
+        expr: max by (pool) (speech_jobs_queued) > 0 unless on (pool) max by (pool) (speech_workers_alive) > 0
         for: 5m
         labels: {severity: critical}
         annotations:
           summary: "Pool {{ $labels.pool }} has queued jobs and no live worker"
       - alert: SpeechExpiredLeases
-        expr: sum by (pool) (speech_job_expired_leases) > 0
+        expr: max by (pool) (speech_job_expired_leases) > 0
         for: 10m
         labels: {severity: warning}
         annotations:
           summary: "Leases of pool {{ $labels.pool }} expired and were not recovered"
       - alert: SpeechJobFailuresHigh
-        expr: sum by (pool) (rate(speech_job_failures_total{outcome="failed"}[15m])) > 0.05
+        expr: sum by (pool) (increase(speech_job_failures_total{outcome="failed"}[1h])) > 3
         for: 15m
         labels: {severity: warning}
         annotations:

@@ -439,10 +439,10 @@ def _failure_code(exc: Exception) -> str:
     return "transient" if isinstance(exc, TransientStageError) else "error"
 
 
-def _observe_speed(labels: tuple[str, str, str], elapsed: float, audio_ms: int) -> None:
+def _observe_speed(labels: tuple[str, str, str], elapsed: float, audio_ms: int | None) -> None:
     """``speech_stage_duration_seconds`` and, on audio of known length, ``speech_stage_rtf``."""
     metrics.STAGE_SECONDS.labels(*labels).observe(elapsed)
-    if audio_ms > 0:
+    if audio_ms and audio_ms > 0:
         metrics.STAGE_RTF.labels(*labels).observe(elapsed / (audio_ms / 1000))
 
 

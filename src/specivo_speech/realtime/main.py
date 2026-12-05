@@ -54,6 +54,9 @@ log = logging.getLogger("realtime")
 
 _PROBE_TIMEOUT_SECS = 5.0
 
+# A readiness probe waits this long for the check on the event loop (then: not ready).
+READY_TIMEOUT_SECS = 3.0
+
 
 async def _database_answers() -> bool:
     try:
@@ -154,7 +157,12 @@ def _ready_from_thread(app: FastAPI) -> Callable[[], bool]:
         models: PinnedModels | None = app.state.models
         if models is None or not models.ready:
             return False
-        return asyncio.run_coroutine_threadsafe(DATABASE_READY.ready(), loop).result(timeout=15)
+        future = asyncio.run_coroutine_threadsafe(DATABASE_READY.ready(), loop)
+        try:
+            return future.result(timeout=READY_TIMEOUT_SECS)
+        except TimeoutError:
+            future.cancel()
+            return False
 
     return ready
 

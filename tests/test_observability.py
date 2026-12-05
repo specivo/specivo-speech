@@ -193,6 +193,21 @@ def test_configure_replaces_its_own_handler_and_keeps_others() -> None:
         root.setLevel(level)
 
 
+def test_a_failure_is_logged_with_its_stack_and_types_but_no_message() -> None:
+    spoken = "".join(["zeb", "ra4410"])  # not in any source line the stack quotes
+    try:
+        try:
+            raise RuntimeError(spoken)
+        except RuntimeError as inner:
+            raise ValueError(f"after {spoken}") from inner
+    except ValueError as exc:
+        stack = logs.stack_without_messages(exc)
+    assert "zebra4410" not in stack
+    assert "builtins.RuntimeError" in stack and "builtins.ValueError" in stack
+    assert stack.index("RuntimeError") < stack.index("which led to") < stack.index("ValueError")
+    assert "test_a_failure_is_logged_with_its_stack" in stack  # the frames stay
+
+
 def test_a_bad_log_setting_stops_the_start() -> None:
     with pytest.raises(ConfigurationError, match="LOG_FORMAT"):
         DaemonSettings(LOG_FORMAT="xml")  # ty: ignore[invalid-argument-type]
@@ -246,6 +261,7 @@ def test_a_span_continues_a_traceparent_and_records_errors_by_type(spans: InMemo
     assert finished.parent is not None and format(finished.parent.span_id, "016x") == "b2" * 8
     assert finished.attributes is not None and finished.attributes["error.type"] == "KeyError"
     assert finished.events == ()  # no exception event: its message could carry content
+    assert finished.status.description == "KeyError"  # the type, never the message
 
 
 def test_tracing_on_without_the_extra_stops_the_start(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -382,6 +398,21 @@ def test_a_failed_attempt_counts_by_code(north: Tenant, blobs: BlobStore) -> Non
         job = jobs.get(conn, north.context, job_id)
     assert job is not None and job.status == "queued"
     assert _value("speech_job_retries_total", pool="inference") == before + 1
+
+
+def test_a_job_ended_by_the_lease_sweep_is_counted(north: Tenant, blobs: BlobStore) -> None:
+    from specivo_speech.queue import recovery
+    from tests.test_worker import _expire_all_leases
+
+    _submit(north, blobs)
+    helpers.claim(pools=("inference",))
+    labels = {"type": "transcription", "pool": "inference"}
+    before = _value("speech_jobs_finished_total", status="failed", **labels)
+    crashed = _value("speech_job_failures_total", code="worker_crashed", outcome="failed", **labels)
+    _expire_all_leases()
+    assert recovery.recover_expired_leases(max_lease_losses=1)
+    assert _value("speech_jobs_finished_total", status="failed", **labels) == before + 1
+    assert _value("speech_job_failures_total", code="worker_crashed", outcome="failed", **labels) == crashed + 1
 
 
 # -- the housekeeper and the operator's status ----------------------------------------

@@ -92,13 +92,13 @@ RATE_LIMIT_REFUSALS = Counter(
 JOBS_SUBMITTED = Counter("speech_jobs_submitted_total", "Jobs created (API).", ("type", "pool"), registry=REGISTRY)
 JOBS_FINISHED = Counter(
     "speech_jobs_finished_total",
-    "Jobs that ended on this worker: succeeded, failed or cancelled.",
+    "Jobs that ended: succeeded, failed or cancelled (counted where it ended: a worker, or the lease sweep).",
     ("type", "status", "pool"),
     registry=REGISTRY,
 )
 JOB_FAILURES = Counter(
     "speech_job_failures_total",
-    "Failed attempts by error code; outcome: retry (queued again) or failed (the job ended).",
+    "Failed attempts by error code; outcome: retry (queued again), failed (the job ended) or cancelled.",
     ("type", "pool", "code", "outcome"),
     registry=REGISTRY,
 )
@@ -110,7 +110,8 @@ JOB_CLAIMS = Counter(
 )
 QUEUE_WAIT = Histogram(
     "speech_job_queue_wait_seconds",
-    "From the moment a job became claimable in its pool (run_after) to its claim, by the database clock.",
+    "From the moment a job became claimable in its pool (run_after) to its claim, by the database clock; "
+    "after a hand-back it includes the time the job ran before (run_after is kept, as for ageing).",
     ("type", "pool"),
     buckets=_WAIT_BUCKETS,
     registry=REGISTRY,

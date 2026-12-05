@@ -3,10 +3,11 @@
 # Every process (API, realtime worker, daemons, housekeeper) serves /metrics, /healthz
 # and /readyz on its own probe port when METRICS_PORT is set (0, the default, is off).
 # Set METRICS_HOST=0.0.0.0 inside a container so Prometheus on the same network can
-# reach it; keep the port off any public interface (the probe port has no key check).
+# reach it, and never publish that port (no `ports:` entry): the probe port has no key
+# check.
 #
 # The queue gauges (speech_jobs_queued, speech_queue_oldest_wait_seconds, ...) come from
-# the housekeeper only, so they are not summed over many processes.
+# the housekeeper only; with several housekeepers, aggregate them with max, not sum.
 
 global:
   scrape_interval: 15s

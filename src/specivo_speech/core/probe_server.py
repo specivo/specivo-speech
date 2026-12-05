@@ -32,6 +32,7 @@ Ready = Callable[[], bool]
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "specivo-speech"
+    timeout = 5  # a client that sends nothing more is dropped
     sys_version = ""
     ready: Ready = staticmethod(lambda: True)
 
