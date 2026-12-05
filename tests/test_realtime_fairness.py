@@ -20,7 +20,7 @@ from specivo_speech.realtime.gate import Busy, Gate
 from specivo_speech.realtime.pinned import PinnedModels
 from specivo_speech.realtime.service import RecognizeService, model_entry
 from specivo_speech.store import engine as store_engine
-from tests.conftest import Tenant
+from tests.conftest import Tenant, operator_headers
 from tests.test_realtime import URL, FakeRecognizer, _assert_error, _client, _h, _make, _wav, create_key
 
 STATUS_URL = "/v1/recognize/status"
@@ -192,13 +192,48 @@ async def test_keep_warm_never_takes_the_gate_from_a_waiter():
     gate.release()
 
 
-async def test_turns_are_remembered_only_for_tenants_in_the_room():
-    gate = Gate(max_waiting=2, wait_secs=5)
-    for i in range(50):
-        await gate.acquire(_later(), f"tenant-{i}")
+async def test_a_waiting_tenant_is_not_starved_by_tenants_that_come_and_go():
+    """Tenants a and d send one request at a time (their turn is forgotten while they have
+    none waiting); c keeps a backlog. c still gets every third turn: three tenants in turn."""
+    gate = Gate(max_waiting=8, wait_secs=30)
+    requests = Holder(gate)
+    requests.ask("x0", "x")
+    for i in range(1, 5):
+        requests.ask(f"c{i}", "c")
+    await _settle()
+    for i in range(8):
+        tenant = "a" if i % 2 == 0 else "d"
+        requests.ask(f"{tenant}{i}", tenant)
+        await _settle()
         gate.release()
-    assert await gate.try_acquire()
-    assert len(gate._served) <= gate.max_waiting + 1
+        await _settle()
+    served = requests.order[1:]
+    c_turns = [i for i, name in enumerate(served) if name.startswith("c")]
+    assert len(c_turns) == 3, served
+    assert all(later - earlier <= 3 for earlier, later in zip([-1, *c_turns], c_turns, strict=False)), served
+    while gate.busy:
+        gate.release()
+        await _settle()
+
+
+async def test_a_cancelled_hand_off_keeps_the_tenants_turn():
+    gate = Gate(max_waiting=3, wait_secs=5)
+    requests = Holder(gate)
+    requests.ask("a0", "a")
+    requests.ask("b1", "b")
+    requests.ask("a1", "a")
+    await _settle()
+    gate.release()  # handed to b1 (never served)...
+    requests.tasks["b1"].cancel()  # ...which is cancelled before it runs: a1 gets the gate
+    await _settle()
+    requests.ask("b2", "b")
+    requests.ask("a2", "a")
+    await _settle()
+    gate.release()
+    await _settle()
+    assert requests.order == ["a0", "a1", "b2"]  # b did not lose its turn to the cancelled request
+    gate.release()
+    await _settle()
     gate.release()
 
 
@@ -338,8 +373,6 @@ async def test_status_needs_the_operator_scope(db, north: Tenant):
 
 
 async def test_the_api_process_does_not_serve_the_status(client):
-    from tests.conftest import operator_headers
-
     resp = await client.get(STATUS_URL, headers=operator_headers())
     assert resp.status_code == 404
 

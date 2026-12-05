@@ -11,7 +11,8 @@ With ``REALTIME_SHARED_GATE`` the pinned models share the first one's gate: one 
 runs at a time on the worker, the waiting room (``RECOGNIZE_MAX_WAITING``) is one for all of
 them, and its tenants' shares and turns count over every model. Keep-warm is unchanged: it
 takes the gate only when it is free and nobody waits, so with a shared gate it never runs
-while any model recognises.
+while any model recognises; a request for any model arriving during a keep-warm round waits
+for it (one short inference), as it does for its own model's round without a shared gate.
 """
 
 from __future__ import annotations

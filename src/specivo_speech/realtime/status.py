@@ -18,11 +18,18 @@ def snapshot(models: PinnedModels | None, cfg: RealtimeSettings, decodes: Slots,
     return RecognizeStatus(
         ready=models is not None and models.ready,
         shared_gate=models.shared_gate if models is not None else cfg.shared_gate,
-        max_waiting=cfg.max_waiting,
+        max_waiting=_max_waiting(models, cfg),
         models=pinned,
         decode_slots=SlotUsage(in_use=decodes.in_use, limit=decodes.limit),
         body_slots=SlotUsage(in_use=bodies.in_use, limit=bodies.limit),
     )
+
+
+def _max_waiting(models: PinnedModels | None, cfg: RealtimeSettings) -> int:
+    """The waiting room of the gates in use (the setting before the models are built)."""
+    if models is None:
+        return cfg.max_waiting
+    return next(iter(models.services.values())).gate.max_waiting
 
 
 def _model(model_id: str, models: PinnedModels) -> PinnedModelStatus:

@@ -26,6 +26,9 @@ class _Waiter:
     tenant: Hashable | None
     seq: int
     future: asyncio.Future[None]
+    # The tenant's turn before this waiter was handed the gate (None: none remembered),
+    # restored when it is cancelled before it could use the gate.
+    previous_turn: int | None = None
 
 
 class Gate:
@@ -39,8 +42,10 @@ class Gate:
       request is refused (``Busy``). So one tenant alone may fill the whole room, but it
       cannot keep another tenant out of it.
     - **Hand-off:** round robin between tenants, not first come first served: the gate goes
-      to the waiting tenant served longest ago (one never served first), and within a tenant
-      to its oldest request. It passes straight to the next waiter, so no new request can
+      to the waiting tenant served longest ago, and within a tenant to its oldest request.
+      Turns are remembered only for the holder and the tenants in the room; a tenant that
+      comes back ranks as served at the latest turn forgotten (``_floor``), never ahead of a
+      tenant that has kept waiting. It passes straight to the next waiter, so no new request can
       slip in between.
 
     ``tenant`` is any hashable id (None: an anonymous caller, such as a test). Runs on the
@@ -54,6 +59,7 @@ class Gate:
         self._holder: Hashable | None = None
         self._queues: dict[Hashable | None, deque[_Waiter]] = {}
         self._served: dict[Hashable | None, int] = {}  # the turn a tenant last got the gate
+        self._floor = 0  # the latest turn forgotten: the rank of a tenant without one
         self._turn = 0
         self._seq = 0
 
@@ -102,6 +108,7 @@ class Gate:
         while (waiter := self._next()) is not None:
             self._remove(waiter)
             if not waiter.future.done():  # a cancelled one is skipped
+                waiter.previous_turn = self._served.get(waiter.tenant)
                 self._take(waiter.tenant)
                 waiter.future.set_result(None)
                 return
@@ -113,7 +120,10 @@ class Gate:
         self._held, self._holder = True, tenant
         self._turn += 1
         # remembered only for the holder and the tenants waiting: bounded by the room's size
-        self._served = {t: turn for t, turn in self._served.items() if t in self._queues}
+        kept = {t: turn for t, turn in self._served.items() if t in self._queues}
+        forgotten = [turn for t, turn in self._served.items() if t not in kept]
+        self._floor = max([self._floor, *forgotten])
+        self._served = kept
         self._served[tenant] = self._turn
 
     def _share(self, tenant: Hashable | None) -> int:
@@ -134,10 +144,10 @@ class Gate:
         return True
 
     def _next(self) -> _Waiter | None:
-        """The head waiter of the tenant served longest ago (never: first), oldest first on a tie."""
+        """The head waiter of the tenant served longest ago, oldest first on a tie."""
         if not self._queues:
             return None
-        tenant = min(self._queues, key=lambda t: (self._served.get(t, 0), self._queues[t][0].seq))
+        tenant = min(self._queues, key=lambda t: (self._served.get(t, self._floor), self._queues[t][0].seq))
         return self._queues[tenant][0]
 
     def _remove(self, waiter: _Waiter) -> None:
@@ -160,4 +170,9 @@ class Gate:
         self._remove(waiter)
         future = waiter.future
         if future.done() and not future.cancelled() and future.exception() is None:
+            # handed the gate but never used it: it keeps its earlier turn
+            if waiter.previous_turn is None:
+                self._served.pop(waiter.tenant, None)
+            else:
+                self._served[waiter.tenant] = waiter.previous_turn
             self.release()
