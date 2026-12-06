@@ -1,0 +1,21 @@
+# Overlay on compose.yml for deploy/local with --profile daemon.
+# Prometheus joins each service's own metrics network, specivo-speech-dev_metrics_<service>
+# (SPEECH_METRICS_NETWORKS sets the prefix: the deployment's value), and scrapes
+# targets/local-daemon.yml. Start the deployment first, then:
+#   docker compose -f deploy/observability/compose.yml \
+#     -f deploy/observability/profiles/local-daemon.yml -p speech-observability up -d
+services:
+  prometheus:
+    volumes:
+      - ./targets/local-daemon.yml:/etc/prometheus/targets/local-daemon.yml:ro
+    networks:
+      - metrics_daemon
+      - metrics_media
+
+networks:
+  metrics_daemon:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-specivo-speech-dev_metrics}_daemon
+  metrics_media:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-specivo-speech-dev_metrics}_media

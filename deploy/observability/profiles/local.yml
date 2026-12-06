@@ -1,0 +1,21 @@
+# Overlay on compose.yml for deploy/local (api and housekeeper, which always run).
+# Prometheus joins each service's own metrics network, specivo-speech-dev_metrics_<service>
+# (SPEECH_METRICS_NETWORKS sets the prefix: the deployment's value), and scrapes
+# targets/local.yml. Start the deployment first, then:
+#   docker compose -f deploy/observability/compose.yml \
+#     -f deploy/observability/profiles/local.yml -p speech-observability up -d
+services:
+  prometheus:
+    volumes:
+      - ./targets/local.yml:/etc/prometheus/targets/local.yml:ro
+    networks:
+      - metrics_api
+      - metrics_housekeeper
+
+networks:
+  metrics_api:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-specivo-speech-dev_metrics}_api
+  metrics_housekeeper:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-specivo-speech-dev_metrics}_housekeeper

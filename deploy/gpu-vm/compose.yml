@@ -61,6 +61,7 @@ x-db-env: &db-env
   POSTGRES_PORT: "5432"
   MIGRATE_ON_START: "false"
   # The probe port of every process (/metrics, /healthz, /readyz; no key): never published.
+  # Prometheus reaches it over the service's own metrics_<service> network (below).
   METRICS_PORT: "9400"
   METRICS_HOST: 0.0.0.0
 
@@ -121,6 +122,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     ports:
       - "${HTTP_PORT:-8000}:8000"
+    networks: [default, metrics_api]
     depends_on:
       migrate: {condition: service_completed_successfully}
     healthcheck:
@@ -165,7 +167,7 @@ services:
     # An internal network with PostgreSQL only: the daemon makes no outbound calls
     # (webhooks go out from the housekeeper). With S3, add a network that reaches the
     # endpoint.
-    networks: [daemon_db]
+    networks: [daemon_db, metrics_daemon]
     depends_on:
       migrate: {condition: service_completed_successfully}
     deploy:
@@ -219,6 +221,7 @@ services:
     memswap_limit: 512m
     volumes:
       - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs   # BLOB_STORE=local: it deletes expired content
+    networks: [default, metrics_housekeeper]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
       interval: 30s
@@ -275,8 +278,9 @@ services:
       timeout: 5s
       retries: 3
       start_period: 60s
-    # An internal network with PostgreSQL only: nothing else, no way out.
-    networks: [media_db]
+    # An internal network with PostgreSQL only: nothing else, no way out. metrics_media is
+    # internal too and holds only this worker and Prometheus.
+    networks: [media_db, metrics_media]
     depends_on:
       migrate: {condition: service_completed_successfully}
 
@@ -291,3 +295,21 @@ networks:
     internal: true
   daemon_db:
     internal: true
+  # Metrics: one internal network per service, holding only that service and Prometheus
+  # (deploy/observability), so Prometheus reaches each probe port while no two services
+  # share a network they did not share anyway. Never one shared metrics network: a Docker
+  # network does not filter ports, and the media worker (untrusted files) must not reach
+  # the other services' ports.
+  # Named speech_metrics_<service>; SPEECH_METRICS_NETWORKS sets the prefix.
+  metrics_api:
+    internal: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_api
+  metrics_daemon:
+    internal: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_daemon
+  metrics_housekeeper:
+    internal: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_housekeeper
+  metrics_media:
+    internal: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_media

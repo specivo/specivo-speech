@@ -37,6 +37,24 @@ that names both revisions and the command to run.
 - **Deployment can still change.** Settings, the compose examples and the images may still
   change between releases. Each change an operator must act on is listed here.
 
+## Upgrading to 0.4.0
+
+### The metrics networks
+
+- **Every profile** gives each service a metrics network of its own (`metrics_<service>`:
+  `speech_metrics_<service>` in `cpu-server` and `gpu-vm`, `<project>_metrics_<service>` in
+  `local`), created by `up`; nothing to create by hand.
+- **Observability example:** Prometheus no longer joins `speech_net`. Remove a
+  `compose.override.yml` that attached it to the database networks (the 0.3.0 workaround) and
+  recreate the stack with the overlay of your deployment:
+  `-f deploy/observability/compose.yml -f deploy/observability/profiles/<profile>.yml`
+  ([The metrics networks](operators/monitoring.md#the-metrics-networks)). The targets moved to
+  `deploy/observability/targets/`, and their label is now `service` (the compose service name)
+  instead of `process`, which clashed with the `process` label of `speech_build_info`; update
+  queries that used the target's `process` label. With your own `SPEECH_METRICS_NETWORKS` in
+  the deployment's `.env`, pass the same value when you start the observability stack: it does
+  not read that file.
+
 ## Upgrading to 0.3.0
 
 0.3.0 adds quotas and admission control, metrics and tracing, the audit log, a database role
@@ -91,7 +109,7 @@ Five revisions, all run by one `specivo-speech migrate` (or at start with
 3. **Set the role passwords.** Put five new random passwords in `.env`:
    `SPEECH_DB_PASSWORD_API`, `SPEECH_DB_PASSWORD_WORKER`, `SPEECH_DB_PASSWORD_MEDIA`,
    `SPEECH_DB_PASSWORD_REALTIME` and `SPEECH_DB_PASSWORD_HOUSEKEEPER` (or the `_FILE` variants).
-   `.env.example` does not list them; the `cpu-server` and `gpu-vm` examples refuse to start
+   `.env.example` lists them (commented out) since 0.4.0; the `cpu-server` and `gpu-vm` examples refuse to start
    without them. On a shared PostgreSQL, check that `pg_hba.conf` admits the five new roles. Keep the schema owner's `POSTGRES_PASSWORD` for the migrate step and the
    operator's commands only.
 4. **Review the settings** that 0.3.0 adds or changes ([Settings](operators/settings.md)):

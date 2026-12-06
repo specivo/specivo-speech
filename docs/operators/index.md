@@ -121,7 +121,7 @@ process. Set the probe per service: `curl -fsS http://127.0.0.1:8000/healthz` fo
 every compose example does) and `/readyz` for the realtime worker (as the `cpu-server` example
 does since 0.2.0). Since 0.3.0 every process, the daemons and the housekeeper included, can serve
 `/healthz`, `/readyz` and `/metrics` on a probe port of its own (`METRICS_PORT`, off by
-default); the compose examples set `9400`, and `cpu-server` and `gpu-vm` use it as the health check of the daemons, the
+default); the compose examples set `9400` and use it as the health check of the daemons, the
 media worker and the housekeeper ([Monitoring](monitoring.md)). Each daemon and the housekeeper
 also keeps a heartbeat in its `workers` row, which `GET /v1/admin/status` shows (the housekeeper
 with `kind: housekeeper`).

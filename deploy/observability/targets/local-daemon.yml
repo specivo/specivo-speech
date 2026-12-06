@@ -1,0 +1,6 @@
+# Targets of deploy/local with --profile daemon: the probe port (9400)
+# of each service, reached over its own metrics network (profiles/local-daemon.yml).
+- targets: ["daemon:9400"]
+  labels: {service: daemon}
+- targets: ["media:9400"]
+  labels: {service: media}

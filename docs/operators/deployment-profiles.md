@@ -111,11 +111,14 @@ live inference worker has.
   daemon shares that internal network with the media worker (no way out), and only
   `speech-housekeeper` is on the project's `default` network, its way out to webhook
   receivers.
+- **Metrics networks** (added in 0.4.0). Each service also gets an internal metrics network of
+  its own (`speech_metrics_<service>`, created by `up`) that only it and Prometheus join.
 - **Resources.** Hard memory limits (swap equal to memory), a raised out-of-memory score, and a
   low CPU weight for the batch daemon, so realtime requests and the host's other services keep
   priority. Adjust the `cpus` and `mem_limit` values to your server; see the memory sizing below.
 - **Probes.** Every service sets `METRICS_PORT=9400` (never published) for Prometheus and its
-  health check; `deploy/observability` scrapes those ports.
+  health check; `deploy/observability` scrapes those ports over each service's own metrics
+  network ([Monitoring](monitoring.md#the-metrics-networks)).
 - **Blobs** are the named volume `blobs`, or `$SPEECH_DATA_DIR/blobs` when you set
   [`SPEECH_DATA_DIR`](data-directory.md). For S3-compatible storage set `BLOB_STORE=s3` and the
   `S3_*` settings in `.env` and drop the `blobs` mounts; the media worker then also needs the S3

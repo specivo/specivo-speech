@@ -1,13 +1,24 @@
 # Example monitoring stack for Specivo Speech: Prometheus with the example scrape
 # configuration and alert rules, and Grafana with the example dashboard.
 #
-# Run it next to a deployment on the same Docker network (the speech services set
-# METRICS_PORT=9400 and METRICS_HOST=0.0.0.0, and never publish that port):
+# Prometheus reaches each speech service over a network of that service's own: every
+# compose example gives each service with a probe port (METRICS_PORT=9400,
+# METRICS_HOST=0.0.0.0, never published) an internal network metrics_<service> that
+# holds only it and Prometheus. Never one network shared by the services: a Docker
+# network does not filter ports, and the media worker, which decodes untrusted files,
+# must not reach the other services. Prometheus joins no database network.
 #
-#   docker compose -f deploy/observability/compose.yml -p speech-observability up -d
+# This file holds no speech network and no target: add the overlay of your deployment
+# from profiles/ (cpu-server, gpu-vm; local, plus local-realtime and local-daemon for
+# its profiles), which joins the networks and mounts the matching list from targets/.
+# Start the deployment first (it creates the networks), then:
+#
+#   GRAFANA_ADMIN_PASSWORD=... docker compose -f deploy/observability/compose.yml \
+#     -f deploy/observability/profiles/cpu-server.yml -p speech-observability up -d
 #
 # Grafana listens on 127.0.0.1:${GRAFANA_PORT:-3000} (login admin / the password you
 # set in GRAFANA_ADMIN_PASSWORD), Prometheus on 127.0.0.1:${PROMETHEUS_PORT:-9090}.
+# Grafana stays off the metrics network: it reaches only Prometheus.
 # Pin the image versions you run; these tags are examples.
 
 services:
@@ -19,7 +30,9 @@ services:
       - ./alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus-data:/prometheus
     ports: ["127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"]
-    networks: [speech_net]
+    # default: Grafana and the published port; the overlay in profiles/ adds the speech
+    # services' metrics networks.
+    networks: [default]
     restart: unless-stopped
 
   grafana:
@@ -34,7 +47,7 @@ services:
       - ./grafana-dashboard.json:/var/lib/grafana/dashboards/specivo-speech.json:ro
       - grafana-data:/var/lib/grafana
     ports: ["127.0.0.1:${GRAFANA_PORT:-3000}:3000"]
-    networks: [speech_net]
+    networks: [default]
     restart: unless-stopped
 
 volumes:
@@ -42,5 +55,4 @@ volumes:
   grafana-data:
 
 networks:
-  speech_net:
-    external: true
+  default:

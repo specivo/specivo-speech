@@ -19,9 +19,10 @@ plain-text paths on a small HTTP server of its own, apart from the service port:
 Any other path is `404`, any other method `405`. There is no key check on this port: keep it on
 a private network. It listens on `METRICS_HOST`, the loopback by default; in a container set
 `METRICS_HOST=0.0.0.0` and do not publish the port. `METRICS_PORT=0`, the default, starts no
-probe server. The compose examples set `METRICS_PORT=9400` on every service; `cpu-server` and
-`gpu-vm` use `curl http://127.0.0.1:9400/healthz` as the health check of the daemons, the media
-worker and the housekeeper.
+probe server. The compose examples set `METRICS_PORT=9400` on every service, put those services
+on internal metrics networks for Prometheus, one per service ([The metrics networks](#the-metrics-networks)), and
+use `curl http://127.0.0.1:9400/healthz` as the health check of the daemons, the media worker and
+the housekeeper (`local` too since 0.4.0).
 
 What "ready" means per process:
 
@@ -159,29 +160,80 @@ event's `data.wait_ms` is the time from becoming claimable to the claim.
 
 `deploy/observability/` holds:
 
-- `prometheus.yml`: a scrape job `specivo-speech` with the `cpu-server` service names on port
-  9400;
+- `prometheus.yml`: a scrape job `specivo-speech` that reads its targets from `targets/*.yml`
+  (file-based discovery);
+- `compose.yml`: Prometheus and Grafana, listening on `127.0.0.1:9090` and `127.0.0.1:3000`
+  (`PROMETHEUS_PORT`, `GRAFANA_PORT`). `GRAFANA_ADMIN_PASSWORD` is required. It joins no speech
+  network and mounts no target list by itself;
+- `profiles/`: one compose overlay per deployment (`cpu-server.yml`, `gpu-vm.yml`, `local.yml`,
+  and `local-realtime.yml` and `local-daemon.yml` for the local profiles), which attaches
+  Prometheus to the metrics networks of those services and mounts the matching list;
+- `targets/`: the target lists, with the same names, of each deployment's service names on port
+  9400. Each target carries a `service` label (the compose service name);
 - `alerts.yml`: seven alert rules;
 - `grafana-dashboard.json`: a dashboard (uid `specivo-speech`) with rows for the queue, stage
   speed, outcomes, the API, realtime recognition, and models, workers and the housekeeper;
-- `grafana/`: Grafana's provisioning of the data source and the dashboard;
-- `compose.yml`: Prometheus and Grafana on the external network `speech_net`, listening on
-  `127.0.0.1:9090` and `127.0.0.1:3000` (`PROMETHEUS_PORT`, `GRAFANA_PORT`).
-  `GRAFANA_ADMIN_PASSWORD` is required.
+- `grafana/`: Grafana's provisioning of the data source and the dashboard.
 
-```sh
-GRAFANA_ADMIN_PASSWORD=... docker compose -f deploy/observability/compose.yml -p speech-observability up -d
+### The metrics networks
+
+Since 0.4.0 every compose example gives each service that has a probe port (the API, the
+realtime worker, the daemons, the media worker and the housekeeper) one more network of its own,
+`metrics_<service>`: internal (no way out), and joined by that service and Prometheus only.
+Prometheus reaches every probe port that way, never joins a database network, and no two
+services share a network for metrics.
+
+**Never put two services on one metrics network.** A Docker network does not filter ports: on a
+shared network every service could reach every other one's ports (the API, the realtime worker,
+every probe port) and Prometheus's unauthenticated query API. The media worker decodes untrusted
+files; it must keep reaching only its database network and, on its own metrics network,
+Prometheus. Prometheus, in turn, can reach every port of each service it scrapes. A service can
+still read Prometheus's query API (the scraped metrics); keep its admin and lifecycle APIs off
+(no `--web.enable-admin-api`, no `--web.enable-lifecycle`), as the example does.
+
+```mermaid
+flowchart LR
+  P["Prometheus"] --- NA["metrics_api"] --- A["API :9400"]
+  P --- NR["metrics_realtime"] --- R["Realtime :9400"]
+  P --- ND["metrics_daemon"] --- D["Daemon :9400"]
+  P --- NM["metrics_media"] --- M["Media :9400"]
+  P --- NH["metrics_housekeeper"] --- H["Housekeeper :9400"]
+  G["Grafana"] --> P
 ```
 
-**Prometheus must reach every service's network.** The example attaches Prometheus to
-`speech_net` only. In `cpu-server` that network holds only the API and the realtime worker: the
-daemon and the media worker sit on the media database network (`MEDIA_DB_NETWORK`, default
-`speech_media_db`) and the housekeeper on `db_net`. As shipped, three of the five targets do
-not resolve, `SpeechProcessDown` fires for them, and the queue gauges (from the housekeeper)
-never arrive. Add those networks to the `prometheus` service in a `compose.override.yml`, or
-give the services a network of their own for metrics, and check that every target is `up` in
-Prometheus. `prometheus.yml` names the `cpu-server` services; the `local` and `gpu-vm` examples
-use other service names and networks, so adapt its targets there.
+In `cpu-server` and `gpu-vm` the networks are named `speech_metrics_<service>`
+(`speech_metrics_api`, ..., `speech_metrics_housekeeper`); `SPEECH_METRICS_NETWORKS` sets
+another prefix, the same value in the deployment's `.env` and for the observability stack.
+`local` names them after the compose project, so several local stacks can run side by side:
+`specivo-speech-dev_metrics_<service>` for `make dev-up` (set `SPEECH_METRICS_NETWORKS` to
+`<project>_metrics` for the observability stack of another project). Every deployment creates
+its networks itself. Two `cpu-server` or `gpu-vm` deployments on one host need a prefix each:
+with the same names, the second would join the first one's networks.
+
+Start the deployment, then the observability stack with the overlay of your deployment:
+
+```sh
+GRAFANA_ADMIN_PASSWORD=... docker compose -f deploy/observability/compose.yml \
+  -f deploy/observability/profiles/cpu-server.yml -p speech-observability up -d
+```
+
+For `local`, add `-f deploy/observability/profiles/local-realtime.yml` and
+`-f deploy/observability/profiles/local-daemon.yml` for the profiles you started. Open
+Prometheus's targets page (`http://127.0.0.1:9090/targets`) and check that every target is `up`.
+
+To scrape another worker (a second media worker), give it a `metrics_<name>` network of its own in
+the deployment, and add that network and a target line to the overlay and its list; restart
+Prometheus after editing a list (an edit that replaces the file is not seen by the running
+container). In `gpu-vm`, a daemon with `IDLE_EXIT_AFTER_SECS` is down while it is stopped, so
+`SpeechProcessDown` fires for it: silence it there or drop the target. A GPU daemon from
+`compose.pool.yml` runs on another host, outside these networks: scrape its probe port over the
+private link (the comment on `METRICS_PORT` in that file) with a target of its private address.
+
+Take the observability stack down (`docker compose -f ... -p speech-observability down`) before
+`docker compose down` of the deployment, and bring it up again after the deployment's `up`:
+Docker does not remove a network that Prometheus is still attached to, and a Prometheus that was
+only stopped refers to the old networks once the deployment recreates them. A plain `up -d` of
+the deployment leaves the networks alone.
 
 Pin the image versions you run; the tags in the file are examples.
 
@@ -208,6 +260,26 @@ Every line of a request carries its `X-Request-Id`, which the client also sees i
 in an error body's `request_id`; every line of a job carries the job's id. When a job fails, the
 daemon logs the stack and the type of each exception in the chain, never their messages, since
 an engine's message can quote the transcript. uvicorn's own loggers keep uvicorn's format.
+
+### Shipping the logs
+
+The compose examples keep Docker's `json-file` driver. A log shipper that reads containers' logs
+through the Docker socket gets full control of the host's containers. With the `journald` logging
+driver instead, the lines go to the host's journal and a shipper (such as Promtail or Grafana
+Alloy) reads them from there, without the socket. In a `compose.override.yml`, per service:
+
+```yaml
+services:
+  speech-api:
+    logging:
+      driver: journald
+      options:
+        tag: "specivo-speech/{{.Name}}"
+```
+
+The tag becomes the journal's `SYSLOG_IDENTIFIER`, so the shipper can select the speech services
+by its prefix and label each line with the container's name. The journal's own size limits then
+apply instead of `max-size` and `max-file`; `docker compose logs` keeps working.
 
 ## Tracing
 

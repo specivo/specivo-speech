@@ -320,8 +320,12 @@ make sbom [TARGET=..] [IMAGE=..]  # CycloneDX SBOM of a local image
   purpose with `-m "not s3"`.
 - Docker: one `Dockerfile` with targets `api`, `cpu`, `cuda`; compose examples in
   `deploy/` (`local`, `cpu-server`, `gpu-vm`, `test`; `observability` holds an example
-  Prometheus configuration, alert rules and Grafana dashboard). No weights at build time, no
-  tokens as build arguments.
+  Prometheus configuration with an overlay per profile in `profiles/` and its target list in
+  `targets/`, alert rules and Grafana dashboard). Every service with a probe port gets an
+  internal metrics network of its own (`metrics_<service>`) that only Prometheus joins too;
+  never one metrics network shared by services (Docker does not filter ports, and the media
+  worker must stay isolated). `tests/test_deploy_examples.py` checks it. No weights at
+  build time, no tokens as build arguments.
 
 Ports on a development machine: dev API 8037, dev realtime 8038, dev PostgreSQL 5454,
 test PostgreSQL 5455, test S3 server 9455. Containers listen on 8000.

@@ -31,11 +31,11 @@ and network and are what the doctor catches when you change an example.
 
 | Item | How the examples do it | Doctor check |
 |---|---|---|
-| The media worker reaches the database and nothing else | An internal network that holds only the database (and the S3 endpoint) | `network_reach` |
+| The media worker reaches the database and nothing else | An internal network that holds only the database (and the S3 endpoint); its metrics network holds only it and Prometheus, never another service (it can read Prometheus's query API: keep the admin and lifecycle APIs off) | `network_reach` |
 | Only the housekeeper has a way out | The `default` network is its alone; the daemons sit on internal networks | `egress_allow_cidrs` |
 | TLS in front of the API and the realtime worker | Yours: a reverse proxy | none |
 | The proxy's address is the only one trusted for `X-Forwarded-For` | `FORWARDED_ALLOW_IPS` set to it, never `*` | `forwarded_allow_ips` |
-| The probe port (`METRICS_PORT`, 9400) is never published | No `ports:` entry for it; Prometheus joins the network | none |
+| The probe port (`METRICS_PORT`, 9400) is never published | No `ports:` entry for it; Prometheus joins each service's own internal metrics network (`metrics_<service>`), never a database network | none |
 | TLS to PostgreSQL and the object store off the private network | libpq's `PGSSLMODE`; `verify-full` by default in `compose.pool.yml` | none |
 
 ## The media worker
