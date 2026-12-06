@@ -26,6 +26,12 @@ Which process exports what:
   ``speech_retention_deleted_total``.
 - Every process: ``speech_build_info`` and the ``process_*`` metrics of the Prometheus
   client (memory, CPU, open files; on Linux).
+
+Primed series: a labelled series exists only once its labels are used, and a counter or
+histogram made by its first event starts at 1, so ``rate()`` and ``increase()`` never see
+that event. Each process therefore creates at its start, at 0 (``prime``), the series whose
+label values it knows in advance: its routes, models, pools, stages and outcome codes. The
+label values come from the constants the emitting code uses, next to that code.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ import re
 import resource
 import sys
 import uuid
+from collections.abc import Iterable
 
 from prometheus_client import (
     CollectorRegistry,
@@ -263,6 +270,8 @@ BUILD_INFO = Gauge(
 # -- labels --------------------------------------------------------------------------
 
 OTHER = "other"
+# ``speech_audio_seconds_processed_total{location}``: processed by this deployment.
+LOCAL = "local"
 _LABEL = re.compile(r"^[A-Za-z0-9_.:@/{}+-]{1,100}$")
 _tenant_label = False
 
@@ -280,6 +289,27 @@ def label(value: object) -> str:
         return ""
     text = str(value)
     return text if _LABEL.match(text) else OTHER
+
+
+def prime(metric: Counter | Histogram, label_sets: Iterable[Iterable[str]]) -> None:
+    """Create each series of ``metric`` at 0 without counting anything (a histogram's
+    ``_bucket``, ``_count`` and ``_sum`` alike), so the first event moves it from 0 to 1."""
+    for values in label_sets:
+        metric.labels(*(label(v) for v in values))
+
+
+def prime_audio(kind: str, model_ids: Iterable[str | None]) -> None:
+    """``speech_audio_seconds_processed_total`` of ``kind`` and each model at 0 (``None``:
+    work without a model). Not with ``METRICS_TENANT_LABEL``: the tenants are not known in
+    advance."""
+    if not _tenant_label:
+        prime(AUDIO_PROCESSED, [(kind, model or "", LOCAL, "") for model in model_ids])
+
+
+def prime_media_seconds(types: Iterable[str]) -> None:
+    """``speech_media_seconds_total`` of each type at 0 (not with ``METRICS_TENANT_LABEL``)."""
+    if not _tenant_label:
+        prime(MEDIA_SECONDS, [(kind, "") for kind in types])
 
 
 def tenant(tenant_id: uuid.UUID | str | None) -> str:

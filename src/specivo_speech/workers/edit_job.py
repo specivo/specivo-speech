@@ -32,7 +32,7 @@ from typing import Any
 from sqlalchemy import Connection
 
 from specivo_speech.blob.base import BlobStore
-from specivo_speech.core import edits, timemap
+from specivo_speech.core import edits, pools, timemap
 from specivo_speech.core.errors import FileInUse, InvalidJobRequest, MediaRefused, SourceMissing
 from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
@@ -178,7 +178,7 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> deletions.Deletio
             conn,
             tenant,
             Usage(
-                kind="edit",
+                kind=pools.EDIT,
                 key_id=job.key_id,
                 job_id=job.id,
                 audio_ms=edited.output.info.duration_ms or 0,

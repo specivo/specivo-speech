@@ -56,6 +56,9 @@ _copy_in = copy_in  # a module name of its own: tests replace it
 
 log = logging.getLogger("daemon.media")
 
+# ``speech_media_seconds_total{type}`` of a prepared upload.
+PREPARE = "prepare"
+
 PREPARING = "preparing"
 
 
@@ -181,5 +184,5 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
             remove_quietly(blobs, stored.key)  # another job's copy holds the same audio
     log.info("Job %s prepared (%s ms of audio)", job.id, prepared.output.duration_ms)
     if prepared.output.duration_ms:
-        metrics.MEDIA_SECONDS.labels("prepare", metrics.tenant(job.tenant_id)).inc(prepared.output.duration_ms / 1000)
+        metrics.MEDIA_SECONDS.labels(PREPARE, metrics.tenant(job.tenant_id)).inc(prepared.output.duration_ms / 1000)
     raise outcome

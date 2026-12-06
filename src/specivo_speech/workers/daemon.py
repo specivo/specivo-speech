@@ -72,8 +72,8 @@ from specivo_speech.workers.supervisor import (
 
 log = logging.getLogger("daemon.worker")
 
-CONVERSION = "conversion"
-EDIT = "edit"
+CONVERSION = pools.CONVERSION
+EDIT = pools.EDIT
 
 
 def _finished(job: JobRow, status: str) -> None:

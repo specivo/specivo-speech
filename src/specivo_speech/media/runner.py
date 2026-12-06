@@ -96,6 +96,22 @@ class Tool(enum.StrEnum):
     FFPROBE = "ffprobe"
 
 
+class RunResult(enum.StrEnum):
+    """How a run ended (``speech_media_tool_runs_total{result}``, ``ToolFailed.reason``)."""
+
+    OK = "ok"
+    EXIT = "exit"
+    CRASH = "crash"
+    MEMORY = "memory"
+    CPU = "cpu"
+    TIMEOUT = "timeout"
+    OUTPUT = "output"
+    SIGNAL = "signal"
+    STOPPED = "stopped"
+    SANDBOX = "sandbox"
+    ERROR = "error"
+
+
 class _Slot(enum.Enum):
     INPUT = "input"
     OUTPUT = "output"
@@ -136,7 +152,7 @@ class ToolResult:
 # Signals that mean the tool broke on its input (a decoder bug): not worth a retry.
 CRASH_SIGNALS = frozenset({signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE, signal.SIGSYS})
 # Reasons that mean a limit of the deployment stopped the tool (``media_limit_exceeded``).
-LIMIT_REASONS = frozenset({"timeout", "cpu", "output", "memory"})
+LIMIT_REASONS = frozenset({RunResult.TIMEOUT, RunResult.CPU, RunResult.OUTPUT, RunResult.MEMORY})
 _OUT_OF_MEMORY = ("cannot allocate memory", "out of memory", "enomem")
 
 
@@ -448,7 +464,7 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
     argv = [_executable(call.program), *_common_flags(call.program, call.args), *_fill(call.args, paths, call.guard)]
     command = _Command(argv, base, _grants(call.args, paths, rereads=call.rereads_output))
     operation = str(call.program)
-    started, result = time.monotonic(), "ok"
+    started, result = time.monotonic(), str(RunResult.OK)
     with tracing.span("media.tool", media_operation=operation) as span:
         try:
             return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
@@ -456,18 +472,25 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
             result = exc.reason
             raise
         except ToolStopped:
-            result = "stopped"
+            result = RunResult.STOPPED
             raise
         except SandboxFailed:
-            result = "sandbox"
+            result = RunResult.SANDBOX
             raise
         except BaseException:
-            result = "error"
+            result = RunResult.ERROR
             raise
         finally:
             span.set("media.result", result)
             metrics.MEDIA_TOOL_RUNS.labels(operation, metrics.label(result)).inc()
             metrics.MEDIA_TOOL_SECONDS.labels(operation, metrics.label(result)).observe(time.monotonic() - started)
+
+
+def prime_metrics() -> None:
+    """``speech_media_tool_runs_total`` of every tool and result at 0, and the time of the
+    runs that succeed (``speech_media_tool_seconds``), for a process that runs the tools."""
+    metrics.prime(metrics.MEDIA_TOOL_RUNS, [(tool, result) for tool in Tool for result in RunResult])
+    metrics.prime(metrics.MEDIA_TOOL_SECONDS, [(tool, RunResult.OK) for tool in Tool])
 
 
 def _grants(args: Sequence[Arg], paths: _Paths, *, rereads: bool = False) -> list[list[str]]:
@@ -581,7 +604,7 @@ class _Run:
             for thread in threads:
                 thread.join(5)
         if reason is None and self.output_exceeded.is_set():
-            reason = "output"  # it exited on the closed pipe before the watch saw the flag
+            reason = RunResult.OUTPUT  # it exited on the closed pipe before the watch saw the flag
         result = ToolResult(
             returncode=proc.returncode,
             stdout=bytes(self.stdout),
@@ -631,16 +654,16 @@ class _Run:
         waits = _waits()
         while not self._reap(proc, block=False):
             if self.stop():
-                return "stopped"
+                return RunResult.STOPPED
             if self.output_exceeded.is_set():
-                return "output"
+                return RunResult.OUTPUT
             if time.monotonic() > deadline:
-                return "timeout"
+                return RunResult.TIMEOUT
             time.sleep(next(waits))
         return None
 
     def _judge(self, killed: str | None, result: ToolResult) -> ToolResult:
-        if killed == "stopped":
+        if killed == RunResult.STOPPED:
             raise ToolStopped()
         if killed is not None:
             raise ToolFailed(killed, result)
@@ -658,23 +681,23 @@ class _Run:
         over_cpu = result.cpu_secs >= self.limits.cpu_secs - 0.05
         sig = -code if code < 0 else 0
         if sig in CRASH_SIGNALS:
-            return "crash"
+            return RunResult.CRASH
         if any(text in result.stderr.lower() for text in _OUT_OF_MEMORY):
-            return "memory"
+            return RunResult.MEMORY
         if code > 0:
             return self._exit_reason(code, result, over_cpu=over_cpu)
         if sig == signal.SIGXCPU or (sig == signal.SIGKILL and over_cpu):
-            return "cpu"  # the soft limit, or the hard limit one second later
+            return RunResult.CPU  # the soft limit, or the hard limit one second later
         if sig == signal.SIGXFSZ:
-            return "output"
-        return "signal"
+            return RunResult.OUTPUT
+        return RunResult.SIGNAL
 
     @staticmethod
     def _exit_reason(code: int, result: ToolResult, *, over_cpu: bool) -> str:
         if "file too large" in result.stderr.lower():
-            return "output"  # EFBIG: RLIMIT_FSIZE with SIGXFSZ ignored (LC_ALL=C: the text is fixed)
+            return RunResult.OUTPUT  # EFBIG: RLIMIT_FSIZE with SIGXFSZ ignored (LC_ALL=C: the text is fixed)
         # ffmpeg catches SIGXCPU and exits 255.
-        return "cpu" if code == 255 and over_cpu else "exit"
+        return RunResult.CPU if code == 255 and over_cpu else RunResult.EXIT
 
     def _pumps(self, proc: subprocess.Popen) -> list[threading.Thread]:
         assert proc.stdout is not None and proc.stderr is not None

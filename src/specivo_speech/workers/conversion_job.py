@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from specivo_speech.blob.base import BlobStore, TenantBlobs
-from specivo_speech.core import conversions, timemap
+from specivo_speech.core import conversions, pools, timemap
 from specivo_speech.core.errors import InvalidJobRequest, MediaRefused, SourceMissing
 from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
@@ -134,7 +134,7 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> None:
             conn,
             tenant,
             Usage(
-                kind="conversion",
+                kind=pools.CONVERSION,
                 key_id=job.key_id,
                 job_id=job.id,
                 audio_ms=sum(out.info.duration_ms or 0 for out in converted.outputs),

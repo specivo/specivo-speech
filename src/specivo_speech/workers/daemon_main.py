@@ -34,7 +34,7 @@ import socket
 import sys
 import threading
 import uuid
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
@@ -248,6 +248,28 @@ def _run() -> None:
     _serve(settings, config, worker_id, manager, encoders)
 
 
+def prime_metrics(worker_pools: Sequence[str], manager: Any) -> None:
+    """The series this daemon exports, at 0 before its first job (``core.metrics.prime``):
+    the queue's of its pools; with ``media`` the tool runs and the media seconds; with a
+    model pool the model loads, stages and transcribed audio of every model it can load."""
+    from specivo_speech.media import runner as media_runner
+    from specivo_speech.pipeline import runner as stage_runner
+    from specivo_speech.queue import primed
+    from specivo_speech.workers.media_job import PREPARE
+
+    primed.prime_metrics(worker_pools)
+    if pools.MEDIA in worker_pools:
+        media_runner.prime_metrics()
+        metrics.prime_media_seconds([PREPARE, pools.CONVERSION, pools.EDIT])
+        for kind in (pools.CONVERSION, pools.EDIT):
+            metrics.prime_audio(kind, [None])
+    if manager is not None:
+        entries = manager.loadable_entries()
+        manager.prime_metrics(entries)
+        stage_runner.prime_metrics(entries, manager.device)
+        metrics.prime_audio(pools.TRANSCRIPTION, [e.id for e in entries if e.kind == "recognizer"])
+
+
 def _mark_stopped(worker_id: uuid.UUID) -> None:
     try:
         report_state(worker_id, "stopped", [])
@@ -291,6 +313,7 @@ def _serve(
     observability.HEARTBEATS.max_age_secs = config.lease_secs
     observed = observability.start("daemon", settings, observability.HEARTBEATS.ready)
     metrics.track_memory(",".join(config.pools))
+    prime_metrics(config.pools, manager)
     report_state(worker_id, "idle", manager.loaded_ids() if manager is not None else [])
     worker = Worker(
         worker_id=worker_id,

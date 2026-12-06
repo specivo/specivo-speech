@@ -141,6 +141,11 @@ _DELETED_KINDS = (
 )
 
 
+def prime_metrics() -> None:
+    """``speech_retention_deleted_total`` of every kind at 0."""
+    metrics.prime(metrics.RETENTION_DELETED, [(kind,) for kind in _DELETED_KINDS])
+
+
 def _count(report: RetentionReport) -> None:
     for kind in _DELETED_KINDS:
         if amount := getattr(report, kind):

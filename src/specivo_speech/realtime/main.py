@@ -37,6 +37,7 @@ from fastapi import BackgroundTasks, FastAPI, Query, Request
 from fastapi.responses import Response
 
 from specivo_speech.api.v1 import http as v1_http
+from specivo_speech.api.v1 import observe, security
 from specivo_speech.api.v1.errors import ErrorCode, retry_later
 from specivo_speech.api.v1.readiness import ReadyCache
 from specivo_speech.api.v1.routers import recognize as contract
@@ -44,7 +45,7 @@ from specivo_speech.api.v1.routers._contract import route
 from specivo_speech.api.v1.routers.service import METRICS_ROUTE, get_metrics
 from specivo_speech.api.v1.schemas.health import Liveness, Readiness
 from specivo_speech.api.v1.schemas.recognize import RecognizeQuery, RecognizeStatus
-from specivo_speech.core import observability
+from specivo_speech.core import metrics, observability
 from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
 from specivo_speech.realtime import flow, http, status, usage
 from specivo_speech.realtime.pinned import PinnedModels, build
@@ -83,6 +84,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         owns_engine = await _start(app)
+        prime_metrics(app)
         interval = app.state.settings.keepwarm_secs
         # waits for the models to be ready, then keeps their memory in use
         keepwarm = app.state.models.keep_warm(interval, app.state.decode_slots) if interval > 0 else None
@@ -143,6 +145,21 @@ async def _start(app: FastAPI) -> bool:
     app.state.observed = observability.start("realtime", app.state.settings, _ready_from_thread(app))
     app.state.loader = asyncio.create_task(asyncio.to_thread(app.state.models.load_and_warm_up))
     return True
+
+
+def prime_metrics(app: FastAPI) -> None:
+    """The series this worker exports, at 0 before its first request (``core.metrics.prime``):
+    its routes, rate limits, recognize calls, model loads and recognized audio per pinned
+    model, and the media tools that decode the audio."""
+    from specivo_speech.media import runner as media_runner
+
+    models: PinnedModels = app.state.models
+    observe.prime(app)
+    security.prime_metrics(webhook_sends=False)
+    flow.prime_metrics(models.ids)
+    metrics.prime(metrics.MODEL_LOAD_SECONDS, [(model_id, models.device) for model_id in models.ids])
+    metrics.prime_audio(usage.KIND, models.ids)
+    media_runner.prime_metrics()
 
 
 def _ready_from_thread(app: FastAPI) -> Callable[[], bool]:

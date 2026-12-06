@@ -35,6 +35,9 @@ from specivo_speech.api.v1.settings import ApiSettings
 from specivo_speech.core import actor, keys, metrics
 from specivo_speech.core.settings import Settings
 
+# The throttle of failed key lookups (``speech_rate_limit_refusals_total{limit}``).
+FAILED_KEYS = "failed_keys"
+
 _bearer = HTTPBearer(auto_error=False, description="An API key, `ssk_...`.")
 
 
@@ -63,7 +66,7 @@ async def _authenticated(token: str | None, host: str | None, settings: Settings
     budget = rate_limit.Budget(settings.auth_failures_per_minute, settings.auth_failure_burst)
     wait = rate_limit.AUTH_FAILURES.refused(attempt, budget)
     if wait is not None:
-        metrics.RATE_LIMIT_REFUSALS.labels("failed_keys").inc()
+        metrics.RATE_LIMIT_REFUSALS.labels(FAILED_KEYS).inc()
         await throttle_audit.throttled(host, wait)
         raise _rate_limited(wait)
     principal = await authenticate(token)
@@ -155,3 +158,10 @@ Reader = Annotated[Principal, Depends(require_read)]
 Writer = Annotated[Principal, Depends(require_batch)]
 Operator = Annotated[Principal, Depends(require_operator)]
 WebhookSender = Annotated[Principal, Depends(require_webhook_send)]
+
+
+def prime_metrics(*, webhook_sends: bool) -> None:
+    """``speech_rate_limit_refusals_total`` of every limit this process applies, at 0
+    (``webhook_sends``: the API process, which serves `test` and `redeliver`)."""
+    limits = [FAILED_KEYS, rate_limit.KEY_LIMIT, rate_limit.TENANT_LIMIT] + ([WEBHOOK_SENDS] if webhook_sends else [])
+    metrics.prime(metrics.RATE_LIMIT_REFUSALS, [(name,) for name in limits])

@@ -12,11 +12,11 @@ from fastapi.responses import PlainTextResponse
 
 from specivo_speech.api.blobs import close_blob_io, get_blob_store
 from specivo_speech.api.upload_limits import UploadLimits
-from specivo_speech.api.v1 import docs, http
+from specivo_speech.api.v1 import docs, http, observe, security
 from specivo_speech.api.v1.openapi import ROUTERS
 from specivo_speech.api.v1.routers import service
 from specivo_speech.api.v1.services import status
-from specivo_speech.core import observability
+from specivo_speech.core import metrics, observability, pools
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import get_settings
 from specivo_speech.store import engine
@@ -43,12 +43,21 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(prepare_schema, settings.migrate_on_start)
 
     observed = observability.start("api", settings, _ready_from_thread(asyncio.get_running_loop()))
+    prime_metrics(app)
     try:
         yield
     finally:
         observed.stop()
         close_blob_io()
         await engine.dispose_async()
+
+
+def prime_metrics(app: FastAPI) -> None:
+    """The series this process exports, at 0 before its first request (``core.metrics.prime``):
+    its routes, rate limits and the jobs it can submit."""
+    observe.prime(app)
+    security.prime_metrics(webhook_sends=True)
+    metrics.prime(metrics.JOBS_SUBMITTED, pools.job_types_in(pools.ALL))
 
 
 def _ready_from_thread(loop: asyncio.AbstractEventLoop) -> Callable[[], bool]:

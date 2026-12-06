@@ -289,6 +289,14 @@ class ModelPool:
             }
         return [e.id for e in self.catalogue if e.id in found and self._fits_ever(e)]
 
+    def loadable_entries(self) -> list[ModelEntry]:
+        """The catalogue entries of ``loadable()``."""
+        return [self.catalogue.entries[model_id] for model_id in self.loadable()]
+
+    def prime_metrics(self, entries: list[ModelEntry]) -> None:
+        """``speech_model_load_seconds`` of each of ``entries`` on the device it loads on, at 0."""
+        metrics.prime(metrics.MODEL_LOAD_SECONDS, [(e.id, self._device_for(e.kind)) for e in entries])
+
     def load_warm(self) -> None:
         """Load and pin ``warm`` (at start). Raises ``ModelDoesNotFit`` when they do not
         fit together, and whatever a load raises (``ModelNotInstalled``, ...)."""

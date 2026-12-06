@@ -39,6 +39,10 @@ WORKER_CRASHED = {
 }
 
 
+# ``speech_job_failures_total{outcome}`` of a failed attempt queued again (else the job's status).
+RETRY = "retry"
+
+
 def is_retryable(exc: BaseException) -> bool:
     """A database ``DataError`` (a value it refuses) fails the same way on every attempt.
     A failed stage is judged by the error it failed with."""
@@ -67,6 +71,11 @@ def _known_failures() -> list[tuple[type[BaseException], str, str]]:
         (InvalidJobRequest, "invalid_request", "The job's request cannot be run; submit it again."),
         (ModelNotInstalled, "model_not_installed", "A model of the job's plan is not installed on the worker."),
     ]
+
+
+def known_failure_codes() -> list[str]:
+    """The codes of the known failures, in order, each once."""
+    return list(dict.fromkeys(code for _cls, code, _message in _known_failures()))
 
 
 def client_error(exc: BaseException, pool: str | None = None) -> dict[str, object]:
@@ -117,7 +126,7 @@ def job_cancelled(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, vi
 def _count(job: JobRow, status: str, code: str) -> None:
     """``speech_job_failures_total`` (and a retry, or the job's end)."""
     pool, kind = metrics.label(job.pool), metrics.label(job.type)
-    outcome = "retry" if status == "queued" else status
+    outcome = RETRY if status == "queued" else status
     metrics.JOB_FAILURES.labels(kind, pool, metrics.label(code), outcome).inc()
     if status == "queued":
         metrics.RETRIES.labels(pool).inc()

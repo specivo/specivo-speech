@@ -107,6 +107,7 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
         webhooks = webhook_loop(settings)
         if webhooks is not None:
             running.append(webhooks)
+        prime_metrics(webhooks=webhooks is not None)
         _set_state(worker_id, "idle")
         gauges.refresh()
         while not stop.wait(HEARTBEAT_SECS):
@@ -125,6 +126,18 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
 # the database is unreachable), so ``GET /v1/admin/status`` shows a housekeeper that
 # keeps its heartbeat but deletes nothing.
 _HEALTH = {True: "idle", False: "error"}
+
+
+def prime_metrics(*, webhooks: bool) -> None:
+    """The series this process exports, at 0 before its first run (``core.metrics.prime``):
+    the retention sweep's deletions and, with delivery on, the webhook attempts."""
+    from specivo_speech.housekeeper import retention
+
+    retention.prime_metrics()
+    if webhooks:
+        from specivo_speech.webhooks import dispatch
+
+        dispatch.prime_metrics()
 
 
 def _stop_all(running: list[Any]) -> None:
