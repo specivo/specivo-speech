@@ -20,7 +20,7 @@ import logging
 import threading
 import time
 
-from specivo_speech.core import metrics
+from specivo_speech.core import metrics, pools
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.failures import WORKER_CRASHED, job_cancelled, job_failed
@@ -48,6 +48,19 @@ def recover_expired_leases(
         if outcome is not None:
             recovered.append((found, outcome))
     return recovered
+
+
+# How a recovered job can end here (else it is queued again).
+_ENDINGS = ("failed", "cancelled")
+
+
+def prime_metrics() -> None:
+    """What a lease recovery counts, at 0: every daemon recovers the jobs of every pool
+    (``jobs.expired_leases`` has no pool filter), so these cover all pools."""
+    pairs = pools.job_types_in(pools.ALL)
+    metrics.prime(metrics.LEASE_LOSSES, [(pool,) for pool in pools.ALL])
+    metrics.prime(metrics.JOBS_FINISHED, [(kind, status, pool) for kind, pool in pairs for status in _ENDINGS])
+    metrics.prime(metrics.JOB_FAILURES, [(kind, pool, str(WORKER_CRASHED["code"]), "failed") for kind, pool in pairs])
 
 
 def _recover_one(found: jobs.ExpiredLease, max_lease_losses: int) -> jobs.LeaseOutcome | None:

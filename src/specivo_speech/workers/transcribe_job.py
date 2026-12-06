@@ -168,7 +168,7 @@ def _finish(
         conn,
         tenant,
         Usage(
-            kind="transcription",
+            kind=pools.TRANSCRIPTION,
             key_id=job.key_id,
             job_id=job.id,
             model_id=facts["model"],

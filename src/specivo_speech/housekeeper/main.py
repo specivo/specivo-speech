@@ -94,6 +94,8 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
     gauges = QueueGauges()
     running: list[Any] = []
     try:
+        delivery = delivery_config(settings)
+        prime_metrics(webhooks=delivery is not None)  # before any loop counts
         loops = [
             loop
             for loop in (
@@ -104,10 +106,8 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
         ]
         for loop in loops:
             running.append(loop.start())
-        webhooks = webhook_loop(settings)
-        if webhooks is not None:
-            running.append(webhooks)
-        prime_metrics(webhooks=webhooks is not None)
+        if delivery is not None:
+            running.append(webhook_loop(delivery))
         _set_state(worker_id, "idle")
         gauges.refresh()
         while not stop.wait(HEARTBEAT_SECS):
@@ -235,17 +235,24 @@ def _blob_sweep(settings: HousekeeperSettings, store: Any) -> Any:
     )
 
 
-def webhook_loop(settings: HousekeeperSettings) -> Any:
-    """The webhook loop, started (``webhooks.dispatch``), unless
-    WEBHOOK_DELIVERY_ENABLED=false or SPEECH_SECRET_KEY is not set (it could sign
-    nothing: it leaves the deliveries pending instead of spending their attempts)."""
+def delivery_config(settings: HousekeeperSettings) -> Any:
+    """The webhook delivery's configuration, or None when it is off:
+    WEBHOOK_DELIVERY_ENABLED=false, or SPEECH_SECRET_KEY not set (it could sign nothing:
+    it leaves the deliveries pending instead of spending their attempts)."""
     if not settings.webhook_delivery_enabled:
         log.info("Webhook delivery is off (WEBHOOK_DELIVERY_ENABLED=false)")
         return None
-    from specivo_speech.webhooks.dispatch import DeliveryConfig, Dispatcher
+    from specivo_speech.webhooks.dispatch import DeliveryConfig
 
     config = DeliveryConfig.from_settings(settings)
     if config.box is None:
         log.warning("Webhook delivery is off: SPEECH_SECRET_KEY is not set")
         return None
+    return config
+
+
+def webhook_loop(config: Any) -> Any:
+    """The webhook loop of ``config``, started (``webhooks.dispatch``)."""
+    from specivo_speech.webhooks.dispatch import Dispatcher
+
     return Dispatcher(config).start()

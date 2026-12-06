@@ -120,11 +120,16 @@ def queue_wait_secs(job: JobRow) -> float:
     return max(0.0, (job.started_at - job.run_after).total_seconds())
 
 
+def aged_label(aged: bool) -> str:
+    """``speech_job_claims_total{aged}``."""
+    return "true" if aged else "false"
+
+
 def _count_claim(job: JobRow, waited: float, aging_secs: float) -> None:
     pool, kind = metrics.label(job.pool), metrics.label(job.type)
     metrics.QUEUE_WAIT.labels(kind, pool).observe(waited)
     aged = aging_secs > 0 and aged_priority(job.priority, waited, aging_secs) > job.priority
-    metrics.JOB_CLAIMS.labels(pool, "true" if aged else "false").inc()
+    metrics.JOB_CLAIMS.labels(pool, aged_label(aged)).inc()
 
 
 def hand_back(job: JobRow, worker_id: uuid.UUID) -> bool:

@@ -163,7 +163,7 @@ class ToolFailed(Exception):
     (killed from outside, e.g. by the kernel's out-of-memory killer: worth another
     attempt)."""
 
-    def __init__(self, reason: str, result: ToolResult) -> None:
+    def __init__(self, reason: RunResult, result: ToolResult) -> None:
         super().__init__(f"{reason} (exit {result.returncode})")
         self.reason = reason
         self.result = result
@@ -469,19 +469,19 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
         try:
             return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
         except ToolFailed as exc:
-            result = exc.reason
+            result = str(exc.reason)
             raise
         except ToolStopped:
-            result = RunResult.STOPPED
+            result = str(RunResult.STOPPED)
             raise
         except SandboxFailed:
-            result = RunResult.SANDBOX
+            result = str(RunResult.SANDBOX)
             raise
         except BaseException:
-            result = RunResult.ERROR
+            result = str(RunResult.ERROR)
             raise
         finally:
-            span.set("media.result", result)
+            span.set("media.result", str(result))
             metrics.MEDIA_TOOL_RUNS.labels(operation, metrics.label(result)).inc()
             metrics.MEDIA_TOOL_SECONDS.labels(operation, metrics.label(result)).observe(time.monotonic() - started)
 
@@ -648,7 +648,7 @@ class _Run:
         self.cpu_secs = usage.ru_utime + usage.ru_stime
         return True
 
-    def _watch(self, proc: subprocess.Popen, started: float) -> str | None:
+    def _watch(self, proc: subprocess.Popen, started: float) -> RunResult | None:
         """Wait for the exit; the reason it is to be killed, or None once it exited."""
         deadline = started + self.limits.wall_secs
         waits = _waits()
@@ -662,7 +662,7 @@ class _Run:
             time.sleep(next(waits))
         return None
 
-    def _judge(self, killed: str | None, result: ToolResult) -> ToolResult:
+    def _judge(self, killed: RunResult | None, result: ToolResult) -> ToolResult:
         if killed == RunResult.STOPPED:
             raise ToolStopped()
         if killed is not None:
@@ -675,7 +675,7 @@ class _Run:
             raise SandboxFailed(f"{launcher.MARKER} {result.stderr[len(marker) :].strip()[:300]}")
         raise ToolFailed(self._reason(code, result), result)
 
-    def _reason(self, code: int, result: ToolResult) -> str:
+    def _reason(self, code: int, result: ToolResult) -> RunResult:
         """Why a tool that exited on its own failed. A crash signal comes first: the
         tool's own words (an out-of-memory message) never hide one."""
         over_cpu = result.cpu_secs >= self.limits.cpu_secs - 0.05
@@ -693,7 +693,7 @@ class _Run:
         return RunResult.SIGNAL
 
     @staticmethod
-    def _exit_reason(code: int, result: ToolResult, *, over_cpu: bool) -> str:
+    def _exit_reason(code: int, result: ToolResult, *, over_cpu: bool) -> RunResult:
         if "file too large" in result.stderr.lower():
             return RunResult.OUTPUT  # EFBIG: RLIMIT_FSIZE with SIGXFSZ ignored (LC_ALL=C: the text is fixed)
         # ffmpeg catches SIGXCPU and exits 255.

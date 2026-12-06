@@ -49,6 +49,8 @@ UNDETERMINED = "und"
 OK = "ok"
 UNEXPECTED = "error"
 NO_MODEL = "none"
+# Documented codes answered by the key check, before ``run`` counts the call.
+_BEFORE_FLOW = frozenset({ErrorCode.RATE_LIMITED})
 
 
 class Slots(asyncio.Semaphore):
@@ -144,7 +146,8 @@ def prime_metrics(model_ids: list[str]) -> None:
     chosen yet) with the error codes; ``speech_recognize_seconds`` of each model's answers
     and ``speech_recognize_wait_seconds`` of each model; all at 0. A few pairs never occur
     (an error of routing with a model, of the audio without one) and stay at 0."""
-    errors = [UNEXPECTED, *dict.fromkeys(str(code) for codes in contract.ERRORS.values() for code in codes)]
+    documented = (str(code) for codes in contract.ERRORS.values() for code in codes if code not in _BEFORE_FLOW)
+    errors = [UNEXPECTED, *dict.fromkeys(documented)]
     metrics.prime(
         metrics.RECOGNIZE_REQUESTS,
         [(model, code) for model in model_ids for code in (OK, *errors)] + [(NO_MODEL, code) for code in errors],

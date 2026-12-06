@@ -46,14 +46,19 @@ RETRY = "retry"
 def is_retryable(exc: BaseException) -> bool:
     """A database ``DataError`` (a value it refuses) fails the same way on every attempt.
     A failed stage is judged by the error it failed with."""
+    cause, _stage = root_cause(exc)
+    return not isinstance(cause, _permanent_types())
+
+
+def _permanent_types() -> tuple[type[BaseException], ...]:
+    """The errors that fail a job at once (everything else is retried)."""
     from sqlalchemy.exc import DataError
 
     from specivo_speech.core.errors import PermanentFileError
     from specivo_speech.pipeline.planner import InvalidPlan
     from specivo_speech.registry.catalogue import UnknownModel
 
-    cause, _stage = root_cause(exc)
-    return not isinstance(cause, (PermanentFileError, UnknownModel, InvalidPlan, DataError))
+    return (PermanentFileError, UnknownModel, InvalidPlan, DataError)
 
 
 def _known_failures() -> list[tuple[type[BaseException], str, str]]:
@@ -73,9 +78,21 @@ def _known_failures() -> list[tuple[type[BaseException], str, str]]:
     ]
 
 
-def known_failure_codes() -> list[str]:
-    """The codes of the known failures, in order, each once."""
-    return list(dict.fromkeys(code for _cls, code, _message in _known_failures()))
+def known_failure_outcomes(pool: str) -> dict[str, tuple[str, ...]]:
+    """The codes of the known failures a job of ``pool`` can carry, each with the outcomes
+    of ``speech_job_failures_total`` it can have: ``failed`` for a permanent error, also
+    ``retry`` for one that is retried (``is_retryable``). A missing model only in the
+    pool that loads models."""
+    from specivo_speech.core import pools
+    from specivo_speech.core.models_dir import ModelNotInstalled
+
+    found: dict[str, tuple[str, ...]] = {}
+    for cls, code, _message in _known_failures():
+        if pool == pools.MEDIA and issubclass(cls, ModelNotInstalled):
+            continue
+        outcomes = ("failed",) if issubclass(cls, _permanent_types()) else (RETRY, "failed")
+        found[code] = tuple(dict.fromkeys(found.get(code, ()) + outcomes))
+    return found
 
 
 def client_error(exc: BaseException, pool: str | None = None) -> dict[str, object]:

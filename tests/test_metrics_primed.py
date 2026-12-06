@@ -80,9 +80,6 @@ def test_the_api_primes_its_routes_rate_limits_and_submissions() -> None:
         _key("speech_jobs_submitted_total", type="edit", pool="media"),
     ]
     _assert_primed(before, expected)
-    # a route's error statuses are counted, but only its successes are timed
-    after = _samples()
-    assert _key("speech_http_request_seconds_count", route="/v1/jobs/{job_id}", method="GET", status="404") not in after
 
 
 async def _realtime_started() -> FastAPI:
@@ -121,7 +118,10 @@ async def test_the_realtime_worker_primes_its_routes_models_and_tools() -> None:
         _key("speech_rate_limit_refusals_total", limit="tenant"),
     ]
     _assert_primed(before, expected)
-    assert _key("speech_recognize_requests_total", model="none", code="ok") not in _samples()
+    after = _samples()
+    assert _key("speech_recognize_requests_total", model="none", code="ok") not in after
+    # answered by the key check, before the call is counted
+    assert _key("speech_recognize_requests_total", model=model, code="rate_limited") not in after
 
 
 async def test_every_documented_route_and_status_is_primed() -> None:
@@ -260,6 +260,95 @@ def test_the_housekeeper_primes_its_deliveries_and_deletions() -> None:
     after = _samples()
     assert all(s in after for s in expected), [s for s in expected if s not in after]
     assert all(after[s] == before.get(s, 0) for s in expected)
+
+
+def test_lease_recovery_series_cover_every_pool() -> None:
+    """Every daemon recovers the jobs of every pool, so an inference-only daemon primes the
+    media pool's lease series too."""
+    from specivo_speech.workers.daemon_main import prime_metrics
+
+    prime_metrics((pools.INFERENCE,), None)
+    after = _samples()
+    media = {"type": "conversion", "pool": "media"}
+    assert _key("speech_job_lease_losses_total", pool="media") in after
+    assert _key("speech_jobs_finished_total", status="failed", **media) in after
+    assert _key("speech_jobs_finished_total", status="cancelled", **media) in after
+    assert _key("speech_job_failures_total", code="worker_crashed", outcome="failed", **media) in after
+
+
+def test_known_failures_are_primed_with_the_outcomes_they_have() -> None:
+    """The primed outcomes follow ``is_retryable``: a missing model is retried, a vanished
+    source fails the job; the media pool loads no model."""
+    from specivo_speech.core.errors import SourceMissing
+    from specivo_speech.core.models_dir import ModelNotInstalled
+    from specivo_speech.queue.failures import _known_failures, is_retryable
+    from specivo_speech.queue.primed import failure_outcomes
+
+    inference = failure_outcomes(pools.INFERENCE)
+    for cls, code, _message in _known_failures():
+        outcomes = inference[code]
+        assert "failed" in outcomes and ("retry" in outcomes or not is_retryable(cls.__new__(cls))), code
+    assert inference["model_not_installed"] == ("retry", "failed")
+    assert not is_retryable(SourceMissing("gone")) and inference["source_missing"] == ("failed",)
+    assert is_retryable(ModelNotInstalled("missing"))
+    assert "model_not_installed" not in failure_outcomes(pools.MEDIA)
+    assert failure_outcomes(pools.MEDIA)["media_failed"] == ("retry", "failed")
+
+
+def test_a_transcription_succeeds_only_in_its_last_pool() -> None:
+    from specivo_speech.queue import primed
+
+    assert "succeeded" not in primed._endings(pools.TRANSCRIPTION, pools.MEDIA)
+    assert "succeeded" in primed._endings(pools.TRANSCRIPTION, pools.INFERENCE)
+    assert "succeeded" in primed._endings(pools.CONVERSION, pools.MEDIA)
+
+
+def test_error_answers_are_counted_but_not_timed() -> None:
+    app = http.SpeechAPI()
+
+    @app.get("/untimed/{item_id}", responses={404: {"description": "Unknown id."}})
+    async def item(item_id: str) -> dict[str, str]:
+        return {"id": item_id}
+
+    observe.prime(app)
+    after = _samples()
+    labels = {"route": "/untimed/{item_id}", "method": "GET"}
+    assert _key("speech_http_requests_total", status="404", **labels) in after
+    assert _key("speech_http_request_seconds_count", status="200", **labels) in after
+    assert _key("speech_http_request_seconds_count", status="404", **labels) not in after
+
+
+def test_the_housekeeper_primes_before_its_loops_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from specivo_speech.core.settings import HousekeeperSettings
+    from specivo_speech.housekeeper import main as housekeeper
+
+    order: list[str] = []
+    monkeypatch.setattr(housekeeper, "prime_metrics", lambda *, webhooks: order.append("prime"))
+
+    class Loop:
+        def start(self) -> Loop:
+            order.append("start")
+            return self
+
+        def stop(self, _secs: float) -> None:
+            pass
+
+    monkeypatch.setattr(housekeeper, "_retention_sweep", lambda *a, **k: Loop())
+    monkeypatch.setattr(housekeeper, "_blob_sweep", lambda *a, **k: None)
+    monkeypatch.setattr(housekeeper, "_register", lambda: None)
+    monkeypatch.setattr(housekeeper, "_set_state", lambda *a: None)
+    monkeypatch.setattr(housekeeper, "QueueGauges", lambda: type("G", (), {"refresh": lambda self: None})())
+    monkeypatch.setattr("specivo_speech.store.migrate.wait_for_schema", lambda *a: True)
+    monkeypatch.setattr("specivo_speech.blob.factory.open_store", lambda settings: None)
+    monkeypatch.setattr("specivo_speech.store.engine.dispose_sync", lambda: None)
+    stop = threading.Event()
+    stop.set()
+    settings = HousekeeperSettings().model_copy(update={"webhook_delivery_enabled": False})
+    monkeypatch.setattr(type(settings), "require_database_password", lambda self: None)
+    housekeeper.run(settings, stop)
+    assert order[:2] == ["prime", "start"]
 
 
 # -- one event moves a primed series from 0 to 1 -------------------------------------
