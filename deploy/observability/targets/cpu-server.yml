@@ -1,0 +1,12 @@
+# Targets of deploy/cpu-server: the probe port (9400)
+# of each service, reached over its own metrics network (profiles/cpu-server.yml).
+- targets: ["speech-api:9400"]
+  labels: {service: speech-api}
+- targets: ["speech-realtime:9400"]
+  labels: {service: speech-realtime}
+- targets: ["speech-daemon:9400"]
+  labels: {service: speech-daemon}
+- targets: ["speech-media:9400"]
+  labels: {service: speech-media}
+- targets: ["speech-housekeeper:9400"]
+  labels: {service: speech-housekeeper}

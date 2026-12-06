@@ -1,0 +1,29 @@
+# Overlay on compose.yml for deploy/gpu-vm/compose.yml (no realtime worker).
+# Prometheus joins each service's own metrics network, speech_metrics_<service>
+# (SPEECH_METRICS_NETWORKS sets the prefix: the deployment's value), and scrapes
+# targets/gpu-vm.yml. Start the deployment first, then:
+#   docker compose -f deploy/observability/compose.yml \
+#     -f deploy/observability/profiles/gpu-vm.yml -p speech-observability up -d
+services:
+  prometheus:
+    volumes:
+      - ./targets/gpu-vm.yml:/etc/prometheus/targets/gpu-vm.yml:ro
+    networks:
+      - metrics_api
+      - metrics_daemon
+      - metrics_media
+      - metrics_housekeeper
+
+networks:
+  metrics_api:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_api
+  metrics_daemon:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_daemon
+  metrics_media:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_media
+  metrics_housekeeper:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_housekeeper

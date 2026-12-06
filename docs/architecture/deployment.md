@@ -94,6 +94,10 @@ flowchart LR
 - **Health checks** (added in 0.3.0). Every service sets `METRICS_PORT=9400` (not published);
   the daemons, the media worker and the housekeeper are checked on its `/healthz`, the API and
   the realtime worker on their service port.
+- **Metrics networks** (added in 0.4.0). Every service with a probe port also joins an internal
+  network of its own, `speech_metrics_<service>`, that only it and Prometheus join; Prometheus
+  joins those instead of the database networks, and the media worker shares no network with
+  another service but the inference daemon's database network (left out of the diagram).
 
 ## GPU machine
 

@@ -4,7 +4,12 @@
 # and /readyz on its own probe port when METRICS_PORT is set (0, the default, is off).
 # Set METRICS_HOST=0.0.0.0 inside a container so Prometheus on the same network can
 # reach it, and never publish that port (no `ports:` entry): the probe port has no key
-# check.
+# check. The compose examples give each such service an internal network of its own,
+# metrics_<service>, that only it and Prometheus join.
+#
+# The targets are the service names of the deployment, in targets/<profile>.yml
+# (file-based discovery): the overlay in profiles/ mounts the lists it needs. Each
+# target carries a `service` label with its compose service name.
 #
 # The queue gauges (speech_jobs_queued, speech_queue_oldest_wait_seconds, ...) come from
 # the housekeeper only; with several housekeepers, aggregate them with max, not sum.
@@ -18,14 +23,5 @@ rule_files:
 
 scrape_configs:
   - job_name: specivo-speech
-    static_configs:
-      - targets: ["speech-api:9400"]
-        labels: {process: api}
-      - targets: ["speech-realtime:9400"]
-        labels: {process: realtime}
-      - targets: ["speech-daemon:9400"]
-        labels: {process: daemon}
-      - targets: ["speech-media:9400"]
-        labels: {process: daemon}
-      - targets: ["speech-housekeeper:9400"]
-        labels: {process: housekeeper}
+    file_sd_configs:
+      - files: [targets/*.yml]

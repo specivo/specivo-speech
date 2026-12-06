@@ -97,7 +97,7 @@ log line, before you rely on it.
 
 Starting the machine when work arrives is the job of a scaler outside the service. It can read
 `speech_jobs_queued{pool="inference"}` from the housekeeper's probe port (`METRICS_PORT`;
-`deploy/observability/prometheus.yml` shows the scrape) or the queue per pool from
+`deploy/observability/targets/` lists the scrape targets) or the queue per pool from
 `GET /v1/admin/status`, and start the machine through the provider. A job submitted while no
 worker is alive waits in the queue; it is not refused.
 
