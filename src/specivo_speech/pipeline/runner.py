@@ -41,6 +41,7 @@ from specivo_speech.pipeline.drivers import DRIVERS, Carry, Route, RouteLoadFail
 from specivo_speech.pipeline.records import FAILED, StageRecord
 from specivo_speech.pipeline.retry import RetryPolicy
 from specivo_speech.pipeline.state import PipelineState
+from specivo_speech.registry.catalogue import ModelEntry
 from specivo_speech.stages import codec
 from specivo_speech.stages.errors import (
     PermanentStageError,
@@ -444,6 +445,34 @@ def _observe_speed(labels: tuple[str, str, str], elapsed: float, audio_ms: int |
     metrics.STAGE_SECONDS.labels(*labels).observe(elapsed)
     if audio_ms and audio_ms > 0:
         metrics.STAGE_RTF.labels(*labels).observe(elapsed / (audio_ms / 1000))
+
+
+# The stage each kind of catalogue entry serves (a recogniser that detects the language
+# also serves ``language_id``).
+_KIND_STAGES: dict[str, StageName] = {
+    "vad": StageName.VAD,
+    "language_id": StageName.LANGUAGE_ID,
+    "recognizer": StageName.RECOGNITION,
+    "aligner": StageName.ALIGNMENT,
+    "diarizer": StageName.DIARIZATION,
+    "punctuator": StageName.PUNCTUATION,
+}
+
+
+def stages_of(entry: ModelEntry) -> list[StageName]:
+    """The stages a catalogue entry can run."""
+    found = [_KIND_STAGES[entry.kind]] if entry.kind in _KIND_STAGES else []
+    if entry.kind == "recognizer" and entry.detects_language:
+        found.append(StageName.LANGUAGE_ID)
+    return found
+
+
+def prime_metrics(entries: Sequence[ModelEntry], device: str) -> None:
+    """``speech_stage_duration_seconds`` and ``speech_stage_rtf`` of every stage each of
+    ``entries`` (the models this worker can load) runs on ``device``, at 0."""
+    labels = [(str(stage), entry.id, device) for entry in entries for stage in stages_of(entry)]
+    metrics.prime(metrics.STAGE_SECONDS, labels)
+    metrics.prime(metrics.STAGE_RTF, labels)
 
 
 def _model_of(planned: PlannedStage) -> str | None:

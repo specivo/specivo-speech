@@ -19,7 +19,7 @@ from specivo_speech.media import convert as media_convert
 from specivo_speech.media.convert import Expectation, Target, check_output, convert, targets, template
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import AudioStream, MediaInfo
-from specivo_speech.media.runner import INPUT, OUTPUT
+from specivo_speech.media.runner import INPUT, OUTPUT, RunResult
 from specivo_speech.media.verify import decoded_ms, parse_progress
 from tests import media_samples
 
@@ -348,7 +348,7 @@ def test_a_tool_killed_from_outside_passes_through_and_leaves_only_the_input(
 
     def killed(*args, **kwargs):
         (work / "output-0.webm").write_bytes(b"partial")
-        raise ToolFailed("signal", ToolResult(returncode=-9, stdout=b"", stderr="", seconds=0.1))
+        raise ToolFailed(RunResult.SIGNAL, ToolResult(returncode=-9, stdout=b"", stderr="", seconds=0.1))
 
     monkeypatch.setattr(media_convert, "run_media_tool", killed)
     with pytest.raises(ToolFailed) as caught:

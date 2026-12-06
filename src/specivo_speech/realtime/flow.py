@@ -20,6 +20,7 @@ from fastapi import Request
 
 from specivo_speech.api.auth import Principal
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
+from specivo_speech.api.v1.routers import recognize as contract
 from specivo_speech.api.v1.services import admission
 from specivo_speech.core import metrics, quotas
 from specivo_speech.core.settings import RealtimeSettings, get_settings
@@ -42,6 +43,14 @@ MAX_PARALLEL_BODIES = 16
 _DECODE_MARGIN_SECS = 1.0
 # The language of a detecting model's answer when it never ran (silence).
 UNDETERMINED = "und"
+
+# ``speech_recognize_*{code}``: an answer, or an error that is no ``ApiError`` (a 500);
+# ``{model}`` before routing chose one.
+OK = "ok"
+UNEXPECTED = "error"
+NO_MODEL = "none"
+# Documented codes answered by the key check, before ``run`` counts the call.
+_BEFORE_FLOW = frozenset({ErrorCode.RATE_LIMITED})
 
 
 class Slots(asyncio.Semaphore):
@@ -110,10 +119,10 @@ class _Clock:
 async def run(request: Request, params: Params) -> Answer:
     """One recognize call, counted in ``speech_recognize_*`` by model and outcome."""
     started = time.monotonic()
-    code = "error"
+    code = UNEXPECTED
     try:
         answer = await _run(request, params)
-        code = "ok"
+        code = OK
         return answer
     except ApiError as exc:
         code = str(exc.code)
@@ -123,12 +132,28 @@ async def run(request: Request, params: Params) -> Answer:
 
 
 def _observe(request: Request, code: str, seconds: float) -> None:
-    model = metrics.label(getattr(request.state, "model_id", None)) or "none"
+    model = metrics.label(getattr(request.state, "model_id", None)) or NO_MODEL
     metrics.RECOGNIZE_REQUESTS.labels(model, metrics.label(code)).inc()
     metrics.RECOGNIZE_SECONDS.labels(model, metrics.label(code)).observe(seconds)
     timings = getattr(request.state, "timings", None) or {}
     if "wait" in timings:
         metrics.RECOGNIZE_WAIT.labels(model).observe(timings["wait"] / 1000)
+
+
+def prime_metrics(model_ids: list[str]) -> None:
+    """``speech_recognize_requests_total`` of each pinned model with ``ok`` and every code
+    the route documents (``api.v1.routers.recognize.ERRORS``), and of ``none`` (no model
+    chosen yet) with the error codes; ``speech_recognize_seconds`` of each model's answers
+    and ``speech_recognize_wait_seconds`` of each model; all at 0. A few pairs never occur
+    (an error of routing with a model, of the audio without one) and stay at 0."""
+    documented = (str(code) for codes in contract.ERRORS.values() for code in codes if code not in _BEFORE_FLOW)
+    errors = [UNEXPECTED, *dict.fromkeys(documented)]
+    metrics.prime(
+        metrics.RECOGNIZE_REQUESTS,
+        [(model, code) for model in model_ids for code in (OK, *errors)] + [(NO_MODEL, code) for code in errors],
+    )
+    metrics.prime(metrics.RECOGNIZE_SECONDS, [(model, OK) for model in model_ids])
+    metrics.prime(metrics.RECOGNIZE_WAIT, [(model,) for model in model_ids])
 
 
 async def _run(request: Request, params: Params) -> Answer:

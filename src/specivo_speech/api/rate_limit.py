@@ -192,6 +192,11 @@ def key_per_minute(rate_limits: Mapping[str, Any] | None) -> int:
     return 0
 
 
+# The names of the request buckets (``speech_rate_limit_refusals_total{limit}``).
+KEY_LIMIT = "key"
+TENANT_LIMIT = "tenant"
+
+
 def limits_of(
     key_id: Hashable, rate_limits: Mapping[str, Any] | None, tenant_id: Hashable, tenant_quotas: Any, settings: Any
 ) -> list[Limit]:
@@ -199,10 +204,10 @@ def limits_of(
     found = []
     per_key = key_per_minute(rate_limits)
     if per_key:
-        found.append(Limit("key", key_id, per_key))
+        found.append(Limit(KEY_LIMIT, key_id, per_key))
     per_tenant = int(quotas.limit(tenant_quotas, quotas.REQUESTS_PER_MINUTE, settings))
     if per_tenant > 0:
-        found.append(Limit("tenant", tenant_id, per_tenant))
+        found.append(Limit(TENANT_LIMIT, tenant_id, per_tenant))
     return found
 
 

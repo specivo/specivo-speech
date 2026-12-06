@@ -206,11 +206,22 @@ def _send(claimed: Claimed, config: DeliveryConfig) -> tuple[int | None, str | N
     return answer.status, None if ok else "http_status", answer.excerpt or None
 
 
+# ``speech_webhook_deliveries_total{result}``: sent, failed and tried again later, out of attempts.
+DELIVERED = "delivered"
+RETRY = "retry"
+FAILED = "failed"
+
+
+def prime_metrics() -> None:
+    """``speech_webhook_deliveries_total`` of every result at 0."""
+    metrics.prime(metrics.WEBHOOK_DELIVERIES, [(DELIVERED,), (RETRY,), (FAILED,)])
+
+
 def attempt(claimed: Claimed, config: DeliveryConfig) -> Outcome:
     status, error, excerpt = _send(claimed, config)
     ok = error is None
     retry_in = None if ok else config.retry_in(claimed.attempts)
-    result = "delivered" if ok else ("failed" if retry_in is None else "retry")
+    result = DELIVERED if ok else (FAILED if retry_in is None else RETRY)
     metrics.WEBHOOK_DELIVERIES.labels(result).inc()
     return Outcome(ok, status, error, excerpt, retry_in=retry_in)
 
