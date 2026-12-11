@@ -1,5 +1,9 @@
 # Specivo Speech
 
+<p align="center">
+  <a href="https://specivo.io/speech/"><img src="https://specivo.io/media/images/12/96/1296382d-62e9-4d96-a71c-df9cb438a0e6-og-card.jpg" alt="Specivo Speech: Your audio. Your models. Your infrastructure." width="820"></a>
+</p>
+
 A self-hosted speech-to-text HTTP service: batch transcription of audio and video files
 and realtime recognition of short phrases, on a CPU or a GPU, with the models running on
 your own hardware.
@@ -14,9 +18,31 @@ your own hardware.
 - **Tenants and scoped keys**, a sandbox for media tools, a model pool within a memory budget,
   and a vulnerability-gated release with signed SBOMs.
 
+It runs on its own and does not need [Specivo](https://github.com/specivo/specivo): any
+application can use it through its HTTP API. Teams that also run Specivo can import its WebVTT,
+SubRip or text output into a Specivo meeting. More on [specivo.io/speech](https://specivo.io/speech/).
+
 **Status: early (0.x).** Since 0.1.0, the first release, the `/v1` API and the transcript format
 only gain fields, endpoints and values. Deployment and configuration may still change between
 releases. No container images are published: build them from a release tag.
+
+## How a job flows
+
+```mermaid
+flowchart LR
+  C[Client] -->|file + key| A[API: keys, quotas, rate limits]
+  A --> Q[(PostgreSQL job queue)]
+  Q --> M[Media worker: prepares audio]
+  M --> Q
+  Q --> I[Inference workers: CPU or GPU]
+  I --> T[Transcript: JSON, WebVTT, SubRip, text]
+  T -->|webhook or polling| C
+```
+
+The API checks the key and the tenant's quotas and queues the job in PostgreSQL. A media worker
+probes and converts the file in a sandbox, and inference workers on a CPU or a GPU run the models.
+The result reaches the client by a signed webhook or by polling. Each part scales on its own: add
+inference workers, or a GPU machine that joins an always-on deployment.
 
 ## Quick start on a CPU
 
