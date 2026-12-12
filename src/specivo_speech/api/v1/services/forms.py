@@ -7,15 +7,18 @@ idempotency key is checked and claimed before a large upload is received.
   unknown part is ``unknown_field``. Starlette spools the file (memory, then a temporary
   file); the upload limits (``api.upload_limits``) cap it while it arrives, and the
   reader caps it once more itself (``max_body``), so a route never depends on the
-  middleware alone.
+  middleware alone. A disk with no room for it is 503 ``busy`` (``room_on_disk``).
 - A JSON text part (``options``, ``metadata``) is validated as JSON of its model; its
   errors are named inside the part: ``location: form``, ``field: options.diarization.mode``.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
-from collections.abc import Collection
+import logging
+from collections.abc import Collection, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,7 +35,9 @@ from specivo_speech.api.v1.errors import (
     bad_request,
     field_errors,
     invalid_params,
+    retry_later,
 )
+from specivo_speech.core.error_text import safe_error
 
 MULTIPART = "multipart/form-data"
 JSON = "application/json"
@@ -40,6 +45,9 @@ JSON = "application/json"
 MAX_TEXT_PART = 64 * 1024
 MAX_JSON_BODY = 64 * 1024
 _CHUNK = 1024 * 1024
+_NO_ROOM = (errno.ENOSPC, errno.EDQUOT)
+
+log = logging.getLogger("api.uploads")
 
 
 def media_type(request: Request) -> str:
@@ -106,10 +114,24 @@ def _capped(receive, limit: int):
     return capped
 
 
+@contextmanager
+def room_on_disk() -> Generator[None]:
+    """A full disk while an upload is spooled (``TMPDIR``) or stored answers 503 ``busy``: the
+    uploads in progress give their space back when they end. Any other error passes."""
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno not in _NO_ROOM:
+            raise
+        log.error("No room on disk for an upload: %s", safe_error(exc))
+        raise retry_later(503, ErrorCode.BUSY, "The service has no room for this upload now; retry later.") from None
+
+
 async def _read_upload(request: Request, text_parts: frozenset[str]) -> Upload:
     if media_type(request) != MULTIPART:
         raise unsupported({MULTIPART})
-    form = await request.form(max_files=1, max_fields=len(text_parts) + 1, max_part_size=MAX_TEXT_PART)
+    with room_on_disk():
+        form = await request.form(max_files=1, max_fields=len(text_parts) + 1, max_part_size=MAX_TEXT_PART)
     file: UploadFile | None = None
     texts: dict[str, str] = {}
     errors: list[FieldError] = []

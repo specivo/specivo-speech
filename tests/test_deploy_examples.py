@@ -405,6 +405,47 @@ def test_the_database_overlays(profile: str, overlay: str, tmp_path: Path) -> No
         assert db_net["name"] == "speech_db"
 
 
+@_compose
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_the_bundled_database_gets_an_owner_that_is_no_superuser(profile: str, tmp_path: Path) -> None:
+    compose = _render(profile, OVERLAYS["postgres"], tmp_path)
+    postgres = compose["services"]["postgres"]
+    env = postgres["environment"]
+    assert env["POSTGRES_USER"] == "postgres" and env["SCHEMA_OWNER"] == "speech"
+    assert env["SCHEMA_OWNER_PASSWORD"] == OWNER_PASSWORD
+    migrate = compose["services"][MIGRATE[profile]]["environment"]
+    assert migrate.get("DATABASE_USER", "speech") == "speech"  # cpu-server: from .env
+    [config] = postgres["configs"]
+    assert config["target"].startswith("/docker-entrypoint-initdb.d/") and config["target"].endswith(".sh")
+    script = compose["configs"][config["source"]]["content"].replace("$$", "$")
+    assert "CREATEROLE NOSUPERUSER" in script and "ALTER ROLE CURRENT_USER PASSWORD NULL" in script
+    assert OWNER_PASSWORD not in script
+
+
+def _has_read_only_root(service: dict) -> bool:
+    return service.get("read_only") is True and any(str(t).startswith("/tmp:") for t in service.get("tmpfs", []))
+
+
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_the_services_have_a_read_only_root_and_a_scratch_volume_of_their_own(profile: str) -> None:
+    """All but the GPU daemons (not tried with the NVIDIA runtime). Uploads and job inputs go to
+    a volume on disk: each service has its own, so none reads another's."""
+    compose = _load(PROFILES[profile][0])
+    services = _long_running(compose)
+    writable = {name for name, service in services.items() if not _has_read_only_root(service)}
+    assert writable == ({"daemon"} if profile == "gpu-vm" else set())
+    scratch: dict[str, str] = {}
+    for name, service in services.items():
+        mounts = [str(v) for v in service.get("volumes", []) if str(v).endswith(":/data/scratch")]
+        if mounts:
+            volume = mounts[0].split(":")[0]
+            assert volume in compose["volumes"] and volume not in scratch.values(), name
+            scratch[name] = volume
+            env = service["environment"]
+            assert "/data/scratch" in (env.get("TMPDIR"), env.get("SCRATCH_DIR")), name
+    assert {name.removeprefix("speech-") for name in scratch} >= {"api", "media"}
+
+
 def test_the_gpu_pool_verifies_the_databases_certificate_by_default() -> None:
     """The pool reaches a database on another host: TLS with verify-full unless .env says
     otherwise (libpq's PGSSLMODE; a parameter in DATABASE_URL wins)."""

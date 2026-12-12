@@ -52,8 +52,8 @@ x-observability-env: &observability-env
 # The folder must belong to the container user: create blobs and models in it (docker would
 # create them as root), then chown -R 10005:10005 on those two
 # (see docs/operators/data-directory.md, which also moves existing volumes into it and
-# overrides a single mount in compose.override.yml). The media worker's scratch stays a
-# named volume: it holds nothing worth keeping.
+# overrides a single mount in compose.override.yml). The scratch volumes stay
+# named volumes: they hold nothing worth keeping.
 # - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
 #   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
 #   (the default), never download, and load only installed models. Install them first
@@ -145,9 +145,18 @@ services:
       <<: [*db-env, *observability-env, *retention-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
+      TMPDIR: /data/scratch
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
       ROUTING_RULES: ${ROUTING_RULES:-}
+    # Read-only root. An upload is spooled to TMPDIR while it arrives: a disk-backed volume,
+    # not tmpfs, since memory is the wrong place for it. At the defaults up to
+    # MAX_CONCURRENT_UPLOADS (8) x MAX_UPLOAD_BYTES (2 GiB) = 16 GiB at once; a full volume
+    # answers 503 `busy` and frees what it took. /tmp holds nothing large.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
     volumes:
+      - api-scratch:/data/scratch
       - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -213,12 +222,19 @@ services:
       <<: [*db-env, *observability-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
+      SCRATCH_DIR: /data/scratch
       DEVICE: cpu
       COMPUTE_TYPE: int8
       TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
       MODELS_READ_ONLY: "true"
+    # Read-only root. Models are read from /models, results go to the blob store; with S3 the
+    # copy of a job's input is on this disk-backed volume. /tmp: small library caches.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=0700,uid=10005,gid=10005
     volumes:
+      - daemon-scratch:/data/scratch
       - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
     # An internal network with PostgreSQL only: the daemon makes no outbound calls
@@ -342,6 +358,8 @@ services:
 
 volumes:
   blobs:
+  api-scratch:
+  daemon-scratch:
   media-scratch:
 
 networks:

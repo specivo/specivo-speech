@@ -48,8 +48,8 @@ x-observability-env: &observability-env
 # The folder must belong to the container user: create blobs and models in it (docker would
 # create them as root), then chown -R 10005:10005 on those two
 # (see docs/operators/data-directory.md, which also moves existing volumes into it and
-# overrides a single mount in compose.override.yml). The media worker's scratch stays a
-# named volume: it holds nothing worth keeping.
+# overrides a single mount in compose.override.yml). The scratch volumes stay
+# named volumes: they hold nothing worth keeping.
 # - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
 #   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
 #   (the default), never download, and load only installed models. Install them first
@@ -137,9 +137,18 @@ services:
       <<: [*db-env, *observability-env, *retention-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
+      TMPDIR: /data/scratch
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
       ROUTING_RULES: ${ROUTING_RULES:-}
+    # Read-only root. An upload is spooled to TMPDIR while it arrives: a disk-backed volume,
+    # not tmpfs, since memory is the wrong place for it. At the defaults up to
+    # MAX_CONCURRENT_UPLOADS (8) x MAX_UPLOAD_BYTES (2 GiB) = 16 GiB at once; a full volume
+    # answers 503 `busy` and frees what it took. /tmp holds nothing large.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
     volumes:
+      - api-scratch:/data/scratch
       - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -310,6 +319,7 @@ services:
 
 volumes:
   blobs:
+  api-scratch:
   media-scratch:
 
 networks:

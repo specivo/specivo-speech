@@ -23,9 +23,10 @@ volume, not a folder (compose then stops with an undefined volume).
 | `$SPEECH_DATA_DIR/models` | `/models` | inference daemon and realtime worker (read-only), the one-off `models` service (read-write) | all |
 | `$SPEECH_DATA_DIR/postgres` | `/var/lib/postgresql` | the bundled PostgreSQL container (`compose.postgres.yml`) | all, with that overlay |
 
-The folders `blobs`, `models` and `postgres` are the whole layout. The media worker's scratch
-space stays a named volume (`media-scratch`): it holds temporary audio and nothing worth
-keeping or backing up. `MODELS_HOST_DIR` still overrides the models folder alone. With
+The folders `blobs`, `models` and `postgres` are the whole layout. The scratch space of
+the API, the CPU daemon and the media worker stays in named volumes (`api-scratch`,
+`daemon-scratch`, `media-scratch`): they hold uploads on their way in and temporary audio, nothing
+worth keeping or backing up. `MODELS_HOST_DIR` still overrides the models folder alone. With
 `BLOB_STORE=s3` nothing is mounted at `/data/blobs`, and the `blobs` folder stays unused.
 
 Every service that shares a kind of data mounts the same host folder, so the API, the daemon,

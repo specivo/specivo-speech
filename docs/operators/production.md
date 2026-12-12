@@ -182,8 +182,10 @@ bits or owners a network mount fakes; keep those in order yourself. See
   0.3.0 the daemons and the housekeeper can have one too, on the probe port (`METRICS_PORT`), as
   the compose examples do ([Monitoring](monitoring.md#the-probe-port)).
 - Keep at least one daemon running at all times: lease recovery runs in the daemons.
-- With a read-only root file system, give every container a small writable `/tmp`: the images
-  point matplotlib's cache there (`MPLCONFIGDIR=/tmp/matplotlib`), as the compose examples do.
+- Run every container with a read-only root file system, as the compose examples do (all but the
+  GPU daemons), and give the API a disk volume for uploads ([Uploads](blob-storage.md#uploads)).
+  Each container also needs a small writable `/tmp`: the images
+  point matplotlib's cache there (`MPLCONFIGDIR=/tmp/matplotlib`).
 - Run a housekeeper (`specivo-speech housekeeper`): webhook delivery, expiry, tenant purges and
   the blob sweep run only there. Give only it a way out to webhook receivers (outbound `443`);
   keep the daemons on internal networks ([Outbound requests](../security/egress.md)). A stop

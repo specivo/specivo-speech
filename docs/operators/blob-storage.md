@@ -116,6 +116,22 @@ deleted when its step ends, on errors too. When `SCRATCH_DIR` is empty, the base
   The compose examples give it a disk-backed volume, `media-scratch`, on `/data/scratch`. Do not
   use tmpfs for it: tmpfs counts against the container's memory limit.
 
+### Uploads
+
+The API spools an upload to the directory `TMPDIR` names while it arrives, then writes it to the
+blob store. The compose examples point `TMPDIR` at a disk-backed volume, `api-scratch`, on
+`/data/scratch`, and run the API with a read-only root (added in 0.4.0).
+
+- **Size:** `MAX_CONCURRENT_UPLOADS` x `MAX_UPLOAD_BYTES` in the worst case, 8 x 2 GiB = 16 GiB
+  with the defaults. With `BLOB_STORE=local` the blob store needs room for the stored copies
+  besides. Memory is the wrong place for this: tmpfs counts against the container's memory limit.
+- **When it is full**, the upload that finds no room gets 503 `busy` with `Retry-After` and the API
+  logs an error. Its spooled part is freed at once, other requests go on, and the next try works
+  when running uploads have ended. A full blob store directory (`BLOB_STORE=local`) answers the
+  same.
+- The spooled files have no name in the directory, so nothing is left after a crash and nothing
+  needs to be backed up.
+
 ## Logs
 
 Sweep and store logs carry ids, sizes and counts only: no file names and no content.

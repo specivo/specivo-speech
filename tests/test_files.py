@@ -89,6 +89,29 @@ class TestUpload:
         assert error(resp, 413)["code"] == "too_large"
         assert _rows(files) == [] and _blob_files(test_settings) == []
 
+    @pytest.mark.parametrize("where", ["spool", "store"])
+    async def test_a_full_disk_is_503_busy(self, client: AsyncClient, test_settings, monkeypatch, where: str) -> None:
+        """The volume uploads are spooled to, or the blob store's, has no room."""
+        import errno
+
+        from starlette.requests import Request
+
+        from specivo_speech.blob.local import LocalBlobStore
+
+        async def no_room(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def no_room_to_store(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        if where == "spool":
+            monkeypatch.setattr(Request, "_get_form", no_room)
+        else:
+            monkeypatch.setattr(LocalBlobStore, "_put", no_room_to_store)
+        resp = await _post(client)
+        assert error(resp, 503)["code"] == "busy" and int(resp.headers["retry-after"]) >= 1
+        assert _rows(files) == [] and _blob_files(test_settings) == []
+
     async def test_an_oversized_body_is_refused_before_it_is_parsed(
         self, client: AsyncClient, test_settings, monkeypatch
     ) -> None:
