@@ -543,7 +543,7 @@ def test_the_connection_probes_against_the_test_database(db, store_engines) -> N
         engine.dispose()
 
 
-@pytest.mark.parametrize("process", ["daemon", "housekeeper", "api"])
+@pytest.mark.parametrize("process", ["daemon", "housekeeper", "api", "realtime"])
 def test_the_connection_checks_of_each_process(db, environ, process: str) -> None:
     from specivo_speech.store import guard
     from tests.conftest import TEST_POOLER, database_env
@@ -552,7 +552,8 @@ def test_the_connection_checks_of_each_process(db, environ, process: str) -> Non
         environ.setenv(name, value)
     environ.setenv("ENVIRONMENT", "development")
     with guard.unguarded():
-        results = {r.name: r for r in cli.connection_checks(process, cli._settings(process))}
+        s = cli._settings(process)
+        results = {r.name: r for r in cli.connection_checks(process, cli._database_settings(process, s), pool=s)}
     expected = {"db_tls", "db_pooler", "db_connections", "db_migration_path", "db_role_timeouts"}
     if process == "daemon":
         expected.add("queue_listen")

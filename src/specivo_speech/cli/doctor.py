@@ -168,7 +168,7 @@ def _database_checks(process: str, s: Any) -> list[Result]:
     results = [database.schema(current, migrate.head_revision()), role, database.owner(me)]
     if hasattr(s, "migrate_on_start"):
         results.append(config.migrate_on_start(s.migrate_on_start, me.owns_schema or me.superuser))
-    return results + connection_checks(process, _database_settings(process, s))
+    return results + connection_checks(process, _database_settings(process, s), pool=s)
 
 
 def _sqlite_checks() -> list[Result]:
@@ -200,9 +200,10 @@ _POOLS = {
 _WORKER_POOL = ("worker_db_pool_size", "worker_db_pool_max_overflow")
 
 
-def connection_checks(process: str, s: Any) -> list[Result]:
+def connection_checks(process: str, s: Any, pool: Any = None) -> list[Result]:
     """TLS, the pooler, LISTEN, the connection budget, the migration path, the leases and
-    the role's timeouts (``doctor.database``)."""
+    the role's timeouts (``doctor.database``). ``pool`` holds the process's pool settings when
+    they are not on ``s`` (the realtime worker's own pool, next to the API's database settings)."""
     from sqlalchemy.pool import NullPool
 
     from specivo_speech.doctor import database
@@ -228,7 +229,8 @@ def connection_checks(process: str, s: Any) -> list[Result]:
             delivered = _delivered(probe) if listens else None
             results.append(database.queue_listen(listens, delivered, s.queue_poll_secs))
         size, overflow = _POOLS.get(process, _WORKER_POOL)
-        need = getattr(s, size) + getattr(s, overflow) + (1 if listens else 0)
+        sizes = s if pool is None else pool
+        need = getattr(sizes, size) + getattr(sizes, overflow) + (1 if listens else 0)
         results.append(database.connections(need, server, s.database_pooler))
     finally:
         probe.dispose()
