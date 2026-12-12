@@ -91,8 +91,11 @@ def config_checks(process: str, s: Any) -> list[Result]:
     from specivo_speech.doctor import config
 
     results = [config.environment(s.environment if hasattr(s, "environment") else "production")]
-    if hasattr(s, "database_url_value"):
-        results.append(config.db_url(s.database_url_value, s.migration_database_url_value, s.database_pooler))
+    database = _database_settings(process, s)
+    if hasattr(database, "database_url_value"):
+        results.append(
+            config.db_url(database.database_url_value, database.migration_database_url_value, database.database_pooler)
+        )
     if process in ("api", "realtime"):
         results.append(config.forwarded_allow_ips(s.proxy_headers, s.forwarded_allow_ips))
     if process in ("api", "housekeeper"):

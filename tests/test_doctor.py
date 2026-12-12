@@ -553,7 +553,12 @@ def test_the_connection_checks_of_each_process(db, environ, process: str) -> Non
     environ.setenv("ENVIRONMENT", "development")
     with guard.unguarded():
         s = cli._settings(process)
-        results = {r.name: r for r in cli.connection_checks(process, cli._database_settings(process, s), pool=s)}
+        # The production path: the pool settings are the process's own, the database settings
+        # come from _database_settings (the realtime worker's connect with the API's).
+        results = {r.name: r for r in cli._database_checks(process, s)}
+        # The configuration checks read the database URL of the same settings (the realtime
+        # worker has none of its own: it connects with the API's).
+        configured = {r.name for r in cli.config_checks(process, s)}
     expected = {"db_tls", "db_pooler", "db_connections", "db_migration_path", "db_role_timeouts"}
     if process == "daemon":
         expected.add("queue_listen")
@@ -561,7 +566,8 @@ def test_the_connection_checks_of_each_process(db, environ, process: str) -> Non
         expected.add("service_leases")
     if TEST_POOLER:
         expected.add("db_server_tls")  # PgBouncer's own link to the test database
-    assert set(results) == expected
+    assert expected <= set(results)
+    assert "db_url" in configured, process
     assert results["db_pooler"].status is not FAIL
     if TEST_POOLER:
         # The test database runs with TLS on, and PgBouncer's server_tls_sslmode defaults to prefer.
