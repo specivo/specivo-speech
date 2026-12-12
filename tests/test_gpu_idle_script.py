@@ -72,3 +72,28 @@ def test_a_failure_is_passed_on_without_a_marker(tmp_path: Path, fake_docker: Pa
 def test_with_idle_exit_code_zero_no_exit_is_idle(tmp_path: Path, fake_docker: Path) -> None:
     # IDLE_EXIT_CODE 0 is the plain exit: the code alone says nothing, so nothing is marked.
     assert _run(tmp_path, fake_docker, exit_code=0, idle_code="0") == (0, False)
+
+
+def _run_with_stderr(tmp_path: Path, fake_bin: Path, exit_code: int, idle_code: str) -> tuple[int, str]:
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_EXIT_CODE": str(exit_code),
+        "FAKE_IDLE_EXIT_CODE": idle_code,
+        "SPEECH_GPU_IDLE_MARKER": str(tmp_path / "speech-gpu-idle"),
+    }
+    result = subprocess.run(["sh", str(SCRIPT)], cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
+    return result.returncode, result.stderr
+
+
+@pytest.mark.parametrize("idle_code", ["0", ""])
+def test_an_idle_code_of_zero_or_none_is_warned_about(tmp_path: Path, fake_docker: Path, idle_code: str) -> None:
+    """With no usable code the host action can never run: the script says so on every run."""
+    code, stderr = _run_with_stderr(tmp_path, fake_docker, exit_code=0, idle_code=idle_code)
+    assert code == 0
+    assert "IDLE_EXIT_CODE is 0 or unset" in stderr
+
+
+def test_a_usable_idle_code_is_not_warned_about(tmp_path: Path, fake_docker: Path) -> None:
+    _, stderr = _run_with_stderr(tmp_path, fake_docker, exit_code=99, idle_code="99")
+    assert "IDLE_EXIT_CODE" not in stderr

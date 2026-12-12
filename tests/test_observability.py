@@ -561,3 +561,28 @@ def test_an_empty_otel_variable_is_removed_so_the_sdk_sees_it_unset() -> None:
     environ = {"OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_SERVICE_NAME": "speech", "LOG_LEVEL": ""}
     observability.drop_empty_otel_variables(environ)
     assert environ == {"OTEL_SERVICE_NAME": "speech", "LOG_LEVEL": ""}
+
+
+def test_start_removes_an_empty_otel_variable_before_the_sdk_is_set_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``observability.start`` scrubs the empty OTEL_* variables before anything reads them."""
+    import os
+    from types import SimpleNamespace
+
+    from specivo_speech.core import observability as observability_module
+
+    seen: dict[str, bool] = {}
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+    monkeypatch.setattr(observability_module.metrics, "configure", lambda **kwargs: None)
+    monkeypatch.setattr(observability_module.metrics, "started", lambda process, version: None)
+
+    def tracing_setup(process: str, settings: object) -> None:
+        seen["endpoint_present"] = "OTEL_EXPORTER_OTLP_ENDPOINT" in os.environ
+
+    monkeypatch.setattr(observability_module.tracing, "setup", tracing_setup)
+    monkeypatch.setattr(
+        observability_module.probe_server, "start", lambda host, port, ready: SimpleNamespace(stop=lambda: None)
+    )
+    # Only the three attributes start() reads: a stand-in for the settings object.
+    settings = SimpleNamespace(metrics_tenant_label=False, metrics_host="127.0.0.1", metrics_port=0)
+    observability_module.start("test", settings)  # ty: ignore[invalid-argument-type]
+    assert seen == {"endpoint_present": False}
