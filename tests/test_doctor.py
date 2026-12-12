@@ -260,12 +260,48 @@ def _address(url: str):
         ("postgresql://db.example.test/speech?sslmode=require", WARN),
         ("postgresql://db.example.test/speech", WARN),
         ("postgresql://192.0.2.10/speech?sslmode=disable", WARN),
+        # libpq connects to the query's host/hostaddr, not the URL's: every one must be local.
+        ("postgresql:///speech?host=db.remote.example", WARN),
+        ("postgresql://postgres/speech?host=db.remote.example", WARN),
+        ("postgresql://postgres/speech?hostaddr=192.0.2.10", WARN),
+        ("postgresql://postgres/speech?host=postgres,db.remote.example", WARN),
+        ("postgresql://db.remote.example/speech?host=/run/postgresql", PASS),
+        ("postgresql://db.remote.example/speech?host=127.0.0.1,::1", PASS),
     ],
 )
 def test_db_tls(url: str, status: Status) -> None:
     result = database.tls(_address(url), True, "none")
     assert result.status is status
     assert "example.test" not in result.detail
+
+
+@pytest.mark.parametrize(
+    ("url", "status"),
+    [
+        ("postgresql://db.example.test/speech?sslmode=require", FAIL),
+        ("postgresql://db.example.test/speech", FAIL),
+        ("postgresql:///speech?host=db.remote.example", FAIL),
+        ("postgresql://db.example.test/speech?sslmode=disable", WARN),  # said explicitly
+        ("postgresql://postgres/speech", PASS),
+    ],
+)
+def test_db_tls_fails_without_tls_to_a_remote_host(url: str, status: Status) -> None:
+    assert database.tls(_address(url), False, "none").status is status
+
+
+@pytest.mark.parametrize(
+    ("pooler", "ssl", "address", "status"),
+    [
+        ("none", False, "192.0.2.10", None),
+        ("transaction", True, "192.0.2.10", PASS),
+        ("transaction", False, None, PASS),
+        ("transaction", False, "127.0.0.1", PASS),
+        ("session", False, "192.0.2.10", WARN),
+    ],
+)
+def test_db_server_tls(pooler: str, ssl: bool, address, status) -> None:
+    result = database.server_tls(pooler, ssl, address)
+    assert (result.status if result else None) is status
 
 
 @pytest.mark.parametrize(
@@ -370,9 +406,27 @@ def test_service_leases_lists_the_holders() -> None:
         Lease("blob_sweep", "holder-a", now, now + timedelta(minutes=5)),
         Lease("retention_sweep", "holder-b", now - timedelta(hours=1), now - timedelta(minutes=1)),
     ]
-    detail = database.leases(rows, now).detail
-    assert "blob_sweep: holder-a until 2026-01-02 03:09:05Z" in detail and "retention_sweep: free" in detail
+    rows[1] = Lease("retention_sweep", "holder-b", now - timedelta(hours=1), now - timedelta(hours=1))  # given back
+    result = database.leases(rows, now)
+    assert result.status is PASS
+    assert "blob_sweep: holder-a until 2026-01-02 03:09:05Z" in result.detail
+    assert "retention_sweep: free" in result.detail
     assert database.leases([], now).status is PASS
+
+
+def test_service_leases_warns_on_a_lease_never_given_back() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from specivo_speech.store.repos.leases import Lease
+
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    stale = Lease("retention_sweep", "holder-b", now - timedelta(hours=1), now - timedelta(minutes=1))
+    result = database.leases([stale], now)
+    assert result.status is WARN and "without giving it back" in result.detail
+
+
+def test_the_pooler_probe_times_out() -> None:
+    assert database.pooler("transaction", None, 6432, 5432).status is WARN
 
 
 @pytest.mark.parametrize(("ms", "status"), [(0, WARN), (60_000, PASS)])
@@ -418,8 +472,13 @@ def test_the_connection_checks_of_each_process(db, environ, process: str) -> Non
         expected.add("queue_listen")
     if process == "housekeeper":
         expected.add("service_leases")
+    if TEST_POOLER:
+        expected.add("db_server_tls")  # PgBouncer's own link to the test database
     assert set(results) == expected
     assert results["db_pooler"].status is not FAIL
+    if TEST_POOLER:
+        # The test database runs with TLS on, and PgBouncer's server_tls_sslmode defaults to prefer.
+        assert results["db_server_tls"].status is PASS, results["db_server_tls"].detail
     if process == "daemon":
         assert results["queue_listen"].status is PASS, results["queue_listen"].detail
     if TEST_POOLER != "transaction":

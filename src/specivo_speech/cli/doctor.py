@@ -174,16 +174,18 @@ def connection_checks(process: str, s: Any) -> list[Result]:
     address = s.address()
     probe = make_sync_engine(s, poolclass=NullPool)
     try:
-        first, _ = database.backend_pids(probe)
         with probe.connect() as conn:
             url_port, server_port = database.ports(conn)
             in_use = database.ssl_in_use(conn)
+            server_ssl, server_address = database.server_link(conn)
             server = database.server_connections(conn)
             timeout_ms = database.idle_in_transaction_ms(conn)
+        first = database.backend_pids_within(probe)
         results = [
             database.tls(address, in_use, s.database_pooler, s.tls_defaults()),
             database.pooler(s.database_pooler, first, address.port or 5432, server_port if url_port else None),
         ]
+        results += [r for r in [database.server_tls(s.database_pooler, server_ssl, server_address)] if r]
         listens = process in ("daemon", "media") and s.listens()
         if process in ("daemon", "media"):
             delivered = _delivered(probe) if listens else None
@@ -193,7 +195,7 @@ def connection_checks(process: str, s: Any) -> list[Result]:
         results.append(database.connections(need, server, s.database_pooler))
     finally:
         probe.dispose()
-    results.append(_migration_path(s))
+    results += _migration_path(s)
     if process == "housekeeper":
         from specivo_speech.store.repos import leases
 
@@ -210,22 +212,27 @@ def _delivered(engine: Any) -> bool:
     return probe_delivery(engine)
 
 
-def _migration_path(s: Any) -> Result:
+def _migration_path(s: Any) -> list[Result]:
+    """Where migrations run, and the TLS of that route (``MIGRATION_DATABASE_URL``)."""
     from specivo_speech.doctor import database
     from specivo_speech.store import migrate
     from specivo_speech.store.engine import make_migration_engine
 
     migrate_on_start = bool(getattr(s, "migrate_on_start", False))
     if not s.has_migration_url:
-        return database.migration_path(False, migrate_on_start, s.database_pooler, None, None)
+        return [database.migration_path(False, migrate_on_start, s.database_pooler, None, None)]
     engine = make_migration_engine(s)
     try:
-        first, _ = database.backend_pids(engine)
+        first = database.backend_pids_within(engine)
         with engine.connect() as conn:
             owns = migrate.owns_schema(conn)
+            in_use = database.ssl_in_use(conn)
     finally:
         engine.dispose()
-    return database.migration_path(True, migrate_on_start, s.database_pooler, first, owns)
+    return [
+        database.migration_path(True, migrate_on_start, s.database_pooler, first, owns),
+        database.tls(s.migration_address(), in_use, "none", s.tls_defaults(), name="db_migration_tls"),
+    ]
 
 
 def exit_code(results: list[Result], strict: bool) -> int:

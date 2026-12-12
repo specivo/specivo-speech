@@ -34,6 +34,8 @@ Every connection counts against the database's ``max_connections`` (or the poole
 
 from __future__ import annotations
 
+import ipaddress
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,8 +65,12 @@ SCHEMES = {
     "postgres": "postgresql+psycopg",
     "postgresql+psycopg": "postgresql+psycopg",
 }
-# Query parameters that would put a credential into the URL.
-_CREDENTIAL_PARAMS = frozenset({"user", "password"})
+# Query parameters that would put a credential (or a file or service entry that holds one)
+# into the URL.
+_CREDENTIAL_PARAMS = frozenset({"user", "password", "sslpassword", "passfile", "service"})
+# libpq's parameter names: lower-case letters and underscores. Anything else (a space, an
+# escape) is refused rather than guessed at: libpq and this check must read the same key.
+_PARAM_NAME = re.compile(r"[a-z_]+")
 
 Pooler = Literal["none", "session", "transaction"]
 
@@ -88,6 +94,19 @@ class DatabaseAddress:
         """The last value of query parameter ``name`` (libpq's rule), or None."""
         values = [value for key, value in self.query if key == name]
         return values[-1] if values else None
+
+    def hosts(self) -> list[str | None]:
+        """The hosts libpq really connects to: the ``host`` and ``hostaddr`` parameters (each
+        a comma list) when the URL has them, else the URL's host (None: libpq's default, a
+        Unix socket)."""
+        listed = [self.param(name) for name in ("host", "hostaddr")]
+        hosts = [entry.strip() or None for value in listed if value is not None for entry in value.split(",")]
+        return hosts or [self.host]
+
+    def is_local(self) -> bool:
+        """Every host it connects to is this machine (a Unix socket or loopback) or a
+        service of the bundled compose stack."""
+        return all(is_local_host(host) for host in self.hosts())
 
     def url(self, username: str | None, password: str | None) -> URL:
         """The SQLAlchemy URL (``str()`` and ``repr()`` mask the password)."""
@@ -125,8 +144,14 @@ def parse_database_url(value: str, variable: str = "DATABASE_URL") -> DatabaseAd
             "(or DATABASE_PASSWORD_FILE) instead"
         )
     query = tuple(parse_qsl(parts.query, keep_blank_values=True))
+    for key, _ in query:
+        if not _PARAM_NAME.fullmatch(key):
+            raise ValueError(f"{variable}: {key!r} is not a libpq parameter name (lower-case letters and _ only)")
     if {key for key, _ in query} & _CREDENTIAL_PARAMS:
-        raise ValueError(f"{variable} must not hold credentials (user or password in the query): use DATABASE_USER")
+        raise ValueError(
+            f"{variable} must not hold credentials (user, password, sslpassword, passfile or service in the "
+            "query): use DATABASE_USER and DATABASE_PASSWORD"
+        )
     if parts.fragment:
         raise ValueError(f"{variable}: a URL fragment ('#...') is not allowed")
     try:
@@ -138,6 +163,21 @@ def parse_database_url(value: str, variable: str = "DATABASE_URL") -> DatabaseAd
         raise ValueError(f"{variable}: name one database after the host, e.g. postgresql://db.example.test/speech")
     host = unquote(parts.hostname) if parts.hostname else None
     return DatabaseAddress(driver, host, port, unquote(path), query)
+
+
+# Hosts that are a service of the bundled compose stack: TLS is not needed there (the
+# project's internal network).
+BUNDLED_HOSTS = frozenset({"localhost", "postgres", "pgbouncer"})
+
+
+def is_local_host(host: str | None) -> bool:
+    """A Unix socket (None or a path), loopback, or a bundled service name."""
+    if host is None or host.startswith("/") or host in BUNDLED_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def read_password_file(path: Path) -> str:

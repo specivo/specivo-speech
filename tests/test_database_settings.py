@@ -90,6 +90,50 @@ def test_credentials_in_the_url_are_refused(env: pytest.MonkeyPatch, url: str) -
     assert "secret" not in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://db.example.test/speech?sslpassword=secret",
+        "postgresql://db.example.test/speech?passfile=/run/secrets/pgpass",
+        "postgresql://db.example.test/speech?service=speech",
+    ],
+)
+def test_files_and_services_that_hold_credentials_are_refused(env: pytest.MonkeyPatch, url: str) -> None:
+    env.setenv("DATABASE_URL", url)
+    with pytest.raises(ConfigurationError, match="must not hold credentials"):
+        DatabaseSettings()
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["%20password=secret", "%20sslmode=disable", "sslmode%00=disable", "SSLMODE=disable", "ssl-mode=disable", "=x"],
+)
+def test_a_parameter_name_libpq_could_read_otherwise_is_refused(env: pytest.MonkeyPatch, query: str) -> None:
+    """A key with a space, an escape or capitals is refused, not guessed at: the check and
+    libpq must read the same parameter."""
+    env.setenv("DATABASE_URL", f"postgresql://db.example.test/speech?{query}")
+    with pytest.raises(ConfigurationError, match="not a libpq parameter name"):
+        DatabaseSettings()
+
+
+@pytest.mark.parametrize(
+    ("url", "hosts", "local"),
+    [
+        ("postgresql://postgres/speech", ["postgres"], True),
+        ("postgresql:///speech", [None], True),
+        ("postgresql:///speech?host=db.remote.example", ["db.remote.example"], False),
+        ("postgresql://postgres/speech?host=a.example,b.example", ["a.example", "b.example"], False),
+        ("postgresql://postgres/speech?hostaddr=192.0.2.10", ["192.0.2.10"], False),
+        ("postgresql://db.remote.example/speech?host=/run/postgresql", ["/run/postgresql"], True),
+        ("postgresql://db.remote.example/speech?host=x&host=127.0.0.1", ["127.0.0.1"], True),  # the last one wins
+    ],
+)
+def test_the_hosts_libpq_connects_to(url: str, hosts: list, local: bool) -> None:
+    address = parse_database_url(url)
+    assert address.hosts() == hosts
+    assert address.is_local() is local
+
+
 @pytest.mark.parametrize("url", ["sqlite:///data/speech.db", "mysql://db.example.test/speech", "db.example.test"])
 def test_other_schemes_are_refused(env: pytest.MonkeyPatch, url: str) -> None:
     env.setenv("DATABASE_URL", url)

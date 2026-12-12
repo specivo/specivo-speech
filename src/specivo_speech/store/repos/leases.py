@@ -51,9 +51,11 @@ def take(conn: Connection, name: str, holder: str, ttl_secs: float) -> bool:
 
 @cross_tenant
 def release(conn: Connection, name: str, holder: str) -> bool:
-    """Give lease ``name`` up if ``holder`` holds it (it expires now); False otherwise."""
+    """Give lease ``name`` up if ``holder`` holds it; False otherwise. It expires at once,
+    marked as given back: ``expires_at = acquired_at`` (a lease that merely ran out keeps
+    its later ``expires_at``, which ``doctor`` reports)."""
     t = service_leases
-    stmt = update(t).where(t.c.name == name, t.c.holder == holder).values(expires_at=utcnow())
+    stmt = update(t).where(t.c.name == name, t.c.holder == holder).values(expires_at=t.c.acquired_at)
     return conn.execute(stmt).rowcount > 0
 
 

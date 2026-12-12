@@ -101,51 +101,78 @@ def not_postgresql() -> Result:
 
 # -- the connection: TLS, pooler, wake-ups, connection budget, migration path ----------------------
 
-# Hosts that are this machine or a service of the bundled compose stack: TLS is not needed there.
-BUNDLED_HOSTS = frozenset({"localhost", "postgres", "pgbouncer"})
+
+def tls(
+    address: DatabaseAddress,
+    in_use: bool | None,
+    pooler: str,
+    defaults: Mapping[str, str] | None = None,
+    name: str = "db_tls",
+) -> Result:
+    """TLS to the database: required (``verify-full``) for anything but a local or bundled
+    host. Every host libpq may connect to counts (``host=``/``hostaddr=`` in the query win
+    over the URL's host). ``in_use``: whether the connection uses TLS (None: not probed);
+    ``defaults``: libpq's environment (PGSSLMODE, ...), used where the URL sets nothing."""
+    state = {True: "in use", False: "not in use", None: "unknown"}[in_use]
+    behind = "; behind a pooler this is the link to the pooler" if pooler != "none" else ""
+    if address.is_local():
+        return passed(name, f"a local or bundled database host: TLS {state}{behind}")
+    defaults = defaults or {}
+    mode = address.param("sslmode") or defaults.get("sslmode") or "prefer"
+    if mode == "disable":
+        return warned(name, "sslmode=disable to a remote database: only on a private link that is encrypted already")
+    if in_use is False:
+        return failed(name, f"TLS is not in use to a remote database host (sslmode={mode}): set sslmode=verify-full")
+    if mode == "verify-full":
+        key = address.param("sslkey") or defaults.get("sslkey")
+        return _client_key(key, name) or passed(name, f"sslmode=verify-full: TLS {state}{behind}")
+    if mode == "verify-ca":
+        return warned(name, "sslmode=verify-ca checks the certificate's authority, not the host name: use verify-full")
+    return warned(name, f"sslmode={mode} to a remote database: set sslmode=verify-full (and sslrootcert) in the URL")
 
 
-def is_local_host(host: str | None) -> bool:
-    """A Unix socket, loopback, or a bundled service name."""
-    if host is None or host.startswith("/") or host in BUNDLED_HOSTS:
-        return True
+def server_tls(pooler: str, server_ssl: bool | None, server_address: str | None) -> Result | None:
+    """Behind a pooler, the pooler's own link to PostgreSQL (``pg_stat_ssl`` of the server
+    process): plaintext is fine only to the bundled server on the project's network."""
+    if pooler == "none":
+        return None
+    name = "db_server_tls"
+    if server_ssl:
+        return passed(name, "the pooler reaches PostgreSQL over TLS")
+    if server_address is None or _is_loopback(server_address):
+        return passed(name, "the pooler reaches PostgreSQL over a local socket or loopback")
+    return warned(
+        name,
+        f"the pooler reaches PostgreSQL at {server_address} without TLS: fine only for the bundled server on "
+        "the project's internal network; else set PGBOUNCER_SERVER_TLS_SSLMODE=verify-full",
+    )
+
+
+def _is_loopback(address: str) -> bool:
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return ipaddress.ip_address(address).is_loopback
     except ValueError:
         return False
 
 
-def tls(
-    address: DatabaseAddress, in_use: bool | None, pooler: str, defaults: Mapping[str, str] | None = None
-) -> Result:
-    """TLS to the database: required (``verify-full``) for anything but a local or bundled host.
-    ``defaults``: libpq's environment (PGSSLMODE, ...), used where the URL sets nothing."""
-    name = "db_tls"
-    state = {True: "in use", False: "not in use", None: "unknown"}[in_use]
-    behind = "; behind a pooler this is the link to the pooler" if pooler != "none" else ""
-    if is_local_host(address.host):
-        return passed(name, f"a local or bundled database host: TLS {state}{behind}")
-    defaults = defaults or {}
-    mode = address.param("sslmode") or defaults.get("sslmode") or "prefer"
-    if mode == "verify-full":
-        key = address.param("sslkey") or defaults.get("sslkey")
-        return _client_key(key) or passed(name, f"sslmode=verify-full: TLS {state}{behind}")
-    if mode == "verify-ca":
-        return warned(name, "sslmode=verify-ca checks the certificate's authority, not the host name: use verify-full")
-    if mode == "disable":
-        return warned(name, "sslmode=disable to a remote database: only on a private link that is encrypted already")
-    return warned(name, f"sslmode={mode} to a remote database: set sslmode=verify-full (and sslrootcert) in the URL")
+def server_link(conn: Connection) -> tuple[bool | None, str | None]:
+    """The server process's own TLS state (``pg_stat_ssl``) and the address it was reached on
+    (null over a socket): behind a pooler, the pooler's link."""
+    row = conn.execute(
+        text("SELECT (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()), host(inet_server_addr())")
+    ).one()
+    return row[0], row[1]
 
 
-def _client_key(key: str | None) -> Result | None:
+def _client_key(key: str | None, name: str) -> Result | None:
     if key is None:
         return None
     try:
         mode = Path(key).stat().st_mode
     except OSError:
-        return failed("db_tls", "the client key (sslkey) cannot be read")
+        return failed(name, "the client key (sslkey) cannot be read")
     if mode & (stat.S_IRWXG | stat.S_IRWXO):
-        return warned("db_tls", "the client key (sslkey) is readable by others than its owner: chmod 0600")
+        return warned(name, "the client key (sslkey) is readable by others than its owner: chmod 0600")
     return None
 
 
@@ -154,6 +181,22 @@ def ssl_in_use(conn: Connection) -> bool | None:
     dbapi = getattr(conn.connection, "dbapi_connection", None)
     pgconn = getattr(dbapi, "pgconn", None)
     return None if pgconn is None else bool(pgconn.ssl_in_use)
+
+
+# How long the pooler probe may wait (a pooler with no free server connection queues it).
+PROBE_TIMEOUT_SECS = 15.0
+
+
+def backend_pids_within(engine: Engine, timeout: float = PROBE_TIMEOUT_SECS) -> list[int] | None:
+    """``backend_pids``'s first list, or None when the probe does not finish in ``timeout``
+    seconds (it runs in a daemon thread that is left behind then)."""
+    import threading
+
+    found: list[list[int]] = []
+    thread = threading.Thread(target=lambda: found.append(backend_pids(engine)[0]), daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return found[0] if found else None
 
 
 def backend_pids(engine: Engine, rounds: int = 3) -> tuple[list[int], list[int]]:
@@ -182,14 +225,21 @@ def ports(conn: Connection) -> tuple[int | None, int]:
     return row[0], row[1]
 
 
-def pooler(declared: str, first: list[int], url_port: int | None, server_port: int | None) -> Result:
-    """``DATABASE_POOLER`` against what the connection shows."""
+def pooler(declared: str, first: list[int] | None, url_port: int | None, server_port: int | None) -> Result:
+    """``DATABASE_POOLER`` against what the connection shows (``first`` None: the probe timed out)."""
     name = "db_pooler"
-    transaction_pooling = len(set(first)) > 1
-    if transaction_pooling:
+    if first is None:
+        return warned(name, f"the probe got no second connection within {PROBE_TIMEOUT_SECS:g}s: pool exhausted?")
+    if len(set(first)) > 1:
         if declared != "transaction":
             return failed(name, "transaction pooling detected: set DATABASE_POOLER=transaction")
         return passed(name, "DATABASE_POOLER=transaction: transaction pooling detected")
+    return _session_kept(declared, url_port, server_port)
+
+
+def _session_kept(declared: str, url_port: int | None, server_port: int | None) -> Result:
+    """The client connection kept its server process: no transaction pooling seen."""
+    name = "db_pooler"
     if declared == "transaction":
         return warned(name, "DATABASE_POOLER=transaction, but the connection kept its server process")
     intermediary = url_port is not None and server_port is not None and url_port != server_port
@@ -271,15 +321,24 @@ def migration_path(
 
 
 def leases(rows: list[Any], now: datetime) -> Result:
-    """The run leases (housekeeper): who holds each, until when."""
+    """The run leases (housekeeper): who holds each, until when. A lease that ran out without
+    being given back (``expires_at`` past, and not the release mark ``expires_at ==
+    acquired_at``) means its last run crashed or overran its time."""
     if not rows:
         return passed("service_leases", "no run has taken a lease yet")
-    parts = [
-        f"{row.name}: {row.holder} until {row.expires_at:%Y-%m-%d %H:%M:%S}Z"
-        if row.expires_at > now
-        else f"{row.name}: free"
-        for row in rows
-    ]
+    parts: list[str] = []
+    stale: list[str] = []
+    for row in rows:
+        if row.expires_at > now:
+            parts.append(f"{row.name}: {row.holder} until {row.expires_at:%Y-%m-%d %H:%M:%S}Z")
+        elif row.expires_at > row.acquired_at:
+            stale.append(
+                f"{row.name}: {row.holder} ran past {row.expires_at:%Y-%m-%d %H:%M:%S}Z without giving it back"
+            )
+        else:
+            parts.append(f"{row.name}: free")
+    if stale:
+        return warned("service_leases", "; ".join(stale + parts) + " (a run crashed or overran its time)")
     return passed("service_leases", "; ".join(parts))
 
 
