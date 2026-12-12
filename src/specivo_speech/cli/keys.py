@@ -446,8 +446,8 @@ def _usage(conn: Any, tenant_id: Any, args: argparse.Namespace) -> int:
     kept_from = usage_kept_from(now, RetentionSettings().retention_limits().usage_months)
     if kept_from is not None and start < kept_from:
         print(
-            f"note: usage records from before {kept_from:%Y-%m-%d} UTC are deleted (RETENTION_USAGE_MONTHS): "
-            "these sums leave them out",
+            f"note: usage records from before {kept_from:%Y-%m-%d} UTC may already be deleted "
+            "(RETENTION_USAGE_MONTHS): these sums may be incomplete",
             file=sys.stderr,
         )
     return 0

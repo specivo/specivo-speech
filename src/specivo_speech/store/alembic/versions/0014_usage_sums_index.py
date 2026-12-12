@@ -5,9 +5,12 @@ Revises: 0013_reservations_and_parking
 
 ``ix_usage_records_tenant_id_at`` gains ``kind`` and ``audio_ms`` (as key columns: SQLite has
 no INCLUDE), so the audio quotas' day and month sums, which run while a submit holds its
-tenant's row lock, read the index only. The new index is built before the old one is dropped:
-on PostgreSQL writes to ``usage_records`` wait for the build (reads only from the drop until
-the commit).
+tenant's row lock, read the index only.
+
+Locks (PostgreSQL): building the new index blocks writes to ``usage_records``, dropping the old
+one reads too, until the commit. Alembic runs a whole upgrade in one transaction, so the locks
+of the revisions before this one in the same upgrade (0013: ``jobs``, exclusively) are held
+while this index builds: stop the services for the upgrade.
 """
 
 from __future__ import annotations

@@ -95,7 +95,7 @@ class Limits:
 
 
 def usage_kept_from(now: datetime, months: int | None) -> datetime | None:
-    """Usage records from before this time are deleted (None: kept for ever): the start of
+    """Usage records from before this time may be deleted (None: kept for ever): the start of
     the UTC month ``months`` before the one ``now`` is in. So the current month, which the
     quotas sum, and the ``months`` before it are always whole."""
     if months is None:

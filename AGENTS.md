@@ -348,9 +348,10 @@ Rules:
   every row and blob of the tenant except `usage_records`.
   Usage records have no `expires_at`: the sweep deletes those from before the start of the UTC month
   `RETENTION_USAGE_MONTHS` (13) before the current one (`core.retention.usage_kept_from`), of every
-  tenant, in pages by id (`usage.expire`: the primary key, no index on `at`); only the housekeeper's
-  role may. The current month is always whole: the quotas sum it, from
-  `ix_usage_records_tenant_id_at_kind_audio_ms` alone.
+  tenant, in pages by id (`usage.expire`: the primary key, no index on `at`), counted from the
+  earlier of the database's clock and its own; only the housekeeper's role may. The current month is
+  always whole: the quotas sum it, from `ix_usage_records_tenant_id_at_kind_audio_ms` alone. The
+  compose examples pass every `RETENTION_*` setting (`tests/test_deploy_examples.py` checks it).
   Rows stored before 0.2.0 get a date only from the operator's `retention backfill`
   (`housekeeper/backfill.py`), by the same rules as new rows (`core.retention.source_expiry`,
   `new_job_expiry`, `job_periods`); never date old rows on their own (that deletes data).

@@ -80,7 +80,8 @@ rest of the run, and the others go on.
    [calls in flight](quotas.md#recognize-calls-in-flight).
 8. **Webhook deliveries** and outbox events older than `WEBHOOK_DELIVERIES_KEEP_DAYS` are
    deleted.
-9. **Usage records** from before the window of `RETENTION_USAGE_MONTHS` are deleted.
+9. **Usage records** from before the window of `RETENTION_USAGE_MONTHS` are deleted, as the last
+   step of the run.
 
 So nothing outlives its expiry by much more than one sweep interval, unless more is due than a
 run deletes in `HOUSEKEEPER_SWEEP_MAX_SECS`; then the next runs catch up. The blob sweep (`BLOB_SWEEP_SECS`) also runs in the
@@ -94,14 +95,22 @@ housekeeper keeps those of the current UTC month and of the `RETENTION_USAGE_MON
 months before it, and deletes older ones: on any day of December 2026 the records from
 1 November 2025 on are kept. So a record is kept for at least that many months, each month goes as
 a whole, at the first sweep after a UTC month begins, and the month the quotas count is always
-complete. `0` keeps usage records for ever. A negative value, or one that is not a whole number,
-stops the API and the housekeeper at start.
+complete. `0` keeps usage records for ever; an empty value means the default (13), not "for ever". A
+negative value, or one that is not a whole number, stops the API and the housekeeper at start.
+
+- **A deletion cannot be undone.** Raising the window, or setting `0`, brings nothing back: it only
+  keeps what is still there. Set it before the housekeeper first runs with a shorter one, and
+  export the sums you need for longer.
+- **Give every process the same value**: the API, the housekeeper and the commands. The housekeeper
+  deletes by its own value; the API and `tenants usage` only report theirs.
+- The window is counted from the earlier of the database's clock and the housekeeper's, so one
+  clock set far ahead deletes nothing too early.
+- A page is `HOUSEKEEPER_SWEEP_BATCH` rows, but at least 500.
 
 The window is one for the deployment: it applies to every tenant, suspended and purged ones too.
 The deletions leave no receipt. `speech_retention_deleted_total{kind="usage_records"}` and the
-`retention.run` row of the audit log count them. Sums of a period before the window leave the
-deleted records out: the API answers `records_from`, the start of the window, and the command
-prints a note. Export the sums first if you need them for longer.
+`retention.run` row of the audit log count them. Sums of a period before the window may be
+incomplete: the API answers `records_from`, the start of the window, and the command prints a note.
 
 ### Running it
 

@@ -33,6 +33,14 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     return monkeypatch
 
 
+@pytest.fixture
+def small_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The step's pages are as small as the sweeper's batch."""
+    from specivo_speech.housekeeper import retention
+
+    monkeypatch.setattr(retention, "MIN_USAGE_PAGE", 1)
+
+
 def _kept_from(months: int) -> datetime:
     found = usage_kept_from(helpers.db_now(), months)
     assert found is not None
@@ -101,7 +109,9 @@ class TestWindow:
 
 
 class TestSweep:
-    def test_old_records_of_every_tenant_go(self, north: Tenant, south: Tenant, tmp_path: Any) -> None:
+    def test_old_records_of_every_tenant_go(
+        self, north: Tenant, south: Tenant, tmp_path: Any, small_pages: None
+    ) -> None:
         """In small pages, whatever the tenant's status; the first instant of the window stays."""
         start = _kept_from(13)
         old = [start - timedelta(days=90 - n) for n in range(5)] + [start - timedelta(microseconds=1)]
@@ -145,14 +155,43 @@ class TestSweep:
         assert _sweep(tmp_path, months=0).usage_records == 0
         assert _count() == 1
 
-    def test_records_out_of_order_do_not_hold_up_the_others(self, north: Tenant, tmp_path: Any) -> None:
+    def test_records_out_of_order_do_not_hold_up_the_others(
+        self, north: Tenant, tmp_path: Any, small_pages: None
+    ) -> None:
         """A page with a few newer records in it (the clock was set back) is not the last."""
         now, old = helpers.db_now(), _kept_from(13) - timedelta(days=1)
         _records(north, now, now, old, old, now, old)
         assert _sweep(tmp_path, batch=3).usage_records == 3
         assert _times(north) == [now] * 3
 
-    def test_two_housekeepers_at_once_delete_each_record_once(self, north: Tenant, tmp_path: Any) -> None:
+    def test_a_small_batch_does_not_stop_at_a_few_newer_records(self, north: Tenant, tmp_path: Any) -> None:
+        _records(north, *[helpers.db_now()] * 400, _kept_from(13) - timedelta(days=1))
+        assert _sweep(tmp_path, batch=1).usage_records == 1
+
+    @pytest.mark.parametrize("ahead", ["database", "process"])
+    def test_one_clock_far_ahead_deletes_nothing_early(
+        self, north: Tenant, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, ahead: str
+    ) -> None:
+        """The window goes by the earlier clock: 400 days ahead of it, neither the database's nor
+        the process's clock deletes a record inside it."""
+        from specivo_speech.housekeeper import retention
+
+        days = 400
+        now = helpers.db_now()
+        early = now - timedelta(days=days) if ahead == "database" else now
+        helpers.skew_app_clock(monkeypatch, retention, timedelta(days=-days if ahead == "database" else days))
+        start = usage_kept_from(early, 13)
+        assert start is not None
+        _records(north, start - timedelta(seconds=1), start, now)
+        assert _sweep(tmp_path).usage_records == 1
+        assert _times(north)[0] == start
+
+    def test_it_is_the_last_step(self, tmp_path: Any) -> None:
+        assert [name for name, _ in _sweeper(tmp_path).steps()][-2:] == ["audit_log", "usage_records"]
+
+    def test_two_housekeepers_at_once_delete_each_record_once(
+        self, north: Tenant, tmp_path: Any, small_pages: None
+    ) -> None:
         old = _kept_from(13) - timedelta(days=40)
         _records(north, *(old + timedelta(minutes=n) for n in range(200)), helpers.db_now())
         reports: list[RetentionReport] = []
@@ -188,13 +227,12 @@ class TestSweep:
 
 @pytest.mark.parametrize("read", ["used_audio_ms", "recognized_audio"])
 def test_the_quota_sums_read_the_index_only(north: Tenant, read: str) -> None:
+    """The index holds all they read. (Whether PostgreSQL prefers it to a bitmap scan also
+    depends on what was vacuumed, which a test cannot decide: that plan is switched off.)"""
     now = helpers.db_now()
     for kind in ("transcription", "recognize"):
         _records(north, *(_kept_from(6) + timedelta(minutes=n) for n in range(5000)), kind=kind)
         _records(north, *[now] * 100, kind=kind)
-    engine = sync_engine().execution_options(isolation_level="AUTOCOMMIT")
-    with guard.unguarded(), engine.connect() as conn:
-        conn.execute(text("VACUUM ANALYZE usage_records" if conn.dialect.name == "postgresql" else "ANALYZE"))
     if read == "used_audio_ms":
         [plan] = _plans_of(lambda conn: consumption.used_audio_ms(conn, north.context, "month"), north)
     else:
@@ -228,6 +266,9 @@ def _plans_of(work: Any, tenant: Tenant | None = None) -> list[str]:
         event.remove(engine, "before_cursor_execute", record)
     explain = "EXPLAIN" if engine.dialect.name == "postgresql" else "EXPLAIN QUERY PLAN"
     with guard.unguarded(), begin() as conn:
+        if tenant is not None and engine.dialect.name == "postgresql":
+            conn.execute(text("SET LOCAL enable_bitmapscan = off"))
+            conn.execute(text("SET LOCAL enable_seqscan = off"))
         return [
             "\n".join(str(row[-1]) for row in conn.exec_driver_sql(f"{explain} {sql}", parameters))
             for sql, parameters in statements
@@ -256,7 +297,7 @@ class TestReports:
         from specivo_speech.cli.keys import tenants_main
 
         assert tenants_main(["usage", "north", "--from", "2020-01-01"]) == 0
-        assert f"before {_kept_from(13):%Y-%m-%d} UTC are deleted (RETENTION_USAGE_MONTHS)" in capsys.readouterr().err
+        assert f"before {_kept_from(13):%Y-%m-%d} UTC may already be deleted" in capsys.readouterr().err
         assert tenants_main(["usage", "north"]) == 0
         assert capsys.readouterr().err == ""
         clean_env.setenv("RETENTION_USAGE_MONTHS", "0")

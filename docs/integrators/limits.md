@@ -219,10 +219,10 @@ A field is `null` when the rows are not grouped by it (`model_id` is also `null`
 jobs). `audio_ms` is the audio processed and `compute_ms` the processing time, both in
 milliseconds.
 
-`records_from` (added in 0.4.0) is the start of the UTC month from which usage records are kept, by
-default 13 months before the current one; older records are deleted. A period before it is not an
-error: its sums leave the deleted records out, so a period wholly before it answers an empty
-`data`. `null` means the records are kept for ever.
+`records_from` (added in 0.4.0) is the start of the period the deployment keeps usage records for: a
+UTC month, by default 13 months before the current one. Older records may already be deleted. A
+period before it is not an error, but its sums may be incomplete, or `data` empty. `null` means
+that the deployment deletes no usage records by age.
 
 Since 0.4.0 a job that ran on a remote engine also has `remote_call` records (one per call to
 the vendor). Their audio is the job's own audio again, so `audio_ms` leaves it out unless the

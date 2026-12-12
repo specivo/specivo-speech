@@ -65,8 +65,8 @@ class UsageList(ResponseModel):
     end: datetime = Field(alias="to", serialization_alias="to")
     group_by: list[str]
     records_from: datetime | None = Field(
-        description="Usage records from before this time (the start of a UTC month) are deleted: sums of an "
-        "earlier period leave them out. Null: kept for ever. Added in 0.4.0."
+        description="Usage records from before this time (the start of a UTC month) may already be deleted: "
+        "sums of an earlier period may be incomplete. Null: the deployment deletes none by age. Added in 0.4.0."
     )
     data: list[UsageRow]
 

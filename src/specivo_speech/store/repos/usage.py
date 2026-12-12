@@ -128,10 +128,11 @@ def expire(conn: Connection, before: datetime, after_id: int, limit: int) -> Exp
     """Delete the records from before ``before`` among the next ``limit`` after ``after_id``,
     of every tenant, whatever its status.
 
-    Pages go by id, through the primary key: ids are given in the order the records are
-    written, so the oldest come first, no index on ``at`` is needed, and a page without an
-    old record means there are none left. (A few records out of order, after a clock step,
-    are deleted once they are old too.)"""
+    Pages go by id, through the primary key, so no index on ``at`` is needed: ids are given
+    in the order the records are written, so the oldest come first. A page without an old
+    record ends the run. That is a stop rule, not a proof: after a step of the clock old
+    records may follow a whole page of newer ones, and then stay until those are old too
+    (never the other way round: ``before`` is checked on every record deleted)."""
     page = (
         select(usage_records.c.id, usage_records.c.at)
         .where(usage_records.c.id > after_id)

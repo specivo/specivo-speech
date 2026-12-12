@@ -80,7 +80,7 @@ Rows go only through `audit_log_expire(batch)`, a `SECURITY DEFINER` function of
 owner with a fixed `search_path`, which the housekeeper's role alone may run: it deletes rows
 older than `audit_settings.retention_days` (365 by default; 0 keeps every row; never less than 30
 days), at most `batch` (1 to 10 000) a call, and records an `audit_log.expired` row. The
-housekeeper calls it as the last step of every retention run. Only the schema owner reads or
+housekeeper calls it near the end of every retention run. Only the schema owner reads or
 changes the retention: `specivo-speech audit retention [DAYS]`.
 
 The schema owner (and a superuser) can still change the table; the log protects against the

@@ -31,10 +31,10 @@ waits for the next run). A row that fails is logged and skipped; the others go o
 7. **Webhook deliveries** and outbox events older than ``WEBHOOK_DELIVERIES_KEEP_DAYS``.
 8. **Expiry notices** (added in 0.3.0, ``housekeeper.notices``): ``file.expiring`` events
    for files that expire within ``WEBHOOK_FILE_EXPIRING_HOURS``.
-9. **Usage records** (added in 0.4.0) from before the window of ``RETENTION_USAGE_MONTHS``
-   (``core.retention.usage_kept_from``, on the database's clock), of every tenant, suspended
-   and purged ones too.
-10. **Audit rows** past the audit log's own retention.
+9. **Audit rows** past the audit log's own retention.
+10. **Usage records** (added in 0.4.0) from before the window of ``RETENTION_USAGE_MONTHS``
+   (``core.retention.usage_kept_from``), of every tenant, suspended and purged ones too. Last:
+   a long first run must not use up the time of the other steps.
 
 Every step finds its rows across tenants (``@cross_tenant``, through a partial index on
 the expiry) and deletes each tenant's rows in a transaction of that tenant, checking the
@@ -82,6 +82,9 @@ log = logging.getLogger("housekeeper.retention")
 IN_USE_DELAY_SECS = 3600
 # File tombstones are kept at least this long (a receipt names them, a job may still).
 MIN_TOMBSTONE_SECS = 7 * DAY
+# The smallest page of the usage records step, whatever the batch: it stops at a page without an
+# old record, so a tiny page could stop it at a few records out of order.
+MIN_USAGE_PAGE = 500
 
 
 @dataclass
@@ -240,8 +243,8 @@ class RetentionSweeper:
             ("recognize_calls", self._recognize_calls),
             ("webhook_deliveries", self._webhook_deliveries),
             ("expiry_notices", self._expiry_notices),
-            ("usage_records", self._usage_records),
             ("audit_log", self._audit_log),
+            ("usage_records", self._usage_records),
         ]
 
     def run_once(self, stop: threading.Event | None = None) -> RetentionReport:
@@ -474,14 +477,18 @@ class RetentionSweeper:
         report.expiry_notices += written
         report.errors += failed
 
-    # -- 9. usage records ------------------------------------------------------------
+    # -- 10. usage records -----------------------------------------------------------
 
     def _usage_records(self, report: RetentionReport, budget: _Budget) -> None:
+        """The window is counted from the earlier of the database's clock and this process's: one
+        clock far ahead must not delete records that cannot be brought back."""
         with begin() as conn:
-            before = usage_kept_from(clock.now(conn), self.limits.usage_months)
+            now = min(clock.now(conn), datetime.now(UTC))
+        before = usage_kept_from(now, self.limits.usage_months)
+        page_size = max(self.batch, MIN_USAGE_PAGE)
         last_id: int | None = 0
         while before is not None and last_id is not None and not budget.spent():
             with begin() as conn:
-                page = usage.expire(conn, before, last_id, self.batch)
+                page = usage.expire(conn, before, last_id, page_size)
             report.usage_records += page.deleted
             last_id = page.last_id

@@ -44,7 +44,7 @@ specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
 - `tenants usage` sums the tenant's usage records: `--from` (default: the start of this UTC
   month) and `--to` (exclusive, default: now) take an ISO date or time in UTC, `--group-by` a
   comma list of `day`, `month`, `kind` and `model` (default `kind`). A period that starts before the
-  window of `RETENTION_USAGE_MONTHS` gets a note on stderr: its older records are deleted
+  window of `RETENTION_USAGE_MONTHS` gets a note on stderr: its older records may already be deleted
   ([Usage records](retention.md#usage-records)).
 - `--egress-allow` (added in 0.3.0) narrows the private networks the tenant's webhooks may call:
   a comma list of CIDRs inside `EGRESS_ALLOW_CIDRS`, `none` for public addresses only, or
