@@ -5,7 +5,7 @@ the stored data lives on the host.
 
 | `SPEECH_DATA_DIR` | What the services mount |
 |---|---|
-| unset (the default) | Named Docker volumes for blobs (and PostgreSQL's data, where the example runs its own PostgreSQL). The models directory is `./models` next to the compose file, as before |
+| unset (the default) | Named Docker volumes for blobs (and PostgreSQL's data, with the bundled PostgreSQL of `compose.postgres.yml`). The models directory is `./models` next to the compose file, as before |
 | set | A fixed folder layout under that path, bind-mounted into every service that shares the data |
 
 Remove `MODELS_HOST_DIR` from a `.env` copied from an older `.env.example` (it set `./models`):
@@ -21,7 +21,7 @@ volume, not a folder (compose then stops with an undefined volume).
 |---|---|---|---|
 | `$SPEECH_DATA_DIR/blobs` | `/data/blobs` | API, inference daemon, media worker, housekeeper (`BLOB_STORE=local`) | all |
 | `$SPEECH_DATA_DIR/models` | `/models` | inference daemon and realtime worker (read-only), the one-off `models` service (read-write) | all |
-| `$SPEECH_DATA_DIR/postgres` | `/var/lib/postgresql` | the example's own PostgreSQL container | `gpu-vm`, `local` |
+| `$SPEECH_DATA_DIR/postgres` | `/var/lib/postgresql` | the bundled PostgreSQL container (`compose.postgres.yml`) | all, with that overlay |
 
 The folders `blobs`, `models` and `postgres` are the whole layout. The media worker's scratch
 space stays a named volume (`media-scratch`): it holds temporary audio and nothing worth
@@ -67,7 +67,7 @@ sudo mkdir -p "$SPEECH_DATA_DIR"/blobs
 # Blobs: copy the volume's contents, keeping owners and times.
 docker run --rm -v PROJECT_blobs:/from:ro -v "$SPEECH_DATA_DIR"/blobs:/to \
     --user 0 alpine sh -c 'cp -a /from/. /to/'
-# PostgreSQL (examples with their own database), only between the same major version:
+# PostgreSQL (with the bundled database, compose.postgres.yml), only between the same major version:
 sudo mkdir -p "$SPEECH_DATA_DIR"/postgres
 docker run --rm -v PROJECT_postgres_data:/from:ro -v "$SPEECH_DATA_DIR"/postgres:/to \
     --user 0 alpine sh -c 'cp -a /from/. /to/'

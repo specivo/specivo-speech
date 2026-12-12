@@ -15,7 +15,7 @@ operator's commands (`keys`, `tenants`, `retention`, `audit`, `roles`). The serv
 | `speech_worker` | a daemon with the inference pool (or both pools) | jobs (read, update), files, job events, transcripts (insert), deletion receipts, usage records, outbox events (insert), workers; read tenants and lock a tenant's row |
 | `speech_media` | a daemon with the media pool only | the same as `speech_worker` without transcripts |
 | `speech_realtime` | the realtime worker | read keys and record their use; tenants read only; usage records; append to the audit log |
-| `speech_housekeeper` | the housekeeper | expiry and purges (delete on the tenant tables but usage records), webhook delivery and the outbox (it inserts the `file.deleted` and `file.expiring` events it causes), the blob sweep, the queue gauges, workers; append to the audit log; run `audit_log_expire` |
+| `speech_housekeeper` | the housekeeper | expiry and purges (delete on the tenant tables but usage records), webhook delivery and the outbox (it inserts the `file.deleted` and `file.expiring` events it causes), the blob sweep, the sweeps' run leases (`service_leases`: take, renew, give back, never delete), the queue gauges, workers; append to the audit log; run `audit_log_expire` |
 
 The exact matrix, column by column, is `MATRIX` in `src/specivo_speech/store/roles.py`. None of
 the roles has DDL, `TRUNCATE`, `REFERENCES` or `TRIGGER` rights; each is created `LOGIN
@@ -36,10 +36,16 @@ SPEECH_DB_PASSWORD_REALTIME=... SPEECH_DB_PASSWORD_HOUSEKEEPER=... \
 specivo-speech roles list          # each role: ok, missing, or how its rights differ
 specivo-speech roles grant --rotate  # new passwords (from the same variables)
 specivo-speech roles sql           # the SQL for a DBA, without passwords
+specivo-speech roles grant --create --pgbouncer-userlist FILE   # and write PgBouncer's auth_file
+specivo-speech roles sql --pgbouncer-auth-query                 # SQL for PgBouncer's auth_query
 ```
 
-A password comes from `SPEECH_DB_PASSWORD_<ROLE>` or `SPEECH_DB_PASSWORD_<ROLE>_FILE`; on a
-terminal, a role without one gets a random password, printed once. The command turns a password
+The schema owner's commands connect over `MIGRATION_DATABASE_URL` (else `DATABASE_URL`), never
+through a pooler's user list: the owner is never a PgBouncer user.
+
+A password comes from `SPEECH_DB_PASSWORD_<ROLE>` or `SPEECH_DB_PASSWORD_<ROLE>_FILE`. A role
+being created without one gets a random password, printed once, but only when the command runs
+on a terminal; an existing role's password is never replaced by one nobody asked for. The command turns a password
 into a SCRAM-SHA-256 verifier itself: the server, its statement log and `pg_stat_statements`
 never see the password.
 
@@ -49,9 +55,22 @@ transaction. When the connected role owns the database it also revokes `CONNECT`
 again after every upgrade to the roles that exist, so a new table gets its rights with the
 migration that adds it.
 
+## PgBouncer
+
+PgBouncer in front of the database checks each role's password itself. `--pgbouncer-userlist
+FILE` sets every role's password (each existing role needs its variable) and writes the same
+SCRAM verifiers to `FILE`, PgBouncer's `auth_file`: mode `0600`, replaced atomically, with lines
+of other users kept. PgBouncer logs in to the server with SCRAM pass-through, so it never holds a
+password in clear. A verifier already in the file that matches the password is kept, so a
+running PgBouncer is not disturbed. The alternative, `roles sql --pgbouncer-auth-query`, prints a
+`SECURITY DEFINER` lookup function that returns the verifiers of this deployment's five roles
+only, callable by a lookup role alone. Details on
+[The database](../operators/database.md#pgbouncer-authentication).
+
 ## Running the services
 
-Give each service its role in `POSTGRES_USER` and `POSTGRES_PASSWORD`, and set
+Give each service its role in `DATABASE_USER` and its password in `DATABASE_PASSWORD` (or
+`DATABASE_PASSWORD_FILE`), and set
 `MIGRATE_ON_START=false`: a data role cannot migrate. The compose examples do this, with a
 one-off `migrate` service that holds the owner's password. `specivo-speech doctor` checks that a
 process connects as its own role with exactly its rights.
@@ -59,4 +78,5 @@ process connects as its own role with exactly its rights.
 ## What's next
 
 - [The audit log](audit-log.md)
+- [The database](../operators/database.md)
 - [Settings: Database](../operators/settings.md#database)

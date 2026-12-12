@@ -28,7 +28,7 @@ one-off `models` service, the only one allowed to write the models directory:
 
 ```sh
 docker compose -p specivo-speech-dev -f deploy/local/compose.yml \
-  run --rm models install whisper-small wav2vec2-base-960h-en
+  -f deploy/local/compose.postgres.yml run --rm models install whisper-small wav2vec2-base-960h-en
 ```
 
 The command downloads the pinned files, checks their sha256 and writes a manifest. The voice
@@ -78,7 +78,7 @@ The first job takes longer: the daemon loads the models.
 - `GET /v1/jobs/JOB_ID/events`: what happened to the job, step by step.
 - `GET /v1/admin/status` (operator scope): the queue per pool and the live workers with their
   models.
-- `docker compose -p specivo-speech-dev -f deploy/local/compose.yml logs daemon media`: the
+- `docker compose -p specivo-speech-dev -f deploy/local/compose.yml -f deploy/local/compose.postgres.yml logs daemon media`: the
   workers' logs, which show ids and timings but never the text.
 
 Stop the stack with `make dev-down`; the database and the models are kept.

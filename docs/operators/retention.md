@@ -86,10 +86,11 @@ deletion, once it is `BLOB_ORPHAN_GRACE_SECS` old.
 
 ### Running it
 
-- **One is enough.** A second one is safe. Each sweep holds a PostgreSQL advisory lock for its
-  run, so only one housekeeper sweeps per interval. Behind a transaction pooler, which breaks
-  session locks, both may sweep at once. Then each row is still deleted once, because every
-  deletion checks the row again under a lock.
+- **One is enough.** A second one is safe. Each sweep takes a run lease (a row of
+  `service_leases`) for its run, so only one housekeeper sweeps per interval, directly and behind
+  a pooler alike. A lease lasts the run's time limit plus 60 s; a housekeeper that dies keeps it
+  until then ([Run leases](database.md#run-leases)). Should two runs still overlap, each row is
+  deleted once, because every deletion checks the row again under a lock.
 - **Without a housekeeper** jobs still run. Lease recovery stays in the daemons. But nothing
   expires, purges wait, and no webhook is delivered.
 - **Health:** like the daemons, it registers a row in `workers` (`kind: housekeeper`) and keeps

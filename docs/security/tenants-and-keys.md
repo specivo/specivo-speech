@@ -148,7 +148,7 @@ See [Quotas and limits](../operators/quotas.md).
 ## Database rights
 
 With `MIGRATE_ON_START=true` (the default) a process migrates the schema when it starts,
-serialised by an advisory lock. With `MIGRATE_ON_START=false` it only checks that the schema is
+serialised by a transaction-level advisory lock. With `MIGRATE_ON_START=false` it only checks that the schema is
 current and needs no DDL rights. Since 0.3.0 each process has a database role of its own with
 only the rights it needs, and the compose examples migrate as a separate step with the schema
 owner's role: see [Database roles](database-roles.md).

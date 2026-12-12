@@ -28,7 +28,7 @@ marks those "checked".
 | Group | API | Daemons | Housekeeper | Realtime worker | Commands |
 |---|---|---|---|---|---|
 | [Database](#database) | yes | yes | yes | yes | all but `models` |
-| [Connection pools](#connection-pools) | `API_DB_POOL_*` | | | `REALTIME_DB_POOL_*` (checks `API_DB_POOL_*`) | |
+| [Connection pools](#connection-pools) | `API_DB_POOL_*` | `WORKER_DB_POOL_*` | `WORKER_DB_POOL_*` | `REALTIME_DB_POOL_*` (checks `API_DB_POOL_*`) | `WORKER_DB_POOL_*` |
 | [API](#api) | yes | `MODELS_OVERLAY_DIR` | | checked; uses `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
 | [Behind a reverse proxy](#behind-a-reverse-proxy) | yes | | | yes | |
 | [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_AUDIO_HOURS_*` | | yes | |
@@ -51,27 +51,31 @@ checks a file's audio once it is probed).
 
 ## Database
 
-Read by every process and command except `models`.
+Read by every process and command except `models`. Topologies, TLS, poolers and PgBouncer are
+on [The database](database.md).
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `POSTGRES_HOST` | `localhost` | Database host |
-| `POSTGRES_PORT` | `5432` | Database port |
-| `POSTGRES_DB` | `transcribe` | Database name |
-| `POSTGRES_USER` | `transcribe` | Database role |
-| `POSTGRES_PASSWORD` | empty | Required. Any character works. Unset, empty or `devpassword` stops the process unless `ENVIRONMENT=development` |
+| `DATABASE_URL` | unset | Required. Where the database is: `postgresql://HOST[:PORT]/DATABASE[?libpq parameters]` (`postgres://` and `postgresql+psycopg://` are accepted too). No credentials: a user or password in the URL, or `user`, `password`, `sslpassword`, `passfile` or `service` in the query, is refused. Query keys must be libpq names (lower-case letters and `_`) and go to libpq unchanged (`sslmode`, `sslrootcert`, `host=` for a socket or several hosts, ...) |
+| `DATABASE_USER` | unset | The role to connect as. Unset: libpq's default (`PGUSER`, else the account's name) |
+| `DATABASE_PASSWORD` | empty | Required (or `DATABASE_PASSWORD_FILE`). Any character works. Unset, empty or `devpassword` stops the process unless `ENVIRONMENT=development` |
+| `DATABASE_PASSWORD_FILE` | unset | A file holding the password, read again for every new connection; wins over `DATABASE_PASSWORD`. It must not be readable by others, nor writable by anyone but its owner (e.g. mode `0400`, or `0440` for a group) |
+| `MIGRATION_DATABASE_URL` | unset (`DATABASE_URL`) | Where `migrate`, `MIGRATE_ON_START`, `roles` and the grants after a migration connect. Same rules as `DATABASE_URL`. Point it straight at PostgreSQL when `DATABASE_URL` goes through a pooler |
+| `DATABASE_POOLER` | `none` | What sits in front of PostgreSQL: `none`, `session` or `transaction`. With `transaction` the daemons poll for new jobs instead of LISTEN (see `QUEUE_LISTEN`) |
+| `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLKEY` | unset | libpq's own defaults, used where `DATABASE_URL` does not set `sslmode`, `sslrootcert` or `sslkey`. `doctor` reads them to judge the TLS a connection gets |
 | `ENVIRONMENT` | `production` | `development` accepts the development password. Use it only for the local stack and tests |
-| `MIGRATE_ON_START` | `true` | Migrate the schema at start, under an advisory lock. With `false` a process refuses to start unless the schema is current. See [Database and migrations](index.md#database-and-migrations). A process that connects as its own role (below) needs `false` |
+| `MIGRATE_ON_START` | `true` | Migrate the schema at start, under a transaction-level advisory lock. With `false` a process refuses to start unless the schema is current. See [Database and migrations](index.md#database-and-migrations). A process that connects as its own role (below) needs `false` |
 | `DB_ROLE_PREFIX` (added in 0.3.0) | `speech_` | Names of the process roles (`speech_api`, `speech_worker`, `speech_media`, `speech_realtime`, `speech_housekeeper`). Lower-case letters, digits and `_`. See [Database roles](../security/database-roles.md) |
 | `SPEECH_DB_PASSWORD_<ROLE>`, `SPEECH_DB_PASSWORD_<ROLE>_FILE` (added in 0.3.0) | unset | Read only by `specivo-speech roles grant`: the password it gives role `<ROLE>` (`API`, `WORKER`, `MEDIA`, `REALTIME`, `HOUSEKEEPER`) when it creates it, or with `--rotate` |
 
 ### Connection pools
 
-Added in 0.3.0 (the values were fixed before). The API and the realtime worker each keep a pool:
-the size stays open, up to the overflow more open under load, and a request that finds no free
-connection within the wait answers `503 busy` with `Retry-After: 5`. Every process's size plus
-overflow counts against the server's `max_connections`. The batch daemon, the housekeeper and the
-commands keep a fixed pool of 2 + 4. A value out of range stops the process at start.
+Every process keeps a pool: the size stays open, up to the overflow more open under load. In the
+API and the realtime worker a request that finds no free connection within the wait answers
+`503 busy` with `Retry-After: 5`; in the daemons, the housekeeper and the commands the operation
+fails with an error. Every process's size plus overflow counts against the server's
+`max_connections`, or the pooler's client limit
+([The database](database.md#connection-budget)). A value out of range stops the process at start.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -81,6 +85,9 @@ commands keep a fixed pool of 2 + 4. A value out of range stops the process at s
 | `REALTIME_DB_POOL_SIZE` | `2` | The same for the realtime worker (key lookups and usage records) |
 | `REALTIME_DB_POOL_MAX_OVERFLOW` | `4` | |
 | `REALTIME_DB_POOL_TIMEOUT_SECS` | `3` | Must be shorter than `RECOGNIZE_DEADLINE_SECONDS` |
+| `WORKER_DB_POOL_SIZE` | `2` | The same for each batch daemon, media worker, the housekeeper and the commands |
+| `WORKER_DB_POOL_MAX_OVERFLOW` | `4` | |
+| `WORKER_DB_POOL_TIMEOUT_SECS` | `10` | |
 
 ## API
 
@@ -196,7 +203,7 @@ recovery.
 | `WORKER_SHUTDOWN_GRACE_SECS` | `30` | On SIGTERM, how long a running job may go on before it is handed back |
 | `WORKER_FINISH_GRACE_SECS` | `10` | Extra time for a job that is already storing its result |
 | `WORKER_ROWS_KEEP_DAYS` | `7` | Rows of workers not seen this long are deleted |
-| `QUEUE_LISTEN` | `true` | Wake on PostgreSQL notifications. Set `false` behind a transaction pooler |
+| `QUEUE_LISTEN` | unset | Wake on PostgreSQL notifications (LISTEN, on a connection of its own). Unset: on, unless `DATABASE_POOLER=transaction`. `true` with `DATABASE_POOLER=transaction` stops the daemon at start: LISTEN needs a session |
 | `QUEUE_POLL_SECS` | `5` | Polling interval, used in any case as a fallback |
 | `CLAIM_AFFINITY_MAX_SKIP_SECS` | `120` | Added in 0.2.0. Affinity: within the best priority, an inference worker takes a job whose models it has loaded before an older one that needs others, but never once the pool's oldest claimable job has waited this long. `0` turns affinity off |
 | `CLAIM_AFFINITY_WINDOW` | `32` | Added in 0.2.0. How many of the best claimable jobs an affinity claim looks at, 1 to 1000 |
@@ -306,7 +313,7 @@ for what clients see and [Outbound requests](../security/egress.md) for the egre
 | `WEBHOOK_DISABLE_AFTER_DAYS` | `3` | housekeeper | An endpoint whose attempts have all failed this long is turned off (`disabled_reason: failing`) |
 | `WEBHOOK_DELIVERIES_KEEP_DAYS` | `30` | housekeeper | Finished deliveries and dispatched outbox events older than this are deleted by the housekeeper's retention sweep. Pending deliveries are kept |
 
-The secret key is a secret: give it like `POSTGRES_PASSWORD`, never in an image. Losing it makes
+The secret key is a secret: give it like `DATABASE_PASSWORD`, never in an image. Losing it makes
 the stored signing secrets unreadable: set a new key and rotate every endpoint's secret.
 
 ## Remote engines

@@ -64,8 +64,10 @@ row in PostgreSQL:
   write every result conditionally on still holding the claim. Whatever makes a job claimable
   sends `NOTIFY speech_jobs_<pool>` in the same transaction; daemons `LISTEN` on a dedicated
   connection and also poll every `QUEUE_POLL_SECS` (5 s), so a lost notification only delays a
-  job. Behind a transaction pooler, `QUEUE_LISTEN=false` turns listening off and the daemons
-  poll. See [The queue](queue.md).
+  job. Behind a transaction pooler (`DATABASE_POOLER=transaction`) the daemons do not listen
+  and only poll. Nothing else depends on a session: no session settings, no session advisory
+  locks (the sweeps take run leases, rows of `service_leases`), no prepared statements. See
+  [The queue](queue.md) and [The database](../operators/database.md).
 - **The blob store holds the bytes.** Uploads, the prepared recognition audio, stage
   checkpoints and transcripts are blobs under `t/<tenant_id>/...`; the keys contain only ids,
   never a client's file name. A blob is stored before its row is committed, and the row is the

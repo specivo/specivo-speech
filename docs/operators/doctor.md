@@ -40,6 +40,18 @@ Each is `pass`, `warn`, `fail` or `skip` (not applicable here, e.g. not Linux).
 | `db_role` | all | a superuser; the process's role lacks a right | the schema owner; another role than the process's; more rights than the matrix |
 | `schema_owner` | all | | the tables' owner is a superuser |
 | `migrate_on_start` | api, daemon, media, housekeeper | `true` with a data role | `true` with the owner |
+| `db_url` | all | `DATABASE_URL` unset, not PostgreSQL, or holding credentials (also `MIGRATION_DATABASE_URL`) | `options=` in `DATABASE_URL` behind a pooler: PgBouncer refuses it unless `ignore_startup_parameters` or `track_extra_parameters` lists it; use `ALTER ROLE ... SET` |
+| `db_tls` | all | TLS not in use to a remote host; the client key (`sslkey`) cannot be read | `sslmode=disable` to a remote host; `verify-ca`, or a weaker mode than `verify-full`; a client key readable by others. A Unix socket, loopback and the bundled hosts `postgres` and `pgbouncer` pass. Behind a pooler this is the link to the pooler |
+| `db_pooler` | all | transaction pooling detected without `DATABASE_POOLER=transaction` | `DATABASE_POOLER=transaction` but the connection kept its server process; the probe got no second connection in 15 s (pool exhausted?); `DATABASE_POOLER=none` while the URL's port differs from the server's (a pooler, or a port mapping) |
+| `db_server_tls` | all, behind a pooler | | the pooler reaches PostgreSQL without TLS on an address other than loopback: set `PGBOUNCER_SERVER_TLS_SSLMODE=verify-full` unless it is the bundled server |
+| `queue_listen` | daemon, media | LISTEN is on but a notification did not arrive (set `DATABASE_POOLER=transaction`) | |
+| `db_connections` | all | | the process's peak (pool size + overflow, + 1 listener) is above the server's free connections or the role's connection limit |
+| `db_migration_path` | all | `MIGRATION_DATABASE_URL` goes through a transaction pooler; `MIGRATE_ON_START=true` but the role does not own the schema over it | migrations would run through a transaction pooler (`MIGRATE_ON_START=true`, no `MIGRATION_DATABASE_URL`) |
+| `db_migration_tls` | all, with `MIGRATION_DATABASE_URL` | as `db_tls`, for that URL | as `db_tls` |
+| `service_leases` | housekeeper | | a run lease ran out without being given back (a run crashed or overran its time). Passes with who holds each lease and until when |
+| `db_role_timeouts` | all | | `idle_in_transaction_session_timeout` is 0 for the role |
+
+The connection checks are explained on [The database](database.md#what-doctor-checks).
 
 ## Exit codes
 
@@ -54,3 +66,4 @@ Each is `pass`, `warn`, `fail` or `skip` (not applicable here, e.g. not Linux).
 - [Production checklist](production.md)
 - [The media sandbox](../security/media-sandbox.md)
 - [Database roles](../security/database-roles.md)
+- [The database](database.md)
