@@ -290,7 +290,7 @@ def test_every_role_logs_in_and_has_exactly_its_rights(process_roles: dict[str, 
         with guard.unguarded(), engine.connect() as conn:
             me = doctor_db.who(conn)
             assert me is not None and me.user == name
-            result = doctor_db.role(conn, process, me, PREFIX)
+            result = doctor_db.role(conn, _PROCESSES[process], me, PREFIX)
         assert result.status is Status.PASS, result.detail
     finally:
         engine.dispose()
