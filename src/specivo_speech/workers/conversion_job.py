@@ -133,18 +133,15 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> None:
                     keep_secs=stored_secs(job.request, "output_days"),
                 ),
             )
-        usage.add(
-            conn,
-            tenant,
-            Usage(
-                kind=pools.CONVERSION,
-                key_id=job.key_id,
-                job_id=job.id,
-                audio_ms=sum(out.info.duration_ms or 0 for out in converted.outputs),
-                compute_ms=int(converted.tool_secs * 1000),
-                device="cpu",
-            ),
+        used = Usage(
+            kind=pools.CONVERSION,
+            key_id=job.key_id,
+            job_id=job.id,
+            audio_ms=sum(out.info.duration_ms or 0 for out in converted.outputs),
+            compute_ms=int(converted.tool_secs * 1000),
+            device="cpu",
         )
+        usage.add(conn, tenant, used)
         ids = result["output_file_ids"]
         outbox.add(
             conn,
@@ -154,6 +151,7 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> None:
             payload={"job_id": str(job.id), "output_file_ids": ids},
         )
         job_events.add(conn, tenant, job.id, "succeeded", {"output_file_ids": ids})
+    used.count_processed(tenant)
 
 
 def _store_all(blobs: TenantBlobs, converted: Converted) -> list[StoredOutput]:

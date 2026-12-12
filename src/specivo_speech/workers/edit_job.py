@@ -177,21 +177,19 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> deletions.Deletio
         warnings = _warnings(edited, kept_source=done.options.delete_source and deletion is None)
         if warnings:
             jobs.set_warnings(conn, tenant, job.id, warnings)
-        usage.add(
-            conn,
-            tenant,
-            Usage(
-                kind=pools.EDIT,
-                key_id=job.key_id,
-                job_id=job.id,
-                audio_ms=edited.output.info.duration_ms or 0,
-                compute_ms=int(edited.tool_secs * 1000),
-                device="cpu",
-            ),
+        used = Usage(
+            kind=pools.EDIT,
+            key_id=job.key_id,
+            job_id=job.id,
+            audio_ms=edited.output.info.duration_ms or 0,
+            compute_ms=int(edited.tool_secs * 1000),
+            device="cpu",
         )
+        usage.add(conn, tenant, used)
         payload = {"job_id": str(job.id), "output_file_ids": result["output_file_ids"]}
         outbox.add(conn, tenant, event_type="job.succeeded", subject_id=job.id, payload=payload)
         job_events.add(conn, tenant, job.id, "succeeded", {**payload, "source_deleted": receipt is not None})
+    used.count_processed(tenant)
     return deletion
 
 

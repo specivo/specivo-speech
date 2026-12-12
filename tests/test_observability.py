@@ -340,11 +340,7 @@ async def test_a_job_keeps_the_clients_traceparent(client: AsyncClient, north: T
 def test_with_tracing_the_jobs_spans_continue_its_stored_traceparent(
     north: Tenant, blobs: BlobStore, spans: InMemorySpanExporter
 ) -> None:
-    token = tracing.with_incoming(TRACEPARENT)
-    try:
-        job_id = _submit(north, blobs)  # created inside a request's trace
-    finally:
-        tracing.reset_incoming(token)
+    job_id = _submit(north, blobs, trace_parent=TRACEPARENT)
     with begin() as conn:
         job = jobs.get(conn, north.context, job_id)
     assert job is not None and job.trace_parent == TRACEPARENT
@@ -358,7 +354,53 @@ def test_with_tracing_the_jobs_spans_continue_its_stored_traceparent(
     assert stages and all(s.parent is not None and s.parent.span_id == job_span.context.span_id for s in stages)
 
 
+async def test_submitted_jobs_count_once_committed_and_never_for_a_replay(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def submitted() -> float:
+        return _value("speech_jobs_submitted_total", type="transcription", pool="media")
+
+    file = await v1.upload(client)
+    body, headers = {"file_id": file["id"]}, {**auth_headers(), "Idempotency-Key": "count-once"}
+    before = submitted()
+    for _ in range(2):  # the second is the first one's answer again
+        assert (await client.post("/v1/transcriptions", json=body, headers=headers)).status_code == 202
+    assert submitted() == before + 1
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("after the job's row, before the commit")
+
+    monkeypatch.setattr(job_events, "add", broken)
+    with pytest.raises(RuntimeError):
+        await client.post("/v1/transcriptions", json=body, headers=auth_headers())
+    assert submitted() == before + 1
+
+
 # -- the workers -----------------------------------------------------------------------
+
+
+def test_a_finishing_transaction_rolled_back_counts_no_audio(
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def seconds() -> float:
+        name = "speech_audio_seconds_processed_total"
+        return sum(s.value for m in metrics.REGISTRY.collect() for s in m.samples if s.name == name)
+
+    _submit(north, blobs, max_attempts=1)
+    before, add = seconds(), job_events.add
+
+    def broken(conn: Any, tenant: Any, job_id: Any, kind: str, *args: Any, **kwargs: Any) -> Any:
+        if kind == "succeeded":  # written after the usage record
+            raise RuntimeError("before the commit")
+        return add(conn, tenant, job_id, kind, *args, **kwargs)
+
+    monkeypatch.setattr(job_events, "add", broken)
+    _worker(blobs).round(threading.Event())
+    assert seconds() == before
+    monkeypatch.setattr(job_events, "add", add)
+    _submit(north, blobs)
+    _worker(blobs).round(threading.Event())
+    assert seconds() > before
 
 
 def test_a_job_leaves_its_wait_stage_speed_and_end_in_the_metrics(north: Tenant, blobs: BlobStore) -> None:

@@ -151,8 +151,9 @@ def _write_transcript(job: JobRow, blobs: TenantBlobs, document: dict[str, Any])
 
 def _finish(
     conn: Connection, job: JobRow, worker_id: uuid.UUID, transcript: NewTranscript, facts: dict[str, Any]
-) -> None:
+) -> Usage:
     """The job's one finishing transaction: result, transcript row, usage, outbox, event.
+    Returns the usage record, which the caller counts after the commit.
 
     The job's update comes first: when the job is no longer ours (handed on, or deleted
     meanwhile) nothing else is written, and no foreign key error hides that.
@@ -164,19 +165,16 @@ def _finish(
     if facts.get("warnings"):
         jobs.set_warnings(conn, tenant, job.id, facts["warnings"])
     transcripts.create(conn, tenant, transcript)
-    usage.add(
-        conn,
-        tenant,
-        Usage(
-            kind=pools.TRANSCRIPTION,
-            key_id=job.key_id,
-            job_id=job.id,
-            model_id=facts["model"],
-            audio_ms=transcript.duration_ms or 0,
-            compute_ms=int(facts["transcribe_secs"] * 1000),
-            device=facts["device"],
-        ),
+    used = Usage(
+        kind=pools.TRANSCRIPTION,
+        key_id=job.key_id,
+        job_id=job.id,
+        model_id=facts["model"],
+        audio_ms=transcript.duration_ms or 0,
+        compute_ms=int(facts["transcribe_secs"] * 1000),
+        device=facts["device"],
     )
+    usage.add(conn, tenant, used)
     outbox.add(
         conn,
         tenant,
@@ -185,6 +183,7 @@ def _finish(
         payload={"job_id": str(job.id), "transcript_id": str(transcript.id)},
     )
     job_events.add(conn, tenant, job.id, "succeeded", {"transcript_id": str(transcript.id)})
+    return used
 
 
 def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, stop: StopSignal | None = None) -> None:
@@ -212,13 +211,14 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
     transcript = _write_transcript(job, blobs, document)
     try:
         with begin(tenant) as conn:
-            _finish(conn, job, worker_id, transcript, outcome.facts)
+            used = _finish(conn, job, worker_id, transcript, outcome.facts)
     except BaseException as exc:
         if commit_outcome_unknown(exc):
             log.warning("Job %s: the connection broke while finishing; transcript %s kept", job.id, transcript.id)
         else:
             remove_quietly(blobs, transcript.blob_key)
         raise
+    used.count_processed(tenant)
     inference.drop_work(blobs, job.id)
     release_source(blobs, job, file, Settings.of(job).source_retention)
     log.info(

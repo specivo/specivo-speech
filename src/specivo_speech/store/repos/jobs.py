@@ -40,7 +40,7 @@ from typing import Any
 from sqlalchemy import Connection, case, func, insert, literal_column, select, union_all, update
 from sqlalchemy import delete as sql_delete
 
-from specivo_speech.core import metrics, pools, tracing
+from specivo_speech.core import pools, tracing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.notify import wake
 from specivo_speech.store.repos._rows import (
@@ -81,8 +81,9 @@ class NewJob:
     # The job's audio (milliseconds) as known at submit: the probed duration, or the
     # input's size at ADMISSION_AUDIO_KBPS; None: unknown (the quotas count 0).
     audio_ms: int | None = None
-    # The trace the job's spans continue: the creating request's (core.tracing).
-    trace_parent: str | None = field(default_factory=tracing.current_traceparent)
+    # The trace the job's spans continue: the creating request's
+    # (``core.tracing.current_traceparent()``, given by the caller); None: a trace of its own.
+    trace_parent: str | None = None
     # The webhook endpoint the job's events go to (the request's ``webhook_endpoint_id``).
     webhook_endpoint_id: uuid.UUID | None = None
     # What its outputs are expected to take in the blob store (core.output_sizes); None: none.
@@ -215,7 +216,6 @@ def create(conn: Connection, tenant: TenantContext, new: NewJob) -> JobRow:
     )
     job = one(conn, stmt, JobRow)
     wake(conn, job.pool)
-    metrics.JOBS_SUBMITTED.labels(metrics.label(job.type), metrics.label(job.pool)).inc()
     return job
 
 

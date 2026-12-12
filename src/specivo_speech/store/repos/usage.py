@@ -16,6 +16,8 @@ from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import usage_records
 from specivo_speech.store.types import any_true, utc_trunc
 
+_MEDIA_KINDS = frozenset({pools.CONVERSION, pools.EDIT})
+
 
 @dataclass(frozen=True)
 class Usage:
@@ -38,28 +40,26 @@ class Usage:
     # answer that could not be read): the vendor may bill it; no cost is known.
     call_failed: bool = False
 
+    def count_processed(self, tenant: TenantContext) -> None:
+        """Its audio in ``speech_audio_seconds_processed_total`` (and, of the media pool's own
+        work, in ``speech_media_seconds_total``). Call it after the commit of the transaction
+        that added the record: one rolled back did not happen."""
+        seconds, owner = max(0, self.audio_ms) / 1000, metrics.tenant(tenant.tenant_id)
+        kind, model, location = (metrics.label(v) for v in (self.kind, self.model_id, self.location))
+        metrics.AUDIO_PROCESSED.labels(kind, model, location, owner).inc(seconds)
+        if self.kind in _MEDIA_KINDS:  # prepare counts in media_job
+            metrics.MEDIA_SECONDS.labels(self.kind, owner).inc(seconds)
+
 
 # One call to a remote engine (a usage record per call). Its audio is also in the job's own
 # ``transcription`` record, so the audio quotas leave it out (``consumption``).
 REMOTE_CALL = "remote_call"
 
-_MEDIA_KINDS = frozenset({pools.CONVERSION, pools.EDIT})
-
 
 @tenant_scoped
 def add(conn: Connection, tenant: TenantContext, record: Usage) -> None:
-    """The record, and its audio in ``speech_audio_seconds_processed_total`` (counted when
-    written: a transaction rolled back after it is still counted)."""
+    """The record. Once it is committed the caller counts its audio (``Usage.count_processed``)."""
     conn.execute(insert(usage_records).values(tenant_id=tenant.tenant_id, **asdict(record)))
-    labels = (
-        metrics.label(record.kind),
-        metrics.label(record.model_id),
-        metrics.label(record.location),
-        metrics.tenant(tenant.tenant_id),
-    )
-    metrics.AUDIO_PROCESSED.labels(*labels).inc(max(0, record.audio_ms) / 1000)
-    if record.kind in _MEDIA_KINDS:  # the media pool's own work (prepare counts in media_job)
-        metrics.MEDIA_SECONDS.labels(record.kind, labels[3]).inc(max(0, record.audio_ms) / 1000)
 
 
 # What the sums of ``sums`` may be grouped by.

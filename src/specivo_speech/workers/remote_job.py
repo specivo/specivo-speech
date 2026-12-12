@@ -190,6 +190,7 @@ class Dispatches:
         )
         with begin(self.tenant) as conn:
             usage.add(conn, self.tenant, record)
+        record.count_processed(self.tenant)
 
 
 def _credential(checked: Checked, settings: Any) -> Credential:
