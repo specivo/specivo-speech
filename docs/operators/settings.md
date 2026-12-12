@@ -230,7 +230,7 @@ Read by the API, the daemons and the housekeeper. See [Blob storage](blob-storag
 | `BLOB_STORE` | `local` | `local` (a directory) or `s3` |
 | `BLOB_LOCAL_DIR` | `/data/blobs` | Root of the local store. Every process must see the same directory |
 | `SCRATCH_DIR` | empty | Where daemons copy blobs to work on them. Empty means `specivo-speech-scratch` in the system's temporary directory |
-| `TMPDIR` | the system's | Where the API spools an upload while it arrives ([Uploads](blob-storage.md#uploads)). The compose examples set `/data/scratch` |
+| `TMPDIR` | the system's | Where the API spools an upload while it arrives ([Uploads](blob-storage.md#uploads)). When it is set, the API does not start unless it is a directory it may write to. The compose examples set `/data/scratch` |
 | `S3_BUCKET` | empty | Required with `s3`. The bucket must exist |
 | `S3_ENDPOINT_URL` | empty | URL of an S3-compatible server. Empty means AWS |
 | `S3_REGION` | `us-east-1` | Region |

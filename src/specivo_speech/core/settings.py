@@ -318,6 +318,9 @@ class Settings(
         """Uploads one tenant may have in progress at once."""
         return self.max_concurrent_uploads_per_tenant or max(1, self.max_concurrent_uploads // 2)
 
+    # Where an upload is spooled while it arrives (``core.spool``); unset: the system's
+    # temporary directory.
+    upload_spool_dir: Path | None = Field(default=None, alias="TMPDIR")
     # Uploads received at once: one more is answered 503 with Retry-After before its
     # body is read. Threads for blob store calls (uploads, transcript reads, deletes),
     # apart from the default thread pool that short calls use.

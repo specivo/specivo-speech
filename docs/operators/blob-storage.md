@@ -129,6 +129,9 @@ blob store. The compose examples point `TMPDIR` at a disk-backed volume, `api-sc
   logs an error. Its spooled part is freed at once, other requests go on, and the next try works
   when running uploads have ended. A full blob store directory (`BLOB_STORE=local`) answers the
   same.
+- When `TMPDIR` is not a directory the API may write to, the API does not start and says so. A full
+  one does not prevent the start. The API never falls back to another directory; `doctor` checks
+  it (`upload_spool`).
 - The spooled files have no name in the directory, so nothing is left after a crash and nothing
   needs to be backed up.
 

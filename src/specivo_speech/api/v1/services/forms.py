@@ -14,7 +14,6 @@ idempotency key is checked and claimed before a large upload is received.
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import logging
 from collections.abc import Collection, Generator
@@ -38,6 +37,7 @@ from specivo_speech.api.v1.errors import (
     retry_later,
 )
 from specivo_speech.core.error_text import safe_error
+from specivo_speech.core.spool import NO_ROOM
 
 MULTIPART = "multipart/form-data"
 JSON = "application/json"
@@ -45,7 +45,6 @@ JSON = "application/json"
 MAX_TEXT_PART = 64 * 1024
 MAX_JSON_BODY = 64 * 1024
 _CHUNK = 1024 * 1024
-_NO_ROOM = (errno.ENOSPC, errno.EDQUOT)
 
 log = logging.getLogger("api.uploads")
 
@@ -121,7 +120,7 @@ def room_on_disk() -> Generator[None]:
     try:
         yield
     except OSError as exc:
-        if exc.errno not in _NO_ROOM:
+        if exc.errno not in NO_ROOM:
             raise
         log.error("No room on disk for an upload: %s", safe_error(exc))
         raise retry_later(503, ErrorCode.BUSY, "The service has no room for this upload now; retry later.") from None
