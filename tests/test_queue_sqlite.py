@@ -9,8 +9,10 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import Engine, text
@@ -24,6 +26,8 @@ from specivo_speech.queue.wakeup import LocalWaiter, PollingWaiter, make_waiter
 from specivo_speech.store import guard
 from specivo_speech.store.engine import abegin, begin
 from specivo_speech.store.repos import claiming, jobs, workers
+from specivo_speech.store.rows import JobRow
+from specivo_speech.workers.daemon import Worker
 from tests import helpers
 from tests.conftest import Tenant, make_tenant
 from tests.databases import sqlite_store
@@ -195,3 +199,66 @@ def test_doctor_finds_a_broken_reference(eng: Engine) -> None:
     found = {r.name: r for r in doctor.database_checks("api", object())}
     assert found["sqlite_foreign_keys"].status is Status.FAIL
     assert "api_keys" in found["sqlite_foreign_keys"].detail
+
+
+# -- a computer that was asleep -----------------------------------------------------------------
+
+
+def _wait_until(check: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 10
+    while not check():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
+class _EveryLeaseIsOld:
+    """A job's thread: the computer slept while it ran, and the sweep comes before the next beat."""
+
+    def __init__(self, config: QueueConfig) -> None:
+        self.config = config
+        self.seen: list[tuple[str, int]] = []
+
+    def __call__(self, job: JobRow, *_: object) -> None:
+        with begin() as conn:
+            jobs.end_all_leases(conn)
+        sweep = recovery.LeaseRecovery(self.config).start()
+        _wait_until(lambda: sweep.sweeps >= 2)
+        sweep.stop()
+        with begin() as conn:
+            row = conn.execute(text("SELECT status, lease_losses FROM jobs")).one()
+        self.seen.append((row[0], row[1]))
+
+
+@pytest.mark.parametrize(("only_process", "expected"), [(True, ("running", 0)), (False, ("queued", 1))])
+def test_a_sleep_does_not_take_a_job_from_its_worker(
+    tenant: Tenant, monkeypatch: pytest.MonkeyPatch, only_process: bool, expected: tuple[str, int]
+) -> None:
+    """In the local profile; on a server an old lease means a dead worker, as ever."""
+    _job(tenant)
+    config = QueueConfig(sweep_secs=0.02, only_process=only_process)
+    worker = Worker(
+        worker_id=helpers.register_inference_worker(),
+        manager=None,
+        blobs=cast(Any, SimpleNamespace(scratch_dir=None)),
+        config=config,
+    )
+    asleep = _EveryLeaseIsOld(config)
+    monkeypatch.setattr(worker, "_process", asleep)
+    assert worker.round(threading.Event())
+    assert asleep.seen == [expected]
+
+
+def test_a_job_whose_end_could_not_be_written_comes_back(tenant: Tenant) -> None:
+    """Nobody works on it any more, so its lease counts again."""
+    job_id = _job(tenant)
+    helpers.claim()
+    with begin() as conn:
+        jobs.end_all_leases(conn)
+    config = QueueConfig(sweep_secs=0.02, only_process=True)
+    with recovery.IN_HAND.working_on(job_id):
+        assert recovery.recover_expired_leases(3, spared=recovery.IN_HAND.ids()) == []
+    sweep = recovery.LeaseRecovery(config).start()
+    _wait_until(lambda: sweep.sweeps >= 1)
+    sweep.stop()
+    with begin() as conn:
+        assert tuple(conn.execute(text("SELECT status, lease_losses FROM jobs")).one()) == ("queued", 1)

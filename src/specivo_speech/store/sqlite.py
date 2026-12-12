@@ -13,6 +13,8 @@ in ``store.types``, the in-process wake-up in ``store.notify``.
   connection wrote in between (``SQLITE_BUSY_SNAPSHOT``, which no wait resolves). The
   price: transactions run one after the other, which is why they must stay short (one over
   ``SLOW_TRANSACTION_SECS`` is logged at DEBUG). Autocommit reads (``aread()``) take no lock.
+  The wait is the same on both engines: a wait blocks no event loop (the async driver has a
+  thread per connection), and a shorter one would only turn a late answer into an error.
 - **Row locks.** ``FOR UPDATE`` and ``SKIP LOCKED`` compile to nothing: the write lock
   already keeps every other transaction out.
 - **Schema.** A new file starts from ``alembic/sqlite_0011.sql``, the schema of revision
@@ -91,6 +93,7 @@ def install(engine: Engine) -> None:
     event.listen(engine, "begin", _on_begin)
     event.listen(engine, "commit", _on_commit)
     event.listen(engine, "rollback", _on_rollback)
+    event.listen(engine, "invalidate", _on_invalidate)
 
 
 def _on_connect(dbapi_connection: Any, record: Any) -> None:
@@ -118,8 +121,22 @@ def _on_commit(conn: Connection) -> None:
 
 
 def _on_rollback(conn: Connection) -> None:
+    if conn.invalidated:  # given up by ``_on_invalidate``; it has no ``info`` to look at
+        return
     notify.WAKEUPS.forget(conn)
     _log_if_slow(conn)
+
+
+def _on_invalidate(dbapi_connection: Any, record: Any, exception: BaseException | None) -> None:
+    """A call was cancelled inside a statement (a client that went away, a deadline), so the
+    connection is thrown away. Closing it is not enough to end its transaction: a cursor
+    somebody still refers to keeps it open, and with it the write lock."""
+    if dbapi_connection is None:
+        return
+    try:
+        dbapi_connection.rollback()
+    except Exception as exc:
+        log.warning("Could not roll back a cancelled transaction: %s", type(exc).__name__)
 
 
 def _log_if_slow(conn: Connection) -> None:

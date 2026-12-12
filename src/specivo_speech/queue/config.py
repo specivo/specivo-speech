@@ -21,6 +21,9 @@ class QueueConfig:
     sweep_secs: float = 15
     # Lease losses (worker deaths) after which a job fails as poison.
     max_lease_losses: int = 3
+    # Every worker of the deployment is a thread of this process (the local profile): a job one
+    # of them works on is never taken from it, however old its lease (``recovery.IN_HAND``).
+    only_process: bool = False
     # Transient failures: backoff_secs * 2**(earlier failures), at most backoff_max_secs,
     # minus up to backoff_jitter of it at random.
     backoff_secs: float = 60

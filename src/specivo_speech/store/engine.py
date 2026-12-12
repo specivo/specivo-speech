@@ -241,6 +241,7 @@ def commit_outcome_unknown(exc: BaseException) -> bool:
 
 
 async def ping() -> None:
-    """One round trip to the database (readiness); raises when it does not answer."""
-    async with async_engine().connect() as conn:
+    """One round trip to the database (readiness), without a transaction: on SQLite one
+    would wait for the write lock. Raises when it does not answer."""
+    async with aread() as conn:
         await conn.execute(text("SELECT 1"))

@@ -96,7 +96,13 @@ def _run_on_sqlite(conn: Connection, cfg: Config, fn, revision: str) -> None:
         )
     with sqlite.migration(conn):
         context = MigrationContext.configure(conn)
-        if context.get_current_revision() is None:
+        current = context.get_current_revision()
+        if current is not None and current not in {r.revision for r in script.walk_revisions()}:
+            raise MigrationError(
+                f"the database is at revision {current}, which this version does not know: a newer version made "
+                "it. Use that version, or restore a backup made before the upgrade"
+            )
+        if current is None:
             sqlite.create_first_schema(conn)
             context.stamp(script, sqlite.FIRST_REVISION)
         fn(cfg, revision)

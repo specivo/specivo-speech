@@ -53,7 +53,7 @@ from specivo_speech.core import logs, metrics, pools, tracing
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
-from specivo_speech.queue import claims, failures
+from specivo_speech.queue import claims, failures, recovery
 from specivo_speech.queue.claims import CANCELLED, LEASE_LOST
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.wakeup import PollingWaiter, Waiter
@@ -187,7 +187,8 @@ class Worker:
             span.set("job.pool", job.pool)
             span.set("tenant.id", str(job.tenant_id))
             span.set("job.attempt", job.attempts + 1)
-            outcome = self._supervised(job, shutdown or threading.Event())
+            with recovery.IN_HAND.working_on(job.id):
+                outcome = self._supervised(job, shutdown or threading.Event())
             span.set("outcome", outcome)
         metrics.JOB_SECONDS.labels(metrics.label(job.type), metrics.label(job.pool)).observe(time.monotonic() - started)
 

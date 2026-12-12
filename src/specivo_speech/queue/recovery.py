@@ -12,6 +12,12 @@ A recovered job counts a lease loss, not an attempt (the job did not fail, its w
 stopped: a crash, an out-of-memory kill, a lost host). At ``MAX_LEASE_LOSSES`` it fails
 with ``worker_crashed``. A job comes back at most one lease plus one sweep interval
 after its worker's last heartbeat.
+
+The local profile (``QueueConfig.only_process``) runs every worker in one process. There an
+old lease does not mean a dead worker: a computer that was asleep wakes up with every lease
+expired and its worker alive. So its sweep leaves the jobs its workers have in hand
+(``IN_HAND``) and only returns one that nobody works on any more (its worker could not write
+its end to the database).
 """
 
 from __future__ import annotations
@@ -19,6 +25,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
+from collections.abc import Collection, Generator
+from contextlib import contextmanager
 
 from specivo_speech.core import metrics, pools
 from specivo_speech.core.tenant import TenantContext
@@ -30,16 +39,42 @@ from specivo_speech.store.repos import job_events, jobs, workers
 log = logging.getLogger("daemon.recovery")
 
 
+class JobsInHand:
+    """The jobs the workers of this process work on now."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ids: set[uuid.UUID] = set()
+
+    @contextmanager
+    def working_on(self, job_id: uuid.UUID) -> Generator[None]:
+        with self._lock:
+            self._ids.add(job_id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._ids.discard(job_id)
+
+    def ids(self) -> frozenset[uuid.UUID]:
+        with self._lock:
+            return frozenset(self._ids)
+
+
+IN_HAND = JobsInHand()
+
+
 def recover_expired_leases(
-    max_lease_losses: int, batch: int = 100
+    max_lease_losses: int, batch: int = 100, spared: Collection[uuid.UUID] = ()
 ) -> list[tuple[jobs.ExpiredLease, jobs.LeaseOutcome]]:
     """One sweep. The expired jobs are found across tenants; each is then recovered in a
     transaction of its own tenant, with its event (and ``job.failed`` at the limit). A
-    job that cannot be recovered now is logged and left for the next sweep."""
+    job that cannot be recovered now is logged and left for the next sweep. ``spared``: jobs
+    left alone although their lease ran out."""
     with begin() as conn:
         expired = jobs.expired_leases(conn, limit=batch)
     recovered = []
-    for found in expired:
+    for found in (job for job in expired if job.id not in spared):
         try:
             outcome = _recover_one(found, max_lease_losses)
         except Exception as exc:
@@ -143,7 +178,8 @@ class LeaseRecovery:
         next_prune = 0.0
         while not self._stop.is_set():
             try:
-                recover_expired_leases(self._config.max_lease_losses)
+                spared = IN_HAND.ids() if self._config.only_process else ()
+                recover_expired_leases(self._config.max_lease_losses, spared=spared)
                 self.sweeps += 1
                 if time.monotonic() >= next_prune:
                     prune_worker_rows(self._config.worker_rows_keep_secs)

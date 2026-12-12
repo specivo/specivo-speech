@@ -6,7 +6,9 @@ file of its own.
 
 from __future__ import annotations
 
+import asyncio
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -250,3 +252,79 @@ def test_a_migration_that_breaks_a_reference_changes_nothing(eng: Engine) -> Non
     with eng.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM api_keys")).scalar_one() == 0
         assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+
+
+# -- a call that is cancelled ----------------------------------------------------------------
+
+# Runs long enough to be cut off while the database works.
+_SLOW = text(
+    "INSERT INTO notes WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000000) "
+    "SELECT max(i) FROM n"
+)
+
+
+@pytest.mark.parametrize("pooled", [True, False])
+async def test_a_transaction_cancelled_in_a_statement_lets_the_write_lock_go(
+    eng: Engine, settings: DatabaseSettings, pooled: bool
+) -> None:
+    """A client that went away, or a request's deadline: the next writer must not wait for it."""
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE notes (n INTEGER)"))
+    options = {"pool_size": 1, "max_overflow": 0} if pooled else {"poolclass": NullPool}
+    engine = store_engine.make_async_engine(settings, **options)
+
+    async def write() -> None:
+        async with engine.begin() as conn:
+            await conn.execute(_SLOW)
+
+    for _ in range(3):
+        task = asyncio.create_task(write())
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    started = time.monotonic()
+    async with engine.begin() as conn:
+        await conn.execute(text("INSERT INTO notes VALUES (1)"))
+    with eng.begin() as conn:
+        assert conn.execute(text("SELECT n FROM notes")).scalars().all() == [1]
+    assert time.monotonic() - started < 5
+    await engine.dispose()
+
+
+async def test_a_transaction_cancelled_while_it_waits_for_the_lock_never_takes_it(
+    eng: Engine, settings: DatabaseSettings
+) -> None:
+    engine = store_engine.make_async_engine(settings, pool_size=1, max_overflow=0)
+
+    async def wait_for_the_lock() -> None:
+        async with engine.begin():
+            raise AssertionError("the lock was free")
+
+    with eng.begin() as holder:
+        holder.execute(text("CREATE TABLE notes (n INTEGER)"))
+        task = asyncio.create_task(wait_for_the_lock())
+        await asyncio.sleep(0.1)
+        task.cancel()
+        await asyncio.sleep(0.1)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with eng.begin() as conn:
+        conn.execute(text("INSERT INTO notes VALUES (1)"))
+    await engine.dispose()
+
+
+def test_an_invalidated_connection_of_the_sync_engine_lets_the_write_lock_go(eng: Engine) -> None:
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE notes (n INTEGER)"))
+        conn.execute(text("INSERT INTO notes VALUES (1), (2)"))
+    with eng.connect() as conn:
+        transaction = conn.begin()
+        unread = conn.connection.cursor()  # a reference that outlives the connection
+        unread.execute("INSERT INTO notes VALUES (3) RETURNING n")
+        conn.invalidate()
+        transaction.rollback()
+    with eng.begin() as conn:
+        conn.execute(text("INSERT INTO notes VALUES (4)"))
+        assert conn.execute(text("SELECT n FROM notes")).scalars().all() == [1, 2, 4]
+    del unread
