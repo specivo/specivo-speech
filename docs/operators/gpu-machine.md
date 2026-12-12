@@ -53,8 +53,8 @@ SPEECH_DATA_DIR=/srv/speech          # models live in $SPEECH_DATA_DIR/models
 IDLE_EXIT_AFTER_SECS=900             # see below; 0 never exits
 ```
 
-The pool has no webhook key (no remote-engines overlay), so a remote-engine job routed to it cannot
-open its vendor credential and fails; this is accepted: remote engines run on the always-on server.
+The pool has no webhook key and no way out, so `REMOTE_ENGINES_ENABLED` is pinned to `false` in its
+compose file: remote engines run on the always-on server, not here.
 
 Then install models and start:
 

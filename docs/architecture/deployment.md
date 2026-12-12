@@ -233,8 +233,8 @@ sequenceDiagram
     I->>I: the operator's action (poweroff in the example)
 ```
 
-- A stop or a redeploy is not an idle exit: without the exit code 0 and the log line, the mark is
-  not set and nothing powers off. A failure restarts the service (`Restart=on-failure`, 30 s
+- A stop or a redeploy is not an idle exit: without the container's `IDLE_EXIT_CODE` (99 in the
+  GPU profiles), the mark is not set and nothing powers off. A failure restarts the service (`Restart=on-failure`, 30 s
   apart, at most 3 starts in 15 minutes).
 - The daemon itself never powers anything off, and the service has no endpoint that controls the
   host. Replace the action with what the provider needs (stopping the instance).

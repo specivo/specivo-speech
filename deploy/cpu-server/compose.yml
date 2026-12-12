@@ -121,6 +121,16 @@ x-no-webhook-secrets: &no-webhook-secrets
 x-no-s3-keys: &no-s3-keys
   S3_ACCESS_KEY_ID: ""
   S3_SECRET_ACCESS_KEY: ""
+  AWS_ACCESS_KEY_ID: ""
+  AWS_SECRET_ACCESS_KEY: ""
+  AWS_SESSION_TOKEN: ""
+
+x-no-otel-headers: &no-otel-headers
+  OTEL_EXPORTER_OTLP_HEADERS: ""
+  OTEL_EXPORTER_OTLP_TRACES_HEADERS: ""
+  OTEL_EXPORTER_OTLP_METRICS_HEADERS: ""
+  OTEL_EXPORTER_OTLP_LOGS_HEADERS: ""
+
 
 # The model hub token: only the one-off `models` service holds it (gated models).
 x-no-hf-token: &no-hf-token
@@ -167,7 +177,7 @@ services:
     restart: "no"
     command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
     environment:
-      <<: [*no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-webhook-files, *no-s3-files, *no-hf-file]
+      <<: [*no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-webhook-files, *no-s3-files, *no-hf-file, *no-otel-headers]
     read_only: true
     networks: [db_net]
 
@@ -217,13 +227,13 @@ services:
       MODELS_READ_ONLY: "true"
       # Threads of a pinned Whisper model and of the process's torch models: no more than the
       # CPUs below (the defaults follow the host's cores and oversubscribe them).
-      WHISPER_THREADS: ${WHISPER_THREADS:-2}
-      TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-2}
+      WHISPER_THREADS: 2
+      TORCH_NUM_THREADS: 2
       # Pinned models that do not fit this (MB: memory_mb of all of them plus the largest
       # decode_mb) keep the worker not ready with a clear log line, instead of being
       # killed at mem_limit. gigaam-v4-ctc: 1450 + 950. Pinning more also needs a larger
       # mem_limit: the memory_mb of every pinned model together, plus the largest decode_mb.
-      REALTIME_MEMORY_BUDGET_MB: ${REALTIME_MEMORY_BUDGET_MB:-2400}
+      REALTIME_MEMORY_BUDGET_MB: 2400
     cpus: 2
     mem_limit: 3500m
     memswap_limit: 3500m
@@ -258,6 +268,7 @@ services:
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
     environment:
+      IDLE_EXIT_AFTER_SECS: "0"   # a media worker or a restarting daemon never takes the idle exit
       <<: [*role-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
@@ -270,11 +281,11 @@ services:
       MODELS_READ_ONLY: "true"
       # Threads of Whisper and of every torch model (GigaAM, the aligners, pyannote): no
       # more than the CPUs below (the defaults follow the host's cores and oversubscribe them).
-      WHISPER_THREADS: ${WHISPER_THREADS:-2}
-      TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-2}
+      WHISPER_THREADS: 2
+      TORCH_NUM_THREADS: 2
       # Chunks Whisper decodes at once. The default, 16, needs about 8 GB of working memory
       # with whisper-small and gives a CPU no speed; 4 needs about 2 GB.
-      WHISPER_BATCH_SIZE: ${WHISPER_BATCH_SIZE:-4}
+      WHISPER_BATCH_SIZE: 4
       # Memory sizing. The model pool counts each loaded model's catalogue memory_mb (CPU)
       # against this budget, and leaves room for the decode_mb of the running job's models
       # (the largest one, not the sum); a model whose memory_mb plus decode_mb exceeds the
@@ -286,7 +297,7 @@ services:
       # is the budget plus about 1.5 GB for the process (libraries, audio, buffers). On a
       # smaller server run whisper-base: WORKER_MEMORY_BUDGET_MB=3200 and mem_limit 5g, or
       # 7300 and 9g when jobs ask for speakers. MODELS.md has every figure.
-      WORKER_MEMORY_BUDGET_MB: ${WORKER_MEMORY_BUDGET_MB:-8600}
+      WORKER_MEMORY_BUDGET_MB: 8600
     cpus: 2
     mem_limit: 10g
     memswap_limit: 10g
@@ -324,7 +335,7 @@ services:
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
     environment:
-      <<: [*no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-db-files, *no-webhook-files, *no-s3-files]
+      <<: [*no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-db-files, *no-webhook-files, *no-s3-files, *no-otel-headers]
       MODELS_DIR: /models
       DEVICE: cpu
     volumes:
@@ -378,6 +389,7 @@ services:
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
     environment:
+      IDLE_EXIT_AFTER_SECS: "0"   # a media worker or a restarting daemon never takes the idle exit
       <<: [*role-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}media
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}

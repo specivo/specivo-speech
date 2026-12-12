@@ -54,7 +54,9 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
 
 1. **Configuration.** How settings reach the processes differs by example:
     - Every profile passes a `.env` file next to the compose file into every container
-      (`env_file`; optional, the settings' defaults apply without it). Each service is blanked
+      (`env_file`; optional, the settings' defaults apply without it; the `required` key needs a
+      Docker Compose that knows it: Docker's reference does not say from which release, and these
+      files are tested with Docker Compose 5.7.1). Each service is blanked
       of the secrets it does not hold, and a `*_FILE` setting goes with its secret (a service
       that holds the secret gets the file setting too; a file it names must be mounted into the
       container, see the override example in [Settings](settings.md)). The container's own values
@@ -62,11 +64,15 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
       `COMPOSE_FILE`, `DATABASE_URL` (unless the bundled server serves it), `DATABASE_PASSWORD`,
       the five `SPEECH_DB_PASSWORD_<ROLE>` and `IMAGE_TAG`. The services that load models set `DEVICE: cpu` in
       the compose file, so a `DEVICE` in `.env` does not move them to a GPU.
-    - `gpu-vm` reads `.env` only to fill the `${...}` values in the compose file
-      (`COMPOSE_FILE`, `DATABASE_URL`, `DATABASE_PASSWORD`, `SPEECH_DB_PASSWORD_<ROLE>`,
-      `HF_TOKEN`, `ROUTING_RULES`, `MAX_UPLOAD_BYTES`, `MODELS_HOST_DIR`,
-      `DEVICE`, `COMPUTE_TYPE`, every `RETENTION_*`). Any other setting, such as `S3_*` or `MAX_FILE_RETRIES`, goes
-      into the `environment:` of each service that needs it.
+    - `gpu-vm` and the remote pool: the `.env` reaches every container (`env_file`) and also
+      fills the `${...}` values of the compose file (`COMPOSE_FILE`, `DATABASE_PASSWORD`,
+      `SPEECH_DB_PASSWORD_<ROLE>`, `HF_TOKEN`, `ROUTING_RULES`, `MAX_UPLOAD_BYTES`,
+      `MODELS_HOST_DIR`, `DEVICE`, `COMPUTE_TYPE`, every `RETENTION_*`). `DATABASE_URL`,
+      `DATABASE_POOLER` and `DB_ROLE_PREFIX` are set explicitly in every service that uses the
+      database, so a value given in the shell or with `--env-file` reaches all of them, not only
+      the compose file. For every other setting only the `.env` counts: a value exported in the
+      shell is not passed to a container. A setting another service needs is set in its
+      `environment:`.
     - `local` needs no `.env`: `make dev-up` runs it with the bundled PostgreSQL,
       `ENVIRONMENT=development` and the development passwords.
       The `${...}` values of the compose file, every `RETENTION_*` among them, can be set in the
@@ -140,6 +146,9 @@ live inference worker has.
 - **Resources.** Hard memory limits (swap equal to memory), a raised out-of-memory score, and a
   low CPU weight for the batch daemon, so realtime requests and the host's other services keep
   priority. Adjust the `cpus` and `mem_limit` values to your server; see the memory sizing below.
+  The sizes that go with them (`WHISPER_THREADS`, `TORCH_NUM_THREADS`, `WHISPER_BATCH_SIZE`,
+  `REALTIME_MEMORY_BUDGET_MB`, `WORKER_MEMORY_BUDGET_MB`) are written in the cpu-server compose
+  file, not read from `.env`: change them there, together with the limits.
 - **Probes.** Every service sets `METRICS_PORT=9400` (never published) for Prometheus and its
   health check; `deploy/observability` scrapes those ports over each service's own metrics
   network ([Monitoring](monitoring.md#the-metrics-networks)).

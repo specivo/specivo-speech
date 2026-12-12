@@ -425,74 +425,227 @@ S3 = ("S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY")
 # DATABASE_PASSWORD (checked below). The webhook key: the API (webhooks, vendor credentials, URL
 # fetches) and the housekeeper (delivery, fetches); the inference daemon gets it from the
 # remote-engines overlay only. The blob store's keys: every role that reads or writes blobs.
+AWS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+OTEL_HEADERS = (
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+)
+# The secrets each role holds as its own values (any other it must not hold: blank in its container).
+# The AWS_* variables of the S3 client follow the S3 keys. The owner's password is migrate's own;
+# every other role gets only its own password, as its DATABASE_PASSWORD (checked below). The
+# webhook key: the API and the housekeeper; the inference daemon gets it from the remote-engines
+# overlay only. The telemetry headers: every role that traces (migrate and models never do).
 RAW_HOLDS: dict[str, set[str]] = {
     "migrate": {"DATABASE_PASSWORD", *ALL_ROLE_PASSWORDS},
-    "api": {*WEBHOOK, *S3},
-    "realtime": set(),
-    "daemon": set(S3),
-    "media": set(S3),
-    "housekeeper": {*WEBHOOK, *S3},
+    "api": {*WEBHOOK, *S3, *AWS, *OTEL_HEADERS},
+    "realtime": set(OTEL_HEADERS),
+    "daemon": {*S3, *AWS, *OTEL_HEADERS},
+    "media": {*S3, *AWS, *OTEL_HEADERS},
+    "housekeeper": {*WEBHOOK, *S3, *AWS, *OTEL_HEADERS},
     "models": {"HF_TOKEN"},
 }
-SECRETS = {"DATABASE_PASSWORD", *ALL_ROLE_PASSWORDS, *WEBHOOK, *S3, "HF_TOKEN"}
+SECRETS = {"DATABASE_PASSWORD", *ALL_ROLE_PASSWORDS, *WEBHOOK, *S3, *AWS, *OTEL_HEADERS, "HF_TOKEN"}
+FILE_SECRETS = {"DATABASE_PASSWORD", *ALL_ROLE_PASSWORDS, *WEBHOOK, *S3, "HF_TOKEN"}
 # A *_FILE setting follows its secret: a container gets it from the .env only when the role
 # holds that secret (RAW_HOLDS). A secret's file is the secret's name with _FILE, for every
 # secret above. S3_CA_BUNDLE is not a secret: it follows the S3 keys.
-FILE_OF = {name: f"{name}_FILE" for name in SECRETS}  # secret -> its _FILE setting
+FILE_OF = {name: f"{name}_FILE" for name in FILE_SECRETS}  # secret -> its _FILE setting
 FOLLOWS = {"S3_CA_BUNDLE": "S3_SECRET_ACCESS_KEY"}
 FILES = set(FILE_OF.values()) | set(FOLLOWS)
-# The values the compose files set for a container itself, not the .env"s value: keyed by
-# (role, name), with the profiles whose compose file sets it and the value (the same in each).
-# Each name needs its reason in REASONS.
-OVERRIDES: dict[tuple[str, str], tuple[str, frozenset[str]]] = {
-    ("api", "BLOB_LOCAL_DIR"): ("/data/blobs", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("api", "ENVIRONMENT"): ("development", frozenset({"local"})),
-    ("api", "METRICS_HOST"): ("0.0.0.0", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("api", "METRICS_PORT"): ("9400", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("api", "MIGRATE_ON_START"): ("false", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("daemon", "BLOB_LOCAL_DIR"): ("/data/blobs", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("daemon", "BLOB_STORE"): ("s3", frozenset({"gpu-vm-pool"})),
-    ("daemon", "COMPUTE_TYPE"): ("int8", frozenset({"cpu-server", "local"})),
-    ("daemon", "DEVICE"): ("cpu", frozenset({"cpu-server", "local"})),
-    ("daemon", "ENVIRONMENT"): ("development", frozenset({"local"})),
-    ("daemon", "METRICS_HOST"): ("0.0.0.0", frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"})),
-    ("daemon", "METRICS_PORT"): ("9400", frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"})),
-    ("daemon", "MIGRATE_ON_START"): ("false", frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"})),
-    ("daemon", "MODELS_DIR"): ("/models", frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"})),
-    ("daemon", "MODELS_READ_ONLY"): ("true", frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"})),
-    ("daemon", "SCRATCH_DIR"): ("/data/scratch", frozenset({"cpu-server", "local"})),
-    ("daemon", "WORKER_POOLS"): ("inference", frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"})),
-    ("housekeeper", "BLOB_LOCAL_DIR"): ("/data/blobs", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("housekeeper", "ENVIRONMENT"): ("development", frozenset({"local"})),
-    ("housekeeper", "METRICS_HOST"): ("0.0.0.0", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("housekeeper", "METRICS_PORT"): ("9400", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("housekeeper", "MIGRATE_ON_START"): ("false", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("media", "BLOB_LOCAL_DIR"): ("/data/blobs", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("media", "ENVIRONMENT"): ("development", frozenset({"local"})),
-    ("media", "MEDIA_THREADS"): ("1", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("media", "METRICS_HOST"): ("0.0.0.0", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("media", "METRICS_PORT"): ("9400", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("media", "MIGRATE_ON_START"): ("false", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("media", "SCRATCH_DIR"): ("/data/scratch", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("media", "WORKER_POOLS"): ("media", frozenset({"cpu-server", "gpu-vm", "local"})),
-    ("migrate", "ENVIRONMENT"): ("development", frozenset({"local"})),
-    ("migrate", "METRICS_HOST"): ("0.0.0.0", frozenset({"gpu-vm", "local"})),
-    ("migrate", "METRICS_PORT"): ("9400", frozenset({"gpu-vm", "local"})),
-    ("migrate", "MIGRATE_ON_START"): ("false", frozenset({"gpu-vm", "local"})),
-    ("models", "DEVICE"): ("cpu", frozenset({"cpu-server", "local"})),
-    ("models", "MODELS_DIR"): ("/models", frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"})),
-    ("realtime", "DEVICE"): ("cpu", frozenset({"cpu-server"})),
-    ("realtime", "ENVIRONMENT"): ("development", frozenset({"local"})),
-    ("realtime", "METRICS_HOST"): ("0.0.0.0", frozenset({"cpu-server", "local"})),
-    ("realtime", "METRICS_PORT"): ("9400", frozenset({"cpu-server", "local"})),
-    ("realtime", "MIGRATE_ON_START"): ("false", frozenset({"cpu-server", "local"})),
-    ("realtime", "MODELS_DIR"): ("/models", frozenset({"cpu-server", "local"})),
-    ("realtime", "MODELS_READ_ONLY"): ("true", frozenset({"cpu-server", "local"})),
-    ("realtime", "REALTIME_HOST"): ("0.0.0.0", frozenset({"cpu-server", "local"})),
-    ("realtime", "REALTIME_PORT"): ("8000", frozenset({"cpu-server", "local"})),
+# The values the compose files set for a container itself, not the .env's value: keyed by
+# (role, name), then by value, with the profiles whose compose file gives that value. Each name
+# needs its reason in REASONS. The cpu-server sizes are the ones its mem_limit and cpus are set for:
+# a copy of .env.example (its own values) would not fit them, so the sizes are fixed in the file.
+OVERRIDES: dict[tuple[str, str], dict[str, frozenset[str]]] = {
+    ("api", "BLOB_LOCAL_DIR"): {
+        "/data/blobs": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("api", "ENVIRONMENT"): {
+        "development": frozenset({"local"}),
+    },
+    ("api", "METRICS_HOST"): {
+        "0.0.0.0": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("api", "METRICS_PORT"): {
+        "9400": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("api", "MIGRATE_ON_START"): {
+        "false": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("api", "REMOTE_ENGINES_ENABLED"): {
+        "false": frozenset({"gpu-vm", "local"}),
+    },
+    ("daemon", "BLOB_LOCAL_DIR"): {
+        "/data/blobs": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("daemon", "BLOB_STORE"): {
+        "s3": frozenset({"gpu-vm-pool"}),
+    },
+    ("daemon", "COMPUTE_TYPE"): {
+        "int8": frozenset({"cpu-server", "local"}),
+    },
+    ("daemon", "DEVICE"): {
+        "cpu": frozenset({"cpu-server", "local"}),
+    },
+    ("daemon", "ENVIRONMENT"): {
+        "development": frozenset({"local"}),
+    },
+    ("daemon", "IDLE_EXIT_AFTER_SECS"): {
+        "0": frozenset({"cpu-server"}),
+    },
+    ("daemon", "METRICS_HOST"): {
+        "0.0.0.0": frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"}),
+    },
+    ("daemon", "METRICS_PORT"): {
+        "9400": frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"}),
+    },
+    ("daemon", "MIGRATE_ON_START"): {
+        "false": frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"}),
+    },
+    ("daemon", "MODELS_DIR"): {
+        "/models": frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"}),
+    },
+    ("daemon", "MODELS_READ_ONLY"): {
+        "true": frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"}),
+    },
+    ("daemon", "REMOTE_ENGINES_ENABLED"): {
+        "false": frozenset({"gpu-vm", "gpu-vm-pool", "local"}),
+    },
+    ("daemon", "SCRATCH_DIR"): {
+        "": frozenset({"gpu-vm", "gpu-vm-pool"}),
+        "/data/scratch": frozenset({"cpu-server", "local"}),
+    },
+    ("daemon", "TORCH_NUM_THREADS"): {
+        "2": frozenset({"cpu-server"}),
+    },
+    ("daemon", "WHISPER_BATCH_SIZE"): {
+        "4": frozenset({"cpu-server"}),
+    },
+    ("daemon", "WHISPER_THREADS"): {
+        "2": frozenset({"cpu-server"}),
+    },
+    ("daemon", "WORKER_MEMORY_BUDGET_MB"): {
+        "8600": frozenset({"cpu-server"}),
+    },
+    ("daemon", "WORKER_POOLS"): {
+        "inference": frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"}),
+    },
+    ("housekeeper", "BLOB_LOCAL_DIR"): {
+        "/data/blobs": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("housekeeper", "ENVIRONMENT"): {
+        "development": frozenset({"local"}),
+    },
+    ("housekeeper", "METRICS_HOST"): {
+        "0.0.0.0": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("housekeeper", "METRICS_PORT"): {
+        "9400": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("housekeeper", "MIGRATE_ON_START"): {
+        "false": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("media", "BLOB_LOCAL_DIR"): {
+        "/data/blobs": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("media", "ENVIRONMENT"): {
+        "development": frozenset({"local"}),
+    },
+    ("media", "IDLE_EXIT_AFTER_SECS"): {
+        "0": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("media", "MEDIA_THREADS"): {
+        "1": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("media", "METRICS_HOST"): {
+        "0.0.0.0": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("media", "METRICS_PORT"): {
+        "9400": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("media", "MIGRATE_ON_START"): {
+        "false": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("media", "SCRATCH_DIR"): {
+        "/data/scratch": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("media", "WORKER_POOLS"): {
+        "media": frozenset({"cpu-server", "gpu-vm", "local"}),
+    },
+    ("migrate", "ENVIRONMENT"): {
+        "development": frozenset({"local"}),
+    },
+    ("migrate", "METRICS_HOST"): {
+        "0.0.0.0": frozenset({"gpu-vm", "local"}),
+    },
+    ("migrate", "METRICS_PORT"): {
+        "9400": frozenset({"gpu-vm", "local"}),
+    },
+    ("migrate", "MIGRATE_ON_START"): {
+        "false": frozenset({"gpu-vm", "local"}),
+    },
+    ("models", "DEVICE"): {
+        "cpu": frozenset({"cpu-server", "local"}),
+    },
+    ("models", "MODELS_DIR"): {
+        "/models": frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"}),
+    },
+    ("realtime", "DEVICE"): {
+        "cpu": frozenset({"cpu-server", "local"}),
+    },
+    ("realtime", "ENVIRONMENT"): {
+        "development": frozenset({"local"}),
+    },
+    ("realtime", "METRICS_HOST"): {
+        "0.0.0.0": frozenset({"cpu-server", "local"}),
+    },
+    ("realtime", "METRICS_PORT"): {
+        "9400": frozenset({"cpu-server", "local"}),
+    },
+    ("realtime", "MIGRATE_ON_START"): {
+        "false": frozenset({"cpu-server", "local"}),
+    },
+    ("realtime", "MODELS_DIR"): {
+        "/models": frozenset({"cpu-server", "local"}),
+    },
+    ("realtime", "MODELS_READ_ONLY"): {
+        "true": frozenset({"cpu-server", "local"}),
+    },
+    ("realtime", "REALTIME_HOST"): {
+        "0.0.0.0": frozenset({"cpu-server", "local"}),
+    },
+    ("realtime", "REALTIME_MEMORY_BUDGET_MB"): {
+        "2400": frozenset({"cpu-server"}),
+    },
+    ("realtime", "REALTIME_PORT"): {
+        "8000": frozenset({"cpu-server", "local"}),
+    },
+    ("realtime", "TORCH_NUM_THREADS"): {
+        "2": frozenset({"cpu-server"}),
+    },
+    ("realtime", "WHISPER_THREADS"): {
+        "2": frozenset({"cpu-server"}),
+    },
 }
 
 REASONS: dict[str, str] = {
+    "IDLE_EXIT_AFTER_SECS": (
+        "a media worker has no inference to end and no restart policy in some profiles; a "
+        "restarting daemon would start again at once: only a daemon that stops for good takes the idle exit"
+    ),
+    "REMOTE_ENGINES_ENABLED": (
+        "remote engines need a key that holds the webhook secret and a way out, which these profiles "
+        "do not have: pinned off (the cpu-server stack with its remote-engines overlay turns them on)"
+    ),
+    "WHISPER_THREADS": (
+        "the CPU threads of the cpu-server's cpus limit: a copy of .env.example's value would not fit the limit"
+    ),
+    "TORCH_NUM_THREADS": "the torch threads of the cpu-server's cpus limit: fixed with the limit",
+    "REALTIME_MEMORY_BUDGET_MB": "the memory budget of the realtime worker under its mem_limit: fixed with the limit",
+    "WHISPER_BATCH_SIZE": "the batch of the daemon's Whisper under its mem_limit: fixed with the limit",
+    "WORKER_MEMORY_BUDGET_MB": "the budget of the daemon under its mem_limit: fixed with the limit",
     "METRICS_PORT": "the probe port of every process: on its internal metrics network only",
     "METRICS_HOST": "the probe port listens on every interface of its container",
     "MIGRATE_ON_START": "the schema is migrated by the migrate service, never by a process",
@@ -545,7 +698,7 @@ def _render_with_sentinels(source: Path, tmp_path: Path, extra: tuple[str, ...] 
     # IMAGE_TAG and SPECIVO_SPEECH_IMAGE are set by the operator, not listed in .env.example.
     # The *_FILE settings are written too, though .env.example does not list each one: the rule
     # for them is checked below, so each must be in the .env.
-    names = [*_env_example_names(), *sorted(FILES), "IMAGE_TAG", "SPECIVO_SPEECH_IMAGE"]
+    names = [*_env_example_names(), *sorted(FILES), *sorted(SECRETS), "IMAGE_TAG", "SPECIVO_SPEECH_IMAGE"]
     values = {name: _sentinel(name) for name in names}
     values.update(PLAIN)
     (tmp_path / ".env").write_text("".join(f"{name}={value}\n" for name, value in values.items()))
@@ -626,8 +779,9 @@ def test_every_setting_of_the_env_example_reaches_the_containers_that_need_it(pr
         for name in names:
             if name in SECRETS | FILES | set(COMPOSE_ONLY) | set(PLAIN) | {"DATABASE_USER"}:
                 continue
-            if (role, name) in OVERRIDES and profile in OVERRIDES[(role, name)][1]:
-                assert env.get(name) == OVERRIDES[(role, name)][0], (role, name)
+            value = next((v for v, where in OVERRIDES.get((role, name), {}).items() if profile in where), None)
+            if value is not None:
+                assert env.get(name) == value, (role, name)
                 assert name in REASONS, f"{name}: an override needs its reason"
             else:
                 assert env.get(name) == _sentinel(name), f"{role} does not get {name} from .env"
@@ -725,3 +879,165 @@ def test_the_override_example_of_the_settings_guide_renders(tmp_path: Path) -> N
     assert services["housekeeper"]["environment"]["SPEECH_SECRET_KEY_FILE"] == "/run/secrets/secret_key"
     assert services["migrate"]["environment"]["SPEECH_DB_PASSWORD_API_FILE"] == "/run/secrets/api_db_password"
     assert services["api"]["secrets"] and services["migrate"]["secrets"]
+
+
+def _active_env_example() -> dict[str, str]:
+    """The uncommented lines of .env.example: the values a copied .env starts with."""
+    values = {}
+    for line in ENV_EXAMPLE.read_text().splitlines():
+        match = re.match(r"^([A-Z][A-Z0-9_]*)=(.*)$", line)
+        if match:
+            values[match.group(1)] = match.group(2)
+    return values
+
+
+def test_a_compose_default_is_not_replaced_by_an_active_env_example_value() -> None:
+    """A compose default ${NAME:-value} applies when .env leaves NAME empty. An active line of
+    .env.example with another, non-empty value would replace that default in every copy of the
+    file: such a size or limit is written into the compose file instead. An empty default
+    (${NAME:-}) passes the .env value on, which is the intent for the database settings."""
+    active = _active_env_example()
+    found = []
+    for path in sorted(DEPLOY.glob("*/compose*.yml")):
+        for name, default in re.findall(r"\$\{([A-Z][A-Z0-9_]*):-([^}$]*)\}", path.read_text()):
+            value = active.get(name, "")
+            if default and value and value != default:
+                found.append(
+                    f"{path.parent.name}/{path.name}: {name} defaults to {default!r}, .env.example has {value!r}"
+                )
+    assert not found, found
+
+
+@_compose
+def test_the_cpu_server_sizes_do_not_follow_a_copied_env_example(tmp_path: Path) -> None:
+    """A copy of .env.example as it is (its active lines) and the passwords a stack needs: the
+    sizes of cpu-server are the ones its memory and CPU limits were set for, and the idle exit
+    stays off where a container restarts."""
+    values = {
+        **_active_env_example(),
+        "IMAGE_TAG": "test",
+        "DATABASE_PASSWORD": "owner-password",
+        **{
+            f"SPEECH_DB_PASSWORD_{role}": f"{role.lower()}-password"
+            for role in ("API", "REALTIME", "WORKER", "MEDIA", "HOUSEKEEPER")
+        },
+    }
+    for path in DEPLOY.joinpath("cpu-server").glob("compose*.yml"):
+        shutil.copy(path, tmp_path / path.name)
+    (tmp_path / ".env").write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+    env = {k: v for k, v in os.environ.items() if k not in values and not k.startswith("COMPOSE_")}
+    result = subprocess.run(
+        ["docker", "compose", "-p", "sizes", "-f", "compose.yml", "config", "--format", "json"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    services = json.loads(result.stdout)["services"]
+    expected = {
+        "speech-realtime": {"WHISPER_THREADS": "2", "TORCH_NUM_THREADS": "2", "REALTIME_MEMORY_BUDGET_MB": "2400"},
+        "speech-daemon": {
+            "WHISPER_THREADS": "2",
+            "TORCH_NUM_THREADS": "2",
+            "WHISPER_BATCH_SIZE": "4",
+            "WORKER_MEMORY_BUDGET_MB": "8600",
+            "IDLE_EXIT_AFTER_SECS": "0",
+        },
+        "speech-media": {"IDLE_EXIT_AFTER_SECS": "0"},
+    }
+    for service, wanted in expected.items():
+        environment = services[service]["environment"]
+        for name, value in wanted.items():
+            assert environment.get(name) == value, (service, name, environment.get(name))
+
+
+@_compose
+def test_the_remote_engines_overlay_gives_the_daemon_the_webhook_key(tmp_path: Path) -> None:
+    """The inference daemon opens remote engines' vendor credentials with the webhook key, and only
+    the remote-engines overlay hands it over: rendered with it, the daemon holds the key, and the
+    overlay turns the feature on (the base file keeps it off)."""
+    services = _render_with_sentinels(DEPLOY / "cpu-server" / "compose.yml", tmp_path, ("compose.remote-engines.yml",))[
+        "services"
+    ]
+    daemon = services["speech-daemon"]["environment"]
+    assert daemon["SPEECH_SECRET_KEY"] == _sentinel("SPEECH_SECRET_KEY")
+    assert daemon["REMOTE_ENGINES_ENABLED"] == "true"
+    (tmp_path / "plain").mkdir()
+    plain = _render_with_sentinels(DEPLOY / "cpu-server" / "compose.yml", tmp_path / "plain")["services"]
+    assert not plain["speech-daemon"]["environment"].get("SPEECH_SECRET_KEY")
+
+
+_PREFIX_SOURCES = {
+    "local": DEPLOY / "local" / "compose.yml",
+    "gpu-vm": DEPLOY / "gpu-vm" / "compose.yml",
+    "gpu-vm-pool": DEPLOY / "gpu-vm" / "compose.pool.yml",
+}
+
+
+# The services that connect as a role of their own, per profile (models does not use the database).
+EXPECTED_DB_SERVICES = {"local": 6, "gpu-vm": 5, "gpu-vm-pool": 1}
+
+
+@_compose
+@pytest.mark.parametrize("profile", sorted(_PREFIX_SOURCES))
+def test_a_role_prefix_in_env_reaches_every_database_service(profile: str, tmp_path: Path) -> None:
+    """A copy of .env.example with a role prefix of its own: every service that uses the database
+    gets the prefix, the pooler mode and the URL (a prefix that only some services see breaks
+    every login), and every role's name carries it. The .env values are the ones given here."""
+    source = _PREFIX_SOURCES[profile]
+    for path in source.parent.glob("compose*.yml"):
+        shutil.copy(path, tmp_path / path.name)
+    values = {
+        **_active_env_example(),
+        "IMAGE_TAG": "test",
+        "DATABASE_PASSWORD": "owner-password",
+        "DB_ROLE_PREFIX": "acme_",
+        "S3_BUCKET": "bucket",
+        "S3_ACCESS_KEY_ID": "key-id",
+        "S3_SECRET_ACCESS_KEY": "key-secret",
+        **{
+            f"SPEECH_DB_PASSWORD_{role}": f"{role.lower()}-password"
+            for role in ("API", "REALTIME", "WORKER", "MEDIA", "HOUSEKEEPER")
+        },
+    }
+    (tmp_path / ".env").write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+    env = {k: v for k, v in os.environ.items() if k not in values and not k.startswith("COMPOSE_")}
+    result = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-p",
+            "prefix",
+            "-f",
+            source.name,
+            "--profile",
+            "realtime",
+            "--profile",
+            "daemon",
+            "--profile",
+            "tools",
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    checked = 0
+    for service, spec in json.loads(result.stdout)["services"].items():
+        environment = spec.get("environment") or {}
+        role = _role(service)
+        if role != "migrate" and role not in ROLE_USER:  # models: no database
+            continue
+        checked += 1
+        assert environment.get("DB_ROLE_PREFIX") == "acme_", service
+        assert environment.get("DATABASE_POOLER") == values["DATABASE_POOLER"], service
+        if role in ROLE_USER:
+            assert environment.get("DATABASE_USER") == f"acme_{ROLE_USER[role]}", service
+    assert checked == EXPECTED_DB_SERVICES[profile], (profile, checked)
