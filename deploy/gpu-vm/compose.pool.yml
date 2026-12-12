@@ -12,10 +12,10 @@
 # - PostgreSQL (or its PgBouncer) reachable from this machine over a private link (VPN,
 #   private network or a tunnel), as DATABASE_URL in .env, without credentials. Never the
 #   public internet without TLS: put it in the URL, verified against the system's
-#   certificate authorities
-#     DATABASE_URL=postgresql://db.example.test:5432/speech?sslmode=verify-full&sslrootcert=system
-#   or a private authority's file (mount it, sslrootcert=/path/in/the/container). On a link
-#   that is private and already encrypted, sslmode=disable. Through PgBouncer set
+#   certificate authorities by default (PGSSLMODE=verify-full, PGSSLROOTCERT=system below:
+#   libpq applies them where the URL sets nothing). For a private authority mount its file
+#   and set PGSSLROOTCERT (or sslrootcert= in the URL) to its path in the container; on a
+#   link that is private and already encrypted, PGSSLMODE=disable. Through PgBouncer set
 #   DATABASE_POOLER to its pool mode (transaction: the daemon polls every QUEUE_POLL_SECS
 #   instead of LISTEN); `specivo-speech doctor` checks both.
 # - The role `speech_worker` (DB_ROLE_PREFIX) with its password in SPEECH_DB_PASSWORD_WORKER,
@@ -77,6 +77,10 @@ services:
       # Exit with code 0 after this many seconds without a job (0: never); what the exit
       # means for the machine is the host unit's decision (systemd/).
       IDLE_EXIT_AFTER_SECS: ${IDLE_EXIT_AFTER_SECS:-0}
+      # TLS to the database (libpq's defaults; a parameter in DATABASE_URL wins): verified
+      # against the system's certificate authorities unless .env says otherwise.
+      PGSSLMODE: ${PGSSLMODE:-verify-full}
+      PGSSLROOTCERT: ${PGSSLROOTCERT:-system}
     volumes:
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
     healthcheck:

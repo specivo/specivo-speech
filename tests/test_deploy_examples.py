@@ -236,6 +236,7 @@ def _render(profile: str, overlays: list[str], tmp_path: Path) -> dict:
             f"SPEECH_DB_PASSWORD_{r}": f"{r.lower()}-password"
             for r in ("API", "REALTIME", "WORKER", "MEDIA", "HOUSEKEEPER")
         },
+        "PGBOUNCER_SERVER_TLS_SSLMODE": "disable" if "compose.postgres.yml" in overlays else "verify-full",
         "S3_BUCKET": "b",
         "S3_ACCESS_KEY_ID": "k",
         "S3_SECRET_ACCESS_KEY": "s",
@@ -292,6 +293,9 @@ def test_the_database_overlays(profile: str, overlay: str, tmp_path: Path) -> No
         assert services["pgbouncer"]["user"] == "10005:10005"
         assert not (services["pgbouncer"].get("environment") or {}).get("DB_PASSWORD")
         assert services["pgbouncer"]["image"].startswith("edoburu/pgbouncer:v")
+        tls = services["pgbouncer"]["environment"]
+        assert tls["SERVER_TLS_SSLMODE"] == ("disable" if bundled else "verify-full")
+        assert tls["SERVER_TLS_CA_FILE"] == "/etc/ssl/certs/ca-certificates.crt"
         assert "@sha256:" in services["pgbouncer"]["image"]
     # The daemon and the media worker reach only the database (or PgBouncer) on their own
     # internal network; with PgBouncer, that network holds no external database.
@@ -308,3 +312,42 @@ def test_the_database_overlays(profile: str, overlay: str, tmp_path: Path) -> No
     assert (db_net.get("external") is True) is not bundled
     if not bundled:
         assert db_net["name"] == "speech_db"
+
+
+def test_the_gpu_pool_verifies_the_databases_certificate_by_default() -> None:
+    """The pool reaches a database on another host: TLS with verify-full unless .env says
+    otherwise (libpq's PGSSLMODE; a parameter in DATABASE_URL wins)."""
+    daemon = _load(DEPLOY / "gpu-vm" / "compose.pool.yml")["services"]["daemon"]
+    env = daemon["environment"]
+    assert env["PGSSLMODE"] == "${PGSSLMODE:-verify-full}"
+    assert env["PGSSLROOTCERT"] == "${PGSSLROOTCERT:-system}"
+    assert env["DATABASE_URL"].startswith("${DATABASE_URL:?")
+
+
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_no_compose_file_turns_tls_verification_off(profile: str) -> None:
+    for path in (DEPLOY / profile).glob("compose*.yml"):
+        lines = [line for line in path.read_text().splitlines() if not line.lstrip().startswith("#")]
+        settings = "\n".join(lines).lower()
+        for weak in ("sslmode=disable", "sslmode:-disable", "sslmode=allow", "sslmode=prefer", "sslmode:-prefer"):
+            assert weak not in settings, (path.name, weak)
+
+
+@_compose
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_pgbouncer_needs_an_explicit_tls_mode_to_the_server(profile: str, tmp_path: Path) -> None:
+    for path in (DEPLOY / profile).glob("compose*.yml"):
+        shutil.copy(path, tmp_path / path.name)
+    (tmp_path / ".env").write_text("")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "DATABASE_", "PGBOUNCER_"))}
+    env.update({"IMAGE_TAG": "test", "DATABASE_PASSWORD": "x", "S3_BUCKET": "b"})
+    env.update({f"SPEECH_DB_PASSWORD_{r}": "x" for r in ("API", "REALTIME", "WORKER", "MEDIA", "HOUSEKEEPER")})
+    result = subprocess.run(
+        ["docker", "compose", "-f", "compose.yml", "-f", "compose.pgbouncer.yml", "config", "--quiet"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0 and "PGBOUNCER_SERVER_TLS_SSLMODE" in result.stderr

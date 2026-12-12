@@ -18,9 +18,11 @@
 #                                  must be reachable from db_net.
 #   PGBOUNCER_POOL_SIZE            server connections per role (default 10);
 #   PGBOUNCER_MAX_CLIENT_CONN      client connections in all (default 500).
-#   PGBOUNCER_SERVER_TLS_SSLMODE   TLS to the server: prefer (default), require, verify-ca or
-#                                  verify-full; PGBOUNCER_SERVER_TLS_CA_FILE the CA's file,
-#                                  mounted into the container (an override of your own).
+#   PGBOUNCER_SERVER_TLS_SSLMODE   TLS to the server, required: verify-full for a database on
+#                                  another host, disable only for the bundled one
+#                                  (compose.postgres.yml, on this project's internal network).
+#   PGBOUNCER_SERVER_TLS_CA_FILE   the authorities verify-full checks against (default: the
+#                                  image's system bundle); mount a private CA's file yourself.
 # After a role's password changes (`roles grant --rotate`), migrate rewrites the file:
 # reload PgBouncer (`docker compose kill -s HUP pgbouncer`).
 #
@@ -54,8 +56,8 @@ services:
       # The service prepares no statements (psycopg's prepare_threshold is off).
       MAX_PREPARED_STATEMENTS: "0"
       SERVER_RESET_QUERY: DISCARD ALL
-      SERVER_TLS_SSLMODE: ${PGBOUNCER_SERVER_TLS_SSLMODE:-prefer}
-      SERVER_TLS_CA_FILE: ${PGBOUNCER_SERVER_TLS_CA_FILE:-}
+      SERVER_TLS_SSLMODE: ${PGBOUNCER_SERVER_TLS_SSLMODE:?set PGBOUNCER_SERVER_TLS_SSLMODE (verify-full; disable only for the bundled PostgreSQL)}
+      SERVER_TLS_CA_FILE: ${PGBOUNCER_SERVER_TLS_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
     read_only: true
     tmpfs:
       - /etc/pgbouncer:size=1m,mode=0700,uid=10005,gid=10005

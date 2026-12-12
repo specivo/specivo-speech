@@ -181,7 +181,7 @@ def connection_checks(process: str, s: Any) -> list[Result]:
             server = database.server_connections(conn)
             timeout_ms = database.idle_in_transaction_ms(conn)
         results = [
-            database.tls(address, in_use, s.database_pooler),
+            database.tls(address, in_use, s.database_pooler, s.tls_defaults()),
             database.pooler(s.database_pooler, first, address.port or 5432, server_port if url_port else None),
         ]
         listens = process in ("daemon", "media") and s.listens()

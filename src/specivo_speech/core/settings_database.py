@@ -195,6 +195,11 @@ class DatabaseSettings(WorkerPoolSettings, PoolerSettings):
     database_user: str | None = Field(default=None, alias="DATABASE_USER")
     database_password: SecretStr = Field(default=SecretStr(""), alias="DATABASE_PASSWORD")
     database_password_file: Path | None = Field(default=None, alias="DATABASE_PASSWORD_FILE")
+    # libpq's own TLS defaults (used when the URL does not set the parameter): read only so
+    # that doctor judges the TLS the connection really gets.
+    pgsslmode: str | None = Field(default=None, alias="PGSSLMODE")
+    pgsslrootcert: str | None = Field(default=None, alias="PGSSLROOTCERT")
+    pgsslkey: str | None = Field(default=None, alias="PGSSLKEY")
 
     @field_validator("database_url_value")
     @classmethod
@@ -215,6 +220,12 @@ class DatabaseSettings(WorkerPoolSettings, PoolerSettings):
         if self.database_user is not None and not self.database_user.strip():
             raise ValueError("DATABASE_USER: a role name")
         return self
+
+    def tls_defaults(self) -> dict[str, str]:
+        """libpq's TLS parameters from its environment (PGSSLMODE, PGSSLROOTCERT, PGSSLKEY):
+        they apply where DATABASE_URL does not set the parameter."""
+        values = {"sslmode": self.pgsslmode, "sslrootcert": self.pgsslrootcert, "sslkey": self.pgsslkey}
+        return {key: value for key, value in values.items() if value}
 
     def address(self) -> DatabaseAddress:
         """Where the database is (``DATABASE_URL``); ``ConfigurationError`` when unset."""

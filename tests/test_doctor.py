@@ -268,6 +268,28 @@ def test_db_tls(url: str, status: Status) -> None:
     assert "example.test" not in result.detail
 
 
+@pytest.mark.parametrize(
+    ("url", "defaults", "status"),
+    [
+        ("postgresql://db.example.test/speech", {"sslmode": "verify-full"}, PASS),
+        ("postgresql://db.example.test/speech?sslmode=require", {"sslmode": "verify-full"}, WARN),  # the URL wins
+        ("postgresql://db.example.test/speech", {"sslmode": "disable"}, WARN),
+        ("postgresql://db.example.test/speech", {}, WARN),
+    ],
+)
+def test_db_tls_sees_libpqs_environment(url: str, defaults: dict[str, str], status: Status) -> None:
+    assert database.tls(_address(url), True, "none", defaults).status is status
+
+
+def test_tls_defaults_come_from_libpqs_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    from specivo_speech.core.settings import DatabaseSettings
+
+    monkeypatch.setenv("PGSSLMODE", "verify-full")
+    monkeypatch.setenv("PGSSLROOTCERT", "system")
+    monkeypatch.setenv("PGSSLKEY", "")
+    assert DatabaseSettings().tls_defaults() == {"sslmode": "verify-full", "sslrootcert": "system"}
+
+
 def test_db_tls_checks_the_client_key(tmp_path: Path) -> None:
     key = tmp_path / "client.key"
     key.write_text("synthetic")

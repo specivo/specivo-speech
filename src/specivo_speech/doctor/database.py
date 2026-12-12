@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ipaddress
 import stat
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -114,23 +115,29 @@ def is_local_host(host: str | None) -> bool:
         return False
 
 
-def tls(address: DatabaseAddress, in_use: bool | None, pooler: str) -> Result:
-    """TLS to the database: required (``verify-full``) for anything but a local or bundled host."""
+def tls(
+    address: DatabaseAddress, in_use: bool | None, pooler: str, defaults: Mapping[str, str] | None = None
+) -> Result:
+    """TLS to the database: required (``verify-full``) for anything but a local or bundled host.
+    ``defaults``: libpq's environment (PGSSLMODE, ...), used where the URL sets nothing."""
     name = "db_tls"
     state = {True: "in use", False: "not in use", None: "unknown"}[in_use]
     behind = "; behind a pooler this is the link to the pooler" if pooler != "none" else ""
     if is_local_host(address.host):
         return passed(name, f"a local or bundled database host: TLS {state}{behind}")
-    mode = address.param("sslmode") or "prefer"
+    defaults = defaults or {}
+    mode = address.param("sslmode") or defaults.get("sslmode") or "prefer"
     if mode == "verify-full":
-        return _client_key(address) or passed(name, f"sslmode=verify-full: TLS {state}{behind}")
+        key = address.param("sslkey") or defaults.get("sslkey")
+        return _client_key(key) or passed(name, f"sslmode=verify-full: TLS {state}{behind}")
     if mode == "verify-ca":
         return warned(name, "sslmode=verify-ca checks the certificate's authority, not the host name: use verify-full")
+    if mode == "disable":
+        return warned(name, "sslmode=disable to a remote database: only on a private link that is encrypted already")
     return warned(name, f"sslmode={mode} to a remote database: set sslmode=verify-full (and sslrootcert) in the URL")
 
 
-def _client_key(address: DatabaseAddress) -> Result | None:
-    key = address.param("sslkey")
+def _client_key(key: str | None) -> Result | None:
     if key is None:
         return None
     try:
