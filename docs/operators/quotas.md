@@ -76,7 +76,7 @@ tighter bucket of their own, because they make the deployment call out at once:
 | A key's and a tenant's requests per minute, `WEBHOOK_SENDS_PER_MINUTE`, the [throttle of failed keys](#the-throttle-of-failed-keys) | Per process: up to the number of processes times the limit |
 | `max_queued_jobs`, `max_queued_audio_hours`, `audio_hours_per_day`, `audio_hours_per_month`, `storage_gb` | Exact when a request is admitted: checked in the database with the tenant's row locked. Audio and outputs not probed yet count with an [estimate](#admission-at-submit) |
 | `recognize_seconds_per_day` | Exact: reserved in the database before the model runs, [calls in flight](#recognize-calls-in-flight) of every realtime process included |
-| `max_running_jobs`, `POOL_MAX_QUEUED_HOURS` | Counted in the database over all processes, but soft: claims or submits at the same moment may pass them |
+| `max_running_jobs`, `POOL_MAX_QUEUED_HOURS` | Counted in the database over all processes, but soft: claims or submits at the same moment may pass them, and [fair shares](#the-pool-ceiling-and-fair-shares) may take a pool above its ceiling |
 
 ## The throttle of failed keys
 

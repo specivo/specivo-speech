@@ -350,7 +350,7 @@ class TestRefusedWithoutALookup:
         await _refused(client, north)
         stop()
         assert (await _get(client)).status_code == 429  # its bucket is empty, no lookup
-        clock.now += rate_limit.RECHECK_SECS
+        clock.now += 5  # the time the docs state
         assert (await _get(client)).status_code == 401  # long before the bucket refills
         assert len(rate_limit.REFUSED_KEYS) == 0
 

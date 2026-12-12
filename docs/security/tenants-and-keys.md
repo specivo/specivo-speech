@@ -85,7 +85,8 @@ No request is let in without looking its key up in the database, so a revoked or
 key, or a key of a suspended tenant, is refused from the next request on, by the API and the
 realtime worker alike. Only a refusal may skip the lookup (added in 0.4.0): a key out of its own
 rate limit gets the same 429 again while its bucket is empty, for at most 5 seconds after its last
-lookup, so a key revoked in that time may get 429 before its 401. The process remembers such a key
+lookup, so a key revoked in that time may get 429 before its 401, and an address taken out of its networks
+429 before its 403. The process remembers such a key
 by the SHA-256 hash of the whole key, never by its prefix, so wrong keys cannot cause a refusal of
 the real one by its rate limit, and only keys the lookup found are remembered, so a flood of wrong
 keys takes no room there. The lookup is one read outside a transaction. A key's last use

@@ -314,8 +314,8 @@ async def test_rate_limit_refusals_count_by_limit(client: AsyncClient, north: Te
     before = _value("speech_rate_limit_refusals_total", limit="key")
     headers = {"Authorization": f"Bearer {limited}"}
     statuses = [(await client.get("/v1/jobs", headers=headers)).status_code for _ in range(3)]
-    assert 429 in statuses
-    assert _value("speech_rate_limit_refusals_total", limit="key") > before
+    assert statuses == [200, 429, 429]  # the second refusal comes without a key lookup
+    assert _value("speech_rate_limit_refusals_total", limit="key") == before + 2
     rate_limit.clear()
 
 
