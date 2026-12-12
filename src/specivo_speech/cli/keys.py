@@ -285,7 +285,7 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
 
 
 # ``tenants.policy`` key of the egress allowance; a test keeps it equal to
-# ``webhooks.egress.TENANT_POLICY_KEY`` (that module needs the server extra).
+# ``net.egress.TENANT_POLICY_KEY`` (that module needs the server extra).
 EGRESS_KEY = "egress_allow_cidrs"
 _UNCHANGED: Any = object()
 
@@ -302,7 +302,7 @@ def _egress_value(text: str | None) -> Any:
     if word == "none":
         return []
     from specivo_speech.core.settings_webhooks import WebhookSettings
-    from specivo_speech.webhooks.egress import parse_networks, within_any
+    from specivo_speech.net.egress import parse_networks, within_any
 
     try:
         networks = parse_networks([part for part in text.split(",") if part.strip()])

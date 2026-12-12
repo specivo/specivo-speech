@@ -43,12 +43,13 @@ from specivo_speech.core.ids import id_time
 from specivo_speech.core.release import release_version
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.net import egress
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import audit, jobs, outbox, transcripts, webhook_deliveries, webhook_endpoints
 from specivo_speech.store.repos.outbox import PendingEvent
 from specivo_speech.store.repos.webhook_deliveries import Claimed, ClaimLimits, NewDelivery, Outcome
 from specivo_speech.store.rows import JobRow, OutboxEventRow, WebhookEndpointRow
-from specivo_speech.webhooks import egress, events, signing
+from specivo_speech.webhooks import events, signing
 
 log = logging.getLogger("daemon.webhooks")
 

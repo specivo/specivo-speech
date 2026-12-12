@@ -8,8 +8,8 @@ import time
 
 import pytest
 
-from specivo_speech.webhooks import egress
-from specivo_speech.webhooks.egress import EgressPolicy, EgressRefused, SendFailed
+from specivo_speech.net import egress
+from specivo_speech.net.egress import EgressPolicy, EgressRefused, SendFailed
 from tests.webhook_receiver import Reply, running_receiver
 
 STRICT = EgressPolicy()

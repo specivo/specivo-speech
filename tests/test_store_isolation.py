@@ -656,11 +656,13 @@ MATRIX = {
     ),
     "vendor_credentials.list_own": (lambda c, t, d: vendor_credentials.list_own(c, t), []),
     "vendor_credentials.delete_own": (lambda c, t, d: vendor_credentials.delete_own(c, t, d["credential"]), None),
-    "vendor_credentials.effective": (lambda c, t, d: vendor_credentials.effective(c, t, "example-cloud"), None),
-    "vendor_credentials.vendors_with_credentials": (
-        lambda c, t, d: vendor_credentials.vendors_with_credentials(c, t),
-        {},
+    "vendor_credentials.effective": (
+        lambda c, t, d: vendor_credentials.effective(c, t, "example-cloud", own=True, sealed=True),
+        None,
     ),
+    "vendor_credentials.by_vendor": (lambda c, t, d: vendor_credentials.by_vendor(c, t, own=True), {}),
+    "keys.remote_still_allowed": (lambda c, t, d: keys.remote_still_allowed(c, t, d["key"]), False),
+    "usage.remote_calls": (lambda c, t, d: usage.remote_calls(c, t, d["job"]), []),
     "url_fetches.finish": (
         lambda c, t, d: url_fetches.finish(
             c, t, d["pending"], lease_token=d["fetch_lease"], outcome=url_fetches.Outcome("timeout", None, None)

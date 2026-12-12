@@ -10,6 +10,11 @@ The key id (12 hex characters of a hash of the key) names the key that sealed it
 key can be rotated: set the new key, list the old one in ``SPEECH_PREVIOUS_SECRET_KEYS``,
 and every secret sealed with either key still opens. The associated data binds a sealed
 value to the row it belongs to (``context``): copied into another row it does not open.
+
+Each kind of secret may use its own derived key (``purpose``, the HKDF info): the same
+``SPEECH_SECRET_KEY`` gives a different AES key per purpose, so a sealed value of one kind
+never opens as another. Webhook and URL-fetch secrets use the default purpose; vendor
+credentials of remote engines use ``VENDOR_CREDENTIALS``.
 """
 
 from __future__ import annotations
@@ -29,6 +34,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 _VERSION = "v1"
 _NONCE_BYTES = 12
 _INFO = b"specivo-speech sealed secrets v1"
+# The derived key of vendor credentials (remote engines, added in 0.4.0).
+VENDOR_CREDENTIALS = b"specivo-speech vendor credentials v1"
 
 
 class SecretUnavailable(Exception):
@@ -41,19 +48,20 @@ class _Key:
     aead: AESGCM
 
 
-def _key(material: str) -> _Key:
+def _key(material: str, purpose: bytes = _INFO) -> _Key:
     raw = material.encode()
     key_id = hashlib.sha256(b"specivo-speech key id\x00" + raw).hexdigest()[:12]
-    derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=_INFO).derive(raw)
+    derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=purpose).derive(raw)
     return _Key(key_id, AESGCM(derived))
 
 
 class SecretBox:
-    """Seals with the current key; opens with the current key or any earlier one."""
+    """Seals with the current key; opens with the current key or any earlier one.
+    ``purpose``: the HKDF info the AES key is derived with (one key per kind of secret)."""
 
-    def __init__(self, current: str, previous: Sequence[str] = ()) -> None:
-        self._current = _key(current)
-        self._keys = {k.key_id: k for k in (_key(m) for m in previous)}
+    def __init__(self, current: str, previous: Sequence[str] = (), *, purpose: bytes = _INFO) -> None:
+        self._current = _key(current, purpose)
+        self._keys = {k.key_id: k for k in (_key(m, purpose) for m in previous)}
         self._keys[self._current.key_id] = self._current
 
     @property
@@ -80,6 +88,6 @@ class SecretBox:
             raise SecretUnavailable("the sealed secret does not open") from exc
 
 
-def secret_box(current: str | None, previous: Sequence[str] = ()) -> SecretBox | None:
+def secret_box(current: str | None, previous: Sequence[str] = (), *, purpose: bytes = _INFO) -> SecretBox | None:
     """The box of these keys; None without a current key."""
-    return SecretBox(current, previous) if current else None
+    return SecretBox(current, previous, purpose=purpose) if current else None

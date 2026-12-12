@@ -31,8 +31,9 @@ between tenants; one shared gate with `REALTIME_SHARED_GATE`), `usage` records, 
 serves only `/v1/recognize`, `/v1/recognize/status` and the probes since the 0.1.0
 `/api/v1/recognize*` routes went in 0.3.0), `webhooks/`
 (outbound calls: `events` the payloads, `signing` Standard Webhooks signatures and sealed
-secrets, `egress` the address checks and the one checked POST, `dispatch` the housekeeper's
-loop from the outbox to the receivers), `urlfetch/` (fetch by URL: `download` the checked
+secrets, `dispatch` the housekeeper's loop from the outbox to the receivers), `net/` (`egress`
+the address checks and the checked requests every outbound call goes through,
+`vendor_credentials` the endpoint rules and sealing of remote engines' credentials), `urlfetch/` (fetch by URL: `download` the checked
 GET with redirects re-checked, size and time limits; `sealing` the stored URL), `housekeeper/` (the
 housekeeper process: `retention` sweep, tenant `purge`, the blob sweep, webhook delivery and the
 `url_fetch` loop), `workers/` (batch daemon; `workers/inference.py`
@@ -153,8 +154,8 @@ Rules:
 - **Imports:** checked by import-linter (`[tool.importlinter]` in `pyproject.toml`):
   `transcript` imports nothing from `store` or `api`; `registry` imports only `core`;
   `engines` import only `core`,
-  `registry` and `stages` (and `engines.remote` the egress checks, `webhooks.egress`, nothing
-  else of `webhooks`); `stages` imports only `core` and `registry`; `pipeline`
+  `registry` and `stages` (and `engines.remote` the egress checks of `net.egress`); `net`
+  (outbound calls: `net.egress`, `net.vendor_credentials`) imports only `core`; `stages` imports only `core` and `registry`; `pipeline`
   imports only `core`, `registry` and `stages` (the worker gives the runner a journal
   for the store and the blobs); `api` never imports an engine; `store` imports only `core`; `api`,
   `realtime`, `workers` and `cli` never import `store.tables` (repositories only);
@@ -216,7 +217,7 @@ Rules:
   and only looked up by workers. `make dev-up` creates `deploy/local/models` (on Linux
   owned by uid 10005). `tests/test_models_dir_escape.py` checks that loading writes
   nothing elsewhere and downloads nothing.
-- **Webhooks:** every outbound request goes through `webhooks.egress.post` after
+- **Webhooks:** every outbound request goes through `net.egress.post` after
   `egress.check` (https only, every resolved address public or in the tenant's allowance:
   `EGRESS_ALLOW_CIDRS` narrowed by its own `tenants.policy` list, `EgressPolicy.for_tenant`,
   which never widens it; metadata addresses always refused, connect to the checked address, no redirects, one
@@ -234,7 +235,7 @@ Rules:
   `URL_FETCH_PREFIXES` and a tenant prefix of `tenants.policy["url_fetch_prefixes"]`), never
   connects, and stores a `pending` file with its `url_fetches` row (the URL sealed like a webhook
   secret). Only the housekeeper fetches (`housekeeper/url_fetch.py` through `urlfetch.download`,
-  which uses `webhooks.egress.connected`: the same address checks, with the fetch's own
+  which uses `net.egress.connected`: the same address checks, with the fetch's own
   `URL_FETCH_ALLOW_CIDRS` and `URL_FETCH_ALLOW_HTTP_LOOPBACK`, never the webhooks' allowances);
   redirects are re-checked against both lists and the egress rules. A deletion closes the
   file's fetch in its transaction (URL cleared); the retention sweep fails fetches pending
@@ -245,19 +246,29 @@ Rules:
   `core/remote_policy.py` allow it, each only narrowing: the deployment
   (`REMOTE_ENGINES_ENABLED`, default off), the tenant (`tenants.policy["remote_vendors"]`, and
   `remote_regions`), the key (`api_keys.remote_allowed`, default false) and the request
-  (`processing`, `any` or `local`); and a vendor credential exists. The API narrows the
-  snapshot per request before the planner (`api/v1/services/remote.py`; a refused pin is 422
+  (`processing`, `any` or `local`); and a usable vendor credential exists. Where audio goes
+  is operator data: the entry's `options.endpoints` (`{url, region}`); a tenant's own
+  credential (only with `tenants.policy["remote_own_credentials"]`, and created only by a key
+  with `remote_allowed`) picks a listed endpoint and the region checked is the listed one
+  (`remote_policy.target_of`), never one a tenant declares. The API narrows the snapshot per
+  request before the planner (`api/v1/services/remote.py`; a refused pin is 422
   `policy_forbids_remote`) and freezes the key's permission in the job's request; the worker
-  checks the policy again before any audio leaves (`workers/remote_job.py`) and makes the
-  adapter per job with the credential opened. Credentials (`vendor_credentials` per tenant,
-  `deployment_vendor_credentials`) are sealed like webhook secrets, write-only, never in a
-  job row, log, error, audit detail or response; a tenant's endpoint reaches public addresses
-  only, a deployment's may use `REMOTE_ENGINES_ALLOW_CIDRS`. Every call goes through
-  `webhooks.egress.request`. Each dispatch writes an audit row (`remote.dispatched`) before
-  the first audio leaves and a usage record per call (`remote_call`: vendor, cost, request
-  id); the transcript's stage says `location: remote` and the vendor. A remote adapter
-  sends only the prepared audio (FLAC per chunk) and the chunk's language, never ids, names
-  or metadata.
+  (`workers/remote_job.py`) opens a remote route on first use and checks the policy again
+  (`check_now`: the same levels in the API's order, the key's row, the credential, the region)
+  then, before each stage run sends (`Dispatches.dispatching`) and every few chunks
+  (`Dispatches.recheck`); a change, a replaced credential included, stops it. Credentials
+  (`vendor_credentials` per tenant, `deployment_vendor_credentials`) are sealed with their own
+  derived key (`core.secrets.VENDOR_CREDENTIALS`), bound to owner, vendor and endpoint,
+  write-only, never in a job row, log, error, audit detail or response; only the worker's
+  role reads the sealed column. A tenant's endpoint reaches public addresses only, a
+  deployment's may use `REMOTE_ENGINES_ALLOW_CIDRS`. Every call goes through
+  `net.egress.request`. Each dispatch writes an audit row (`remote.dispatched`) before the
+  first audio leaves and a usage record per call that sent audio (`remote_call`: vendor,
+  cost, request id; `call_failed` for one that failed after sending); `/v1/usage` leaves
+  their audio out unless grouped by kind; the transcript's stage says `location: remote`,
+  the vendor and the region. A remote adapter sends only the prepared audio (FLAC per chunk)
+  and the chunk's language, never ids, names or metadata, and bounds what it reads (finite
+  JSON, billed time and cost capped).
 - **Database roles and the audit log:** each process connects as its own role
   (`store/roles.py`: `MATRIX`, every right of every role; `specivo-speech roles grant`;
   `migrate` grants again after an upgrade). A new query that needs a right a role lacks fails

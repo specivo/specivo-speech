@@ -301,7 +301,7 @@ class VendorCredentialRow:
     label: str | None
     endpoint: str
     region: str | None
-    sealed_secret: str
+    sealed_secret: str | None  # None when read without it
     created_at: datetime
     updated_at: datetime
 

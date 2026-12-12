@@ -86,7 +86,15 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
     Action.TENANT_SUSPENDED: frozenset(),
     Action.TENANT_ACTIVATED: frozenset(),
     Action.TENANT_SETTINGS_CHANGED: frozenset(
-        {"quotas", "retention", "egress_allow_cidrs", "url_fetch_prefixes", "remote_vendors", "remote_regions"}
+        {
+            "quotas",
+            "retention",
+            "egress_allow_cidrs",
+            "url_fetch_prefixes",
+            "remote_vendors",
+            "remote_regions",
+            "remote_own_credentials",
+        }
     ),
     Action.TENANT_PURGE_REQUESTED: frozenset(),
     Action.TENANT_PURGED: frozenset({"receipt_id", "counts", "blobs"}),
@@ -129,6 +137,7 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
     Action.REMOTE_DISPATCHED: frozenset(
         {
             "job_id",
+            "file_id",
             "vendor",
             "endpoint_host",
             "region",

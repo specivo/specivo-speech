@@ -22,14 +22,14 @@ from specivo_speech.core import url_prefixes
 from specivo_speech.core.secrets import SecretBox
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.housekeeper import url_fetch
+from specivo_speech.net import egress
+from specivo_speech.net.egress import EgressPolicy
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import tenants
 from specivo_speech.store.tables import url_fetches
 from specivo_speech.store.types import utcnow
 from specivo_speech.urlfetch import download
-from specivo_speech.webhooks import egress
-from specivo_speech.webhooks.egress import EgressPolicy
 from tests import helpers
 from tests.conftest import TEST_SECRET_KEY, Tenant, auth_headers
 from tests.webhook_receiver import Receiver, Reply, running_receiver

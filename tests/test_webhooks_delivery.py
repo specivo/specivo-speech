@@ -20,11 +20,11 @@ import pytest
 from httpx import AsyncClient
 
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.net.egress import EgressPolicy
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import outbox, webhook_deliveries
 from specivo_speech.store.types import utc_after, utcnow
 from specivo_speech.webhooks import dispatch, signing
-from specivo_speech.webhooks.egress import EgressPolicy
 from tests import helpers, v1
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.webhook_receiver import Receiver, Reply, running_receiver

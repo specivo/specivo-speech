@@ -14,16 +14,24 @@ from typing import Any
 
 from specivo_speech.engines.remote import transcriptions
 from specivo_speech.registry.catalogue import Catalogue, ModelEntry
+from specivo_speech.stages.types import RecognizerCapabilities
 
 
 @dataclass(frozen=True)
 class RemoteAdapter:
+    name: str
     make: Callable[..., Any]  # (entry, credential, transport, dispatch) -> the recogniser
     check: Callable[[ModelEntry], str | None]  # why an entry cannot run on it, or None
+    capabilities: Callable[[ModelEntry], RecognizerCapabilities]  # before a credential is opened
 
 
 ADAPTERS: dict[str, RemoteAdapter] = {
-    transcriptions.NAME: RemoteAdapter(transcriptions.AudioTranscriptionsRecognizer, transcriptions.check_entry),
+    transcriptions.NAME: RemoteAdapter(
+        transcriptions.NAME,
+        transcriptions.AudioTranscriptionsRecognizer,
+        transcriptions.check_entry,
+        transcriptions.capabilities_of,
+    ),
 }
 
 

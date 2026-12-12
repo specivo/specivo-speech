@@ -7,8 +7,10 @@ deployment's) and the inference worker (opening one for a job).
   ``REMOTE_ENGINES_ALLOW_CIDRS`` (a self-hosted server) and, with
   ``REMOTE_ENGINES_ALLOW_HTTP_LOOPBACK``, plain http on loopback. The check runs when a
   credential is stored and again before every call (the address is resolved each time).
-- **Secrets** are sealed with ``SPEECH_SECRET_KEY`` (``core.secrets.SecretBox``), bound to the
-  credential's row (its tenant, or none, and its id).
+- **Secrets** are sealed with a key derived from ``SPEECH_SECRET_KEY`` for vendor credentials
+  alone (``core.secrets.VENDOR_CREDENTIALS``: a webhook or fetch secret's key does not open
+  one), bound to the credential's owner (its tenant, or the deployment), vendor and
+  endpoint: copied to another tenant, vendor or endpoint it does not open.
 """
 
 from __future__ import annotations
@@ -17,8 +19,8 @@ import ipaddress
 import uuid
 from typing import Any, Literal
 
-from specivo_speech.core.secrets import SecretBox
-from specivo_speech.webhooks import egress
+from specivo_speech.core.secrets import VENDOR_CREDENTIALS, SecretBox, secret_box
+from specivo_speech.net import egress
 
 Scope = Literal["tenant", "deployment"]
 
@@ -47,14 +49,21 @@ def check_endpoint(url: str, policy: egress.EgressPolicy, *, resolve: bool = Tru
     return target
 
 
-def _context(tenant_id: uuid.UUID | None, credential_id: uuid.UUID) -> str:
-    return f"vendor_credential:{tenant_id or 'deployment'}:{credential_id}"
+def box(settings: Any) -> SecretBox | None:
+    """The box of vendor credentials (``settings``: with ``secret_keys()``); None without
+    ``SPEECH_SECRET_KEY``."""
+    current, previous = settings.secret_keys()
+    return secret_box(current, previous, purpose=VENDOR_CREDENTIALS)
 
 
-def seal(box: SecretBox, secret: str, tenant_id: uuid.UUID | None, credential_id: uuid.UUID) -> str:
-    return box.seal(secret.encode(), _context(tenant_id, credential_id))
+def _context(tenant_id: uuid.UUID | None, vendor: str, endpoint: str) -> str:
+    return f"vendor_credential:{tenant_id or 'deployment'}:{vendor}:{endpoint}"
 
 
-def unseal(box: SecretBox, sealed: str, tenant_id: uuid.UUID | None, credential_id: uuid.UUID) -> str:
+def seal(sealer: SecretBox, secret: str, tenant_id: uuid.UUID | None, vendor: str, endpoint: str) -> str:
+    return sealer.seal(secret.encode(), _context(tenant_id, vendor, endpoint))
+
+
+def unseal(opener: SecretBox, sealed: str, tenant_id: uuid.UUID | None, vendor: str, endpoint: str) -> str:
     """The secret; ``core.secrets.SecretUnavailable`` when it cannot be opened."""
-    return box.open(sealed, _context(tenant_id, credential_id)).decode()
+    return opener.open(sealed, _context(tenant_id, vendor, endpoint)).decode()

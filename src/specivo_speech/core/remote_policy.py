@@ -15,18 +15,30 @@ what the one above allows (the models and routing design, section 5):
 A vendor credential (the tenant's own, else the deployment's) is needed besides; that is
 the caller's check (``store.repos.vendor_credentials``). ``RemotePolicy.refusal`` names the
 first level that refuses, for the 422 ``policy_forbids_remote`` and the worker's re-check.
+
+**Where audio goes is the operator's data.** A remote catalogue entry lists the vendor's
+endpoints with their regions (``options.endpoints``: ``[{url, region}]``). A tenant's own
+credential (only with ``tenants.policy["remote_own_credentials"]``, default off) supplies
+its secret and may only pick one of those endpoints; the region the tenant's
+``remote_regions`` is checked against is the listed endpoint's, never one the tenant
+declares (``target_of``). The deployment's credential (set by the operator on the command
+line) may name another endpoint, with the region the operator gives it.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 # ``tenants.policy`` keys.
 TENANT_VENDORS_KEY = "remote_vendors"
 TENANT_REGIONS_KEY = "remote_regions"
+TENANT_OWN_CREDENTIALS_KEY = "remote_own_credentials"
+# The catalogue option of a remote entry that lists its vendor's endpoints.
+ENDPOINTS_OPTION = "endpoints"
 
 # The request's ``processing``.
 LOCAL = "local"
@@ -39,6 +51,7 @@ TENANT = "tenant"
 REGION = "region"
 KEY = "key"
 REQUEST = "request"
+CREDENTIAL = "credential"
 
 VENDOR_PATTERN = r"^[a-z0-9][a-z0-9-]{0,39}$"
 REGION_PATTERN = r"^[a-z0-9][a-z0-9-]{0,39}$"
@@ -74,6 +87,89 @@ def _names(value: Any, kind: str) -> frozenset[str] | None:
 
 
 @dataclass(frozen=True, slots=True)
+class Endpoint:
+    """An endpoint the operator lists for a vendor (a base URL, normalised) and its region."""
+
+    url: str
+    region: str | None = None
+
+
+def normal_endpoint(url: str) -> str:
+    """``url`` as endpoints are compared: scheme and host in lower case, no trailing ``/``;
+    ``ValueError`` for one that is not an http(s) base URL without query or fragment."""
+    if not isinstance(url, str) or not url or len(url) > 2048 or url != url.strip():
+        raise ValueError("an endpoint is an http(s) URL")
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in ("https", "http") or not parts.hostname:
+        raise ValueError("an endpoint is an http(s) URL")
+    if parts.query or parts.fragment or "@" in parts.netloc or "?" in url or "#" in url:
+        raise ValueError("an endpoint has no user, query or fragment")
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path.rstrip('/')}"
+
+
+def endpoints_of(options: Mapping[str, Any]) -> tuple[Endpoint, ...]:
+    """A remote entry's ``options.endpoints`` (absent: none); ``ValueError`` for a
+    malformed list."""
+    raw = options.get(ENDPOINTS_OPTION) if isinstance(options, Mapping) else None
+    if raw is None:
+        return ()
+    if not isinstance(raw, list | tuple):
+        raise ValueError("options.endpoints is a list of {url, region}")
+    found: list[Endpoint] = []
+    for item in raw:
+        if not isinstance(item, Mapping) or set(item) - {"url", "region"}:
+            raise ValueError("options.endpoints is a list of {url, region}")
+        region = item.get("region")
+        if region is not None:
+            region = parse_names([region], "region")[0]
+        found.append(Endpoint(normal_endpoint(item.get("url")), region))
+    return tuple(found)
+
+
+def listed(endpoint: str, endpoints: Sequence[Endpoint]) -> Endpoint | None:
+    """The listed endpoint ``endpoint`` is (compared normalised), or None."""
+    try:
+        wanted = normal_endpoint(endpoint)
+    except ValueError:
+        return None
+    return next((e for e in endpoints if e.url == wanted), None)
+
+
+def tenant_endpoint(endpoint: str | None, endpoints: Sequence[Endpoint]) -> Endpoint:
+    """The endpoint a tenant's credential uses: one the operator lists (``endpoint``, or
+    the first listed when None); ``ValueError`` with the reason otherwise."""
+    if not endpoints:
+        raise ValueError("The deployment lists no endpoint for this vendor; only its own credential can be used.")
+    if endpoint is None:
+        return endpoints[0]
+    found = listed(endpoint, endpoints)
+    if found is None:
+        raise ValueError("The endpoint is not one the deployment lists for this vendor.")
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    """Where a credential's calls go and the region the policy checks."""
+
+    endpoint: str
+    region: str | None
+
+
+def target_of(scope: str, endpoint: str, region: str | None, endpoints: Sequence[Endpoint]) -> Target | None:
+    """The target of a credential (``scope`` ``tenant`` or ``deployment``) for a model
+    listing ``endpoints``: a listed endpoint has the listed region; a tenant's credential
+    must use a listed endpoint (None otherwise: it is not usable for this model); the
+    deployment's may use another, with the region the operator set on it."""
+    found = listed(endpoint, endpoints)
+    if found is not None:
+        return Target(endpoint, found.region)
+    if scope == "deployment":
+        return Target(endpoint, region)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
 class RemotePolicy:
     """The effective policy of one request (or one job at dispatch)."""
 
@@ -82,6 +178,7 @@ class RemotePolicy:
     regions: frozenset[str] | None = None  # None: any region
     key_allowed: bool = False
     processing: str = ANY
+    own_credentials: bool = False  # the tenant may use credentials of its own
 
     @classmethod
     def of(
@@ -99,6 +196,7 @@ class RemotePolicy:
             regions=_names(policy.get(TENANT_REGIONS_KEY), "region"),
             key_allowed=bool(key_allowed),
             processing=processing if processing in PROCESSING else LOCAL,
+            own_credentials=policy.get(TENANT_OWN_CREDENTIALS_KEY) is True,
         )
 
     def refusal(self, vendor: str | None, region: str | None = None) -> str | None:
@@ -134,5 +232,5 @@ REFUSALS: dict[str, str] = {
     KEY: "This API key may not send audio to remote engines.",
     TENANT: "The tenant's policy does not allow this vendor.",
     REGION: "The tenant's policy does not allow the region of this vendor's credential.",
-    "credential": "There is no credential for this vendor.",
+    CREDENTIAL: "There is no usable credential for this vendor.",
 }

@@ -40,11 +40,11 @@ from specivo_speech.core import metrics, quotas, url_prefixes
 from specivo_speech.core.release import release_version
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.net import egress
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import consumption, files, tenants, url_fetches
 from specivo_speech.store.repos.url_fetches import Claimed, Outcome
 from specivo_speech.urlfetch import download, sealing
-from specivo_speech.webhooks import egress
 
 log = logging.getLogger("housekeeper.url_fetch")
 

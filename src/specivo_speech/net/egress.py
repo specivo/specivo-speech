@@ -64,11 +64,13 @@ class EgressRefused(Exception):
 
 class SendFailed(Exception):
     """The attempt got no HTTP answer. ``code``: ``timeout``, ``connection_failed`` or
-    ``tls_failed``."""
+    ``tls_failed``. ``sent``: the request had started to go out (``request`` only), so the
+    receiver may have it."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, sent: bool = False) -> None:
         super().__init__(message)
         self.code = code
+        self.sent = sent
 
 
 # The key of ``tenants.policy`` that holds a tenant's own egress allowance: a list of
@@ -497,6 +499,7 @@ def request(outgoing: Outgoing, policy: EgressPolicy) -> Reply:
     connecting = Deadline(min(timeout, connect_timeout)) if connect_timeout else deadline
     conn: http.client.HTTPConnection | None = None
     sock: socket.socket | None = None
+    sending = False
     try:
         conn = connected(target, policy, connecting)
         connecting.cancel()  # connected: from here the whole call's deadline watches the socket
@@ -504,12 +507,18 @@ def request(outgoing: Outgoing, policy: EgressPolicy) -> Reply:
         assert sock is not None
         deadline.watch(sock)
         headers = {"Host": target.host_header, **outgoing.headers}
+        sending = True
         conn.request(outgoing.method, target.path, body=outgoing.body, headers=headers)
         return _read_reply(conn, sock, deadline, outgoing)
-    except (EgressRefused, SendFailed, AnswerTooLarge):
+    except SendFailed as exc:
+        exc.sent = exc.sent or sending
+        raise
+    except (EgressRefused, AnswerTooLarge):
         raise
     except (OSError, http.client.HTTPException) as exc:
-        raise failure(exc, deadline) from exc
+        failed = failure(exc, deadline)
+        failed.sent = sending
+        raise failed from exc
     finally:
         deadline.cancel()
         if connecting is not deadline:

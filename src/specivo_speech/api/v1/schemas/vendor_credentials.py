@@ -9,7 +9,7 @@ from typing import Annotated
 from pydantic import Field, StringConstraints
 
 from specivo_speech.api.v1.schemas.common import NO_CONTROLS, RequestModel, ResponseModel, open_string
-from specivo_speech.core.remote_policy import REGION_PATTERN, VENDOR_PATTERN
+from specivo_speech.core.remote_policy import VENDOR_PATTERN
 
 Vendor = Annotated[
     str,
@@ -20,21 +20,18 @@ Vendor = Annotated[
         examples=["example-vendor"],
     ),
 ]
-Region = Annotated[
-    str,
-    StringConstraints(pattern=REGION_PATTERN),
-    Field(description="The vendor region this credential targets; checked against the tenant's allowed regions."),
-]
 
 
 class VendorCredentialCreate(RequestModel):
     vendor: Vendor
-    endpoint: str = Field(
+    endpoint: str | None = Field(
+        default=None,
         min_length=1,
         max_length=2048,
-        description="The vendor API's base URL (the adapter appends its path, e.g. `/audio/transcriptions`). "
-        "`https` only; every address the host resolves to must be public (a tenant's credential never reaches "
-        "private networks). Checked here and before every call.",
+        description="The vendor API's base URL (the adapter appends its path, e.g. `/audio/transcriptions`): one "
+        "of the endpoints the deployment lists for the vendor; default the first. Every address the host "
+        "resolves to must be public (a tenant's credential never reaches private networks). Checked here and "
+        "before every call.",
         examples=["https://api.example.com/v1"],
     )
     secret: str = Field(
@@ -48,7 +45,6 @@ class VendorCredentialCreate(RequestModel):
     label: str | None = Field(
         default=None, min_length=1, max_length=100, pattern=NO_CONTROLS, description="A label for people."
     )
-    region: Region | None = None
 
 
 class VendorCredential(ResponseModel):
@@ -59,7 +55,12 @@ class VendorCredential(ResponseModel):
     scope: str = open_string(("tenant", "deployment"), "`tenant`: the tenant's own.")
     label: str | None = None
     endpoint: str
-    region: str | None = None
+    region: str | None = Field(
+        default=None,
+        description="The region of the endpoint as the deployment lists it (the one the tenant's allowed regions "
+        "are checked against); null when the deployment no longer lists the endpoint (the credential is then "
+        "not used).",
+    )
     created_at: datetime
     updated_at: datetime
 

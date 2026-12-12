@@ -1,18 +1,22 @@
 """Vendor credentials of remote engines (added in 0.4.0).
 
 A tenant's own credential (``vendor_credentials``, one per vendor) wins over the
-deployment's (``deployment_vendor_credentials``, one per vendor, the operator's). The
-secret arrives sealed (``webhooks.vendor_credentials.seal``, bound to the row)
-and is only ever read back sealed: the API answers metadata only, and a worker opens it for
-one job. Nothing here logs.
+deployment's (``deployment_vendor_credentials``, one per vendor, the operator's) when the
+tenant may use credentials of its own (``own``: ``tenants.policy["remote_own_credentials"]``).
+The secret arrives sealed (``net.vendor_credentials.seal``) and only ``effective`` reads it
+back, still sealed, for a worker to open for one job; every other read leaves it out (the
+API's role cannot read that column). Storing one for a vendor that has one replaces it in
+one statement (a new id; ``INSERT ... ON CONFLICT DO UPDATE``). Nothing here logs.
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
-from sqlalchemy import Connection, Table, Uuid, delete, insert, literal, select
+from sqlalchemy import Connection, String, Table, Uuid, delete, func, literal, select
+from sqlalchemy.dialects.postgresql import insert
 
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import all_rows, changed, identity, one_or_none
@@ -34,19 +38,14 @@ class NewCredential:
         return f"NewCredential(id={self.id}, vendor={self.vendor})"
 
 
-def _columns(table: Table) -> list:
+_META = ("id", "vendor", "label", "endpoint", "region", "created_at", "updated_at")
+
+
+def _columns(table: Table, *, sealed: bool = False) -> list:
+    """The row's columns; the sealed secret only when ``sealed`` (else a NULL)."""
     tenant = table.c.tenant_id if "tenant_id" in table.c else literal(None, Uuid(as_uuid=True)).label("tenant_id")
-    return [
-        table.c.id,
-        tenant,
-        table.c.vendor,
-        table.c.label,
-        table.c.endpoint,
-        table.c.region,
-        table.c.sealed_secret,
-        table.c.created_at,
-        table.c.updated_at,
-    ]
+    secret = table.c.sealed_secret if sealed else literal(None, String()).label("sealed_secret")
+    return [tenant, secret, *(table.c[name] for name in _META)]
 
 
 def _values(new: NewCredential) -> dict:
@@ -58,6 +57,23 @@ def _values(new: NewCredential) -> dict:
         "region": new.region,
         "sealed_secret": new.sealed_secret,
     }
+
+
+def _upsert(conn: Connection, table: Table, values: dict, conflict: list[str]) -> VendorCredentialRow:
+    """Insert, or replace the vendor's credential in the same statement (a new credential:
+    its id and ``created_at``; ``updated_at`` now), so two at once never collide."""
+    # The new values again, not ``excluded.*``: reading ``excluded`` needs SELECT on those
+    # columns, and the API's role may not read ``sealed_secret``.
+    replaced = {name: values[name] for name in ("id", "created_at", "label", "endpoint", "region", "sealed_secret")}
+    stmt = (
+        insert(table)
+        .values(**values)
+        .on_conflict_do_update(index_elements=conflict, set_={**replaced, "updated_at": func.now()})
+        .returning(*_columns(table))
+    )
+    row = one_or_none(conn, stmt, VendorCredentialRow)
+    assert row is not None
+    return row
 
 
 # -- a tenant's own -----------------------------------------------------------------------
@@ -83,17 +99,10 @@ def list_own(conn: Connection, tenant: TenantContext) -> list[VendorCredentialRo
 
 @tenant_scoped
 def put(conn: Connection, tenant: TenantContext, new: NewCredential) -> VendorCredentialRow:
-    """Store the tenant's credential for ``new.vendor``, replacing one it had (the caller
-    seals the secret for ``(tenant, new.id)``)."""
-    conn.execute(
-        delete(vendor_credentials).where(
-            vendor_credentials.c.tenant_id == tenant.tenant_id, vendor_credentials.c.vendor == new.vendor
-        )
-    )
-    conn.execute(insert(vendor_credentials).values(tenant_id=tenant.tenant_id, **_values(new)))
-    found = get_for_vendor(conn, tenant, new.vendor)
-    assert found is not None
-    return found
+    """Store the tenant's credential for ``new.vendor``, replacing one it had; the row
+    without its secret. The caller seals the secret."""
+    values = {"tenant_id": tenant.tenant_id, **_values(new)}
+    return _upsert(conn, vendor_credentials, values, ["tenant_id", "vendor"])
 
 
 @tenant_scoped
@@ -124,13 +133,8 @@ def list_deployment(conn: Connection) -> list[VendorCredentialRow]:
 
 @cross_tenant
 def put_deployment(conn: Connection, new: NewCredential) -> VendorCredentialRow:
-    """Store the deployment's credential for ``new.vendor``, replacing one it had (sealed
-    for ``(None, new.id)``)."""
-    conn.execute(delete(deployment_vendor_credentials).where(deployment_vendor_credentials.c.vendor == new.vendor))
-    conn.execute(insert(deployment_vendor_credentials).values(**_values(new)))
-    found = get_deployment(conn, new.vendor)
-    assert found is not None
-    return found
+    """Store the deployment's credential for ``new.vendor``, replacing one it had."""
+    return _upsert(conn, deployment_vendor_credentials, _values(new), ["vendor"])
 
 
 @cross_tenant
@@ -143,17 +147,38 @@ def delete_deployment(conn: Connection, vendor: str) -> bool:
 # -- what a job uses ----------------------------------------------------------------------
 
 
-@tenant_scoped
-def effective(conn: Connection, tenant: TenantContext, vendor: str) -> VendorCredentialRow | None:
-    """The credential a job of the tenant uses for ``vendor``: its own, else the
-    deployment's, else None."""
-    return get_for_vendor(conn, tenant, vendor) or get_deployment(conn, vendor)
+def _one(conn: Connection, table: Table, *where: Any, sealed: bool) -> VendorCredentialRow | None:
+    return one_or_none(conn, select(*_columns(table, sealed=sealed)).where(*where), VendorCredentialRow)
 
 
 @tenant_scoped
-def vendors_with_credentials(conn: Connection, tenant: TenantContext) -> dict[str, str | None]:
-    """Every vendor the tenant has a usable credential for, with that credential's region
-    (its own wins over the deployment's)."""
-    found = {row.vendor: row.region for row in list_deployment(conn)}
-    found.update({row.vendor: row.region for row in list_own(conn, tenant)})
+def effective(
+    conn: Connection, tenant: TenantContext, vendor: str, *, own: bool, sealed: bool = False
+) -> VendorCredentialRow | None:
+    """The credential a job of the tenant uses for ``vendor``: its own (when ``own``: the
+    tenant may use credentials of its own), else the deployment's, else None. ``sealed``:
+    with the sealed secret (the worker's read; the API's role cannot)."""
+    found = None
+    if own:
+        found = _one(
+            conn,
+            vendor_credentials,
+            vendor_credentials.c.tenant_id == tenant.tenant_id,
+            vendor_credentials.c.vendor == vendor,
+            sealed=sealed,
+        )
+    if found is None:
+        found = _one(
+            conn, deployment_vendor_credentials, deployment_vendor_credentials.c.vendor == vendor, sealed=sealed
+        )
+    return found
+
+
+@tenant_scoped
+def by_vendor(conn: Connection, tenant: TenantContext, *, own: bool) -> dict[str, VendorCredentialRow]:
+    """The credential per vendor a job of the tenant would use (``effective``), without
+    secrets."""
+    found = {row.vendor: row for row in list_deployment(conn)}
+    if own:
+        found.update({row.vendor: row for row in list_own(conn, tenant)})
     return found

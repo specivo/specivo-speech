@@ -29,28 +29,36 @@ _LOCATION = {"Location": {"description": "`/v1/vendor-credentials`.", "schema": 
     summary="Store a vendor credential",
     **route(
         scope=ADMIN,
-        errors={400: (), 422: ("invalid_params",), 503: ("remote_engines_unavailable",)},
+        errors={
+            400: (),
+            403: ("policy_forbids_remote",),
+            422: ("invalid_params",),
+            503: ("remote_engines_unavailable",),
+        },
         extra_responses={201: {"description": "The credential, without its secret.", "headers": _LOCATION}},
     ),
 )
 async def create_credential(principal: Admin, settings: ApiSettings, body: VendorCredentialCreate) -> JSONResponse:
     """The tenant's own credential for a remote engine's vendor; it replaces one the tenant had for that
-    vendor and wins over the deployment's. The secret is write-only (never returned). The endpoint must be
-    `https` and resolve to public addresses only; it is checked now and before every call. A credential alone
-    sends nothing: the deployment (`REMOTE_ENGINES_ENABLED`), the tenant's vendor allow-list and the key
-    (`remote_allowed`) must all allow the vendor. Needs the deployment's secret key (else 503
+    vendor and wins over the deployment's. Only when the deployment lets the tenant use credentials of its
+    own and the key itself may send audio to remote engines (else 403 `policy_forbids_remote`, `details.level`
+    `tenant` or `key`). The secret is write-only (never returned). The endpoint is one the deployment lists for
+    the vendor (default the first; another is 422), and its region is the deployment's, never the tenant's;
+    it must resolve to public addresses only, checked now and before every call. A credential alone sends
+    nothing: the deployment (`REMOTE_ENGINES_ENABLED`), the tenant's vendor and region allow-lists and the
+    key (`remote_allowed`) must all allow the vendor. Needs the deployment's secret key (else 503
     `remote_engines_unavailable`). Added in 0.4.0."""
-    created = await vendor_credentials.create(principal.tenant, body, settings)
+    created = await vendor_credentials.create(principal, body, settings)
     return JSONResponse(
         created.model_dump(mode="json"), status_code=201, headers={"Location": "/v1/vendor-credentials"}
     )
 
 
 @router.get("", response_model=VendorCredentialList, summary="List vendor credentials", **route(scope=ADMIN))
-async def list_credentials(principal: Admin) -> VendorCredentialList:
-    """The tenant's own credentials, by vendor, without their secrets. The deployment's are not listed.
-    Added in 0.4.0."""
-    return await vendor_credentials.list_own(principal.tenant)
+async def list_credentials(principal: Admin, settings: ApiSettings) -> VendorCredentialList:
+    """The tenant's own credentials, by vendor, without their secrets, each with the region of its endpoint
+    as the deployment lists it. The deployment's are not listed. Added in 0.4.0."""
+    return await vendor_credentials.list_own(principal.tenant, settings)
 
 
 @router.delete(

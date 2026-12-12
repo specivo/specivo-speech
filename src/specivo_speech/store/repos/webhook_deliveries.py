@@ -110,7 +110,7 @@ class Claimed:
     url: str
     secret: str  # sealed
     previous_secret: str | None  # sealed; only while it is still valid
-    # The tenant's ``tenants.policy`` (its own egress allowance, ``webhooks.egress``).
+    # The tenant's ``tenants.policy`` (its own egress allowance, ``net.egress``).
     tenant_policy: dict[str, Any] | None = None
 
 

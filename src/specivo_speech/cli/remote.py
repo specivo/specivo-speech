@@ -1,9 +1,11 @@
 """``specivo-speech remote``: remote engines (added in 0.4.0).
 
-    specivo-speech remote credentials add --vendor V --endpoint URL [--region R] [--label L] [--tenant NAME]
+    specivo-speech remote credentials add --vendor V --endpoint URL [--region R] [--label L]
+    specivo-speech remote credentials add --vendor V --tenant NAME [--endpoint URL] [--label L]
     specivo-speech remote credentials list [--tenant NAME]
     specivo-speech remote credentials remove --vendor V [--tenant NAME]
-    specivo-speech remote tenant NAME --vendors V1,V2 [--regions R1,R2]   # "none"; regions "any"
+    specivo-speech remote tenant NAME [--vendors V1,V2] [--regions R1,R2] [--own-credentials on|off]
+    # vendors "none"; regions "any"
     specivo-speech remote key PREFIX on|off
     specivo-speech remote show NAME
 
@@ -13,11 +15,16 @@ key (``remote key PREFIX on``, or ``keys create --allow-remote``) and the reques
 (``processing``, default ``any``); and a credential for the vendor exists.
 
 A credential without ``--tenant`` is the deployment's (any tenant that allows the vendor
-uses it, unless it has its own); with ``--tenant`` it is that tenant's. The secret is read
-from standard input (one line) or from the environment variable ``--secret-env`` names,
-never from an argument (arguments show in process lists and shell history), and sealed
-with ``SPEECH_SECRET_KEY``. The endpoint is checked as the services check it: https,
-every address public; a deployment credential may also use ``REMOTE_ENGINES_ALLOW_CIDRS``
+uses it, unless it has its own): its endpoint is any the egress rules allow, and its
+``--region`` is the region the tenants' region lists are checked against when the
+catalogue does not list that endpoint. With ``--tenant`` it is that tenant's own (used only
+when the tenant has ``--own-credentials on``): its endpoint must be one the catalogue's
+remote entries of the vendor list (``options.endpoints``; default the first), and its
+region is the listed one. The secret is read from standard input (one line) or from the
+environment variable ``--secret-env`` names, never from an argument (arguments show in
+process lists and shell history), and sealed with a key derived from
+``SPEECH_SECRET_KEY``. The endpoint is checked as the services check it: https, every
+address public; a deployment credential may also use ``REMOTE_ENGINES_ALLOW_CIDRS``
 and, with ``REMOTE_ENGINES_ALLOW_HTTP_LOOPBACK``, http on loopback. Every change writes an
 audit row (never the secret). Connection settings: POSTGRES_*.
 """
@@ -40,8 +47,8 @@ def parser() -> argparse.ArgumentParser:
     csub = creds.add_subparsers(dest="action", required=True)
     p = csub.add_parser("add", help="store a credential (replaces the vendor's credential of the same owner)")
     p.add_argument("--vendor", required=True, help="the vendor key of the catalogue's remote models")
-    p.add_argument("--endpoint", required=True, help="the vendor API's base URL (https)")
-    p.add_argument("--region", default=None, help="the vendor region it targets")
+    p.add_argument("--endpoint", default=None, help="the vendor API's base URL (https); a tenant's: a listed one")
+    p.add_argument("--region", default=None, help="the deployment credential's region (an endpoint not listed)")
     p.add_argument("--label", default=None, help="a label for people")
     p.add_argument("--tenant", default=None, help="the tenant's own credential (default: the deployment's)")
     p.add_argument("--secret-env", default=None, metavar="VAR", help="read the secret from this variable, not stdin")
@@ -54,6 +61,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--vendors", default=None, help="comma list of vendor keys, or 'none'")
     p.add_argument("--regions", default=None, help="comma list of regions, or 'any'")
+    p.add_argument(
+        "--own-credentials",
+        default=None,
+        choices=("on", "off"),
+        help="whether the tenant may store and use credentials of its own (default off)",
+    )
     p = sub.add_parser("key", help="let a key send audio to remote engines, or stop it")
     p.add_argument("prefix")
     p.add_argument("state", choices=("on", "off"))
@@ -87,36 +100,50 @@ def _tenant(conn: Any, name: str | None) -> Any:
     return row
 
 
+def _endpoint(args: argparse.Namespace, owner: Any, vendor: str) -> tuple[str, str | None]:
+    """The credential's endpoint (normalised) and stored region; ``ValueError`` otherwise."""
+    if owner is None:
+        if args.endpoint is None:
+            raise ValueError("--endpoint is required for the deployment's credential")
+        region = remote_policy.parse_names([args.region], "region")[0] if args.region else None
+        return remote_policy.normal_endpoint(args.endpoint), region
+    if args.region is not None:
+        raise ValueError("--region is the deployment credential's; a tenant's region is the listed endpoint's")
+    from specivo_speech.core.settings import load_engine_settings
+    from specivo_speech.registry import catalogue
+
+    entries = catalogue.load(load_engine_settings().models_overlay_dir)
+    return remote_policy.tenant_endpoint(args.endpoint, catalogue.vendor_endpoints(entries, vendor)).url, None
+
+
 def _add(conn: Any, args: argparse.Namespace) -> int:
     from specivo_speech.core.ids import new_id
-    from specivo_speech.core.secrets import secret_box
     from specivo_speech.core.settings import load_remote_settings
     from specivo_speech.core.tenant import TenantContext
+    from specivo_speech.net import egress
+    from specivo_speech.net import vendor_credentials as credentials
     from specivo_speech.store.repos import vendor_credentials
     from specivo_speech.store.repos.vendor_credentials import NewCredential
-    from specivo_speech.webhooks import egress
-    from specivo_speech.webhooks import vendor_credentials as credentials
 
     vendor = remote_policy.parse_names([args.vendor])[0]
-    region = remote_policy.parse_names([args.region], "region")[0] if args.region else None
     owner = _tenant(conn, args.tenant)
+    endpoint, region = _endpoint(args, owner, vendor)
     settings = load_remote_settings()
-    box = secret_box(*settings.secret_keys())
+    box = credentials.box(settings)
     if box is None:
         return _fail("SPEECH_SECRET_KEY is not set: credentials cannot be sealed")
     scope = "tenant" if owner is not None else "deployment"
     try:
-        target = credentials.check_endpoint(args.endpoint, credentials.endpoint_policy(settings, scope))
+        target = credentials.check_endpoint(endpoint, credentials.endpoint_policy(settings, scope))
     except egress.EgressRefused as exc:
         return _fail(f"--endpoint: {exc}")
     secret = _secret(args)
-    credential_id = new_id()
     tenant_id = owner.id if owner is not None else None
     new = NewCredential(
-        id=credential_id,
+        id=new_id(),
         vendor=vendor,
-        endpoint=args.endpoint,
-        sealed_secret=credentials.seal(box, secret, tenant_id, credential_id),
+        endpoint=endpoint,
+        sealed_secret=credentials.seal(box, secret, tenant_id, vendor, endpoint),
         label=args.label,
         region=region,
     )
@@ -190,26 +217,36 @@ def _names_value(text: str | None, kind: str, empty: str) -> Any:
 _UNCHANGED: Any = object()
 
 
+def _tenant_changes(args: argparse.Namespace) -> dict[str, Any]:
+    """The ``tenants.policy`` entries to set (None removes one); only those given."""
+    vendors = _names_value(args.vendors, "vendor", "none")
+    own = _UNCHANGED if args.own_credentials is None else (True if args.own_credentials == "on" else None)
+    changes = {
+        remote_policy.TENANT_VENDORS_KEY: vendors if vendors is _UNCHANGED else (vendors or None),
+        remote_policy.TENANT_REGIONS_KEY: _names_value(args.regions, "region", "any"),
+        remote_policy.TENANT_OWN_CREDENTIALS_KEY: own,
+    }
+    return {name: value for name, value in changes.items() if value is not _UNCHANGED}
+
+
+_SHOWN = {  # how a removed entry shows in the audit row
+    remote_policy.TENANT_VENDORS_KEY: "none",
+    remote_policy.TENANT_REGIONS_KEY: "any",
+    remote_policy.TENANT_OWN_CREDENTIALS_KEY: False,
+}
+
+
 def _set_tenant(conn: Any, args: argparse.Namespace) -> int:
     from specivo_speech.store.repos import tenants
 
-    vendors = _names_value(args.vendors, "vendor", "none")
-    regions = _names_value(args.regions, "region", "any")
-    if vendors is _UNCHANGED and regions is _UNCHANGED:
-        return _fail("give --vendors, --regions or both")
+    changes = _tenant_changes(args)
+    if not changes:
+        return _fail("give --vendors, --regions, --own-credentials or several")
     row = _tenant(conn, args.name)
-    if vendors is not _UNCHANGED:
-        tenants.set_policy(conn, row.id, remote_policy.TENANT_VENDORS_KEY, vendors or None)
-    if regions is not _UNCHANGED:
-        tenants.set_policy(conn, row.id, remote_policy.TENANT_REGIONS_KEY, regions)
-    _audit(
-        conn,
-        "tenant.settings_changed",
-        row.id,
-        ("tenant", str(row.id)),
-        remote_vendors=None if vendors is _UNCHANGED else (vendors or "none"),
-        remote_regions=None if regions is _UNCHANGED else (regions if regions is not None else "any"),
-    )
+    for name, value in changes.items():
+        tenants.set_policy(conn, row.id, name, value)
+    shown = {name: _SHOWN[name] if value is None else value for name, value in changes.items()}
+    _audit(conn, "tenant.settings_changed", row.id, ("tenant", str(row.id)), **shown)
     return 0
 
 
@@ -241,11 +278,13 @@ def _show(conn: Any, args: argparse.Namespace) -> int:
     row = _tenant(conn, args.name)
     vendors = row.policy.get(remote_policy.TENANT_VENDORS_KEY) or []
     regions = row.policy.get(remote_policy.TENANT_REGIONS_KEY)
+    own = row.policy.get(remote_policy.TENANT_OWN_CREDENTIALS_KEY) is True
     print(f"{'deployment':16} {'enabled' if load_remote_settings().remote_engines_enabled else 'disabled'}")
     print(f"{'vendors':16} {','.join(vendors) or 'none'}")
     print(f"{'regions':16} {'any' if regions is None else ','.join(regions) or 'none'}")
-    for vendor, region in sorted(vendor_credentials.vendors_with_credentials(conn, TenantContext(row.id)).items()):
-        print(f"{'credential':16} {vendor} {region or '-'}")
+    print(f"{'own credentials':16} {'on' if own else 'off'}")
+    for vendor, found in sorted(vendor_credentials.by_vendor(conn, TenantContext(row.id), own=own).items()):
+        print(f"{'credential':16} {vendor} {found.scope} {found.endpoint} {found.region or '-'}")
     return 0
 
 

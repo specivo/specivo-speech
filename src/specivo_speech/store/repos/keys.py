@@ -113,6 +113,23 @@ def touch_last_used(conn: Connection, tenant: TenantContext, key_id: uuid.UUID) 
     conn.execute(stmt)
 
 
+@tenant_scoped
+def remote_still_allowed(conn: Connection, tenant: TenantContext, key_id: uuid.UUID | None) -> bool:
+    """Whether the tenant's key may still send audio to remote engines: it exists, is not
+    revoked or expired, and has ``remote_allowed``. The worker's check before audio leaves
+    (its role reads only these columns of ``api_keys``). Added in 0.4.0."""
+    if key_id is None:
+        return False
+    stmt = select(api_keys.c.id).where(
+        api_keys.c.tenant_id == tenant.tenant_id,
+        api_keys.c.id == key_id,
+        api_keys.c.remote_allowed.is_(True),
+        api_keys.c.revoked_at.is_(None),
+        or_(api_keys.c.expires_at.is_(None), api_keys.c.expires_at > utcnow()),
+    )
+    return conn.execute(stmt).first() is not None
+
+
 @cross_tenant
 def find_by_hash(conn: Connection, key_hash: str) -> KeyAuth | None:
     """The usable key with this hash: not revoked, not expired, of an active tenant, with

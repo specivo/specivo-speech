@@ -487,6 +487,7 @@ usage_records = Table(
     Column("cost_estimated", Boolean, nullable=False, server_default=text("false")),
     # A remote call's id at the vendor (added in 0.4.0).
     Column("vendor_request_id", Text, nullable=True),
+    Column("call_failed", Boolean, nullable=False, server_default=text("false")),
     CheckConstraint(_in("location", ("local", "remote")), name="location"),
     CheckConstraint("vendor_request_id IS NULL OR length(vendor_request_id) <= 128", name="vendor_request_id_length"),
     CheckConstraint("currency IS NULL OR length(currency) = 3", name="currency"),

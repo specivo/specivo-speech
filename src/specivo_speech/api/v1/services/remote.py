@@ -4,8 +4,10 @@ The workers register remote models only when their deployment allows remote engi
 here the remaining levels narrow the snapshot for one request (``core.remote_policy``):
 the API's own ``REMOTE_ENGINES_ENABLED``, the tenant's vendor (and region) allow-list, the
 key's ``remote_allowed`` and the request's ``processing``; and a vendor needs a credential
-(the tenant's own, else the deployment's). A remote model any of them refuses is removed
-before the planner sees the models, so it is never chosen, and a pin of it is 422
+(the tenant's own when its policy allows own credentials, else the deployment's) whose
+endpoint's region, the operator's (``core.remote_policy.target_of``), the tenant allows. A
+remote model any of them refuses is removed before the planner sees the models, so it is
+never chosen, and a pin of it is 422
 ``policy_forbids_remote`` naming the level that refused.
 """
 
@@ -26,17 +28,17 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.pipeline.planner import Available
 from specivo_speech.registry.catalogue import ModelEntry
 from specivo_speech.store.repos import tenants, vendor_credentials
-from specivo_speech.store.rows import TenantRow
+from specivo_speech.store.rows import TenantRow, VendorCredentialRow
 
-CREDENTIAL = "credential"
+CREDENTIAL = remote_policy.CREDENTIAL
 
 
 @dataclass(frozen=True)
 class Allowance:
-    """One request's policy and the vendors it has a credential for (vendor -> region)."""
+    """One request's policy and the credential per vendor it would use."""
 
     policy: RemotePolicy
-    credentials: Mapping[str, str | None] = field(default_factory=dict)
+    credentials: Mapping[str, VendorCredentialRow] = field(default_factory=dict)
 
     def refusal(self, entry: ModelEntry) -> str | None:
         """The level that keeps ``entry`` from running for this request (None: it may)."""
@@ -46,9 +48,12 @@ class Allowance:
         found = self.policy.vendor_refusal(vendor)
         if found is not None:
             return found
-        if vendor not in self.credentials:
+        row = self.credentials.get(vendor)
+        endpoints = remote_policy.endpoints_of(entry.options)
+        target = remote_policy.target_of(row.scope, row.endpoint, row.region, endpoints) if row is not None else None
+        if target is None:
             return CREDENTIAL
-        return self.policy.refusal(vendor, self.credentials[vendor])
+        return self.policy.refusal(vendor, target.region)
 
 
 @dataclass(frozen=True)
@@ -73,7 +78,7 @@ def allowance(conn: Connection, asking: Asking) -> Allowance:
     )
     if not policy.any_remote:
         return Allowance(policy)
-    return Allowance(policy, vendor_credentials.vendors_with_credentials(conn, asking.tenant))
+    return Allowance(policy, vendor_credentials.by_vendor(conn, asking.tenant, own=policy.own_credentials))
 
 
 def narrowed(snap: Snapshot, allowed: Allowance) -> tuple[Snapshot, dict[str, str]]:

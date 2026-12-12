@@ -1,7 +1,7 @@
 """Webhook endpoints and deliveries: register, change, rotate, ping, list, redeliver.
 
 The API never calls a receiver: it checks a URL (syntax, scheme and every address the
-host resolves to, ``webhooks.egress``) and writes rows; the housekeeper delivers. A
+host resolves to, ``net.egress``) and writes rows; the housekeeper delivers. A
 signing secret is made here, sealed with ``SPEECH_SECRET_KEY`` and answered once.
 """
 
@@ -41,13 +41,14 @@ from specivo_speech.core.ids import new_id
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.net import egress
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import tenants, webhook_deliveries, webhook_endpoints
 from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.repos.webhook_deliveries import DeliveryFilter, NewDelivery
 from specivo_speech.store.repos.webhook_endpoints import NewEndpoint, Rotation
 from specivo_speech.store.rows import WebhookDeliveryRow, WebhookEndpointRow
-from specivo_speech.webhooks import egress, events, signing
+from specivo_speech.webhooks import events, signing
 
 # A deployment without SPEECH_SECRET_KEY: try again once it is set.
 _UNAVAILABLE_RETRY_SECS = 300

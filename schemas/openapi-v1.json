@@ -9212,7 +9212,7 @@
           "remote engines"
         ],
         "summary": "List vendor credentials",
-        "description": "The tenant's own credentials, by vendor, without their secrets. The deployment's are not listed.\nAdded in 0.4.0.",
+        "description": "The tenant's own credentials, by vendor, without their secrets, each with the region of its endpoint\nas the deployment lists it. The deployment's are not listed. Added in 0.4.0.",
         "operationId": "list_credentials_v1_vendor_credentials_get",
         "responses": {
           "200": {
@@ -9364,7 +9364,7 @@
           "remote engines"
         ],
         "summary": "Store a vendor credential",
-        "description": "The tenant's own credential for a remote engine's vendor; it replaces one the tenant had for that\nvendor and wins over the deployment's. The secret is write-only (never returned). The endpoint must be\n`https` and resolve to public addresses only; it is checked now and before every call. A credential alone\nsends nothing: the deployment (`REMOTE_ENGINES_ENABLED`), the tenant's vendor allow-list and the key\n(`remote_allowed`) must all allow the vendor. Needs the deployment's secret key (else 503\n`remote_engines_unavailable`). Added in 0.4.0.",
+        "description": "The tenant's own credential for a remote engine's vendor; it replaces one the tenant had for that\nvendor and wins over the deployment's. Only when the deployment lets the tenant use credentials of its\nown and the key itself may send audio to remote engines (else 403 `policy_forbids_remote`, `details.level`\n`tenant` or `key`). The secret is write-only (never returned). The endpoint is one the deployment lists for\nthe vendor (default the first; another is 422), and its region is the deployment's, never the tenant's;\nit must resolve to public addresses only, checked now and before every call. A credential alone sends\nnothing: the deployment (`REMOTE_ENGINES_ENABLED`), the tenant's vendor and region allow-lists and the\nkey (`remote_allowed`) must all allow the vendor. Needs the deployment's secret key (else 503\n`remote_engines_unavailable`). Added in 0.4.0.",
         "operationId": "create_credential_v1_vendor_credentials_post",
         "requestBody": {
           "content": {
@@ -9441,7 +9441,7 @@
             }
           },
           "403": {
-            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`). Codes: `policy_forbids_remote`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14019,13 +14019,20 @@
             "type": "integer",
             "minimum": 0.0,
             "title": "Calls",
-            "description": "Calls made to the vendor (one per chunk, retries included)."
+            "description": "Calls that sent audio to the vendor, over every attempt of the job: one per chunk, retries and failed calls included."
+          },
+          "failed_calls": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Failed Calls",
+            "description": "Of `calls`, those that failed after the audio was sent (a timeout, a broken connection, an error answer or one that could not be read); the vendor may still bill them.",
+            "default": 0
           },
           "audio_ms": {
             "type": "integer",
             "minimum": 0.0,
             "title": "Audio Ms",
-            "description": "Audio the vendor billed or received, in milliseconds."
+            "description": "Audio in milliseconds: what the vendor billed for a call that succeeded (at most a little over the chunk), what was sent for a failed one."
           },
           "cost_micros": {
             "anyOf": [
@@ -14037,7 +14044,7 @@
               }
             ],
             "title": "Cost Micros",
-            "description": "Millionths of `currency`: the vendor's figure, else an estimate (`cost_estimated`)."
+            "description": "Millionths of `currency`: the vendor's figures, else estimates (`cost_estimated`), for the calls that succeeded; failed calls carry no cost. Null when no cost is known."
           },
           "currency": {
             "anyOf": [
@@ -15278,7 +15285,8 @@
                 "type": "null"
               }
             ],
-            "title": "Region"
+            "title": "Region",
+            "description": "The region of the endpoint as the deployment lists it (the one the tenant's allowed regions are checked against); null when the deployment no longer lists the endpoint (the credential is then not used)."
           },
           "created_at": {
             "type": "string",
@@ -15315,11 +15323,18 @@
             ]
           },
           "endpoint": {
-            "type": "string",
-            "maxLength": 2048,
-            "minLength": 1,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Endpoint",
-            "description": "The vendor API's base URL (the adapter appends its path, e.g. `/audio/transcriptions`). `https` only; every address the host resolves to must be public (a tenant's credential never reaches private networks). Checked here and before every call.",
+            "description": "The vendor API's base URL (the adapter appends its path, e.g. `/audio/transcriptions`): one of the endpoints the deployment lists for the vendor; default the first. Every address the host resolves to must be public (a tenant's credential never reaches private networks). Checked here and before every call.",
             "examples": [
               "https://api.example.com/v1"
             ]
@@ -15348,26 +15363,12 @@
             ],
             "title": "Label",
             "description": "A label for people."
-          },
-          "region": {
-            "anyOf": [
-              {
-                "type": "string",
-                "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
-                "description": "The vendor region this credential targets; checked against the tenant's allowed regions."
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Region"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
           "vendor",
-          "endpoint",
           "secret"
         ],
         "title": "VendorCredentialCreate"

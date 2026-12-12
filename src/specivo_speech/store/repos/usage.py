@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, func, insert, literal_column, null, select
+from sqlalchemy import Connection, case, func, insert, literal_column, null, select
 
 from specivo_speech.core import metrics, pools
 from specivo_speech.core.tenant import TenantContext
@@ -34,6 +34,9 @@ class Usage:
     currency: str | None = None
     cost_estimated: bool = False
     vendor_request_id: str | None = None
+    # The call failed after its audio went out (a timeout, a reset, an error answer, an
+    # answer that could not be read): the vendor may bill it; no cost is known.
+    call_failed: bool = False
 
 
 # One call to a remote engine (a usage record per call). Its audio is also in the job's own
@@ -85,7 +88,11 @@ def sums(
     conn: Connection, tenant: TenantContext, start: datetime, end: datetime, group_by: Sequence[str]
 ) -> list[UsageSum]:
     """The tenant's usage in ``[start, end)``, summed per group (``GROUPS``; day before
-    month when both are given), oldest period first, then kind and model."""
+    month when both are given), oldest period first, then kind and model.
+
+    A remote call's audio is also in its job's own record: unless the sums are grouped by
+    kind (each kind its own row), ``remote_call`` audio is left out of ``audio_ms`` so a
+    job's audio counts once. Costs are not summed here."""
     period = "day" if "day" in group_by else "month" if "month" in group_by else None
     assert set(group_by) <= set(GROUPS)
     grouped: dict[str, Any] = {
@@ -94,12 +101,15 @@ def sums(
         "model_id": usage_records.c.model_id if "model" in group_by else None,
     }
     keys = [column for column in grouped.values() if column is not None]
+    audio = usage_records.c.audio_ms
+    if "kind" not in group_by:
+        audio = case((usage_records.c.kind == REMOTE_CALL, 0), else_=usage_records.c.audio_ms)
     columns = [null().label(name) if column is None else column.label(name) for name, column in grouped.items()]
     stmt = (
         select(
             *columns,
             func.count().label("records"),
-            func.coalesce(func.sum(usage_records.c.audio_ms), 0).label("audio_ms"),
+            func.coalesce(func.sum(audio), 0).label("audio_ms"),
             func.coalesce(func.sum(usage_records.c.compute_ms), 0).label("compute_ms"),
         )
         .where(usage_records.c.tenant_id == tenant.tenant_id, usage_records.c.at >= start, usage_records.c.at < end)
@@ -110,3 +120,52 @@ def sums(
         UsageSum(row.period_start, row.kind, row.model_id, int(row.records), int(row.audio_ms), int(row.compute_ms))
         for row in conn.execute(stmt)
     ]
+
+
+@tenant_scoped
+def remote_calls(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> list[dict[str, Any]]:
+    """The job's remote calls in every attempt, per vendor and model: calls, failed calls,
+    audio and cost (summed only when one currency; estimated when any part was). Added in
+    0.4.0, for the job's ``remote_usage``."""
+    stmt = (
+        select(
+            usage_records.c.vendor,
+            usage_records.c.model_id,
+            usage_records.c.currency,
+            func.count().label("calls"),
+            func.count().filter(usage_records.c.call_failed.is_(True)).label("failed"),
+            func.coalesce(func.sum(usage_records.c.audio_ms), 0).label("audio_ms"),
+            func.sum(usage_records.c.cost_micros).label("cost_micros"),
+            func.bool_or(usage_records.c.cost_estimated).label("estimated"),
+        )
+        .where(
+            usage_records.c.tenant_id == tenant.tenant_id,
+            usage_records.c.job_id == job_id,
+            usage_records.c.kind == REMOTE_CALL,
+        )
+        .group_by(usage_records.c.vendor, usage_records.c.model_id, usage_records.c.currency)
+        .order_by(usage_records.c.vendor, usage_records.c.model_id, usage_records.c.currency)
+    )
+    totals: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in conn.execute(stmt):
+        total = totals.setdefault(
+            (row.vendor or "", row.model_id or ""),
+            {"vendor": row.vendor or "", "model": row.model_id or "", "calls": 0, "failed_calls": 0, "audio_ms": 0},
+        )
+        total["calls"] += int(row.calls)
+        total["failed_calls"] += int(row.failed)
+        total["audio_ms"] += int(row.audio_ms)
+        if row.currency is not None and row.cost_micros is not None:
+            total.setdefault("costs", []).append((row.currency, int(row.cost_micros), bool(row.estimated)))
+    return [_with_cost(total) for total in totals.values()]
+
+
+def _with_cost(total: dict[str, Any]) -> dict[str, Any]:
+    costs = total.pop("costs", [])
+    if len({currency for currency, _, _ in costs}) == 1:
+        total["currency"] = costs[0][0]
+        total["cost_micros"] = sum(cost for _, cost, _ in costs)
+        total["cost_estimated"] = any(estimated for _, _, estimated in costs)
+    else:
+        total["cost_micros"] = None
+    return total

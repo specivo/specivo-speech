@@ -12,15 +12,23 @@ and, for a model whose catalogue entry says ``word_timings: native``,
 ``currency``. Because it is configured by a base URL, it also reaches self-hosted servers
 that speak the same shape.
 
-Answers: 2xx is read; 408, 429 and 5xx, a timeout or a broken connection are transient
-(the runner tries again, honouring ``Retry-After``); any other status, a redirect, an
-answer that is not that JSON, or an endpoint whose address the deployment does not call
-is permanent (``remote_refused`` / ``remote_unavailable``). Error messages carry the status
-or the egress code only, never the URL, the secret or the vendor's answer.
+Answers: 2xx is read; 408, 425, 429 and 5xx, a timeout or a broken connection are
+transient (the runner tries again, honouring ``Retry-After``); any other status, a
+redirect, an answer that is not that JSON (``NaN`` and ``Infinity`` included), or an
+endpoint whose address the deployment does not call is permanent (``remote_refused`` /
+``remote_unavailable``). Error messages carry the status or the egress code only, never the
+URL, the secret or the vendor's answer. A call that fails after its audio went out still
+leaves a usage record (``RemoteUsage.failed``): the vendor may bill it.
 
-Catalogue options (``options`` of the entry): ``vendor_model`` (required), ``path``,
+The vendor's figures are bounded: the billed duration at most 1.1 times the chunk, a cost
+at most ``MAX_COST_PER_MINUTE`` per minute of it (a larger or non-finite one is ignored, so
+the catalogue's estimate applies).
+
+Catalogue options (``options`` of the entry): ``vendor_model`` (required), ``endpoints``
+(the operator's list of ``{url, region}``, ``core.remote_policy``), ``path``,
 ``price_per_minute`` and ``currency`` (an estimate when the vendor reports no cost),
-``max_bytes`` (largest upload, default 25 MiB), ``regions`` and ``retention_note``.
+``max_bytes`` (largest upload, default 25 MiB; chunks are cut short enough for it) and
+``retention_note``.
 """
 
 from __future__ import annotations
@@ -28,16 +36,19 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import re
+import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from specivo_speech.core.release import release_version
+from specivo_speech.core.remote_policy import endpoints_of
 from specivo_speech.engines import recognition_audio
 from specivo_speech.engines.remote.contract import (
     Credential,
@@ -48,6 +59,7 @@ from specivo_speech.engines.remote.contract import (
     VendorInfo,
     chunks_ms,
 )
+from specivo_speech.net import egress
 from specivo_speech.registry.catalogue import ModelEntry
 from specivo_speech.stages.errors import PermanentStageError, TransientStageError
 from specivo_speech.stages.protocols import StageContext
@@ -61,7 +73,6 @@ from specivo_speech.stages.types import (
     RecSegment,
     Word,
 )
-from specivo_speech.webhooks import egress
 
 log = logging.getLogger("daemon.remote")
 
@@ -74,6 +85,17 @@ _TRANSIENT = frozenset({408, 425, 429})
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9_.:/+-]{1,128}$")
 _LANGUAGE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
+# FLAC of 16-bit 16 kHz mono is at most about the raw PCM: 32 bytes per millisecond, and
+# room for the form around it.
+_BYTES_PER_MS = 32
+_FORM_ROOM = 64 * 1024
+# The billed duration may exceed the chunk by this much (rounding up by the vendor).
+_BILLED_SLACK_TENTHS = 11
+# A vendor's cost above this per minute of audio (in the currency's units) is not believed.
+MAX_COST_PER_MINUTE = 100.0
+# A re-check of the policy during a long stage run: every so many chunks or seconds.
+RECHECK_EVERY_CHUNKS = 8
+RECHECK_EVERY_SECS = 60.0
 
 
 class Options(BaseModel):
@@ -85,14 +107,32 @@ class Options(BaseModel):
     path: str = Field(default=DEFAULT_PATH, pattern=r"^/[A-Za-z0-9/_.-]*$")
     price_per_minute: float | None = Field(default=None, ge=0)
     currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
-    max_bytes: int = Field(default=DEFAULT_MAX_BYTES, ge=1024)
-    regions: tuple[str, ...] = ()
+    max_bytes: int = Field(default=DEFAULT_MAX_BYTES, ge=_FORM_ROOM + 1000 * _BYTES_PER_MS)
+    endpoints: tuple[dict[str, Any], ...] = ()  # checked by the catalogue (``endpoints_of``)
     retention_note: str | None = Field(default=None, max_length=500)
 
 
 def options_of(entry: ModelEntry) -> Options:
     """``ValueError`` (a pydantic one) when the entry's options do not fit this adapter."""
     return Options.model_validate(entry.options)
+
+
+def window_ms(entry: ModelEntry, options: Options) -> int:
+    """The longest chunk one call takes: the entry's ``max_chunk_ms`` (default ten
+    minutes), shorter when ``max_bytes`` could not hold it as FLAC."""
+    by_bytes = (options.max_bytes - _FORM_ROOM) // _BYTES_PER_MS
+    return min(int(entry.capability("max_chunk_ms") or DEFAULT_MAX_CHUNK_MS), by_bytes)
+
+
+def capabilities_of(entry: ModelEntry) -> RecognizerCapabilities:
+    """What the model can do, known from its entry alone (before a credential is opened)."""
+    return RecognizerCapabilities(
+        native_word_timings=entry.native_word_timings,
+        punctuates=bool(entry.capability("punctuation", True)),
+        detects_language=False,
+        max_chunk_ms=window_ms(entry, options_of(entry)),
+        languages=entry.languages,
+    )
 
 
 def check_entry(entry: ModelEntry) -> str | None:
@@ -138,9 +178,13 @@ def multipart(fields: Sequence[tuple[str, str]], audio: bytes) -> tuple[bytes, s
 
 
 def _seconds_ms(value: Any) -> int | None:
+    """Seconds as milliseconds; None for anything but a finite number (at most a day)."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    return max(0, round(float(value) * 1000))
+    seconds = float(value)
+    if not math.isfinite(seconds) or abs(seconds) > 86_400:
+        return None
+    return max(0, round(seconds * 1000))
 
 
 def _words(raw: Any, chunk: Chunk) -> list[Word]:
@@ -215,8 +259,9 @@ def _cost(data: Mapping[str, Any], billable_ms: int, options: Options) -> tuple[
     usage = data.get("usage")
     if isinstance(usage, Mapping):
         cost, currency = usage.get("cost"), usage.get("currency")
-        if isinstance(cost, int | float) and not isinstance(cost, bool) and cost >= 0:
-            if isinstance(currency, str) and _CURRENCY.match(currency):
+        ceiling = MAX_COST_PER_MINUTE * max(billable_ms, 1000) / 60_000
+        if isinstance(cost, int | float) and not isinstance(cost, bool) and math.isfinite(cost):
+            if 0 <= cost <= ceiling and isinstance(currency, str) and _CURRENCY.match(currency):
                 return round(cost * 1_000_000), currency, False
     if options.price_per_minute is not None and options.currency is not None:
         return round(options.price_per_minute * billable_ms / 60_000 * 1_000_000), options.currency, True
@@ -239,20 +284,55 @@ def _retry_after(headers: Mapping[str, str]) -> float | None:
         return None
 
 
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not a number")
+
+
+def _finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("a number out of range")
+    return value
+
+
 def _checked(reply: egress.Reply) -> Mapping[str, Any]:
-    """A 2xx answer's JSON, or the stage error its status means."""
+    """A 2xx answer's JSON, or the stage error its status means. ``NaN``, ``Infinity``,
+    numbers out of a float's range or nesting too deep are not JSON this reads."""
     status = reply.status
     if status in _TRANSIENT or status >= 500:
         raise TransientStageError(f"the vendor answered {status}", retry_after=_retry_after(reply.headers))
     if not 200 <= status < 300:
         raise PermanentStageError("remote_refused", f"the vendor answered {status}")
     try:
-        data = json.loads(reply.body)
-    except ValueError:
+        data = json.loads(reply.body, parse_constant=_no_constant, parse_float=_finite)
+    except (ValueError, TypeError, RecursionError, OverflowError):
         raise PermanentStageError("remote_refused", "the answer is not JSON") from None
     if not isinstance(data, Mapping):
         raise PermanentStageError("remote_refused", "the answer is not a transcription")
     return data
+
+
+def _read(data: Mapping[str, Any], chunk: Chunk, native_words: bool) -> RecognizedChunk:
+    try:
+        return parse_answer(data, chunk, native_words)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        raise PermanentStageError("remote_refused", "the answer is not a transcription") from None
+
+
+def _billed(data: Mapping[str, Any], audio_ms: int) -> int:
+    """The vendor's billed duration, at most a little over the chunk; else the chunk."""
+    found = _seconds_ms(data.get("duration"))
+    if not found:
+        return audio_ms
+    return min(found, audio_ms * _BILLED_SLACK_TENTHS // 10)
+
+
+class _SentAndFailed(Exception):
+    """A call that failed after its audio went out: ``error`` is the stage error it means."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 @dataclass
@@ -277,28 +357,20 @@ class AudioTranscriptionsRecognizer:
         return AdapterInfo(name=NAME, library="http", location="remote", extra=tuple(extra))
 
     def describe(self) -> VendorInfo:
+        regions = tuple(dict.fromkeys(e.region for e in endpoints_of(self.entry.options) if e.region))
         return VendorInfo(
             vendor=self.credential.vendor,
             endpoint_host=(urlsplit(self._url).hostname or "").lower(),
             region=self.credential.region,
-            regions=self.options.regions,
+            regions=regions,
             retention_note=self.options.retention_note,
         )
 
     def limits(self) -> RemoteLimits:
-        return RemoteLimits(max_file_ms=self._window(), max_bytes=self.options.max_bytes)
+        return RemoteLimits(max_file_ms=window_ms(self.entry, self.options), max_bytes=self.options.max_bytes)
 
     def capabilities(self) -> RecognizerCapabilities:
-        return RecognizerCapabilities(
-            native_word_timings=self.entry.native_word_timings,
-            punctuates=bool(self.entry.capability("punctuation", True)),
-            detects_language=False,
-            max_chunk_ms=self._window(),
-            languages=self.entry.languages,
-        )
-
-    def _window(self) -> int:
-        return int(self.entry.capability("max_chunk_ms") or DEFAULT_MAX_CHUNK_MS)
+        return capabilities_of(self.entry)
 
     def load(self, model: ModelEntry | None, device: str, compute_type: str) -> None:
         """Nothing to load: the model runs at the vendor."""
@@ -316,11 +388,16 @@ class AudioTranscriptionsRecognizer:
         info = self.describe()
         ctx.check()
         self._check_endpoint()
-        # The audit row goes in before any audio leaves.
+        # The policy is checked again and the audit row goes in before any audio leaves.
         self.dispatch.dispatching(info, self.entry.id, len(chunks), chunks_ms(chunks))
+        checked_at, since = time.monotonic(), 0
         for chunk in chunks:
             ctx.check()
+            if since >= RECHECK_EVERY_CHUNKS or time.monotonic() - checked_at >= RECHECK_EVERY_SECS:
+                self.dispatch.recheck()  # a long run: the policy may have changed meanwhile
+                checked_at, since = time.monotonic(), 0
             yield self._one(audio, chunk, info)
+            since += 1
 
     def _one(self, audio: AudioRef, chunk: Chunk, info: VendorInfo) -> RecognizedChunk:
         payload = _flac(audio, chunk)
@@ -328,10 +405,20 @@ class AudioTranscriptionsRecognizer:
             raise PermanentStageError("remote_refused", "a chunk is larger than the vendor takes")
         body, content_type = multipart(self._fields(chunk), payload)
         audio_ms = chunk.end_ms - chunk.start_ms
-        reply = self._send(body, content_type, audio_ms)
-        data = _checked(reply)
-        result = parse_answer(data, chunk, self.entry.native_word_timings)
-        billable = _seconds_ms(data.get("duration")) or audio_ms
+        failed = RemoteUsage(billable_ms=audio_ms, bytes_sent=len(payload), failed=True)
+        try:
+            reply = self._send(body, content_type, audio_ms)
+        except _SentAndFailed as exc:
+            self.dispatch.called(info, self.entry.id, failed)
+            raise exc.error from None
+        try:
+            data = _checked(reply)
+            result = _read(data, chunk, self.entry.native_word_timings)
+        except (PermanentStageError, TransientStageError):
+            request_id = _request_id(reply.headers, {})
+            self.dispatch.called(info, self.entry.id, replace(failed, vendor_request_id=request_id))
+            raise
+        billable = _billed(data, audio_ms)
         cost, currency, estimated = _cost(data, billable, self.options)
         usage = RemoteUsage(
             billable_ms=billable,
@@ -385,6 +472,9 @@ class AudioTranscriptionsRecognizer:
             log.warning("Remote call refused before sending (vendor %s): %s", self.credential.vendor, exc.code)
             raise PermanentStageError("remote_unavailable", f"endpoint refused: {exc.code}") from None
         except egress.SendFailed as exc:
-            raise TransientStageError(f"the call to the vendor failed: {exc.code}") from None
+            error = TransientStageError(f"the call to the vendor failed: {exc.code}")
+            if exc.sent:
+                raise _SentAndFailed(error) from None
+            raise error from None
         except egress.AnswerTooLarge:
-            raise PermanentStageError("remote_refused", "the answer is too large") from None
+            raise _SentAndFailed(PermanentStageError("remote_refused", "the answer is too large")) from None

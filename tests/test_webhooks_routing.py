@@ -20,13 +20,13 @@ from sqlalchemy import select, update
 from specivo_speech.api.main import app
 from specivo_speech.core.settings import get_settings
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.net.egress import EgressPolicy, intersect, parse_networks
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import clock, deletions, outbox
 from specivo_speech.store.repos.expiry import GoneJob
 from specivo_speech.store.tables import audit_log, files, outbox_events, tenants
 from specivo_speech.webhooks import dispatch, signing
-from specivo_speech.webhooks.egress import EgressPolicy, intersect, parse_networks
 from tests import helpers, v1
 from tests.conftest import Tenant, auth_headers
 from tests.webhook_receiver import Receiver, running_receiver
@@ -443,7 +443,7 @@ async def test_deleting_a_job_sends_job_deleted_to_its_endpoint(client, receiver
 
 def test_the_cli_policy_key_is_the_egress_key():
     from specivo_speech.cli.keys import EGRESS_KEY
-    from specivo_speech.webhooks.egress import TENANT_POLICY_KEY
+    from specivo_speech.net.egress import TENANT_POLICY_KEY
 
     assert EGRESS_KEY == TENANT_POLICY_KEY
 

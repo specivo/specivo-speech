@@ -5,12 +5,14 @@ Revises: 0010_url_fetches
 
 Adds ``vendor_credentials`` (a tenant's own, one per vendor) and
 ``deployment_vendor_credentials`` (the operator's, one per vendor): vendor key, label,
-endpoint, region and the secret sealed with ``SPEECH_SECRET_KEY``. Adds
-``api_keys.remote_allowed`` (false) and ``usage_records.vendor_request_id``.
+endpoint, region and the secret sealed with a key derived from ``SPEECH_SECRET_KEY``. Adds
+``api_keys.remote_allowed`` (false), ``usage_records.vendor_request_id`` and
+``usage_records.call_failed`` (false).
 
 Existing rows: every key gets ``remote_allowed = false`` (no key sends audio out until the
-operator allows it); usage records get no request id. The downgrade drops the two tables
-(their credentials are lost: add them again after an upgrade) and the two columns.
+operator allows it); usage records get no request id and are not failed calls. The
+downgrade drops the two tables (their credentials are lost: add them again after an
+upgrade) and the three columns.
 """
 
 from __future__ import annotations
@@ -76,6 +78,7 @@ def upgrade() -> None:
         batch.add_column(sa.Column("remote_allowed", sa.Boolean, nullable=False, server_default=sa.text("false")))
     with op.batch_alter_table("usage_records") as batch:
         batch.add_column(sa.Column("vendor_request_id", sa.Text, nullable=True))
+        batch.add_column(sa.Column("call_failed", sa.Boolean, nullable=False, server_default=sa.text("false")))
         batch.create_check_constraint(
             op.f("ck_usage_records_vendor_request_id_length"),
             "vendor_request_id IS NULL OR length(vendor_request_id) <= 128",
@@ -85,6 +88,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     with op.batch_alter_table("usage_records") as batch:
         batch.drop_constraint(op.f("ck_usage_records_vendor_request_id_length"), type_="check")
+        batch.drop_column("call_failed")
         batch.drop_column("vendor_request_id")
     with op.batch_alter_table("api_keys") as batch:
         batch.drop_column("remote_allowed")

@@ -364,8 +364,17 @@ class Runner:
         data = codec.dump(planned.stage, output)
         self._save(planned, data)
         duration_ms = round(elapsed * 1000)
+        # A remote route opened while the stage ran now knows its region.
+        location, vendor, region = _place_of(planned)
         done = self._records[index].but(
-            status="ok", progress=1.0, tries=tries, duration_ms=duration_ms, digest=_digest(data)
+            status="ok",
+            progress=1.0,
+            tries=tries,
+            duration_ms=duration_ms,
+            digest=_digest(data),
+            location=location,
+            vendor=vendor,
+            region=region,
         )
         finished = {"stage": str(planned.stage), "status": "ok", "tries": tries, "duration_ms": duration_ms}
         self._set(index, done, ("stage_finished", finished))

@@ -285,6 +285,9 @@ def prime_metrics(worker_pools: Sequence[str], manager: Any) -> None:
         manager.prime_metrics(entries)
         stage_runner.prime_metrics(entries, manager.device)
         metrics.prime_audio(pools.TRANSCRIPTION, [e.id for e in entries if e.kind == "recognizer"])
+        remote_ids = tuple(getattr(manager, "remote", ()))
+        if remote_ids:  # the calls to remote engines (``remote_call`` records, added in 0.4.0)
+            metrics.prime_audio("remote_call", remote_ids, location="remote")
 
 
 def _mark_stopped(worker_id: uuid.UUID) -> None:
