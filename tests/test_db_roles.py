@@ -275,9 +275,44 @@ def test_the_housekeeper_clears_addresses_of_a_purged_tenant_only(granted, store
             conn.execute(text("UPDATE tenants SET status = 'deleting' WHERE id = :t"), {"t": north.id})
         with eng.begin() as conn:
             assert audit.clear_addresses(conn, north.context) == 1
+            assert audit.clear_addresses(conn, north.context) == 0
     finally:
         eng.dispose()
-    assert _audit_rows(store_engines, "tenant_id, actor_kind, action, ip") == [(north.id, "key", "a.b", None)]
+    assert _audit_rows(store_engines, "tenant_id, actor_kind, action, ip") == [
+        (north.id, "key", "a.b", None),
+        (north.id, "system", "audit_log.addresses_cleared", None),
+    ]
+
+
+def test_the_housekeeper_leaves_a_trace_when_it_clears_an_active_tenants_addresses(
+    granted, store_engines, north
+) -> None:
+    """The role may set a tenant's status, so it can pass the function's condition; the row the
+    function writes is out of its reach."""
+    with guard.unguarded(), store_engines.begin() as conn:
+        conn.execute(text("DELETE FROM audit_log"))
+        conn.execute(
+            text("INSERT INTO audit_log (tenant_id, actor_kind, action, ip) VALUES (:t, 'key', 'a.b', '192.0.2.7')"),
+            {"t": north.id},
+        )
+    eng = _engine_as(granted["housekeeper"])
+    try:
+        with guard.unguarded(), eng.begin() as conn:
+            conn.execute(text("UPDATE tenants SET status = 'deleting' WHERE id = :t"), {"t": north.id})
+            assert conn.execute(text("SELECT audit_log_clear_addresses(:t)"), {"t": north.id}).scalar_one() == 1
+            conn.execute(text("UPDATE tenants SET status = 'active' WHERE id = :t"), {"t": north.id})
+        for statement in ("DELETE FROM audit_log", "UPDATE audit_log SET details = '{}'"):
+            with guard.unguarded(), pytest.raises(ProgrammingError, match="permission denied"), eng.begin() as conn:
+                conn.execute(text(statement))
+    finally:
+        eng.dispose()
+    rows = _audit_rows(store_engines, "db_role, tenant_id, actor_kind, action, target_kind, target_id, details")
+    assert rows[1:] == [
+        (
+            *(granted["housekeeper"], north.id, "system", "audit_log.addresses_cleared", "tenant", str(north.id)),
+            {"rows": 1},
+        )
+    ]
 
 
 def test_the_media_role_records_a_killed_tool_only_through_the_function(granted, store_engines, north) -> None:
@@ -298,6 +333,39 @@ def test_the_media_role_records_a_killed_tool_only_through_the_function(granted,
     assert _audit_rows(store_engines, "db_role, tenant_id, actor_kind, action, target_kind, target_id, details") == [
         (granted["media"], north.id, "system", "media.tool_killed", "job", str(job), {"limit": "memory"})
     ]
+
+
+def test_the_hourly_limit_of_killed_tools_holds_with_concurrent_workers(granted, store_engines, north) -> None:
+    """Every worker is in its transaction before the first one writes, and stays in it a while
+    after: without the function's lock each would count the rows before the others' commit."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from specivo_speech.store.repos import audit
+    from tests import helpers
+
+    workers = audit.TOOL_KILLED_PER_HOUR + 6
+    with guard.unguarded(), store_engines.begin() as conn:
+        conn.execute(text("DELETE FROM audit_log"))
+    job = helpers.running_conversion(north)
+    ready = threading.Barrier(workers, timeout=30)
+
+    def work(_: int) -> bool:
+        ready.wait()
+        with eng.begin() as conn:
+            written = audit.record_tool_killed(conn, north.context, job, "cpu")
+            time.sleep(0.05)
+            return written
+
+    eng = _engine_as(granted["media"])
+    try:
+        with ThreadPoolExecutor(workers) as pool:
+            written = list(pool.map(work, range(workers)))
+    finally:
+        eng.dispose()
+    assert written.count(True) == audit.TOOL_KILLED_PER_HOUR
+    assert len(_audit_rows(store_engines, "id")) == audit.TOOL_KILLED_PER_HOUR
 
 
 def test_the_audit_row_names_the_writing_role(granted: dict[str, str], store_engines) -> None:

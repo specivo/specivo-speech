@@ -37,7 +37,7 @@ may be added.
 | `tenant.created`, `tenant.suspended`, `tenant.activated` | `specivo-speech tenants` (`tenant.created` also by `keys create --create-tenant`) | `default_language` |
 | `tenant.settings_changed` | `tenants set` | `quotas`, `retention` (names and values), `egress_allow_cidrs` (a list of networks, or `"default"`) |
 | `tenant.purge_requested` | `tenants purge` | |
-| `tenant.purged` | housekeeper | `receipt_id`, `counts`, `blobs`, `addresses` (rows whose `ip` was cleared); a second row when a later sweep removed what the first left behind |
+| `tenant.purged` | housekeeper | `receipt_id`, `counts`, `blobs`; a second row when a later sweep removed what the first left behind |
 | `key.created`, `key.revoked`, `key.limit_changed` | `specivo-speech keys` | `prefix`, `scopes`, `operator`, `expires_in_days`, `requests_per_minute` |
 | `webhook_endpoint.created`, `.updated` | API | `events`, `fields` (the names of the fields that changed, never their values), `enabled`, `default` |
 | `webhook_endpoint.deleted` | API | |
@@ -51,6 +51,7 @@ may be added.
 | `media.tool_killed` | a daemon with the media pool (added in 0.4.0) | `limit`: which limit the tool was killed for passing (`cpu`, `memory`, `output`, `timeout`). The target is the job, never the file or its name; at most 10 rows an hour for a tenant |
 | `audit_log.read` | API | the filters, `limit`, `rows` |
 | `audit_log.expired` | the expiry function | `rows`, `retention_days` |
+| `audit_log.addresses_cleared` | the function that clears them (added in 0.4.0) | `rows`: how many rows of the tenant lost their `ip` |
 | `audit_log.retention_changed` | `specivo-speech audit retention` | `retention_days` |
 | `retention.run` | housekeeper | what one retention run deleted; only a run that deleted something or failed |
 | `schema.migrated` | `specivo-speech migrate` | `from_revision`, `to_revision` |
@@ -84,9 +85,18 @@ schema owner, `audit_media_tool_killed`, which writes a `media.tool_killed` row 
 of the tenant, with one of four fixed reasons and at most 10 times an hour for a tenant.
 
 A row never changes, with one exception: when a tenant is purged, the housekeeper clears `ip` in
-its rows through `audit_log_clear_addresses(tenant)`, another function of the schema owner. It can
-set that one column to empty, and only for a tenant that is being purged or has been. The address
-of an operator who acted on the tenant over the API goes too; the key id and the time stay.
+its rows through `audit_log_clear_addresses(tenant)`, another function of the schema owner. The
+address of an operator who acted on the tenant over the API goes too; the key id and the time stay.
+
+- **Enforced by the database:** the function can only empty `ip`, only in the rows of the one
+  tenant named, and only while that tenant's status is `deleting` or `deleted`. It writes an
+  `audit_log.addresses_cleared` row (tenant, count, the calling role) in the same transaction, and
+  no process can skip, change or delete that row.
+- **Only made evident:** that the tenant was really purged. The housekeeper's role may set a
+  tenant's status itself, so whoever takes over the housekeeper can clear the addresses of any
+  tenant, but not without leaving that row. A sign of this is an
+  `audit_log.addresses_cleared` row for a tenant that has no `tenant.purge_requested` row of the
+  kind `cli`, which only the schema owner can write.
 
 Rows go only through `audit_log_expire(batch)`, a `SECURITY DEFINER` function of the schema
 owner with a fixed `search_path`, which the housekeeper's role alone may run: it deletes rows

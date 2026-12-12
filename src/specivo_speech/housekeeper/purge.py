@@ -63,7 +63,6 @@ class PurgeResult:
     running_jobs: int = 0
     blobs: int = 0
     counts: dict[str, int] = field(default_factory=dict)
-    addresses: int = 0  # audit rows whose client address was cleared
 
 
 def _audit(conn: Connection, tenant_id: uuid.UUID, receipt_id: uuid.UUID, result: PurgeResult) -> None:
@@ -73,12 +72,7 @@ def _audit(conn: Connection, tenant_id: uuid.UUID, receipt_id: uuid.UUID, result
         tenant_id=tenant_id,
         target_kind="tenant",
         target_id=str(tenant_id),
-        details={
-            "receipt_id": receipt_id,
-            "counts": result.counts,
-            "blobs": result.blobs,
-            "addresses": result.addresses,
-        },
+        details={"receipt_id": receipt_id, "counts": result.counts, "blobs": result.blobs},
     )
     audit.record(conn, entry)
 
@@ -101,7 +95,7 @@ def purge_tenant(store: BlobStore, tenant_id: uuid.UUID) -> PurgeResult:
             return result
         result.counts = purges.delete_data(conn, tenant)
         receipt_id = deletions.record_purge(conn, tenant, result.counts, result.blobs)
-        result.addresses = audit.clear_addresses(conn, tenant)
+        audit.clear_addresses(conn, tenant)
         tenants.mark_deleted(conn, tenant_id)
         _audit(conn, tenant_id, receipt_id, result)
     late = blobs.delete_all()  # anything stored while the rows went
@@ -121,7 +115,7 @@ def purge_leftovers(store: BlobStore, purged: tenants.Purged) -> PurgeResult:
     with begin(tenant) as conn:
         checked_at = clock.now(conn)  # the clock ``purged_at`` was set by
         left = purges.has_data(conn, tenant)
-        result.addresses = audit.clear_addresses(conn, tenant)
+        audit.clear_addresses(conn, tenant)
     blobs = store.for_tenant(tenant)
     result.blobs = blobs.delete_all()
     if left:

@@ -23,8 +23,8 @@ from tests.conftest import Tenant, auth_headers, operator_headers
 from tests.databases import ON_SQLITE
 from tests.webhooks_kit import local_settings, register
 
-# Also run on SQLite (SPEECH_TEST_DB=sqlite).
-pytestmark = pytest.mark.both_dialects
+# Also run on SQLite (SPEECH_TEST_DB=sqlite) and through PgBouncer (make test-pgbouncer).
+pytestmark = [pytest.mark.both_dialects, pytest.mark.pgbouncer]
 
 URL = "/v1/admin/audit-log"
 RECEIVER = "http://127.0.0.1:9/hooks"
@@ -183,6 +183,24 @@ def test_the_audit_command_lists_one_tenants_rows(db: Engine, north: Tenant, sou
         assert "north-key" in out and len(out.splitlines()) == 1
     assert main(["list", "--tenant", "nobody"]) == 1
     assert "no tenant named 'nobody'" in capsys.readouterr().err
+
+
+def test_the_audit_command_takes_a_tenants_id_before_a_name(db: Engine, north: Tenant, capsys) -> None:
+    """A tenant may be named like another one's id: the id still means that other tenant."""
+    from specivo_speech.cli.audit import main
+    from tests.conftest import make_tenant
+
+    namesake = make_tenant(str(north.id))
+    unknown = str(uuid.uuid4())
+    by_name = make_tenant(unknown)  # looks like an id, and no tenant has that id
+    with begin() as conn:
+        for tenant, target in ((north, "north-key"), (namesake, "namesake-key"), (by_name, "by-name-key")):
+            entry = audit.AuditEntry(audit.Action.KEY_CREATED, "system", tenant_id=tenant.id, target_id=target)
+            audit.record(conn, entry)
+    for given, target in ((str(north.id), "north-key"), (str(namesake.id), "namesake-key"), (unknown, "by-name-key")):
+        assert main(["list", "--json", "--tenant", given]) == 0
+        out = capsys.readouterr().out
+        assert target in out and len(out.splitlines()) == 1
 
 
 @pytest.mark.pg_only  # revisions before the first SQLite schema
@@ -377,7 +395,7 @@ def test_a_purge_is_audited_without_the_tenant_name(db: Engine, tmp_path) -> Non
     assert result.done
     [row] = audit_rows("tenant.purged")
     assert (row.tenant_id, row.target_id, row.actor_kind) == (tenant.id, str(tenant.id), "system")
-    assert set(row.details) == {"receipt_id", "counts", "blobs", "addresses"} and "orchard" not in repr(row)
+    assert set(row.details) == {"receipt_id", "counts", "blobs"} and "orchard" not in repr(row)
 
 
 def _row_with_address(tenant: Tenant) -> None:
@@ -397,11 +415,17 @@ def test_a_purge_clears_the_tenants_client_addresses(db: Engine, north: Tenant, 
         tenants.mark_deleting(conn, north.id)
     purge.purge_pending(LocalBlobStore(tmp_path))
     assert [(r.tenant_id, r.ip) for r in audit_rows("key.created")] == [(north.id, None), (south.id, "192.0.2.7")]
-    [row] = audit_rows("tenant.purged")
-    assert row.details["addresses"] == 1
-    _row_with_address(north)  # a request that was under way when the purge ran
+    [row] = audit_rows("audit_log.addresses_cleared")
+    assert (row.tenant_id, row.actor_kind, row.target_kind, row.target_id, row.details) == (
+        *(north.id, "system", "tenant", str(north.id)),
+        {"rows": 1},
+    )
+    _row_with_address(north)  # requests that were under way when the purge ran
+    _row_with_address(north)
     with begin() as conn:
-        assert audit.clear_addresses(conn, north.context) == 1
+        assert audit.clear_addresses(conn, north.context) == 2
+        assert audit.clear_addresses(conn, north.context) == 0  # nothing left: no row either
+    assert [r.details["rows"] for r in audit_rows("audit_log.addresses_cleared")] == [1, 2]
 
 
 def test_one_tenant_cannot_flood_the_log_with_killed_tools(db: Engine, north: Tenant, south: Tenant) -> None:

@@ -61,16 +61,18 @@ def _line(row: Any) -> str:
 
 
 def _tenant_id(conn: Any, given: str) -> uuid.UUID | None:
-    """The id of the tenant with this name, or the id given itself."""
+    """The tenant ``given`` means: the one with this id, else the one with this name (a name may
+    look like another tenant's id), else the id itself."""
     from specivo_speech.store.repos import tenants
 
-    row = tenants.get_by_name(conn, given)
-    if row is not None:
-        return row.id
     try:
-        return uuid.UUID(given)
+        tenant_id = uuid.UUID(given)
     except ValueError:
-        return None
+        tenant_id = None
+    if tenant_id is not None and tenants.get(conn, tenant_id) is not None:
+        return tenant_id
+    row = tenants.get_by_name(conn, given)
+    return row.id if row is not None else tenant_id
 
 
 def _list(conn: Any, args: argparse.Namespace) -> int:

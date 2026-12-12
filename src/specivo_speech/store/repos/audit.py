@@ -33,7 +33,7 @@ import logging
 import re
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -77,6 +77,7 @@ class Action(enum.StrEnum):
     AUTH_THROTTLE_SUPPRESSED = "auth.throttle_suppressed"
     AUDIT_LOG_READ = "audit_log.read"
     AUDIT_LOG_EXPIRED = "audit_log.expired"
+    AUDIT_ADDRESSES_CLEARED = "audit_log.addresses_cleared"
     AUDIT_RETENTION_CHANGED = "audit_log.retention_changed"
     RETENTION_RUN = "retention.run"
     SCHEMA_MIGRATED = "schema.migrated"
@@ -111,7 +112,7 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
         }
     ),
     Action.TENANT_PURGE_REQUESTED: frozenset(),
-    Action.TENANT_PURGED: frozenset({"receipt_id", "counts", "blobs", "addresses"}),
+    Action.TENANT_PURGED: frozenset({"receipt_id", "counts", "blobs"}),
     Action.WEBHOOK_ENDPOINT_CREATED: frozenset({"events", "enabled", "default"}),
     Action.WEBHOOK_ENDPOINT_UPDATED: frozenset({"fields", "enabled", "default"}),
     Action.WEBHOOK_ENDPOINT_DELETED: frozenset(),
@@ -125,6 +126,7 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
     Action.AUTH_THROTTLE_SUPPRESSED: frozenset({"rows"}),
     Action.AUDIT_LOG_READ: frozenset({"tenant_id", "action", "limit", "rows"}),
     Action.AUDIT_LOG_EXPIRED: frozenset({"rows", "retention_days"}),
+    Action.AUDIT_ADDRESSES_CLEARED: frozenset({"rows"}),
     Action.AUDIT_RETENTION_CHANGED: frozenset({"retention_days"}),
     Action.RETENTION_RUN: frozenset(
         {
@@ -354,17 +356,31 @@ def expire(conn: Connection, batch: int) -> int:
 @tenant_scoped
 def clear_addresses(conn: Connection, tenant: TenantContext) -> int:
     """Clear the client addresses in the rows of a tenant that is being purged, or was; how
-    many rows had one. Nothing for any other tenant.
+    many rows had one. Nothing for any other tenant. A call that changed rows leaves an
+    ``audit_log.addresses_cleared`` row.
 
     On PostgreSQL through the owner's function ``audit_log_clear_addresses``: no process role
-    may update audit rows itself. On SQLite the same statement here."""
+    may update audit rows itself. On SQLite the same steps here."""
+    entry = AuditEntry(
+        Action.AUDIT_ADDRESSES_CLEARED,
+        SYSTEM,
+        tenant_id=tenant.tenant_id,
+        target_kind="tenant",
+        target_id=str(tenant.tenant_id),
+    )
     if conn.dialect.name == "postgresql":
-        return int(conn.execute(select(func.audit_log_clear_addresses(tenant.tenant_id))).scalar_one())
+        changed = int(conn.execute(select(func.audit_log_clear_addresses(tenant.tenant_id))).scalar_one())
+        if changed:
+            _log_copy(replace(entry, details={"rows": changed}).values())
+        return changed
     purged = select(tenants.c.id).where(tenants.c.id == tenant.tenant_id, tenants.c.status.in_(("deleting", "deleted")))
     stmt = update(audit_log).where(
         audit_log.c.tenant_id == tenant.tenant_id, audit_log.c.ip.is_not(None), purged.exists()
     )
-    return conn.execute(stmt.values(ip=None)).rowcount
+    changed = conn.execute(stmt.values(ip=None)).rowcount
+    if changed:
+        record(conn, replace(entry, details={"rows": changed}))
+    return changed
 
 
 @tenant_scoped

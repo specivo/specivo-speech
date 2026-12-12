@@ -147,6 +147,7 @@ AUDIT_ACTIONS = (
     "auth.throttle_suppressed",
     "audit_log.read",
     "audit_log.expired",
+    "audit_log.addresses_cleared",
     "audit_log.retention_changed",
     "retention.run",
     "schema.migrated",

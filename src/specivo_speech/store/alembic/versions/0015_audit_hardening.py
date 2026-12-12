@@ -10,7 +10,9 @@ PostgreSQL:
   gets ``insufficient_privilege``. Existing rows are not looked at again.
 - ``audit_log_clear_addresses(tenant uuid)``, ``SECURITY DEFINER``: sets ``ip`` to null in the
   rows of one tenant, only while that tenant is being purged or has been; returns how many
-  rows it changed. The only change of an audit row a service can cause.
+  rows it changed. The only change of an audit row a service can cause. The housekeeper's role
+  may set a tenant's status, so the condition alone does not bind it: a call that changed rows
+  writes an ``audit_log.addresses_cleared`` row (tenant, count, the calling role) itself.
 - ``audit_media_tool_killed(tenant uuid, job uuid, reason text)``, ``SECURITY DEFINER``:
   writes one ``media.tool_killed`` row for a running job of the tenant, at most 10 an hour
   for a tenant; returns whether it wrote one. The media worker's role has no other way into
@@ -69,6 +71,11 @@ BEGIN
     WHERE a.tenant_id = tenant AND a.ip IS NOT NULL
       AND EXISTS (SELECT 1 FROM public.tenants t WHERE t.id = tenant AND t.status IN ('deleting', 'deleted'));
     GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed > 0 THEN
+        INSERT INTO public.audit_log (db_role, tenant_id, actor_kind, action, target_kind, target_id, details)
+        VALUES (session_user, tenant, 'system', 'audit_log.addresses_cleared', 'tenant', tenant::text,
+                jsonb_build_object('rows', changed));
+    END IF;
     RETURN changed;
 END
 $$

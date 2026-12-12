@@ -167,7 +167,7 @@ and durations, no content, and you may need them for billing. They go like every
 
 A request that had passed its key check before the purge began (a long upload, say) may still
 store a row after step 3. So every sweep looks at a purged tenant again and deletes anything
-left, rows, blobs and addresses, with another `purge` receipt, until one such check has run 24 hours or
+left, with another `purge` receipt for rows and blobs, and clears addresses again, until one such check has run 24 hours or
 more after the purge. A housekeeper that was down meanwhile still makes that check.
 
 ## Receipts are the audit trail
