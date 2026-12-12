@@ -6,7 +6,7 @@ The model pool only knows which remote models this worker may run (``ModelPool.r
 plan is a ``RemoteRoute``: opened on first use only, so a job whose chunks never reach a
 remote model is not failed by a vendor withdrawn meanwhile. Opening checks the processing
 policy as it is now (``check_now``): the deployment's ``REMOTE_ENGINES_ENABLED`` (this
-worker's), the tenant's vendor and region lists, the key (its permission frozen at submit,
+worker's), the tenant (still active) and its vendor and region lists, the key (its permission frozen at submit,
 ``request.remote.key_allowed``, and its row now: not revoked or expired, ``remote_allowed``
 still on), the request's ``processing``, then the credential (the tenant's own only when its
 policy allows own credentials; else the deployment's) and the region of its endpoint, from
@@ -97,10 +97,12 @@ def check_now(job: JobRow, entry: ModelEntry, settings: Any) -> Checked:
     tenant, vendor = TenantContext(job.tenant_id), entry.vendor or ""
     with begin(tenant) as conn:
         own = tenants.get_own(conn, tenant)
+        if own is None or own.status != "active":  # suspended (or gone) since the submit
+            raise _forbids(remote_policy.TENANT)
         key_now = _key_allowed(job) and keys.remote_still_allowed(conn, tenant, job.key_id)
         policy = RemotePolicy.of(
             enabled=settings.remote_engines_enabled,
-            tenant_policy=own.policy if own is not None else None,
+            tenant_policy=own.policy,
             key_allowed=key_now,
             processing=_processing(job),
         )

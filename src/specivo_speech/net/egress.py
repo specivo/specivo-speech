@@ -519,6 +519,11 @@ def request(outgoing: Outgoing, policy: EgressPolicy) -> Reply:
         failed = failure(exc, deadline)
         failed.sent = sending
         raise failed from exc
+    except Exception as exc:
+        if not sending:
+            raise
+        # Anything else once the request had started to go out: the receiver may have it.
+        raise SendFailed("connection_failed", "The connection to the receiver failed.", sent=True) from exc
     finally:
         deadline.cancel()
         if connecting is not deadline:

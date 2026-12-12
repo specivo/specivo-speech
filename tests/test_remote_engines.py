@@ -988,6 +988,38 @@ async def test_the_key_is_checked_again_before_audio_leaves(
     assert vendor.calls == []
 
 
+async def test_a_suspended_tenant_sends_nothing(
+    client: AsyncClient,
+    north: Tenant,
+    remote_worker: None,
+    remote_catalogue: Catalogue,
+    tmp_path: Path,
+    vendor: Vendor,
+    worker_env: None,
+) -> None:
+    """Suspended after the submit: its queued job is not claimed, and a job already running
+    is refused at its next check (tenant row and key both say so)."""
+    from specivo_speech.core.settings import load_remote_settings
+    from specivo_speech.workers import remote_job
+
+    settings, job_id = await _submit_remote(client, north, tmp_path, vendor)
+    row = _job_row(north, job_id)
+    with begin() as conn:
+        assert tenants.set_status(conn, north.id, "suspended")
+        assert not keys.remote_still_allowed(conn, north.context, row.key_id)
+    with pytest.raises(PermanentStageError, match="tenant"):
+        remote_job.check_now(row, remote_catalogue.entries[REMOTE_ID], load_remote_settings())
+    worker_id = helpers.register_inference_worker([*helpers.TEST_MODELS, REMOTE_ID])
+    from specivo_speech.queue.config import QueueConfig
+
+    config = QueueConfig(heartbeat_secs=0.05, lease_secs=30, backoff_secs=60, poll_secs=0.01, shutdown_grace_secs=5)
+    worker = Worker(
+        worker_id=worker_id, manager=RemoteHost(remote_catalogue), blobs=helpers.store_of(settings), config=config
+    )
+    worker.round(threading.Event())
+    assert vendor.calls == []
+
+
 async def test_a_change_while_chunks_are_sent_stops_the_next_one(
     client: AsyncClient,
     north: Tenant,
@@ -1129,6 +1161,18 @@ def test_the_adapter_records_a_call_that_failed_after_sending(vendor: Vendor, tm
             _recognize(_adapter(vendor.url, log=log), tmp_path)
         (used,) = log.calls
         assert used.failed and used.billable_ms == 1500 and used.cost_micros is None and used.bytes_sent > 0
+
+
+def test_any_failure_after_sending_is_recorded(vendor: Vendor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*args: Any) -> Any:
+        raise ValueError("an unexpected failure while reading the answer")
+
+    monkeypatch.setattr(egress, "_read_reply", broken)
+    log = _Log()
+    with pytest.raises(TransientStageError):
+        _recognize(_adapter(vendor.url, log=log), tmp_path)
+    (used,) = log.calls
+    assert used.failed and used.bytes_sent > 0
 
 
 def test_a_call_that_never_connected_is_not_recorded(tmp_path: Path) -> None:

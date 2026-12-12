@@ -40,6 +40,12 @@ credential (the same one still in force) and its region, in the API's order. A c
 job with `policy_forbids_remote` before the next chunk leaves; a credential that cannot be
 opened fails it with `remote_unavailable`.
 
+This applies to the job's key and tenant too. A key that expires or is revoked (or loses
+`remote_allowed`) while its job waits in the queue or runs, and a tenant suspended meanwhile,
+fail the job's remote stage with `policy_forbids_remote` (level `key` or `tenant`), and no
+more audio is sent. A local job is not affected. Give keys that submit remote work an expiry
+with room for the queue, or rotate them before it.
+
 Remote models never detect the language: a request with `language: auto` uses a local
 detector, and a pinned remote recogniser with `auto` needs a local detector too.
 

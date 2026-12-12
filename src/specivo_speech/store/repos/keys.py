@@ -116,16 +116,22 @@ def touch_last_used(conn: Connection, tenant: TenantContext, key_id: uuid.UUID) 
 @tenant_scoped
 def remote_still_allowed(conn: Connection, tenant: TenantContext, key_id: uuid.UUID | None) -> bool:
     """Whether the tenant's key may still send audio to remote engines: it exists, is not
-    revoked or expired, and has ``remote_allowed``. The worker's check before audio leaves
-    (its role reads only these columns of ``api_keys``). Added in 0.4.0."""
+    revoked or expired, has ``remote_allowed``, and its tenant is active. The worker's check
+    before audio leaves (its role reads only these columns of ``api_keys``). Added in 0.4.0."""
     if key_id is None:
         return False
-    stmt = select(api_keys.c.id).where(
-        api_keys.c.tenant_id == tenant.tenant_id,
-        api_keys.c.id == key_id,
-        api_keys.c.remote_allowed.is_(True),
-        api_keys.c.revoked_at.is_(None),
-        or_(api_keys.c.expires_at.is_(None), api_keys.c.expires_at > utcnow()),
+    stmt = (
+        select(api_keys.c.id)
+        .join(tenants, tenants.c.id == api_keys.c.tenant_id)
+        .where(
+            tenants.c.id == tenant.tenant_id,
+            tenants.c.status == "active",
+            api_keys.c.tenant_id == tenant.tenant_id,
+            api_keys.c.id == key_id,
+            api_keys.c.remote_allowed.is_(True),
+            api_keys.c.revoked_at.is_(None),
+            or_(api_keys.c.expires_at.is_(None), api_keys.c.expires_at > utcnow()),
+        )
     )
     return conn.execute(stmt).first() is not None
 
