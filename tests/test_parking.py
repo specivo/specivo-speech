@@ -9,13 +9,14 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 
 from specivo_speech.core.ids import new_id
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import claiming, jobs, parking, purges, tenants
+from specivo_speech.store.repos import claiming, consumption, jobs, parking, purges, tenants
 from specivo_speech.store.tables import jobs as jobs_table
+from specivo_speech.store.types import utc_after
 from tests import helpers
 from tests.conftest import Tenant, auth_headers
 from tests.v1 import create_job, error, transcribe, upload
@@ -63,8 +64,28 @@ class TestSuspendAndActivate:
         assert _parked(north) == {low, high, backoff, aged} and _parked(south) == set()
         assert [_claim(), _claim()] == [other, None]
         _status(north, "active")
-        assert _parked(north) == set() and _run_after(north) == before
+        assert _parked(north) == set()
+        moved = {(after - before[job]).total_seconds() for job, after in _run_after(north).items()}
+        assert 0 < min(moved) and max(moved) - min(moved) < 0.005  # all by the time they were parked
         assert [_claim() for _ in range(4)] == [high, aged, low, None]  # the backoff still runs
+
+    def test_parked_time_is_not_waiting(self, north: Tenant, south: Tenant) -> None:
+        """Two days parked: what a job had waited before and what was left of a backoff are as
+        they were, and the backlog does not pass another tenant's higher priority."""
+        backlog, backoff, other = _job(north, 3), _job(north, 3), _job(south, 5)
+        helpers.set_run_after(backlog, 120)
+        helpers.set_run_after(backoff, -600)
+        _status(north, "suspended")
+        two_days = 2 * 86_400
+        with guard.unguarded(), begin() as conn:
+            for job, waited in ((backlog, two_days + 120), (backoff, two_days - 600)):
+                times = {"parked_at": utc_after(-two_days), "run_after": utc_after(-waited)}
+                conn.execute(update(jobs_table).where(jobs_table.c.id == job).values(**times))
+        _status(north, "active")
+        now, after = helpers.db_now(), _run_after(north)
+        assert (now - after[backlog]).total_seconds() == pytest.approx(120, abs=5)
+        assert (after[backoff] - now).total_seconds() == pytest.approx(600, abs=5)
+        assert [_claim() for _ in range(3)] == [other, backlog, None]
 
     def test_running_and_finished_jobs_are_left_alone(self, north: Tenant) -> None:
         running = _job(north)
@@ -116,6 +137,17 @@ class TestSuspendAndActivate:
         _status(north, "active")
         assert woken == ["inference", "media"]
 
+    def test_activation_wakes_the_pool_of_a_job_given_back_meanwhile(self, north: Tenant, monkeypatch) -> None:
+        job = _job(north, pool="media")
+        assert _claim() == job
+        _status(north, "suspended")
+        with begin(north.context) as conn:
+            assert jobs.hand_back(conn, north.context, job, worker_id=helpers.WORKER)
+        woken: list[str] = []
+        monkeypatch.setattr(parking, "wake", lambda _conn, pool: woken.append(pool))
+        _status(north, "active")
+        assert woken == ["media"]
+
     async def test_a_parked_job_can_be_cancelled(self, client: AsyncClient, north: Tenant) -> None:
         job = uuid.UUID((await create_job(client))["id"])
         _status(north, "suspended")
@@ -141,6 +173,26 @@ class TestSuspendAndActivate:
             load = jobs.load_by_pool(conn)["inference"]
         assert load.queued == 2
         assert 99 <= load.oldest_wait_secs(helpers.db_now()) < 1000
+
+    def test_a_job_given_back_during_the_suspension_is_in_no_count(self, north: Tenant, south: Tenant) -> None:
+        """It is unparked, and nobody can claim it: neither the pool's ceiling nor the longest
+        wait counts it until the tenant is active again."""
+        job = _job(north)
+        assert _claim() == job
+        _status(north, "suspended")
+        with begin(north.context) as conn:
+            assert jobs.hand_back(conn, north.context, job, worker_id=helpers.WORKER)
+        helpers.set_run_after(job, 5000)
+
+        def counts() -> tuple[int, bool]:
+            with begin() as conn:
+                load = jobs.load_by_pool(conn)["inference"]
+                others = consumption.pool_queue(conn, "inference", south.id).other_tenants
+            return others, (load.oldest_wait_secs(helpers.db_now()) or 0) > 1000
+
+        assert counts() == (0, False)
+        _status(north, "active")
+        assert counts() == (1, True)
 
 
 @pytest.mark.pg_only

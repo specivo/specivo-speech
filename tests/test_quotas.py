@@ -266,7 +266,7 @@ class TestStorage:
         file = await upload(client, content=b"x" * 1000)
         helpers.add_recognition_copy(helpers.store_of(test_settings), north.context, uuid.UUID(file["id"]), b"y" * 5000)
         with begin(north.context) as conn:
-            assert consumption.storage_bytes(conn, north.context) == 1000
+            assert consumption.storage(conn, north.context).total == 1000
 
 
 class TestRetry:

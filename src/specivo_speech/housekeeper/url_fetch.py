@@ -144,7 +144,7 @@ def _quota_left(conn: Connection, tenant: TenantContext, held: Any, config: Fetc
     limit_gb = quotas.limit(held, quotas.STORAGE_GB, config.quota_defaults)
     if not limit_gb:
         return None
-    return max(0, int(limit_gb * GB) - consumption.storage_bytes(conn, tenant))
+    return max(0, int(limit_gb * GB) - consumption.storage(conn, tenant).total)
 
 
 def _failure(
@@ -248,6 +248,8 @@ def _write(
     content checked against the quota under the tenant's lock), or ``failed`` after a final
     failure; a file no longer pending turns success into ``file_gone``."""
     tenant = TenantContext(claimed.tenant_id)
+    if outcome.ok:  # tenant, then file: the order every submit locks in
+        tenants.get_own(conn, tenant, lock=True)
     state = url_fetches.lease_state(conn, tenant, claimed.id, claimed.lease_token)
     if state != url_fetches.HELD:
         return Recorded(outcome, state, kept=False)

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from specivo_speech.core import conversions, edits
+from specivo_speech.core import conversions, edits, output_sizes
 from specivo_speech.core.output_sizes import Source, conversion_bytes, edit_bytes
 from specivo_speech.media.convert import targets
 from specivo_speech.media.probe import AudioStream
@@ -15,10 +15,13 @@ HOUR_MS = 3_600_000
 MB = 1_000_000
 
 
-def _source(codec: str = "pcm_s16le", rate: int | None = 48_000, channels: int | None = 2, **extra: Any) -> Source:
+def _source(
+    codec: str = "pcm_s16le", rate: int | None = 48_000, channels: int | None = 2, size: int = 100_000 * MB
+) -> Source:
+    """An hour; ``size``: by default too large to bound an archive."""
     stream = AudioStream(0, codec, rate, channels, HOUR_MS).to_json()
-    media = {"container": "wav", "duration_ms": HOUR_MS, "audio_streams": [stream], **extra}
-    return Source(HOUR_MS, 100 * MB, media)
+    media = {"container": "wav", "duration_ms": HOUR_MS, "audio_streams": [stream]}
+    return Source(HOUR_MS, size, media)
 
 
 def _bytes(source: Source, **options: Any) -> float:
@@ -51,6 +54,28 @@ def test_the_archive_follows_the_source() -> None:
     assert _bytes(_source("flac", 384_000, 1), preset="archive") == _bytes(
         _source("flac", 192_000, 1), preset="archive"
     )
+
+
+@pytest.mark.parametrize(
+    ("codec", "options", "expected"),
+    [
+        ("flac", {}, 345),
+        ("flac", {"channels": "split"}, 690),  # two files, each up to a whole copy
+        ("pcm_f32le", {"channels": "split"}, 345),
+        ("pcm_alaw", {}, 691.2),  # not lossless once decoded
+        ("mp3", {}, 1036.8),
+        ("flac", {"preset": "recognition"}, 115.2),
+    ],
+)
+def test_the_archive_of_a_lossless_source_is_about_as_large_as_it(codec: str, options: dict, expected: float) -> None:
+    assert _bytes(_source(codec, size=300 * MB), **{"preset": "archive", **options}) == pytest.approx(expected, abs=0.1)
+
+
+def test_only_a_file_of_unknown_format_is_a_guess() -> None:
+    options = conversions.parse({"preset": "playback"})
+    assert output_sizes.conversion(options, Source(HOUR_MS, 57 * MB)).guess
+    assert not output_sizes.conversion(options, _source()).guess
+    assert output_sizes.edit(_edit(), Source(HOUR_MS, 57 * MB)).guess
 
 
 def test_an_unprobed_file_counts_as_48_khz_stereo_for_its_estimated_length() -> None:

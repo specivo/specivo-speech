@@ -128,7 +128,7 @@ Rules:
   `media` pool tenants take turns (`claiming.Turns`, `CLAIM_TENANT_TURNS`): a tenant the
   worker served recently yields to another tenant's job of the same effective priority.
   Suspending a tenant parks its queued jobs (`jobs.parked_at`, `store/repos/parking.py`: not in
-  `ix_jobs_claim`, `run_after` untouched), activating it returns them; nothing else sets
+  `ix_jobs_claim`), activating it returns them with `run_after` moved on by the time parked; nothing else sets
   `parked_at`, and the claim's own check of the tenant's status stays for jobs a worker gives back.
 - **Limits:** tenant quotas live in `tenants.quotas` (names and defaults in
   `core/quotas.py`; a tenant's own value wins over the `TENANT_*` setting; 0 is no
@@ -137,10 +137,12 @@ Rules:
   leaves the `RateLimit` headers for `api/v1/http.py`. Admission control and the audio and
   storage quotas run in the inserting transaction with the tenant's row locked
   (`api/v1/services/admission.py`); a new create calls `admission.admit` before
-  `jobs.create`, and one whose job writes stored files also calls `admission.check_output` and stores
-  the estimate (`core/output_sizes.py`) as `reserved_bytes`: the reservation is the open job's row,
-  never a counter. Recognize calls in flight are rows of `recognize_calls` with an expiry
-  (`realtime/quota.py`), committed before the sum is read. Compare periods on the
+  `jobs.create`, and one whose job writes stored files also stores what
+  `admission.reserve_output` answers for its estimate (`services/reservations.py`, from the probe or
+  the file's header: `core/audio_header.py`) as `reserved_bytes`; its worker passes
+  `workers/output_room.py` to the media tools, which estimates again from the probe. The reservation
+  is the open job's row, never a counter. Recognize calls in flight are rows of `recognize_calls`
+  with an expiry (`realtime/quota.py`), reserved under a transaction-scoped advisory lock per tenant. Compare periods on the
   database's clock (`store/repos/clock.py`).
 - **Blobs:** uploads and transcripts live in the blob store (`blob/`), never in paths
   the code builds. `blob/keys.py` is the only place keys are made (`t/<tenant_id>/...`,

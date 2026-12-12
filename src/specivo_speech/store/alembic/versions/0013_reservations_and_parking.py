@@ -7,8 +7,8 @@ Revises: 0012_service_leases
   Null for the jobs already there (they count nothing until their outputs are stored).
 - ``jobs.parked_at``: set on the queued jobs of a suspended tenant. ``ix_jobs_claim`` leaves
   parked jobs out, ``ix_jobs_parked`` holds them. The queued jobs of the tenants suspended now
-  are parked here. ``run_after`` is untouched, so the downgrade only drops the column: those
-  jobs then wait as before, skipped one by one by the claim.
+  are parked here, since the tenant was suspended. ``run_after`` is untouched, so the downgrade
+  only drops the column: those jobs then wait as before, skipped one by one by the claim.
 - ``recognize_calls``: the audio of recognize calls in flight. The downgrade drops it.
 
 No batch operation: SQLite adds and drops these columns in place (3.35 and newer), and a
@@ -42,11 +42,11 @@ def _claim_index(where: str) -> None:
 def upgrade() -> None:
     op.add_column("jobs", sa.Column("reserved_bytes", BIGINT, nullable=True))
     op.add_column("jobs", sa.Column("parked_at", TIMESTAMP, nullable=True))
-    # Any time will do (only null or not matters): the row's own, which is the same type on
-    # both databases.
+    # Since the tenant's last change: its suspension, or later (an activation moves the jobs'
+    # ``run_after`` on by the time since). One value per tenant, so its jobs keep their order.
     op.execute(
-        "UPDATE jobs SET parked_at = updated_at WHERE status = 'queued' "
-        "AND tenant_id IN (SELECT id FROM tenants WHERE status = 'suspended')"
+        "UPDATE jobs SET parked_at = (SELECT t.updated_at FROM tenants t WHERE t.id = jobs.tenant_id) "
+        "WHERE status = 'queued' AND tenant_id IN (SELECT id FROM tenants WHERE status = 'suspended')"
     )
     op.drop_index(op.f("ix_jobs_claim"), table_name="jobs")
     _claim_index("status = 'queued' AND parked_at IS NULL")

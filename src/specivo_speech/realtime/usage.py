@@ -33,6 +33,7 @@ from specivo_speech.store.repos.usage import Usage
 log = logging.getLogger("realtime.usage")
 
 KIND = "recognize"
+_RELEASE_WAIT_SECS = 5.0
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,8 @@ async def record(item: RecognizeUsage) -> None:
 async def _release(principal: Principal, call_id: uuid.UUID) -> None:
     try:
         async with abegin(principal.tenant) as conn:
+            # A call cancelled during its reservation: the lock waits until that ended.
+            await conn.run_sync(recognize_calls.lock, principal.tenant, _RELEASE_WAIT_SECS)
             await conn.run_sync(recognize_calls.settle, principal.tenant, call_id)
     except Exception as exc:  # it stops counting when it expires
         log.warning("a recognize call was not given back to the quota: %s", type(exc).__name__)

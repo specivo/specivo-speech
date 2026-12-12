@@ -54,7 +54,7 @@ from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.output_sizes import ARCHIVE_DEFAULT_RATE, ARCHIVE_MAX_RATE, BITRATE_KBPS, RECOGNITION_RATE
 from specivo_speech.media import probe as media_probe
 from specivo_speech.media.formats import FILE_DECODE, InputGuard, output_guard
-from specivo_speech.media.policy import MediaPolicy
+from specivo_speech.media.policy import NO_HOOKS, Hooks, MediaPolicy
 from specivo_speech.media.probe import AudioStream, MediaInfo
 from specivo_speech.media.room import require_room
 from specivo_speech.media.runner import (
@@ -497,9 +497,7 @@ def _remove(workdir: Path) -> None:
             entry.unlink(missing_ok=True)
 
 
-def convert(
-    source: Path, workdir: Path, options: Options, policy: MediaPolicy, stop: Callable[[], bool] | None = None
-) -> Converted:
+def convert(source: Path, workdir: Path, options: Options, policy: MediaPolicy, hooks: Hooks = NO_HOOKS) -> Converted:
     """Convert ``source`` (a file directly in ``workdir``) as ``options`` say and check
     every output. Raises ``MediaRefused``, ``ScratchFull``, ``ToolStopped`` or
     ``ToolFailed`` (``signal``: killed from outside); leaves only the input behind when
@@ -508,12 +506,14 @@ def convert(
         raise ValueError("the source must be in the working directory")
     if source.stat().st_size > policy.max_input_bytes:
         raise MediaRefused("file_too_large")
+    stop = hooks.stop
     info = media_probe.probe(source, workdir, policy, stop)
     media_probe.check(info, policy)
     stream = choose_stream(info, options.stream, options.start_ms)
     planned = targets(options, stream)
     for target in planned:
         policy.require_encoder(target.format.encoder)
+    hooks.probed(info)
     secs = policy.budget_secs(info, source.stat().st_size)
     _check_room(workdir, planned, secs, policy.max_output_bytes)
     # Every output together: the bytes the deployment allows, and twice one output's time.

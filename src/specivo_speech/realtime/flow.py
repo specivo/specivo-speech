@@ -23,6 +23,7 @@ from fastapi import Request
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
 from specivo_speech.api.v1.routers import recognize as contract
 from specivo_speech.core import metrics
+from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import RealtimeSettings
 from specivo_speech.realtime import audio, quota, usage
 from specivo_speech.realtime.body import bad_audio, read_audio
@@ -149,15 +150,38 @@ def prime_metrics(model_ids: list[str]) -> None:
 
 async def _run(request: Request, params: Params) -> Answer:
     cfg: RealtimeSettings = request.app.state.settings
-    models: PinnedModels | None = request.app.state.models
     loop = asyncio.get_running_loop()
     start = loop.time()
     clock = _Clock(request, params, loop, start, start + cfg.deadline_secs, cfg.deadline_secs, {})
     request.state.timings = clock.timings  # read by the failure log line
+    try:
+        return await _answer(clock, cfg)
+    except BaseException:  # a cancelled call too: no usage record will replace its row
+        if clock.held is not None:
+            request.app.state.abandoned_rows.release(request.state.principal, clock.held)
+        raise
 
+
+async def _count(clock: _Clock, audio_ms: int) -> uuid.UUID | None:
+    """The call's audio in the tenant's quota of the day; the id of its row (None: no quota)."""
+    # Held before it is written: a call cancelled during the commit gives it back as well.
+    call_id = clock.held = new_id()
+    call = quota.Call(call_id, audio_ms, clock.deadline_secs, clock.deadline - clock.loop.time())
+    try:
+        counted = await quota.reserve(clock.request.state.principal, call)
+    except ApiError:  # refused: nothing was written
+        clock.held = None
+        raise
+    if not counted:
+        clock.held = None
+    return clock.held
+
+
+async def _answer(clock: _Clock, cfg: RealtimeSettings) -> Answer:
+    request, params, start = clock.request, clock.params, clock.start
+    models: PinnedModels | None = request.app.state.models
     if models is None or not models.ready:
         raise retry_later(503, ErrorCode.NOT_READY, "The models are loading.", 5)
-    await quota.check(request.state.principal)
     service, entry, language = models.route(params.model, params.language)
     request.state.model_id = entry.id
 
@@ -172,7 +196,7 @@ async def _run(request: Request, params: Params) -> Answer:
 
     principal, device, request_id = request.state.principal, models.device, request.state.request_id
     audio_ms = decoded.duration_ms  # not ``decoded``: a 504's row must not keep the samples alive
-    call_id = clock.held = await quota.reserve(principal, audio_ms, clock.deadline_secs)
+    call_id = await _count(clock, audio_ms)
 
     def usage_of(compute_ms: int) -> RecognizeUsage:
         return RecognizeUsage(principal, entry.id, audio_ms, compute_ms, device, request_id, call_id)
@@ -180,12 +204,7 @@ async def _run(request: Request, params: Params) -> Answer:
     if decoded.rms_dbfs() < cfg.silence_dbfs:
         result, wait_ms, inference_ms = Recognition(text="", text_raw="", language=language), 0, 0
     else:
-        try:
-            result, wait_ms, inference_ms = await _infer(clock, service, decoded, language, usage_of)
-        except BaseException:  # a cancelled call too: no usage record will replace its row
-            if clock.held is not None:
-                request.app.state.abandoned_rows.release(principal, clock.held)
-            raise
+        result, wait_ms, inference_ms = await _infer(clock, service, decoded, language, usage_of)
 
     clock.timings["wait"] = wait_ms  # read by the metrics too
     timings = {**clock.timings, "wait": wait_ms, "inference": inference_ms, "total": clock.ms_since(start)}

@@ -43,12 +43,12 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, Select, case, exists, func, literal_column, select, union_all, update
+from sqlalchemy import Connection, Select, case, func, literal_column, select, union_all, update
 
 from specivo_speech.core.pools import MEDIA as MEDIA_POOL
 from specivo_speech.core.quotas import MAX_RUNNING_JOBS, PRIORITY_RANGE, aged_priority
 from specivo_speech.store.repos import clock
-from specivo_speech.store.repos._rows import one_or_none
+from specivo_speech.store.repos._rows import of_active_tenant, one_or_none
 from specivo_speech.store.repos.jobs import COLUMNS
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.scope import cross_tenant
@@ -57,7 +57,6 @@ from specivo_speech.store.types import json_is_number, utc_after, utcnow
 
 _QUEUED = literal_column("'queued'")
 _RUNNING = literal_column("'running'")
-_ACTIVE = literal_column("'active'")
 
 # Rounds of "pick the best by effective priority, claim it by id" before the strict order.
 _AGED_ATTEMPTS = 3
@@ -102,13 +101,12 @@ def _claimable(lane: Lane) -> Select:
     order of ``ix_jobs_claim``. With one pool as an equality PostgreSQL reads the index in
     this order and stops at the first row that passes the filters, however many wait;
     the tenant's status (a primary-key probe) and the blocked tenants are per-row filters."""
-    active = exists().where(tenants.c.id == jobs.c.tenant_id, tenants.c.status == _ACTIVE).correlate(jobs)
     stmt = select(jobs.c.id, jobs.c.priority, jobs.c.run_after, jobs.c.tenant_id).where(
         jobs.c.status == _QUEUED,
         jobs.c.parked_at.is_(None),
         jobs.c.pool == lane.pool,
         jobs.c.run_after <= utcnow(),
-        active,
+        of_active_tenant(),
     )
     if lane.blocked:
         stmt = stmt.where(jobs.c.tenant_id.not_in(lane.blocked))

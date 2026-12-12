@@ -66,7 +66,7 @@ from specivo_speech.media.convert import (
 )
 from specivo_speech.media.edit_audio import Layout, Window
 from specivo_speech.media.formats import FILE_DECODE, PCM_INPUT
-from specivo_speech.media.policy import MediaPolicy
+from specivo_speech.media.policy import NO_HOOKS, Hooks, MediaPolicy
 from specivo_speech.media.probe import MediaInfo
 from specivo_speech.media.room import require_room
 from specivo_speech.media.runner import (
@@ -364,9 +364,7 @@ def _run_edit(run: _Run, source: Path, info: MediaInfo, options: EditOptions) ->
     )
 
 
-def edit(
-    source: Path, workdir: Path, options: EditOptions, policy: MediaPolicy, stop: Callable[[], bool] | None = None
-) -> Edited:
+def edit(source: Path, workdir: Path, options: EditOptions, policy: MediaPolicy, hooks: Hooks = NO_HOOKS) -> Edited:
     """Edit ``source`` (a file directly in ``workdir``) as ``options`` say and check the
     output. Raises ``MediaRefused``, ``ScratchFull``, ``ToolStopped`` or ``ToolFailed``
     (``signal``: killed from outside); leaves only the input behind when it raises."""
@@ -374,9 +372,11 @@ def edit(
         raise ValueError("the source must be in the working directory")
     if source.stat().st_size > policy.max_input_bytes:
         raise MediaRefused("file_too_large")
-    info = media_probe.probe(source, workdir, policy, stop)
+    info = media_probe.probe(source, workdir, policy, hooks.stop)
     media_probe.check(info, policy)
-    run = _Run(workdir, policy, stop, policy.budget_secs(info, source.stat().st_size))
+    if options.stream < len(info.audio):  # else the plan refuses it
+        hooks.probed(info)
+    run = _Run(workdir, policy, hooks.stop, policy.budget_secs(info, source.stat().st_size))
     try:
         return _run_edit(run, source, info, options)
     except BaseException:

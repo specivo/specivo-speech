@@ -26,19 +26,22 @@ deployment's default (``core.quotas``); 0 is no limit.
 - ``storage_gb`` (the tenant's uploads and conversion and edit outputs, not the internal
   recognition copies, plus what its open conversions and edits are expected to write, plus
   the upload or the new job's outputs): 413 ``too_large`` with ``details.quota``. The
-  expected size is ``core.output_sizes``, stored as ``jobs.reserved_bytes``. A wrong estimate
-  fails no job: outputs larger than reserved are kept and count with their real size.
+  expected size is ``core.output_sizes`` (``services.reservations``), stored as
+  ``jobs.reserved_bytes``, and estimated again by the media worker once its probe knows the
+  input (``workers.output_room``). Retryable when only other jobs' reservations are in the way.
 
 A tenant suspended (or being purged) since the key was checked is refused like its key: 401.
 
 A job's audio is known at submit only when its input was probed; otherwise it counts as
 the input's size at ``ADMISSION_AUDIO_KBPS`` (at most ``MEDIA_MAX_DURATION_SECS``), an
 estimate that the media worker's probe replaces with the real duration. 429s carry
-``Retry-After``. For ``quota_exceeded`` it is the seconds until the next UTC day or month.
+``Retry-After``. For ``quota_exceeded`` it is the seconds until the next UTC day or month (for
+a recognize call that only calls in flight keep out: its deadline).
 For ``queue_full`` it is the time the tenant's own jobs need to drain enough of its queue at
-the pace of the last hour (``consumption.recent_pace``), between ``MIN_RETRY_AFTER_SECS`` and
-``MAX_RETRY_AFTER_SECS``; ``QUEUE_FULL_RETRY_AFTER_SECS`` when it finished fewer than two jobs
-in that hour. Other tenants matter to it only through the size of the fair share.
+the pace of the last hour (``consumption.recent_pace``; that of the pool for the pool's
+ceiling), between ``MIN_RETRY_AFTER_SECS`` and ``MAX_RETRY_AFTER_SECS``;
+``QUEUE_FULL_RETRY_AFTER_SECS`` when it finished fewer than two jobs in that hour. Other
+tenants matter to it only through the size of the fair share.
 ``details`` names the quota, its limit and what the tenant used (``quota``, ``limit``,
 ``used``, ``unit``; no ``used`` for the pool ceiling, which counts other tenants' jobs). A
 retried job is admitted again.
@@ -65,7 +68,7 @@ from specivo_speech.store.rows import FileRow, TenantRow
 HOUR_MS = 3_600_000
 GB = 1_000_000_000
 MIN_RETRY_AFTER_SECS = 5
-MAX_RETRY_AFTER_SECS = 3600
+MAX_RETRY_AFTER_SECS = 900
 
 _AUDIO_LIMITS = (quotas.MAX_QUEUED_AUDIO_HOURS, quotas.AUDIO_HOURS_PER_DAY, quotas.AUDIO_HOURS_PER_MONTH)
 _PERIODS: tuple[tuple[str, Period], ...] = (
@@ -83,8 +86,9 @@ class Exceeded:
     used: float | None  # None: not the tenant's own use (a pool every tenant shares)
     unit: str
     # How much of the tenant's queue must drain before the job fits (jobs, or milliseconds
-    # of audio); None: not a queue limit.
+    # of audio), at most all of it; None: not a queue limit.
     excess: int | None = None
+    pool: str | None = None  # the one pool whose queue it is; None: the tenant's whole queue
 
     def details(self) -> dict[str, Any]:
         found = {"quota": self.quota, "limit": self.limit, "used": self.used, "unit": self.unit}
@@ -99,7 +103,7 @@ def _over(used_ms: int, audio_ms: int, limit_hours: float) -> bool:
 
 
 def _excess_ms(used_ms: int, audio_ms: int, limit_hours: float) -> int:
-    return max(1, math.ceil(used_ms + audio_ms - limit_hours * HOUR_MS))
+    return max(1, min(used_ms, math.ceil(used_ms + audio_ms - limit_hours * HOUR_MS)))
 
 
 def _hours(ms: int) -> float:
@@ -118,7 +122,8 @@ def _drain_secs(exceeded: Exceeded, pace: consumption.Pace | None) -> int | None
 
 
 def queue_full(conn: Connection, tenant: TenantContext, exceeded: Exceeded, settings: Settings) -> ApiError:
-    wait = _drain_secs(exceeded, consumption.recent_pace(conn, tenant)) or settings.queue_full_retry_after_secs
+    pace = consumption.recent_pace(conn, tenant, exceeded.pool)
+    wait = _drain_secs(exceeded, pace) or settings.queue_full_retry_after_secs
     message = f"The queue is full ({exceeded.quota}); retry later."
     return ApiError(
         429,
@@ -140,6 +145,20 @@ def quota_exceeded(conn: Connection, exceeded: Exceeded, period: Period) -> ApiE
         retryable=True,
         details=exceeded.details(),
         headers={"Retry-After": str(max(1, math.ceil(wait)))},
+    )
+
+
+def calls_in_flight(exceeded: Exceeded, wait_secs: int) -> ApiError:
+    """The same quota, with room once the calls in flight have ended and were shorter than they
+    reserved, or were not answered: worth another try after ``wait_secs``."""
+    message = f"Calls in progress hold the rest of the quota {exceeded.quota}; retry when they have ended."
+    return ApiError(
+        429,
+        ErrorCode.QUOTA_EXCEEDED,
+        message,
+        retryable=True,
+        details=exceeded.details(),
+        headers={"Retry-After": str(max(1, wait_secs))},
     )
 
 
@@ -209,7 +228,7 @@ def _pool_ceiling(
         share = ceiling / (queue.other_tenants + 1)
         if queue.own_jobs and _over(queue.own_audio_ms, audio_ms, share):
             excess = _excess_ms(queue.own_audio_ms, audio_ms, share)
-            return Exceeded("pool_max_queued_hours", ceiling, None, "hours", excess)  # others' queue stays private
+            return Exceeded("pool_max_queued_hours", ceiling, None, "hours", excess, pool)  # others' stays private
     return None
 
 
@@ -260,37 +279,47 @@ def admit(
 
 # -- storage -----------------------------------------------------------------------------
 
-_UPLOAD_REFUSED = "The upload would pass this tenant's storage quota; delete files first."
-_OUTPUT_REFUSED = (
-    "The job's output is expected to pass this tenant's storage quota (open conversions and edits count "
-    "with their expected size); delete files or wait for those jobs."
+_STORAGE_FULL = "This would pass the tenant's storage quota; delete files first."
+_STORAGE_RESERVED = (
+    "The outputs expected of this tenant's open conversions and edits hold the rest of its storage quota; "
+    "retry when those jobs have ended."
 )
 
 
-def check_storage(
-    conn: Connection, tenant: TenantContext, settings: Settings, adding: int, message: str = _UPLOAD_REFUSED
-) -> None:
-    """Refuse an upload of ``adding`` bytes that would take the tenant past ``storage_gb``
-    (413 ``too_large`` with ``details.quota``). Locks the tenant's row."""
+def _room(conn: Connection, tenant: TenantContext, settings: Settings) -> tuple[float, consumption.Storage] | None:
+    """The tenant's storage quota in GB and what it uses, with its row locked; None: no quota."""
     own = tenants.get_own(conn, tenant, lock=True)
     limit_gb = quotas.limit(own.quotas if own else None, quotas.STORAGE_GB, settings)
-    if not limit_gb:
+    return (limit_gb, consumption.storage(conn, tenant)) if limit_gb else None
+
+
+def check_storage(conn: Connection, tenant: TenantContext, settings: Settings, adding: int) -> None:
+    """Refuse ``adding`` bytes that would take the tenant past ``storage_gb``: 413 ``too_large``
+    with ``details.quota``, retryable when they would fit without what open jobs reserve."""
+    room = _room(conn, tenant, settings)
+    if room is None:
         return
-    used = consumption.storage_bytes(conn, tenant)
-    if used + adding > limit_gb * GB:
-        exceeded = Exceeded(quotas.STORAGE_GB, limit_gb, round(used / GB, 3), "gb")
-        raise ApiError(413, ErrorCode.TOO_LARGE, message, details=exceeded.details())
+    limit_gb, used = room
+    if used.total + adding <= limit_gb * GB:
+        return
+    exceeded = Exceeded(quotas.STORAGE_GB, limit_gb, round(used.total / GB, 3), "gb")
+    waits = used.stored + adding <= limit_gb * GB
+    message = _STORAGE_RESERVED if waits else _STORAGE_FULL
+    raise ApiError(413, ErrorCode.TOO_LARGE, message, retryable=waits, details=exceeded.details())
 
 
-def check_output(conn: Connection, tenant: TenantContext, settings: Settings, reserving: int) -> None:
-    """``check_storage`` for a job whose outputs are expected to take ``reserving`` bytes. The
-    job reserves them by being queued with ``reserved_bytes`` in the same transaction."""
-    check_storage(conn, tenant, settings, reserving, _OUTPUT_REFUSED)
+def reserve_output(conn: Connection, tenant: TenantContext, settings: Settings, estimate: output_sizes.Estimate) -> int:
+    """``check_storage`` for a job whose outputs are expected to take ``estimate``; the bytes to
+    store as its ``reserved_bytes`` in the same transaction.
 
-
-def output_source(file: FileRow, audio_ms: int | None) -> output_sizes.Source:
-    """What ``core.output_sizes`` reads of a job's input."""
-    return output_sizes.Source(audio_ms, file.bytes, file.media)
+    A guess refuses nothing that may fit: it takes at most the room there is, so a job of a
+    file of unknown format gets in while there is any, and its worker decides once the probe
+    knows the input. Otherwise such a file could be refused for good, since only a job probes it."""
+    room = _room(conn, tenant, settings) if estimate.guess else None
+    if room is not None and (free := int(room[0] * GB) - room[1].total) > 0:
+        return min(estimate.bytes, free)
+    check_storage(conn, tenant, settings, estimate.bytes)
+    return estimate.bytes
 
 
 # -- recognize ---------------------------------------------------------------------------

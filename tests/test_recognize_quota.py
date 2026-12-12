@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 
 import pytest
 from sqlalchemy import func, select, update
 
 from specivo_speech.api.auth import authenticate
 from specivo_speech.api.v1.errors import ApiError
+from specivo_speech.core.ids import new_id
+from specivo_speech.core.settings import RetentionSettings
+from specivo_speech.housekeeper.retention import RetentionSweeper
 from specivo_speech.realtime import quota
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import consumption, recognize_calls, tenants
+from specivo_speech.store.repos import clock, consumption, recognize_calls, tenants, usage
 from specivo_speech.store.tables import recognize_calls as calls_table
 from specivo_speech.store.tables import usage_records
 from specivo_speech.store.types import utc_after
+from tests import helpers
 from tests.conftest import Tenant
 from tests.test_realtime import URL, FakeRecognizer, _client, _h, _make, _wav, create_key
 
@@ -41,7 +46,7 @@ def _rows(table) -> int:
 
 def _used(tenant: Tenant) -> int:
     with begin() as conn:
-        return consumption.recognized_audio_ms(conn, tenant.context)
+        return consumption.recognized_audio(conn, tenant.context).total
 
 
 async def _until(condition, secs: float = 5.0) -> None:
@@ -83,7 +88,7 @@ async def test_a_call_in_flight_counts_in_another_process(db, north, recognize_k
         assert refused.status_code == 429, refused.text
         error = refused.json()["error"]
         assert error["code"] == "quota_exceeded" and error["details"]["used"] == 2.0
-        assert 1 <= int(refused.headers["Retry-After"]) <= 86400
+        assert int(refused.headers["Retry-After"]) == 8  # the deadline: only the other call is in the way
         assert _rows(calls_table) == 1  # the refused call left none
         fits = await b.post(URL, content=_wav(1.0), headers=_h(recognize_key))
         assert fits.status_code == 200
@@ -93,20 +98,80 @@ async def test_a_call_in_flight_counts_in_another_process(db, north, recognize_k
     assert _rows(usage_records) == 2 and _used(north) == 3000  # replaced, not added
 
 
-async def test_calls_at_the_same_moment_never_pass_the_quota(db, north, recognize_key):
+def _call(audio_ms: int = 1000) -> quota.Call:
+    return quota.Call(new_id(), audio_ms, 8, 8)
+
+
+@pytest.mark.parametrize("round_", range(3))
+async def test_a_burst_admits_exactly_as_many_calls_as_fit(db, north, recognize_key, round_):
     _limit(north, 5)
     principal = await authenticate(recognize_key)
     assert principal is not None
-    answers = await asyncio.gather(*(quota.reserve(principal, 1000, 8) for _ in range(12)), return_exceptions=True)
+    answers = await asyncio.gather(*(quota.reserve(principal, _call()) for _ in range(12)), return_exceptions=True)
     refused = [a for a in answers if isinstance(a, ApiError)]
-    assert len(refused) + sum(a is not None and not isinstance(a, BaseException) for a in answers) == 12
-    assert len(refused) >= 7 and _used(north) <= 5000
-    for _ in range(5):  # what simultaneous refusals left is there for the next calls
-        if _used(north) < 5000:
-            await quota.reserve(principal, 1000, 8)
-    with pytest.raises(ApiError):
-        await quota.reserve(principal, 1000, 8)
+    assert answers.count(True) == 5 and len(refused) == 7, answers
     assert _used(north) == 5000
+    # Nothing is recorded yet, so the rest comes back within a deadline, not at midnight.
+    assert all(a.headers and int(a.headers["Retry-After"]) == 8 for a in refused)
+
+
+async def test_only_recorded_audio_blocks_until_midnight(db, north, recognize_key):
+    _limit(north, 5)
+    principal = await authenticate(recognize_key)
+    assert principal is not None
+    with begin(north.context) as conn:
+        usage.add(conn, north.context, usage.Usage(kind="recognize", audio_ms=3000))
+    assert await quota.reserve(principal, _call(1000))
+    with pytest.raises(ApiError) as waits:  # 3 recorded, 1 in flight: it fits when that one is gone
+        await quota.reserve(principal, _call(2000))
+    assert waits.value.status == 429 and waits.value.headers == {"Retry-After": "8"}
+    assert "in progress" in waits.value.message
+    with pytest.raises(ApiError) as full:
+        await quota.reserve(principal, _call(3000))
+    assert full.value.headers is not None and "UTC day" in full.value.message
+    with begin() as conn:
+        left = (clock.next_period(conn, "day") - clock.now(conn)).total_seconds()
+    assert int(full.value.headers["Retry-After"]) == pytest.approx(left, abs=5)
+
+
+async def test_a_reservation_waits_for_the_others_for_a_bounded_time(db, north, recognize_key):
+    """Another process of the tenant stuck in its reservation: 503 ``busy`` in time."""
+    _limit(north, 5)
+    principal = await authenticate(recognize_key)
+    assert principal is not None
+    if db.dialect.name != "postgresql":
+        pytest.skip("SQLite has one writer at a time")
+    with begin(north.context) as conn:
+        recognize_calls.lock(conn, north.context, 1)
+        started = time.monotonic()
+        with pytest.raises(ApiError) as busy:
+            await quota.reserve(principal, quota.Call(new_id(), 1000, 8, 0.6))
+        assert time.monotonic() - started < 1.5  # half of what the call had left, and the answer
+    assert (busy.value.status, busy.value.code) == (503, "busy")
+    assert await quota.reserve(principal, _call())
+
+
+async def test_a_cancelled_call_gives_its_audio_back(db, north, recognize_key, monkeypatch):
+    """Cancelled after its row was written and before the model ran (a client that left)."""
+    _limit(north, 60)
+    app, _ = _make(db, FakeRecognizer())
+    reserved, reserve = asyncio.Event(), quota.reserve
+
+    async def slow(*args):
+        counted = await reserve(*args)
+        reserved.set()
+        await asyncio.sleep(30)
+        return counted
+
+    monkeypatch.setattr(quota, "reserve", slow)
+    async with _client(app) as c:
+        call = asyncio.create_task(c.post(URL, content=_wav(), headers=_h(recognize_key)))
+        await asyncio.wait_for(reserved.wait(), 5)
+        assert await asyncio.to_thread(_used, north) == 2000
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        await _until(lambda: _rows(calls_table) == 0)
 
 
 @pytest.mark.parametrize("how", ["busy", "error", "deadline"])
@@ -136,13 +201,13 @@ async def test_a_call_without_a_record_gives_its_audio_back(db, north, recognize
     assert _used(north) == 2000
 
 
-async def test_a_killed_process_leaves_nothing_for_good(db, north, recognize_key):
-    """The row of a call whose process died stops counting at its expiry, and the tenant's
-    next call removes it."""
+async def test_a_killed_process_leaves_nothing_for_good(db, north, recognize_key, test_settings):
+    """The row of a call whose process died stops counting at its expiry, and the
+    housekeeper's sweep removes it."""
     _limit(north, 3)
     principal = await authenticate(recognize_key)
     assert principal is not None
-    await quota.reserve(principal, 3000, 8)
+    await quota.reserve(principal, _call(3000))
     with guard.unguarded(), begin() as conn:
         left = conn.execute(select(calls_table.c.expires_at)).scalar_one()
     app, _ = _make(db, FakeRecognizer())
@@ -152,10 +217,14 @@ async def test_a_killed_process_leaves_nothing_for_good(db, north, recognize_key
             conn.execute(update(calls_table).values(expires_at=utc_after(-1)))
         assert _used(north) == 0
         assert (await c.post(URL, content=_wav(), headers=_h(recognize_key))).status_code == 200
-        await _until(lambda: _rows(calls_table) == 0)
-    from tests.helpers import db_now
-
-    assert 50 < (left - db_now()).total_seconds() <= 8 + quota.GRACE_SECS
+        await _until(lambda: _rows(usage_records) == 1)
+    assert _rows(calls_table) == 1
+    with begin() as conn:
+        recognize_calls.reserve(conn, north.context, new_id(), 1000, 60)
+    report = RetentionSweeper(helpers.store_of(test_settings), RetentionSettings().retention_limits()).run_once()
+    assert report.recognize_calls == 1 and not report.failed_steps
+    assert _rows(calls_table) == 1  # the live one
+    assert 50 < (left - helpers.db_now()).total_seconds() <= 8 + quota.GRACE_SECS
 
 
 async def test_a_call_longer_than_the_quota_is_413(db, north, recognize_key):

@@ -295,7 +295,7 @@ class TestDeleteRaces:
         job = await create_job(client)
         helpers.fail(helpers.claim())
         with begin() as retrying:
-            assert _retry(retrying, north.context, uuid.UUID(job["id"]), test_settings).status == "queued"
+            assert _retry(retrying, north.context, uuid.UUID(job["id"]), test_settings, None).status == "queued"
             deleting = _in_thread(_delete, north.context, uuid.UUID(job["input_file_id"]))
             await asyncio.sleep(0.3)
             assert not deleting.done()

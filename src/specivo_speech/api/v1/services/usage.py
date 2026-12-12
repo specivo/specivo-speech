@@ -71,8 +71,8 @@ def _quotas(conn: Connection, tenant: TenantContext, settings: Settings) -> Quot
         queued_audio_hours=hours(found.queued_audio_ms),
         audio_hours_today=hours(day + found.open_audio_ms),
         audio_hours_this_month=hours(month + found.open_audio_ms),
-        recognize_seconds_today=round(consumption.recognized_audio_ms(conn, tenant) / 1000, 3),
-        storage_gb=round(consumption.storage_bytes(conn, tenant) / GB, 3),
+        recognize_seconds_today=round(consumption.recognized_audio(conn, tenant).total / 1000, 3),
+        storage_gb=round(consumption.storage(conn, tenant).total / GB, 3),
     )
     limits = QuotaLimits(max_priority=quotas.max_priority(held), **values)
     return Quotas(limits=limits, used=used)

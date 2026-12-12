@@ -20,10 +20,11 @@ from specivo_speech.api.v1.schemas.jobs import (
     JobResource,
     JobStatus,
 )
-from specivo_speech.api.v1.services import admission, audit_trail
+from specivo_speech.api.v1.services import admission, audit_trail, reservations
 from specivo_speech.api.v1.services.creates import Answer, job_location
 from specivo_speech.api.v1.services.files import remove_blobs
 from specivo_speech.blob.base import BlobStore
+from specivo_speech.core.audio_header import Header
 from specivo_speech.core.errors import FileInUse
 from specivo_speech.core.ids import time_bound
 from specivo_speech.core.settings import Settings
@@ -114,7 +115,9 @@ async def cancel(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
     return Answer(status, job_resource(job), job_location(job.id))
 
 
-def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -> JobRow:
+def _retry(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, settings: Settings, header: Header | None
+) -> JobRow:
     admission.lock_tenant(conn, tenant)  # tenant, then job and file: the order every submit locks in
     job = _found(jobs.get(conn, tenant, job_id, lock="update"))
     if job.status != JobStatus.FAILED:
@@ -124,19 +127,24 @@ def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, settings:
     if source is None or source.status != "ready":
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, "The job's input file is no longer available.")
     admission.admit(conn, tenant, settings, pools=(job.pool,), audio_ms=job.audio_ms)
-    if job.reserved_bytes is not None:  # a conversion or an edit: it reserves its outputs again
-        admission.check_output(conn, tenant, settings, job.reserved_bytes)
+    # A conversion or an edit reserves its outputs again, by what is known of the file now.
+    estimate = reservations.of_job(job, reservations.Input(source, header, settings).source)
+    reserved = admission.reserve_output(conn, tenant, settings, estimate) if estimate else None
     previous = {"attempts": job.attempts, "error_code": (job.error or {}).get("code")}
-    retried = jobs.retry(conn, tenant, job_id)
+    retried = jobs.retry(conn, tenant, job_id, reserved)
     if retried is None:  # changed meanwhile
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, "The job is no longer failed.")
     job_events.add(conn, tenant, job_id, "retried", {"source": "api", **previous})
     return retried
 
 
-async def retry(tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -> Answer:
+async def retry(tenant: TenantContext, job_id: uuid.UUID, settings: Settings, store: BlobStore) -> Answer:
     async with abegin(tenant) as conn:
-        job = await conn.run_sync(_retry, tenant, job_id, settings)
+        job = _found(await conn.run_sync(jobs.get, tenant, job_id))
+    reserves = job.input_file_id is not None and reservations.writes_files(job)
+    header = await reservations.peek(store, tenant, job.input_file_id) if reserves else None
+    async with abegin(tenant) as conn:
+        job = await conn.run_sync(_retry, tenant, job_id, settings, header)
     return Answer(200, job_resource(job), job_location(job.id))
 
 

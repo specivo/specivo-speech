@@ -607,10 +607,18 @@ MATRIX = {
     ),
     "consumption.open_jobs": (lambda c, t, d: consumption.open_jobs(c, t), consumption.OpenJobs()),
     "consumption.used_audio_ms": (lambda c, t, d: consumption.used_audio_ms(c, t, "month"), 0),
-    "consumption.recognized_audio_ms": (lambda c, t, d: consumption.recognized_audio_ms(c, t), 0),
+    "consumption.recognized_audio": (
+        lambda c, t, d: consumption.recognized_audio(c, t),
+        consumption.Recognized(0, 0),
+    ),
     "consumption.recent_pace": (lambda c, t, d: consumption.recent_pace(c, t), None),
     "recognize_calls.settle": (lambda c, t, d: recognize_calls.settle(c, t, d["call"]), 0),
-    "consumption.storage_bytes": (lambda c, t, d: consumption.storage_bytes(c, t), 0),
+    "consumption.storage": (lambda c, t, d: consumption.storage(c, t), consumption.Storage(0, 0)),
+    "recognize_calls.lock": (lambda c, t, d: recognize_calls.lock(c, t, 1), None),
+    "jobs.set_reserved_bytes": (
+        lambda c, t, d: jobs.set_reserved_bytes(c, t, d["running"], worker_id=helpers.WORKER, reserved_bytes=1),
+        False,
+    ),
     "tenants.get_own": (lambda c, t, d: tenants.get_own(c, t).name, "south"),  # ty: ignore[missing-union-attribute]
     "outbox.take": (lambda c, t, d: outbox.take(c, t, d["event"]), None),
     "outbox.mark_dispatched": (lambda c, t, d: outbox.mark_dispatched(c, t, d["event"]), False),

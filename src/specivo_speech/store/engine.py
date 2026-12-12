@@ -223,6 +223,12 @@ def db_unreachable(exc: BaseException) -> bool:
     return isinstance(exc, OperationalError) or commit_outcome_unknown(exc)
 
 
+def lock_refused(exc: BaseException) -> bool:
+    """A statement gave up waiting for a lock: ``lock_timeout`` on PostgreSQL, the busy
+    timeout on SQLite. Its transaction did nothing."""
+    return sqlite.is_locked(exc) or getattr(getattr(exc, "orig", None), "sqlstate", None) == "55P03"
+
+
 def unreachable_reason(exc: BaseException) -> str:
     """What to log about a ``db_unreachable`` error: on SQLite the file is there, but another
     transaction keeps its write lock."""

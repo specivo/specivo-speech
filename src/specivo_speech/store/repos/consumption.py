@@ -1,8 +1,8 @@
 """What a tenant uses now and used in a period: the numbers the quotas compare.
 
 - **Open jobs:** queued jobs and their audio, read through ``ix_jobs_tenant_id_id_open``
-  (a tenant's open jobs); the queue of a whole pool through ``ix_jobs_claim`` (parked jobs,
-  those of a suspended tenant, are not in it).
+  (a tenant's open jobs); the queue of a whole pool through ``ix_jobs_claim``, without the jobs
+  of a suspended tenant (parked ones are not in that index).
 - **Usage in a period:** sums of ``usage_records`` since a UTC day or month started on
   the database's clock, read through ``ix_usage_records_tenant_id_at``.
 - **Recognize audio of the day:** the usage records plus the calls in flight
@@ -25,9 +25,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import ColumnElement, Connection, func, literal_column, select
+from sqlalchemy import ColumnElement, Connection, and_, func, literal_column, select
 
+from specivo_speech.core import pools
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.repos._rows import of_active_tenant
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import files, jobs, recognize_calls, usage_records
 from specivo_speech.store.types import utc_after, utc_trunc, utcnow
@@ -41,6 +43,9 @@ RECOGNIZE_KIND = "recognize"
 REMOTE_CALL_KIND = "remote_call"
 # No batch job of its own: a remote call's audio would count twice.
 _NOT_JOBS = (RECOGNIZE_KIND, REMOTE_CALL_KIND)
+# The usage kinds (job types) whose work ends in each pool. A transcription leaves ``media``
+# without a record, so it is no measure of that pool.
+_FINISHED_IN = {pools.MEDIA: (pools.CONVERSION, pools.EDIT), pools.INFERENCE: (pools.TRANSCRIPTION,)}
 
 type Period = Literal["day", "month"]  # a UTC calendar day or month
 
@@ -68,7 +73,8 @@ def open_jobs(conn: Connection, tenant: TenantContext) -> OpenJobs:
 
 @dataclass(frozen=True)
 class PoolQueue:
-    """The queued jobs of one pool, parked ones left out: every tenant's, and one tenant's."""
+    """The queued jobs of one pool, those of tenants that are not active left out: every
+    tenant's, and one tenant's."""
 
     audio_ms: int = 0
     own_jobs: int = 0
@@ -86,7 +92,7 @@ def pool_queue(conn: Connection, pool: str, tenant_id: uuid.UUID) -> PoolQueue:
         func.count().filter(own),
         func.coalesce(func.sum(audio).filter(own), 0),
         func.count(jobs.c.tenant_id.distinct()).filter(jobs.c.tenant_id != tenant_id),
-    ).where(jobs.c.status == _QUEUED, jobs.c.parked_at.is_(None), jobs.c.pool == pool)
+    ).where(jobs.c.status == _QUEUED, jobs.c.parked_at.is_(None), jobs.c.pool == pool, of_active_tenant())
     return PoolQueue(*(int(value) for value in conn.execute(stmt).one()))
 
 
@@ -106,10 +112,21 @@ def used_audio_ms(conn: Connection, tenant: TenantContext, period: Period) -> in
     return int(conn.execute(stmt).scalar_one())
 
 
+@dataclass(frozen=True)
+class Recognized:
+    """A tenant's recognize audio of the UTC day (milliseconds)."""
+
+    recorded: int  # in the usage records: there until the day ends
+    in_flight: int  # of calls not answered yet: gone or recorded within their deadline
+
+    @property
+    def total(self) -> int:
+        return self.recorded + self.in_flight
+
+
 @tenant_scoped
-def recognized_audio_ms(conn: Connection, tenant: TenantContext, except_call: uuid.UUID | None = None) -> int:
-    """Recognize audio of the UTC day: what the usage records hold plus the calls in flight
-    (but ``except_call``, the asking one)."""
+def recognized_audio(conn: Connection, tenant: TenantContext) -> Recognized:
+    """Recognize audio of the UTC day: the usage records and the calls in flight."""
     recorded = select(func.coalesce(func.sum(usage_records.c.audio_ms), 0)).where(
         usage_records.c.tenant_id == tenant.tenant_id,
         usage_records.c.at >= _period_start("day"),
@@ -118,9 +135,8 @@ def recognized_audio_ms(conn: Connection, tenant: TenantContext, except_call: uu
     in_flight = select(func.coalesce(func.sum(recognize_calls.c.audio_ms), 0)).where(
         recognize_calls.c.tenant_id == tenant.tenant_id, recognize_calls.c.expires_at > utcnow()
     )
-    if except_call is not None:
-        in_flight = in_flight.where(recognize_calls.c.id != except_call)
-    return int(conn.execute(select(recorded.scalar_subquery() + in_flight.scalar_subquery())).scalar_one())
+    found = conn.execute(select(recorded.scalar_subquery(), in_flight.scalar_subquery())).one()
+    return Recognized(*(int(value) for value in found))
 
 
 @dataclass(frozen=True)
@@ -137,17 +153,21 @@ PACE_WINDOW_SECS = 3600
 
 
 @tenant_scoped
-def recent_pace(conn: Connection, tenant: TenantContext) -> Pace | None:
-    """The batch jobs the tenant finished in the last hour and the time they span, from the
-    first of them until now; None with fewer than two (no interval to measure). The first
-    one only starts the clock: its own work lies before it."""
+def recent_pace(conn: Connection, tenant: TenantContext, pool: str | None = None) -> Pace | None:
+    """The batch jobs the tenant finished in the last hour (``pool``: those that end in this
+    pool) and the time they span, from the first of them until now; None with fewer than two
+    (no interval to measure). The first one only starts the clock: its own work lies before it.
+
+    The audio is the job's, as its queue counts it: a conversion's record holds that of every
+    output (``split``: one per channel). The record's own when the job is deleted already."""
     t = usage_records.c
+    audio = func.coalesce(func.sum(func.coalesce(jobs.c.audio_ms, t.audio_ms)), 0)
+    same_job = and_(jobs.c.tenant_id == t.tenant_id, jobs.c.id == t.job_id)
+    of_kind = t.kind.not_in(_NOT_JOBS) if pool is None else t.kind.in_(_FINISHED_IN[pool])
     found = conn.execute(
-        select(func.count(), func.coalesce(func.sum(t.audio_ms), 0), func.min(t.at), utcnow()).where(
-            t.tenant_id == tenant.tenant_id,
-            t.at >= utc_after(-PACE_WINDOW_SECS),
-            t.kind.not_in(_NOT_JOBS),
-        )
+        select(func.count(), audio, func.min(t.at), utcnow())
+        .select_from(usage_records.outerjoin(jobs, same_job))
+        .where(t.tenant_id == tenant.tenant_id, t.at >= utc_after(-PACE_WINDOW_SECS), of_kind)
     ).one()
     count, audio_ms, first, now = found
     if count < 2:
@@ -156,8 +176,18 @@ def recent_pace(conn: Connection, tenant: TenantContext) -> Pace | None:
     return Pace(count - 1, int(audio_ms) * (count - 1) // count, secs) if secs > 0 else None
 
 
+@dataclass(frozen=True)
+class Storage:
+    stored: int  # files: there until deleted
+    reserved: int  # by open jobs: gone, or files, when they end
+
+    @property
+    def total(self) -> int:
+        return self.stored + self.reserved
+
+
 @tenant_scoped
-def storage_bytes(conn: Connection, tenant: TenantContext) -> int:
+def storage(conn: Connection, tenant: TenantContext) -> Storage:
     """Bytes the tenant's storage quota counts: its stored files (uploads and conversion and
     edit outputs; not deleted ones, and not the recognition copies the service makes for
     itself) plus what its queued and running jobs reserve. A job that succeeds stops being
@@ -169,4 +199,5 @@ def storage_bytes(conn: Connection, tenant: TenantContext) -> int:
     reserved = select(func.coalesce(func.sum(jobs.c.reserved_bytes), 0)).where(
         jobs.c.tenant_id == tenant.tenant_id, jobs.c.status.in_([_QUEUED, _RUNNING])
     )
-    return int(conn.execute(select(stored.scalar_subquery() + reserved.scalar_subquery())).scalar_one())
+    found = conn.execute(select(stored.scalar_subquery(), reserved.scalar_subquery())).one()
+    return Storage(*(int(value) for value in found))

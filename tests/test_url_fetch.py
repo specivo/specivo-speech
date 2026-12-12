@@ -541,13 +541,36 @@ async def test_a_body_past_the_remaining_quota_ends_quota_exceeded(
     _tenant_prefixes(north, [f"{_base(server)}/"])
     file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
     # One GB allowed, all but 1000 bytes used: the 16 KB body does not fit.
-    monkeypatch.setattr(consumption, "storage_bytes", lambda conn, tenant: url_fetch.GB - 1000)
+    monkeypatch.setattr(consumption, "storage", lambda conn, tenant: consumption.Storage(url_fetch.GB - 1000, 0))
     config = _config(settings, quota_defaults=SimpleNamespace(tenant_storage_gb=1))
     server.script = [Reply(200, AUDIO, length=length)]
     url_fetch.fetch_due(config, helpers.store_of(settings))
     file = await _file(client, file_id)
     assert file["status"] == "failed" and file["fetch"]["error"]["code"] == "quota_exceeded"
     assert not _stored(settings, north, file_id)
+
+
+async def test_recording_a_fetch_locks_the_tenant_before_the_file(client: AsyncClient, test_settings, north, server):
+    """A submit holds the tenant and then locks the file: the recording waits for it outside
+    the file's lock, so neither blocks the other for good."""
+    import threading
+
+    from specivo_speech.store.repos import files, tenants
+
+    file_id, config, claimed, outcome, stored = await _claimed_and_fetched(client, test_settings, north, server)
+    store = helpers.store_of(test_settings)
+    recorded: list[Any] = []
+    with begin(north.context) as conn:
+        tenants.get_own(conn, north.context, lock=True)
+        recording = threading.Thread(
+            target=lambda: recorded.append(url_fetch.record(claimed, outcome, stored, config, store))
+        )
+        recording.start()
+        recording.join(timeout=0.5)
+        assert recording.is_alive()  # it waits for the tenant
+        assert files.get(conn, north.context, uuid.UUID(file_id), lock="share") is not None  # a deadlock before
+    recording.join(timeout=15)
+    assert recorded and recorded[0].ok
 
 
 async def test_the_retention_sweep_fails_fetches_pending_too_long(client: AsyncClient, test_settings, north, server):

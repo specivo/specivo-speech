@@ -538,6 +538,9 @@ def test_the_parking_revision_upgrades_and_downgrades_with_data(store_engines: E
             rows = {row.tenant_id: row for row in conn.execute(select(*columns))}
         assert {tenant: row.run_after for tenant, row in rows.items()} == before
         assert rows[ids["suspended"]].parked_at is not None and rows[ids["active"]].parked_at is None
+        with guard.unguarded(), store_engines.connect() as conn:
+            suspended = conn.execute(select(tenants_table.c.updated_at).where(tenants_table.c.name == "suspended"))
+            assert rows[ids["suspended"]].parked_at == suspended.scalar_one()  # since its suspension
         assert all(row.reserved_bytes is None for row in rows.values())
     finally:
         reset_schema(store_engines)
