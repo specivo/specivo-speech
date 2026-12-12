@@ -13,7 +13,7 @@ never chosen, and a pin of it is 422
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 
 from sqlalchemy import Connection
@@ -26,6 +26,7 @@ from specivo_speech.core.remote_policy import RemotePolicy
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.pipeline.planner import Available
+from specivo_speech.pipeline.pool_choice import PoolModels, joined
 from specivo_speech.registry.catalogue import ModelEntry
 from specivo_speech.store.repos import tenants, vendor_credentials
 from specivo_speech.store.rows import TenantRow, VendorCredentialRow
@@ -84,14 +85,18 @@ def allowance(conn: Connection, asking: Asking) -> Allowance:
 def narrowed(snap: Snapshot, allowed: Allowance) -> tuple[Snapshot, dict[str, str]]:
     """The snapshot without the remote models ``allowed`` refuses, and those models' ids
     with the level that refused each."""
-    refused = {e.id: why for e in snap.available.entries.values() if (why := allowed.refusal(e)) is not None}
+    models = joined([*snap.pools, *snap.away]).entries.values()
+    refused = {e.id: why for e in models if (why := allowed.refusal(e)) is not None}
     if not refused:
         return snap, {}
-    pools = tuple(
+    return replace(snap, pools=_without(snap.pools, refused), away=_without(snap.away, refused)), refused
+
+
+def _without(pools: Iterable[PoolModels], refused: Mapping[str, str]) -> tuple[PoolModels, ...]:
+    return tuple(
         replace(pool, available=Available.of(e for e in pool.available.entries.values() if e.id not in refused))
-        for pool in snap.pools
+        for pool in pools
     )
-    return replace(snap, pools=pools), refused
 
 
 def check_pins(pins: Mapping[str, str], refused: Mapping[str, str], snap: Snapshot) -> None:
@@ -100,14 +105,17 @@ def check_pins(pins: Mapping[str, str], refused: Mapping[str, str], snap: Snapsh
         level = refused.get(model_id)
         if level is None:
             continue
-        entry = snap.available.entries.get(model_id)
+        entry = snap.catalogue.entries.get(model_id)
         message = remote_policy.REFUSALS.get(level, "The processing policy does not allow this remote model.")
         details = {"stage": stage, "model": model_id, "vendor": entry.vendor if entry else None, "level": level}
         raise ApiError(422, ErrorCode.POLICY_FORBIDS_REMOTE, message, details=details)
 
 
 def _has_remote(snap: Snapshot) -> bool:
-    return any(e.location == "remote" for e in snap.available.entries.values())
+    """Some pool has a remote model. Without a pool to plan for the answer is 503, whatever
+    the policy says."""
+    found = joined([*snap.pools, *snap.away]).entries.values() if snap.pools else ()
+    return any(e.location == "remote" for e in found)
 
 
 def for_request(conn: Connection, asking: Asking, snap: Snapshot, pins: Mapping[str, str]) -> Snapshot:

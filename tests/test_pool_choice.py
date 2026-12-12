@@ -144,6 +144,82 @@ def test_models_that_are_only_in_different_pools_are_a_refusal_of_their_own() ->
     assert "no single worker pool" in str(found)
 
 
+def test_the_refusal_is_of_the_pool_that_lacks_least_whatever_the_order() -> None:
+    thai = _pool("thai", THAI)
+    large = _pool("gpu", LARGE)
+    others = (thai, large, _pool("align", RUSSIAN, DIARIZER))
+    for among in (others, others[::-1]):
+        found = _refused(*among, language="en", diarization="required")
+        assert (found.code, found.details) == ("diarization_unavailable", {"reason": "no_single_pool"})
+
+
+def test_the_refusal_of_no_single_pool_lists_the_languages_of_all() -> None:
+    both = (_pool("a", THAI), _pool("b", RUSSIAN))
+    found = _refused(*both, language="auto", candidates=("th", "ru"))
+    assert found.details["supported"] == ["ru", "th"]
+    # Thai in one pool, the rest of the request in none: each lacks the language itself
+    split = (_pool("a", THAI), _pool("b", SMALL.model_copy(update={"languages": ("en",)})))
+    found = _refused(*split, language="auto", candidates=("th", "en"))
+    assert found.details["supported"] == ["en", "th"]
+
+
+# -- pools that are away --------------------------------------------------------------
+
+
+def _choose_away(*among: PoolModels, away: tuple[PoolModels, ...], **request: Any) -> Plan:
+    request.setdefault("language", "en")
+    return pool_choice.choose(Request(**request), among, known=EVERYTHING.entries.__contains__, away=away)
+
+
+def test_what_only_a_pool_away_can_run_is_for_later() -> None:
+    for request in ({"pins": {"recognition": "small"}}, {"pins": {"recognition": "small"}, "tier": "fast"}):
+        with pytest.raises(pool_choice.PoolAway):
+            _choose_away(GPU, away=(CPU,), **request)
+    with pytest.raises(pool_choice.PoolAway):
+        _choose_away(_pool("cpu", SMALL), away=(GPU,), diarization="required")
+
+
+def test_a_pool_away_is_never_chosen() -> None:
+    assert _choose_away(GPU, away=(CPU,), tier="fast").pool == "gpu"
+
+
+def test_auto_waits_for_the_pool_that_detects() -> None:
+    thai = _pool("thai", THAI)
+    with pytest.raises(pool_choice.PoolAway):
+        _choose_away(thai, away=(CPU,), language="auto")
+    # two pools of one language, one away: nothing would detect it later either
+    with pytest.raises(PlanRefused) as raised:
+        _choose_away(thai, away=(_pool("cpu", RUSSIAN),), language="auto")
+    assert raised.value.details["reason"] == "detection_unavailable"
+
+
+def test_what_no_pool_can_ever_run_is_refused() -> None:
+    with pytest.raises(PlanRefused) as raised:
+        _choose_away(GPU, away=(CPU,), pins={"recognition": "no-such-model"})
+    # a model of the pool away cannot be pinned now
+    assert (raised.value.code, raised.value.details["available"]) == ("model_unavailable", ["large"])
+
+
+# -- ties -----------------------------------------------------------------------------
+
+
+def test_local_before_remote_at_the_same_tier() -> None:
+    remote = SMALL.model_copy(
+        update={"id": "remote-fast", "location": "remote", "vendor": "example-cloud", "devices": ()}
+    )
+    among = (_pool("cloud", remote), _pool("cpu", SMALL))
+    assert _choose(*among, tier="fast").pool == "cpu"
+    assert _choose(_pool("cloud", remote), GPU, tier="fast").pool == "cloud"  # the tier comes first
+
+
+def test_a_preferred_stage_decides_between_equals() -> None:
+    bare, aligned = _pool("a", SMALL), _pool("b", SMALL, ALIGN_EN)
+    full = _pool("c", SMALL, ALIGN_EN, DIARIZER)
+    assert _choose(bare, aligned, tier="fast").pool == "b"
+    assert _choose(bare, aligned, full, tier="fast").pool == "c"
+    assert _choose(bare, aligned, tier="fast", word_timings="off").pool == "a"
+
+
 def test_the_plan_keeps_its_pool() -> None:
     stored = _choose(tier="fast").to_json()
     assert stored["pool"] == "cpu" and Plan.from_json(stored).pool == "cpu"

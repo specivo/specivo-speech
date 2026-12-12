@@ -133,6 +133,49 @@ class TestThePoolOfAJob:
         assert (found["code"], found["details"]["reason"]) == ("model_unavailable", "no_single_pool")
 
 
+class TestAway:
+    """A configured pool without the flag and without a live worker: the CPU daemon restarts."""
+
+    @pytest.fixture
+    def cpu_away(self, client: AsyncClient, two_pools: Any) -> None:
+        helpers.register_inference_worker(GPU_MODELS, pool="gpu")
+        _age(helpers.register_inference_worker(CPU_MODELS, pool="cpu"), 5, "stopped")
+
+    async def test_a_model_only_it_has_is_not_ready(self, client: AsyncClient, cpu_away: None) -> None:
+        file = await upload(client)
+        resp = await transcribe(client, file["id"], language="en", models={"recognition": "whisper-small"})
+        found = error(resp, 503)
+        assert (found["code"], found["retryable"]) == ("not_ready", True)
+        assert int(resp.headers["Retry-After"]) > 0
+
+    async def test_what_the_other_pool_can_run_goes_there(self, client: AsyncClient, cpu_away: None) -> None:
+        assert (await create_job(client, language="en", tier="fast"))["plan"]["pool"] == "gpu"
+
+    async def test_auto_is_not_planned_in_the_one_language_of_the_other(
+        self, client: AsyncClient, two_pools: Any
+    ) -> None:
+        helpers.register_inference_worker(["whisper-th-large-v3-combined", "silero-vad-v6"], pool="gpu")
+        cpu = helpers.register_inference_worker(CPU_MODELS, pool="cpu")
+        _age(cpu, 5, "stopped")
+        file = await upload(client)
+        assert error(await transcribe(client, file["id"], language="auto"), 503)["code"] == "not_ready"
+        _age(cpu, 0, "idle")
+        assert (await transcribe(client, file["id"], language="auto")).json()["plan"]["pool"] == "cpu"
+
+    async def test_it_is_not_shown(self, client: AsyncClient, cpu_away: None) -> None:
+        caps = await _capabilities(client)
+        assert "cpu" not in [p["name"] for p in caps["pools"]]
+        assert "whisper-small" not in [m["id"] for m in caps["models"]]
+        listed = (await client.get("/v1/models", headers=auth_headers())).json()["data"]
+        assert "whisper-small" not in [m["id"] for m in listed]
+
+    async def test_what_nobody_has_is_still_refused(self, client: AsyncClient, cpu_away: None) -> None:
+        file = await upload(client)
+        resp = await transcribe(client, file["id"], language="en", models={"recognition": "whisper-medium"})
+        found = error(resp, 422)
+        assert (found["code"], found["details"]["available"]) == ("model_unavailable", ["whisper-large-v3"])
+
+
 class TestOnDemand:
     @pytest.mark.parametrize("state", [None, "stopped", "error"])
     async def test_a_pool_that_is_off_keeps_the_models_of_its_last_worker(
@@ -177,11 +220,30 @@ class TestOnDemand:
         _age(helpers.register_inference_worker(["whisper-base"], pool="cpu,gpu"), 10)
         helpers.register_inference_worker(["whisper-large-v3"], pool="gpu_two")
         with begin() as conn:
-            assert workers.last_installed(conn, "gpu") == ["whisper-base"]
+            assert workers.last_installed(conn, "gpu") == ["whisper-small"]  # the newest of it alone
             assert workers.last_installed(conn, "cpu") == ["whisper-base"]
             assert workers.last_installed(conn, "gpu_two") == ["whisper-large-v3"]
             assert workers.last_installed(conn, "gpuxtwo") is None  # `_` is no wildcard
             assert workers.last_installed(conn, "other") is None
+
+    def test_a_worker_that_helped_out_does_not_stand_for_the_pool(self, db: Any) -> None:
+        """The CPU worker drained the GPU's queue after the GPU machine went off."""
+        rows = {}
+        for pool, installed, days in (
+            ("gpu", CPU_MODELS, 50),
+            ("media,gpu", GPU_MODELS, 40),
+            ("gpu,media", CPU_MODELS, 45),
+            ("cpu,gpu", CPU_MODELS, 20),
+            ("cpu,gpu_two", CPU_MODELS, 30),
+        ):
+            rows[pool] = helpers.register_inference_worker(installed, pool=pool)
+            _age(rows[pool], days * DAY, "stopped")
+        for _ in range(2):  # before and after the pruning
+            with begin() as conn:
+                assert workers.last_installed(conn, "gpu") == list(GPU_MODELS)
+                assert workers.last_installed(conn, "cpu") == list(CPU_MODELS)  # no row of its own
+            recovery.prune_worker_rows(7 * DAY)
+        assert _rows() == {rows["media,gpu"], rows["cpu,gpu"], rows["cpu,gpu_two"]}
 
     def test_the_newest_row_of_each_inference_pool_outlives_the_pruning(self, db: Any) -> None:
         old_gpu = helpers.register_inference_worker(GPU_MODELS, pool="gpu")
@@ -245,6 +307,23 @@ class TestThroughTheWorkers:
         # the recognition audio exists now: a second job starts in its inference pool
         again = await transcribe(client, job_ids["fast"][0], language="en", tier="accurate")
         assert _job(north, again.json()["id"]).pool == "gpu"
+
+    async def test_a_second_job_of_one_upload_goes_to_its_own_pool(
+        self, client: AsyncClient, north: Tenant, two_pools: Any, tmp_path: Path
+    ) -> None:
+        """Both wait in the media pool; the second finds the recognition audio the first made."""
+        helpers.register_inference_worker(GPU_MODELS, pool="gpu")
+        helpers.register_inference_worker(CPU_MODELS, pool="cpu")
+        file = await upload(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), part_name="t.wav")
+        first, second = [
+            (await transcribe(client, file["id"], language="en", tier=tier)).json()["id"]
+            for tier in ("fast", "accurate")
+        ]
+        media = _worker(helpers.store_of(two_pools), ("media",))
+        assert media.round(threading.Event())
+        assert (_job(north, first).pool, _job(north, second).pool) == ("cpu", "media")
+        assert media.round(threading.Event())
+        assert _job(north, second).pool == "gpu"
 
     async def test_a_plan_without_a_pool_is_handed_to_inference(
         self, client: AsyncClient, north: Tenant, two_pools: Any, tmp_path: Path
@@ -320,6 +399,34 @@ class TestAdmission:
         resp = await transcribe(client, file["id"], language="en", models={"recognition": "no-such-model"})
         assert error(resp, 429)["code"] == "queue_full"
 
+    async def test_with_one_pool_a_refused_request_is_never_planned(
+        self, client: AsyncClient, north: Tenant, test_settings: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from specivo_speech.api.v1.services import transcriptions
+
+        monkeypatch.setattr(test_settings, "pool_max_queued_hours", 1)
+        await self._fill(client, north, "inference")
+        file = await upload(client)
+        planned: list[int] = []
+        real = transcriptions._plan_now
+        monkeypatch.setattr(transcriptions, "_plan_now", lambda *a: planned.append(1) or real(*a))
+        assert error(await transcribe(client, file["id"], language="en"), 429)["code"] == "queue_full"
+        assert planned == []
+
+    async def test_with_one_pool_its_ceiling_refuses_an_upload_before_the_body(
+        self, client: AsyncClient, north: Tenant, test_settings: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The options are part of the body: wrong ones are not read yet."""
+        monkeypatch.setattr(test_settings, "pool_max_queued_hours", 1)
+        parts = {
+            "options": (None, '{"no_such_option": 1}', "application/json"),
+            "file": ("lesson.mp3", b"spoken words", "audio/mpeg"),
+        }
+        assert (await client.post("/v1/transcriptions", files=parts, headers=auth_headers())).status_code == 422
+        await self._fill(client, north, "inference")
+        resp = await client.post("/v1/transcriptions", files=parts, headers=auth_headers())
+        assert error(resp, 429)["details"]["quota"] == "pool_max_queued_hours"
+
     async def test_a_request_its_own_limits_refuse_is_never_planned(
         self, client: AsyncClient, ceiling: None, two_pools: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -373,6 +480,15 @@ class TestAdmission:
         assert {pool: pace and pace.jobs for pool, pace in found.items()} == {
             "gpu": 1, "cpu": None, "inference": None, "media": None, None: 2
         }  # fmt: skip
+
+    def test_the_pace_counts_the_records_of_deleted_jobs_in_every_inference_pool(self, north: Tenant) -> None:
+        for _ in range(3):
+            with begin() as conn:
+                usage.add(conn, north.context, Usage(kind="transcription", audio_ms=1000, job_id=new_id()))
+        with begin() as conn:
+            gpu, media = (consumption.recent_pace(conn, north.context, pool) for pool in ("gpu", "media"))
+        assert gpu is not None and gpu.jobs == 2
+        assert media is None
 
 
 class TestViews:

@@ -229,8 +229,9 @@ Rules:
   every live worker of one inference pool registered as loadable (`workers.installed`; any of
   them may claim the job, so a model only some have is not routed to); one worker runs all
   stages, so `pipeline/pool_choice.py` plans the request per pool of `INFERENCE_POOLS` and the
-  best match (pin or rule, then tier, then pool order) is the plan's `pool`
-  (`core.pools.planned`; `core/pools.py` holds the names); what cannot run is a
+  best match (pin or rule, tier, local before remote, fewer missing `preferred` stages, pool
+  order) is the plan's `pool` (`core.pools.planned`; `core/pools.py` holds the names); a request
+  only a pool without live workers could run is 503 `not_ready`; what cannot run is a
   422 then (`unsupported_language`, `language_detection_unavailable`, `model_unavailable`,
   `alignment_unavailable`, `diarization_unavailable`), never a failure in the queue. A
   detected language is routed on its own: the plan holds the detector (`language_id`) and a

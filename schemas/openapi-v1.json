@@ -1618,7 +1618,7 @@
           "transcriptions"
         ],
         "summary": "Create a transcription job",
-        "description": "JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)\nand the options as a JSON part (`options`) for one-call clients. The request is checked as it will\nrun (the tenant's default language filled in, the model of each stage chosen from what the running\nworkers have installed, see `GET /v1/capabilities`); everything that can be refused is refused here\nwith 422 (503 `not_ready` while no inference worker runs). Answers 202 with the job, `status:\nqueued`, and its `Location`; follow it there.",
+        "description": "JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)\nand the options as a JSON part (`options`) for one-call clients. The request is checked as it will\nrun (the tenant's default language filled in, the model of each stage chosen from what the running\nworkers have installed, see `GET /v1/capabilities`); everything that can be refused is refused here\nwith 422 (503 `not_ready` while no worker that could run it is running). Answers 202 with the job, `status:\nqueued`, and its `Location`; follow it there.",
         "operationId": "create_transcription_v1_transcriptions_post",
         "security": [
           {

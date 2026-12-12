@@ -6,7 +6,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from sqlalchemy import Connection, delete, insert, literal, select, update
+from sqlalchemy import Connection, case, delete, insert, literal, select, update
 
 from specivo_speech.core.pools import MEDIA
 from specivo_speech.store.repos._rows import all_rows, changed
@@ -96,12 +96,18 @@ def installed_models(conn: Connection, max_age_secs: float) -> list[tuple[str, l
 @cross_tenant
 def last_installed(conn: Connection, pool: str) -> list[str] | None:
     """What the last worker of the inference pool ``pool`` had installed, whatever became of
-    it; None when the pool never had one (or its rows are gone). Added in 0.4.0."""
+    it; None when the pool never had one (or its rows are gone). A worker of this inference
+    pool alone counts before one that serves others too (it may only have helped out with other
+    models). Added in 0.4.0."""
     listed = (literal(",") + workers.c.pool + literal(",")).contains(f",{pool},", autoescape=True)
     stmt = (
         select(workers.c.installed)
         .where(workers.c.kind == "inference", listed)
-        .order_by(workers.c.heartbeat_at.desc(), workers.c.id.desc())
+        .order_by(
+            case((workers.c.pool.in_((pool, f"{pool},{MEDIA}", f"{MEDIA},{pool}")), 0), else_=1),
+            workers.c.heartbeat_at.desc(),
+            workers.c.id.desc(),
+        )
         .limit(1)
     )
     row = conn.execute(stmt).one_or_none()
@@ -127,27 +133,28 @@ def media_encoders(conn: Connection, max_age_secs: float) -> list[list[str] | No
 @cross_tenant
 def prune(conn: Connection, older_than_secs: float) -> int:
     """Delete the rows of workers that stopped, or were last seen, ``older_than_secs``
-    ago (a killed worker never marks itself stopped), except the newest of each inference
-    pool: it holds the models of a pool that is started on demand (``last_installed``).
+    ago (a killed worker never marks itself stopped), except the one of each inference pool
+    that ``last_installed`` reads: it holds the models of a pool without a live worker.
     Returns how many."""
     # A running worker refreshes heartbeat_at every heartbeat (idle or busy), so the
     # age of the last sign of life covers both stopped and dead workers.
     stmt = delete(workers).where(
-        workers.c.heartbeat_at < utc_after(-older_than_secs), workers.c.id.not_in(_newest_of_each_pool(conn))
+        workers.c.heartbeat_at < utc_after(-older_than_secs), workers.c.id.not_in(_last_of_each_pool(conn))
     )
     return conn.execute(stmt).rowcount
 
 
-def _newest_of_each_pool(conn: Connection) -> list[uuid.UUID]:
-    """The ids of the last worker of every inference pool (a row may stand for several)."""
+def _last_of_each_pool(conn: Connection) -> list[uuid.UUID]:
+    """The ids of the rows ``last_installed`` reads, over every inference pool."""
     stmt = (
         select(workers.c.id, workers.c.pool)
         .where(workers.c.kind == "inference")
         .order_by(workers.c.heartbeat_at.desc(), workers.c.id.desc())
     )
-    newest: dict[str, uuid.UUID] = {}
-    for row in conn.execute(stmt):
-        for name in pool_names(row.pool):
-            if name != MEDIA:
-                newest.setdefault(name, row.id)
-    return list(dict.fromkeys(newest.values()))
+    alone: dict[str, uuid.UUID] = {}
+    shared: dict[str, uuid.UUID] = {}
+    for row in conn.execute(stmt):  # the newest first
+        names = [name for name in pool_names(row.pool) if name != MEDIA]
+        for name in names:
+            (alone if len(names) == 1 else shared).setdefault(name, row.id)
+    return list({**shared, **alone}.values())

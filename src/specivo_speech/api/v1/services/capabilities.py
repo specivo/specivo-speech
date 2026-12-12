@@ -7,8 +7,8 @@ heartbeat. ``snapshot`` joins the two for each inference pool of ``INFERENCE_POO
 its live workers (seen within ``LIVE_WORKER_SECS``). Any worker of a pool may claim its
 jobs, so a model is available there only when **every** one of them can load it (the
 intersection; a worker that lacks a model others have is logged). A pool without a live
-worker is left out, except one marked ``on_demand`` (added in 0.4.0): it has the models its
-last worker had, and its jobs wait. The planner routes to exactly these models, pool by
+worker is away and not shown, except one marked ``on_demand`` (added in 0.4.0): it has the
+models its last worker had, and its jobs wait. The planner routes to exactly these models, pool by
 pool, and ``GET /v1/capabilities`` and ``GET /v1/models`` show them, so the answer matches
 what runs. Remote models (added in 0.4.0) are narrowed per key by the processing policy
 (``services.remote``) before they are planned or shown.
@@ -42,7 +42,7 @@ from specivo_speech.api.v1.schemas.service import (
     PresetInfo,
 )
 from specivo_speech.core import conversions
-from specivo_speech.core.pools import MEDIA, ON_DEMAND, InferencePool
+from specivo_speech.core.pools import MEDIA, ON_DEMAND
 from specivo_speech.core.settings import Settings
 from specivo_speech.pipeline.planner import Available
 from specivo_speech.pipeline.pool_choice import PoolModels, joined
@@ -64,6 +64,9 @@ class Snapshot:
     live: dict[str, int] = field(default_factory=dict)  # pool -> live workers (any pool but media)
     # The pools a job can be planned for now, in order of preference.
     pools: tuple[PoolModels, ...] = ()
+    # The configured pools without a live worker that are not started on demand, with the models
+    # of their last worker: never planned for, never shown (``pool_choice.PoolAway``).
+    away: tuple[PoolModels, ...] = ()
     catalogue: cat.Catalogue = field(default_factory=cat.Catalogue)
     # Each conversion preset's availability on the live media workers (added in 0.3.0).
     presets: dict[conversions.Preset, conversions.Availability] = field(
@@ -108,26 +111,20 @@ def snapshot(conn: Connection, settings: Settings) -> Snapshot:
         for name in _pools_of(pools):
             installed[name].append(ids)
     found: list[PoolModels] = []
+    away: list[PoolModels] = []
     for pool in settings.planned_pools():
-        ids = _pool_models(conn, pool, installed.get(pool.name, []))
-        if ids is not None:
-            entries = Available.of(e for e in catalogue if e.id in ids)
-            found.append(PoolModels(pool.name, entries, workers=len(installed.get(pool.name, []))))
+        live = installed.get(pool.name, [])
+        ids = _common(pool.name, live) if live else workers.last_installed(conn, pool.name)
+        if ids is not None:  # else it never had a worker: nothing is known of it
+            models_of = PoolModels(pool.name, Available.of(e for e in catalogue if e.id in ids), workers=len(live))
+            (found if live or pool.on_demand else away).append(models_of)
     return Snapshot(
         live={name: len(lists) for name, lists in installed.items()},
         pools=tuple(found),
+        away=tuple(away),
         catalogue=catalogue,
         presets=preset_availability(conn),
     )
-
-
-def _pool_models(conn: Connection, pool: InferencePool, live: list[list[str]]) -> set[str] | None:
-    """The ids a job of the pool can use (``live``: what each live worker has); None: no job
-    can be planned for it now."""
-    if live:
-        return _common(pool.name, live)
-    last = workers.last_installed(conn, pool.name) if pool.on_demand else None
-    return set(last) if last is not None else None
 
 
 def preset_availability(conn: Connection) -> dict[conversions.Preset, conversions.Availability]:

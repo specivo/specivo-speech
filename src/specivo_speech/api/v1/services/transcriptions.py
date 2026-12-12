@@ -13,7 +13,8 @@ refused is refused now with 422: a language no installed model covers
 (``unsupported_language``), a pinned model that is unknown or not installed
 (``model_unavailable``), word timings or diarization ``required`` with no model for
 them (``alignment_unavailable``, ``diarization_unavailable``). While no job can be planned
-for any pool (no inference worker runs), the answer is 503 ``not_ready``.
+for any pool (no inference worker runs), or only a pool whose workers are away could run the
+request, the answer is 503 ``not_ready``.
 
 A request that a limit refuses is told so before it is told that it cannot run. So the plan
 is made inside the admission, when that first needs the job's pool (``_Planning``).
@@ -143,7 +144,12 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
         code_switching=str(options.code_switching),
     )
     try:
-        decided = pool_choice.choose(wanted, snap.pools, settings.routing_rules, known=snap.catalogue.__contains__)
+        decided = pool_choice.choose(
+            wanted, snap.pools, settings.routing_rules, snap.catalogue.__contains__, away=snap.away
+        )
+    except pool_choice.PoolAway:
+        message = "The workers that have the models this request needs are not running; retry later."
+        raise retry_later(503, ErrorCode.NOT_READY, message) from None
     except planner.PlanRefused as exc:
         raise _refused(exc) from None
     retention = options.retention.source if options.retention else SourceRetention.KEEP
@@ -208,8 +214,13 @@ class _Planning:
             return exc
 
     def inference_pool(self) -> tuple[str, ...]:
+        """The job's inference pool; with one pool known without a plan, with several unknown
+        for a request that cannot run."""
+        only = _only_pool(self._settings)
+        if only:
+            return only
         outcome = self._outcome
-        return (outcome.pool,) if isinstance(outcome, Plan) else _only_pool(self._settings)
+        return (outcome.pool,) if isinstance(outcome, Plan) else ()
 
     def result(self) -> Plan:
         outcome = self._outcome
