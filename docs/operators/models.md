@@ -111,9 +111,11 @@ pinned files changed, needs the flag again.
 | Diarization | For speakers | `pyannote-community-1` |
 | Realtime | The models of `REALTIME_MODELS` (capability `recognize`) | `gigaam-v4-ctc` (the default), `whisper-base`, `whisper-small` |
 
-Install the same models on every inference worker. Any inference worker may take any job, so
-the API routes only to models that **every** live inference worker can load, and logs a warning
-naming the ones that are missing somewhere. Workers register what they can load on their
+Install the same models on every inference worker of a pool. Any of them may take any job of the pool,
+so the API routes only to models that **every** live worker of the pool can load, and logs a warning
+naming the ones that are missing somewhere. By default there is one pool, `inference`; workers with
+different models (a GPU machine next to a CPU server) get
+[a pool each](gpu-machine.md#a-pool-of-its-own). Workers register what they can load on their
 heartbeat; `GET /v1/capabilities` and `GET /v1/admin/status` show it.
 
 ## Choosing models: routing rules

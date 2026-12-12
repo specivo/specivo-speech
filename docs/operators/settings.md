@@ -104,7 +104,7 @@ marks those "checked".
 |---|---|---|---|---|---|
 | [Database](#database) | yes | yes | yes | yes | all but `models` |
 | [Connection pools](#connection-pools) | `API_DB_POOL_*` | `WORKER_DB_POOL_*` | `WORKER_DB_POOL_*` | `REALTIME_DB_POOL_*` (checks `API_DB_POOL_*`) | `WORKER_DB_POOL_*` |
-| [API](#api) | yes | `MODELS_OVERLAY_DIR` | | checked; uses `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
+| [API](#api) | yes | `MODELS_OVERLAY_DIR` | `INFERENCE_POOLS` | checked; uses `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
 | [Behind a reverse proxy](#behind-a-reverse-proxy) | yes | | | yes | |
 | [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_AUDIO_HOURS_*`, `TENANT_STORAGE_GB` | | yes | |
 | [Blob store](#blob-store) | yes | yes | yes | checked | |
@@ -184,6 +184,7 @@ fails with an error. Every process's size plus overflow counts against the serve
 | `API_DOCS_ENABLED` | `true` | Serve `GET /v1/openapi.json` (no key needed). `false` answers 404 there |
 | `MAX_FILE_RETRIES` | `2` | A job gets 1 + this many attempts |
 | `ROUTING_RULES` | empty | The deployment's routing rules. See [Models](models.md#choosing-models-routing-rules) |
+| `INFERENCE_POOLS` | `inference` | Added in 0.4.0. Read by the API and the housekeeper. The inference pools jobs are planned for, comma-separated, in order of preference; each is a pool of a daemon's `WORKER_POOLS`. `name:on_demand` marks a pool whose machine is started when work waits: without a live worker its jobs are planned on its last worker's models, and wait. Without the flag such a pool is passed over. Names as in `WORKER_POOLS`; `media`, `conversion`, `edit`, `transcription`, `realtime`, `housekeeper` and `local` are reserved. The API refuses to start with a wrong name, a name given twice or an unknown flag. See [A pool of its own](gpu-machine.md#a-pool-of-its-own) |
 | `MODELS_OVERLAY_DIR` | empty | The catalogue overlay, read by the API, the workers and `models`. See [Models](models.md#adding-or-changing-models-the-overlay) |
 
 The API's `--access-log` flag turns on a request log without query strings. The default is off.
@@ -222,7 +223,7 @@ those the same values on the API and the daemons.
 | `TENANT_AUDIO_HOURS_PER_MONTH` | `0` | The same per UTC calendar month. Quota `audio_hours_per_month` |
 | `TENANT_RECOGNIZE_SECONDS_PER_DAY` | `0` | Realtime worker. Audio of `POST /v1/recognize` per UTC day, calls in flight included. Quota `recognize_seconds_per_day` |
 | `TENANT_STORAGE_GB` | `0` | Stored files of one tenant in GB (10^9 bytes): uploads, conversion and edit outputs, and the expected outputs of open conversions and edits, not the internal recognition copies. Quota `storage_gb` |
-| `POOL_MAX_QUEUED_HOURS` | `0` | Queued audio of every tenant together in one pool. A job that would pass it gets 429 `queue_full` when its tenant already has its [fair share](quotas.md#the-pool-ceiling-and-fair-shares) queued. Soft across tenants |
+| `POOL_MAX_QUEUED_HOURS` | `0` | Queued audio of every tenant together in one pool (a transcription counts against `media` and the inference pool it is planned for). A job that would pass it gets 429 `queue_full` when its tenant already has its [fair share](quotas.md#the-pool-ceiling-and-fair-shares) queued. Soft across tenants |
 | `QUEUE_FULL_RETRY_AFTER_SECS` | `60` | `Retry-After` of a 429 `queue_full` for a tenant that finished fewer than two jobs in the last hour (1 to 3600); otherwise it follows [the tenant's own pace](quotas.md#retry-after-of-queue_full) |
 | `ADMISSION_AUDIO_KBPS` | `128` | Bit rate an input counts at for the audio limits until the media worker has probed it (8 to 10000). A conversion or an edit of a WAV, AIFF or FLAC file uses its header instead |
 | `AUTH_FAILURES_PER_MINUTE` | `30` | Failed lookups of `ssk_` keys per client address and key prefix, per minute and process, before 429 `rate_limited`. Counted before the database is asked. `0` turns the throttle off |
@@ -274,14 +275,14 @@ recovery.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `WORKER_POOLS` | `inference,media` | Pools this daemon claims from. `inference` loads models; `media` runs ffmpeg. Names: `a-z`, `0-9`, `_`, starting with a letter, at most 40 characters |
+| `WORKER_POOLS` | `inference,media` | Pools this daemon claims from. `media` runs ffmpeg; every other pool, such as `inference`, loads models and must be one of the API's `INFERENCE_POOLS`. The compose examples set it: `DAEMON_WORKER_POOLS` in `.env` for the inference daemon. Names: `a-z`, `0-9`, `_`, starting with a letter, at most 40 characters |
 | `JOB_LEASE_SECS` | `90` | How long a claim holds without a heartbeat |
 | `JOB_HEARTBEAT_SECS` | `30` | How often the lease is extended. At most half the lease |
 | `JOB_SWEEP_SECS` | `15` | How often each daemon returns jobs with expired leases to the queue |
 | `MAX_LEASE_LOSSES` | `3` | Lease losses before a job fails with `worker_crashed` |
 | `WORKER_SHUTDOWN_GRACE_SECS` | `30` | On SIGTERM, how long a running job may go on before it is handed back |
 | `WORKER_FINISH_GRACE_SECS` | `10` | Extra time for a job that is already storing its result |
-| `WORKER_ROWS_KEEP_DAYS` | `7` | Rows of workers not seen this long are deleted |
+| `WORKER_ROWS_KEEP_DAYS` | `7` | Rows of workers not seen this long are deleted, except the newest of each inference pool, which tells the API the models of a pool started on demand |
 | `QUEUE_LISTEN` | unset | Wake on PostgreSQL notifications (LISTEN, on a connection of its own). Unset: on, unless `DATABASE_POOLER=transaction`. `true` with `DATABASE_POOLER=transaction` stops the daemon at start: LISTEN needs a session |
 | `QUEUE_POLL_SECS` | `5` | Polling interval, used in any case as a fallback |
 | `CLAIM_AFFINITY_MAX_SKIP_SECS` | `120` | Added in 0.2.0. Affinity: within the best priority, an inference worker takes a job whose models it has loaded before an older one that needs others, but never once the pool's oldest claimable job has waited this long. `0` turns affinity off |

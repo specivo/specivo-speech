@@ -274,7 +274,7 @@ Pin the image versions you run; the tags in the file are examples.
 | Alert | Fires when |
 |---|---|
 | `SpeechQueueWaitHigh` | A pool's oldest claimable job has waited more than 15 minutes, for 10 minutes |
-| `SpeechNoLiveWorker` | A pool has queued jobs and no live worker, for 5 minutes |
+| `SpeechNoLiveWorker` | A pool has queued jobs and no live worker, for 5 minutes. For a pool started on demand ([`INFERENCE_POOLS`](gpu-machine.md#a-pool-of-its-own)) it also fires while the machine takes longer than that to start: exclude the pool or raise `for` |
 | `SpeechExpiredLeases` | A pool has expired leases for 10 minutes: no daemon runs the lease sweep |
 | `SpeechJobFailuresHigh` | More than 3 jobs of a pool failed in the last hour, for 15 minutes |
 | `SpeechServerErrors` | More than 5 % of the requests answer `5xx`, for 10 minutes |

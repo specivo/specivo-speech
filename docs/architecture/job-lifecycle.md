@@ -29,7 +29,7 @@ sequenceDiagram
     M->>B: copy the upload into the job's scratch directory
     M->>M: ffprobe and ffmpeg in the sandbox: 16 kHz mono FLAC
     M->>B: store the recognition copy (a derived file)
-    M->>DB: probe on the upload, derived file row, job to pool inference, NOTIFY speech_jobs_inference
+    M->>DB: probe on the upload, derived file row, job to the planned inference pool, NOTIFY speech_jobs_<pool>
     I->>DB: claim, lease starts
     I->>B: materialise the recognition audio
     loop each planned stage
@@ -62,7 +62,8 @@ stored first, then the row is committed. A client can also upload and submit in 
 
 **2. Submit and plan.** `POST /v1/transcriptions` checks the request as it will run. The
 tenant's default language is filled in, and the planner picks the model of every stage from
-the models that every live inference worker has installed. Whatever cannot run is refused here
+the models that every live worker of an inference pool has installed, and with several pools
+(`INFERENCE_POOLS`, added in 0.4.0) the pool that fits best. Whatever cannot run is refused here
 with 422 (`unsupported_language`, `model_unavailable`, `alignment_unavailable`,
 `diarization_unavailable`), or 503 `not_ready` when no inference worker is running. A job is
 never queued only to fail later for a reason known at submit. The plan is stored on the job and
@@ -85,7 +86,7 @@ flowchart TD
   S -->|"no"| E5["403 insufficient_scope"]
   S -->|"yes"| I{"Idempotency-Key seen before?"}
   I -->|"yes"| RP["replay the first answer<br/>(never refused)"]
-  I -->|"no"| P["check the request and plan (422)"]
+  I -->|"no"| P["check the request's fields (422)"]
   P --> X["lock the tenant's row, count its queue and usage"]
   X --> A{"the job alone larger<br/>than an audio limit?"}
   A -->|"yes"| E8["413 too_large"]
@@ -93,7 +94,9 @@ flowchart TD
   Q -->|"yes"| E6["429 queue_full"]
   Q -->|"no"| D{"daily or monthly audio over its quota?"}
   D -->|"yes"| E7["429 quota_exceeded"]
-  D -->|"no"| J["insert the job, NOTIFY"]
+  D -->|"no"| L2{"can a pool run it (the plan)?"}
+  L2 -->|"no"| E9["422, or 503 not_ready"]
+  L2 -->|"yes"| J["insert the job, NOTIFY"]
 ```
 
 - The failed-key throttle and the rate limits are token buckets in each API (and realtime)
@@ -106,6 +109,12 @@ flowchart TD
   every tenant's queued audio, refuses only a tenant that has its
   [fair share](../operators/quotas.md#the-pool-ceiling-and-fair-shares) queued already, and is
   soft across tenants. A tenant found suspended under the lock gets `401`.
+- The ceiling of an inference pool is checked for the pool the job is planned for, so the plan is made
+  then, and only then: a request that the tenant's own queue limits refuse is never planned. A
+  request that cannot run is still told so last. With several pools it has no pool whose ceiling
+  could be checked, so it gets its 422 where a single full pool would answer 429. An upload that
+  submits in one call is checked against the limits before its body is read; with several pools the
+  inference pool's ceiling only after it.
 - A job's audio is its input's probed duration. An input not yet probed counts as its size at
   `ADMISSION_AUDIO_KBPS` (128 kbit/s), at most `MEDIA_MAX_DURATION_SECS`; the estimate is stored
   as `jobs.audio_ms` and replaced by the media worker's probe. Daily and monthly audio is the
@@ -131,13 +140,13 @@ it to the recognition format (16 kHz mono FLAC) with ffmpeg running in the
 [media sandbox](../security/media-sandbox.md). It stores the result as a derived file (role
 `recognition`, `derived_from` the upload) and, in one transaction, writes the probe on the
 upload's row, adds the events `prepared` and `handed_over`, and moves the job to the
-`inference` pool with `status=queued`. Since 0.3.0 the probe also replaces the job's
+inference pool of its plan with `status=queued`. Since 0.3.0 the probe also replaces the job's
 estimated `audio_ms` with the real duration, and the worker checks the tenant's daily and
 monthly audio quotas again with it: a job that no longer fits fails with the permanent code
 `quota_exceeded` (it can be retried later). That update is conditional on the worker still holding
-the claim, and it wakes the inference pool.
+the claim, and it wakes that pool.
 
-A second job on the same upload finds the recognition copy and starts in the `inference` pool
+A second job on the same upload finds the recognition copy and starts in its inference pool
 directly. An inference worker that claims a job without a recognition copy hands it back to
 `media` without spending an attempt; a job that moves between pools more than four times fails
 with `handover_limit`.

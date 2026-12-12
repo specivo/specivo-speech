@@ -183,7 +183,7 @@ flowchart LR
   end
   S3[("S3-compatible<br/>blob store")]
   subgraph gpu["GPU machine, started on demand"]
-    G["daemon (cuda image)<br/>WORKER_POOLS=inference<br/>role speech_worker"]
+    G["daemon (cuda image)<br/>WORKER_POOLS=gpu<br/>role speech_worker"]
     GM[("models dir :ro")]
     U["host units: speech-gpu.service,<br/>speech-gpu-idle.service"]
   end
@@ -205,11 +205,13 @@ flowchart LR
   never the schema owner's.
 - **Blobs** must be S3-compatible storage (`BLOB_STORE=s3` is set by the file): two hosts cannot
   share a local directory.
-- **Models**: the same ones installed as on every other inference worker, since a job is routed
-  only to models every live inference worker has.
-- **One `inference` pool.** Pools are not split by hardware yet: while the GPU machine is up, a
-  CPU daemon of the always-on side may take a job before it. Stop that daemon while the GPU runs,
-  or accept it.
+- **A pool of its own** (added in 0.4.0): with `WORKER_POOLS=gpu` here, `WORKER_POOLS=cpu` on the
+  always-on daemon and `INFERENCE_POOLS=gpu:on_demand,cpu` on the API, the planner picks the pool of
+  each job ([Pools](model-routing.md#pools)). While the machine is off its jobs are planned on the
+  models it registered last. By default both daemons serve the one pool `inference`, and either
+  may take any job.
+- **Models**: a job is routed only to models every live worker of its pool has, so the GPU machine
+  needs the same ones as the other workers of its pool, not as those of other pools.
 
 ### Idle exit
 
@@ -268,8 +270,9 @@ and the blob store:
 
 - More API processes: stateless, behind a load balancer.
 - More daemons: each claims with `FOR UPDATE SKIP LOCKED`; add media daemons per core and one
-  inference daemon per GPU. Install the same models on every inference worker: a model only some
-  workers have is not routed to.
+  inference daemon per GPU. Install the same models on every inference worker of a pool: a model only
+  some of them have is not routed to. Workers on other hardware get a pool of their own
+  (`INFERENCE_POOLS`).
 - Daemons on more than one host need S3-compatible blob storage (`BLOB_STORE=s3`), since
   workers on several hosts cannot share a local directory safely.
 - Rolling restarts are safe: a daemon that receives SIGTERM hands its job back without spending
@@ -321,8 +324,7 @@ flowchart LR
 
 ## What is not built yet
 
-Not part of the current release: separate GPU
-and CPU pools on one deployment, a scaler that starts a GPU machine when work waits, a reference
+Not part of the current release: a scaler that starts a GPU machine when work waits, a reference
 multi-node setup, and published images. The GPU compose files and the systemd units were
 checked with `docker compose config` and by reading, not run on a GPU or systemd host.
 

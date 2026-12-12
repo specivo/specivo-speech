@@ -19,7 +19,8 @@ on [Security model](../security/index.md#what-the-operator-must-provide).
 | Blob store | A directory every process mounts (one host), or an S3-compatible bucket | |
 
 One daemon with the default `WORKER_POOLS=inference,media` runs both pools; the examples split
-them so that ffmpeg never runs next to the models. Every process is the same command, run from
+them so that ffmpeg never runs next to the models. Inference workers on different hardware can each
+have a pool of their own ([A GPU machine](gpu-machine.md#a-pool-of-its-own)). Every process is the same command, run from
 one of three images (`docker build --target api|cpu|cuda`); which image carries what, and how
 to install natively, is on [Installation](installation.md).
 
@@ -42,7 +43,7 @@ development password is accepted only with `ENVIRONMENT=development`.
 | Blob sweep | `BLOB_SWEEP_SECS`, `BLOB_ORPHAN_GRACE_SECS`, `BLOB_SWEEP_BATCH`, `BLOB_SWEEP_MAX_SECS` (housekeeper only) |
 | Queue | `WORKER_POOLS`, `JOB_LEASE_SECS`, `JOB_HEARTBEAT_SECS`, `MAX_FILE_RETRIES`, `QUEUE_LISTEN`, `QUEUE_POLL_SECS`, `CLAIM_AFFINITY_MAX_SKIP_SECS`, `CLAIM_AFFINITY_WINDOW`, `WORKER_SHUTDOWN_GRACE_SECS`, `PRIORITY_AGING_MINUTES`, `CLAIM_TENANT_TURNS` (added in 0.3.0), `IDLE_EXIT_AFTER_SECS` (added in 0.3.0) |
 | Media | `MEDIA_SANDBOX`, `MEDIA_MAX_INPUT_BYTES`, `MEDIA_MAX_DURATION_SECS`, `MEDIA_TOOL_MEMORY_MB`, `MEDIA_THREADS` |
-| Models and engines | `MODELS_DIR`, `MODELS_HOST_DIR` (compose), `MODELS_OVERLAY_DIR`, `MODELS_READ_ONLY`, `ROUTING_RULES`, `DEVICE`, `COMPUTE_TYPE`, `DIARIZE_DEVICE`, `WORKER_MEMORY_BUDGET_MB`, `WORKER_GPU_MEMORY_BUDGET_MB`, `WARM_MODELS`, `ALIGNERS_KEPT`, `MODEL_IDLE_UNLOAD_SECS` |
+| Models and engines | `MODELS_DIR`, `MODELS_HOST_DIR` (compose), `MODELS_OVERLAY_DIR`, `MODELS_READ_ONLY`, `ROUTING_RULES`, `INFERENCE_POOLS` (added in 0.4.0), `DEVICE`, `COMPUTE_TYPE`, `DIARIZE_DEVICE`, `WORKER_MEMORY_BUDGET_MB`, `WORKER_GPU_MEMORY_BUDGET_MB`, `WARM_MODELS`, `ALIGNERS_KEPT`, `MODEL_IDLE_UNLOAD_SECS` |
 | Transcripts | `TRANSCRIPT_RENDERS_PER_TENANT`, `TRANSCRIPT_RENDER_CACHE_MB`, `TRANSCRIPT_RENDER_MAX_MB` |
 | Languages | `LANGUAGE_UNCERTAIN_SHARE`, `LANGUAGE_MIXED_SHARE`, `LANGUAGE_MIN_RUN_MS`, `LANGUAGE_MIN_CONFIDENCE`, `LANGUAGE_ISLAND_MS`, `LANGUAGE_ISLAND_CONFIDENCE`, `MAX_LANGUAGES` (added in 0.2.0) |
 | Webhooks | `SPEECH_SECRET_KEY`, `SPEECH_PREVIOUS_SECRET_KEYS`, `EGRESS_ALLOW_CIDRS`, `EGRESS_TENANT_DEFAULT`, `WEBHOOK_SENDS_PER_MINUTE`, `WEBHOOK_FILE_EXPIRING_HOURS` (added in 0.3.0), `WEBHOOK_DELIVERY_ENABLED`, `WEBHOOK_TIMEOUT_SECS`, `WEBHOOK_RETRY_SCHEDULE`, `WEBHOOK_CONCURRENCY`, `WEBHOOK_MAX_ENDPOINTS_PER_TENANT`, `WEBHOOK_DISABLE_AFTER_DAYS`, `WEBHOOK_DELIVERIES_KEEP_DAYS` (added in 0.2.0) |
