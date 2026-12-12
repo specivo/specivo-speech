@@ -280,16 +280,17 @@ turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 Added in 0.2.0. Read by the API (it seals a new endpoint's signing secret, checks a URL at
 registration and limits each tenant) and the housekeeper (it delivers, so it reads all of them).
 Give both the same values. The daemons send no webhooks and seal nothing: they neither read nor
-check these settings (since 0.3.0); since 0.4.0 an inference daemon reads `SPEECH_SECRET_KEY` only
-when a job runs on a [remote engine](remote-engines.md), to open the vendor credential. The realtime worker uses none of them either, but
-it loads the API's settings and so still checks them. Give the secret key to the API and the
-housekeeper only. The "Read by" column names the processes. See [Webhooks](../integrators/webhooks.md)
+check these settings (since 0.3.0); since 0.4.0 an inference daemon reads `SPEECH_SECRET_KEY` and
+`SPEECH_PREVIOUS_SECRET_KEYS` only when a job runs on a [remote engine](remote-engines.md), to
+open the vendor credential. The realtime worker uses none of them either, but it loads the API's
+settings and so still checks them. Give the secret keys to the API and the housekeeper, and to
+the inference daemons only when remote engines are on. The "Read by" column names the processes. See [Webhooks](../integrators/webhooks.md)
 for what clients see and [Outbound requests](../security/egress.md) for the egress rules.
 
 | Setting | Default | Read by | Meaning |
 |---|---|---|---|
-| `SPEECH_SECRET_KEY` | empty | API, housekeeper; an inference daemon only for a job on a remote engine | The deployment's key that encrypts webhook signing secrets (and, since 0.4.0, fetch URLs and vendor credentials) in the database (AES-256-GCM with a key derived from it). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a housekeeper without it does not deliver (it logs a warning at start) |
-| `SPEECH_PREVIOUS_SECRET_KEYS` | empty | API, housekeeper | Earlier keys, comma-separated, still used to open secrets, so the key can be rotated: put the old key here, set the new one, then rotate each endpoint's secret |
+| `SPEECH_SECRET_KEY` | empty | API, housekeeper; an inference daemon only for a job on a remote engine | The deployment's key that encrypts webhook signing secrets (and, since 0.4.0, fetch URLs and vendor credentials) in the database (AES-256-GCM with a key derived from it; vendor credentials with a key derived for them alone). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a housekeeper without it does not deliver (it logs a warning at start) |
+| `SPEECH_PREVIOUS_SECRET_KEYS` | empty | API, housekeeper; an inference daemon only for a job on a remote engine | Earlier keys, comma-separated, still used to open secrets, so the key can be rotated: put the old key here, set the new one, then rotate each endpoint's secret |
 | `EGRESS_ALLOW_CIDRS` | empty | API, housekeeper, `tenants set` | Networks (comma-separated CIDRs) a webhook may reach although they are not public, for example `10.20.0.0/16` for a receiver on your own network. Cloud metadata addresses stay refused |
 | `EGRESS_TENANT_DEFAULT` | `inherit` | API, housekeeper | Added in 0.3.0. What a tenant without its own egress allowance (`tenants set --egress-allow`) may reach of `EGRESS_ALLOW_CIDRS`: `inherit` all of it (as before 0.3.0) or `none` (public addresses only). A tenant's own allowance only narrows the deployment's |
 | `WEBHOOK_ALLOW_HTTP_LOOPBACK` | `false` | API, housekeeper | Accept plain `http` URLs whose host resolves only to loopback addresses (that also need `EGRESS_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |

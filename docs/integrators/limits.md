@@ -198,6 +198,11 @@ A field is `null` when the rows are not grouped by it (`model_id` is also `null`
 jobs). `audio_ms` is the audio processed and `compute_ms` the processing time, both in
 milliseconds.
 
+Since 0.4.0 a job that ran on a remote engine also has `remote_call` records (one per call to
+the vendor). Their audio is the job's own audio again, so `audio_ms` leaves it out unless the
+sums are grouped by `kind`, where `remote_call` is a row of its own. Costs of remote calls are
+not summed here yet: a job shows them in `result.remote_usage`.
+
 ## What's next
 
 - [Errors](errors.md): every code and status.

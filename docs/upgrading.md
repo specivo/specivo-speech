@@ -59,15 +59,29 @@ that names both revisions and the command to run.
 
 - **Migration `0011_remote_engines`** (run by `specivo-speech migrate` or `MIGRATE_ON_START`):
   the tables `vendor_credentials` and `deployment_vendor_credentials`, `api_keys.remote_allowed`
-  (false for every existing key) and `usage_records.vendor_request_id`. Its downgrade drops them.
+  (false for every existing key), `usage_records.vendor_request_id` and
+  `usage_records.call_failed` (false). Its downgrade drops them.
 - **Database roles:** run `specivo-speech roles grant` (or let `migrate` grant): the inference
-  worker's role now reads the credential tables and inserts audit rows, the API's role writes
-  tenant credentials, the housekeeper deletes them in a purge.
+  worker's role now reads the credential tables, five columns of `api_keys` (`id`,
+  `tenant_id`, `remote_allowed`, `revoked_at`, `expires_at`: the key is checked again before
+  audio leaves) and inserts audit rows; the API's role writes tenant credentials and reads both
+  credential tables without their sealed secrets (column grants); the housekeeper deletes them
+  in a purge.
+- **`GET /v1/usage`:** `audio_ms` leaves out the audio of `remote_call` records unless the sums
+  are grouped by `kind`, so a remote job's audio counts once. Before any remote call exists
+  nothing changes.
 - **Nothing changes until you turn it on:** `REMOTE_ENGINES_ENABLED` is off, no key has
   `remote_allowed`, no tenant lists a vendor, and no remote model is built in, so every job runs
   locally as before. To use one, follow [Remote engines](operators/remote-engines.md#turning-it-on).
-- With remote engines on, the inference daemons make outbound HTTPS calls to the vendors:
-  allow that in your firewall for those daemons only.
+- With remote engines on, the inference daemons make outbound HTTPS calls to the vendors. The
+  compose examples keep the daemon on internal networks: add a network with a way out for it,
+  allowing only TCP 443 to your vendors (`deploy/cpu-server/compose.remote-engines.yml` is an
+  optional overlay for that, with firewall examples), and give it `SPEECH_SECRET_KEY` (and
+  `SPEECH_PREVIOUS_SECRET_KEYS`). Elsewhere, allow that in your firewall for those daemons only.
+- List each vendor's endpoints and regions in the remote model's catalogue entry
+  (`options.endpoints`) if tenants are to bring their own credentials
+  (`remote tenant NAME --own-credentials on`); a tenant's credential can only use a listed
+  endpoint, and its region is the listed one.
 
 ## Upgrading to 0.3.0
 

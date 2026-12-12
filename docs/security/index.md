@@ -56,6 +56,7 @@ limits as the API does.
 | Floods of uploads, slow uploads, huge transcripts | Size limits before the body is read, concurrency limits per process and tenant, a minimum upload rate, bounded transcript rendering | [Using the API](../integrators/index.md) |
 | One tenant crowds out the others | Since 0.3.0: requests per minute per key and tenant, admission limits at submit (queued jobs and audio, daily and monthly audio, storage, realtime seconds), priority ageing, a running limit per tenant and pool, tenant turns in the media pool, a fair waiting room in the realtime worker | [Quotas and limits](../operators/quotas.md), [The queue](../architecture/queue.md#claim), [Realtime recognition inside](../architecture/realtime.md) |
 | A webhook URL aimed at the deployment's own network (SSRF) | `https` only, every resolved address checked and connected to directly (no second lookup), private and metadata addresses refused, no redirects, bounded time and answer size | [Outbound requests](egress.md) |
+| Audio sent to a vendor nobody allowed, or to an endpoint a tenant chose | Remote engines off by default; four levels (deployment, tenant, key, request) each only narrowing, checked at submit and again while the job runs; endpoints and regions are the operator's catalogue data; a tenant's own credentials only when the operator allows them; secrets sealed with their own derived key and unreadable by the API's role | [Remote engines](../operators/remote-engines.md), [Outbound requests](egress.md#remote-engines) |
 | Forged or replayed webhook calls | Standard Webhooks signatures (HMAC-SHA256 over id, timestamp and body), per-endpoint secrets shown once and stored sealed with a key derived from `SPEECH_SECRET_KEY` (AES-256-GCM), so a database dump alone does not reveal them | [Webhooks](../integrators/webhooks.md#verify-the-signature), [Outbound requests](egress.md#signed-and-content-free) |
 | Recordings and transcripts kept longer than needed | Every upload, output, transcript and job record expires by default; caps per deployment; the housekeeper deletes on time; deleted files keep no name or metadata | [Retention and deletion](retention-and-deletion.md) |
 | A deletion that cannot be shown, or a tenant that leaves data behind | A receipt for every deletion, with ids and counts, never content; `tenants purge` stops the keys at once and removes every row and blob of the tenant | [Retention and deletion](retention-and-deletion.md) |
@@ -137,9 +138,12 @@ Not part of the current release: an audit log of data reads (the log records ope
 security actions, and reads of the log itself; deletions have their receipts, see
 [Retention and deletion](retention-and-deletion.md)), a tenant's own view of its audit rows,
 row-level security, rate limits shared across API replicas (each process keeps its own
-buckets), fetch by URL, and remote engines (so no audio leaves the deployment). The only
-outbound requests on a client's behalf are webhooks (added in 0.2.0), sent only by the
-housekeeper. Job events carry the job resource (ids, statuses, error codes, `client_ref` and
+buckets), a fallback or circuit breaker for remote engines, and a quota of remote audio.
+The outbound requests on a client's behalf are webhooks (added in 0.2.0) and fetches by URL
+(added in 0.4.0), both sent only by the housekeeper, and, only when the operator turns
+[remote engines](../operators/remote-engines.md) on (added in 0.4.0, off by default), the
+inference daemon's calls to the vendors the operator lists, with the prepared audio of the
+jobs whose tenant, key and request all allow it. See [Outbound requests](egress.md). Job events carry the job resource (ids, statuses, error codes, `client_ref` and
 `metadata`); the deletion and expiry events added in 0.3.0 carry ids, times and causes only.
 Never transcript text or audio.
 
