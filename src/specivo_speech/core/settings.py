@@ -54,6 +54,8 @@ Rules shared by every class:
 - Secrets (``DATABASE_PASSWORD``, ``HF_TOKEN``, the S3 keys, ``SPEECH_SECRET_KEY``) are ``SecretStr``: ``repr()`` and
   ``str()`` of a settings object never show them, and no field shows a connection
   string. Code that needs the value calls ``get_secret_value()``.
+- Every secret ``<NAME>`` can come from a file named by ``<NAME>_FILE`` instead
+  (``core.secret_files``: the file wins, and others may not read it).
 """
 
 from __future__ import annotations
@@ -71,6 +73,7 @@ from pydantic_settings import NoDecode
 from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
 from specivo_speech.core.retention import KINDS, Limits
 from specivo_speech.core.routing_rules import RoutingRule, parse_routing_rules
+from specivo_speech.core.secret_files import secret_value
 from specivo_speech.core.settings_base import COMMON_CONFIG, EnvFlag, SettingsBase
 from specivo_speech.core.settings_base import ConfigurationError as ConfigurationError  # re-exported
 from specivo_speech.core.settings_database import (
@@ -126,6 +129,9 @@ class BlobSettings(SettingsBase):
     # Empty: boto3's own credential chain (environment, shared files, instance role).
     s3_access_key_id: SecretStr | None = Field(default=None, alias="S3_ACCESS_KEY_ID")
     s3_secret_access_key: SecretStr | None = Field(default=None, alias="S3_SECRET_ACCESS_KEY")
+    # Files that hold them instead (``core.secret_files``), read when the settings are.
+    s3_access_key_id_file: Path | None = Field(default=None, alias="S3_ACCESS_KEY_ID_FILE")
+    s3_secret_access_key_file: Path | None = Field(default=None, alias="S3_SECRET_ACCESS_KEY_FILE")
     # Put every key under this prefix (sharing a bucket), e.g. "speech/".
     s3_key_prefix: str = Field(default="", alias="S3_KEY_PREFIX")
     # Uploads longer than one part go up as a multipart upload of parts this size.
@@ -139,6 +145,14 @@ class BlobSettings(SettingsBase):
         if v and (v.startswith("/") or not v.endswith("/") or "//" in v or ".." in v.split("/")):
             raise ValueError("S3_KEY_PREFIX: empty, or segments ending with '/', e.g. 'speech/'")
         return v
+
+    @model_validator(mode="after")
+    def _read_s3_keys(self) -> BlobSettings:
+        self.s3_access_key_id = secret_value("S3_ACCESS_KEY_ID", self.s3_access_key_id, self.s3_access_key_id_file)
+        self.s3_secret_access_key = secret_value(
+            "S3_SECRET_ACCESS_KEY", self.s3_secret_access_key, self.s3_secret_access_key_file
+        )
+        return self
 
     @model_validator(mode="after")
     def _s3_needs_a_bucket(self) -> BlobSettings:
@@ -493,6 +507,7 @@ class EngineSettings(CatalogueSettings):
     models_read_only: EnvFlag = Field(default=True, alias="MODELS_READ_ONLY")
     # Only `models install` uses it (gated models); never stored, never sent elsewhere.
     hf_token: SecretStr | None = Field(default=None, alias="HF_TOKEN")
+    hf_token_file: Path | None = Field(default=None, alias="HF_TOKEN_FILE")
     # The model hub `models install` downloads from (a mirror for an air-gapped site).
     hf_endpoint: str = Field(default="https://huggingface.co", alias="HF_ENDPOINT")
     whisper_threads: int = Field(default=8, alias="WHISPER_THREADS")
@@ -540,8 +555,10 @@ class EngineSettings(CatalogueSettings):
         return v.rstrip("/")
 
     def hf_token_value(self) -> str | None:
-        """The Hugging Face token itself, for the library call that needs it."""
-        return self.hf_token.get_secret_value() if self.hf_token is not None else None
+        """The Hugging Face token itself, for the library call that needs it (a file is read
+        only here: a worker never asks)."""
+        token = secret_value("HF_TOKEN", self.hf_token, self.hf_token_file)
+        return token.get_secret_value() if token is not None else None
 
 
 def load_engine_settings() -> EngineSettings:

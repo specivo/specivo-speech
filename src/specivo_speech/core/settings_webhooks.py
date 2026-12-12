@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from pathlib import Path
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BeforeValidator, Field, SecretStr, field_validator
+from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import NoDecode
 
+from specivo_speech.core.secret_files import secret_value
 from specivo_speech.core.settings_base import COMMON_CONFIG, EnvFlag, SettingsBase
 
 _COMMON = COMMON_CONFIG
@@ -43,13 +45,21 @@ class SecretKeySettings(SettingsBase):
     # Earlier keys (comma-separated) still opened, so the key can be rotated: set the new
     # key, list the old one here, and secrets sealed with it keep working.
     speech_previous_secret_keys: SecretStr | None = Field(default=None, alias="SPEECH_PREVIOUS_SECRET_KEYS")
+    # Files that hold them instead (``core.secret_files``), read when the settings are.
+    speech_secret_key_file: Path | None = Field(default=None, alias="SPEECH_SECRET_KEY_FILE")
+    speech_previous_secret_keys_file: Path | None = Field(default=None, alias="SPEECH_PREVIOUS_SECRET_KEYS_FILE")
 
-    @field_validator("speech_secret_key")
-    @classmethod
-    def _long_key(cls, v: SecretStr | None) -> SecretStr | None:
-        if v is not None and len(v.get_secret_value().strip()) < SECRET_KEY_MIN_CHARS:
+    @model_validator(mode="after")
+    def _read_secret_keys(self) -> Self:
+        self.speech_secret_key = key = secret_value(
+            "SPEECH_SECRET_KEY", self.speech_secret_key, self.speech_secret_key_file
+        )
+        self.speech_previous_secret_keys = secret_value(
+            "SPEECH_PREVIOUS_SECRET_KEYS", self.speech_previous_secret_keys, self.speech_previous_secret_keys_file
+        )
+        if key is not None and len(key.get_secret_value().strip()) < SECRET_KEY_MIN_CHARS:
             raise ValueError(f"SPEECH_SECRET_KEY must be at least {SECRET_KEY_MIN_CHARS} characters")
-        return v
+        return self
 
     def secret_keys(self) -> tuple[str | None, tuple[str, ...]]:
         """The current secret key (None when unset) and the earlier ones."""
