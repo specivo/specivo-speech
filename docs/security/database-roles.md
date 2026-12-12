@@ -15,7 +15,7 @@ operator's commands (`keys`, `tenants`, `retention`, `audit`, `roles`). The serv
 | `speech_worker` | a daemon with the inference pool (or both pools) | jobs (read, update), files, job events, transcripts (insert), deletion receipts, usage records, outbox events (insert), workers; read tenants and lock a tenant's row |
 | `speech_media` | a daemon with the media pool only | the same as `speech_worker` without transcripts |
 | `speech_realtime` | the realtime worker | read keys and record their use; tenants read only; usage records; its calls in flight (`recognize_calls`); append to the audit log |
-| `speech_housekeeper` | the housekeeper | expiry and purges (delete on the tenant tables but usage records), webhook delivery and the outbox (it inserts the `file.deleted` and `file.expiring` events it causes), the blob sweep, the sweeps' run leases (`service_leases`: take, renew, give back, never delete), the queue gauges, workers; append to the audit log; run `audit_log_expire` |
+| `speech_housekeeper` | the housekeeper | expiry and purges (delete on the tenant tables; it is the only role that may delete usage records, and does so only past their window), webhook delivery and the outbox (it inserts the `file.deleted` and `file.expiring` events it causes), the blob sweep, the sweeps' run leases (`service_leases`: take, renew, give back, never delete), the queue gauges, workers; append to the audit log; run `audit_log_expire` |
 
 The exact matrix, column by column, is `MATRIX` in `src/specivo_speech/store/roles.py`. None of
 the roles has DDL, `TRUNCATE`, `REFERENCES` or `TRIGGER` rights; each is created `LOGIN

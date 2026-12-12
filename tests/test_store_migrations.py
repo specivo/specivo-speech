@@ -25,7 +25,7 @@ from tests.conftest import database_settings, make_direct_engine, reset_schema
 pytestmark = pytest.mark.pgbouncer
 
 # The newest revision.
-HEAD = "0013_reservations_and_parking"
+HEAD = "0014_usage_sums_index"
 
 CATALOG = {
     "constraints": """

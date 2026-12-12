@@ -20,6 +20,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from specivo_speech.core.settings import HousekeeperSettings, RetentionSettings, Settings
+
 DEPLOY = Path(__file__).resolve().parent.parent / "deploy"
 OBSERVABILITY = DEPLOY / "observability"
 PROBE_PORT = "9400"
@@ -198,6 +200,35 @@ def test_the_env_example_lists_the_role_passwords() -> None:
     lines = (DEPLOY.parent / ".env.example").read_text().splitlines()
     for role in ("API", "REALTIME", "WORKER", "MEDIA", "HOUSEKEEPER"):
         assert f"#SPEECH_DB_PASSWORD_{role}=" in lines
+
+
+# --- the retention settings ---------------------------------------------------------------------
+
+# The services that read RETENTION_*, with the settings class each one reads them through
+# (migrate also runs the operator's commands: ``tenants set``, ``tenants usage``, ``retention``).
+RETENTION_READERS: dict[str, type[RetentionSettings]] = {
+    "api": Settings,
+    "housekeeper": HousekeeperSettings,
+    "migrate": RetentionSettings,
+}
+
+
+@pytest.mark.parametrize("reader", sorted(RETENTION_READERS))
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_every_retention_setting_reaches_the_services_that_read_it(profile: str, reader: str) -> None:
+    """A setting that a compose file does not pass is ignored in silence, and the housekeeper
+    then deletes by its default. cpu-server hands over the whole .env; the others list each
+    setting, with the default of the settings class (also for an empty value)."""
+    services = _load(PROFILES[profile][0])["services"]
+    service = services.get(reader) or services[f"speech-{reader}"]
+    environment = service.get("environment") or {}
+    for name in RetentionSettings.model_fields:
+        field = RETENTION_READERS[reader].model_fields[name]
+        assert field.alias, name
+        if service.get("env_file") == ".env":
+            assert field.alias not in environment, "it would win over .env"
+        else:
+            assert environment.get(field.alias) == f"${{{field.alias}:-{field.default}}}", field.alias
 
 
 # --- the database overlays: every combination, rendered by `docker compose config` -------------

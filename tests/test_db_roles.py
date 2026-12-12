@@ -116,6 +116,7 @@ FORBIDDEN = {
         "INSERT INTO audit_log (actor_kind, action) VALUES ('system', 'key.created')",
         "UPDATE tenants SET status = 'active'",
         "DELETE FROM files",
+        "DELETE FROM usage_records",
         "INSERT INTO jobs (id) VALUES (gen_random_uuid())",
         "SELECT audit_log_expire(10)",
         "CREATE TABLE probe (x int)",
@@ -129,6 +130,7 @@ FORBIDDEN = {
         "SELECT * FROM audit_log",
         "UPDATE tenants SET quotas = '{}'",
         "DELETE FROM jobs",
+        "DELETE FROM usage_records",
         "TRUNCATE jobs",
     ],
     "api": [
@@ -145,6 +147,7 @@ FORBIDDEN = {
         "SELECT * FROM audit_settings",
         "SELECT audit_log_expire(10)",
         "DELETE FROM files",
+        "DELETE FROM usage_records",
         "TRUNCATE tenants",
     ],
     "realtime": [
@@ -153,6 +156,7 @@ FORBIDDEN = {
         "SELECT * FROM transcripts",
         "SELECT * FROM audit_log",
         "UPDATE api_keys SET scopes = '{}'",
+        "DELETE FROM usage_records",
     ],
     "housekeeper": [
         "UPDATE audit_log SET action = 'key.created'",
@@ -160,7 +164,8 @@ FORBIDDEN = {
         "UPDATE audit_settings SET retention_days = 30",
         "INSERT INTO api_keys (id) VALUES (gen_random_uuid())",
         "UPDATE api_keys SET scopes = '{}'",
-        "DELETE FROM usage_records",
+        "UPDATE usage_records SET audio_ms = 0",
+        "INSERT INTO usage_records (kind) VALUES ('recognize')",
         "CREATE TABLE probe (x int)",
     ],
 }

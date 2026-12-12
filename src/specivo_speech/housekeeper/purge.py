@@ -21,8 +21,8 @@ anything is left, deletes the blobs and the rows once more, with another ``purge
 receipt, until one such check has run ``LEFTOVER_SECS`` or more after the purge (then
 ``tenants.purge_settled``): a housekeeper that was down meanwhile still makes that check.
 
-Kept: the tenant's ``usage_records`` (counts and durations, no content) and the purge
-receipt (until ``RETENTION_RECEIPT_DAYS``).
+Kept: the tenant's ``usage_records`` (counts and durations, no content; until the sweep's
+``RETENTION_USAGE_MONTHS`` window) and the purge receipt (until ``RETENTION_RECEIPT_DAYS``).
 
 Versioned S3 buckets keep a noncurrent version of every deleted object: use an
 unversioned bucket, or a lifecycle rule that expires noncurrent versions (and aborts

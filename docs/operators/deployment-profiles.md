@@ -61,10 +61,12 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
     - `gpu-vm` reads `.env` only to fill the `${...}` values in the compose file
       (`COMPOSE_FILE`, `DATABASE_URL`, `DATABASE_PASSWORD`, `SPEECH_DB_PASSWORD_<ROLE>`,
       `HF_TOKEN`, `ROUTING_RULES`, `MAX_UPLOAD_BYTES`, `MODELS_HOST_DIR`,
-      `DEVICE`, `COMPUTE_TYPE`). Any other setting, such as `S3_*` or `MAX_FILE_RETRIES`, goes
+      `DEVICE`, `COMPUTE_TYPE`, every `RETENTION_*`). Any other setting, such as `S3_*` or `MAX_FILE_RETRIES`, goes
       into the `environment:` of each service that needs it.
     - `local` needs no `.env`: `make dev-up` runs it with the bundled PostgreSQL,
       `ENVIRONMENT=development` and the development passwords.
+      The `${...}` values of the compose file, every `RETENTION_*` among them, can be set in the
+      environment or in a `.env` next to it.
 
     A setting with a value the process cannot accept stops it at start with
     `specivo-speech: invalid settings`, one line per variable, and exit code 2: check

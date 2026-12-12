@@ -85,6 +85,7 @@ with `GET /v1/deletion-receipts/{id}` (its own tenant only). Receipts expire too
    already in flight stored afterwards, until one check has run 24 hours after the purge.
 
 The tenant's `usage_records` are kept: they hold counts and durations for billing, no content.
+They are deleted after `RETENTION_USAGE_MONTHS` (13 whole months), like every tenant's.
 A purge cannot be undone.
 
 ## What deletion cannot reach

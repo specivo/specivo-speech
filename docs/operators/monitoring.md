@@ -132,7 +132,7 @@ not add up copies from several processes. With two housekeepers, aggregate with 
 | Metric | Type | Labels |
 |---|---|---|
 | `speech_webhook_deliveries_total` | counter | `result` (`delivered`, `retry`, `failed`) |
-| `speech_retention_deleted_total` | counter | `kind` (`files`, `transcripts`, `jobs`, `tombstones`, `receipts`, `idempotency_keys`, `webhook_deliveries`, `tenants_purged`, `blobs_removed`) |
+| `speech_retention_deleted_total` | counter | `kind` (`files`, `transcripts`, `jobs`, `tombstones`, `receipts`, `idempotency_keys`, `webhook_deliveries`, `usage_records`, `tenants_purged`, `blobs_removed`) |
 | `speech_build_info` | gauge | `version`, `process` |
 
 `speech_jobs_submitted_total` is counted inside the create transaction, so a create that is

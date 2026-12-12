@@ -341,7 +341,7 @@ remote`. Give the API and the inference daemons the same values.
 ## Retention
 
 Added in 0.2.0. Read by the API (the periods of new files and jobs, the caps of requests), the
-housekeeper (receipts, tombstones) and `specivo-speech tenants set` (the caps).
+housekeeper (receipts, tombstones, usage records) and `specivo-speech tenants set` (the caps).
 [Retention and deletion](retention.md) explains them. `0` means kept until deleted. A default of
 `0` needs a cap of `0`, and a cap of `0` means no cap. A default above its cap stops the process
 at start.
@@ -357,6 +357,7 @@ at start.
 | `RETENTION_JOB_DAYS` | `90` | A job's record, from when the job ended |
 | `RETENTION_JOB_MAX_DAYS` | `365` | The longest a tenant may ask for. File tombstones are kept this long too (at least 7 days) |
 | `RETENTION_RECEIPT_DAYS` | `365` | Deletion receipts, from when they were written |
+| `RETENTION_USAGE_MONTHS` | `13` | Usage records: the current UTC month and this many whole months before it (1 to 1200; `0`: kept for ever). Added in 0.4.0 ([Usage records](retention.md#usage-records)) |
 
 ## Housekeeper
 
