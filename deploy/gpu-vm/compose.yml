@@ -71,8 +71,22 @@ x-db-env: &db-env
   METRICS_PORT: "9400"
   METRICS_HOST: 0.0.0.0
 
+# Retention (docs/operators/retention.md): the API, the housekeeper and the operator's commands
+# must read the same values. Every RETENTION_* setting with its default; unset or empty: the default.
+x-retention-env: &retention-env
+  RETENTION_SOURCE_HOURS: ${RETENTION_SOURCE_HOURS:-24}
+  RETENTION_SOURCE_MAX_HOURS: ${RETENTION_SOURCE_MAX_HOURS:-720}
+  RETENTION_OUTPUT_DAYS: ${RETENTION_OUTPUT_DAYS:-7}
+  RETENTION_OUTPUT_MAX_DAYS: ${RETENTION_OUTPUT_MAX_DAYS:-90}
+  RETENTION_TRANSCRIPT_DAYS: ${RETENTION_TRANSCRIPT_DAYS:-30}
+  RETENTION_TRANSCRIPT_MAX_DAYS: ${RETENTION_TRANSCRIPT_MAX_DAYS:-365}
+  RETENTION_JOB_DAYS: ${RETENTION_JOB_DAYS:-90}
+  RETENTION_JOB_MAX_DAYS: ${RETENTION_JOB_MAX_DAYS:-365}
+  RETENTION_RECEIPT_DAYS: ${RETENTION_RECEIPT_DAYS:-365}
+  RETENTION_USAGE_MONTHS: ${RETENTION_USAGE_MONTHS:-13}
+
 x-owner-env: &owner-env
-  <<: *db-env
+  <<: [*db-env, *retention-env]
   # Straight to the database, also behind PgBouncer (empty: DATABASE_URL).
   MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
   DATABASE_USER: ${DATABASE_USER:-speech}
@@ -103,7 +117,7 @@ services:
       context: ../..
       target: api
     environment:
-      <<: *db-env
+      <<: [*db-env, *retention-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
@@ -199,7 +213,7 @@ services:
     command: ["specivo-speech", "housekeeper"]
     stop_grace_period: 30s
     environment:
-      <<: *db-env
+      <<: [*db-env, *retention-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:?set SPEECH_DB_PASSWORD_HOUSEKEEPER}
     read_only: true
