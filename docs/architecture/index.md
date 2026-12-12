@@ -95,8 +95,9 @@ row in PostgreSQL:
 | `recognize_calls` | The audio of recognize calls in flight, for tenants with a daily recognize quota; a call's usage record replaces its row |
 | `workers` | Live workers, their pools, state and models; since 0.3.0 the encoders a media worker's ffmpeg has, which decide whether a conversion preset is available |
 | `idempotency_keys` | Responses of creates, replayed for 24 hours |
-| `outbox_events` | `job.succeeded`, `job.failed` and `job.cancelled`, written in the transaction that ends the job; the housekeeper's webhook dispatcher fans each one out (added in 0.2.0). Since 0.3.0 also `job.deleted`, `file.deleted` and `file.expiring`, and the endpoint a job named |
+| `outbox_events` | `job.succeeded`, `job.failed` and `job.cancelled`, written in the transaction that ends the job; the housekeeper's webhook dispatcher fans each one out (added in 0.2.0). Since 0.3.0 also `job.deleted`, `file.deleted` and `file.expiring`, and the endpoint a job named; since 0.4.0 `transcript.deleted` |
 | `webhook_endpoints`, `webhook_deliveries` | Added in 0.2.0. Each tenant's receivers (URL, events, sealed secret, health) and one row per event and endpoint: status, attempts, next attempt, lease, last answer. See [The queue](queue.md#webhook-delivery) |
+| `webhook_send_buckets` | Added in 0.4.0. The bucket of `WEBHOOK_SENDS_PER_MINUTE`: one row per tenant that called `test` or `redeliver`, with the time its bucket is full again |
 | `tenants`, `api_keys` | Who may call, with which scopes; a tenant's own retention periods, quotas (added in 0.3.0) and webhook egress allowance (added in 0.3.0), and its status (`deleting` while the housekeeper purges it). A key may carry its own requests-per-minute limit |
 | `audit_log`, `audit_settings` | Added in 0.3.0. One row per operator or security action, appended by the processes; expired, and cleared of a purged tenant's client addresses, only through functions the housekeeper's role runs. See [The audit log](../security/audit-log.md) |
 
@@ -169,7 +170,7 @@ transcript text, file names, client references, metadata or audio. See
 | `registry/` | The model catalogue, what is installed, `models install` and `verify` |
 | `transcript/` | Transcript format version 1, its storage and the VTT, SRT and text exports |
 | `housekeeper/` | Added in 0.2.0. The housekeeper process: retention sweep, tenant purges, the blob sweep and webhook delivery loops, and the retention backfill |
-| `webhooks/` | Added in 0.2.0. Event payloads, signing, the egress checks and the delivery dispatcher |
+| `webhooks/` | Added in 0.2.0. Signing, the egress checks and the delivery dispatcher |
 | `workers/` | The batch daemon and the job steps: prepare, conversion and edit jobs in the media pool, transcription in the inference pool |
 | `realtime/` | The realtime recognize worker, its fair gate and its status route |
 | `cli/` | The `specivo-speech` command |

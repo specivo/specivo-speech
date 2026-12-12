@@ -41,6 +41,10 @@ is deleted.
     "$SPEECH_URL/v1/files"
   ```
 
+- **`notify_before_expiry`** (`POST /v1/files`, added in 0.4.0): `false` for no
+  [`file.expiring` webhook](webhooks.md#retention-events) about this file. It changes nothing about
+  when the file is deleted.
+
 - **`retention.transcript_days`** (`POST /v1/transcriptions`): keep this job's transcript this
   many days, from 1 up to the deployment's cap.
 
@@ -104,8 +108,12 @@ shows:
 
 You get the id of a receipt from the `Deletion-Receipt` header of your delete. Since 0.3.0 the
 `job.deleted` and `file.deleted` [webhook events](webhooks.md#retention-events) carry the
-receipt's id and cause, for deletions by you and by expiry alike, and `file.expiring` comes
-before retention deletes a file. Transcript deletions and tenant purges are not announced.
+receipt's id and cause, for deletions by you and by expiry alike, and so does
+`transcript.deleted` since 0.4.0. `file.expiring` comes before retention deletes a file. Tenant
+purges are not announced.
+
+`DELETE /v1/jobs/{id}` writes a receipt of its own for the job's transcript (cause `job_delete`,
+added in 0.4.0), next to the one its header names; `transcript.deleted` carries its id.
 
 ## What's next
 

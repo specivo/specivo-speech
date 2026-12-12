@@ -2,9 +2,9 @@
 
 Added in 0.2.0. Instead of polling a job until it ends, register an endpoint and the service
 POSTs an event to it when the job succeeds, fails or is cancelled. Since 0.3.0 it also tells you
-when retention is about to delete a file, and when a file or a job record was deleted. Each
-request is signed, so your receiver can check that it came from this deployment and was not
-replayed.
+when retention is about to delete a file, and when a file or a job record was deleted, and since
+0.4.0 when a transcript was. Each request is signed, so your receiver can check that it came from
+this deployment and was not replayed.
 
 Webhooks tell you **that** something happened; they carry no content. Fetch the transcript with
 your own key, as after polling.
@@ -71,7 +71,7 @@ use.
 | `POST /v1/webhook-endpoints/{id}/rotate-secret` | A new secret, shown once; the old one keeps signing for 24 hours, unless the body is `{"revoke_previous": true}` (added in 0.3.0) |
 | `POST /v1/webhook-endpoints/{id}/revoke-previous-secret` | Added in 0.3.0. The replaced secret stops signing now; `200` with the endpoint |
 | `POST /v1/webhook-endpoints/{id}/test` | Queue a `ping` event; `202` with its delivery. [Limited](#limits-on-test-and-redeliver) per tenant |
-| `GET /v1/webhook-deliveries` | The delivery log, newest first; filters `job_id`, `file_id` (added in 0.3.0), `endpoint_id`, `status`. `job_id` and `file_id` together answer `400 bad_request` |
+| `GET /v1/webhook-deliveries` | The delivery log, newest first; filters `job_id`, `file_id` (added in 0.3.0), `transcript_id` (added in 0.4.0), `endpoint_id`, `status`. More than one of the first three answers `400 bad_request` |
 | `GET /v1/webhook-deliveries/{id}` | One delivery |
 | `POST /v1/webhook-deliveries/{id}/redeliver` | Send a finished delivery again; `202` with the new delivery. [Limited](#limits-on-test-and-redeliver) per tenant |
 
@@ -87,11 +87,12 @@ An id of another tenant answers `404`, the same as an unknown one.
 | `job.deleted` | Added in 0.3.0. A job record was deleted, by `DELETE /v1/jobs/{id}` or by retention |
 | `file.expiring` | Added in 0.3.0. Retention will delete a file soon (24 hours before, by default) |
 | `file.deleted` | Added in 0.3.0. A file's content was deleted |
+| `transcript.deleted` | Added in 0.4.0. A transcript's content was deleted |
 | `ping` | `POST /v1/webhook-endpoints/{id}/test`; sent whatever the endpoint's `events` |
 
 An endpoint receives the events listed in its `events` that happen after it was registered
-(never older ones), while it is enabled. More event types will be added inside
-`/v1`; a receiver should answer `2xx` to a type it does not know and ignore it.
+(never older ones), while it is enabled. There is no "all events": a type you did not list, a new
+one too, is not sent. More event types will be added inside `/v1`; a receiver should answer `2xx` to a type it does not know and ignore it.
 
 ## Which endpoint gets an event
 
@@ -115,12 +116,16 @@ endpoint" until you set one.
 
 The id must be one of the tenant's own endpoints (a disabled one may be named); another answers
 `422 invalid_params` on `webhook_endpoint_id`. It is checked before the tenant's quotas, and in a
-multipart transcription before the upload is stored. Naming an endpoint needs only the job's own
-scope, not `webhooks`.
+multipart transcription before the upload is stored.
+
+Naming an endpoint needs only the job's own scope, not `webhooks`: a key that may submit jobs can
+send their events to any endpoint of its own tenant whose id it knows, and to no other. It cannot
+list, read or change endpoints, and another tenant's id is refused like an unknown one.
 
 `file.deleted` caused by a job (its source retention, an edit's `delete_source`, or
-`DELETE /v1/jobs/{id}` of its outputs) follows that job's routing. Other file events have no job
-and follow the default, then every subscribed endpoint.
+`DELETE /v1/jobs/{id}` of its outputs) follows that job's routing, and `transcript.deleted` always
+follows the routing of the transcript's job. Other file events have no job and follow the default,
+then every subscribed endpoint.
 
 ```mermaid
 flowchart TD
@@ -144,6 +149,7 @@ Added in 0.3.0. These events carry ids, times, a cause and a receipt id, never a
 |---|---|
 | `job.deleted` | `{"job": {"id", "cause", "deleted_at", "receipt_id"}}`. `cause` is `api` (`DELETE /v1/jobs/{id}`) or `expiry` |
 | `file.deleted` | `{"file": {"id", "cause", "deleted_at", "receipt_id"}}`. `cause` is the [deletion receipt's](retention.md#receipts): `api`, `delete_source`, `retention` (a job's source retention), `job_delete` or `expiry` |
+| `transcript.deleted` | Added in 0.4.0. `{"transcript": {"id", "cause", "deleted_at", "receipt_id", "job_id"}}`. `cause` is `api` (`DELETE /v1/transcripts/{id}`), `job_delete` (`DELETE /v1/jobs/{id}` of its job) or `expiry` |
 | `file.expiring` | `{"file": {"id", "expires_at"}}` |
 
 ```json
@@ -168,10 +174,18 @@ Added in 0.3.0. These events carry ids, times, a cause and a receipt id, never a
   endpoint that subscribes to it. Subscribing is the opt-in. A file with no expiry is never
   announced. When a file's expiry moves later (it was used again), a new notice comes for the new
   time, so a notice can come for a file that retention then keeps longer.
+- A file can go without the notice (added in 0.4.0): send `notify_before_expiry` `false` with
+  `POST /v1/files`, as a form field of an upload or in the JSON of a fetch by URL. The file shows it,
+  and its other events are sent as usual. Files that jobs make, and the upload inside a multipart
+  `POST /v1/transcriptions`, always have the notice.
 - A job whose source retention deletes its input (`retention.source: delete_on_success`) sends
   `file.deleted` with cause `retention` after its `job.succeeded`.
-- The internal recognition copy of an upload is never announced. Transcript deletions and tenant
-  purges send no event.
+- `DELETE /v1/jobs/{id}` sends what went with the job first: `file.deleted` for each output file
+  or `transcript.deleted` for the transcript (cause `job_delete`), then `job.deleted`. A transcript
+  is announced once: one deleted earlier is not announced again with its job. Deleting a file
+  leaves the transcripts made from it, so it sends no `transcript.deleted`.
+- The internal recognition copy of an upload is never announced, and a tenant purge sends no
+  event.
 
 ## The request
 
@@ -264,6 +278,10 @@ Rust and others) verify the same headers: `Webhook(secret).verify(raw_body, head
   Answer quickly and do the work afterwards.
 - **Fairness:** at most 4 requests are in flight to one endpoint at a time (the deployment's
   `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT`); a slow receiver delays its own events, not others'.
+- **While your tenant is suspended** nothing is sent. Pending deliveries and new events wait,
+  no attempt is counted, and the time does not count towards turning an endpoint off. Once the
+  tenant is active again they are sent, however long they waited (an attempt already under way at
+  the suspension is finished).
 - **Redirects are not followed**: a `3xx` is a failed attempt. Register the final URL.
 - **Retries** after a failed attempt (any other status, a timeout, a refused connection, a TLS
   error): after 10 s, 1 min, 5 min, 30 min, 2 h, 6 h and 12 h, then the delivery is `failed`.
@@ -295,6 +313,7 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" "$SPEECH_URL/v1/webhook-deliverie
 | `event_type` | The event's type |
 | `job_id` | The job of a `job.*` event; `null` for other events (since 0.3.0) |
 | `file_id` | Added in 0.3.0. The file of a `file.*` event; `null` for other events |
+| `transcript_id` | Added in 0.4.0. The transcript of a `transcript.*` event; `null` for other events |
 | `redelivery_of` | The delivery this one sends again |
 
 Deliveries are kept 30 days by default.
@@ -317,11 +336,11 @@ let a redelivery you asked for through.
 
 Added in 0.3.0. `test` and `redeliver` make the deployment call your receiver at once, so they
 share one bucket per tenant: 10 calls per minute by default (the deployment's
-`WEBHOOK_SENDS_PER_MINUTE`, per API process; `0` turns it off). Beyond it the answer is `429
-rate_limited` with `Retry-After`. The bucket shows as `webhook_sends` in the `RateLimit` and
+`WEBHOOK_SENDS_PER_MINUTE`, counted over all its API processes; `0` turns it off). Beyond it the
+answer is `429 rate_limited` with `Retry-After`. The bucket shows as `webhook_sends` in the `RateLimit` and
 `RateLimit-Policy` headers ([Rate limits and quotas](limits.md#the-ratelimit-headers)), next to
-the key's and the tenant's own limits, which apply as well. A call refused with `404` or `409`
-still uses a token.
+the key's and the tenant's own limits, which apply as well. Only a call that queues a
+delivery counts: one refused with `404` or `409` leaves the bucket as it was.
 
 ## Rotate the secret
 

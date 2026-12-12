@@ -30,7 +30,7 @@ model pool, `routing` by request, one `RecognizeService` per model behind a `gat
 between tenants; one shared gate with `REALTIME_SHARED_GATE`), `usage` records, `status`; it
 serves only `/v1/recognize`, `/v1/recognize/status` and the probes since the 0.1.0
 `/api/v1/recognize*` routes went in 0.3.0), `webhooks/`
-(outbound calls: `events` the payloads, `signing` Standard Webhooks signatures and sealed
+(outbound calls: `signing` Standard Webhooks signatures and sealed
 secrets, `dispatch` the housekeeper's loop from the outbox to the receivers), `net/` (`egress`
 the address checks and the checked requests every outbound call goes through,
 `vendor_credentials` the endpoint rules and sealing of remote engines' credentials), `urlfetch/` (fetch by URL: `download` the checked
@@ -136,7 +136,10 @@ Rules:
   `core/quotas.py`; a tenant's own value wins over the `TENANT_*` setting; 0 is no
   limit). Request rate limits and the throttle of failed key lookups are in-process token
   buckets (`api/rate_limit.py`), per process by contract (never shared), applied by the key check
-  (`api/v1/security.py`), which leaves the `RateLimit` headers for `api/v1/http.py`. Only a refusal
+  (`api/v1/security.py`), which leaves the `RateLimit` headers for `api/v1/http.py`. The exception is
+  the webhook `test` and `redeliver` limit, which holds for the deployment: one row per tenant
+  (`store/repos/webhook_sends.py`), taken in the transaction that queues the delivery, so a 4xx rolls
+  it back (`api/v1/services/webhook_sends.py`). Only a refusal
   may skip the key lookup (`RefusedKeys`: by the whole key's hash, never its prefix). Admission
   control and the audio and storage quotas run in the inserting transaction with the tenant's row locked
   (`api/v1/services/admission.py`); a new create calls `admission.admit` before
@@ -266,12 +269,15 @@ Rules:
   which never widens it; metadata addresses always refused, connect to the checked address, no redirects, one
   deadline, a bounded answer). Endpoint secrets are sealed with `core.secrets.SecretBox`
   (key from `SPEECH_SECRET_KEY`), shown once at create or rotation, never logged or
-  returned again. Payloads carry ids and statuses, never transcript text. A job's end
+  returned again. Payloads carry ids and statuses, never transcript text. Event names, payloads
+  and bodies come from `core/webhook_events.py` only (its bytes are fixed by
+  `tests/test_webhook_event_bytes.py`). A job's end
   writes its outbox event in the same transaction, and so does every deletion through
-  `deletions` (`file.deleted`, `job.deleted`); the housekeeper's `Dispatcher` fans
+  `deletions` (`file.deleted`, `transcript.deleted`, `job.deleted`); the housekeeper's `Dispatcher` fans
   events out to `webhook_deliveries` (to the job's own endpoint, else the tenant's default,
   else every subscribed one: `webhook_endpoints.targets`) and sends them with leases, like
-  the job queue. The daemons make no outbound requests, except the inference daemon's calls
+  the job queue, for active tenants only: a suspended tenant's wait uncounted, a deleting one's
+  go with it. The daemons make no outbound requests, except the inference daemon's calls
   to remote engines (below), only when `REMOTE_ENGINES_ENABLED` is on.
 - **Fetch by URL:** `POST /v1/files` with JSON `{"url": ...}` (`api/v1/services/url_fetch.py`)
   checks syntax and the allow-list (`core/url_prefixes.py`: a deployment prefix of

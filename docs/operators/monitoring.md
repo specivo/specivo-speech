@@ -93,7 +93,7 @@ not add up copies from several processes. With two housekeepers, aggregate with 
 | `speech_queue_oldest_wait_seconds` | gauge | `pool` |
 | `speech_job_expired_leases` | gauge | `pool` |
 | `speech_workers_alive` | gauge | `pool`, `kind` (heard from within 5 minutes) |
-| `speech_webhook_pending` | gauge | none |
+| `speech_webhook_pending` | gauge | none (since 0.4.0 without the deliveries of suspended tenants) |
 
 **Stages and models:**
 
