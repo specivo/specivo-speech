@@ -95,7 +95,7 @@ synthetic recording (the models whisper-base and silero-vad-v6 are downloaded), 
 it again, and then removes the stack, its volumes, its networks and the images it built. The base
 images (python, postgres, alpine) stay in the local image store. See
 [scripts/compose_smoke.py](scripts/compose_smoke.py). It builds images and needs Docker with
-Compose v2.
+Compose 2.24.4 or newer.
 
 Before you open a pull request:
 

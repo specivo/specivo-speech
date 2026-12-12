@@ -56,10 +56,10 @@ IDLE_EXIT_AFTER_SECS=900             # see below; 0 never exits
 The pool has no webhook key and no way out, so `REMOTE_ENGINES_ENABLED` is pinned to `false` in its
 compose file: remote engines run on the always-on server, not here.
 
-Current behaviour, to plan for: while a pool machine with remote engines off is live, the API
+Plan for this: while a pool machine with remote engines off is live, the API
 stops offering remote models. Routing offers only the models that every live inference worker has
 registered as loadable, and this machine registers none of the remote ones, so requests for them
-are refused until the pool machine stops. The next branch changes this routing.
+are refused until the pool machine stops.
 
 Then install models and start:
 

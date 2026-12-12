@@ -54,16 +54,16 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
 
 1. **Configuration.** How settings reach the processes differs by example:
     - Every profile passes a `.env` file next to the compose file into every container
-      (`env_file`; optional, the settings' defaults apply without it; the `required` key needs a
-      Docker Compose that knows it: Docker's reference does not say from which release, and these
-      files are tested with Docker Compose 5.7.1). Each service is blanked
+      (`env_file`; optional, the settings' defaults apply without it). The compose files need Docker
+      Compose 2.24.4 or newer and are tested with 5.7.1. Each service is blanked
       of the secrets it does not hold, and a `*_FILE` setting goes with its secret (a service
       that holds the secret gets the file setting too; a file it names must be mounted into the
       container, see the override example in [Settings](settings.md)). The container's own values
       (ports, paths, its role) are set in the compose file. Copy `.env.example` from the repository root to it and set at least
       `COMPOSE_FILE`, `DATABASE_URL` (unless the bundled server serves it), `DATABASE_PASSWORD`,
-      the five `SPEECH_DB_PASSWORD_<ROLE>` and `IMAGE_TAG`. The services that load models set `DEVICE: cpu` in
-      the compose file, so a `DEVICE` in `.env` does not move them to a GPU.
+      the five `SPEECH_DB_PASSWORD_<ROLE>` and `IMAGE_TAG`. In `local` and `cpu-server` the services that load models
+      set `DEVICE: cpu` in the compose file, so a `DEVICE` in `.env` does not move them to a GPU;
+      the GPU profiles use `cuda` unless `DEVICE` says otherwise.
     - What a profile interpolates. Docker Compose fills each `${NAME}` of the compose files from
       the shell first and then from `.env`. Only the names listed under each profile below are
       interpolated in that profile's files; a value exported in the shell reaches a container
@@ -74,8 +74,8 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
     - `local` needs no `.env`: `make dev-up` runs it with the bundled PostgreSQL,
       `ENVIRONMENT=development` and the development passwords.
 
-    The names each profile interpolates (the test `test_the_interpolated_names_are_documented`
-    keeps these lists equal to what the compose files read):
+    <!-- tests/test_deploy_examples.py compares these lists with the compose files. -->
+    The names each profile interpolates:
 
     <!-- interpolated: local -->
     `DATABASE_NAME`, `DATABASE_PASSWORD`, `DATABASE_POOLER`, `DATABASE_URL`, `DATABASE_USER`,

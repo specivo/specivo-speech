@@ -43,9 +43,9 @@ x-env-file: &env-file
 # hub token is not its (the models service holds it). No webhook key (no remote-engines
 # overlay here), so a remote-engine job on the pool cannot open a vendor credential (accepted;
 # see the GPU machine guide).
-# Current behaviour: while a pool machine with remote engines off is live, the API offers only
-# the models every live inference worker has, so it stops offering the remote models (the
-# GPU machine guide says so too). The next branch changes the routing.
+# While a pool machine with remote engines off is live, the API offers only
+# the models every live inference worker has, so it stops offering the remote models (see
+# the GPU machine guide).
 x-no-db-secrets: &no-db-secrets
   DATABASE_PASSWORD: ""
   SPEECH_DB_PASSWORD_API: ""
