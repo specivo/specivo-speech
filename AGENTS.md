@@ -23,7 +23,8 @@ planner after voice activity; `languages`, the language decision after identific
 `assemble`, chunk results into one timeline), `engines/`
 (one stage adapter per module: `silero` voice activity, `whisper` and `gigaam_asr`
 recognition, `align`, `diarize`; `pool.py`, the model pool, makes and loads them by
-catalogue entry and keeps them loaded within the worker's memory budget),
+catalogue entry and keeps them loaded within the worker's memory budget; `remote/`, the
+remote engines: the adapter contract and the generic `remote-audio-transcriptions` adapter),
 `media/`, `transcript/`, `realtime/` (the recognize worker: `pinned` models loaded through the
 model pool, `routing` by request, one `RecognizeService` per model behind a `gate` (fair
 between tenants; one shared gate with `REALTIME_SHARED_GATE`), `usage` records, `status`; it
@@ -41,7 +42,7 @@ runs a job's stages), `cli/`. Tests in
 Rules:
 
 - **Settings:** every environment variable is read in `core/settings.py` (with its parts
-  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py`, `core/settings_webhooks.py`, `core/settings_fetch.py` and `core/settings_database.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py`, `core/settings_webhooks.py`, `core/settings_fetch.py`, `core/settings_remote.py` and `core/settings_database.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
@@ -152,7 +153,8 @@ Rules:
 - **Imports:** checked by import-linter (`[tool.importlinter]` in `pyproject.toml`):
   `transcript` imports nothing from `store` or `api`; `registry` imports only `core`;
   `engines` import only `core`,
-  `registry` and `stages`; `stages` imports only `core` and `registry`; `pipeline`
+  `registry` and `stages` (and `engines.remote` the egress checks, `webhooks.egress`, nothing
+  else of `webhooks`); `stages` imports only `core` and `registry`; `pipeline`
   imports only `core`, `registry` and `stages` (the worker gives the runner a journal
   for the store and the blobs); `api` never imports an engine; `store` imports only `core`; `api`,
   `realtime`, `workers` and `cli` never import `store.tables` (repositories only);
@@ -225,7 +227,8 @@ Rules:
   `deletions` (`file.deleted`, `job.deleted`); the housekeeper's `Dispatcher` fans
   events out to `webhook_deliveries` (to the job's own endpoint, else the tenant's default,
   else every subscribed one: `webhook_endpoints.targets`) and sends them with leases, like
-  the job queue. The daemons make no outbound requests.
+  the job queue. The daemons make no outbound requests, except the inference daemon's calls
+  to remote engines (below), only when `REMOTE_ENGINES_ENABLED` is on.
 - **Fetch by URL:** `POST /v1/files` with JSON `{"url": ...}` (`api/v1/services/url_fetch.py`)
   checks syntax and the allow-list (`core/url_prefixes.py`: a deployment prefix of
   `URL_FETCH_PREFIXES` and a tenant prefix of `tenants.policy["url_fetch_prefixes"]`), never
@@ -236,6 +239,25 @@ Rules:
   redirects are re-checked against both lists and the egress rules. A deletion closes the
   file's fetch in its transaction (URL cleared); the retention sweep fails fetches pending
   longer than `URL_FETCH_MAX_AGE_SECS`. No page parsing, playlists or site extractors, ever.
+- **Remote engines** (added in 0.4.0): a remote model is a catalogue entry with `location:
+  remote`, a `vendor` key and a `remote-...` adapter (`engines/remote/`; no built-in entries,
+  operators add them in the overlay). Audio leaves only when all four levels of
+  `core/remote_policy.py` allow it, each only narrowing: the deployment
+  (`REMOTE_ENGINES_ENABLED`, default off), the tenant (`tenants.policy["remote_vendors"]`, and
+  `remote_regions`), the key (`api_keys.remote_allowed`, default false) and the request
+  (`processing`, `any` or `local`); and a vendor credential exists. The API narrows the
+  snapshot per request before the planner (`api/v1/services/remote.py`; a refused pin is 422
+  `policy_forbids_remote`) and freezes the key's permission in the job's request; the worker
+  checks the policy again before any audio leaves (`workers/remote_job.py`) and makes the
+  adapter per job with the credential opened. Credentials (`vendor_credentials` per tenant,
+  `deployment_vendor_credentials`) are sealed like webhook secrets, write-only, never in a
+  job row, log, error, audit detail or response; a tenant's endpoint reaches public addresses
+  only, a deployment's may use `REMOTE_ENGINES_ALLOW_CIDRS`. Every call goes through
+  `webhooks.egress.request`. Each dispatch writes an audit row (`remote.dispatched`) before
+  the first audio leaves and a usage record per call (`remote_call`: vendor, cost, request
+  id); the transcript's stage says `location: remote` and the vendor. A remote adapter
+  sends only the prepared audio (FLAC per chunk) and the chunk's language, never ids, names
+  or metadata.
 - **Database roles and the audit log:** each process connects as its own role
   (`store/roles.py`: `MATRIX`, every right of every role; `specivo-speech roles grant`;
   `migrate` grants again after an upgrade). A new query that needs a right a role lacks fails

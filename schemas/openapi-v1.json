@@ -1853,7 +1853,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `alignment_unavailable`, `diarization_unavailable`, `invalid_params`, `language_detection_unavailable`, `model_unavailable`, `priority_not_allowed`, `unsupported_language`.",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `alignment_unavailable`, `diarization_unavailable`, `invalid_params`, `language_detection_unavailable`, `model_unavailable`, `policy_forbids_remote`, `priority_not_allowed`, `unsupported_language`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5411,7 +5411,7 @@
           "models"
         ],
         "summary": "What this deployment can run",
-        "description": "The models the running workers have installed, the pools, and the coverage table: for each language,\nwhich recognisers, aligners and language detection there are. A transcription is planned against\nexactly this, so a client can see before it submits that a language has no aligner here. Empty\n`models` while no inference worker is running.",
+        "description": "The models the running workers have installed, the pools, and the coverage table: for each language,\nwhich recognisers, aligners and language detection there are. A transcription is planned against\nexactly this, so a client can see before it submits that a language has no aligner here. Empty\n`models` while no inference worker is running. Remote models are listed only when the deployment, the\ntenant's vendor allow-list and this key allow their vendor and a credential exists (`features.remote_engines`;\nadded in 0.4.0).",
         "operationId": "get_capabilities_v1_capabilities_get",
         "responses": {
           "200": {
@@ -9206,6 +9206,569 @@
         ]
       }
     },
+    "/v1/vendor-credentials": {
+      "get": {
+        "tags": [
+          "remote engines"
+        ],
+        "summary": "List vendor credentials",
+        "description": "The tenant's own credentials, by vendor, without their secrets. The deployment's are not listed.\nAdded in 0.4.0.",
+        "operationId": "list_credentials_v1_vendor_credentials_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VendorCredentialList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": [
+              "admin"
+            ]
+          }
+        ],
+        "x-required-scope": "admin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "remote engines"
+        ],
+        "summary": "Store a vendor credential",
+        "description": "The tenant's own credential for a remote engine's vendor; it replaces one the tenant had for that\nvendor and wins over the deployment's. The secret is write-only (never returned). The endpoint must be\n`https` and resolve to public addresses only; it is checked now and before every call. A credential alone\nsends nothing: the deployment (`REMOTE_ENGINES_ENABLED`), the tenant's vendor allow-list and the key\n(`remote_allowed`) must all allow the vendor. Needs the deployment's secret key (else 503\n`remote_engines_unavailable`). Added in 0.4.0.",
+        "operationId": "create_credential_v1_vendor_credentials_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VendorCredentialCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The credential, without its secret.",
+            "headers": {
+              "Location": {
+                "description": "`/v1/vendor-credentials`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VendorCredential"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request (`bad_request`): unparsable JSON or multipart, a bad cursor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`. Codes: `remote_engines_unavailable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": [
+              "admin"
+            ]
+          }
+        ],
+        "x-required-scope": "admin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ]
+      }
+    },
+    "/v1/vendor-credentials/{credential_id}": {
+      "delete": {
+        "tags": [
+          "remote engines"
+        ],
+        "summary": "Delete a vendor credential",
+        "description": "Delete one of the tenant's credentials. Jobs of the vendor then use the deployment's credential, if\nthere is one. Deleting it does not delete what a vendor received. Added in 0.4.0.",
+        "operationId": "delete_credential_v1_vendor_credentials__credential_id__delete",
+        "security": [
+          {
+            "bearerAuth": [
+              "admin"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "credential_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Credential Id"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "x-required-scope": "admin"
+      }
+    },
     "/v1/recognize": {
       "post": {
         "tags": [
@@ -9965,7 +10528,11 @@
               "audit_log.retention_changed",
               "retention.run",
               "schema.migrated",
-              "roles.granted"
+              "roles.granted",
+              "key.remote_changed",
+              "vendor_credential.created",
+              "vendor_credential.deleted",
+              "remote.dispatched"
             ]
           },
           "actor_kind": {
@@ -10840,6 +11407,7 @@
               "invalid_ranges",
               "preset_unavailable",
               "url_not_allowed",
+              "policy_forbids_remote",
               "rate_limited",
               "quota_exceeded",
               "queue_full",
@@ -10848,6 +11416,7 @@
               "busy",
               "webhooks_unavailable",
               "url_fetch_unavailable",
+              "remote_engines_unavailable",
               "deadline_exceeded"
             ]
           },
@@ -11951,6 +12520,21 @@
             ],
             "title": "Transcript Expires At",
             "description": "Transcriptions: when retention deletes the transcript (`request.expiry.transcript_days` after it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript is kept until deleted, or is already gone. Added in 0.3.0."
+          },
+          "remote_usage": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RemoteUsage"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remote Usage",
+            "description": "Transcriptions that ran a stage on a remote engine: per vendor and model, the calls, the audio sent and the cost. Absent when nothing left the deployment. Added in 0.4.0."
           },
           "output_file_ids": {
             "anyOf": [
@@ -13420,6 +14004,68 @@
         ],
         "title": "RecognizedWord"
       },
+      "RemoteUsage": {
+        "properties": {
+          "vendor": {
+            "type": "string",
+            "title": "Vendor"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model",
+            "description": "The catalogue id of the remote model."
+          },
+          "calls": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Calls",
+            "description": "Calls made to the vendor (one per chunk, retries included)."
+          },
+          "audio_ms": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Audio Ms",
+            "description": "Audio the vendor billed or received, in milliseconds."
+          },
+          "cost_micros": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Micros",
+            "description": "Millionths of `currency`: the vendor's figure, else an estimate (`cost_estimated`)."
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
+          },
+          "cost_estimated": {
+            "type": "boolean",
+            "title": "Cost Estimated",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "vendor",
+          "model",
+          "calls",
+          "audio_ms"
+        ],
+        "title": "RemoteUsage",
+        "description": "What a transcription sent to one remote engine (added in 0.4.0)."
+      },
       "RetentionSettings": {
         "properties": {
           "source": {
@@ -14450,6 +15096,22 @@
           },
           "retention": {
             "$ref": "#/components/schemas/RetentionSettings"
+          },
+          "processing": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Processing",
+            "description": "The request's `processing` (`any` or `local`); absent on jobs submitted before 0.4.0. Added in 0.4.0. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "any",
+              "local"
+            ]
           }
         },
         "type": "object",
@@ -14571,6 +15233,161 @@
           "compute_ms"
         ],
         "title": "UsageRow"
+      },
+      "VendorCredential": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "vendor": {
+            "type": "string",
+            "title": "Vendor"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope",
+            "description": "`tenant`: the tenant's own. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "tenant",
+              "deployment"
+            ]
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "endpoint": {
+            "type": "string",
+            "title": "Endpoint"
+          },
+          "region": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "vendor",
+          "scope",
+          "endpoint",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "VendorCredential",
+        "description": "A credential without its secret."
+      },
+      "VendorCredentialCreate": {
+        "properties": {
+          "vendor": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+            "title": "Vendor",
+            "description": "The vendor key the catalogue's remote models and the tenant's allow-list use (lower-case letters, digits and `-`, 1 to 40).",
+            "examples": [
+              "example-vendor"
+            ]
+          },
+          "endpoint": {
+            "type": "string",
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Endpoint",
+            "description": "The vendor API's base URL (the adapter appends its path, e.g. `/audio/transcriptions`). `https` only; every address the host resolves to must be public (a tenant's credential never reaches private networks). Checked here and before every call.",
+            "examples": [
+              "https://api.example.com/v1"
+            ]
+          },
+          "secret": {
+            "type": "string",
+            "maxLength": 4096,
+            "minLength": 1,
+            "pattern": "^[\\x21-\\x7e]+$",
+            "format": "password",
+            "title": "Secret",
+            "description": "The vendor API key. Write-only: stored sealed with the deployment's secret key, never returned, logged or shown in an error.",
+            "writeOnly": true
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label",
+            "description": "A label for people."
+          },
+          "region": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+                "description": "The vendor region this credential targets; checked against the tenant's allowed regions."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "vendor",
+          "endpoint",
+          "secret"
+        ],
+        "title": "VendorCredentialCreate"
+      },
+      "VendorCredentialList": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/VendorCredential"
+            },
+            "type": "array",
+            "title": "Data"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "VendorCredentialList",
+        "description": "Every credential the tenant has (one per vendor), by vendor. Not paged."
       },
       "WebhookDelivery": {
         "properties": {
@@ -16033,6 +16850,14 @@
         "title": "Preset",
         "type": "string"
       },
+      "Processing": {
+        "enum": [
+          "any",
+          "local"
+        ],
+        "title": "Processing",
+        "type": "string"
+      },
       "Retention": {
         "additionalProperties": false,
         "properties": {
@@ -16201,6 +17026,11 @@
             "$ref": "#/components/schemas/WordTimings",
             "default": "preferred"
           },
+          "processing": {
+            "$ref": "#/components/schemas/Processing",
+            "default": "any",
+            "description": "`any` (default): the planner may choose a remote engine when the deployment, the tenant's vendor allow-list and this key all allow its vendor and a credential exists (local only otherwise, the default of every level). `local`: no audio leaves the deployment; a remote model pinned with it is 422 `policy_forbids_remote`. A request can only narrow what the levels above allow. Added in 0.4.0."
+          },
           "diarization": {
             "anyOf": [
               {
@@ -16350,6 +17180,11 @@
           "word_timings": {
             "$ref": "#/components/schemas/WordTimings",
             "default": "preferred"
+          },
+          "processing": {
+            "$ref": "#/components/schemas/Processing",
+            "default": "any",
+            "description": "`any` (default): the planner may choose a remote engine when the deployment, the tenant's vendor allow-list and this key all allow its vendor and a credential exists (local only otherwise, the default of every level). `local`: no audio leaves the deployment; a remote model pinned with it is 422 `policy_forbids_remote`. A request can only narrow what the levels above allow. Added in 0.4.0."
           },
           "diarization": {
             "anyOf": [

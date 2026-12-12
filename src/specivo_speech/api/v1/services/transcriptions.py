@@ -25,6 +25,7 @@ from fastapi import Request
 from pydantic import TypeAdapter
 from sqlalchemy import Connection
 
+from specivo_speech.api.auth import Principal
 from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldCode, FieldError, invalid_params, retry_later
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
@@ -38,7 +39,7 @@ from specivo_speech.api.v1.schemas.transcriptions import (
     TranscriptionOptions,
     TranscriptionRequest,
 )
-from specivo_speech.api.v1.services import admission, capabilities, forms, webhooks
+from specivo_speech.api.v1.services import admission, capabilities, forms, remote, webhooks
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.api.v1.services.creates import (
@@ -149,6 +150,7 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
         "models": models,
         "word_timings": str(options.word_timings),
         "diarization": {"mode": str(mode)},
+        "processing": str(options.processing),
         "retention": {"source": str(retention)},
     }
     if decided.candidates:
@@ -158,11 +160,24 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
     return Plan(request={"transcription": settings_of_job}, plan=decided.to_json(), model_id=decided.recognizer)
 
 
+def _remote_grant(job_plan: Plan, remote_allowed: bool) -> dict[str, Any]:
+    """The key's permission for remote engines as it was at submit (``remote.key_allowed``),
+    for the worker's check at dispatch (it cannot read keys). Only on jobs the key may send
+    out; the tenant's policy and the deployment's switch are checked again when it runs."""
+    processing = job_plan.request["transcription"].get("processing")
+    return {"remote": {"key_allowed": True}} if remote_allowed and processing != "local" else {}
+
+
 def _plan_now(
-    conn: Connection, tenant: TenantContext, options: TranscriptionOptions, settings: Settings
+    conn: Connection, tenant: TenantContext, options: TranscriptionOptions, settings: Settings, remote_allowed: bool
 ) -> tuple[TenantRow | None, Plan]:
+    """The plan against what runs now, narrowed by the processing policy of this request
+    (``remote``: the remote models the tenant, the key or the request do not allow are gone)."""
     own = tenants.get_own(conn, tenant)
-    return own, plan(options, settings, own, capabilities.snapshot(conn, capabilities.catalogue_of(settings)))
+    snap = capabilities.snapshot(conn, capabilities.catalogue_of(settings))
+    asking = remote.Asking(tenant, settings, own, remote_allowed, str(options.processing))
+    snap = remote.for_request(conn, asking, snap, _pins(options))
+    return own, plan(options, settings, own, snap)
 
 
 @dataclass(frozen=True)
@@ -174,6 +189,7 @@ class _Submit:
     settings: Settings
     idem: IdempotentCreate
     request_hash: str
+    remote_allowed: bool = False
 
     def __call__(self, conn: Connection, tenant: TenantContext, file: FileRow) -> JobRow:
         """``file``: the input's row as the caller read it (locked, or just created)."""
@@ -186,7 +202,7 @@ class _Submit:
         route = (pools.INFERENCE,) if prepared else (pools.MEDIA, pools.INFERENCE)
         webhooks.check_job_endpoint(conn, tenant, self.options.webhook_endpoint_id)
         admission.admit(conn, tenant, self.settings, pools=route, audio_ms=audio_ms)
-        _own, job_plan = _plan_now(conn, tenant, self.options, self.settings)
+        _own, job_plan = _plan_now(conn, tenant, self.options, self.settings, self.remote_allowed)
         retention = self.options.retention
         expiry = new_job_expiry(
             retention_service.periods(conn, tenant, self.settings), retention.transcript_days if retention else None
@@ -196,7 +212,7 @@ class _Submit:
             tenant,
             jobs.NewJob(
                 id=new_id(),
-                request={**job_plan.request, "expiry": expiry.request},
+                request={**job_plan.request, "expiry": expiry.request, **_remote_grant(job_plan, self.remote_allowed)},
                 plan=job_plan.plan,
                 input_file_id=file_id,
                 retain_secs=expiry.retain_secs,
@@ -230,11 +246,13 @@ def _for_file(conn: Connection, tenant: TenantContext, body: TranscriptionReques
     return submit(conn, tenant, file)
 
 
-async def _from_json(request: Request, tenant: TenantContext, key_id: uuid.UUID, idem: IdempotentCreate) -> Answer:
+async def _from_json(
+    request: Request, tenant: TenantContext, key_id: uuid.UUID, idem: IdempotentCreate, remote_allowed: bool
+) -> Answer:
     body = await forms.json_body(request, TranscriptionRequest)
     request_hash = fingerprint(OPERATION, body.model_dump(mode="json"))
     options = TranscriptionOptions.model_validate(body.model_dump(exclude={"file_id"}))
-    submit = _Submit(key_id, options, idem.settings, idem, request_hash)
+    submit = _Submit(key_id, options, idem.settings, idem, request_hash, remote_allowed)
 
     async def create() -> Answer:
         async with abegin(tenant) as conn:
@@ -262,6 +280,7 @@ class _Multipart:
     blobs: TenantBlobs
     idem: IdempotentCreate
     reader: forms.FormReader
+    remote_allowed: bool = False
 
     async def _fields(self) -> tuple[str | None, TranscriptionOptions]:
         upload = await self.reader.read()
@@ -286,11 +305,11 @@ class _Multipart:
             await conn.run_sync(_room_for_one_more, self.tenant, settings)
         filename, options = await self._fields()
         async with abegin(self.tenant) as conn:
-            await conn.run_sync(_plan_now, self.tenant, options, settings)
+            await conn.run_sync(_plan_now, self.tenant, options, settings, self.remote_allowed)
             await conn.run_sync(webhooks.check_job_endpoint, self.tenant, options.webhook_endpoint_id)
         stored = await store_upload(self.blobs, (await self.reader.read()).file, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
-        submit = _Submit(self.key_id, options, settings, self.idem, request_hash)
+        submit = _Submit(self.key_id, options, settings, self.idem, request_hash, self.remote_allowed)
         fields = FileFields(filename, None, None)
         try:
             async with abegin(self.tenant) as conn:
@@ -317,14 +336,16 @@ def _upload_and_submit(
     return submit(conn, tenant, file)
 
 
-async def create(
-    request: Request, tenant: TenantContext, key_id: uuid.UUID, store: BlobStore, idem: IdempotentCreate
-) -> Answer:
+async def create(request: Request, principal: Principal, store: BlobStore, idem: IdempotentCreate) -> Answer:
+    """The principal's key may send audio to remote engines when its ``remote_allowed`` is
+    set (its tenant's policy and the deployment's still apply)."""
+    tenant, key_id, remote_allowed = principal.tenant, principal.key_id, principal.remote_allowed
     await idem.precheck()
     media = forms.media_type(request)
     if media == forms.JSON:
-        return await _from_json(request, tenant, key_id, idem)
+        return await _from_json(request, tenant, key_id, idem, remote_allowed)
     if media != forms.MULTIPART:
         raise forms.unsupported(ACCEPTED)
     reader = forms.FormReader(request, FORM_PARTS, upload_body_limit(idem.settings))
-    return await create_from_upload(idem, _Multipart(tenant, key_id, store.for_tenant(tenant), idem, reader))
+    upload = _Multipart(tenant, key_id, store.for_tenant(tenant), idem, reader, remote_allowed)
+    return await create_from_upload(idem, upload)

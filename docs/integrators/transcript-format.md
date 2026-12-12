@@ -137,7 +137,10 @@ Each record has `stage` (`vad`, `language_id`, `recognition`, `alignment`, `diar
 `punctuation`), `status` and, when it ran, `model`, `library` (with its version), `location`,
 `device` and `duration_ms`. Added in 0.2.0: `language_id` has `candidates` (when the request
 gave them) and `detected`, the languages found with their `share`, largest first; `alignment`
-has `skipped_languages` when some languages had no aligner.
+has `skipped_languages` when some languages had no aligner. Added in 0.4.0: a stage that ran on
+a remote engine (a vendor's speech API, only when the deployment, the tenant and the key allow
+it) has `location: remote`, `vendor` and, when known, `region`, and no `device`; every other
+stage has `location: local`.
 
 | `status` | `reason` | Meaning |
 |---|---|---|

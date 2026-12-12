@@ -38,6 +38,7 @@ marks those "checked".
 | [Media](#media) | | media pool | | `MEDIA_SANDBOX` | |
 | [Models and engines](#models-and-engines) | | inference pool | | yes | `models` |
 | [Webhooks](#webhooks) | yes (uses the key, egress rules and per-tenant limits) | | yes | checked | `tenants set --egress-allow`: `EGRESS_ALLOW_CIDRS` |
+| [Remote engines](#remote-engines) | yes | inference pool | | checked | `remote` |
 | [Retention](#retention) | yes | | yes | checked | `tenants set` |
 | [Housekeeper](#housekeeper) | | | yes | | |
 | [Realtime worker](#realtime-worker) | | | | yes | |
@@ -278,15 +279,16 @@ turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 
 Added in 0.2.0. Read by the API (it seals a new endpoint's signing secret, checks a URL at
 registration and limits each tenant) and the housekeeper (it delivers, so it reads all of them).
-Give both the same values. The daemons make no outbound requests and seal nothing: they neither
-read nor check these settings (since 0.3.0). The realtime worker uses none of them either, but
+Give both the same values. The daemons send no webhooks and seal nothing: they neither read nor
+check these settings (since 0.3.0); since 0.4.0 an inference daemon reads `SPEECH_SECRET_KEY` only
+when a job runs on a [remote engine](remote-engines.md), to open the vendor credential. The realtime worker uses none of them either, but
 it loads the API's settings and so still checks them. Give the secret key to the API and the
 housekeeper only. The "Read by" column names the processes. See [Webhooks](../integrators/webhooks.md)
 for what clients see and [Outbound requests](../security/egress.md) for the egress rules.
 
 | Setting | Default | Read by | Meaning |
 |---|---|---|---|
-| `SPEECH_SECRET_KEY` | empty | API, housekeeper | The deployment's key that encrypts webhook signing secrets in the database (AES-256-GCM with a key derived from it). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a housekeeper without it does not deliver (it logs a warning at start) |
+| `SPEECH_SECRET_KEY` | empty | API, housekeeper; an inference daemon only for a job on a remote engine | The deployment's key that encrypts webhook signing secrets (and, since 0.4.0, fetch URLs and vendor credentials) in the database (AES-256-GCM with a key derived from it). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a housekeeper without it does not deliver (it logs a warning at start) |
 | `SPEECH_PREVIOUS_SECRET_KEYS` | empty | API, housekeeper | Earlier keys, comma-separated, still used to open secrets, so the key can be rotated: put the old key here, set the new one, then rotate each endpoint's secret |
 | `EGRESS_ALLOW_CIDRS` | empty | API, housekeeper, `tenants set` | Networks (comma-separated CIDRs) a webhook may reach although they are not public, for example `10.20.0.0/16` for a receiver on your own network. Cloud metadata addresses stay refused |
 | `EGRESS_TENANT_DEFAULT` | `inherit` | API, housekeeper | Added in 0.3.0. What a tenant without its own egress allowance (`tenants set --egress-allow`) may reach of `EGRESS_ALLOW_CIDRS`: `inherit` all of it (as before 0.3.0) or `none` (public addresses only). A tenant's own allowance only narrows the deployment's |
@@ -305,6 +307,23 @@ for what clients see and [Outbound requests](../security/egress.md) for the egre
 
 The secret key is a secret: give it like `POSTGRES_PASSWORD`, never in an image. Losing it makes
 the stored signing secrets unreadable: set a new key and rotate every endpoint's secret.
+
+## Remote engines
+
+Added in 0.4.0; see [Remote engines](remote-engines.md). Read by the API (whether remote models
+are shown and planned, and the secret key to seal a tenant's credential), the inference daemons
+(they call the vendors and open the credentials with `SPEECH_SECRET_KEY`) and `specivo-speech
+remote`. Give the API and the inference daemons the same values.
+
+| Setting | Default | Read by | Meaning |
+|---|---|---|---|
+| `REMOTE_ENGINES_ENABLED` | `false` | API, inference daemon, `remote show` | The deployment's switch. Off: no remote model is registered, shown, planned or called, whatever tenants, keys and requests say |
+| `REMOTE_ENGINES_ALLOW_CIDRS` | empty | inference daemon, `remote credentials add` | Private, loopback or link-local networks (comma-separated CIDRs) a deployment credential's endpoint may reach (a self-hosted server). Tenant credentials reach public addresses only. Cloud metadata addresses stay refused |
+| `REMOTE_ENGINES_ALLOW_HTTP_LOOPBACK` | `false` | inference daemon, `remote credentials add` | Accept a plain `http` endpoint for a deployment credential when its host resolves only to loopback (also in `REMOTE_ENGINES_ALLOW_CIDRS`). For development and tests |
+| `REMOTE_CONNECT_TIMEOUT_SECS` | `10` | inference daemon | Resolving and connecting to the vendor, at most this long (1 to 120) |
+| `REMOTE_REQUEST_BASE_SECS` | `60` | inference daemon | One call may take this long plus half the chunk's duration (5 to 3600) |
+| `REMOTE_REQUEST_MAX_SECS` | `1800` | inference daemon | ... but never longer than this (10 to 21600) |
+| `REMOTE_MAX_RESPONSE_BYTES` | `8388608` | inference daemon | The largest answer read from a vendor; a longer one fails the stage (`remote_refused`) |
 
 ## Retention
 

@@ -147,7 +147,7 @@ def _result(row: JobRow, transcript_expiries: Mapping[uuid.UUID, datetime]) -> J
     if keys is None:
         stored = result.get("transcript_id")
         expires = transcript_expiries.get(uuid.UUID(str(stored))) if stored else None
-        return JobResult(transcript_id=stored, transcript_expires_at=expires)
+        return JobResult(transcript_id=stored, transcript_expires_at=expires, remote_usage=result.get("remote_usage"))
     return JobResult.model_validate({k: result.get(k) for k in keys})
 
 

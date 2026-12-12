@@ -55,6 +55,20 @@ that names both revisions and the command to run.
   the deployment's `.env`, pass the same value when you start the observability stack: it does
   not read that file.
 
+### Remote engines
+
+- **Migration `0011_remote_engines`** (run by `specivo-speech migrate` or `MIGRATE_ON_START`):
+  the tables `vendor_credentials` and `deployment_vendor_credentials`, `api_keys.remote_allowed`
+  (false for every existing key) and `usage_records.vendor_request_id`. Its downgrade drops them.
+- **Database roles:** run `specivo-speech roles grant` (or let `migrate` grant): the inference
+  worker's role now reads the credential tables and inserts audit rows, the API's role writes
+  tenant credentials, the housekeeper deletes them in a purge.
+- **Nothing changes until you turn it on:** `REMOTE_ENGINES_ENABLED` is off, no key has
+  `remote_allowed`, no tenant lists a vendor, and no remote model is built in, so every job runs
+  locally as before. To use one, follow [Remote engines](operators/remote-engines.md#turning-it-on).
+- With remote engines on, the inference daemons make outbound HTTPS calls to the vendors:
+  allow that in your firewall for those daemons only.
+
 ## Upgrading to 0.3.0
 
 0.3.0 adds quotas and admission control, metrics and tracing, the audit log, a database role

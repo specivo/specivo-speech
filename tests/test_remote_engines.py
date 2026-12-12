@@ -1,0 +1,766 @@
+"""Remote engines: the four policy levels, vendor credentials, the generic adapter against a
+local fake vendor, and what a dispatch leaves behind (audit row, usage, transcript).
+
+No real vendor is called and no real vendor key is used: the vendor is an HTTP server on
+127.0.0.1 inside the test, reached through a deployment credential with loopback allowed
+(``REMOTE_ENGINES_ALLOW_CIDRS``, ``REMOTE_ENGINES_ALLOW_HTTP_LOOPBACK``).
+"""
+
+from __future__ import annotations
+
+import io
+import ipaddress
+import json
+import logging
+import threading
+import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import soundfile
+from httpx import AsyncClient
+from sqlalchemy import select
+
+from specivo_speech.api.v1.services import capabilities
+from specivo_speech.core import remote_policy
+from specivo_speech.core.ids import new_id
+from specivo_speech.core.remote_policy import RemotePolicy
+from specivo_speech.core.secrets import secret_box
+from specivo_speech.core.settings import Settings
+from specivo_speech.engines.remote import contract, transcriptions
+from specivo_speech.registry import catalogue
+from specivo_speech.registry.catalogue import Catalogue, ModelEntry
+from specivo_speech.stages.errors import PermanentStageError, TransientStageError
+from specivo_speech.stages.types import AudioRef, Chunk
+from specivo_speech.store import guard
+from specivo_speech.store.engine import begin
+from specivo_speech.store.repos import consumption, keys, tenants, usage, vendor_credentials
+from specivo_speech.store.repos.vendor_credentials import NewCredential
+from specivo_speech.store.tables import audit_log, jobs, usage_records
+from specivo_speech.webhooks import egress
+from specivo_speech.webhooks import vendor_credentials as credentials
+from specivo_speech.workers.daemon import Worker
+from tests import helpers
+from tests.conftest import TEST_SECRET_KEY, Tenant, auth_headers, get_test_settings, store_key
+from tests.fake_host import FakeHost
+
+REMOTE_ID = "example-cloud-stt-1"
+VENDOR = "example-cloud"
+SECRET = "vendor-secret-value-9f3c1d7e"
+REMOTE_ENTRY = {
+    "id": REMOTE_ID,
+    "label": "Example cloud speech-to-text",
+    "kind": "recognizer",
+    "adapter": transcriptions.NAME,
+    "location": "remote",
+    "vendor": VENDOR,
+    "languages": ["en", "th"],
+    "tier": "balanced",
+    "capabilities": {"word_timings": "none", "punctuation": True, "language_detection": False},
+    "licence": {"terms_url": "https://example.com/terms"},
+    "options": {"vendor_model": "example-model", "price_per_minute": 0.006, "currency": "USD"},
+}
+
+
+def _key() -> str:
+    from specivo_speech.core import keys as keygen
+
+    return keygen.KEY_PREFIX + "north-remote-key-for-the-api-tests-0003"
+
+
+def _headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {_key()}"}
+
+
+@pytest.fixture
+def remote_catalogue(monkeypatch: pytest.MonkeyPatch) -> Catalogue:
+    """The built-in catalogue plus one remote model, as an operator's overlay adds it."""
+    base = catalogue.cached()
+    entry = ModelEntry.model_validate(REMOTE_ENTRY)
+    found = Catalogue(entries={**base.entries, entry.id: entry})
+    monkeypatch.setattr(capabilities, "catalogue_of", lambda settings: found)
+    return found
+
+
+def _api_settings(tmp_path: Path, *, enabled: bool) -> Settings:
+    return get_test_settings(tmp_path).model_copy(update={"remote_engines_enabled": enabled})
+
+
+@pytest.fixture
+def worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The daemon's environment: remote engines on, loopback allowed for the fake vendor."""
+    monkeypatch.setenv("REMOTE_ENGINES_ENABLED", "true")
+    monkeypatch.setenv("SPEECH_SECRET_KEY", TEST_SECRET_KEY)
+    monkeypatch.setenv("REMOTE_ENGINES_ALLOW_CIDRS", "127.0.0.0/8")
+    monkeypatch.setenv("REMOTE_ENGINES_ALLOW_HTTP_LOOPBACK", "true")
+
+
+# -- the fake vendor -------------------------------------------------------------------------
+
+
+@dataclass
+class Vendor:
+    url: str
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    status: int = 200
+    answer: dict[str, Any] = field(
+        default_factory=lambda: {
+            "text": "Good morning.",
+            "language": "en",
+            "duration": 1.5,
+            "segments": [{"start": 0.0, "end": 1.5, "text": "Good morning."}],
+        }
+    )
+
+
+@pytest.fixture
+def vendor() -> Iterator[Vendor]:
+    state = Vendor(url="")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 (the stdlib's name)
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            state.calls.append({"path": self.path, "headers": dict(self.headers), "body": body})
+            data = json.dumps(state.answer).encode()
+            self.send_response(state.status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Request-Id", "req-0001")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 (the stdlib's name)
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    state.url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+def _flac(ms: int = 1500) -> bytes:
+    """Synthetic audio: a quiet tone, FLAC 16 kHz mono."""
+    t = np.arange(16 * ms) / 16000
+    out = io.BytesIO()
+    soundfile.write(out, (0.1 * np.sin(2 * np.pi * 440 * t)).astype("float32"), 16000, format="FLAC")
+    return out.getvalue()
+
+
+def _deployment_credential(url: str, region: str | None = None) -> uuid.UUID:
+    box = secret_box(TEST_SECRET_KEY)
+    assert box is not None
+    credential_id = new_id()
+    new = NewCredential(credential_id, VENDOR, url, credentials.seal(box, SECRET, None, credential_id), region=region)
+    with begin() as conn:
+        vendor_credentials.put_deployment(conn, new)
+    return credential_id
+
+
+def _allow_tenant(tenant: Tenant, vendors: list[str] | None = None, regions: list[str] | None = None) -> None:
+    with begin() as conn:
+        tenants.set_policy(conn, tenant.id, remote_policy.TENANT_VENDORS_KEY, [VENDOR] if vendors is None else vendors)
+        if regions is not None:
+            tenants.set_policy(conn, tenant.id, remote_policy.TENANT_REGIONS_KEY, regions)
+
+
+def _remote_key(tenant: Tenant, allowed: bool = True) -> None:
+    store_key(tenant, _key(), ["admin"], name="remote")
+    if allowed:
+        with begin() as conn:
+            prefix = next(k.prefix for k in keys.list_for_tenant(conn, tenant.context) if k.name == "remote")
+            assert keys.set_remote_allowed(conn, prefix, True)
+
+
+def _all_on(tenant: Tenant, url: str) -> None:
+    _deployment_credential(url)
+    _allow_tenant(tenant)
+    _remote_key(tenant)
+
+
+# -- 1. the policy ---------------------------------------------------------------------------
+
+
+def _policy(**kw: Any) -> RemotePolicy:
+    given: dict[str, Any] = {
+        "enabled": True,
+        "tenant_policy": {"remote_vendors": [VENDOR]},
+        "key_allowed": True,
+        "processing": "any",
+    }
+    return RemotePolicy.of(**{**given, **kw})
+
+
+def test_by_default_nothing_may_leave() -> None:
+    assert RemotePolicy().refusal(VENDOR) == remote_policy.DEPLOYMENT
+    assert RemotePolicy.of(enabled=False, tenant_policy=None, key_allowed=False).refusal(VENDOR) == "deployment"
+    assert not RemotePolicy().any_remote
+
+
+def test_every_level_allowing_lets_a_vendor_through() -> None:
+    assert _policy().refusal(VENDOR) is None
+    assert _policy().any_remote
+
+
+@pytest.mark.parametrize(
+    ("change", "level"),
+    [
+        ({"enabled": False}, "deployment"),
+        ({"tenant_policy": None}, "tenant"),
+        ({"tenant_policy": {"remote_vendors": []}}, "tenant"),
+        ({"tenant_policy": {"remote_vendors": ["another-vendor"]}}, "tenant"),
+        ({"tenant_policy": {"remote_vendors": "example-cloud"}}, "tenant"),  # malformed: nothing
+        ({"key_allowed": False}, "key"),
+        ({"processing": "local"}, "request"),
+        ({"processing": "unknown"}, "request"),  # anything but "any" is local
+    ],
+)
+def test_each_level_alone_refuses(change: dict[str, Any], level: str) -> None:
+    assert _policy(**change).refusal(VENDOR) == level
+
+
+def test_regions_narrow_further() -> None:
+    policy = _policy(tenant_policy={"remote_vendors": [VENDOR], "remote_regions": ["eu-west"]})
+    assert policy.refusal(VENDOR, "eu-west") is None
+    assert policy.refusal(VENDOR, "us-east") == "region"
+    assert policy.refusal(VENDOR, None) == "region"
+
+
+def test_names_are_checked() -> None:
+    assert remote_policy.parse_names([" Example-Cloud ", "example-cloud"]) == ["example-cloud"]
+    with pytest.raises(ValueError):
+        remote_policy.parse_names(["no spaces"])
+
+
+def test_a_remote_entry_is_checked() -> None:
+    entry = ModelEntry.model_validate(REMOTE_ENTRY)
+    assert entry.cost() == 0 and entry.devices == ()
+    for broken in ({"vendor": None}, {"adapter": "faster-whisper"}, {"kind": "aligner"}):
+        with pytest.raises(ValueError):
+            ModelEntry.model_validate({**REMOTE_ENTRY, **broken})
+    assert transcriptions.check_entry(entry) is None
+    assert transcriptions.check_entry(ModelEntry.model_validate({**REMOTE_ENTRY, "options": {}})) is not None
+
+
+# -- 2. the API: what a key sees and may pin ------------------------------------------------
+
+
+async def _capability_ids(client: AsyncClient, headers: dict[str, str]) -> set[str]:
+    resp = await client.get("/v1/models", headers=headers)
+    assert resp.status_code == 200
+    return {m["id"] for m in resp.json()["data"]}
+
+
+async def _upload(client: AsyncClient, headers: dict[str, str]) -> str:
+    resp = await client.post("/v1/files", headers=headers, files={"file": ("a.flac", _flac(), "audio/flac")})
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+def _transcription(file_id: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "file_id": file_id,
+        "language": "en",
+        "models": {"recognition": REMOTE_ID},
+        "word_timings": "off",
+        "diarization": "off",
+        **extra,
+    }
+
+
+@pytest.fixture
+def remote_worker(client: AsyncClient, remote_catalogue: Catalogue) -> None:
+    """The only live inference worker has the remote model too (its deployment switch is on)."""
+    from sqlalchemy import delete
+
+    from specivo_speech.store.tables import workers
+
+    with guard.unguarded(), begin() as conn:
+        conn.execute(delete(workers))
+    helpers.register_inference_worker([*helpers.TEST_MODELS, REMOTE_ID])
+
+
+async def test_with_defaults_a_remote_model_is_neither_shown_nor_planned(
+    client: AsyncClient, north: Tenant, remote_worker: None, tmp_path: Path, vendor: Vendor
+) -> None:
+    """Only the worker's level is on: the API's deployment switch, the tenant and the key
+    are at their defaults (and a credential exists)."""
+    from specivo_speech.api.main import app
+    from specivo_speech.core.settings import get_settings
+
+    app.dependency_overrides[get_settings] = lambda: _api_settings(tmp_path, enabled=False)
+    _deployment_credential(vendor.url)
+    _remote_key(north, allowed=False)
+    assert REMOTE_ID not in await _capability_ids(client, _headers())
+    caps = (await client.get("/v1/capabilities", headers=_headers())).json()
+    assert caps["features"]["remote_engines"] is False
+    file_id = await _upload(client, _headers())
+    resp = await client.post("/v1/transcriptions", headers=_headers(), json=_transcription(file_id))
+    assert resp.status_code == 422
+    error = resp.json()["error"]
+    assert error["code"] == "policy_forbids_remote" and error["details"]["level"] == "deployment"
+    assert vendor.calls == []
+
+
+@pytest.mark.parametrize("off", ["deployment", "tenant", "key", "credential"])
+async def test_each_level_off_refuses_a_pinned_remote_model(
+    client: AsyncClient, north: Tenant, remote_worker: None, tmp_path: Path, vendor: Vendor, off: str
+) -> None:
+    from specivo_speech.api.main import app
+    from specivo_speech.core.settings import get_settings
+
+    app.dependency_overrides[get_settings] = lambda: _api_settings(tmp_path, enabled=off != "deployment")
+    if off != "credential":
+        _deployment_credential(vendor.url)
+    if off != "tenant":
+        _allow_tenant(north)
+    _remote_key(north, allowed=off != "key")
+    assert REMOTE_ID not in await _capability_ids(client, _headers())
+    file_id = await _upload(client, _headers())
+    resp = await client.post("/v1/transcriptions", headers=_headers(), json=_transcription(file_id))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["error"]["details"]["level"] == off
+
+
+async def test_with_every_level_on_a_remote_model_is_shown_and_planned(
+    client: AsyncClient, north: Tenant, remote_worker: None, tmp_path: Path, vendor: Vendor
+) -> None:
+    from specivo_speech.api.main import app
+    from specivo_speech.core.settings import get_settings
+
+    app.dependency_overrides[get_settings] = lambda: _api_settings(tmp_path, enabled=True)
+    _all_on(north, vendor.url)
+    assert REMOTE_ID in await _capability_ids(client, _headers())
+    caps = (await client.get("/v1/capabilities", headers=_headers())).json()
+    assert caps["features"]["remote_engines"] is True
+    # another key of the same tenant (remote not allowed) does not see it
+    assert REMOTE_ID not in await _capability_ids(client, auth_headers())
+    file_id = await _upload(client, _headers())
+    resp = await client.post("/v1/transcriptions", headers=_headers(), json=_transcription(file_id))
+    assert resp.status_code == 202, resp.text
+    job = resp.json()
+    assert job["request"]["transcription"]["models"]["recognition"] == REMOTE_ID
+    assert job["request"]["transcription"]["processing"] == "any"
+    # the request narrows: processing local refuses the pin
+    resp = await client.post("/v1/transcriptions", headers=_headers(), json=_transcription(file_id, processing="local"))
+    assert resp.status_code == 422 and resp.json()["error"]["details"]["level"] == "request"
+    # unpinned and local: planned on a local model
+    body = {**_transcription(file_id, processing="local"), "models": None}
+    resp = await client.post("/v1/transcriptions", headers=_headers(), json=body)
+    assert resp.status_code == 202, resp.text
+    assert resp.json()["request"]["transcription"]["models"]["recognition"] != REMOTE_ID
+
+
+# -- 3. a job that runs remotely --------------------------------------------------------------
+
+
+class RemoteHost(FakeHost):
+    """The fake pool of a worker that may run the remote model (``ModelPool.remote``)."""
+
+    def __init__(self, found: Catalogue, **kw: Any) -> None:
+        super().__init__(expect_bytes=None, **kw)
+        self.catalogue = found
+        self.remote = (REMOTE_ID,)
+
+
+def _run_one(settings: Settings, found: Catalogue) -> None:
+    worker_id = helpers.register_inference_worker([*helpers.TEST_MODELS, REMOTE_ID])
+    from specivo_speech.queue.config import QueueConfig
+
+    config = QueueConfig(heartbeat_secs=0.05, lease_secs=30, backoff_secs=60, poll_secs=0.01, shutdown_grace_secs=5)
+    worker = Worker(worker_id=worker_id, manager=RemoteHost(found), blobs=helpers.store_of(settings), config=config)
+    assert worker.round(threading.Event())
+
+
+def _rows(table) -> list[dict[str, Any]]:
+    with guard.unguarded(), begin() as conn:
+        return [dict(r) for r in conn.execute(select(table)).mappings()]
+
+
+async def _submit_remote(client: AsyncClient, north: Tenant, tmp_path: Path, vendor: Vendor) -> tuple[Settings, str]:
+    from specivo_speech.api.main import app
+    from specivo_speech.core.settings import get_settings
+
+    settings = _api_settings(tmp_path, enabled=True)
+    app.dependency_overrides[get_settings] = lambda: settings
+    _all_on(north, vendor.url)
+    upload = await client.post("/v1/files", headers=_headers(), files={"file": ("a.flac", b"x", "audio/flac")})
+    assert upload.status_code == 201
+    file_id = uuid.UUID(upload.json()["id"])
+    # the media worker's part: a recognition copy of real (synthetic) audio
+    helpers.add_recognition_copy(helpers.store_of(settings), north.context, file_id, content=_flac())
+    resp = await client.post("/v1/transcriptions", headers=_headers(), json=_transcription(str(file_id)))
+    assert resp.status_code == 202, resp.text
+    return settings, resp.json()["id"]
+
+
+async def test_with_every_level_on_a_job_runs_remotely_and_says_so(
+    client: AsyncClient,
+    north: Tenant,
+    remote_worker: None,
+    remote_catalogue: Catalogue,
+    tmp_path: Path,
+    vendor: Vendor,
+    worker_env: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    settings, job_id = await _submit_remote(client, north, tmp_path, vendor)
+    _run_one(settings, remote_catalogue)
+    job = (await client.get(f"/v1/jobs/{job_id}", headers=_headers())).json()
+    assert job["status"] == "succeeded", job
+    (call,) = vendor.calls
+    assert call["path"] == "/v1/audio/transcriptions"
+    assert call["headers"]["Authorization"] == f"Bearer {SECRET}"
+    assert b"fLaC" in call["body"] and b'name="model"' in call["body"] and b"example-model" in call["body"]
+    # nothing of the tenant, the job or the upload goes with it
+    assert job_id.encode() not in call["body"] and str(north.id).encode() not in call["body"]
+    assert b"a.flac" not in call["body"]
+    # the transcript says where the recognition ran
+    transcript = (await client.get(f"/v1/jobs/{job_id}/transcript", headers=_headers())).json()
+    stages = {s["stage"]: s for s in transcript["stages"]}
+    recognition = stages["recognition"]
+    assert (recognition["location"], recognition["vendor"]) == ("remote", VENDOR)
+    assert "device" not in recognition or recognition["device"] is None
+    assert stages["vad"]["location"] == "local"
+    assert transcript["segments"][0]["text"] == "Good morning."
+    # usage: the call (vendor, cost estimated from the catalogue's price) and the job
+    rows = {r["kind"]: r for r in _rows(usage_records)}
+    remote_call = rows[usage.REMOTE_CALL]
+    assert (remote_call["location"], remote_call["vendor"], remote_call["audio_ms"]) == ("remote", VENDOR, 1500)
+    assert remote_call["cost_micros"] == 150 and remote_call["currency"] == "USD" and remote_call["cost_estimated"]
+    assert remote_call["vendor_request_id"] == "req-0001" and remote_call["bytes_out"] > 0
+    assert job["result"]["remote_usage"] == [
+        {
+            "vendor": VENDOR,
+            "model": REMOTE_ID,
+            "calls": 1,
+            "audio_ms": 1500,
+            "cost_micros": 150,
+            "currency": "USD",
+            "cost_estimated": True,
+        }
+    ]
+    # the remote call's audio is not counted twice against the batch audio quota
+    with begin() as conn:
+        assert (
+            consumption.used_audio_ms(conn, north.context, "day", recognize=False) == rows["transcription"]["audio_ms"]
+        )
+    # the audit row of the dispatch: where it went, never content or the secret
+    (dispatched,) = [r for r in _rows(audit_log) if r["action"] == "remote.dispatched"]
+    details = dispatched["details"]
+    assert (details["job_id"], details["vendor"], details["endpoint_host"]) == (job_id, VENDOR, "127.0.0.1")
+    assert details["credential_scope"] == "deployment" and details["chunks"] == 1 and details["audio_ms"] == 1500
+    _never_shows_the_secret(caplog, job)
+
+
+def _never_shows_the_secret(caplog: pytest.LogCaptureFixture, *answers: Any) -> None:
+    assert SECRET not in caplog.text
+    for answer in answers:
+        assert SECRET not in json.dumps(answer, default=str)
+    for table in (jobs, audit_log, usage_records):
+        assert SECRET not in json.dumps(_rows(table), default=str)
+    for row in _rows(vendor_credentials_table()):
+        assert SECRET not in row["sealed_secret"]
+
+
+def vendor_credentials_table():
+    from specivo_speech.store.tables import deployment_vendor_credentials
+
+    return deployment_vendor_credentials
+
+
+async def test_the_policy_is_checked_again_when_the_job_runs(
+    client: AsyncClient,
+    north: Tenant,
+    remote_worker: None,
+    remote_catalogue: Catalogue,
+    tmp_path: Path,
+    vendor: Vendor,
+    worker_env: None,
+) -> None:
+    settings, job_id = await _submit_remote(client, north, tmp_path, vendor)
+    _allow_tenant(north, vendors=[])  # the tenant withdraws the vendor after the submit
+    _run_one(settings, remote_catalogue)
+    job = (await client.get(f"/v1/jobs/{job_id}", headers=_headers())).json()
+    assert job["status"] == "failed" and job["error"]["code"] == "policy_forbids_remote"
+    assert vendor.calls == []
+    assert not [r for r in _rows(audit_log) if r["action"] == "remote.dispatched"]
+
+
+async def test_a_worker_with_remote_engines_off_sends_nothing(
+    client: AsyncClient,
+    north: Tenant,
+    remote_worker: None,
+    remote_catalogue: Catalogue,
+    tmp_path: Path,
+    vendor: Vendor,
+    worker_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings, job_id = await _submit_remote(client, north, tmp_path, vendor)
+    monkeypatch.setenv("REMOTE_ENGINES_ENABLED", "false")
+    _run_one(settings, remote_catalogue)
+    job = (await client.get(f"/v1/jobs/{job_id}", headers=_headers())).json()
+    assert job["status"] == "failed" and job["error"]["code"] == "policy_forbids_remote"
+    assert vendor.calls == []
+
+
+async def test_a_vendor_refusal_never_shows_the_secret(
+    client: AsyncClient,
+    north: Tenant,
+    remote_worker: None,
+    remote_catalogue: Catalogue,
+    tmp_path: Path,
+    vendor: Vendor,
+    worker_env: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    vendor.status = 401
+    vendor.answer = {"error": {"message": f"invalid key {SECRET}"}}  # a vendor that echoes the key back
+    settings, job_id = await _submit_remote(client, north, tmp_path, vendor)
+    _run_one(settings, remote_catalogue)
+    job = (await client.get(f"/v1/jobs/{job_id}", headers=_headers())).json()
+    assert job["status"] == "failed" and job["error"]["code"] == "remote_refused"
+    events = (await client.get(f"/v1/jobs/{job_id}/events", headers=_headers())).json()
+    _never_shows_the_secret(caplog, job, events)
+
+
+# -- 4. the adapter on its own --------------------------------------------------------------
+
+
+@dataclass
+class _Log:
+    dispatched: list[tuple[str, int, int]] = field(default_factory=list)
+    calls: list[contract.RemoteUsage] = field(default_factory=list)
+
+    def dispatching(self, info: contract.VendorInfo, model_id: str, chunks: int, audio_ms: int) -> None:
+        self.dispatched.append((info.endpoint_host, chunks, audio_ms))
+
+    def called(self, info: contract.VendorInfo, model_id: str, used: contract.RemoteUsage) -> None:
+        self.calls.append(used)
+
+
+class _Ctx:
+    def check(self) -> None:
+        pass
+
+
+def _adapter(
+    url: str, scope: str = "deployment", log: _Log | None = None
+) -> transcriptions.AudioTranscriptionsRecognizer:
+    entry = ModelEntry.model_validate(REMOTE_ENTRY)
+    credential = contract.Credential(new_id(), scope, VENDOR, url, None, contract.Secret(SECRET))  # ty: ignore[invalid-argument-type]
+    policy = egress.EgressPolicy(
+        allow=(ipaddress.ip_network("127.0.0.0/8"),) if scope == "deployment" else (),
+        http_loopback=scope == "deployment",
+    )
+    dispatch = log or _Log()
+    return transcriptions.AudioTranscriptionsRecognizer(entry, credential, contract.Transport(policy), dispatch)
+
+
+def _recognize(adapter: Any, tmp_path: Path) -> list[Any]:
+    path = tmp_path / "audio.flac"
+    path.write_bytes(_flac())
+    chunks = [Chunk(0, 0, 1500, language="en")]
+    from specivo_speech.stages.types import RecognizeOptions
+
+    return list(adapter.recognize(AudioRef(path=path, duration_ms=1500), chunks, RecognizeOptions(), ctx=_Ctx()))
+
+
+def test_the_adapter_reads_the_vendor_answer(vendor: Vendor, tmp_path: Path) -> None:
+    vendor.answer = {**vendor.answer, "usage": {"cost": 0.0002, "currency": "EUR"}}
+    log = _Log()
+    (result,) = _recognize(_adapter(vendor.url, log=log), tmp_path)
+    assert result.segments[0].text == "Good morning." and result.language == "en"
+    assert log.dispatched == [("127.0.0.1", 1, 1500)]
+    (used,) = log.calls
+    assert (used.cost_micros, used.currency, used.estimated) == (200, "EUR", False)
+
+
+@pytest.mark.parametrize(("status", "error"), [(429, TransientStageError), (503, TransientStageError)])
+def test_a_busy_vendor_is_retried(vendor: Vendor, tmp_path: Path, status: int, error: type[Exception]) -> None:
+    vendor.status = status
+    with pytest.raises(error):
+        _recognize(_adapter(vendor.url), tmp_path)
+
+
+def test_a_vendor_answer_too_large_fails_the_stage(vendor: Vendor, tmp_path: Path) -> None:
+    vendor.answer = {**vendor.answer, "text": "x" * 10000}
+    adapter = _adapter(vendor.url)
+    adapter.transport = contract.Transport(adapter.transport.policy, max_response_bytes=4096)
+    with pytest.raises(PermanentStageError) as caught:
+        _recognize(adapter, tmp_path)
+    assert caught.value.code == "remote_refused"
+
+
+def test_a_refusing_vendor_fails_the_stage(vendor: Vendor, tmp_path: Path) -> None:
+    vendor.status = 400
+    with pytest.raises(PermanentStageError) as caught:
+        _recognize(_adapter(vendor.url), tmp_path)
+    assert caught.value.code == "remote_refused" and SECRET not in str(caught.value)
+
+
+def test_the_secret_never_shows_in_a_repr() -> None:
+    credential = contract.Credential(
+        new_id(), "tenant", VENDOR, "https://api.example.com", None, contract.Secret(SECRET)
+    )
+    assert SECRET not in repr(credential) and SECRET not in str(credential.secret)
+    import pickle
+
+    with pytest.raises(TypeError):
+        pickle.dumps(credential.secret)
+
+
+def test_a_vendor_url_that_resolves_to_a_private_address_is_refused(
+    vendor: Vendor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tenant's credential names a public host that resolves to a private address: the
+    stage stops before the audit row, and nothing reaches the address."""
+    monkeypatch.setattr(egress, "resolve", lambda host, port, timeout: [ipaddress.ip_address("10.20.30.40")])
+    log = _Log()
+    with pytest.raises(PermanentStageError) as caught:
+        _recognize(_adapter("https://api.example.com/v1", scope="tenant", log=log), tmp_path)
+    assert caught.value.code == "remote_unavailable"
+    assert log.dispatched == [] and log.calls == []
+    with pytest.raises(egress.EgressRefused):
+        credentials.check_endpoint(
+            "https://api.example.com/v1", credentials.endpoint_policy(_remote_settings(), "tenant")
+        )
+
+
+def _remote_settings() -> Any:
+    from specivo_speech.core.settings_remote import RemoteEngineSettings
+
+    return RemoteEngineSettings(REMOTE_ENGINES_ALLOW_CIDRS="10.0.0.0/8")
+
+
+def test_a_tenant_credential_never_reaches_the_deployment_networks() -> None:
+    settings = _remote_settings()
+    assert credentials.endpoint_policy(settings, "tenant").allow == ()
+    assert credentials.endpoint_policy(settings, "deployment").allow == (ipaddress.ip_network("10.0.0.0/8"),)
+    with pytest.raises(egress.EgressRefused):
+        credentials.check_endpoint("http://api.example.com/v1", credentials.endpoint_policy(settings, "tenant"))
+
+
+# -- 5. the credentials API -----------------------------------------------------------------
+
+
+async def test_a_tenant_stores_lists_and_deletes_its_credential(
+    client: AsyncClient, north: Tenant, south: Tenant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(egress, "resolve", lambda host, port, timeout: [ipaddress.ip_address("93.184.216.34")])
+    body = {"vendor": VENDOR, "endpoint": "https://api.example.com/v1", "secret": SECRET, "region": "eu-west"}
+    created = await client.post("/v1/vendor-credentials", headers=auth_headers(), json=body)
+    assert created.status_code == 201, created.text
+    shown = created.json()
+    assert "secret" not in shown and (shown["vendor"], shown["scope"], shown["region"]) == (VENDOR, "tenant", "eu-west")
+    listed = (await client.get("/v1/vendor-credentials", headers=auth_headers())).json()
+    assert [c["id"] for c in listed["data"]] == [shown["id"]]
+    from tests.conftest import other_headers
+
+    assert (await client.get("/v1/vendor-credentials", headers=other_headers())).json()["data"] == []
+    gone = await client.delete(f"/v1/vendor-credentials/{shown['id']}", headers=other_headers())
+    assert gone.status_code == 404
+    # the stored secret is sealed to this row and tenant
+    with begin() as conn:
+        row = vendor_credentials.get_for_vendor(conn, north.context, VENDOR)
+    assert row is not None and SECRET not in row.sealed_secret
+    box = secret_box(TEST_SECRET_KEY)
+    assert box is not None and credentials.unseal(box, row.sealed_secret, north.id, row.id) == SECRET
+    actions = [r["action"] for r in _rows(audit_log)]
+    assert "vendor_credential.created" in actions
+    assert (await client.delete(f"/v1/vendor-credentials/{shown['id']}", headers=auth_headers())).status_code == 204
+    assert "vendor_credential.deleted" in [r["action"] for r in _rows(audit_log)]
+    _never_shows_the_secret(caplog, shown, listed)
+
+
+async def test_a_credential_endpoint_on_a_private_address_is_refused(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(egress, "resolve", lambda host, port, timeout: [ipaddress.ip_address("192.168.1.10")])
+    body = {"vendor": VENDOR, "endpoint": "https://api.example.com/v1", "secret": SECRET}
+    resp = await client.post("/v1/vendor-credentials", headers=auth_headers(), json=body)
+    assert resp.status_code == 422
+    assert resp.json()["error"]["fields"][0]["field"] == "endpoint" and SECRET not in resp.text
+    body["endpoint"] = "http://api.example.com/v1"
+    resp = await client.post("/v1/vendor-credentials", headers=auth_headers(), json=body)
+    assert resp.status_code == 422
+
+
+async def test_credentials_need_the_admin_scope_and_a_secret_key(
+    client: AsyncClient, north: Tenant, tmp_path: Path
+) -> None:
+    store_key(north, _key(), ["batch"], name="batch")
+    body = {"vendor": VENDOR, "endpoint": "https://api.example.com/v1", "secret": SECRET}
+    resp = await client.post("/v1/vendor-credentials", headers=_headers(), json=body)
+    assert resp.status_code == 403
+    from specivo_speech.api.main import app
+    from specivo_speech.core.settings import get_settings
+
+    no_key = get_test_settings(tmp_path).model_copy(update={"speech_secret_key": None})
+    app.dependency_overrides[get_settings] = lambda: no_key
+    resp = await client.post("/v1/vendor-credentials", headers=auth_headers(), json=body)
+    assert resp.status_code == 503 and resp.json()["error"]["code"] == "remote_engines_unavailable"
+
+
+def test_a_tenant_credential_wins_over_the_deployments(north: Tenant) -> None:
+    _deployment_credential("https://deployment.example.com/v1", region="us-east")
+    with begin() as conn:
+        assert vendor_credentials.vendors_with_credentials(conn, north.context) == {VENDOR: "us-east"}
+        own = NewCredential(new_id(), VENDOR, "https://own.example.com/v1", "sealed", region="eu-west")
+        vendor_credentials.put(conn, north.context, own)
+        found = vendor_credentials.effective(conn, north.context, VENDOR)
+        assert found is not None and found.scope == "tenant" and found.endpoint == "https://own.example.com/v1"
+        assert vendor_credentials.vendors_with_credentials(conn, north.context) == {VENDOR: "eu-west"}
+
+
+# -- 6. the command line --------------------------------------------------------------------
+
+
+def test_the_remote_command(north: Tenant, worker_env: None, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from specivo_speech.cli.remote import main
+
+    store_key(north, _key(), ["batch"], name="remote")
+    with begin() as conn:
+        prefix = keys.list_for_tenant(conn, north.context)[0].prefix
+    assert main(["key", prefix, "on"]) == 0
+    assert main(["tenant", "north", "--vendors", VENDOR, "--regions", "eu-west"]) == 0
+    monkeypatch.setenv("VENDOR_SECRET", SECRET)
+    add = ["credentials", "add", "--vendor", VENDOR, "--endpoint", "http://127.0.0.1:9/v1", "--region", "eu-west"]
+    assert main([*add, "--secret-env", "VENDOR_SECRET"]) == 0
+    # a tenant's credential may not use the deployment's loopback allowance
+    assert main([*add, "--secret-env", "VENDOR_SECRET", "--tenant", "north"]) == 1
+    assert main(["credentials", "list"]) == 0
+    assert main(["show", "north"]) == 0
+    out = capsys.readouterr()
+    assert SECRET not in out.out + out.err
+    assert "eu-west" in out.out and "enabled" in out.out
+    with begin() as conn:
+        own = tenants.get_own(conn, north.context)
+        assert own is not None and own.policy["remote_vendors"] == [VENDOR]
+        auth = keys.find_by_hash(conn, keys_hash(_key()))
+        assert auth is not None and auth.remote_allowed
+        assert vendor_credentials.get_deployment(conn, VENDOR) is not None
+    actions = [r["action"] for r in _rows(audit_log)]
+    assert {"key.remote_changed", "tenant.settings_changed", "vendor_credential.created"} <= set(actions)
+    assert main(["credentials", "remove", "--vendor", VENDOR]) == 0
+    assert main(["tenant", "north", "--vendors", "none", "--regions", "any"]) == 0
+    with begin() as conn:
+        own = tenants.get_own(conn, north.context)
+        assert own is not None and "remote_vendors" not in own.policy and "remote_regions" not in own.policy
+
+
+def keys_hash(key: str) -> str:
+    from specivo_speech.core import keys as keygen
+
+    return keygen.hash_key(key)

@@ -77,6 +77,7 @@ class TestCreateFromAFile:
                 "word_timings": "preferred",
                 "diarization": {"mode": "preferred"},
                 "retention": {"source": "keep"},
+                "processing": "any",
             },
             "conversion": None,  # the member of another job type (added in 0.2.0)
             "edit": None,

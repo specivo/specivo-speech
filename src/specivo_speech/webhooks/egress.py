@@ -412,3 +412,109 @@ def post(
         deadline.cancel()
         if conn is not None:
             conn.close()
+
+
+# -- a request with an answer to read (remote engines, added in 0.4.0) -------------------
+
+
+class AnswerTooLarge(Exception):
+    """The answer's body is longer than the caller allows (nothing of it is kept)."""
+
+
+@dataclass(frozen=True, slots=True)
+class Reply:
+    """A whole bounded answer: the status, the headers the caller asked for (lower-case
+    names) and the body."""
+
+    status: int
+    headers: Mapping[str, str]
+    body: bytes
+
+
+def _tighten(sock: socket.socket, deadline: Deadline) -> None:
+    """The next read's timeout: what is left of the deadline (``SendFailed`` once it has
+    passed). A connection the answer closes has given its socket to the response, which
+    refuses a new timeout: the one set before ``getresponse()`` stays, and the deadline is
+    still checked before every read."""
+    left = deadline.step()
+    try:
+        sock.settimeout(left)
+    except OSError:
+        pass
+
+
+def _read_reply(conn: http.client.HTTPConnection, sock: socket.socket, deadline: Deadline, outgoing: Outgoing) -> Reply:
+    """The answer, read whole. ``sock`` is kept by the caller: ``getresponse()`` drops it from
+    the connection when the answer closes the connection (its body is still to be read)."""
+    keep_headers, max_bytes = [h.lower() for h in outgoing.keep_headers], outgoing.max_bytes
+    sock.settimeout(deadline.step())
+    response = conn.getresponse()
+    try:
+        headers = {name: value for name in keep_headers if (value := response.getheader(name)) is not None}
+        body = bytearray()
+        while len(body) <= max_bytes:
+            _tighten(sock, deadline)
+            part = response.read(min(65536, max_bytes + 1 - len(body)))
+            if not part:
+                break
+            body += part
+        if len(body) > max_bytes:
+            raise AnswerTooLarge(f"the answer is longer than {max_bytes} bytes")
+        return Reply(response.status, headers, bytes(body))
+    finally:
+        response.close()
+
+
+@dataclass(frozen=True, slots=True)
+class Outgoing:
+    """One request for ``request``: what is sent, and its limits. ``connect_timeout`` bounds
+    each connect step (None: the whole ``timeout``); ``keep_headers`` are the answer's
+    headers the caller reads."""
+
+    method: str
+    url: str
+    body: bytes
+    headers: Mapping[str, str]
+    timeout: float
+    connect_timeout: float | None = None
+    max_bytes: int = MAX_RESPONSE_BYTES
+    keep_headers: Sequence[str] = ()
+
+    def __repr__(self) -> str:  # never the URL or the headers (they carry credentials)
+        return f"Outgoing({self.method}, {len(self.body)} bytes)"
+
+
+def request(outgoing: Outgoing, policy: EgressPolicy) -> Reply:
+    """One checked request whose answer is read whole, up to ``max_bytes`` (a longer one is
+    ``AnswerTooLarge``). The same rules as ``post``: resolved once, every address checked,
+    the connection made to a checked address, no redirects followed (a 3xx is a reply), no
+    proxy, cookies or decompression, one deadline of ``timeout`` seconds (each connect step
+    at most ``connect_timeout``). Raises ``EgressRefused`` or ``SendFailed``; any HTTP
+    status is a ``Reply``. Neither the URL nor the headers ever appear in an error."""
+    timeout, connect_timeout = outgoing.timeout, outgoing.connect_timeout
+    target = parse_url(outgoing.url)
+    deadline = Deadline(timeout)
+    connecting = Deadline(min(timeout, connect_timeout)) if connect_timeout else deadline
+    conn: http.client.HTTPConnection | None = None
+    sock: socket.socket | None = None
+    try:
+        conn = connected(target, policy, connecting)
+        connecting.cancel()  # connected: from here the whole call's deadline watches the socket
+        sock = conn.sock
+        assert sock is not None
+        deadline.watch(sock)
+        headers = {"Host": target.host_header, **outgoing.headers}
+        conn.request(outgoing.method, target.path, body=outgoing.body, headers=headers)
+        return _read_reply(conn, sock, deadline, outgoing)
+    except (EgressRefused, SendFailed, AnswerTooLarge):
+        raise
+    except (OSError, http.client.HTTPException) as exc:
+        raise failure(exc, deadline) from exc
+    finally:
+        deadline.cancel()
+        if connecting is not deadline:
+            connecting.cancel()
+        if conn is not None:
+            conn.close()
+        if sock is not None:
+            sock.close()

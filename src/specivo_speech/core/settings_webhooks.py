@@ -29,7 +29,36 @@ def _comma_list(value: Any) -> Any:
     return value
 
 
-class WebhookSettings(SettingsBase):
+class SecretKeySettings(SettingsBase):
+    """``SPEECH_SECRET_KEY``: what seals the secrets stored in the database (webhook signing
+    secrets, fetch URLs, vendor credentials). The API, the housekeeper and, for remote
+    engines, the batch daemon read it."""
+
+    model_config = _COMMON
+
+    # The key that seals secrets stored in the database with AES-256-GCM. At least 32
+    # characters; unset: webhook endpoints and vendor credentials cannot be created (503)
+    # and nothing that needs a sealed secret is sent.
+    speech_secret_key: SecretStr | None = Field(default=None, alias="SPEECH_SECRET_KEY")
+    # Earlier keys (comma-separated) still opened, so the key can be rotated: set the new
+    # key, list the old one here, and secrets sealed with it keep working.
+    speech_previous_secret_keys: SecretStr | None = Field(default=None, alias="SPEECH_PREVIOUS_SECRET_KEYS")
+
+    @field_validator("speech_secret_key")
+    @classmethod
+    def _long_key(cls, v: SecretStr | None) -> SecretStr | None:
+        if v is not None and len(v.get_secret_value().strip()) < SECRET_KEY_MIN_CHARS:
+            raise ValueError(f"SPEECH_SECRET_KEY must be at least {SECRET_KEY_MIN_CHARS} characters")
+        return v
+
+    def secret_keys(self) -> tuple[str | None, tuple[str, ...]]:
+        """The current secret key (None when unset) and the earlier ones."""
+        current = self.speech_secret_key.get_secret_value().strip() if self.speech_secret_key else None
+        previous = self.speech_previous_secret_keys.get_secret_value() if self.speech_previous_secret_keys else ""
+        return current, tuple(k.strip() for k in previous.split(",") if k.strip())
+
+
+class WebhookSettings(SecretKeySettings):
     """Webhooks (``webhooks``): secrets at rest, the egress rules, and delivery.
 
     The API reads the secret key (to seal a new endpoint's signing secret), the egress
@@ -39,13 +68,6 @@ class WebhookSettings(SettingsBase):
 
     model_config = _COMMON
 
-    # The key that seals secrets stored in the database (webhook signing secrets) with
-    # AES-256-GCM. At least 32 characters; unset: webhook endpoints cannot be created
-    # (503 `webhooks_unavailable`) and none is delivered.
-    speech_secret_key: SecretStr | None = Field(default=None, alias="SPEECH_SECRET_KEY")
-    # Earlier keys (comma-separated) still opened, so the key can be rotated: set the new
-    # key, list the old one here, and secrets sealed with it keep working.
-    speech_previous_secret_keys: SecretStr | None = Field(default=None, alias="SPEECH_PREVIOUS_SECRET_KEYS")
     # Networks a webhook may call although they are private, loopback or link-local
     # (comma-separated CIDRs, e.g. 10.20.0.0/16). Only a deployment can allow them.
     egress_allow_cidrs: Annotated[tuple[str, ...], BeforeValidator(_comma_list), NoDecode] = Field(
@@ -84,13 +106,6 @@ class WebhookSettings(SettingsBase):
     # Delivery rows are deleted this long after they were made.
     webhook_deliveries_keep_days: float = Field(default=30.0, gt=0, alias="WEBHOOK_DELIVERIES_KEEP_DAYS")
 
-    @field_validator("speech_secret_key")
-    @classmethod
-    def _long_key(cls, v: SecretStr | None) -> SecretStr | None:
-        if v is not None and len(v.get_secret_value().strip()) < SECRET_KEY_MIN_CHARS:
-            raise ValueError(f"SPEECH_SECRET_KEY must be at least {SECRET_KEY_MIN_CHARS} characters")
-        return v
-
     @field_validator("egress_allow_cidrs")
     @classmethod
     def _networks(cls, v: tuple[str, ...]) -> tuple[str, ...]:
@@ -108,9 +123,3 @@ class WebhookSettings(SettingsBase):
         if not delays or len(delays) > 20 or any(d < 0 or d > 7 * 86400 for d in delays):
             raise ValueError("WEBHOOK_RETRY_SCHEDULE: 1 to 20 comma-separated delays in seconds, each up to 7 days")
         return delays
-
-    def secret_keys(self) -> tuple[str | None, tuple[str, ...]]:
-        """The current secret key (None when unset) and the earlier ones."""
-        current = self.speech_secret_key.get_secret_value().strip() if self.speech_secret_key else None
-        previous = self.speech_previous_secret_keys.get_secret_value() if self.speech_previous_secret_keys else ""
-        return current, tuple(k.strip() for k in previous.split(",") if k.strip())

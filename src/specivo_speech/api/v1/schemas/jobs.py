@@ -151,6 +151,11 @@ class TranscriptionSettings(ResponseModel):
     word_timings: WordTimings
     diarization: DiarizationSettings
     retention: RetentionSettings
+    processing: str | None = open_string(
+        ("any", "local"),
+        "The request's `processing` (`any` or `local`); absent on jobs submitted before 0.4.0. Added in 0.4.0.",
+        default=None,
+    )
 
 
 class JobExpiry(ResponseModel):
@@ -227,6 +232,20 @@ class TimeMap(ResponseModel):
     )
 
 
+class RemoteUsage(ResponseModel):
+    """What a transcription sent to one remote engine (added in 0.4.0)."""
+
+    vendor: str
+    model: str = Field(description="The catalogue id of the remote model.")
+    calls: int = Field(ge=0, description="Calls made to the vendor (one per chunk, retries included).")
+    audio_ms: int = Field(ge=0, description="Audio the vendor billed or received, in milliseconds.")
+    cost_micros: int | None = Field(
+        default=None, description="Millionths of `currency`: the vendor's figure, else an estimate (`cost_estimated`)."
+    )
+    currency: str | None = None
+    cost_estimated: bool = False
+
+
 class JobResult(ResponseModel):
     transcript_id: uuid.UUID | None = Field(default=None, description="Transcriptions: the transcript.")
     transcript_expires_at: datetime | None = Field(
@@ -234,6 +253,11 @@ class JobResult(ResponseModel):
         description="Transcriptions: when retention deletes the transcript (`request.expiry.transcript_days` after "
         "it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript "
         "is kept until deleted, or is already gone. Added in 0.3.0.",
+    )
+    remote_usage: list[RemoteUsage] | None = Field(
+        default=None,
+        description="Transcriptions that ran a stage on a remote engine: per vendor and model, the calls, the audio "
+        "sent and the cost. Absent when nothing left the deployment. Added in 0.4.0.",
     )
     output_file_ids: list[uuid.UUID] | None = Field(
         default=None,

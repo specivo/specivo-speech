@@ -303,7 +303,7 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "engines import only core, registry and stages"
+name = "engines import only core, registry and stages (remote engines also the egress checks)"
 type = "forbidden"
 source_modules = ["specivo_speech.engines"]
 forbidden_modules = [
@@ -316,6 +316,13 @@ forbidden_modules = [
     "specivo_speech.transcript",
     "specivo_speech.media",
     "specivo_speech.cli",
+    "specivo_speech.blob",
+    "specivo_speech.housekeeper",
+    "specivo_speech.urlfetch",
+    "specivo_speech.webhooks.dispatch",
+    "specivo_speech.webhooks.events",
+    "specivo_speech.webhooks.signing",
+    "specivo_speech.webhooks.vendor_credentials",
 ]
 
 [[tool.importlinter.contracts]]

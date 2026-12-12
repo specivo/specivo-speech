@@ -254,6 +254,9 @@ class ModelPool:
     # the catalogue's figure was measured at counts more decode memory.
     gigaam_batch_size: int = GIGAAM_DECODE_BATCH_SIZE
     adapters: Mapping[str, Callable[[], Any]] = field(default_factory=lambda: dict(ADAPTERS))
+    # Remote models this worker may run (``REMOTE_ENGINES_ENABLED``; ``engines.remote``):
+    # registered with the loadable ones, never loaded here (the job makes their adapter).
+    remote: tuple[str, ...] = ()
     clock: Callable[[], float] = time.monotonic
     gpu_probe: Callable[[str], int | None] = memory.gpu_memory_mb
     stats: PoolStats = field(default_factory=PoolStats)
@@ -277,7 +280,7 @@ class ModelPool:
         """The catalogue ids this worker can load: installed, adapter importable, listed
         for the device it would load them on (diarizers: the diarization device;
         everything else: the worker's device), and small enough for the budget left
-        beside the warm models."""
+        beside the warm models; then the remote models this worker may run."""
         diarize = self.diarize_device or self.device
         found = set(installed.loadable_ids(self.catalogue, self.models_dir, [self.device]))
         if diarize != self.device:
@@ -287,7 +290,8 @@ class ModelPool:
                 for i in installed.loadable_ids(self.catalogue, self.models_dir, [diarize])
                 if self.catalogue.entries[i].kind == "diarizer"
             }
-        return [e.id for e in self.catalogue if e.id in found and self._fits_ever(e)]
+        local = [e.id for e in self.catalogue if e.id in found and self._fits_ever(e)]
+        return local + [i for i in self.remote if i in self.catalogue and i not in local]
 
     def loadable_entries(self) -> list[ModelEntry]:
         """The catalogue entries of ``loadable()``."""

@@ -39,6 +39,7 @@ _KEY_COLUMNS = (
     api_keys.c.created_at,
     api_keys.c.last_used_at,
     api_keys.c.revoked_at,
+    api_keys.c.remote_allowed,
     _USED_RECENTLY,
 )
 
@@ -155,6 +156,18 @@ def set_rate_limits(conn: Connection, prefix: str, rate_limits: dict[str, Any] |
 
 
 @cross_tenant
+def set_remote_allowed(conn: Connection, prefix: str, allowed: bool) -> bool:
+    """Whether the active key with this prefix may send audio to remote engines (within
+    its tenant's policy). Added in 0.4.0."""
+    stmt = (
+        update(api_keys)
+        .where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None))
+        .values(remote_allowed=allowed)
+    )
+    return changed(conn.execute(stmt))
+
+
+@cross_tenant
 def revoke_by_prefix(conn: Connection, prefix: str) -> bool:
     stmt = (
         update(api_keys).where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None)).values(revoked_at=utcnow())
@@ -175,6 +188,7 @@ def list_all(conn: Connection, tenant_name: str | None = None) -> list[KeyListin
             api_keys.c.last_used_at,
             api_keys.c.revoked_at,
             api_keys.c.expires_at,
+            api_keys.c.remote_allowed,
             and_(api_keys.c.expires_at.is_not(None), api_keys.c.expires_at <= utcnow()).label("expired"),
         )
         .join(tenants, tenants.c.id == api_keys.c.tenant_id)

@@ -26,7 +26,19 @@ class Usage:
     audio_ms: int = 0
     compute_ms: int = 0
     device: str | None = None
+    # A remote call (kind ``remote_call``, added in 0.4.0): where it went and what it cost.
+    location: str = "local"
+    vendor: str | None = None
+    bytes_out: int | None = None
+    cost_micros: int | None = None
+    currency: str | None = None
+    cost_estimated: bool = False
+    vendor_request_id: str | None = None
 
+
+# One call to a remote engine (a usage record per call). Its audio is also in the job's own
+# ``transcription`` record, so the audio quotas leave it out (``consumption``).
+REMOTE_CALL = "remote_call"
 
 _MEDIA_KINDS = frozenset({pools.CONVERSION, pools.EDIT})
 
@@ -39,7 +51,7 @@ def add(conn: Connection, tenant: TenantContext, record: Usage) -> None:
     labels = (
         metrics.label(record.kind),
         metrics.label(record.model_id),
-        metrics.LOCAL,
+        metrics.label(record.location),
         metrics.tenant(tenant.tenant_id),
     )
     metrics.AUDIO_PROCESSED.labels(*labels).inc(max(0, record.audio_ms) / 1000)

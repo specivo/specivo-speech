@@ -8,7 +8,8 @@ within ``LIVE_WORKER_SECS``). Any of them may claim a job, so a model is availab
 when **every** one of them can load it (the intersection; a worker that lacks a model
 others have is logged). The planner routes to exactly these models, and
 ``GET /v1/capabilities`` and ``GET /v1/models`` show them, so the answer matches what
-runs. Every model is local today, so no tenant or key policy narrows the list yet.
+runs. Remote models (added in 0.4.0) are narrowed per key by the processing policy
+(``services.remote``) before they are planned or shown.
 
 ``conversion_presets`` (added in 0.3.0) comes from the encoders the live workers of the
 ``media`` pool found in their ffmpeg at start (``workers.encoders``): a preset is
@@ -167,7 +168,7 @@ def capabilities(snap: Snapshot, settings: Settings) -> Capabilities:
             language_detection=any(e.detects_language for e in recognizers),
             word_timings=word_timings,
             url_fetch=False,
-            remote_engines=False,
+            remote_engines=any(e.location == "remote" for e in recognizers),
             streaming=False,
         ),
         limits=Limits(max_upload_bytes=settings.max_upload_bytes),

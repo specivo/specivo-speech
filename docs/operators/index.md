@@ -153,6 +153,7 @@ throttled key lookups, migrations, role grants) are kept apart from the logs, in
 - [Models](models.md)
 - [Blob storage](blob-storage.md)
 - [Retention and deletion](retention.md) (added in 0.2.0)
+- [Remote engines](remote-engines.md) (added in 0.4.0)
 - [Tenants and keys](tenants-and-keys.md)
 - [Production checklist](production.md)
 - [Upgrading](../upgrading.md)

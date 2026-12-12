@@ -40,6 +40,7 @@ def test_every_documented_command_exists() -> None:
         "tenants",
         "keys",
         "models",
+        "remote",
         "retention",
         "audit",
         "roles",
@@ -109,6 +110,7 @@ _SUBCOMMANDS = [
     "tenants",
     "keys",
     "models",
+    "remote",
     "retention",
     "audit",
     "roles",
@@ -166,10 +168,13 @@ def test_the_base_install_wrapper_blocks_the_extras(tmp_path) -> None:
     assert "not in the base install:" in done.stderr
 
 
+_NEEDS_A_SUBCOMMAND = ("keys", "tenants", "models", "remote", "retention", "audit", "roles")
+
+
 @pytest.mark.parametrize(
     "command",
-    [[name] for name in _SUBCOMMANDS if name not in ("keys", "tenants", "models", "retention", "audit", "roles")]
-    + [["keys", "list"], ["tenants", "list"], ["models", "list"], ["retention", "backfill"]]
+    [[name] for name in _SUBCOMMANDS if name not in _NEEDS_A_SUBCOMMAND]
+    + [["keys", "list"], ["tenants", "list"], ["models", "list"], ["retention", "backfill"], ["remote", "show", "x"]]
     + [["audit", "list"], ["roles", "sql"]],
     ids=" ".join,
 )

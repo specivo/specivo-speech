@@ -78,6 +78,7 @@ from specivo_speech.core.settings_limits import (
     RunningLimitSettings,
 )
 from specivo_speech.core.settings_observability import ObservabilitySettings
+from specivo_speech.core.settings_remote import RemoteCallSettings, RemoteEngineSettings
 from specivo_speech.core.settings_webhooks import WebhookSettings
 
 if TYPE_CHECKING:
@@ -313,6 +314,7 @@ class Settings(
     JobSettings,
     WebhookSettings,
     UrlFetchSettings,
+    RemoteEngineSettings,
     RetentionSettings,
     QuotaSettings,
     MediaBudgetSettings,
@@ -570,6 +572,12 @@ def load_engine_settings() -> EngineSettings:
     return EngineSettings()
 
 
+def load_remote_settings() -> RemoteCallSettings:
+    """The remote engine settings, fresh from the environment on every call (the worker
+    reads them for each job that runs a remote model)."""
+    return RemoteCallSettings()
+
+
 # A pool name: also part of the notification channel ``speech_jobs_<pool>``.
 POOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,39}$"
 
@@ -665,6 +673,7 @@ class DaemonSettings(
     QueueSettings,
     MediaSettings,
     EngineSettings,
+    RemoteEngineSettings,
     BlobSettings,
     ObservabilitySettings,
     DatabaseSettings,
@@ -674,10 +683,12 @@ class DaemonSettings(
     No webhook, egress or blob sweep settings (``WebhookSettings``, ``BlobSweepSettings``):
     since 0.2.0 only the housekeeper delivers webhooks and sweeps blobs, and since 0.3.0 a
     daemon neither reads nor checks those variables, so an invalid value there does not stop
-    it. A daemon makes no outbound request and seals nothing: it writes job events to the
-    outbox, which the housekeeper renders and signs. Nor ``JobSettings`` (``ROUTING_RULES``,
-    ``MAX_FILE_RETRIES``): the API plans a job and fixes its attempts at submit; the daemon
-    reads the catalogue overlay through ``EngineSettings``.
+    it. A daemon writes job events to the outbox, which the housekeeper renders and signs.
+    Its only outbound requests are remote engine calls (``RemoteEngineSettings``, added in
+    0.4.0: off unless ``REMOTE_ENGINES_ENABLED``); ``SPEECH_SECRET_KEY``, which opens the
+    vendor credentials, is read only when such a job runs (``load_remote_settings``). Nor
+    ``JobSettings`` (``ROUTING_RULES``, ``MAX_FILE_RETRIES``): the API plans a job and fixes
+    its attempts at submit; the daemon reads the catalogue overlay through ``EngineSettings``.
     """
 
     model_config = _COMMON

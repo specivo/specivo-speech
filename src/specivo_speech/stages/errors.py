@@ -31,6 +31,10 @@ STAGE_FAILURES: dict[str, str] = {
     "alignment_unavailable": "Word timings were required, but no aligner covers the language.",
     "diarization_unavailable": "Speaker separation was required, but no model can do it.",
     "stage_failed": "A required stage of the transcription failed.",
+    # Remote engines (added in 0.4.0).
+    "policy_forbids_remote": "The processing policy does not allow sending this audio to the remote engine.",
+    "remote_unavailable": "The remote engine cannot be used: no usable credential for its vendor.",
+    "remote_refused": "The remote engine refused the request.",
 }
 
 

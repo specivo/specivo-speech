@@ -61,6 +61,8 @@ class Principal:
     # The key's own limits, checked by the routes that know the client's address.
     allowed_cidrs: tuple[str, ...] | None = None
     local_only: bool = False
+    # The key may send audio to remote engines, within its tenant's policy (added in 0.4.0).
+    remote_allowed: bool = False
     rate_limits: dict[str, Any] | None = field(default=None, hash=False, compare=False)
     # The tenant's quotas as read with the key (its requests per minute; ``core.quotas``).
     tenant_quotas: dict[str, Any] | None = field(default=None, hash=False, compare=False)
@@ -92,6 +94,7 @@ async def authenticate(token: str | None) -> Principal | None:
         scopes=frozenset(row.scopes),
         allowed_cidrs=tuple(row.allowed_cidrs) if row.allowed_cidrs is not None else None,
         local_only=row.local_only,
+        remote_allowed=row.remote_allowed,
         rate_limits=row.rate_limits,
         tenant_quotas=row.tenant_quotas,
         used_recently=row.used_recently,

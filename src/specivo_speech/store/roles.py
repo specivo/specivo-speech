@@ -119,13 +119,22 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "transcripts": g("SU"),
         "url_fetches": g("SIU"),
         "usage_records": _READ,
+        "vendor_credentials": g("SID"),
+        "deployment_vendor_credentials": _READ,
         "webhook_deliveries": g("SI"),
         "webhook_endpoints": g("SIUD"),
         "workers": _READ,
     },
     # A batch daemon with the inference pool (and maybe the media pool): runs jobs, writes
-    # transcripts. No keys, webhook endpoints, idempotency keys or audit log.
-    "worker": {**_JOB_WORK, "transcripts": g("SI")},
+    # transcripts. No keys, webhook endpoints or idempotency keys. For remote engines (0.4.0)
+    # it reads vendor credentials and writes the audit row of each dispatch (insert only).
+    "worker": {
+        **_JOB_WORK,
+        "transcripts": g("SI"),
+        "vendor_credentials": _READ,
+        "deployment_vendor_credentials": _READ,
+        "audit_log": _AUDIT,
+    },
     # A daemon with the media pool only (it runs ffmpeg on clients' files): jobs and files.
     # No keys, transcripts, webhook endpoints or audit log.
     "media": dict(_JOB_WORK),
@@ -153,6 +162,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "transcripts": g("SUD"),
         "url_fetches": g("SUD"),
         "usage_records": _READ,
+        "vendor_credentials": g("SD"),
         "webhook_deliveries": g("SIUD"),
         "webhook_endpoints": g("SUD"),
         "workers": g("SIUD"),
