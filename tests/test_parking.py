@@ -27,7 +27,9 @@ pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 def _job(tenant: Tenant, priority: int = 5, pool: str = "inference") -> uuid.UUID:
     with begin(tenant.context) as conn:
-        return jobs.create(conn, tenant.context, jobs.NewJob(new_id(), {}, priority=priority, pool=pool)).id
+        return jobs.create(
+            conn, tenant.context, jobs.NewJob(new_id(), {}, priority=priority, pool=pool, trace_parent=None)
+        ).id
 
 
 def _status(tenant: Tenant, status: str) -> None:
@@ -257,7 +259,7 @@ class TestRaces:
             if how == "retry":
                 assert jobs.retry(conn, north.context, failed) is not None
             else:
-                jobs.create(conn, north.context, jobs.NewJob(new_id(), {}, pool="inference"))
+                jobs.create(conn, north.context, jobs.NewJob(new_id(), {}, pool="inference", trace_parent=None))
             suspend.start()
             suspend.join(timeout=0.5)
             assert suspend.is_alive()  # it waits for the tenant's row

@@ -46,7 +46,9 @@ def _job(tenant: Tenant, file_id: uuid.UUID) -> uuid.UUID:
     request = {"model": "whisper-small", "retention": {"source": "keep"}}
     with begin() as conn:
         return jobs.create(
-            conn, tenant.context, jobs.NewJob(id=new_id(), request=request, input_file_id=file_id, pool="inference")
+            conn,
+            tenant.context,
+            jobs.NewJob(id=new_id(), request=request, input_file_id=file_id, pool="inference", trace_parent=None),
         ).id
 
 

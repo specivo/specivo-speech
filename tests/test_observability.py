@@ -17,13 +17,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from httpx import AsyncClient
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from prometheus_client.parser import text_string_to_metric_families
 
 from specivo_speech.api import rate_limit
+from specivo_speech.api.v1.http import SpeechAPI
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.blob.local import LocalBlobStore
 from specivo_speech.core import keys, logs, metrics, observability, probe_server, tracing
@@ -356,17 +359,31 @@ def test_with_tracing_the_jobs_spans_continue_its_stored_traceparent(
     assert stages and all(s.parent is not None and s.parent.span_id == job_span.context.span_id for s in stages)
 
 
-async def test_submitted_jobs_count_once_committed_and_never_for_a_replay(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def submitted() -> float:
-        return _value("speech_jobs_submitted_total", type="transcription", pool="media")
+_CREATES: dict[str, dict[str, Any]] = {
+    "transcription": {"url": "/v1/transcriptions"},
+    "multipart": {"url": "/v1/transcriptions"},
+    "conversion": {"url": "/v1/conversions", "json": {"preset": "archive"}},
+    "edit": {"url": "/v1/edits", "json": {"operations": [{"start_ms": 0, "end_ms": 10}]}},
+}
 
-    file = await v1.upload(client)
-    body, headers = {"file_id": file["id"]}, {**auth_headers(), "Idempotency-Key": "count-once"}
+
+@pytest.mark.parametrize("create", sorted(_CREATES))
+async def test_submitted_jobs_count_once_committed_and_never_for_a_replay(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, create: str
+) -> None:
+    kind = "transcription" if create == "multipart" else create
+
+    def submitted() -> float:
+        return _value("speech_jobs_submitted_total", type=kind, pool="media")
+
+    spec = _CREATES[create]
+    files = {"file": ("a.wav", v1.CONTENT, "audio/wav")} if create == "multipart" else None
+    body = None if files else {"file_id": (await v1.upload(client))["id"], **spec.get("json", {})}
+    headers = {**auth_headers(), "Idempotency-Key": "count-once"}
     before = submitted()
     for _ in range(2):  # the second is the first one's answer again
-        assert (await client.post("/v1/transcriptions", json=body, headers=headers)).status_code == 202
+        resp = await client.post(spec["url"], json=body, files=files, headers=headers)
+        assert resp.status_code == 202, resp.text
     assert submitted() == before + 1
 
     def broken(*args: Any, **kwargs: Any) -> None:
@@ -374,17 +391,26 @@ async def test_submitted_jobs_count_once_committed_and_never_for_a_replay(
 
     monkeypatch.setattr(job_events, "add", broken)
     with pytest.raises(RuntimeError):
-        await client.post("/v1/transcriptions", json=body, headers=auth_headers())
+        await client.post(spec["url"], json=body, files=files, headers=auth_headers())
     assert submitted() == before + 1
 
 
 async def test_fastapis_own_telemetry_stays_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Its spans would carry the path and the query string (``client_ref``)."""
-    from specivo_speech.api.main import build_app, lifespan
-
+    """Its spans would carry the path and the query string (``client_ref``): with an SDK
+    provider set for the whole process, a request gives a span on a plain app and none on ours."""
+    exporter, provider = InMemorySpanExporter(), TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "_TRACER_PROVIDER", provider)
     monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
-    app = build_app(lifespan)
-    assert not app._telemetry["auto_configure"] and not app._native_telemetry.enabled()
+
+    async def spans_of(app: FastAPI) -> int:
+        exporter.clear()
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            await c.get("/nothing?client_ref=x")
+        return len(exporter.get_finished_spans())
+
+    assert await spans_of(FastAPI()) > 0
+    assert await spans_of(SpeechAPI()) == 0
 
 
 def test_every_image_is_built_with_the_otel_extra() -> None:

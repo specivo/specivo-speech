@@ -82,8 +82,9 @@ class NewJob:
     # input's size at ADMISSION_AUDIO_KBPS; None: unknown (the quotas count 0).
     audio_ms: int | None = None
     # The trace the job's spans continue: the creating request's
-    # (``core.tracing.current_traceparent()``, given by the caller); None: a trace of its own.
-    trace_parent: str | None = None
+    # (``core.tracing.current_traceparent()``); None: a trace of its own. Without a default,
+    # so that no caller forgets it.
+    trace_parent: str | None = field(kw_only=True)
     # The webhook endpoint the job's events go to (the request's ``webhook_endpoint_id``).
     webhook_endpoint_id: uuid.UUID | None = None
     # What its outputs are expected to take in the blob store (core.output_sizes); None: none.

@@ -233,7 +233,11 @@ def test_hand_over_is_only_for_the_claiming_worker(north: Tenant, tmp_path: Path
         file = files.create(
             conn, north.context, files.NewFile(id=new_id(), blob_key=f"t/{north.id}/x", size=1, sha256="0" * 64)
         )
-        jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, input_file_id=file.id, pool="media"))
+        jobs.create(
+            conn,
+            north.context,
+            jobs.NewJob(id=new_id(), request={}, input_file_id=file.id, pool="media", trace_parent=None),
+        )
     job = helpers.claim(pools=("media",))
     tenant = TenantContext(job.tenant_id)
     with begin() as conn:
@@ -344,7 +348,7 @@ def test_a_job_moved_between_pools_too_often_fails(north: Tenant) -> None:
         file = files.create(
             conn, north.context, files.NewFile(id=new_id(), blob_key=f"t/{north.id}/x", size=1, sha256="0" * 64)
         )
-        jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, input_file_id=file.id))
+        jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, input_file_id=file.id, trace_parent=None))
     pool = "media"
     for _ in range(pools.MAX_HANDOVERS):
         job = helpers.claim(pools=(pool,))
@@ -543,7 +547,9 @@ def _file_with_copy(store: BlobStore, tenant: Tenant) -> tuple[uuid.UUID, uuid.U
 def _queued_job(tenant: Tenant, input_file_id: uuid.UUID) -> uuid.UUID:
     job_id = new_id()
     with begin() as conn:
-        jobs.create(conn, tenant.context, jobs.NewJob(id=job_id, request={}, input_file_id=input_file_id))
+        jobs.create(
+            conn, tenant.context, jobs.NewJob(id=job_id, request={}, input_file_id=input_file_id, trace_parent=None)
+        )
     return job_id
 
 

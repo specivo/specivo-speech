@@ -45,7 +45,7 @@ def tenant(eng: Engine) -> Tenant:
 
 
 def _new(pool: str = "inference") -> jobs.NewJob:
-    return jobs.NewJob(id=new_id(), request={}, pool=pool)
+    return jobs.NewJob(id=new_id(), request={}, pool=pool, trace_parent=None)
 
 
 def _job(tenant: Tenant, pool: str = "inference") -> uuid.UUID:

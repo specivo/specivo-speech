@@ -146,6 +146,7 @@ def _job(
                 input_file_id=file_id,
                 pool="inference",
                 retain_secs=None if job_days is None else job_days * 86400,
+                trace_parent=None,
             ),
         )
     return job.id

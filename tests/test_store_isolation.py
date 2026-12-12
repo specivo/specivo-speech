@@ -351,7 +351,9 @@ def _file(conn: Connection, tenant: Tenant):
 
 def _job(conn: Connection, tenant: Tenant, input_file_id: uuid.UUID | None = None, key_id: uuid.UUID | None = None):
     return jobs.create(
-        conn, tenant.context, jobs.NewJob(id=new_id(), request={}, input_file_id=input_file_id, key_id=key_id)
+        conn,
+        tenant.context,
+        jobs.NewJob(id=new_id(), request={}, input_file_id=input_file_id, key_id=key_id, trace_parent=None),
     )
 
 

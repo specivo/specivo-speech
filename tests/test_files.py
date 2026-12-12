@@ -272,7 +272,11 @@ class TestDeleteRaces:
             deleting = _in_thread(_delete, north.context, file_id)
             await asyncio.sleep(0.3)
             assert not deleting.done()  # waits for the create's transaction
-            job_repo.create(creating, north.context, job_repo.NewJob(id=new_id(), request={}, input_file_id=file_id))
+            job_repo.create(
+                creating,
+                north.context,
+                job_repo.NewJob(id=new_id(), request={}, input_file_id=file_id, trace_parent=None),
+            )
         assert _outcome(deleting) == "file_in_use"
 
     async def test_a_create_waits_for_a_delete_and_then_refuses(self, client: AsyncClient, north) -> None:
