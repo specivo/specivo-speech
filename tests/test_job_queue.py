@@ -28,6 +28,9 @@ from specivo_speech.store.types import utc_after
 from tests import helpers
 from tests.conftest import Tenant
 
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
+
 OTHER_WORKER = uuid.UUID("01900000-0000-7000-8000-000000000002")
 
 
@@ -446,6 +449,7 @@ class TestFailure:
         assert _get(north, job.id).status == "running"
 
 
+@pytest.mark.listen
 class TestWakeUps:
     """NOTIFY per pool when a job becomes claimable; LISTEN wakes a waiting worker."""
 

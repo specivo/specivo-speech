@@ -14,7 +14,10 @@ defaults are the ones the processes used before they shared this module.
   environment, or a test changing a variable, sees the current value).
 - ``EngineSettings``: what the engines read when they load a model, and where the models
   live (``MODELS_DIR``, ``MODELS_READ_ONLY``; see ``core.models_dir``).
-- ``DatabaseSettings``: the connection alone, for the migration and key commands.
+- ``DatabaseSettings`` (in ``core.settings_database``): where the database is
+  (``DATABASE_URL``, ``MIGRATION_DATABASE_URL``), who connects (``DATABASE_USER``,
+  ``DATABASE_PASSWORD[_FILE]``), ``DATABASE_POOLER`` and the synchronous engine's pool
+  (``WORKER_DB_POOL_*``); alone, for the migration and key commands.
 - ``JobSettings``: routing rules and retries of jobs (API).
 - ``CatalogueSettings``: the model catalogue's deployment overlay (``MODELS_OVERLAY_DIR``).
 - ``QueueSettings``: leases, sweeps, retries, pools, shutdown and wake-ups (daemon).
@@ -41,14 +44,14 @@ defaults are the ones the processes used before they shared this module.
 
 Rules shared by every class:
 
-- Variables are found by their documented names only (``POSTGRES_PORT``,
+- Variables are found by their documented names only (``DATABASE_URL``,
   ``REALTIME_PORT``, ...), never by the Python field name (``port``, ``host``).
 - An empty variable counts as unset: the default applies.
 - A value that does not validate is a ``ConfigurationError`` naming the variables
   (``core.settings_base``); the command reports it with exit code 2.
 - Outside ``ENVIRONMENT=development`` a process refuses to start without a real
   database password (``DatabaseSettings.require_database_password``).
-- Secrets (``POSTGRES_PASSWORD``, ``HF_TOKEN``, the S3 keys, ``SPEECH_SECRET_KEY``) are ``SecretStr``: ``repr()`` and
+- Secrets (``DATABASE_PASSWORD``, ``HF_TOKEN``, the S3 keys, ``SPEECH_SECRET_KEY``) are ``SecretStr``: ``repr()`` and
   ``str()`` of a settings object never show them, and no field shows a connection
   string. Code that needs the value calls ``get_secret_value()``.
 """
@@ -60,7 +63,7 @@ import re
 import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import NoDecode
@@ -68,8 +71,14 @@ from pydantic_settings import NoDecode
 from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
 from specivo_speech.core.retention import KINDS, Limits
 from specivo_speech.core.routing_rules import RoutingRule, parse_routing_rules
-from specivo_speech.core.settings_base import COMMON_CONFIG, ConfigurationError, EnvFlag, SettingsBase
-from specivo_speech.core.settings_database import ApiPoolSettings, RealtimePoolSettings
+from specivo_speech.core.settings_base import COMMON_CONFIG, EnvFlag, SettingsBase
+from specivo_speech.core.settings_base import ConfigurationError as ConfigurationError  # re-exported
+from specivo_speech.core.settings_database import (
+    ApiPoolSettings,
+    DatabaseSettings,
+    PoolerSettings,
+    RealtimePoolSettings,
+)
 from specivo_speech.core.settings_fetch import UrlFetchSettings
 from specivo_speech.core.settings_limits import (
     AudioQuotaSettings,
@@ -81,13 +90,6 @@ from specivo_speech.core.settings_observability import ObservabilitySettings
 from specivo_speech.core.settings_remote import RemoteCallSettings, RemoteEngineSettings
 from specivo_speech.core.settings_webhooks import WebhookSettings
 
-if TYPE_CHECKING:
-    from sqlalchemy import URL
-
-# The development database password of the compose files and the tests. Refused, like
-# an empty password, outside ENVIRONMENT=development.
-DEV_DATABASE_PASSWORD = "devpassword"
-
 # GigaAM's short form takes up to about 25 s per call; one recognition window never goes
 # beyond it. Longer audio is cut at pauses into windows (pipeline.windowing).
 ENGINE_MAX_SECONDS = 25.0
@@ -97,54 +99,6 @@ RECOGNIZE_HARD_MAX_SECONDS = 60.0
 MAX_PINNED_MODELS = 8
 
 _COMMON = COMMON_CONFIG
-
-
-class DatabaseSettings(SettingsBase):
-    """PostgreSQL connection from POSTGRES_*, and ENVIRONMENT."""
-
-    model_config = _COMMON
-
-    # "development" allows the development database password; anything else refuses it.
-    environment: str = Field(default="production", alias="ENVIRONMENT")
-    postgres_user: str = Field(default="transcribe", alias="POSTGRES_USER")
-    postgres_password: SecretStr = Field(default=SecretStr(""), alias="POSTGRES_PASSWORD")
-    postgres_db: str = Field(default="transcribe", alias="POSTGRES_DB")
-    postgres_host: str = Field(default="localhost", alias="POSTGRES_HOST")
-    postgres_port: int = Field(default=5432, alias="POSTGRES_PORT")
-
-    @property
-    def database_url(self) -> URL:
-        """SQLAlchemy URL of every process (psycopg 3 driver).
-
-        One URL for both sides: ``create_engine`` uses psycopg synchronously (daemon,
-        commands, migrations), ``create_async_engine`` asynchronously (API, realtime).
-        Built from its parts, so any character in the user name or password is safe.
-        ``str()`` and ``repr()`` of the URL mask the password.
-        """
-        from sqlalchemy import URL  # every extra that connects installs SQLAlchemy
-
-        return URL.create(
-            "postgresql+psycopg",
-            username=self.postgres_user,
-            password=self.postgres_password.get_secret_value(),
-            host=self.postgres_host,
-            port=self.postgres_port,
-            database=self.postgres_db,
-        )
-
-    def require_database_password(self) -> None:
-        """Refuse to start without a real POSTGRES_PASSWORD outside development.
-
-        Every server process and command that connects calls this first.
-        """
-        if self.environment == "development":
-            return
-        if self.postgres_password.get_secret_value() in ("", DEV_DATABASE_PASSWORD):
-            raise ConfigurationError(
-                "POSTGRES_PASSWORD is unset, empty or the development default "
-                f"'{DEV_DATABASE_PASSWORD}'. Set a real password, or ENVIRONMENT=development "
-                "for a local development setup."
-            )
 
 
 class BlobSettings(SettingsBase):
@@ -582,7 +536,7 @@ def load_remote_settings() -> RemoteCallSettings:
 POOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,39}$"
 
 
-class QueueSettings(RunningLimitSettings):
+class QueueSettings(RunningLimitSettings, PoolerSettings):
     """The job queue as a worker sees it (see ``queue.config.QueueConfig``).
 
     A claimed job holds a lease of ``JOB_LEASE_SECS``, extended every
@@ -610,8 +564,9 @@ class QueueSettings(RunningLimitSettings):
     worker_finish_grace_secs: float = Field(default=10.0, ge=0, alias="WORKER_FINISH_GRACE_SECS")
     # Rows of stopped (or silent) workers are deleted after this many days.
     worker_rows_keep_days: float = Field(default=7.0, gt=0, alias="WORKER_ROWS_KEEP_DAYS")
-    # LISTEN for new jobs on a dedicated connection; off behind a transaction pooler.
-    queue_listen: EnvFlag = Field(default=True, alias="QUEUE_LISTEN")
+    # LISTEN for new jobs on a dedicated connection. Unset: LISTEN unless
+    # DATABASE_POOLER=transaction (LISTEN cannot work there: the workers poll).
+    queue_listen: EnvFlag | None = Field(default=None, alias="QUEUE_LISTEN")
     queue_poll_secs: float = Field(default=5.0, gt=0, alias="QUEUE_POLL_SECS")
     # Affinity: an inference worker prefers, within the best priority, a job whose models
     # it holds, but never skips a job that has been claimable this long (0: no affinity).
@@ -640,6 +595,22 @@ class QueueSettings(RunningLimitSettings):
         if self.job_heartbeat_secs * 2 > self.job_lease_secs:
             raise ValueError("JOB_HEARTBEAT_SECS must be at most half of JOB_LEASE_SECS")
         return self
+
+    @model_validator(mode="after")
+    def _listen_needs_a_session(self) -> QueueSettings:
+        if self.queue_listen and self.database_pooler == "transaction":
+            raise ValueError(
+                "QUEUE_LISTEN=true cannot work with DATABASE_POOLER=transaction (LISTEN needs a session "
+                "connection): unset QUEUE_LISTEN, and the workers poll every QUEUE_POLL_SECS"
+            )
+        return self
+
+    def listens(self) -> bool:
+        """Whether the workers LISTEN for new jobs: ``QUEUE_LISTEN``, else unless the pooler
+        is a transaction pooler."""
+        if self.queue_listen is not None:
+            return self.queue_listen
+        return self.database_pooler != "transaction"
 
     def pools(self) -> tuple[str, ...]:
         return tuple(self.worker_pools.split(","))

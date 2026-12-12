@@ -5,6 +5,10 @@
     specivo-speech roles grant                # grant the matrix to the roles that exist
     specivo-speech roles grant --create       # and create the missing ones
     specivo-speech roles grant --rotate       # and set new passwords of existing ones
+    specivo-speech roles grant --create --pgbouncer-userlist FILE
+                                              # and write PgBouncer's auth_file
+    specivo-speech roles sql --pgbouncer-auth-query
+                                              # SQL for PgBouncer's auth_query instead
 
 Run as the schema owner (the role that runs ``migrate``). ``--create`` needs CREATEROLE
 (or a superuser). Passwords come from ``SPEECH_DB_PASSWORD_<ROLE>`` or
@@ -13,13 +17,28 @@ Run as the schema owner (the role that runs ``migrate``). ``--create`` needs CRE
 once. The password is turned into a SCRAM verifier on this side: the server and its
 statement log never see it. ``migrate`` grants again after every upgrade, so this is
 needed once, and again only to create, rotate or check.
+
+PgBouncer in front of the database authenticates each role itself. ``--pgbouncer-userlist
+FILE`` sets every role's password (each needs one, as above) and writes the same SCRAM
+verifiers to FILE (``"role" "SCRAM-SHA-256$..."`` lines, mode 0600, replaced atomically),
+PgBouncer's ``auth_file``: PgBouncer checks the client against it and logs in to the server
+with SCRAM pass-through, so it never holds a password. A verifier already in FILE that
+matches the password is set again unchanged, so a running PgBouncer keeps working; after
+any change, reload PgBouncer (``RELOAD`` or SIGHUP). The alternative, ``roles sql
+--pgbouncer-auth-query``, prints a lookup function for PgBouncer's ``auth_query`` that a
+superuser runs once.
+
+Run as the schema owner over ``MIGRATION_DATABASE_URL`` (else ``DATABASE_URL``): the
+owner is never a PgBouncer user.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import secrets
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -29,14 +48,26 @@ if TYPE_CHECKING:
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="specivo-speech roles",
-        description="Database roles per process (run as the schema owner). Settings: DB_ROLE_PREFIX, POSTGRES_*.",
+        description="Database roles per process (run as the schema owner). "
+        "Settings: DB_ROLE_PREFIX, DATABASE_*, MIGRATION_DATABASE_URL.",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="each role: whether it exists and whether its rights match")
-    sub.add_parser("sql", help="print the SQL that creates the roles and grants their rights (no passwords)")
+    q = sub.add_parser("sql", help="print the SQL that creates the roles and grants their rights (no passwords)")
+    q.add_argument(
+        "--pgbouncer-auth-query",
+        action="store_true",
+        help="print instead the lookup function for PgBouncer's auth_query (for a superuser)",
+    )
     p = sub.add_parser("grant", help="grant every existing role exactly its rights")
     p.add_argument("--create", action="store_true", help="create the roles that do not exist")
     p.add_argument("--rotate", action="store_true", help="set new passwords for roles that exist")
+    p.add_argument(
+        "--pgbouncer-userlist",
+        metavar="FILE",
+        type=Path,
+        help="set every role's password and write their SCRAM verifiers to FILE (PgBouncer's auth_file)",
+    )
     return ap
 
 
@@ -74,9 +105,30 @@ def _sql(prefix: str) -> int:
     return 0
 
 
+def _sql_auth_query(prefix: str) -> int:
+    role_matrix = _matrix()
+    from sqlalchemy.dialects import postgresql
+
+    quote = postgresql.dialect().identifier_preparer.quote
+    lookup = role_matrix.role_name(prefix, role_matrix.PGBOUNCER_ROLE)
+    print("-- PgBouncer's auth_query: as a superuser, in the speech database (pg_authid needs one).")
+    print(f"-- Then give {lookup} a password with psql's \\password {lookup}, and in pgbouncer.ini:")
+    print(f"--   auth_user = {lookup}")
+    function = f"{role_matrix.PGBOUNCER_SCHEMA}.{role_matrix.PGBOUNCER_FUNCTION}"
+    print(f"--   auth_query = SELECT usename, passwd FROM {function}($1)")
+    print(f'--   auth_file holds one line for it: "{lookup}" "<its SCRAM verifier>"')
+    print("BEGIN;")
+    for statement in role_matrix.pgbouncer_auth_query_statements(prefix, quote):
+        print(statement + ";")
+    print(f"GRANT CONNECT ON DATABASE <database> TO {quote(lookup)};")
+    print("COMMIT;")
+    return 0
+
+
 def _passwords(args: argparse.Namespace, missing: set[str], prefix: str) -> tuple[dict[str, str], list[str]]:
     """The passwords to set: given ones for the roles being created (``--create``) or
-    rotated (``--rotate``); random ones only on a terminal. The roles printed."""
+    rotated (``--rotate``), and for every role with ``--pgbouncer-userlist``; random ones
+    only on a terminal. The roles printed."""
     role_matrix = _matrix()
     from specivo_speech.core.settings_security import RoleSettings
 
@@ -84,7 +136,9 @@ def _passwords(args: argparse.Namespace, missing: set[str], prefix: str) -> tupl
     chosen: dict[str, str] = {}
     printed: list[str] = []
     for role, name in role_matrix.role_names(prefix).items():
-        wanted = (args.create and name in missing) or (args.rotate and name not in missing)
+        present = name not in missing
+        userlist = args.pgbouncer_userlist is not None and (present or args.create)
+        wanted = (args.create and not present) or (args.rotate and present) or userlist
         if not wanted:
             continue
         password = settings.role_password(role)
@@ -100,15 +154,19 @@ def _passwords(args: argparse.Namespace, missing: set[str], prefix: str) -> tupl
     return chosen, printed
 
 
-def _grant(conn: Any, args: argparse.Namespace, prefix: str, shown: list[str]) -> int:
-    """Grant; the random passwords go to ``shown``, printed once the transaction commits."""
+def _grant(conn: Any, args: argparse.Namespace, prefix: str, shown: list[str], verifiers: dict[str, str]) -> int:
+    """Grant; the random passwords go to ``shown``, printed once the transaction commits,
+    and with ``--pgbouncer-userlist`` the verifiers set to ``verifiers``, written then."""
     role_matrix = _matrix()
     from specivo_speech.store.repos import audit
 
     names = role_matrix.role_names(prefix)
     missing = set(names.values()) - role_matrix.existing_roles(conn, names.values())
     passwords, printed = _passwords(args, missing, prefix)
-    report = role_matrix.apply(conn, prefix, passwords=passwords, create=args.create)
+    reuse = _read_userlist(args.pgbouncer_userlist) if args.pgbouncer_userlist is not None else {}
+    report = role_matrix.apply(conn, prefix, passwords=passwords, create=args.create, reuse=reuse)
+    if args.pgbouncer_userlist is not None:
+        verifiers.update(report.verifiers)
     audit.record(
         conn,
         audit.AuditEntry(
@@ -129,6 +187,32 @@ def _grant(conn: Any, args: argparse.Namespace, prefix: str, shown: list[str]) -
         print("note: not the database's owner: PUBLIC keeps CONNECT and TEMPORARY (see `roles sql`)", file=sys.stderr)
     shown += [f"{names[role]} password (shown once): {passwords[role]}" for role in printed]
     return 0
+
+
+def _read_userlist(path: Path) -> dict[str, str]:
+    """The verifiers in an existing auth_file (none when it does not exist yet)."""
+    try:
+        return _matrix().parse_userlist(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc.strerror}") from None
+
+
+def write_userlist(path: Path, verifiers: dict[str, str]) -> None:
+    """Replace ``path`` atomically with the auth_file lines of ``verifiers`` (mode 0600)."""
+    content = _matrix().userlist(verifiers)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _list(conn: Any, prefix: str) -> int:
@@ -155,20 +239,26 @@ def main(argv: list[str] | None = None) -> int:
     try:
         prefix = _prefix()
         if args.cmd == "sql":
-            return _sql(prefix)
+            return _sql_auth_query(prefix) if args.pgbouncer_auth_query else _sql(prefix)
         from specivo_speech.core.settings import load_database_settings
 
         load_database_settings().require_database_password()
-        from specivo_speech.store.engine import begin
+        from specivo_speech.store.engine import begin, configure, make_migration_engine
+
+        configure(sync=make_migration_engine())  # the schema owner's command: the migration path
 
         shown: list[str] = []
+        verifiers: dict[str, str] = {}
         with begin() as conn:
             if args.cmd == "list":
                 return _list(conn, prefix)
-            code = _grant(conn, args, prefix, shown)
+            code = _grant(conn, args, prefix, shown, verifiers)
+        if args.pgbouncer_userlist is not None:
+            write_userlist(args.pgbouncer_userlist, verifiers)
+            print(f"wrote {len(verifiers)} roles to the PgBouncer auth_file (reload PgBouncer to apply changes)")
         for line in shown:
             print(line)
         return code
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -18,6 +18,9 @@ from specivo_speech.store.types import utc_after
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.v1 import CONTENT, error, upload
 
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
+
 
 def _h(key: str, headers: dict[str, str] | None = None) -> dict[str, str]:
     return {**(headers or auth_headers()), "Idempotency-Key": key}

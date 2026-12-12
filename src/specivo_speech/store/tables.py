@@ -640,4 +640,17 @@ audit_settings = Table(
     CheckConstraint("retention_days = 0 OR retention_days BETWEEN 30 AND 36500", name="retention_days"),
 )
 
+# Deployment-wide run leases (added in 0.4.0): one row per periodic run that only one
+# process of a deployment should do at a time (the housekeeper's blob and retention sweeps).
+# A lease is taken and given up in one statement each, on the database's clock, so it holds
+# on a direct connection and through any pooler (``store.leases``). No tenant.
+service_leases = Table(
+    "service_leases",
+    metadata,
+    Column("name", Text, primary_key=True),
+    Column("holder", Text, nullable=False),
+    Column("acquired_at", UTCDateTime(), nullable=False),
+    Column("expires_at", UTCDateTime(), nullable=False),
+)
+
 TENANT_TABLES = tuple(t for t in metadata.sorted_tables if t.info.get("tenant_scoped"))

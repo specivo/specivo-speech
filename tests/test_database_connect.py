@@ -13,7 +13,10 @@ from specivo_speech.core.settings import DatabaseSettings
 from specivo_speech.store import guard
 from specivo_speech.store.engine import make_async_engine, make_sync_engine
 from specivo_speech.store.migrate import current_revision, head_revision
-from tests.conftest import TEST_PG_HOST, TEST_PG_PORT
+from tests.conftest import database_env
+
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
 
 # Space, @, /, : and % in one password.
 PASSWORD = "a b@c/d:e%41f"
@@ -40,14 +43,7 @@ def awkward_role(store_engines: Engine) -> Iterator[str]:
 
 
 def _settings(role: str) -> DatabaseSettings:
-    return DatabaseSettings(
-        ENVIRONMENT="production",
-        POSTGRES_HOST=TEST_PG_HOST,
-        POSTGRES_PORT=TEST_PG_PORT,
-        POSTGRES_USER=role,
-        POSTGRES_PASSWORD=PASSWORD,
-        POSTGRES_DB="transcribe",
-    )
+    return DatabaseSettings(ENVIRONMENT="production", **database_env(role, PASSWORD))
 
 
 def test_the_url_uses_psycopg_3(awkward_role: str) -> None:

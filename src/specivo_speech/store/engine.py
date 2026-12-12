@@ -1,8 +1,15 @@
 """Database engines and transactions: one driver (psycopg 3), sync and async.
 
-The daemon, the commands and the migrations use the synchronous engine; the API and the
-realtime worker the asynchronous one. Both are made lazily from ``DatabaseSettings`` on
-first use; a process may configure them first (pool sizes, a test database).
+The daemon, the commands and the migrations use the synchronous engine (its pool:
+``WORKER_DB_POOL_*``); the API and the realtime worker the asynchronous one. Both are made
+lazily from ``DatabaseSettings`` (``DATABASE_URL``) on first use; a process may configure
+them first (pool sizes, a test database). Migrations and grants use an engine without a
+pool on ``MIGRATION_DATABASE_URL`` (``make_migration_engine``).
+
+Nothing here depends on a session: no session ``SET``, no session advisory lock, no
+temporary table, no held cursor, no server-side prepared statement. The same code works
+directly and through PgBouncer in session or transaction mode. Only ``store.notify``
+LISTENs, on a connection of its own, and not behind a transaction pooler.
 
 Transactions belong to the caller: ``begin()`` / ``abegin()`` open one, short, unit of
 work. Repository functions never begin or commit. Nothing slow runs inside a
@@ -23,12 +30,14 @@ from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import Connection, Engine, create_engine, event, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from specivo_speech.core import settings as core_settings
 from specivo_speech.core.settings import DatabaseSettings, load_database_settings
+from specivo_speech.core.settings_database import read_password_file
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.scope import transaction_tenant
 
@@ -59,31 +68,55 @@ _async: AsyncEngine | None = None
 _hooks: list[Callable[[Engine], None]] = []
 
 
-def make_sync_engine(settings: DatabaseSettings | None = None, **options: Any) -> Engine:
-    """A synchronous engine; ``options`` go to ``create_engine`` (pool sizes, poolclass)."""
-    settings = settings or load_database_settings()
+def _engine_options(settings: DatabaseSettings, options: dict[str, Any]) -> dict[str, Any]:
     options.setdefault("pool_pre_ping", True)
     options.setdefault("connect_args", dict(CONNECT_ARGS))
     # Statement parameters (client references, metadata, file names) never reach an
     # exception message or a log line.
     options.setdefault("hide_parameters", True)
-    engine = create_engine(settings.database_url, **options)
+    return options
+
+
+def _read_password_per_connection(engine: Engine, settings: DatabaseSettings) -> None:
+    """With ``DATABASE_PASSWORD_FILE``, read the file for every new connection (a sidecar
+    may rewrite it with a fresh token; pooled connections keep theirs)."""
+    path = settings.database_password_file
+    if path is None:
+        return
+
+    @event.listens_for(engine, "do_connect")
+    def _password(dialect: Any, conn_rec: Any, cargs: Any, cparams: dict[str, Any]) -> None:
+        cparams["password"] = read_password_file(path)
+
+
+def _finish(engine: Engine, settings: DatabaseSettings) -> None:
+    _read_password_per_connection(engine, settings)
     for hook in _hooks:
         hook(engine)
+
+
+def make_sync_engine(settings: DatabaseSettings | None = None, **options: Any) -> Engine:
+    """A synchronous engine; ``options`` go to ``create_engine`` (pool sizes, poolclass)."""
+    settings = settings or load_database_settings()
+    engine = create_engine(settings.database_url, **_engine_options(settings, options))
+    _finish(engine, settings)
+    return engine
+
+
+def make_migration_engine(settings: DatabaseSettings | None = None) -> Engine:
+    """A synchronous engine without a pool on ``MIGRATION_DATABASE_URL`` (else
+    ``DATABASE_URL``): migrations, grants and the owner's checks."""
+    settings = settings or load_database_settings()
+    engine = create_engine(settings.migration_url, **_engine_options(settings, {"poolclass": NullPool}))
+    _finish(engine, settings)
     return engine
 
 
 def make_async_engine(settings: DatabaseSettings | None = None, **options: Any) -> AsyncEngine:
     """An asynchronous engine on the same URL (psycopg's async mode)."""
     settings = settings or load_database_settings()
-    options.setdefault("pool_pre_ping", True)
-    options.setdefault("connect_args", dict(CONNECT_ARGS))
-    # Statement parameters (client references, metadata, file names) never reach an
-    # exception message or a log line.
-    options.setdefault("hide_parameters", True)
-    engine = create_async_engine(settings.database_url, **options)
-    for hook in _hooks:
-        hook(engine.sync_engine)
+    engine = create_async_engine(settings.database_url, **_engine_options(settings, options))
+    _finish(engine.sync_engine, settings)
     return engine
 
 
@@ -107,7 +140,8 @@ def configure(*, sync: Engine | None = None, async_: AsyncEngine | None = None) 
 def sync_engine() -> Engine:
     global _sync
     if _sync is None:
-        _sync = make_sync_engine(pool_size=2, max_overflow=4, pool_timeout=10)
+        settings = load_database_settings()
+        _sync = make_sync_engine(settings, **settings.worker_pool_options())
     return _sync
 
 

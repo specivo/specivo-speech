@@ -141,7 +141,7 @@ def _run_base_install(argv: list[str], tmp_path) -> subprocess.CompletedProcess[
         "PATH": os.environ.get("PATH", ""),
         "HOME": str(tmp_path),
         "ENVIRONMENT": "production",  # no password: a process that started would exit 2
-        "POSTGRES_HOST": "db.invalid",
+        "DATABASE_URL": "postgresql://db.invalid/speech",
     }
     return subprocess.run(
         [sys.executable, "-c", _BASE_INSTALL, *argv],

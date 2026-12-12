@@ -13,11 +13,13 @@ from sqlalchemy import Engine, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.pool import NullPool
 
-from specivo_speech.core.settings import DatabaseSettings
 from specivo_speech.store import guard, migrate, roles
 from specivo_speech.store.engine import make_sync_engine
 from tests import role_guard
-from tests.conftest import TEST_PG_HOST, TEST_PG_PORT, database_settings
+from tests.conftest import database_settings
+
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
 
 # Roles are cluster-wide: a prefix of the tests' own, every role dropped afterwards.
 PREFIX = f"sptest{os.getpid()}_"
@@ -47,16 +49,7 @@ def granted(store_engines: Engine) -> Iterator[dict[str, str]]:
 
 
 def _engine_as(name: str) -> Engine:
-    base = database_settings()
-    settings = DatabaseSettings(
-        ENVIRONMENT="development",
-        POSTGRES_HOST=TEST_PG_HOST,
-        POSTGRES_PORT=TEST_PG_PORT,
-        POSTGRES_USER=name,
-        POSTGRES_PASSWORD=PASSWORD,
-        POSTGRES_DB=base.postgres_db,
-    )
-    return make_sync_engine(settings, poolclass=NullPool)
+    return make_sync_engine(database_settings(name, PASSWORD), poolclass=NullPool)
 
 
 def _refused(name: str, sql: str) -> bool:

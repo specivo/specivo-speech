@@ -50,7 +50,7 @@ whoever runs the service, never to a tenant; keep it in a tenant of its own.
 A key is printed once, at creation; the database keeps only its hash. Several keys per
 tenant allow rotation: create a new one, move the caller over, revoke the old one.
 Arguments are parsed before anything that needs the server extra is imported, so
-``--help`` works on the base install. Connection settings: POSTGRES_*.
+``--help`` works on the base install. Connection settings: DATABASE_*.
 """
 
 from __future__ import annotations

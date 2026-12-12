@@ -11,6 +11,9 @@ import pytest
 
 from specivo_speech.workers import daemon_main
 
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
+
 _CHECK_IMPORT = """
 import signal
 before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))

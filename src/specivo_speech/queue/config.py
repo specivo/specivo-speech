@@ -60,7 +60,7 @@ class QueueConfig:
             shutdown_grace_secs=s.worker_shutdown_grace_secs,
             finish_grace_secs=s.worker_finish_grace_secs,
             worker_rows_keep_secs=s.worker_rows_keep_days * 86400,
-            listen=s.queue_listen,
+            listen=s.listens(),
             poll_secs=s.queue_poll_secs,
             affinity_max_skip_secs=s.claim_affinity_max_skip_secs,
             affinity_window=s.claim_affinity_window,

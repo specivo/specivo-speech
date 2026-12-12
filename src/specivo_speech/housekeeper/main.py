@@ -13,8 +13,9 @@ The one process of a deployment that makes outbound calls and deletes by time:
   (``housekeeper.gauges``), read with its heartbeat every 15 seconds.
 
 It loads no model and runs no job; it needs the database, the blob store and (for
-webhooks) a way out to the receivers. Run one or more: each sweep holds an advisory lock
-per run (one housekeeper sweeps per interval), and the delivery claims are leased.
+webhooks) a way out to the receivers. Run one or more: each sweep run holds a lease
+(``store.leases``: one housekeeper sweeps per interval, also through a transaction pooler),
+and the delivery claims are leased.
 Lease recovery of jobs stays in the daemons, so jobs come back without a housekeeper.
 
 Like the daemons it registers a row in ``workers`` (``kind = housekeeper``) and keeps
@@ -102,8 +103,10 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
         loops = [
             loop
             for loop in (
-                _retention_sweep(settings, open_store(settings), lambda ok: _set_state(worker_id, _HEALTH[ok])),
-                _blob_sweep(settings, open_store(settings)),
+                _retention_sweep(
+                    settings, open_store(settings), lambda ok: _set_state(worker_id, _HEALTH[ok]), str(worker_id)
+                ),
+                _blob_sweep(settings, open_store(settings), str(worker_id)),
             )
             if loop is not None
         ]
@@ -199,13 +202,17 @@ def _heartbeat(worker_id: uuid.UUID) -> None:
         log.warning("Heartbeat failed: %s", str(exc).strip()[:200])
 
 
-def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Callable[[bool], None] | None = None) -> Any:
+def _retention_sweep(
+    settings: HousekeeperSettings,
+    store: Any,
+    on_result: Callable[[bool], None] | None = None,
+    holder: str | None = None,
+) -> Any:
     """The retention sweep loop (not started); ``on_result`` learns after each run
-    whether every step succeeded."""
+    whether every step succeeded. ``holder`` names this housekeeper in its lease."""
     from specivo_speech.blob.sweep import SweepLoop
     from specivo_speech.housekeeper.retention import RetentionSweeper, WebhookRetention
-    from specivo_speech.store.engine import sync_engine
-    from specivo_speech.store.locks import RETENTION_LOCK, SessionLock
+    from specivo_speech.store.leases import RETENTION_SWEEP, RunLease
 
     sweeper = RetentionSweeper(
         store,
@@ -224,14 +231,15 @@ def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Calla
         sweeper,
         every,
         first_after_secs=min(FIRST_SWEEP_SECS, every),
-        lock=SessionLock(RETENTION_LOCK, sync_engine),
+        lease=RunLease.for_run(RETENTION_SWEEP, settings.housekeeper_sweep_max_secs, holder),
         name="retention-sweep",
     )
 
 
-def _blob_sweep(settings: HousekeeperSettings, store: Any) -> Any:
+def _blob_sweep(settings: HousekeeperSettings, store: Any, holder: str | None = None) -> Any:
     """The blob sweep loop (not started), or None when ``BLOB_SWEEP_SECS`` is 0."""
     from specivo_speech.blob.sweep import BlobSweeper, SweepLoop
+    from specivo_speech.store.leases import BLOB_SWEEP, RunLease
 
     if settings.blob_sweep_secs <= 0:
         return None
@@ -242,7 +250,10 @@ def _blob_sweep(settings: HousekeeperSettings, store: Any) -> Any:
         max_secs=settings.blob_sweep_max_secs,
     )
     return SweepLoop(
-        sweeper, settings.blob_sweep_secs, first_after_secs=min(FIRST_SWEEP_SECS, settings.blob_sweep_secs)
+        sweeper,
+        settings.blob_sweep_secs,
+        first_after_secs=min(FIRST_SWEEP_SECS, settings.blob_sweep_secs),
+        lease=RunLease.for_run(BLOB_SWEEP, settings.blob_sweep_max_secs, holder),
     )
 
 

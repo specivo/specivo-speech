@@ -26,7 +26,7 @@ process lists and shell history), and sealed with a key derived from
 ``SPEECH_SECRET_KEY``. The endpoint is checked as the services check it: https, every
 address public; a deployment credential may also use ``REMOTE_ENGINES_ALLOW_CIDRS``
 and, with ``REMOTE_ENGINES_ALLOW_HTTP_LOOPBACK``, http on loopback. Every change writes an
-audit row (never the secret). Connection settings: POSTGRES_*.
+audit row (never the secret). Connection settings: DATABASE_*.
 """
 
 from __future__ import annotations

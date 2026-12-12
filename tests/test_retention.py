@@ -38,6 +38,9 @@ from tests import helpers
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.v1 import error, field_codes, transcribe, upload
 
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
+
 PAST = datetime(2000, 1, 1, tzinfo=UTC)
 DEFAULT_LIMITS = RetentionSettings().retention_limits()
 

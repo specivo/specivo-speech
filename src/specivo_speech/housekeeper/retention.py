@@ -34,8 +34,8 @@ waits for the next run). A row that fails is logged and skipped; the others go o
 Every step finds its rows across tenants (``@cross_tenant``, through a partial index on
 the expiry) and deletes each tenant's rows in a transaction of that tenant, checking the
 expiry again under the row lock: two housekeepers running at once delete each row once.
-The sweep also holds a session advisory lock (``RETENTION_LOCK``), so normally only one
-runs it per interval.
+Each run also holds a lease (``store.leases``, the row ``retention_sweep`` of
+``service_leases``), so normally only one housekeeper runs it per interval.
 """
 
 from __future__ import annotations
