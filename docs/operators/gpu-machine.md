@@ -92,7 +92,7 @@ machine is decided by a unit on the host. `deploy/gpu-vm/systemd/` holds an exam
 | File | What it does |
 |---|---|
 | `speech-gpu.service` | Starts the daemon through `run-gpu-daemon.sh` and follows it. Ends successfully when the daemon exits by itself with code 0; a manual `systemctl stop`, or a failure, is not an idle exit |
-| `run-gpu-daemon.sh` | `docker compose up -d daemon`, waits for the container, and marks an idle exit (code 0 and the daemon's `IDLE_EXIT_AFTER_SECS` log line, so a stop or a redeploy is not taken for one) with `/run/speech-gpu-idle` |
+| `run-gpu-daemon.sh` | `docker compose up -d daemon`, waits for the container, and marks an idle exit (code 0 and the daemon's `IDLE_EXIT_AFTER_SECS` log line, so a stop or a redeploy is not taken for one; keep `LOG_LEVEL` at `INFO` or `DEBUG`, or the line is not written) with `/run/speech-gpu-idle` |
 | `speech-gpu-idle.service` | Runs after an idle exit only, and powers the machine off. Replace its `ExecStart` for your provider (stop the instance through its CLI, scale a group to zero, or only log) |
 
 The units are for `compose.pool.yml`; with the standalone file the whole stack would stop with the

@@ -132,7 +132,7 @@ with `kind: housekeeper`).
 
 ## Logs
 
-The processes log to standard output. Lines carry ids, tenant ids, key prefixes, model ids,
+The processes log to standard error. Lines carry ids, tenant ids, key prefixes, model ids,
 sizes, durations and error codes, never audio, transcript text, file names or client metadata.
 The API writes no access log unless started with `--access-log`, and that log drops query
 strings. When a client reports a problem, ask for the `request_id` of the answer: since 0.3.0

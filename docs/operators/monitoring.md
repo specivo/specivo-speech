@@ -283,17 +283,27 @@ Pin the image versions you run; the tags in the file are examples.
 
 ## Logs
 
-The processes log to standard output.
+The processes log to standard error. With `LOG_FORMAT=text` the HTTP server's access log goes to
+standard output. `docker compose logs` shows both.
 
 - `LOG_FORMAT=text` (the default): `<time> [<LEVEL>] <logger>: <message>`, then
   ` request_id=… job_id=…` when they are set.
-- `LOG_FORMAT=json`: one object per line with `time`, `level`, `logger`, `process`, `message`,
+- `LOG_FORMAT=json`: one object per line on standard error with `time`, `level`, `logger`, `process`, `message`,
   `request_id`, `job_id`, `exc_type` and `exc`.
 
 Every line of a request carries its `X-Request-Id`, which the client also sees in the answer and
 in an error body's `request_id`; every line of a job carries the job's id. When a job fails, the
 daemon logs the stack and the type of each exception in the chain, never their messages, since
-an engine's message can quote the transcript.
+an engine's message can quote the transcript. An exception that nothing catches, in the main
+thread or another one, is a log line of the logger `process`, and the process ends with the
+exit code it would have had.
+
+`LOG_LEVEL=DEBUG` does not reach the storage libraries (`botocore`, `boto3`, `urllib3`,
+`s3transfer`): at that level they log object URLs, headers and signatures.
+
+Two things are not log lines. An invalid setting stops the start with plain text,
+`specivo-speech: <what is wrong>`, and exit code 2, whatever `LOG_FORMAT` says. The commands of
+the operator, `specivo-speech migrate` among them, print their errors in full.
 
 The lines of the HTTP server (uvicorn: start and stop, unexpected errors, the access log of
 `--access-log`) have the same fields with `LOG_FORMAT=json`, the access log's `request_id`
@@ -309,7 +319,7 @@ quote a row, an object's key or a file's tags.
 | What failed | What the line says |
 |---|---|
 | A database statement | `IntegrityError (UniqueViolation, SQLSTATE 23505)`; on SQLite the error's name, such as `SQLITE_FULL` |
-| A database connection | `OperationalError (OperationalError, connection_refused)`, or `auth_failed`, `refused_by_pg_hba`, `timeout`, `name_resolution`, `too_many_connections`, `starting_up`, `shutting_down`, `network_unreachable`, `connection_lost`, `no_such_database_or_role`, `tls` |
+| A database connection | `OperationalError (OperationalError, connection_refused)`, or `auth_failed`, `refused_by_pg_hba`, `timeout`, `name_resolution`, `too_many_connections`, `starting_up`, `shutting_down`, `network_unreachable`, `connection_lost`, `no_such_database_or_role`, `no_connect_right`, `no_password`, `no_such_socket`, `tls` |
 | S3 storage | `ClientError (SlowDown, HTTP 503)` |
 | A file or the network | `OSError (ENOSPC)`, the operating system's error name |
 | A media tool | `ToolFailed: exit (exit 1)`: the reason and the exit code |
@@ -317,7 +327,8 @@ quote a row, an object's key or a file's tags.
 | The service's own checks (settings, models, sandbox, scratch space, refused media) | The whole message |
 
 An error raised from another one names both: `BlobError from ClientError (AccessDenied, HTTP 403)`.
-For a database error's details, such as the constraint, look in the database's own log at the
+The words for a database connection come from the English message of the server or of libpq: one in
+another language (`lc_messages`) gives the types alone. For a database error's details, such as the constraint, look in the database's own log at the
 line's time. What ffmpeg printed is in no log: run it on the file by hand.
 
 ### Shipping the logs
@@ -348,7 +359,41 @@ process stops at start with a message.
 
 Spans go out over OTLP/HTTP; the exporter reads the standard `OTEL_EXPORTER_OTLP_ENDPOINT`,
 `OTEL_EXPORTER_OTLP_HEADERS` and the other `OTEL_EXPORTER_OTLP_*` variables.
-`OTEL_SERVICE_NAME` defaults to `specivo-speech-<process>`.
+`OTEL_SERVICE_NAME` defaults to `specivo-speech-<process>`; one value for a whole deployment
+names every process the same.
+
+In the compose examples, set them in `.env`: `cpu-server` passes the whole file on; `local` and
+`gpu-vm` pass `LOG_*`, `OTEL_ENABLED`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`,
+`OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` and the `ENDPOINT`, `HEADERS`, `TIMEOUT`,
+`COMPRESSION` and `CERTIFICATE` of `OTEL_EXPORTER_OTLP_*`.
+
+### A collector in the compose examples
+
+In all three profiles the daemon and the media worker are on internal networks only: they cannot
+reach a collector on another host or on the host itself. Run the collector as a container that
+joins the metrics network of each service, as Prometheus does, and leave the services' own
+networks as they are. For `cpu-server`, in a compose file of the collector's own:
+
+```yaml
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector   # pin a version; its configuration is yours
+    networks: [out, speech_api, speech_realtime, speech_daemon, speech_media, speech_housekeeper]
+networks:
+  out:   # to where the collector sends the traces
+  speech_api: {external: true, name: speech_metrics_api}
+  speech_realtime: {external: true, name: speech_metrics_realtime}
+  speech_daemon: {external: true, name: speech_metrics_daemon}
+  speech_media: {external: true, name: speech_metrics_media}
+  speech_housekeeper: {external: true, name: speech_metrics_housekeeper}
+```
+
+and `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318` for the deployment. `gpu-vm` has no
+realtime worker; `local` names its networks `<project>_metrics_<service>`. The collector then
+reaches every service: make it listen for OTLP only and never forward requests. Do not give the
+services one shared network instead; the media worker, which decodes untrusted files, must reach
+no other service. The daemon of `compose.pool.yml` is on an ordinary network and reaches a
+collector by its address.
 
 | Span | Where |
 |---|---|
@@ -363,6 +408,11 @@ trace context, so the workers' spans join the request's trace. The column also k
 valid `traceparent` when tracing is off on the API. Span attributes are ids, codes, numbers and
 durations only; an error is recorded as `error.type` and an ERROR status whose description is the
 exception's type, never its message.
+
+A client's valid `traceparent` chooses the trace id and the sampling flag: with the default
+sampler (`parentbased_always_on`), a client that sends the flag `00` leaves its requests and their
+jobs untraced, and one that sends `01` has them traced. To decide it yourself, remove the header
+at the reverse proxy.
 
 A `webhook.delivery` span has `webhook.delivery.id`, `webhook.endpoint.id`, `webhook.event.type`,
 `webhook.attempt` (from 1), `tenant.id`, `http.response.status_code` (when the receiver answered),
