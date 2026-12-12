@@ -45,8 +45,10 @@ def _used(tenant: Tenant) -> int:
 
 
 async def _until(condition, secs: float = 5.0) -> None:
+    """Polls in a thread: on SQLite a synchronous read on the event loop would wait for a write
+    lock that only this loop can release."""
     async with asyncio.timeout(secs):
-        while not condition():
+        while not await asyncio.to_thread(condition):
             await asyncio.sleep(0.02)
 
 

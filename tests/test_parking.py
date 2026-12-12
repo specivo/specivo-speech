@@ -215,9 +215,12 @@ class TestRaces:
         _status(north, "active")
         assert _claim() is not None
 
-    async def test_many_submits_around_suspensions(self, client: AsyncClient, north: Tenant) -> None:
+    async def test_many_submits_around_suspensions(
+        self, client: AsyncClient, north: Tenant, test_settings, monkeypatch
+    ) -> None:
         """Whatever the interleaving: nothing is claimable while suspended, and every job
         answered 202 is claimable once the tenant is active again."""
+        monkeypatch.setattr(test_settings, "auth_failures_per_minute", 0)  # many 401s are the point
         file_id = (await upload(client))["id"]
         accepted: list[str] = []
 
