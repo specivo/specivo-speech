@@ -616,6 +616,25 @@ async def test_fetch_off_is_answered_before_the_body_is_read(client: AsyncClient
     assert resp.status_code == 422 and resp.json()["error"]["details"] == {"reason": "disabled"}, resp.text
 
 
+async def test_a_fetched_file_can_go_without_an_expiry_notice(client: AsyncClient, test_settings, north, server):
+    from specivo_speech.api.v1.idempotency import fingerprint
+    from specivo_speech.store.tables import idempotency_keys
+
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    url = f"{_base(server)}/a.wav"
+    quiet = await _create(client, url, notify_before_expiry=False)
+    assert quiet.status_code == 201 and quiet.json()["notify_before_expiry"] is False
+    assert (await _file(client, quiet.json()["id"]))["notify_before_expiry"] is False
+    headers = {**auth_headers(), "Idempotency-Key": "fetch-without-the-option"}
+    usual = await client.post("/v1/files", json={"url": url}, headers=headers)
+    assert usual.status_code == 201 and usual.json()["notify_before_expiry"] is True
+    # A request without the option has the fingerprint it had before the option existed.
+    plain = {"url": url, "filename": None, "client_ref": None, "metadata": None, "ttl_seconds": None}
+    with guard.unguarded(), begin() as conn:
+        stored = conn.execute(select(idempotency_keys.c.request_hash)).scalar_one()
+    assert stored == fingerprint("files.create", plain)
+
+
 async def test_the_same_key_with_another_url_is_refused(client: AsyncClient, test_settings, north, server):
     _tenant_prefixes(north, [f"{_base(server)}/"])
     headers = {**auth_headers(), "Idempotency-Key": "fetch-1"}

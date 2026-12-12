@@ -42,7 +42,7 @@ from specivo_speech.store.repos.idempotency import Created
 from specivo_speech.store.rows import FileRow
 
 OPERATION = "files.create"
-UPLOAD_PARTS = ("filename", "client_ref", "metadata", "ttl_seconds")
+UPLOAD_PARTS = ("filename", "client_ref", "metadata", "ttl_seconds", "notify_before_expiry")
 METADATA = TypeAdapter(Metadata)
 # ``ttl_seconds`` of an upload (added in 0.2.0); the deployment's cap applies as well.
 TTL_MIN_SECS = 60
@@ -56,6 +56,10 @@ class UploadFields(RequestModel):
     client_ref: ClientRef | None = None
     metadata: str | None = None
     ttl_seconds: int | None = Field(default=None, ge=TTL_MIN_SECS, le=TTL_MAX_SECS)
+    notify_before_expiry: bool = True
+
+
+_LATER_FIELDS = {"ttl_seconds": None, "notify_before_expiry": True}
 
 
 @dataclass(frozen=True)
@@ -64,16 +68,20 @@ class FileFields:
     client_ref: str | None
     metadata: dict[str, Any] | None
     ttl_seconds: int | None = None
+    notify_before_expiry: bool = True
 
     def fingerprint(self, size: int, sha256: str) -> str:
-        fields = {k: v for k, v in self.__dict__.items() if k != "ttl_seconds" or v is not None}
+        # The fields added after the first release only when they are used: a request without
+        # them has the fingerprint it always had.
+        unused = {name for name, default in _LATER_FIELDS.items() if getattr(self, name) is default}
+        fields = {k: v for k, v in self.__dict__.items() if k not in unused}
         return fingerprint(OPERATION, {**fields, "bytes": size, "sha256": sha256})
 
 
 def file_fields(texts: dict[str, str]) -> FileFields:
     fields = forms.form_fields(UploadFields, texts)
     metadata = forms.json_part(fields.metadata, METADATA, "metadata")
-    return FileFields(fields.filename, fields.client_ref, metadata, fields.ttl_seconds)
+    return FileFields(fields.filename, fields.client_ref, metadata, fields.ttl_seconds, fields.notify_before_expiry)
 
 
 # -- create ------------------------------------------------------------------------
@@ -135,6 +143,7 @@ def new_file(stored: StoredUpload, fields: FileFields, expiry: SourceExpiry) -> 
         metadata=fields.metadata,
         keep_secs=expiry.keep_secs,
         after_use=expiry.after_use,
+        notify_before_expiry=fields.notify_before_expiry,
     )
 
 

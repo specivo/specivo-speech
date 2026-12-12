@@ -1,12 +1,13 @@
 """``file.expiring`` webhook events: notice before retention deletes a file (added in 0.3.0).
 
 A step of the retention sweep. Only tenants with an enabled endpoint that receives
-``file.expiring`` are looked at (subscribing is the opt-in). For each, its live files
-that expire within ``WEBHOOK_FILE_EXPIRING_HOURS`` and have no notice for that expiry
-yet get one event each, ``{"file": {"id", "expires_at"}}``, written in the transaction
-that records the notice (``files.expiry_notice_for``). An expiry that moves later (an
-upload kept after use) gets a new notice before the new time; a notice may so come for a
-file the sweep then keeps a while longer.
+``file.expiring`` are looked at (subscribing is the opt-in; a file created with
+``notify_before_expiry: false`` is left out). For each, its live files that expire within
+``WEBHOOK_FILE_EXPIRING_HOURS`` and have no notice for that expiry yet get one event each,
+``{"file": {"id", "expires_at"}}``, written in the transaction that records the notice
+(``files.expiry_notice_for``). An expiry that moves later (an upload kept after use) gets a
+new notice before the new time; a notice may so come for a file the sweep then keeps a
+while longer.
 """
 
 from __future__ import annotations

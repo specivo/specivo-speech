@@ -11925,6 +11925,12 @@
           "role",
           "bytes",
           "sha256",
+          "notify_before_expiry": {
+            "type": "boolean",
+            "title": "Notify Before Expiry",
+            "description": "Whether a `file.expiring` webhook is sent before it expires: as the upload or fetch asked, `true` for job outputs. Added in 0.4.0.",
+            "default": true
+          },
           "filename",
           "client_ref",
           "metadata",
@@ -16835,6 +16841,12 @@
           },
           "client_ref": {
             "anyOf": [
+          },
+          "notify_before_expiry": {
+            "default": true,
+            "description": "`false`: no `file.expiring` webhook about this file. The other file events are not affected. Added in 0.4.0.",
+            "title": "Notify Before Expiry",
+            "type": "boolean"
               {
                 "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
                 "maxLength": 200,
@@ -16912,6 +16924,12 @@
           },
           "alignment": {
             "anyOf": [
+          },
+          "notify_before_expiry": {
+            "default": true,
+            "description": "`false`: no `file.expiring` webhook about this file. The other file events are not affected. Added in 0.4.0.",
+            "title": "Notify Before Expiry",
+            "type": "boolean"
               {
                 "maxLength": 100,
                 "minLength": 1,
