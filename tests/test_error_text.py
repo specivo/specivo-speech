@@ -67,6 +67,10 @@ def _sql(kind: type, driver: Exception) -> Exception:
                 ("SSL error: certificate verify failed", "tls"),
                 (f'FATAL: database "{SECRET}" does not exist', "no_such_database_or_role"),
                 ("fe_sendauth: no password supplied", "no_password"),
+                (
+                    f'[::1]: Connection refused; 127.0.0.1: FATAL: database "{SECRET}" does not exist',
+                    "no_such_database_or_role",
+                ),
                 (f'FATAL: permission denied for database "{SECRET}"', "no_connect_right"),
                 (
                     f'connection to server on socket "/{SECRET}/.s.PGSQL.5432" failed: No such file or directory',

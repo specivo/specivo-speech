@@ -34,9 +34,6 @@ _PHRASES = (
     ("permission denied for database", "no_connect_right"),
     ("no pg_hba.conf entry", "refused_by_pg_hba"),
     ("certificate", "tls"),  # before "does not exist": a missing certificate file
-    ("connection refused", "connection_refused"),
-    ("timeout expired", "timeout"),
-    ("timed out", "timeout"),
     ("could not translate host name", "name_resolution"),
     ("failed to resolve host", "name_resolution"),
     ("too many clients", "too_many_connections"),
@@ -44,13 +41,18 @@ _PHRASES = (
     ("remaining connection slots", "too_many_connections"),
     ("is starting up", "starting_up"),
     ("is shutting down", "shutting_down"),
-    ("no route to host", "network_unreachable"),
-    ("network is unreachable", "network_unreachable"),
     ("server closed the connection", "connection_lost"),
     ("connection is lost", "connection_lost"),
     ("connection is closed", "connection_lost"),
-    ("no such file or directory", "no_such_socket"),  # host is a Unix socket's directory
     ("does not exist", "no_such_database_or_role"),
+    # After what a server answered: a host with several addresses (localhost) fails once for each,
+    # in one text, and the answer is what helps.
+    ("connection refused", "connection_refused"),
+    ("timeout expired", "timeout"),
+    ("timed out", "timeout"),
+    ("no route to host", "network_unreachable"),
+    ("network is unreachable", "network_unreachable"),
+    ("no such file or directory", "no_such_socket"),  # host is a Unix socket's directory
     ("ssl", "tls"),
 )
 
