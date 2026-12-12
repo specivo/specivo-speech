@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,8 @@ from httpx import AsyncClient
 from sqlalchemy import select, update
 
 from specivo_speech.core.ids import new_id
+from specivo_speech.doctor import Status
+from specivo_speech.doctor import pools as pools_check
 from specivo_speech.queue import recovery
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.store import guard
@@ -386,3 +389,36 @@ class TestViews:
 
         assert QueueGauges(["idle_pool"]).refresh()
         assert REGISTRY.get_sample_value("speech_jobs_queued", {"pool": "idle_pool"}) == 0
+
+
+class TestDoctor:
+    def _check(self, settings: Any) -> Any:
+        with begin() as conn:
+            return pools_check.probe(conn, settings.planned_pools())
+
+    def test_each_pool_has_a_worker(self, db: Any, two_pools: Any) -> None:
+        helpers.register_inference_worker(GPU_MODELS, pool="gpu,media")
+        helpers.register_inference_worker(CPU_MODELS, pool="cpu")
+        assert self._check(two_pools).status is Status.PASS
+
+    def test_a_pool_on_demand_may_be_off_once_its_models_are_known(self, db: Any, two_pools: Any) -> None:
+        helpers.register_inference_worker(CPU_MODELS, pool="cpu")
+        never = self._check(two_pools)
+        assert never.status is Status.WARN and "gpu: never had a worker" in never.detail
+        _age(helpers.register_inference_worker(GPU_MODELS, pool="gpu"), 30 * DAY, "stopped")
+        known = self._check(two_pools)
+        assert known.status is Status.PASS and f"last worker had {len(GPU_MODELS)} models" in known.detail
+
+    def test_a_pool_without_a_worker_and_a_worker_without_a_pool(self, db: Any, two_pools: Any) -> None:
+        helpers.register_inference_worker(GPU_MODELS, pool="gpu")
+        helpers.register_inference_worker(CPU_MODELS, pool="inference")
+        found = self._check(two_pools)
+        assert found.status is Status.WARN
+        assert "cpu: no live worker" in found.detail
+        assert "workers claim from inference, which INFERENCE_POOLS does not name" in found.detail
+
+    @pytest.mark.parametrize(("pools", "status"), [((), Status.WARN), (("inference",), Status.PASS)])
+    def test_the_default(self, db: Any, test_settings: Any, pools: Sequence[str], status: Status) -> None:
+        for pool in pools:
+            helpers.register_inference_worker(pool=pool)
+        assert self._check(test_settings).status is status
