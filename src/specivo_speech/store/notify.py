@@ -28,6 +28,7 @@ from typing import Any
 
 from sqlalchemy import Connection, Engine, func, select
 
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.settings import POOL_NAME_PATTERN
 
 log = logging.getLogger("store.notify")
@@ -162,7 +163,7 @@ class PgListener:
             try:
                 conn.close()
             except Exception as exc:
-                log.debug("Closing the listener connection failed: %s", exc)
+                log.debug("Closing the listener connection failed: %s", safe_error(exc))
 
 
 def probe_delivery(engine: Engine, timeout: float = 3.0) -> bool:

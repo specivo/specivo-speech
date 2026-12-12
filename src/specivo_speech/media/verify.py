@@ -22,6 +22,7 @@ import logging
 from collections.abc import Callable
 from pathlib import Path
 
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media.formats import FILE_DECODE, InputGuard
 from specivo_speech.media.policy import MediaPolicy
@@ -87,7 +88,7 @@ def decoded_ms(
     except ToolFailed as exc:
         if exc.reason == "signal":
             raise
-        log.debug("The output did not decode: %s", exc.result.stderr[-2000:])
+        log.debug("The output did not decode: %s", safe_error(exc))
         if exc.reason in LIMIT_REASONS:
             raise MediaRefused("media_limit_exceeded", f"decode check {exc.reason}") from exc
         raise MediaRefused("media_check_failed", f"decode check {exc.reason}", crashed=exc.reason == "crash") from exc

@@ -49,6 +49,7 @@ from typing import Any, Protocol
 
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, TenantBlobs
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import align, recognition_audio
 from specivo_speech.engines.pool import Kind
@@ -138,7 +139,7 @@ class StoreJournal:
             with begin(self._tenant) as conn:
                 ours = jobs.set_progress(conn, self._tenant, self.job.id, worker_id=self.worker_id, progress=progress)
         except Exception as exc:
-            log.debug("Job %s: progress not written: %s", self.job.id, str(exc).strip()[:200])
+            log.debug("Job %s: progress not written: %s", self.job.id, safe_error(exc))
             return
         if not ours:
             raise LostClaim(str(self.job.id))
@@ -157,7 +158,7 @@ class StoreJournal:
         except BlobNotFound:
             return None
         except Exception as exc:
-            log.warning("Job %s: checkpoint of stage %s unreadable: %s", self.job.id, stage, str(exc).strip()[:200])
+            log.warning("Job %s: checkpoint of stage %s unreadable: %s", self.job.id, stage, safe_error(exc))
             return None
 
 
@@ -339,4 +340,4 @@ def drop_work(blobs: TenantBlobs, job_id: uuid.UUID) -> None:
     try:
         blobs.delete_prefix(blob_keys.work_prefix(blobs.tenant, job_id))
     except Exception as exc:
-        log.warning("Job %s: its work blobs stay for the blob sweep: %s", job_id, str(exc).strip()[:200])
+        log.warning("Job %s: its work blobs stay for the blob sweep: %s", job_id, safe_error(exc))

@@ -22,6 +22,7 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.settings import RealtimeSettings, load_engine_settings
 from specivo_speech.realtime import routing
 from specivo_speech.realtime.service import Recognizer, RecognizeService, model_entry, recognize_capable
@@ -104,7 +105,8 @@ class PinnedModels:
                 # the pool names the daemon's setting; on this worker it is REALTIME_MODELS
                 message = str(exc).replace("WARM_MODELS:", "REALTIME_MODELS:")
                 self._load_error = f"{type(exc).__name__}: {message}"
-                log.error("Pinned models failed to load: %s", self._load_error, exc_info=exc)
+                why = safe_error(exc).replace("WARM_MODELS:", "REALTIME_MODELS:")
+                log.error("Pinned models failed to load: %s", why, exc_info=exc)
                 return
         for service in self.services.values():
             service.load_and_warm_up()

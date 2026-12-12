@@ -59,6 +59,7 @@ from sqlalchemy import Connection
 
 from specivo_speech.blob import keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import begin
 from specivo_speech.store.leases import BLOB_SWEEP, RunLease
@@ -144,7 +145,7 @@ def _log_unknown_key(size: int) -> None:
 
 def _store_error(report: SweepReport, what: str, exc: Exception) -> _EndRun:
     report.errors += 1
-    log.warning("Blob sweep: %s failed, ending the run: %s", what, _short(exc))
+    log.warning("Blob sweep: %s failed, ending the run: %s", what, safe_error(exc))
     return _EndRun("store error")
 
 
@@ -228,7 +229,7 @@ class BlobSweeper:
                 orphans = self._orphans(tenant, items)
             except Exception as exc:
                 report.errors += 1
-                log.warning("Blob sweep of tenant %s failed: %s", tenant_id, _short(exc))
+                log.warning("Blob sweep of tenant %s failed: %s", tenant_id, safe_error(exc))
                 continue
             self._delete_orphans(tenant, orphans, report, limits)
 
@@ -271,7 +272,7 @@ class BlobSweeper:
                 refs = kind.page(conn, self._row_cursors[kind.name], self.batch)
         except Exception as exc:
             report.errors += 1
-            log.warning("Could not read %s rows: %s", kind.name, _short(exc))
+            log.warning("Could not read %s rows: %s", kind.name, safe_error(exc))
             return
         self._row_cursors[kind.name] = refs[-1].id if len(refs) == self.batch else None
         for ref in refs:
@@ -295,7 +296,7 @@ class BlobSweeper:
                 return kind.is_stored(conn, tenant, ref.id, ref.blob_key)
         except Exception as exc:
             report.errors += 1
-            log.warning("Could not check the row of %s %s: %s", kind.name, ref.id, _short(exc))
+            log.warning("Could not check the row of %s %s: %s", kind.name, ref.id, safe_error(exc))
             return False
 
 
@@ -351,7 +352,7 @@ class SweepLoop:
                 log.debug("%s: another process holds the lease; skipping this interval", self.name)
                 return None
         except Exception as exc:
-            log.warning("%s: could not take the lease: %s", self.name, _short(exc))
+            log.warning("%s: could not take the lease: %s", self.name, safe_error(exc))
             return None
         try:
             self.runs += 1
@@ -366,9 +367,5 @@ class SweepLoop:
             try:
                 self.run_now()
             except Exception as exc:
-                log.warning("%s failed: %s", self.name, _short(exc))
+                log.warning("%s failed: %s", self.name, safe_error(exc))
             self._stop.wait(self.every_secs)
-
-
-def _short(exc: BaseException) -> str:
-    return (str(exc).strip() or type(exc).__name__)[:200]

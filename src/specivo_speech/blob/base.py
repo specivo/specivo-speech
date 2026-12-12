@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from specivo_speech.blob import keys
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.tenant import TenantContext
 
 _log = logging.getLogger("blob")
@@ -273,7 +274,7 @@ class TenantBlobs:
                 self.delete(key)
                 removed += 1
             except Exception as exc:
-                _log.warning("Could not remove a blob of tenant %s: %s", self.tenant.tenant_id, str(exc).strip()[:200])
+                _log.warning("Could not remove a blob of tenant %s: %s", self.tenant.tenant_id, safe_error(exc))
         return removed
 
     def presign_get(self, key: str, ttl_secs: int, download_name: str = "download") -> str | None:

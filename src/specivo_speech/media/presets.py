@@ -26,6 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media.formats import FILE_DECODE
 from specivo_speech.media.policy import MediaPolicy
@@ -156,7 +157,7 @@ def convert(
         _discard(output, checked)
         if exc.reason == "signal":
             raise
-        log.debug("ffmpeg refused a file: %s", exc.result.stderr[-2000:])
+        log.debug("ffmpeg refused a file: %s", safe_error(exc))
         if exc.reason in LIMIT_REASONS:
             raise MediaRefused("media_limit_exceeded", f"conversion {exc.reason}") from exc
         crashed = exc.reason == "crash"

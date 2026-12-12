@@ -39,6 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
 from specivo_speech.core import settings as core_settings
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.settings import DatabaseSettings, load_database_settings
 from specivo_speech.core.settings_database import read_password_file
 from specivo_speech.core.tenant import TenantContext
@@ -234,7 +235,7 @@ def unreachable_reason(exc: BaseException) -> str:
     transaction keeps its write lock."""
     if sqlite.is_locked(exc):
         return f"Database locked by another transaction for over {sqlite.BUSY_TIMEOUT_SECS:g}s"
-    return f"Database unreachable ({str(exc).strip()[:200]})"
+    return f"Database unreachable ({safe_error(exc)})"
 
 
 def commit_outcome_unknown(exc: BaseException) -> bool:

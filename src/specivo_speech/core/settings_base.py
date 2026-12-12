@@ -15,6 +15,8 @@ from typing import Annotated, Any
 from pydantic import BeforeValidator, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
+from specivo_speech.core.error_text import OwnMessage
+
 # The configuration of every settings class: .env read, unknown variables ignored, an
 # empty variable counts as unset.
 COMMON_CONFIG = SettingsConfigDict(
@@ -51,7 +53,7 @@ def read_env_file(path: Path | None) -> None:
     _env_file = path
 
 
-class ConfigurationError(RuntimeError):
+class ConfigurationError(OwnMessage, RuntimeError):
     """A setting makes it unsafe or impossible to start the process."""
 
 

@@ -58,6 +58,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from specivo_speech.core import metrics, tracing
+from specivo_speech.core.error_text import OwnMessage, safe_error
 from specivo_speech.engines import memory
 from specivo_speech.registry import installed
 from specivo_speech.registry.catalogue import Catalogue, ModelEntry, UnknownModel, primary
@@ -131,7 +132,7 @@ ADAPTERS: dict[str, Callable[[], Any]] = {
 }
 
 
-class ModelDoesNotFit(RuntimeError):
+class ModelDoesNotFit(OwnMessage, RuntimeError):
     """A model needs more memory than the budget leaves beside the warm models."""
 
 
@@ -638,7 +639,7 @@ class ModelPool:
         try:
             slot.adapter.unload()
         except Exception as exc:
-            log.warning("Unloading %s failed: %s", slot.entry.id, exc)
+            log.warning("Unloading %s failed: %s", slot.entry.id, safe_error(exc))
         slot.loaded = False
         metrics.MODEL_LOADED.labels(*_labels(slot)).set(0)
 
@@ -700,7 +701,7 @@ class PooledAligner:
         try:
             self.pool.load("aligner", model_id)
         except Exception as exc:
-            log.warning("Preloading aligner %s failed; the alignment stage tries again: %s", model_id, exc)
+            log.warning("Preloading aligner %s failed; the alignment stage tries again: %s", model_id, safe_error(exc))
 
     def align(
         self, audio: AudioRef, segments: Sequence[RecSegment], language: str, *, ctx: StageContext

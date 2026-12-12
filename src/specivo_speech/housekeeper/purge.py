@@ -41,6 +41,7 @@ from functools import partial
 from sqlalchemy import Connection
 
 from specivo_speech.blob.base import BlobStore
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import audit, clock, deletions, purges, tenants
@@ -147,5 +148,5 @@ def purge_pending(store: BlobStore, spent: Callable[[], bool] = lambda: False) -
             results.append(work())
         except Exception as exc:
             results.append(PurgeResult(tenant_id, failed=True))
-            log.warning("Purge of tenant %s failed (retried next run): %s", tenant_id, str(exc).strip()[:200])
+            log.warning("Purge of tenant %s failed (retried next run): %s", tenant_id, safe_error(exc))
     return results

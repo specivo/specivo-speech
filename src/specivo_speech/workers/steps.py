@@ -14,6 +14,7 @@ from typing import Any
 from sqlalchemy import Connection
 
 from specivo_speech.blob.base import TenantBlobs
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import FileInUse, SourceMissing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue import claims
@@ -96,8 +97,8 @@ def finish_deletion(blobs: TenantBlobs, deletion: deletions.Deletion) -> int:
     try:
         with begin(blobs.tenant) as conn:
             deletions.complete(conn, blobs.tenant, deletion.receipt_id, removed)
-    except Exception:  # the receipt stays open; the sweep still removes what is left
-        log.warning("Could not complete deletion receipt %s", deletion.receipt_id, exc_info=True)
+    except Exception as exc:  # the receipt stays open; the sweep still removes what is left
+        log.warning("Could not complete deletion receipt %s: %s", deletion.receipt_id, safe_error(exc))
     return removed
 
 
@@ -121,4 +122,4 @@ def release_source(blobs: TenantBlobs, job: JobRow, file: FileRow, retention: st
     except FileInUse:
         log.info("Job %s succeeded; its source stays for the other jobs that read it", job.id)
     except Exception as exc:
-        log.warning("Job %s succeeded, but its source could not be released: %s", job.id, exc)
+        log.warning("Job %s succeeded, but its source could not be released: %s", job.id, safe_error(exc))

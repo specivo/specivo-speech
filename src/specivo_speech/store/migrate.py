@@ -37,6 +37,7 @@ from alembic.util.exc import CommandError
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.pool import NullPool
 
+from specivo_speech.core.error_text import OwnMessage
 from specivo_speech.store import sqlite
 
 log = logging.getLogger("migrate")
@@ -47,7 +48,7 @@ ALEMBIC_DIR = Path(__file__).parent / "alembic"
 MIGRATION_LOCK_KEY = 7_211_934_001
 
 
-class MigrationError(RuntimeError):
+class MigrationError(OwnMessage, RuntimeError):
     pass
 
 

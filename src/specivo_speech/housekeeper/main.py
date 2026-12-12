@@ -38,6 +38,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from specivo_speech.core import logs, observability
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import HousekeeperSettings
@@ -200,7 +201,7 @@ def _set_state(worker_id: uuid.UUID, state: str) -> None:
         with begin() as conn:
             workers.update_state(conn, worker_id, state=state)
     except Exception as exc:
-        log.warning("Could not mark the housekeeper %s: %s", state, str(exc).strip()[:200])
+        log.warning("Could not mark the housekeeper %s: %s", state, safe_error(exc))
 
 
 def _heartbeat(worker_id: uuid.UUID) -> None:
@@ -212,7 +213,7 @@ def _heartbeat(worker_id: uuid.UUID) -> None:
             workers.heartbeat(conn, worker_id)
         observability.HEARTBEATS.beat()
     except Exception as exc:
-        log.warning("Heartbeat failed: %s", str(exc).strip()[:200])
+        log.warning("Heartbeat failed: %s", safe_error(exc))
 
 
 def _retention_sweep(

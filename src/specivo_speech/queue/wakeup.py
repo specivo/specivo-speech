@@ -22,6 +22,7 @@ from typing import Protocol
 
 from sqlalchemy import Engine
 
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.store.notify import WAKEUPS, InProcessWakeups, PgListener
 
@@ -73,7 +74,7 @@ class ListeningWaiter:
 
     def _not_listening(self, exc: BaseException) -> None:
         if not self._warned:
-            log.warning("Cannot listen for new jobs (%s); polling until it works", str(exc).strip()[:200])
+            log.warning("Cannot listen for new jobs (%s); polling until it works", safe_error(exc))
             self._warned = True
 
     def close(self) -> None:

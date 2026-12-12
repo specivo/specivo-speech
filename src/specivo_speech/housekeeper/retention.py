@@ -57,6 +57,7 @@ from typing import Any
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import metrics
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.ids import time_bound
 from specivo_speech.core.retention import DAY, Limits, usage_kept_from
 from specivo_speech.core.tenant import TenantContext
@@ -258,7 +259,7 @@ class RetentionSweeper:
                 step(report, budget)
             except Exception as exc:
                 report.failed_steps.append(name)
-                log.warning("Retention sweep, %s: %s", name, str(exc).strip()[:200])
+                log.warning("Retention sweep, %s: %s", name, safe_error(exc))
         if budget.spent():
             report.complete = False
         log.info("Retention sweep: %s", report)
@@ -313,7 +314,7 @@ class RetentionSweeper:
                 moved += work(TenantContext(tenant_id), ids)
             except Exception as exc:
                 report.errors += 1
-                log.warning("Retention sweep, %s of tenant %s: %s", name, tenant_id, str(exc).strip()[:200])
+                log.warning("Retention sweep, %s of tenant %s: %s", name, tenant_id, safe_error(exc))
         return moved
 
     # -- 0. tenant purges ------------------------------------------------------------
@@ -348,7 +349,7 @@ class RetentionSweeper:
                 deletion = self._expire_file(tenant, file_id)
             except Exception as exc:
                 report.errors += 1
-                log.warning("Retention sweep, file %s of tenant %s: %s", file_id, tenant.tenant_id, str(exc)[:200])
+                log.warning("Retention sweep, file %s of tenant %s: %s", file_id, tenant.tenant_id, safe_error(exc))
                 continue
             moved += 1
             if deletion is None:

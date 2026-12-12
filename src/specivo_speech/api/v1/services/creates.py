@@ -23,6 +23,7 @@ from specivo_speech.api.v1.services.forms import FormReader
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import TenantBlobs, TooLarge
 from specivo_speech.core import metrics
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
@@ -180,4 +181,4 @@ async def discard_upload(blobs: TenantBlobs, stored: StoredUpload, error: BaseEx
         await blob_io(blobs.delete, stored.key)
     except Exception as exc:
         # An orphan; the blob sweep removes it.
-        log.warning("Could not remove the content of upload %s: %s", stored.file_id, str(exc).strip()[:200])
+        log.warning("Could not remove the content of upload %s: %s", stored.file_id, safe_error(exc))
