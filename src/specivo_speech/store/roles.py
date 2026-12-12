@@ -372,6 +372,21 @@ def userlist(verifiers: Mapping[str, str]) -> str:
     return "".join(f'"{name}" "{verifiers[name]}"\n' for name in sorted(verifiers))
 
 
+def merge_userlist(existing: str, verifiers: Mapping[str, str], ours: Iterable[str]) -> str:
+    """``existing`` auth_file content with this deployment's roles (``ours``) replaced by
+    ``verifiers``: every other line (another service's users, comments) is kept as it is."""
+    owned = set(ours) | set(verifiers)
+    kept = []
+    for line in existing.splitlines():
+        match = _USERLIST_LINE.fullmatch(line)
+        if match is None or match.group(1) not in owned:
+            kept.append(line + "\n")
+    return "".join(kept) + userlist(verifiers)
+
+
+_USERLIST_LINE = re.compile(r'\s*"([^"]+)"\s+"([^"]*)".*')
+
+
 def parse_userlist(content: str) -> dict[str, str]:
     """The ``"role" "secret"`` lines of an auth_file (others are skipped)."""
     found: dict[str, str] = {}
@@ -390,22 +405,24 @@ PGBOUNCER_FUNCTION = "user_lookup"
 
 def pgbouncer_auth_query_statements(prefix: str, quote: Callable[[str], str]) -> list[str]:
     """SQL for a superuser: a ``SECURITY DEFINER`` lookup function that returns the SCRAM
-    verifier of the service's login roles only (``DB_ROLE_PREFIX``, never the lookup role
-    itself), callable by the lookup role alone."""
+    verifier of the service's own login roles only (the exact names of ``role_names``, never
+    the lookup role or a superuser), callable by the lookup role alone. A new schema of its
+    own: ``CREATE SCHEMA`` fails rather than take over one that exists."""
     who = quote(role_name(prefix, PGBOUNCER_ROLE))
     schema = quote(PGBOUNCER_SCHEMA)
     function = f"{schema}.{quote(PGBOUNCER_FUNCTION)}(text)"
-    lookup = role_name(prefix, PGBOUNCER_ROLE)  # check_prefix: [a-z0-9_] only, safe in a literal
+    # check_prefix: role names are [a-z0-9_] only, safe in a literal.
+    names = ", ".join(f"'{name}'" for name in role_names(prefix).values())
     return [
         f"CREATE ROLE {who} WITH {ROLE_ATTRIBUTES}",
-        f"CREATE SCHEMA IF NOT EXISTS {schema}",
+        f"CREATE SCHEMA {schema}",
         f"REVOKE ALL ON SCHEMA {schema} FROM PUBLIC",
-        f"CREATE OR REPLACE FUNCTION {schema}.{quote(PGBOUNCER_FUNCTION)}"
+        f"CREATE FUNCTION {schema}.{quote(PGBOUNCER_FUNCTION)}"
         "(p_user text, OUT usename name, OUT passwd text) "
         "RETURNS record LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ "
         "SELECT rolname, rolpassword FROM pg_catalog.pg_authid WHERE rolname = p_user AND rolcanlogin "
-        f"AND (rolvaliduntil IS NULL OR rolvaliduntil > now()) AND starts_with(rolname, '{prefix}') "
-        f"AND rolname <> '{lookup}' AND NOT rolsuper $$",
+        f"AND (rolvaliduntil IS NULL OR rolvaliduntil > now()) AND rolname = ANY (ARRAY[{names}]::name[]) "
+        "AND NOT rolsuper $$",
         f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC",
         f"GRANT USAGE ON SCHEMA {schema} TO {who}",
         f"GRANT EXECUTE ON FUNCTION {function} TO {who}",

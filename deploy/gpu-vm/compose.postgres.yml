@@ -1,6 +1,6 @@
-# Overlay: a bundled PostgreSQL (the default: COMPOSE_FILE=compose.yml:compose.postgres.yml in
-# .env). Without it, DATABASE_URL names your own server and the database's networks are
-# external (compose.yml).
+# Overlay: a bundled PostgreSQL, the usual choice on a standalone GPU machine
+# (COMPOSE_FILE=compose.yml:compose.postgres.yml in .env). Without it, DATABASE_URL names your
+# own server and the database's networks are external (compose.yml).
 #
 #   docker compose -f compose.yml -f compose.postgres.yml [-f compose.pgbouncer.yml] up -d
 #

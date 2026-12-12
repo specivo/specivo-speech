@@ -255,6 +255,22 @@ def _render(profile: str, overlays: list[str], tmp_path: Path) -> dict:
     return json.loads(result.stdout)
 
 
+def _ini(content: str) -> dict[str, dict[str, str]]:
+    """pgbouncer.ini's sections: ``{section: {key: value}}`` (comments skipped)."""
+    sections: dict[str, dict[str, str]] = {}
+    current: dict[str, str] = {}
+    for line in content.splitlines():
+        line = line.strip()
+        if not line or line.startswith(";"):
+            continue
+        if line.startswith("["):
+            current = sections.setdefault(line.strip("[]"), {})
+            continue
+        key, _, value = line.partition("=")
+        current[key.strip()] = value.strip()
+    return sections
+
+
 def _members(compose: dict, network: str) -> set[str]:
     return {name for name, service in compose["services"].items() if network in (service.get("networks") or {})}
 
@@ -289,14 +305,25 @@ def test_the_database_overlays(profile: str, overlay: str, tmp_path: Path) -> No
             assert url.startswith("postgresql://postgres:5432/"), name
     if pooled:
         assert "--pgbouncer-userlist" in " ".join(services[migrate]["command"])
-        assert "user = " in " ".join(services["pgbouncer"]["entrypoint"])  # the line it drops
-        assert services["pgbouncer"]["user"] == "10005:10005"
-        assert not (services["pgbouncer"].get("environment") or {}).get("DB_PASSWORD")
-        assert services["pgbouncer"]["image"].startswith("edoburu/pgbouncer:v")
-        tls = services["pgbouncer"]["environment"]
-        assert tls["SERVER_TLS_SSLMODE"] == ("disable" if bundled else "verify-full")
-        assert tls["SERVER_TLS_CA_FILE"] == "/etc/ssl/certs/ca-certificates.crt"
-        assert "@sha256:" in services["pgbouncer"]["image"]
+        pgbouncer = services["pgbouncer"]
+        assert pgbouncer["user"] == "10005:10005" and pgbouncer["read_only"] is True
+        assert not pgbouncer.get("environment")  # its own pgbouncer.ini, not the image's entry point
+        assert pgbouncer["image"].startswith("edoburu/pgbouncer:v") and "@sha256:" in pgbouncer["image"]
+        script = pgbouncer["entrypoint"][-1]
+        ini = _ini(script.split("<<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0])
+        assert ini["databases"] == {"speech": "host=postgres port=5432 dbname=speech"}  # one database, no *
+        settings = ini["pgbouncer"]
+        assert "auth_user" not in settings and "auth_query" not in settings
+        assert settings["admin_users"] == settings["stats_users"] == settings["unix_socket_dir"] == ""
+        assert settings["auth_type"] == "scram-sha-256"
+        assert settings["auth_file"] == "/data/pgbouncer/userlist.txt"
+        assert settings["max_prepared_statements"] == "0"
+        assert settings["server_tls_sslmode"] == ("disable" if bundled else "verify-full")
+        assert settings["server_tls_ca_file"] == "/etc/ssl/certs/ca-certificates.crt"
+        assert settings["client_tls_sslmode"] == "disable"
+        assert "kill -HUP" in script  # reloads a rewritten auth_file
+        assert pgbouncer["healthcheck"]["test"][-4:] == ["-U", "healthcheck", "-d", "speech"]
+        assert pgbouncer["tmpfs"] == ["/etc/pgbouncer:size=1m,mode=0700,uid=10005,gid=10005"]
     # The daemon and the media worker reach only the database (or PgBouncer) on their own
     # internal network; with PgBouncer, that network holds no external database.
     for worker, network in ((MEDIA[profile], MEDIA_DB[profile]), (DAEMON[profile], DAEMON_DB[profile])):
@@ -327,7 +354,13 @@ def test_the_gpu_pool_verifies_the_databases_certificate_by_default() -> None:
 @pytest.mark.parametrize("profile", sorted(PROFILES))
 def test_no_compose_file_turns_tls_verification_off(profile: str) -> None:
     for path in (DEPLOY / profile).glob("compose*.yml"):
-        lines = [line for line in path.read_text().splitlines() if not line.lstrip().startswith("#")]
+        # Client TLS to PgBouncer stays off by default: its clients are on the project's internal
+        # networks (a remote client is the operator's opt-in, documented in the overlay).
+        lines = [
+            line
+            for line in path.read_text().splitlines()
+            if not line.lstrip().startswith("#") and "client_tls_sslmode" not in line
+        ]
         settings = "\n".join(lines).lower()
         for weak in ("sslmode=disable", "sslmode:-disable", "sslmode=allow", "sslmode=prefer", "sslmode:-prefer"):
             assert weak not in settings, (path.name, weak)

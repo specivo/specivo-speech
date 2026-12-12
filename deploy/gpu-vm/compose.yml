@@ -288,7 +288,9 @@ networks:
   # compose.pgbouncer.yml turn them into internal networks of this project instead.
   # db_net: the API, the realtime worker, the housekeeper and migrate. daemon_db and media_db:
   # one each for the inference daemon and the media worker, so neither shares a network
-  # with another speech service.
+  # with another speech service. A database that is not a container on this host cannot be
+  # attached to them: use compose.pgbouncer.yml, whose PgBouncer joins them and reaches the
+  # database over db_net.
   db_net:
     external: true
     name: ${SPEECH_DB_NETWORK:-speech_db}

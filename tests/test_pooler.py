@@ -315,6 +315,75 @@ def test_the_userlist_holds_the_verifiers_the_server_has(db: Engine, tmp_path) -
         roles.userlist({"speech_api": "md5abc"})
 
 
+def test_the_userlist_keeps_other_users_lines(tmp_path) -> None:
+    """Only this deployment's roles are replaced: another service's users and comments stay."""
+    from specivo_speech.cli.roles import write_userlist
+
+    verifier = "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"
+    path = tmp_path / "userlist.txt"
+    path.write_text('; another service\n"billing_app" "SCRAM-SHA-256$4096:b3RoZXI=$eA==:eQ=="\n"speech_api" "old"\n')
+    write_userlist(path, {"speech_api": verifier}, ours=["speech_api", "speech_worker"])
+    content = path.read_text()
+    assert '"billing_app" "SCRAM-SHA-256$4096:b3RoZXI=$eA==:eQ=="' in content
+    assert "; another service" in content
+    assert f'"speech_api" "{verifier}"' in content and '"speech_api" "old"' not in content
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def _role_args(**flags: Any) -> Any:
+    import argparse
+
+    return argparse.Namespace(**{"create": False, "rotate": False, "pgbouncer_userlist": None, **flags})
+
+
+def test_an_existing_role_needs_its_password_variable(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """--pgbouncer-userlist (or --rotate) never gives an existing role a random password,
+    not even on a terminal."""
+    from specivo_speech.cli import roles as cli_roles
+
+    for role in roles.ROLES:
+        monkeypatch.delenv(f"SPEECH_DB_PASSWORD_{role.upper()}", raising=False)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    for flags in ({"pgbouncer_userlist": tmp_path / "u.txt"}, {"rotate": True}):
+        with pytest.raises(ValueError, match="SPEECH_DB_PASSWORD_API"):
+            cli_roles._passwords(_role_args(**flags), set(), "speech_")
+    # A role being created may get a random one on a terminal (printed once).
+    missing = set(roles.role_names("speech_").values())
+    chosen, printed = cli_roles._passwords(_role_args(create=True), missing, "speech_")
+    assert set(chosen) == set(printed) == set(roles.ROLES)
+
+
+def test_the_auth_query_function_returns_only_this_deployments_roles(process_roles: dict[str, str]) -> None:
+    from sqlalchemy.dialects import postgresql
+
+    quote = postgresql.dialect().identifier_preparer.quote
+    lookup = roles.role_name(PREFIX, roles.PGBOUNCER_ROLE)
+    lookalike = f"{PREFIX}lookalike"
+    direct = make_direct_engine()
+    try:
+        with guard.unguarded(), direct.begin() as conn:
+            conn.execute(text(f"CREATE ROLE \"{lookalike}\" LOGIN PASSWORD 'x-0123456789'"))
+            for statement in roles.pgbouncer_auth_query_statements(PREFIX, quote):
+                conn.execute(text(statement))
+        with guard.unguarded(), direct.connect() as conn:
+            found = {
+                name: conn.execute(text("SELECT usename FROM pgbouncer.user_lookup(:n)"), {"n": name}).scalar()
+                for name in [process_roles["api"], lookalike, lookup, "transcribe"]
+            }
+        assert found == {process_roles["api"]: process_roles["api"], lookalike: None, lookup: None, "transcribe": None}
+        # An existing schema is never taken over.
+        with pytest.raises(Exception, match="already exists"), guard.unguarded(), direct.begin() as conn:
+            for statement in roles.pgbouncer_auth_query_statements(f"{PREFIX}x", quote)[1:2]:
+                conn.execute(text(statement))
+    finally:
+        with guard.unguarded(), direct.begin() as conn:
+            conn.execute(text("DROP SCHEMA IF EXISTS pgbouncer CASCADE"))
+            conn.execute(text(f'DROP ROLE IF EXISTS "{lookalike}"'))
+            conn.execute(text(f'DROP ROLE IF EXISTS "{lookup}"'))
+        direct.dispose()
+
+
 def test_grant_with_a_userlist_keeps_a_matching_verifier(process_roles: dict[str, str]) -> None:
     """A verifier already in the auth_file that matches the password is set again: a running
     PgBouncer that holds it keeps working without a reload."""

@@ -19,12 +19,14 @@ statement log never see it. ``migrate`` grants again after every upgrade, so thi
 needed once, and again only to create, rotate or check.
 
 PgBouncer in front of the database authenticates each role itself. ``--pgbouncer-userlist
-FILE`` sets every role's password (each needs one, as above) and writes the same SCRAM
-verifiers to FILE (``"role" "SCRAM-SHA-256$..."`` lines, mode 0600, replaced atomically),
+FILE`` sets every role's password (each needs its variable, as above; a random one only for
+a role being created) and writes the same SCRAM verifiers to FILE (``"role"
+"SCRAM-SHA-256$..."`` lines, mode 0600, replaced atomically; lines of other users stay),
 PgBouncer's ``auth_file``: PgBouncer checks the client against it and logs in to the server
 with SCRAM pass-through, so it never holds a password. A verifier already in FILE that
 matches the password is set again unchanged, so a running PgBouncer keeps working; after
-any change, reload PgBouncer (``RELOAD`` or SIGHUP). The alternative, ``roles sql
+any change, PgBouncer needs a reload (SIGHUP; the compose overlays send it by themselves
+within 5 s). The alternative, ``roles sql
 --pgbouncer-auth-query``, prints a lookup function for PgBouncer's ``auth_query`` that a
 superuser runs once.
 
@@ -42,6 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from types import ModuleType
 
 
@@ -137,21 +140,27 @@ def _passwords(args: argparse.Namespace, missing: set[str], prefix: str) -> tupl
     printed: list[str] = []
     for role, name in role_matrix.role_names(prefix).items():
         present = name not in missing
-        userlist = args.pgbouncer_userlist is not None and (present or args.create)
-        wanted = (args.create and not present) or (args.rotate and present) or userlist
-        if not wanted:
+        creating = args.create and not present
+        userlist = args.pgbouncer_userlist is not None and present
+        if not (creating or (args.rotate and present) or userlist):
             continue
         password = settings.role_password(role)
-        if password is None and sys.stdin.isatty() and sys.stdout.isatty():
-            password = secrets.token_urlsafe(32)
-            printed.append(role)
         if password is None:
-            raise ValueError(
-                f"no password for {name}: set SPEECH_DB_PASSWORD_{role.upper()} (or _FILE); "
-                "a random one is made only on a terminal"
-            )
+            password = _random_password(role, name, creating)
+            printed.append(role)
         chosen[role] = password
     return chosen, printed
+
+
+def _random_password(role: str, name: str, creating: bool) -> str:
+    """A random password for a role being created, only on a terminal (printed once): an
+    existing role's password is never replaced by one nobody asked for."""
+    if creating and sys.stdin.isatty() and sys.stdout.isatty():
+        return secrets.token_urlsafe(32)
+    raise ValueError(
+        f"no password for {name}: set SPEECH_DB_PASSWORD_{role.upper()} (or _FILE)"
+        + ("; a random one is made only on a terminal" if creating else "")
+    )
 
 
 def _grant(conn: Any, args: argparse.Namespace, prefix: str, shown: list[str], verifiers: dict[str, str]) -> int:
@@ -199,9 +208,14 @@ def _read_userlist(path: Path) -> dict[str, str]:
         raise ValueError(f"cannot read {path}: {exc.strerror}") from None
 
 
-def write_userlist(path: Path, verifiers: dict[str, str]) -> None:
-    """Replace ``path`` atomically with the auth_file lines of ``verifiers`` (mode 0600)."""
-    content = _matrix().userlist(verifiers)
+def write_userlist(path: Path, verifiers: dict[str, str], ours: Iterable[str] = ()) -> None:
+    """Write ``verifiers`` into the auth_file ``path`` (mode 0600, replaced atomically). Lines
+    of roles that are not this deployment's (``ours``) stay as they are."""
+    try:
+        existing = path.read_text()
+    except FileNotFoundError:
+        existing = ""
+    content = _matrix().merge_userlist(existing, verifiers, ours)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -254,8 +268,9 @@ def main(argv: list[str] | None = None) -> int:
                 return _list(conn, prefix)
             code = _grant(conn, args, prefix, shown, verifiers)
         if args.pgbouncer_userlist is not None:
-            write_userlist(args.pgbouncer_userlist, verifiers)
-            print(f"wrote {len(verifiers)} roles to the PgBouncer auth_file (reload PgBouncer to apply changes)")
+            ours = _matrix().role_names(prefix).values()
+            write_userlist(args.pgbouncer_userlist, verifiers, ours)
+            print(f"wrote {len(verifiers)} roles to the PgBouncer auth_file (PgBouncer applies it on reload: SIGHUP)")
         for line in shown:
             print(line)
         return code

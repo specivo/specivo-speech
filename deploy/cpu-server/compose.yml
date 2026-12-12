@@ -371,6 +371,8 @@ networks:
   # The database's networks. External: the database (or its pooler) is attached to them.
   # compose.postgres.yml and compose.pgbouncer.yml turn them into internal networks of this
   # project instead. db_net: the API, the realtime worker, the housekeeper and migrate.
+  # media_db_net holds the database (or its pooler) for the two daemons; a database that is
+  # not a container on this host cannot be attached to it: use compose.pgbouncer.yml.
   db_net:
     external: true
     name: ${SPEECH_DB_NETWORK:-speech_db}
