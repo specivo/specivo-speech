@@ -62,14 +62,44 @@ The schema owner is `DATABASE_USER` with `DATABASE_PASSWORD`; it needs CREATEROL
 ### The bundled server
 
 `compose.postgres.yml` adds a `postgres` service (`SPECIVO_SPEECH_PG_IMAGE`, default
-`postgres:19`). The image creates the schema owner and the database on its first start from its
-own variables, which the overlay fills from the service's settings: `POSTGRES_USER` from
-`DATABASE_USER` (default `speech`), `POSTGRES_PASSWORD` from `DATABASE_PASSWORD`, `POSTGRES_DB`
-from `DATABASE_NAME` (default `speech`). Every service gets `DATABASE_URL` pointing at it; the
+`postgres:19`). On its first start it creates the database `DATABASE_NAME` (default `speech`) and
+its owner, the role `DATABASE_USER` (default `speech`) with `DATABASE_PASSWORD`. Every service gets `DATABASE_URL` pointing at it; the
 one in `.env` is not used. The database's networks become internal networks of the project, so
 nothing else on the host reaches the server. Its data is the named volume `postgres_data`, or
 `$SPEECH_DATA_DIR/postgres` ([The data directory](data-directory.md)). The `local` example also
 publishes it on `127.0.0.1:5454` (`DEV_POSTGRES_PORT`).
+
+Since 0.4.0 the schema owner is not a superuser: it may log in, create the process roles
+(`CREATEROLE`) and do everything in its own database, and that is all `migrate` and `roles grant`
+need. The cluster's superuser is `postgres`. It has no password, so nobody can log in as it over
+the network; for maintenance, use the container:
+
+```sh
+docker compose exec postgres psql -U postgres
+```
+
+The first start does this in one transaction. When it fails (a `DATABASE_USER` PostgreSQL does not
+allow, such as a name that starts with `pg_`), `docker compose logs postgres` shows the error
+without the statement, which would hold the password. The data directory is not empty any more, so
+a second start (`cpu-server` makes it by itself) skips the step and leaves a server without the
+owner and with a password on `postgres`: correct `.env`, remove the new volume
+(`docker compose down`, then `docker volume rm <project>_postgres_data`, or empty
+`$SPEECH_DATA_DIR/postgres`) and start again.
+
+This is done once, on an empty data directory. A data directory that exists is used as it is. If
+it was created by an earlier version, `DATABASE_USER` is that cluster's superuser: everything keeps
+working, and `doctor` warns (`schema_owner`). PostgreSQL does not let the superuser a cluster was
+created with be demoted, so getting a plain owner means a new cluster: dump the database
+(`pg_dump -Fc --no-owner --no-privileges`), start with an empty data directory, restore as the new
+owner (`pg_restore --no-owner --no-privileges`), then run `migrate`, which creates the process
+roles and grants their rights.
+
+On your own server, create the owner the same way:
+
+```sql
+CREATE ROLE speech WITH LOGIN CREATEROLE PASSWORD '...';
+CREATE DATABASE speech OWNER speech;
+```
 
 ### PgBouncer
 
@@ -130,7 +160,7 @@ The connection settings are read by every process and command except `models`.
 | `DATABASE_URL` | unset | Required. `postgresql://HOST[:PORT]/DATABASE[?libpq parameters]` (`postgres://` and `postgresql+psycopg://` too) |
 | `DATABASE_USER` | unset | The role to connect as. Unset: libpq's default (`PGUSER`, else the account's name) |
 | `DATABASE_PASSWORD` | empty | Required, unless `DATABASE_PASSWORD_FILE` is set. Unset, empty or `devpassword` stops the process unless `ENVIRONMENT=development` |
-| `DATABASE_PASSWORD_FILE` | unset | A file that holds the password. Wins over `DATABASE_PASSWORD` |
+| `DATABASE_PASSWORD_FILE` | unset | A file that holds the password. Wins over `DATABASE_PASSWORD` ([Secrets from files](settings.md#secrets-from-files)) |
 | `MIGRATION_DATABASE_URL` | unset: `DATABASE_URL` | Where schema changes and grants run: `migrate`, `MIGRATE_ON_START`, `roles`, and the grants after a migration. Same rules as `DATABASE_URL` |
 | `DATABASE_POOLER` | `none` | What sits in front of PostgreSQL: `none`, `session` or `transaction` |
 | `QUEUE_LISTEN` | unset | The daemons LISTEN for new jobs. Unset: on, unless `DATABASE_POOLER=transaction`. `true` with `transaction` stops the daemon at start |
@@ -140,7 +170,7 @@ The connection settings are read by every process and command except `models`.
 | `WORKER_DB_POOL_SIZE`, `_MAX_OVERFLOW`, `_TIMEOUT_SECS` | `2`, `4`, `10` | The pool of each daemon, the housekeeper and the commands |
 | `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLKEY` | unset | libpq's own TLS defaults, used where the URL does not set the parameter |
 | `DB_ROLE_PREFIX` | `speech_` | The names of the process roles |
-| `SPEECH_DB_PASSWORD_<ROLE>`, `..._FILE` | unset | Read by `roles grant` only: the password each process role gets |
+| `SPEECH_DB_PASSWORD_<ROLE>`, `..._FILE` | unset | Read by `roles grant` only: the password each process role gets. The file wins over the variable |
 
 The compose examples also read `DATABASE_NAME`, `SPECIVO_SPEECH_PG_IMAGE`, the network names and
 the `PGBOUNCER_*` settings above.

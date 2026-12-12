@@ -16,6 +16,79 @@ housekeeper (`specivo-speech housekeeper`, added in 0.2.0), the realtime worker
 [The local profile](local-profile.md#settings) (`specivo-speech local`) is all of these processes
 in one; it sets some settings itself and has other defaults for a few.
 
+## Secrets from files
+
+Every secret setting has a variant with `_FILE` at the end that names a file to read the value
+from (all but `DATABASE_PASSWORD_FILE` and `SPEECH_DB_PASSWORD_<ROLE>_FILE` added in 0.4.0):
+
+| Setting | Read |
+|---|---|
+| `DATABASE_PASSWORD_FILE` | again for every new connection |
+| `SPEECH_SECRET_KEY_FILE`, `SPEECH_PREVIOUS_SECRET_KEYS_FILE` | at start |
+| `S3_ACCESS_KEY_ID_FILE`, `S3_SECRET_ACCESS_KEY_FILE` | at start |
+| `SPEECH_DB_PASSWORD_<ROLE>_FILE` | by `roles grant`, when it sets that role's password |
+| `HF_TOKEN_FILE` | by `models install`, when it needs the token |
+
+The rules are the same for all of them. The file wins over the variable without `_FILE`. A trailing
+line break is dropped. The file must not be readable by others, nor writable by anyone but its
+owner (mode `0400`, or `0440` for a group). A file that is missing, empty or open to others stops
+the process (or the command that reads it), with a message that names the setting and never the
+content.
+
+With Docker Compose, put each secret in a file and hand it over with `secrets:`. Compose mounts
+the file as it is on the host, with its owner and mode, so it must belong to the containers' user:
+
+```sh
+sudo install -d -m 0700 -o 10005 -g 10005 secrets
+openssl rand -hex 32 | sudo install -m 0400 -o 10005 -g 10005 /dev/stdin secrets/api-db-password
+openssl rand -hex 32 | sudo install -m 0400 -o 10005 -g 10005 /dev/stdin secrets/secret-key
+```
+
+```yaml
+# compose.override.yml (add it to COMPOSE_FILE when you set that)
+services:
+  migrate:                       # gives the role its password
+    environment:
+      SPEECH_DB_PASSWORD_API_FILE: /run/secrets/api_db_password
+    secrets: [api_db_password]
+  api:                           # logs in with it
+    environment:
+      DATABASE_PASSWORD_FILE: /run/secrets/api_db_password
+      SPEECH_SECRET_KEY_FILE: /run/secrets/secret_key
+    secrets: [api_db_password, secret_key]
+  housekeeper:
+    environment:
+      SPEECH_SECRET_KEY_FILE: /run/secrets/secret_key
+    secrets: [secret_key]
+secrets:
+  api_db_password:
+    file: ./secrets/api-db-password
+  secret_key:
+    file: ./secrets/secret-key
+```
+
+Other ways to hand the file over, and what each needs:
+
+- **Kubernetes:** a secret volume's files are `0644` by default, which is refused. Set
+  `defaultMode: 0400` on the volume and `fsGroup: 10005` in the pod's `securityContext`: the files
+  then belong to root and that group with mode `0440`.
+- **Swarm:** `docker secret` files are `0444` by default, which is refused. Use the long form with
+  `uid: "10005"`, `gid: "10005"` and `mode: 0400`.
+- **Compose secrets made from `environment:`** are `0444` too and take the same long form. Compose
+  refuses them for a service with a read-only root, as the ones in the examples are: use `file:`
+  there.
+- **Docker Desktop on Windows:** a file on a Windows drive shows up as `0777` in the container,
+  whatever you set, and is refused. Keep the secret files (and the compose directory) in the
+  WSL 2 file system.
+
+The other roles work the same way. The services are named `speech-migrate`, `speech-api` and so
+on in `cpu-server`. Where a compose file insists on a variable (`SPEECH_DB_PASSWORD_API`), keep any
+text in `.env`, for example `in-a-file`: the file wins. The bundled PostgreSQL takes the schema
+owner's password from `DATABASE_PASSWORD` in `.env` on its first start; after that the variable can
+hold a placeholder too, with `DATABASE_PASSWORD_FILE` on the migrate service.
+
+`OTEL_EXPORTER_OTLP_HEADERS` is read by the OpenTelemetry library, which has no file variant.
+
 ## Which process reads what
 
 A process checks the settings of the groups it reads, and a value it does not read, valid or
@@ -68,7 +141,7 @@ on [The database](database.md).
 | `ENVIRONMENT` | `production` | `development` accepts the development password. Use it only for the local stack and tests |
 | `MIGRATE_ON_START` | `true` | Migrate the schema at start, under a transaction-level advisory lock. With `false` a process refuses to start unless the schema is current. See [Database and migrations](index.md#database-and-migrations). A process that connects as its own role (below) needs `false` |
 | `DB_ROLE_PREFIX` (added in 0.3.0) | `speech_` | Names of the process roles (`speech_api`, `speech_worker`, `speech_media`, `speech_realtime`, `speech_housekeeper`). Lower-case letters, digits and `_`. See [Database roles](../security/database-roles.md) |
-| `SPEECH_DB_PASSWORD_<ROLE>`, `SPEECH_DB_PASSWORD_<ROLE>_FILE` (added in 0.3.0) | unset | Read only by `specivo-speech roles grant`: the password it gives role `<ROLE>` (`API`, `WORKER`, `MEDIA`, `REALTIME`, `HOUSEKEEPER`) when it creates it, or with `--rotate` |
+| `SPEECH_DB_PASSWORD_<ROLE>`, `SPEECH_DB_PASSWORD_<ROLE>_FILE` (added in 0.3.0) | unset | Read only by `specivo-speech roles grant`: the password it gives role `<ROLE>` (`API`, `WORKER`, `MEDIA`, `REALTIME`, `HOUSEKEEPER`) when it creates it, or with `--rotate`. The [file](#secrets-from-files) wins |
 
 ### Connection pools
 
@@ -171,11 +244,13 @@ Read by the API, the daemons and the housekeeper. See [Blob storage](blob-storag
 | `BLOB_STORE` | `local` | `local` (a directory) or `s3` |
 | `BLOB_LOCAL_DIR` | `/data/blobs` | Root of the local store. Every process must see the same directory |
 | `SCRATCH_DIR` | empty | Where daemons copy blobs to work on them. Empty means `specivo-speech-scratch` in the system's temporary directory |
+| `TMPDIR` | the system's | Where the API spools an upload while it arrives ([Uploads](blob-storage.md#uploads)). When it is set, the API does not start unless it is a directory it may write to. The compose examples set `/data/scratch` |
 | `S3_BUCKET` | empty | Required with `s3`. The bucket must exist |
 | `S3_ENDPOINT_URL` | empty | URL of an S3-compatible server. Empty means AWS |
 | `S3_REGION` | `us-east-1` | Region |
 | `S3_ADDRESSING_STYLE` | `path` | `path` (`https://host/bucket/key`, most self-hosted servers) or `virtual` (`https://bucket.host/key`) |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | empty | Set both or neither. Empty uses boto3's own chain (`AWS_*` variables, shared files, an instance role) |
+| `S3_ACCESS_KEY_ID_FILE`, `S3_SECRET_ACCESS_KEY_FILE` (added in 0.4.0) | unset | [Files](#secrets-from-files) that hold them |
 | `S3_KEY_PREFIX` | empty | Puts every key under a prefix such as `speech/`. Must end with `/` |
 | `S3_PART_SIZE_MB` | `16` | Multipart part size (5 to 512) |
 | `S3_CA_BUNDLE` | empty | CA file for an endpoint signed by a private certificate authority |
@@ -256,6 +331,7 @@ default of `--device`. See [Models](models.md).
 | `MODELS_HOST_DIR` | `./models` | Compose only: the host directory mounted at `/models`, relative to the compose file |
 | `MODELS_READ_ONLY` | `true` | Workers only read the directory and never download. `models install` ignores it |
 | `HF_TOKEN` | empty | Model hub token. Only for `models install` of a gated model; give it to that one command, never to the services |
+| `HF_TOKEN_FILE` (added in 0.4.0) | unset | A [file](#secrets-from-files) that holds the token |
 | `HF_ENDPOINT` | `https://huggingface.co` | Hub `models install` downloads from (a mirror with the same layout). Must be `https`, except for localhost |
 | `DEVICE` | `cuda` (daemon), `cpu` (realtime) | `cpu`, `cuda` or `mps`. The `cpu` and `cuda` images set it to their own device; `.env.example` leaves it unset so that one `.env` serves both. The compose examples set it per service |
 | `COMPUTE_TYPE` | `float16` (`int8` in the `cpu` image) | Daemon only. Quantization of CTranslate2 models. The realtime worker reads `REALTIME_COMPUTE_TYPE` instead |
@@ -302,6 +378,7 @@ for what clients see and [Outbound requests](../security/egress.md) for the egre
 |---|---|---|---|
 | `SPEECH_SECRET_KEY` | empty | API, housekeeper; an inference daemon only for a job on a remote engine | The deployment's key that encrypts webhook signing secrets (and, since 0.4.0, fetch URLs and vendor credentials) in the database (AES-256-GCM with a key derived from it; vendor credentials with a key derived for them alone). At least 32 characters; generate one with `openssl rand -base64 48`. Unset: creating an endpoint answers `503 webhooks_unavailable`, and a housekeeper without it does not deliver (it logs a warning at start) |
 | `SPEECH_PREVIOUS_SECRET_KEYS` | empty | API, housekeeper; an inference daemon only for a job on a remote engine | Earlier keys, comma-separated, still used to open secrets, so the key can be rotated: put the old key here, set the new one, then rotate each endpoint's secret |
+| `SPEECH_SECRET_KEY_FILE`, `SPEECH_PREVIOUS_SECRET_KEYS_FILE` (added in 0.4.0) | unset | the same | [Files](#secrets-from-files) that hold them |
 | `EGRESS_ALLOW_CIDRS` | empty | API, housekeeper, `tenants set` | Networks (comma-separated CIDRs) a webhook may reach although they are not public, for example `10.20.0.0/16` for a receiver on your own network. Cloud metadata addresses stay refused |
 | `EGRESS_TENANT_DEFAULT` | `inherit` | API, housekeeper | Added in 0.3.0. What a tenant without its own egress allowance (`tenants set --egress-allow`) may reach of `EGRESS_ALLOW_CIDRS`: `inherit` all of it (as before 0.3.0) or `none` (public addresses only). A tenant's own allowance only narrows the deployment's |
 | `WEBHOOK_ALLOW_HTTP_LOOPBACK` | `false` | API, housekeeper | Accept plain `http` URLs whose host resolves only to loopback addresses (that also need `EGRESS_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |

@@ -59,6 +59,7 @@ from sqlalchemy import (
     text,
 )
 
+from specivo_speech.core.audit_actors import ACTOR_KINDS
 from specivo_speech.store.tables_base import NAMING_CONVENTION as NAMING_CONVENTION
 from specivo_speech.store.tables_base import TENANT
 from specivo_speech.store.tables_base import check_in as _in
@@ -626,8 +627,9 @@ deletion_receipts = Table(
 # ``id`` and ``at`` come from the database and ``db_role`` is the connected role
 # (``current_user``): the service roles may insert every other column only, so they
 # cannot backdate a row or claim another role's rows (``store.roles``). Rows are deleted
-# only by ``audit_log_expire()`` (``0007_audit_log``), after ``audit_settings``.
-AUDIT_ACTOR_KINDS = ("key", "cli", "system")
+# only by ``audit_log_expire()`` (``0007_audit_log``), after ``audit_settings``. On PostgreSQL
+# a trigger lets only the schema owner write the actor kind ``cli``, and a purge clears ``ip``
+# through a function of the owner (``0015_audit_hardening``; neither is in this metadata).
 
 audit_log = Table(
     "audit_log",
@@ -647,7 +649,7 @@ audit_log = Table(
     # The request id: the client's ``X-Request-ID`` when it sent a valid one.
     Column("request_id", Text, nullable=True),
     Column("details", JSONType, nullable=False, server_default=text("'{}'")),
-    CheckConstraint(_in("actor_kind", AUDIT_ACTOR_KINDS), name="actor_kind"),
+    CheckConstraint(_in("actor_kind", ACTOR_KINDS), name="actor_kind"),
     # Actions grow: named in code (``store.repos.audit.Action``); here only their shape.
     # PostgreSQL only: SQLite has no regular expressions of its own.
     CheckConstraint("action ~ '^[a-z][a-z_]*\\.[a-z][a-z_]*$'", name="action_format").ddl_if(dialect="postgresql"),

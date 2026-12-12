@@ -40,8 +40,8 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
 from specivo_speech.core import settings as core_settings
 from specivo_speech.core.error_text import safe_error
+from specivo_speech.core.secret_files import read_secret_file
 from specivo_speech.core.settings import DatabaseSettings, load_database_settings
-from specivo_speech.core.settings_database import read_password_file
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store import sqlite
 from specivo_speech.store.scope import transaction_tenant
@@ -91,7 +91,7 @@ def _read_password_per_connection(engine: Engine, settings: DatabaseSettings) ->
 
     @event.listens_for(engine, "do_connect")
     def _password(dialect: Any, conn_rec: Any, cargs: Any, cparams: dict[str, Any]) -> None:
-        cparams["password"] = read_password_file(path)
+        cparams["password"] = read_secret_file(path, "DATABASE_PASSWORD_FILE")
 
 
 def _finish(engine: Engine, settings: DatabaseSettings) -> None:

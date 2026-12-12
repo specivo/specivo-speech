@@ -80,6 +80,8 @@ def g(
 
 
 EXPIRE_FUNCTION = "audit_log_expire"
+CLEAR_FUNCTION = "audit_log_clear_addresses"
+TOOL_KILLED_FUNCTION = "audit_media_tool_killed"
 # The audit log: every column but those the database sets (id, at, db_role).
 AUDIT_INSERT = (
     "tenant_id",
@@ -107,15 +109,30 @@ _CREDENTIAL_META = ("id", "vendor", "label", "endpoint", "region", "created_at",
 _CREDENTIAL_PUT = ("id", "created_at", "label", "endpoint", "region", "sealed_secret", "updated_at")
 # What the worker reads of the submitting key, to check it again before audio leaves.
 _KEY_REMOTE = ("id", "tenant_id", "remote_allowed", "revoked_at", "expires_at")
+# What a worker may set of the events and usage records it writes. Not whether an event was
+# dispatched, nor when the work was done (no backdating past a quota's day).
+_EVENT_INSERT = ("id", "tenant_id", "type", "subject_id", "payload", "created_at", "endpoint_id")
+_USAGE_INSERT = ("tenant_id", "key_id", "job_id", "kind", "model_id", "audio_ms", "compute_ms", "device")
+# A call to a remote engine, which only the inference worker makes.
+_REMOTE_USAGE_INSERT = (
+    "location",
+    "vendor",
+    "bytes_out",
+    "cost_micros",
+    "currency",
+    "cost_estimated",
+    "vendor_request_id",
+    "call_failed",
+)
 _JOB_WORK = {
     "alembic_version": _READ,
     "deletion_receipts": g("SIU"),
     "files": g("SIU"),
     "job_events": g("SI"),
     "jobs": g("SU"),
-    "outbox_events": g("I"),
+    "outbox_events": g("", insert=_EVENT_INSERT),
     "tenants": g("S", update=_LOCK_ONLY),
-    "usage_records": g("SI"),
+    "usage_records": g("S", insert=_USAGE_INSERT),
     "workers": g("SIUD"),
 }
 
@@ -154,9 +171,11 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "vendor_credentials": _READ,
         "deployment_vendor_credentials": _READ,
         "audit_log": _AUDIT,
+        "usage_records": g("S", insert=(*_USAGE_INSERT, *_REMOTE_USAGE_INSERT)),
     },
     # A daemon with the media pool only (it runs ffmpeg on clients' files): jobs and files.
-    # No keys, transcripts, webhook endpoints or audit log.
+    # No keys, transcripts, webhook endpoints or costs of remote calls, and of the audit log only
+    # the function that records a killed tool.
     "media": dict(_JOB_WORK),
     # The realtime worker: checks keys, records usage, and audits throttled key lookups.
     "realtime": {
@@ -169,7 +188,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
     },
     # The housekeeper: retention (it alone deletes usage records, past their window), purges
     # (every tenant table but usage records), the blob sweep, webhook delivery, gauges, and the
-    # audit log's expiry (through the function).
+    # audit log's expiry and the clearing of a purged tenant's addresses (through the functions).
     "housekeeper": {
         "alembic_version": _READ,
         "api_keys": g("SD"),
@@ -193,8 +212,12 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "workers": g("SIUD"),
     },
 }
-# Roles that may run ``audit_log_expire``.
-EXECUTE: dict[str, tuple[str, ...]] = {"housekeeper": (EXPIRE_FUNCTION,)}
+# The owner's functions (``SECURITY DEFINER``) each role may run.
+EXECUTE: dict[str, tuple[str, ...]] = {
+    "worker": (TOOL_KILLED_FUNCTION,),
+    "media": (TOOL_KILLED_FUNCTION,),
+    "housekeeper": (EXPIRE_FUNCTION, CLEAR_FUNCTION),
+}
 
 
 def allows(role: str, table: str, privilege: str) -> bool:
@@ -216,7 +239,11 @@ def role_names(prefix: str) -> dict[str, str]:
 
 # -- SQL --------------------------------------------------------------------------------------------
 
-_FUNCTION_SIGNATURES = {EXPIRE_FUNCTION: f"{EXPIRE_FUNCTION}(integer)"}
+_FUNCTION_SIGNATURES = {
+    EXPIRE_FUNCTION: f"{EXPIRE_FUNCTION}(integer)",
+    CLEAR_FUNCTION: f"{CLEAR_FUNCTION}(uuid)",
+    TOOL_KILLED_FUNCTION: f"{TOOL_KILLED_FUNCTION}(uuid, uuid, text)",
+}
 
 
 def _columns(columns: tuple[str, ...], quote: Callable[[str], str]) -> str:
@@ -262,8 +289,8 @@ def database_statements(database: str, names: Iterable[str], quote: Callable[[st
     sql = [
         f"REVOKE CONNECT, TEMPORARY ON DATABASE {db} FROM PUBLIC",
         "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
-        f"REVOKE EXECUTE ON FUNCTION public.{_FUNCTION_SIGNATURES[EXPIRE_FUNCTION]} FROM PUBLIC",
     ]
+    sql += [f"REVOKE EXECUTE ON FUNCTION public.{signature} FROM PUBLIC" for signature in _FUNCTION_SIGNATURES.values()]
     sql += [f"GRANT CONNECT ON DATABASE {db} TO {quote(name)}" for name in names]
     return sql
 

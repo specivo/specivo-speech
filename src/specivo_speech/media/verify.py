@@ -90,6 +90,6 @@ def decoded_ms(
             raise
         log.debug("The output did not decode: %s", safe_error(exc))
         if exc.reason in LIMIT_REASONS:
-            raise MediaRefused("media_limit_exceeded", f"decode check {exc.reason}") from exc
+            raise MediaRefused("media_limit_exceeded", f"decode check {exc.reason}", limit=exc.reason) from exc
         raise MediaRefused("media_check_failed", f"decode check {exc.reason}", crashed=exc.reason == "crash") from exc
     return parse_progress(result.stdout)

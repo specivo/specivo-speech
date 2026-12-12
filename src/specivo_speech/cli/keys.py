@@ -525,13 +525,14 @@ def _limit(conn: Any, args: argparse.Namespace) -> int:
     if raw not in ("none", "0") and not (raw.isdigit() and 0 < int(raw) <= quotas.LIMIT_MAX):
         return _fail("--requests-per-minute takes a whole number or 'none'")
     limits = None if raw in ("none", "0") else {"requests_per_minute": int(raw)}
-    if not keys.set_rate_limits(conn, args.prefix, limits):
+    key = keys.active_by_prefix(conn, args.prefix)
+    if key is None or not keys.set_rate_limits(conn, args.prefix, limits):
         return _fail(f"no active key with prefix {args.prefix!r}")
     _audit(
         conn,
         "key.limit_changed",
-        _tenant_id_of(conn, args.prefix),
-        ("key_prefix", args.prefix),
+        key.tenant_id,
+        ("key", str(key.id)),
         prefix=args.prefix,
         requests_per_minute=limits["requests_per_minute"] if limits else 0,
     )
@@ -539,26 +540,17 @@ def _limit(conn: Any, args: argparse.Namespace) -> int:
     return 0
 
 
-def _tenant_id_of(conn: Any, prefix: str) -> Any:
-    from specivo_speech.store.repos import keys, tenants
-
-    owner = keys.owner_of_prefix(conn, prefix)
-    row = tenants.get_by_name(conn, owner) if owner is not None else None
-    return row.id if row is not None else None
-
-
 def _revoke(conn: Any, args: argparse.Namespace) -> int:
     from specivo_speech.store.repos import keys
 
-    owner = keys.owner_of_prefix(conn, args.prefix)
-    if owner is None:
+    key = keys.active_by_prefix(conn, args.prefix)
+    if key is None:
         return _fail(f"no active key with prefix {args.prefix!r}")
-    if args.tenant is not None and owner != args.tenant:
-        return _fail(f"key {args.prefix!r} belongs to tenant {owner!r}, not {args.tenant!r}; nothing revoked")
-    tenant_id = _tenant_id_of(conn, args.prefix)
+    if args.tenant is not None and key.tenant_name != args.tenant:
+        return _fail(f"key {args.prefix!r} belongs to tenant {key.tenant_name!r}, not {args.tenant!r}; nothing revoked")
     keys.revoke_by_prefix(conn, args.prefix)
-    _audit(conn, "key.revoked", tenant_id, ("key_prefix", args.prefix), prefix=args.prefix)
-    print(f"revoked {args.prefix} of tenant {owner}")
+    _audit(conn, "key.revoked", key.tenant_id, ("key", str(key.id)), prefix=args.prefix)
+    print(f"revoked {args.prefix} of tenant {key.tenant_name}")
     return 0
 
 

@@ -21,8 +21,9 @@ from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.queue.config import QueueConfig
+from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import files, job_events, jobs, workers
+from specivo_speech.store.repos import audit, files, job_events, jobs, workers
 from specivo_speech.workers.daemon import Worker
 from tests import helpers, media_samples
 from tests.conftest import Tenant, auth_headers
@@ -395,6 +396,23 @@ async def test_a_crashed_tool_fails_the_job_at_once_with_a_warning(
     warning = [r for r in caplog.records if r.levelname == "WARNING" and "crashed" in r.getMessage()]
     assert len(warning) == 1 and str(job.id) in warning[0].getMessage() and file_id in warning[0].getMessage()
     assert "t.wav" not in warning[0].getMessage()
+
+
+async def test_a_tool_killed_for_its_limit_is_in_the_audit_log(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from specivo_speech.media import runner
+
+    real = runner._Run._judge
+    monkeypatch.setattr(runner._Run, "_judge", lambda self, _, result: real(self, runner.RunResult.MEMORY, result))
+    store = helpers.store_of(test_settings)
+    _, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "secret-name.wav")
+    assert _worker(store, ("media",)).round(threading.Event())
+    assert _job(north, job_id).error["code"] == "media_limit_exceeded"
+    with guard.unguarded(), begin() as conn:
+        [row] = audit.page(conn, audit.AuditFilter(action="media.tool_killed"), 10)
+    assert (row.tenant_id, row.target_kind, row.target_id) == (north.id, "job", job_id)
+    assert row.details == {"limit": "memory"} and "secret-name" not in repr(row)
 
 
 async def test_a_tool_killed_from_outside_is_retried_once_then_media_failed(

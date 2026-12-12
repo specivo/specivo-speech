@@ -9,14 +9,15 @@ Checks (each ``pass``, ``warn``, ``fail`` or ``skip``):
 - settings: ``forwarded_allow_ips`` (API and realtime), ``environment``, ``secret_key`` and
   ``egress_allow_cidrs`` (API, housekeeper), ``api_docs`` (API), ``migrate_on_start``;
 - the process: ``user`` (not root), ``no_new_privs``, ``capabilities``,
-  ``seccomp_profile`` (the container's), ``read_only_root``, ``mounted_sockets``,
+  ``seccomp_profile`` (the container's), ``read_only_root``, ``mounted_sockets``
+  (mounted themselves or inside a mounted directory),
   ``network_reach`` (interfaces, default route; a media daemon should have none),
-  ``scratch_dir`` (daemons: not world-writable);
+  ``scratch_dir`` (daemons: not world-writable), ``upload_spool`` (the API's ``TMPDIR``);
 - the media tools (daemon, media, realtime): ``sandbox_mode``, ``landlock`` (the kernel's
   ABI), ``seccomp_filter`` (the launcher's self-test), ``ffmpeg_version`` (7.1 or later);
 - the database: ``database`` (reachable), ``schema`` (at this version's head), ``db_role``
-  (not a superuser or the schema owner; the process's role with exactly the rights of
-  ``store.roles``), ``schema_owner`` (not a superuser);
+  (not a superuser or the schema owner; the process's role, for a daemon the one its
+  ``WORKER_POOLS`` need, with exactly the rights of ``store.roles``), ``schema_owner`` (not a superuser);
 - the connection: ``db_url`` (PostgreSQL, no credentials, no ``options`` behind a pooler),
   ``db_tls`` (``verify-full`` to anything but a local or bundled host), ``db_pooler``
   (``DATABASE_POOLER`` against the transaction pooling a probe detects), ``queue_listen``
@@ -46,6 +47,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from specivo_speech.core.pools import MEDIA
 from specivo_speech.doctor import PROCESSES, Result, Status
 
 _MEDIA_PROCESSES = ("daemon", "media", "realtime", "local")
@@ -80,6 +82,11 @@ def _settings(process: str) -> Any:
     return settings.DaemonSettings()
 
 
+def _pools(process: str, s: Any) -> tuple[str, ...]:
+    """A daemon's ``WORKER_POOLS``; nothing for any other process."""
+    return s.pools() if process in ("daemon", "media") else ()
+
+
 def config_checks(process: str, s: Any) -> list[Result]:
     from specivo_speech.doctor import config
 
@@ -107,8 +114,10 @@ def host_checks(process: str, s: Any) -> list[Result]:
         host.seccomp_profile(fields),
         host.read_only_root(),
         host.mounted_sockets(),
-        host.network_reach(process),
+        host.network_reach("media" if _pools(process, s) == (MEDIA,) else process),
     ]
+    if process == "api":
+        results.append(host.upload_spool(s.upload_spool_dir, s.max_upload_bytes))
     if process in ("daemon", "media"):
         results.append(host.world_writable(getattr(s, "scratch_dir", None)))
     return results
@@ -153,7 +162,8 @@ def _database_checks(process: str, s: Any) -> list[Result]:
         me = database.who(conn)
         if me is None:  # no alembic_version: never migrated
             return [database.schema(None, migrate.head_revision())]
-        role = database.role(conn, process, me, RoleSettings().db_role_prefix)
+        wanted = database.role_of(process, _pools(process, s))
+        role = database.role(conn, wanted, me, RoleSettings().db_role_prefix)
     current = migrate.current_revision(migration=False)
     results = [database.schema(current, migrate.head_revision()), role, database.owner(me)]
     if hasattr(s, "migrate_on_start"):

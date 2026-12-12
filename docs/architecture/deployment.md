@@ -247,7 +247,8 @@ The steps are in [The GPU machine](../operators/gpu-machine.md).
 
 Added in 0.3.0. `SPEECH_DATA_DIR` (compose only) puts the stored data in one host folder instead
 of named volumes: `blobs` (mounted at `/data/blobs`), `models` (at `/models`) and, in `gpu-vm`
-and `local`, PostgreSQL's data. The media worker's scratch stays a named volume of its own. See
+and `local`, PostgreSQL's data. The scratch space of the API, the CPU daemon and the media worker stays in named
+volumes of their own. See
 [The data directory](../operators/data-directory.md).
 
 ## The memory budget

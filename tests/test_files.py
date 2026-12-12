@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
+import os
+import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import TemporaryFile
 
 import pytest
 from httpx import AsyncClient
@@ -24,6 +28,8 @@ from tests.v1 import CONTENT, create_job, error, field_codes, upload
 
 # Also run on SQLite (SPEECH_TEST_DB=sqlite).
 pytestmark = pytest.mark.both_dialects
+
+MIB = 1024 * 1024
 
 
 def _blob_files(settings) -> list[Path]:
@@ -88,6 +94,52 @@ class TestUpload:
         resp = await _post(client, b"too long")
         assert error(resp, 413)["code"] == "too_large"
         assert _rows(files) == [] and _blob_files(test_settings) == []
+
+    async def test_a_full_blob_store_is_503_busy(self, client: AsyncClient, test_settings, monkeypatch) -> None:
+        from specivo_speech.blob.local import LocalBlobStore
+
+        def no_room(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(LocalBlobStore, "_put", no_room)
+        resp = await _post(client)
+        assert error(resp, 503)["code"] == "busy" and int(resp.headers["retry-after"]) >= 1
+        assert _rows(files) == [] and _blob_files(test_settings) == []
+
+    async def test_a_full_spool_directory_is_503_busy_and_frees_the_spooled_part(
+        self, client: AsyncClient, test_settings, monkeypatch
+    ) -> None:
+        """The volume fills up while the upload arrives: part of it is in a file by then."""
+        made = []
+
+        class FullAfterTwoMiB:
+            """The temporary file itself, on a volume with room for 2 MiB."""
+
+            def __init__(self, **options) -> None:
+                self.file = TemporaryFile(**options)
+                self.size_when_full = 0
+                made.append(self)
+
+            def write(self, data: bytes) -> int:
+                room = 2 * MIB - self.file.tell()
+                if len(data) > room:
+                    self.file.write(data[:room])
+                    self.file.flush()
+                    self.size_when_full = os.fstat(self.file.fileno()).st_size
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return self.file.write(data)
+
+            def __getattr__(self, name: str):
+                return getattr(self.file, name)
+
+        monkeypatch.setattr(tempfile, "TemporaryFile", FullAfterTwoMiB)
+        resp = await _post(client, b"a" * (3 * MIB))
+        assert error(resp, 503)["code"] == "busy" and int(resp.headers["retry-after"]) >= 1
+        assert _rows(files) == [] and _blob_files(test_settings) == []
+        [spooled] = made
+        assert spooled.size_when_full == 2 * MIB
+        assert spooled.file.closed  # it has no name: closing it frees its room
+        assert (await _post(client, b"a" * (MIB + MIB // 2))).status_code == 201  # the next one fits
 
     async def test_an_oversized_body_is_refused_before_it_is_parsed(
         self, client: AsyncClient, test_settings, monkeypatch

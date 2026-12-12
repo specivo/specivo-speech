@@ -19,7 +19,7 @@ from specivo_speech.api.v1.idempotency import PENDING_HASH, IdempotentCreate, Su
 from specivo_speech.api.v1.render import file_resource, job_resource, transcript_ids
 from specivo_speech.api.v1.schemas.files import FileResource
 from specivo_speech.api.v1.schemas.jobs import JobResource
-from specivo_speech.api.v1.services.forms import FormReader
+from specivo_speech.api.v1.services.forms import FormReader, room_on_disk
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import TenantBlobs, TooLarge
 from specivo_speech.core import metrics
@@ -166,7 +166,8 @@ async def store_upload(blobs: TenantBlobs, upload: UploadFile, max_bytes: int) -
     key = blob_keys.file_content(blobs.tenant, file_id)
     upload.file.seek(0)
     try:
-        stored = await blob_io(blobs.put, key, upload.file, max_bytes=max_bytes)
+        with room_on_disk():
+            stored = await blob_io(blobs.put, key, upload.file, max_bytes=max_bytes)
     except TooLarge:
         raise ApiError(413, ErrorCode.TOO_LARGE, f"The file is larger than {max_bytes} bytes.") from None
     return StoredUpload(file_id=file_id, key=key, size=stored.size, sha256=stored.sha256)

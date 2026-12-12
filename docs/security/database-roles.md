@@ -2,7 +2,7 @@
 
 Added in 0.3.0. Each process connects to PostgreSQL as a role of its own, with only the rights it
 needs. A media worker taken over through a hostile file can then read neither API keys nor
-transcripts, and no process can change the schema or the audit log.
+transcripts, and no process can change the schema or rewrite the audit log.
 
 ## The roles
 
@@ -12,10 +12,15 @@ operator's commands (`keys`, `tenants`, `retention`, `audit`, `roles`). The serv
 | Role | Process | May |
 |---|---|---|
 | `speech_api` | the API | read keys and record their use (`last_used_at` only); read tenants and lock a tenant's row (admission, webhook endpoint creates); files, jobs, job events, transcripts (read, mark deleted), deletion receipts, idempotency keys, webhook endpoints and deliveries, outbox events (insert); read usage records (`GET /v1/usage`, `GET /v1/quotas`) and workers; read and append the audit log |
-| `speech_worker` | a daemon with the inference pool (or both pools) | jobs (read, update), files, job events, transcripts (insert), deletion receipts, usage records, outbox events (insert), workers; read tenants and lock a tenant's row |
-| `speech_media` | a daemon with the media pool only | the same as `speech_worker` without transcripts |
+| `speech_worker` | a daemon with the inference pool (or both pools) | jobs (read, update), files, job events, transcripts (insert), deletion receipts, usage records and outbox events (insert, only the columns it fills: not the time of a usage record, nor whether an event was sent), workers; read tenants and lock a tenant's row; append to the audit log; run `audit_media_tool_killed` |
+| `speech_media` | a daemon with the media pool only | the same as `speech_worker` without transcripts, API keys, vendor credentials, the columns of a remote call in usage records (vendor, cost), and inserts into the audit log |
 | `speech_realtime` | the realtime worker | read keys and record their use; tenants read only; usage records; its calls in flight (`recognize_calls`); append to the audit log |
-| `speech_housekeeper` | the housekeeper | expiry and purges (delete on the tenant tables; it is the only role that may delete usage records, and does so only past their window), webhook delivery and the outbox (it inserts the `file.deleted` and `file.expiring` events it causes), the blob sweep, the sweeps' run leases (`service_leases`: take, renew, give back, never delete), the queue gauges, workers; append to the audit log; run `audit_log_expire` |
+| `speech_housekeeper` | the housekeeper | expiry and purges (delete on the tenant tables; it is the only role that may delete usage records, and does so only past their window), webhook delivery and the outbox (it inserts the `file.deleted` and `file.expiring` events it causes), the blob sweep, the sweeps' run leases (`service_leases`: take, renew, give back, never delete), the queue gauges, workers; append to the audit log; run `audit_log_expire` and `audit_log_clear_addresses` |
+
+Grants go by table and column, not by row: a daemon serves every tenant, so its role can write a
+job, a usage record or an event for any of them. What a taken-over media worker cannot do is read
+keys or transcripts, backdate usage, invent costs, mark an event as sent, or change or delete what
+was written.
 
 The exact matrix, column by column, is `MATRIX` in `src/specivo_speech/store/roles.py`. None of
 the roles has DDL, `TRUNCATE`, `REFERENCES` or `TRIGGER` rights; each is created `LOGIN
@@ -43,7 +48,9 @@ specivo-speech roles sql --pgbouncer-auth-query                 # SQL for PgBoun
 The schema owner's commands connect over `MIGRATION_DATABASE_URL` (else `DATABASE_URL`), never
 through a pooler's user list: the owner is never a PgBouncer user.
 
-A password comes from `SPEECH_DB_PASSWORD_<ROLE>` or `SPEECH_DB_PASSWORD_<ROLE>_FILE`. A role
+A password comes from the file `SPEECH_DB_PASSWORD_<ROLE>_FILE` names
+([secrets from files](../operators/settings.md#secrets-from-files)) or from
+`SPEECH_DB_PASSWORD_<ROLE>`. When both are set, the file wins. A role
 being created without one gets a random password, printed once, but only when the command runs
 on a terminal; an existing role's password is never replaced by one nobody asked for. The command turns a password
 into a SCRAM-SHA-256 verifier itself: the server, its statement log and `pg_stat_statements`
@@ -73,7 +80,8 @@ Give each service its role in `DATABASE_USER` and its password in `DATABASE_PASS
 `DATABASE_PASSWORD_FILE`), and set
 `MIGRATE_ON_START=false`: a data role cannot migrate. The compose examples do this, with a
 one-off `migrate` service that holds the owner's password. `specivo-speech doctor` checks that a
-process connects as its own role with exactly its rights.
+process connects as its own role (a daemon as the one its `WORKER_POOLS` need) with exactly its
+rights.
 
 ## What's next
 

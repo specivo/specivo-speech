@@ -29,16 +29,17 @@ Each is `pass`, `warn`, `fail` or `skip` (not applicable here, e.g. not Linux).
 | `capabilities` | all | effective capabilities | the bounding set is not empty |
 | `seccomp_profile` | all | | the container runs without a seccomp filter |
 | `read_only_root` | all | | the root file system is writable |
-| `mounted_sockets` | all | a Unix socket is mounted in | |
+| `mounted_sockets` | all | a Unix socket is mounted in, or a mounted directory holds one (looked for three levels down; sockets of the process's own user do not count, unless it is root) | a mounted directory has more than 20,000 entries and none of the first 20,000 is a socket. Skipped outside a container |
 | `network_reach` | all (shows interfaces and the default route) | | a media worker has a default route |
 | `scratch_dir` | daemon, media | `SCRATCH_DIR` is world-writable | |
+| `upload_spool` | api | `TMPDIR` is not a directory the process may write to (the API would not start) | less free room than one upload of `MAX_UPLOAD_BYTES` |
 | `sandbox_mode` | daemon, media, realtime | `MEDIA_SANDBOX=off` | `best_effort` |
 | `landlock` | daemon, media, realtime | ABI below 4 with `required` | ABI below 6; below 4 with `best_effort` |
 | `seccomp_filter` | daemon, media, realtime | the launcher's self-test fails, with `required` | it fails, with `best_effort` |
 | `ffmpeg_version` | daemon, media, realtime | `ffmpeg -version` fails | older than 7.1, or no version. The version is read by running `ffmpeg -version` through the media runner and its sandbox, as every tool run |
 | `database` | all | cannot connect | |
 | `schema` | all | not at this version's head | |
-| `db_role` | all | a superuser; the process's role lacks a right | the schema owner; another role than the process's; more rights than the matrix |
+| `db_role` | all | a superuser; the process's role lacks a right | the schema owner; another role than the process's (a daemon's follows `WORKER_POOLS`: `speech_media` for the media pool alone, else `speech_worker`); more rights than the matrix |
 | `schema_owner` | all | | the tables' owner is a superuser |
 | `migrate_on_start` | api, daemon, media, housekeeper | `true` with a data role | `true` with the owner |
 | `db_url` | all | `DATABASE_URL` unset, not PostgreSQL, or holding credentials (also `MIGRATION_DATABASE_URL`) | `options=` in `DATABASE_URL` behind a pooler: PgBouncer refuses it unless `ignore_startup_parameters` or `track_extra_parameters` lists it; use `ALTER ROLE ... SET` |

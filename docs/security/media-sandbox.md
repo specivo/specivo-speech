@@ -220,7 +220,8 @@ launcher's self-test (`python -I -S media/launcher.py --self-test`: a Unix and a
 `best_effort` warns and goes on without it.
 
 `make sandbox-test` runs the sandbox tests inside the `api` image (Docker's default seccomp
-profile; `SECCOMP=unconfined` without it), as CI does: UDP, Unix and netlink sockets fail, `fork`
+profile; `SECCOMP=unconfined` without it), as CI does, with
+pytest installed at the versions and hashes of `uv.lock` (`tests/sandbox-requirements.txt`): UDP, Unix and netlink sockets fail, `fork`
 and `posix_spawn` fail, and ffmpeg decodes with `-threads 2`.
 
 ## Checking a deployment

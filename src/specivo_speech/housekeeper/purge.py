@@ -22,7 +22,8 @@ receipt, until one such check has run ``LEFTOVER_SECS`` or more after the purge 
 ``tenants.purge_settled``): a housekeeper that was down meanwhile still makes that check.
 
 Kept: the tenant's ``usage_records`` (counts and durations, no content; until the sweep's
-``RETENTION_USAGE_MONTHS`` window) and the purge receipt (until ``RETENTION_RECEIPT_DAYS``).
+``RETENTION_USAGE_MONTHS`` window), the purge receipt (until ``RETENTION_RECEIPT_DAYS``) and
+its audit rows, whose client addresses are cleared in step 3 and by each later look.
 
 Versioned S3 buckets keep a noncurrent version of every deleted object: use an
 unversioned bucket, or a lifecycle rule that expires noncurrent versions (and aborts
@@ -94,6 +95,7 @@ def purge_tenant(store: BlobStore, tenant_id: uuid.UUID) -> PurgeResult:
             return result
         result.counts = purges.delete_data(conn, tenant)
         receipt_id = deletions.record_purge(conn, tenant, result.counts, result.blobs)
+        audit.clear_addresses(conn, tenant)
         tenants.mark_deleted(conn, tenant_id)
         _audit(conn, tenant_id, receipt_id, result)
     late = blobs.delete_all()  # anything stored while the rows went
@@ -113,6 +115,7 @@ def purge_leftovers(store: BlobStore, purged: tenants.Purged) -> PurgeResult:
     with begin(tenant) as conn:
         checked_at = clock.now(conn)  # the clock ``purged_at`` was set by
         left = purges.has_data(conn, tenant)
+        audit.clear_addresses(conn, tenant)
     blobs = store.for_tenant(tenant)
     result.blobs = blobs.delete_all()
     if left:

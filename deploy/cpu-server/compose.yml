@@ -54,8 +54,8 @@
 # The folder must belong to the container user: create blobs and models in it (docker would
 # create them as root), then chown -R 10005:10005 on those two
 # (see docs/operators/data-directory.md, which also moves existing volumes into it and
-# overrides a single mount in compose.override.yml). The media worker's scratch stays a
-# named volume: it holds nothing worth keeping.
+# overrides a single mount in compose.override.yml). The scratch volumes stay
+# named volumes: they hold nothing worth keeping.
 # - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
 #   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
 #   (the default), never download, and load only installed models. Install them first
@@ -97,10 +97,15 @@ x-no-db-secrets: &no-db-secrets
   DATABASE_PASSWORD: ""
   DATABASE_PASSWORD_FILE: ""
   SPEECH_DB_PASSWORD_API: ""
+  SPEECH_DB_PASSWORD_API_FILE: ""
   SPEECH_DB_PASSWORD_WORKER: ""
+  SPEECH_DB_PASSWORD_WORKER_FILE: ""
   SPEECH_DB_PASSWORD_MEDIA: ""
+  SPEECH_DB_PASSWORD_MEDIA_FILE: ""
   SPEECH_DB_PASSWORD_REALTIME: ""
+  SPEECH_DB_PASSWORD_REALTIME_FILE: ""
   SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER_FILE: ""
 
 # The webhook key (SPEECH_SECRET_KEY, and the earlier keys of a rotation) seals and opens the
 # endpoints' signing secrets: only speech-api and speech-housekeeper use it (the daemons no
@@ -109,6 +114,8 @@ x-no-db-secrets: &no-db-secrets
 x-no-webhook-secrets: &no-webhook-secrets
   SPEECH_SECRET_KEY: ""
   SPEECH_PREVIOUS_SECRET_KEYS: ""
+  SPEECH_SECRET_KEY_FILE: ""
+  SPEECH_PREVIOUS_SECRET_KEYS_FILE: ""
 
 # Every process serves /metrics, /healthz and /readyz on its own probe port (METRICS_PORT),
 # apart from its API port and with no key, so it is never published: the health checks
@@ -136,12 +143,21 @@ services:
       <<: *role-env
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
+      TMPDIR: /data/scratch
     depends_on:
       speech-migrate: {condition: service_completed_successfully}
     cpus: 0.5
     mem_limit: 512m
     memswap_limit: 512m
+    # Read-only root. An upload is spooled to TMPDIR while it arrives: a disk-backed volume,
+    # not tmpfs, since memory is the wrong place for it. At the defaults up to
+    # MAX_CONCURRENT_UPLOADS (8) x MAX_UPLOAD_BYTES (2 GiB) = 16 GiB at once; a full volume
+    # answers 503 `busy` and frees what it took. /tmp holds nothing large.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
     volumes:
+      - api-scratch:/data/scratch
       - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     networks: [db_net, speech_net, metrics_api]
     healthcheck:
@@ -210,6 +226,7 @@ services:
       <<: [*role-env, *no-webhook-secrets]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
+      SCRATCH_DIR: /data/scratch
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in speech-media
       DEVICE: cpu
       COMPUTE_TYPE: int8
@@ -238,7 +255,13 @@ services:
     mem_limit: 10g
     memswap_limit: 10g
     cpu_shares: 256
+    # Read-only root. Models are read from /models, results go to the blob store; with S3 the
+    # copy of a job's input is on this disk-backed volume. /tmp: small library caches.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=0700,uid=10005,gid=10005
     volumes:
+      - daemon-scratch:/data/scratch
       - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
     # No way out: webhooks are delivered by speech-housekeeper (since 0.2.0). The internal
@@ -364,6 +387,8 @@ services:
 
 volumes:
   blobs:
+  api-scratch:
+  daemon-scratch:
   media-scratch:
 
 networks:

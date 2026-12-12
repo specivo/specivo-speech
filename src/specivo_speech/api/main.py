@@ -17,7 +17,7 @@ from specivo_speech.api.v1.openapi import ROUTERS
 from specivo_speech.api.v1.routers import service
 from specivo_speech.api.v1.services import status
 from specivo_speech.api.v1.services.forms import MAX_JSON_BODY
-from specivo_speech.core import metrics, observability, pools
+from specivo_speech.core import metrics, observability, pools, spool
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import Settings, get_settings
 from specivo_speech.store import engine
@@ -30,6 +30,7 @@ READY_TIMEOUT_SECS = 3.0
 async def lifespan(app: FastAPI):
     settings = get_settings()
     settings.require_database_password()
+    spool.use_directory(settings.upload_spool_dir)
     check_catalogue(settings)
 
     # Migrate (advisory-locked: other processes may start at the same time), or refuse to

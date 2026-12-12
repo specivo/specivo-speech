@@ -5,7 +5,9 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
+
+from sqlalchemy import insert
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.blob.factory import open_store
@@ -13,11 +15,17 @@ from specivo_speech.core.ids import id_time, new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.pipeline.records import StageRecord
 from specivo_speech.stages.types import RecSegment, Word
+from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import claiming, jobs
+from specivo_speech.store.repos._rows import identity
 from specivo_speech.store.rows import JobRow
+from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.transcript import build
 from specivo_speech.workers.transcribe_job import _finish, _write_transcript
+
+if TYPE_CHECKING:
+    from tests.conftest import Tenant
 
 WORKER = uuid.UUID("01900000-0000-7000-8000-000000000001")
 
@@ -38,6 +46,15 @@ def claim(
         job = claiming.claim_next(conn, pools, claiming.Claimant(worker_id, lease_secs))
     assert job is not None, "nothing to claim"
     return job
+
+
+def running_conversion(tenant: Tenant) -> uuid.UUID:
+    """The id of a running media job of ``tenant`` (no file behind it); nothing else is queued."""
+    job_id = new_id()
+    with guard.unguarded(), begin() as conn:
+        conn.execute(insert(jobs_table).values(**identity(job_id), tenant_id=tenant.id, type="conversion", request={}))
+    assert claim(pools=("media",)).id == job_id
+    return job_id
 
 
 # The pipeline's output: one segment with aligned word times, and the stage records.

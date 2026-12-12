@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import itertools
 import os
+import shutil
 import stat
 import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
+from specivo_speech.core import spool
 from specivo_speech.doctor import Result, failed, passed, skipped, warned
 
 PROC = Path("/proc")
@@ -66,27 +71,116 @@ def read_only_root(root: str = "/") -> Result:
     return warned("read_only_root", "the root file system is writable (read_only: true)")
 
 
+# Mounts of the container runtime itself: nothing of the host's is in them.
+_RUNTIME_MOUNTS = ("/proc", "/sys", "/dev")
+# Files a container runtime mounts one by one, which a host does not.
+_RUNTIME_FILES = frozenset({"/etc/hosts", "/etc/hostname", "/etc/resolv.conf"})
+# How far into a mounted directory to look, and at how many entries of one at most.
+_SOCKET_DEPTH = 3
+_SOCKET_ENTRIES = 20_000
+
+
+@dataclass(frozen=True)
+class _Mount:
+    point: str
+    filesystem: str
+
+
 def mounted_sockets(proc: Path = PROC) -> Result:
-    """A Unix socket bind-mounted into the container (a Docker socket, a database's) gives
-    whoever takes the process over what that socket offers."""
+    """A Unix socket mounted into the container (a Docker socket, a database's) gives whoever
+    takes the process over what that socket offers: the socket itself as a mount, or one inside
+    a mounted directory (``/var/run``, the host's root), up to ``_SOCKET_DEPTH`` levels down. In
+    a directory, sockets of the process's own user are its own, unless that user is root.
+
+    Skipped outside a container: nothing was mounted in there, and the system's own services
+    keep their sockets in ``/run``."""
+    name = "mounted_sockets"
     try:
-        lines = (proc / "self" / "mountinfo").read_text().splitlines()
+        mounts = _mounts((proc / "self" / "mountinfo").read_text())
     except OSError:
-        return skipped("mounted_sockets", "no mountinfo")
+        return skipped(name, "no mountinfo")
+    if not _in_container(mounts):
+        return skipped(name, "not in a container")
+    direct = [mount for mount in mounts if _is_socket(mount.point)]
+    if direct:
+        return failed(name, f"{len(direct)} Unix sockets are mounted in (e.g. a Docker socket)")
+    found = [_holds_socket(mount.point) for mount in mounts if _is_outside_directory(mount.point)]
+    if True in found:
+        return failed(
+            name,
+            f"{found.count(True)} mounted directories hold a Unix socket (e.g. /var/run with the Docker socket)",
+        )
+    if None in found:
+        return warned(
+            name,
+            f"{found.count(None)} mounted directories have too many entries to look at all of them: "
+            f"no Unix socket among the first {_SOCKET_ENTRIES}",
+        )
+    return passed(name, "no Unix socket is mounted in")
+
+
+def _mounts(mountinfo: str) -> list[_Mount]:
+    """The mounts of ``/proc/self/mountinfo``: the mount point, and the file system's type (the
+    first word after the `` - `` that ends the optional fields)."""
     found = []
-    for line in lines:
-        parts = line.split()
-        if len(parts) < 5:
-            continue
-        point = parts[4].replace("\\040", " ")
-        try:
-            if stat.S_ISSOCK(os.stat(point).st_mode):
-                found.append(point)
-        except OSError:
-            continue
-    if found:
-        return failed("mounted_sockets", f"{len(found)} Unix sockets are mounted in (e.g. a Docker socket)")
-    return passed("mounted_sockets", "no Unix socket is mounted in")
+    for line in mountinfo.splitlines():
+        before, _, after = line.partition(" - ")
+        fields = before.split()
+        if len(fields) > 4 and after:
+            found.append(_Mount(fields[4].replace("\\040", " "), after.split()[0]))
+    return found
+
+
+def _in_container(mounts: list[_Mount]) -> bool:
+    return any(m.point in _RUNTIME_FILES or (m.point == "/" and "overlay" in m.filesystem) for m in mounts)
+
+
+def _is_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _is_outside_directory(point: str) -> bool:
+    runtime = any(point == mount or point.startswith(f"{mount}/") for mount in _RUNTIME_MOUNTS)
+    return point != "/" and not runtime and os.path.isdir(point)
+
+
+def _holds_socket(directory: str) -> bool | None:
+    """Whether a socket of another user is in ``directory``, looked at breadth first (links are
+    not followed, what cannot be read is passed over); None when the search stopped at
+    ``_SOCKET_ENTRIES`` without one."""
+    level, left = [directory], _SOCKET_ENTRIES
+    for _ in range(_SOCKET_DEPTH):
+        below: list[str] = []
+        for entry in itertools.chain.from_iterable(map(_entries, level)):
+            left -= 1
+            if left < 0:
+                return None
+            if _is_foreign_socket(entry):
+                return True
+            if entry.is_dir(follow_symlinks=False):
+                below.append(entry.path)
+        level = below
+    return False
+
+
+def _entries(directory: str) -> list[os.DirEntry[str]]:
+    try:
+        with os.scandir(directory) as found:
+            return list(found)
+    except OSError:
+        return []
+
+
+def _is_foreign_socket(entry: os.DirEntry[str]) -> bool:
+    try:
+        info = entry.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    me = os.geteuid()  # root's own sockets are the host's too
+    return stat.S_ISSOCK(info.st_mode) and (info.st_uid != me or me == 0)
 
 
 def _default_routes(proc: Path) -> list[str] | None:
@@ -142,3 +236,20 @@ def world_writable(path: str | None, name: str = "scratch_dir") -> Result:
     if mode & stat.S_IWOTH:
         return failed(name, "other users may write into it")
     return passed(name, "only its owner (and group) may write")
+
+
+def upload_spool(path: Path | None, max_upload_bytes: int) -> Result:
+    """The directory the API spools uploads to (``TMPDIR``, or the system's temporary
+    directory): writable (else the API does not start), with room for one upload of the
+    largest size."""
+    name = "upload_spool"
+    try:
+        directory = path or Path(tempfile.gettempdir())
+    except FileNotFoundError:
+        return failed(name, "no writable temporary directory: set TMPDIR to a volume")
+    which = "TMPDIR" if path is not None else "TMPDIR is not set; the system's temporary directory"
+    if (why := spool.problem(directory)) is not None:
+        return failed(name, f"{which} {why}")
+    if shutil.disk_usage(directory).free < max_upload_bytes:
+        return warned(name, f"{which} has less free room than one upload of MAX_UPLOAD_BYTES needs")
+    return passed(name, f"{which} is writable, with room for the largest upload")

@@ -5,7 +5,12 @@
 #   docker compose -f compose.yml -f compose.postgres.yml [-f compose.pgbouncer.yml] up -d
 #
 # The schema owner is DATABASE_USER (default speech) with DATABASE_PASSWORD, on the
-# database DATABASE_NAME (default speech); the postgres image creates them on first start.
+# database DATABASE_NAME (default speech). The first start creates them: the owner owns the
+# database and may create the process roles (CREATEROLE), and is no superuser. The superuser
+# postgres has no password; it is reached inside the container only:
+#   docker compose exec postgres psql -U postgres
+# An existing data directory is left as it is, whoever its owner is (doctor warns,
+# schema_owner, when that is a superuser; see docs/operators/database.md).
 # Data: the named volume postgres_data, or SPEECH_DATA_DIR/postgres.
 x-bundled: &bundled
   DATABASE_URL: postgresql://postgres:5432/${DATABASE_NAME:-speech}
@@ -14,14 +19,20 @@ services:
   postgres:
     image: ${SPECIVO_SPEECH_PG_IMAGE:-postgres:19}
     environment:
-      POSTGRES_USER: ${DATABASE_USER:-speech}
-      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD}   # taken away again by schema_owner
+      SCHEMA_OWNER: ${DATABASE_USER:-speech}
+      SCHEMA_OWNER_PASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD}
       POSTGRES_DB: ${DATABASE_NAME:-speech}
+    configs:
+      - source: schema_owner
+        target: /docker-entrypoint-initdb.d/10-schema-owner.sh
     volumes:
       - ${SPEECH_DATA_DIR:-postgres_data}${SPEECH_DATA_DIR:+/postgres}:/var/lib/postgresql
     networks: [db_net, daemon_db, media_db]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DATABASE_USER:-speech} -d ${DATABASE_NAME:-speech}"]
+      # Over TCP: the temporary server of the first start listens on its socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${DATABASE_USER:-speech} -d ${DATABASE_NAME:-speech}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -38,6 +49,27 @@ services:
     environment: *bundled
   housekeeper:
     environment: *bundled
+
+configs:
+  # Run by the postgres image on the first start only (an empty data directory): the schema
+  # owner, and no password for the superuser, so no network connection can log in as it. One
+  # transaction; a statement that fails is not quoted in the server's log or psql's message (it
+  # holds the password). After a failure the data directory is not empty any more, so the next
+  # start would skip this: remove the new volume (or folder) and start again.
+  schema_owner:
+    content: |
+      if [ "$$SCHEMA_OWNER" != "$$POSTGRES_USER" ]; then
+        psql -v ON_ERROR_STOP=1 -v VERBOSITY=terse --no-psqlrc --single-transaction \
+          -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f - <<'SQL'
+      SET log_min_error_statement = panic;
+      \getenv owner SCHEMA_OWNER
+      \getenv password SCHEMA_OWNER_PASSWORD
+      \getenv database POSTGRES_DB
+      CREATE ROLE :"owner" WITH LOGIN CREATEROLE NOSUPERUSER NOCREATEDB NOREPLICATION NOBYPASSRLS PASSWORD :'password';
+      ALTER DATABASE :"database" OWNER TO :"owner";
+      ALTER ROLE CURRENT_USER PASSWORD NULL;
+      SQL
+      fi
 
 volumes:
   postgres_data:

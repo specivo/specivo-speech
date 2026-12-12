@@ -15,8 +15,8 @@ direct connection that bypasses a pooler; unset, ``DATABASE_URL``.
 Who: ``DATABASE_USER`` (unset: libpq's default, ``PGUSER`` or the account's name) and
 ``DATABASE_PASSWORD``, or ``DATABASE_PASSWORD_FILE``: a file holding it, read again for every
 new connection (a sidecar may rewrite it with a fresh token), which wins over
-``DATABASE_PASSWORD``. The file must not be readable by others, nor writable by anyone but
-its owner.
+``DATABASE_PASSWORD``. The file's rules are those of every secret file
+(``core.secret_files``).
 
 In between: ``DATABASE_POOLER`` (``none``, ``session``, ``transaction``) says what sits in
 front of PostgreSQL. Behind a transaction pooler the workers do not LISTEN for new jobs
@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -46,6 +45,7 @@ from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 
+from specivo_speech.core.secret_files import read_secret_file
 from specivo_speech.core.settings_base import COMMON_CONFIG, ConfigurationError, SettingsBase
 
 if TYPE_CHECKING:
@@ -210,21 +210,6 @@ def is_local_host(host: str | None) -> bool:
         return False
 
 
-def read_password_file(path: Path) -> str:
-    """The password in ``path`` without its trailing line break. ``ConfigurationError``
-    when the file cannot be read, others can read it, or anyone but its owner can write it."""
-    try:
-        mode = path.stat().st_mode
-        if mode & (stat.S_IROTH | stat.S_IWGRP | stat.S_IWOTH):
-            raise ConfigurationError(
-                "DATABASE_PASSWORD_FILE must not be readable by others or writable by anyone but its owner "
-                f"(mode {stat.S_IMODE(mode):04o}; e.g. chmod 0400, or 0440 for a group)"
-            )
-        return path.read_text().rstrip("\r\n")
-    except OSError as exc:
-        raise ConfigurationError(f"DATABASE_PASSWORD_FILE cannot be read: {exc.strerror}") from None
-
-
 class PoolerSettings(SettingsBase):
     """``DATABASE_POOLER``: what sits in front of PostgreSQL (shared by ``DatabaseSettings``
     and ``QueueSettings``, whose wake-up mode follows it)."""
@@ -320,7 +305,7 @@ class DatabaseSettings(WorkerPoolSettings, PoolerSettings):
         """This process's password: the file's content when ``DATABASE_PASSWORD_FILE`` is set
         (read now), else ``DATABASE_PASSWORD``."""
         if self.database_password_file is not None:
-            return read_password_file(self.database_password_file)
+            return read_secret_file(self.database_password_file, "DATABASE_PASSWORD_FILE")
         return self.database_password.get_secret_value()
 
     @property

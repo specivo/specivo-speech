@@ -95,8 +95,9 @@ limits as the API does.
   `no-new-privileges`.
 - **Settings and secrets.** Every setting is read in one module. Secrets (`DATABASE_PASSWORD`,
   `HF_TOKEN`, the S3 keys, `SPEECH_SECRET_KEY`) are never shown by a settings `repr()`.
-  `DATABASE_URL` may not hold credentials, and no settings `repr()` shows it either; a
-  `DATABASE_PASSWORD_FILE` that others can read is refused. A model hub token is used
+  `DATABASE_URL` may not hold credentials, and no settings `repr()` shows it either. Every
+  secret can come from a file ([Secrets from files](../operators/settings.md#secrets-from-files)),
+  and one that others can read is refused. A model hub token is used
   only by `models install` and never enters an image.
 
 ## What the operator must provide

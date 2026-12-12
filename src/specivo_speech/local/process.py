@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 import uvicorn
 
-from specivo_speech.core import logs, metrics, observability, settings_local
+from specivo_speech.core import logs, metrics, observability, settings_local, spool
 from specivo_speech.core.server_logs import uvicorn_log_config
 from specivo_speech.core.settings import (
     ConfigurationError,
@@ -226,7 +226,9 @@ def _server_config(manager: Any) -> uvicorn.Config:
     from specivo_speech.local.app import build_app
     from specivo_speech.realtime.pinned import build_shared
 
-    check_catalogue(get_settings())
+    settings = get_settings()
+    spool.use_directory(settings.upload_spool_dir)
+    check_catalogue(settings)
     recognize = RealtimeSettings()
     try:
         models = build_shared(recognize, manager)

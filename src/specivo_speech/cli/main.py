@@ -135,12 +135,13 @@ def _api(argv: Sequence[str]) -> int:
     args = api_parser().parse_args(list(argv))
     import uvicorn
 
-    from specivo_speech.core import logs
+    from specivo_speech.core import logs, spool
     from specivo_speech.core.settings import get_settings
 
     settings = get_settings()
     logs.configure("api", settings)  # the rest of it (metrics, tracing) with the app
     settings.require_database_password()
+    spool.use_directory(settings.upload_spool_dir)
     uvicorn.run("specivo_speech.api.main:app", **api_options(args, settings))
     return 0
 

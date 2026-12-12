@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
 from typing import Any
 
@@ -59,7 +59,14 @@ REMOTE_CALL = "remote_call"
 @tenant_scoped
 def add(conn: Connection, tenant: TenantContext, record: Usage) -> None:
     """The record. Once it is committed the caller counts its audio (``Usage.count_processed``)."""
-    conn.execute(insert(usage_records).values(tenant_id=tenant.tenant_id, **asdict(record)))
+    conn.execute(insert(usage_records).values(tenant_id=tenant.tenant_id, **_given(record)))
+
+
+def _given(record: Usage) -> dict[str, Any]:
+    """The fields that differ from their default (the column's too): the media worker may not
+    name the columns of a remote call (``store.roles``)."""
+    values = ((f.name, getattr(record, f.name), f.default) for f in fields(record))
+    return {name: value for name, value, default in values if value != default}
 
 
 # What the sums of ``sums`` may be grouped by.
