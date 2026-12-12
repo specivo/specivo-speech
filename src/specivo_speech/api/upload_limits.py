@@ -1,4 +1,9 @@
-"""Limits on upload requests, applied before their body is read (an ASGI middleware).
+"""Limits on request bodies, applied before they are read (ASGI middlewares).
+
+``JsonBodyLimit``: every request but uploads and recognize audio has a body of at most
+``limit`` bytes, declared or counted as it arrives; a larger one is cut off with 413. FastAPI
+reads a JSON body whole before it runs the key check, so without this anybody could fill the
+process's memory. ``UploadLimits`` is for the uploads:
 
 For a ``POST`` of a ``multipart/form-data`` body to an upload path (matched on the
 route path, so also under ``ROOT_PATH``; a JSON body of the same path is small and read
@@ -112,6 +117,25 @@ def busy() -> ApiError:
         retryable=True,
         headers={"Retry-After": str(RETRY_AFTER_SECS)},
     )
+
+
+class JsonBodyLimit:
+    """``limit`` bytes for the body of every path not in ``exempt`` (they have their own limits)."""
+
+    def __init__(self, app: ASGIApp, *, limit: int, exempt: Collection[str]) -> None:
+        self.app = app
+        self.limit = limit
+        self.exempt = frozenset(exempt)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or route_path(scope) in self.exempt:
+            await self.app(scope, receive, send)
+            return
+        declared = _header(scope, b"content-length")
+        if declared is not None and declared.isdigit() and int(declared) > self.limit:
+            await _reply(scope, send, _too_large(self.limit))
+            return
+        await _limited(self.app, scope, _Guarded(receive, self.limit, _Pace(0, 0, 0)), send)
 
 
 class _Guarded:

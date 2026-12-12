@@ -11,11 +11,12 @@ from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
 
 from specivo_speech.api.blobs import close_blob_io, get_blob_store
-from specivo_speech.api.upload_limits import UploadLimits
+from specivo_speech.api.upload_limits import JsonBodyLimit, UploadLimits
 from specivo_speech.api.v1 import docs, http, observe, security
 from specivo_speech.api.v1.openapi import ROUTERS
 from specivo_speech.api.v1.routers import service
 from specivo_speech.api.v1.services import status
+from specivo_speech.api.v1.services.forms import MAX_JSON_BODY
 from specivo_speech.core import metrics, observability, pools
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import Settings, get_settings
@@ -82,6 +83,9 @@ def _ready_from_thread(app: FastAPI, loop: asyncio.AbstractEventLoop) -> Callabl
 
 # The routes that receive an upload (multipart bodies only).
 UPLOAD_PATHS = frozenset({"/v1/files", "/v1/transcriptions"})
+# The routes that limit their body themselves: uploads (a JSON body there too), and the audio of
+# recognize, which the local profile adds to this app.
+OWN_BODY_LIMITS = UPLOAD_PATHS | {"/v1/recognize"}
 
 
 def build_app(lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]]) -> http.SpeechAPI:
@@ -100,6 +104,7 @@ def build_app(lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]]) 
         openapi_url=None,
     )
     app.add_api_route("/robots.txt", robots_txt, methods=["GET"], include_in_schema=False)
+    app.add_middleware(JsonBodyLimit, limit=MAX_JSON_BODY, exempt=OWN_BODY_LIMITS)
     app.add_middleware(UploadLimits, paths=UPLOAD_PATHS, limits=lambda: _settings(app))
     http.install(app)
     app.include_router(service.probes)

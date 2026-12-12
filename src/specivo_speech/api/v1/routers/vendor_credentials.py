@@ -32,6 +32,7 @@ _LOCATION = {"Location": {"description": "`/v1/vendor-credentials`.", "schema": 
         errors={
             400: (),
             403: ("policy_forbids_remote",),
+            413: (),
             422: ("invalid_params",),
             503: ("remote_engines_unavailable",),
         },
