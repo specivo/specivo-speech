@@ -553,3 +553,11 @@ async def test_recognize_calls_count_by_model_and_outcome(db, north: Tenant) -> 
         assert (await c.get("/metrics", headers=_h(operator))).status_code == 403
     assert _value("speech_recognize_requests_total", model="gigaam-v4-ctc", code="ok") == before + 1
     assert _value("speech_recognize_wait_seconds_count", model="gigaam-v4-ctc") >= 1
+
+
+def test_an_empty_otel_variable_is_removed_so_the_sdk_sees_it_unset() -> None:
+    from specivo_speech.core import observability
+
+    environ = {"OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_SERVICE_NAME": "speech", "LOG_LEVEL": ""}
+    observability.drop_empty_otel_variables(environ)
+    assert environ == {"OTEL_SERVICE_NAME": "speech", "LOG_LEVEL": ""}

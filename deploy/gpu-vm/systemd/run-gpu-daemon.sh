@@ -1,17 +1,23 @@
 #!/bin/sh
-# Start the daemon container, wait for it to exit, and tell speech-gpu.service whether the
-# exit was an idle exit: code 0 and the daemon's "IDLE_EXIT_AFTER_SECS" log line. Then
-# the unit ends successfully and speech-gpu-idle.service may run; any other exit code is a
-# failure, which that unit ignores.
+# Start the daemon container, wait for it to exit, and mark an idle exit for
+# speech-gpu-idle.service. The daemon exits with its IDLE_EXIT_CODE (from the compose file's
+# environment, taken from the container itself) only when it had no job for
+# IDLE_EXIT_AFTER_SECS. That exit ends this script with 0, so speech-gpu.service ends
+# successfully (OnSuccess= starts speech-gpu-idle.service, which checks the marker). Any other
+# exit ends it with the container's code: a stop, a redeploy or a failure never leaves the marker.
 set -eu
+
+MARKER="${SPEECH_GPU_IDLE_MARKER:-/run/speech-gpu-idle}"
 
 docker compose up -d daemon
 id=$(docker compose ps -aq daemon)
 code=$(docker wait "$id")
+expected=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$id" |
+    sed -n 's/^IDLE_EXIT_CODE=//p')
 
-# Exit code 0 also follows any clean stop (docker compose stop, a redeploy), so the idle exit
-# is recognised by the daemon's own log line, not by the code alone.
-if [ "$code" = 0 ] && docker logs --tail 20 "$id" 2>&1 | grep -q 'IDLE_EXIT_AFTER_SECS'; then
-    touch /run/speech-gpu-idle
+# 0 is the plain exit, not an idle one: with it set, the code alone says nothing.
+if [ -n "$expected" ] && [ "$expected" != 0 ] && [ "$code" = "$expected" ]; then
+    touch "$MARKER"
+    exit 0
 fi
 exit "$code"

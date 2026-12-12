@@ -79,7 +79,7 @@ API is gone with it, so clients must be able to start it.
 
 ## Idle exit
 
-`IDLE_EXIT_AFTER_SECS` (default `0`, never) makes the inference or media daemon exit with code `0`
+`IDLE_EXIT_AFTER_SECS` (default `0`, never) makes the inference or media daemon exit with `IDLE_EXIT_CODE` (default `0`; `99` in the GPU profiles, and it must be 0 or 3 to 124: 1 and 2 are taken, 125 and up too). Only that exit carries the code: a stop, a redeploy or a failure never does. The exit happens
 after that many seconds without a job. The count starts when the daemon starts and again at the
 end of each job. The daemon stops as on SIGTERM (its row in `workers` is marked stopped). The
 `gpu-vm` compose files give the daemon no restart policy (`restart: "no"`), so the exit leaves
@@ -91,16 +91,17 @@ machine is decided by a unit on the host. `deploy/gpu-vm/systemd/` holds an exam
 
 | File | What it does |
 |---|---|
-| `speech-gpu.service` | Starts the daemon through `run-gpu-daemon.sh` and follows it. Ends successfully when the daemon exits by itself with code 0; a manual `systemctl stop`, or a failure, is not an idle exit |
-| `run-gpu-daemon.sh` | `docker compose up -d daemon`, waits for the container, and marks an idle exit (code 0 and the daemon's `IDLE_EXIT_AFTER_SECS` log line, so a stop or a redeploy is not taken for one; keep `LOG_LEVEL` at `INFO` or `DEBUG`, or the line is not written) with `/run/speech-gpu-idle` |
-| `speech-gpu-idle.service` | Runs after an idle exit only, and powers the machine off. Replace its `ExecStart` for your provider (stop the instance through its CLI, scale a group to zero, or only log) |
+| `speech-gpu.service` | Starts the daemon through `run-gpu-daemon.sh` and follows it. Ends successfully on an idle exit; a manual `systemctl stop`, or a failure, is not one |
+| `run-gpu-daemon.sh` | `docker compose up -d daemon`, waits for the container, and marks an idle exit with `/run/speech-gpu-idle`: the container exits with its `IDLE_EXIT_CODE` (set to 99 in `compose.pool.yml`), which the script reads from the container itself. A stop, a redeploy or a failure never has that code, so it never leaves the marker |
+| `speech-gpu-idle.service` | Runs after an idle exit only, and powers the machine off as its example. Check your provider's billing first: some bill a powered-off machine until it is deleted. If yours does, the action deletes the machine through the provider's API or CLI, with the models kept on a separate volume or in a snapshot. Replace its `ExecStart` for your provider (stop or delete the instance through its CLI, scale a group to zero, or only log) |
 
 The units are for `compose.pool.yml`; with the standalone file the whole stack would stop with the
 daemon. A crash restarts the unit up to three times in 15 minutes (`Restart=on-failure`), then it
 fails: add an `OnFailure=` unit that alerts or stops the machine if an idle billed machine is a
 risk for you. Install them as the comments in `speech-gpu.service` say, then `systemctl enable speech-gpu.service`.
-Check what happens with `IDLE_EXIT_AFTER_SECS=60` and the `poweroff` line commented out for a
-log line, before you rely on it.
+Check what happens with `IDLE_EXIT_AFTER_SECS=60` and the `poweroff` line commented out (the
+action only logs), before you rely on it: the marker file `/run/speech-gpu-idle` must appear after
+an idle exit and not after `systemctl stop`.
 
 Starting the machine when work arrives is the job of a scaler outside the service. It can read
 `speech_jobs_queued{pool="inference"}` from the housekeeper's probe port (`METRICS_PORT`;

@@ -213,9 +213,10 @@ flowchart LR
 
 ### Idle exit
 
-With `IDLE_EXIT_AFTER_SECS` set (default `0`, never), a daemon exits with code 0 after that many
-seconds without a job, counted from its start and from the end of each job, and marks its worker
-row stopped as on SIGTERM. What the exit means for the machine is the host's decision: the
+With `IDLE_EXIT_AFTER_SECS` set (default `0`, never), a daemon exits with `IDLE_EXIT_CODE` after
+that many seconds without a job, counted from its start and from the end of each job, and marks
+its worker row stopped as on SIGTERM. Only this exit uses that code (99 in the GPU profiles); a
+stop signal, a redeploy or a failure exits as before (0, or the failure's own code). What the exit means for the machine is the host's decision: the
 example units in `deploy/gpu-vm/systemd/` turn it into a shutdown.
 
 ```mermaid
@@ -225,8 +226,9 @@ sequenceDiagram
     participant I as speech-gpu-idle.service
     S->>D: compose up, then wait for the container
     Note over D: no job for IDLE_EXIT_AFTER_SECS
-    D-->>S: exit code 0, log line names IDLE_EXIT_AFTER_SECS
-    S->>S: mark the idle exit (/run/speech-gpu-idle)
+    D-->>S: exit code IDLE_EXIT_CODE
+    S->>S: mark the idle exit (/run/speech-gpu-idle), exit 0 so the unit succeeds
+
     S->>I: OnSuccess, run only when the mark exists
     I->>I: the operator's action (poweroff in the example)
 ```
