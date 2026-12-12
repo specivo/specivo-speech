@@ -36,10 +36,12 @@ not in ``loadable()``, so the worker does not register it and the planner does n
 to it here. Every model comes from the catalogue and is loaded from its directory under
 ``MODELS_DIR``; one that is not installed fails to load with ``ModelNotInstalled``.
 
-The pool serves one job at a time (the worker runs one); a lock keeps the worker loop's
-reads (``loaded_ids``, ``unload_idle``) consistent with a job's loads. The lock is held
-across a model load, which can take minutes: today only the job thread calls the pool
-while a job runs; a thread added later (a status reader) must not wait on it.
+The pool serves one job at a time (the worker runs one). In the local profile recognize
+calls use the same pool as guests of that job (``using``): a guest holds its model loaded
+for one call, its load never unloads a model of the running job, and a job that needs the
+room waits until the guest is done. A lock keeps loads and unloads apart. It is held across a
+model load, which can take minutes, so what only reads (``loaded_ids``), a guest whose model
+is loaded, and ``unload_idle`` never wait for it.
 """
 
 from __future__ import annotations
@@ -49,7 +51,8 @@ import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -216,6 +219,7 @@ class _Slot:
     credit: float = 0.0
     last_used: float = 0.0
     load_secs: float | None = None  # the slowest load seen
+    guests: int = 0  # calls that hold the model loaded (``ModelPool.using``)
 
     @property
     def kind(self) -> str:
@@ -266,14 +270,15 @@ class ModelPool:
     _gpu_mb: int | None = None
     _gpu_known: bool = False
     _lock: threading.RLock = field(default_factory=threading.RLock)
+    # Guards ``_Slot.guests`` and the step from loaded to unloaded; held for moments only.
+    _guests: threading.Condition = field(default_factory=threading.Condition)
 
     # -- what the worker asks --------------------------------------------------
 
     def loaded_ids(self) -> list[str]:
         """Every model loaded now, the recognisers first (the worker's row, and the
         affinity of its claims)."""
-        with self._lock:
-            loaded = [s for s in self._slots.values() if s.loaded]
+        loaded = [s for s in list(self._slots.values()) if s.loaded]
         return [s.entry.id for s in sorted(loaded, key=lambda s: (_KIND_ORDER.index(s.kind), s.entry.id))]
 
     def loadable(self) -> list[str]:
@@ -334,12 +339,13 @@ class ModelPool:
             self._ensure(slot)
 
     def unload_idle(self, idle_secs: float) -> list[str]:
-        """Unload the models (warm ones excepted) not used for ``idle_secs`` (0: none)."""
-        if idle_secs <= 0:
+        """Unload the models (warm ones excepted) not used for ``idle_secs`` (0: none).
+        Nothing while a model loads: the next round does it."""
+        if idle_secs <= 0 or not self._lock.acquire(blocking=False):
             return []
-        now = self.clock()
-        with self._lock:
-            idle = [s for s in self._slots.values() if s.loaded and not s.pinned and now - s.last_used >= idle_secs]
+        try:
+            now = self.clock()
+            idle = self._retire(lambda s: now - s.last_used >= idle_secs)
             for slot in idle:
                 self._unload(slot)
                 self.stats.idle_unloads[slot.entry.id] += 1
@@ -347,7 +353,18 @@ class ModelPool:
                 log.info("Model %s unloaded after %.0fs without use; %s", slot.entry.id, now - slot.last_used, self)
             if idle:
                 memory.trim_process_memory()
+        finally:
+            self._lock.release()
         return [s.entry.id for s in idle]
+
+    def _retire(self, unused: Callable[[_Slot], bool]) -> list[_Slot]:
+        """The loaded models ``unused`` picks, taken out of use (the caller unloads them):
+        not the warm ones, and none a guest holds."""
+        with self._guests:
+            found = [s for s in self._slots.values() if s.loaded and not s.pinned and not s.guests and unused(s)]
+            for slot in found:
+                slot.loaded = False
+        return found
 
     def used_mb(self, domain: str = HOST) -> int:
         with self._lock:
@@ -419,12 +436,37 @@ class ModelPool:
         """Make ``model_id`` loaded (room is made first) and count it as used now."""
         self._ensure(self._slot(kind, model_id))
 
+    @contextmanager
+    def using(self, kind: Kind, model_id: str) -> Generator[Any]:
+        """The loaded adapter of ``model_id`` for one call beside the running job: it stays
+        loaded until the block ends. ``ModelDoesNotFit`` when loading it would need the room
+        of the job's models."""
+        slot = self._slots.get(model_id) or self._slot(kind, model_id)
+        if not self._enter(slot):
+            with self._lock:  # nothing is unloaded while it is held
+                self._ensure(slot, guest=True)
+                self._enter(slot)
+        try:
+            yield slot.adapter
+        finally:
+            with self._guests:
+                slot.guests -= 1
+                slot.last_used = self.clock()
+                self._guests.notify_all()
+
+    def _enter(self, slot: _Slot) -> bool:
+        """Hold ``slot`` as a guest; False when it is not loaded."""
+        with self._guests:
+            if slot.loaded:
+                slot.guests += 1
+            return slot.loaded
+
     # -- inside ----------------------------------------------------------------
 
-    def _ensure(self, slot: _Slot) -> None:
+    def _ensure(self, slot: _Slot, *, guest: bool = False) -> None:
         with self._lock:
             if not slot.loaded:
-                self._make_room(slot)
+                self._make_room(slot, guest=guest)
                 self._load(slot)
             self._use(slot)
 
@@ -492,10 +534,11 @@ class ModelPool:
     def _decode_of(self, entry: ModelEntry, device: str) -> int:
         return decode_mb(entry, device, self.whisper_batch_size, self.gigaam_batch_size)
 
-    def _decode_reserve(self, wanted: _Slot) -> int:
+    def _decode_reserve(self, wanted: _Slot, *, guest: bool = False) -> int:
         """The decode working memory to leave free in ``wanted``'s domain: the largest
-        ``decode_mb`` among the running job's models there and ``wanted`` itself."""
-        reserve = wanted.decode_mb
+        ``decode_mb`` among the running job's models there and ``wanted`` itself; for a
+        guest, which decodes while the job does, its own besides the job's."""
+        reserve = 0 if guest else wanted.decode_mb
         for model_id in self._job:
             entry = self.catalogue.get(model_id)
             if entry is None:
@@ -503,13 +546,13 @@ class ModelPool:
             device = self._device_for(entry.kind)
             if domain_of(device) == wanted.domain:
                 reserve = max(reserve, self._decode_of(entry, device))
-        return reserve
+        return reserve + wanted.decode_mb if guest else reserve
 
-    def _make_room(self, slot: _Slot) -> None:
+    def _make_room(self, slot: _Slot, *, guest: bool = False) -> None:
         """Unload models until ``slot`` fits: aligners past ``aligners_kept`` first, then
         whatever the budget needs. Raises ``ModelDoesNotFit`` when unloading every model
         that may go is not enough; then nothing is unloaded."""
-        self._check_room(slot)
+        self._check_room(slot, guest)
         evicted = False
         if slot.kind == "aligner":
             while self._count_loaded("aligner") >= max(self.aligners_kept, 1):
@@ -519,9 +562,9 @@ class ModelPool:
                 self._evict(victim, slot, "aligners kept")
                 evicted = True
         budget = self._budget(slot.domain)
-        reserve = self._decode_reserve(slot)
+        reserve = self._decode_reserve(slot, guest=guest)
         while budget is not None and self.used_mb(slot.domain) + slot.need_mb + reserve > budget:
-            victim = self._victim(slot, domain=slot.domain)
+            victim = self._victim(slot, domain=slot.domain, guest=guest)
             if victim is None:
                 raise ModelDoesNotFit(
                     f"{slot.entry.id} needs {slot.need_mb} MB and {reserve} MB to decode; the {slot.domain} "
@@ -532,16 +575,18 @@ class ModelPool:
         if evicted:
             memory.trim_process_memory()
 
-    def _check_room(self, slot: _Slot) -> None:
+    def _check_room(self, slot: _Slot, guest: bool) -> None:
         """Raise ``ModelDoesNotFit`` when ``slot`` would not fit even with every model that
         may go unloaded, before anything is unloaded for it."""
         budget = self._budget(slot.domain)
         if budget is None:
             return
         staying = sum(
-            s.need_mb for s in self._slots.values() if s.loaded and s.domain == slot.domain and (s.pinned or s is slot)
+            s.need_mb
+            for s in self._slots.values()
+            if s.loaded and s.domain == slot.domain and (s is slot or self._stays(s, guest))
         )
-        reserve = self._decode_reserve(slot)
+        reserve = self._decode_reserve(slot, guest=guest)
         if staying + slot.need_mb + reserve > budget:
             raise ModelDoesNotFit(
                 f"{slot.entry.id} needs {slot.need_mb} MB and {reserve} MB to decode; the {slot.domain} "
@@ -551,21 +596,36 @@ class ModelPool:
     def _count_loaded(self, kind: str) -> int:
         return sum(1 for s in self._slots.values() if s.loaded and s.kind == kind)
 
-    def _victim(self, wanted: _Slot, *, kind: str | None = None, domain: str | None = None) -> _Slot | None:
-        """The model to unload for ``wanted``: one the job does not use before one it
-        does, then the least credit, then the least recently used."""
-        candidates = [
-            s
-            for s in self._slots.values()
-            if s.loaded
-            and not s.pinned
-            and s is not wanted
-            and (kind is None or s.kind == kind)
-            and (domain is None or s.domain == domain)
-        ]
-        if not candidates:
-            return None
-        return min(candidates, key=lambda s: (s.entry.id in self._job, s.credit, s.last_used))
+    def _stays(self, slot: _Slot, guest: bool) -> bool:
+        """``slot`` is not unloaded for another model: a warm one; for a guest also one of
+        the running job, or one another guest holds (a job waits for that one)."""
+        return slot.pinned or (guest and (slot.entry.id in self._job or slot.guests > 0))
+
+    def _victim(
+        self, wanted: _Slot, *, kind: str | None = None, domain: str | None = None, guest: bool = False
+    ) -> _Slot | None:
+        """The model to unload for ``wanted``, taken out of use: one the job does not use
+        before one it does, then the least credit, then the least recently used. When only
+        models that guests hold are left, a job waits for one to be given back."""
+        with self._guests:
+            while True:
+                candidates = [
+                    s
+                    for s in self._slots.values()
+                    if s.loaded
+                    and not self._stays(s, guest)
+                    and s is not wanted
+                    and (kind is None or s.kind == kind)
+                    and (domain is None or s.domain == domain)
+                ]
+                free = [s for s in candidates if not s.guests]
+                if free:
+                    victim = min(free, key=lambda s: (s.entry.id in self._job, s.credit, s.last_used))
+                    victim.loaded = False
+                    return victim
+                if not candidates:
+                    return None
+                self._guests.wait()
 
     def _evict(self, victim: _Slot, wanted: _Slot, why: str) -> None:
         self._inflation = max(self._inflation, victim.credit)

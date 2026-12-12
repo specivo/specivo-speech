@@ -4,6 +4,7 @@
     specivo-speech daemon
     specivo-speech housekeeper
     specivo-speech realtime [PROXY FLAGS]
+    specivo-speech local [--data-dir DIR] [--port PORT] | --rotate-key
     specivo-speech migrate [--status | --to REV]
     specivo-speech tenants create NAME
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize
@@ -12,7 +13,7 @@
     specivo-speech retention backfill [--dry-run]
     specivo-speech audit list [--tenant ID] [--action A] [--limit N] | retention [DAYS]
     specivo-speech roles list | sql | grant [--create] [--rotate]
-    specivo-speech doctor [--process P] [--json] [--strict]
+    specivo-speech doctor [--process P] [--data-dir DIR] [--json] [--strict]
 
 Every subcommand has its own argument parser: ``--help`` prints its usage and exits
 before any process starts or any database connection is made, and an unknown argument
@@ -41,6 +42,7 @@ commands:
   daemon        run the batch transcription daemon
   housekeeper   run the housekeeper (webhook delivery, retention and blob sweeps, purges)
   realtime      run the realtime recognize worker
+  local         run the whole service in one process for this computer alone (SQLite)
   migrate       apply database schema migrations (--status shows the revision)
   tenants       manage tenants
   keys          manage the API keys of tenants
@@ -185,6 +187,12 @@ def _realtime(argv: Sequence[str]) -> int:
     return 0
 
 
+def _local(argv: Sequence[str]) -> int:
+    from specivo_speech.cli.local import main
+
+    return main(list(argv))
+
+
 def _migrate(argv: Sequence[str]) -> int:
     from specivo_speech.cli.migrate import main
 
@@ -244,6 +252,7 @@ COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
     "daemon": _daemon,
     "housekeeper": _housekeeper,
     "realtime": _realtime,
+    "local": _local,
     "migrate": _migrate,
     "tenants": _tenants,
     "keys": _keys,

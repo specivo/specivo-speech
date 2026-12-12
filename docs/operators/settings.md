@@ -13,6 +13,8 @@ group, with their defaults. Each section names the processes that read it: the A
 (`specivo-speech api`), the daemons (`specivo-speech daemon`, inference and media workers), the
 housekeeper (`specivo-speech housekeeper`, added in 0.2.0), the realtime worker
 (`specivo-speech realtime`) and the commands (`migrate`, `tenants`, `keys`, `models`).
+[The local profile](local-profile.md#settings) (`specivo-speech local`) is all of these processes
+in one; it sets some settings itself and has other defaults for a few.
 
 ## Which process reads what
 
@@ -303,6 +305,7 @@ for what clients see and [Outbound requests](../security/egress.md) for the egre
 | `WEBHOOK_ALLOW_HTTP_LOOPBACK` | `false` | API, housekeeper | Accept plain `http` URLs whose host resolves only to loopback addresses (that also need `EGRESS_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |
 | `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` | `20` | API | Endpoints one tenant may register (1 to 1000) |
 | `WEBHOOK_SENDS_PER_MINUTE` | `10` | API | Added in 0.3.0. `POST .../test` and `POST .../redeliver` calls of one tenant together, per minute and API process (0 to 100000; `0`: no limit of its own besides the general request limits) |
+| `WEBHOOKS_ENABLED` | `true` | API | Added in 0.4.0. `false`: no endpoint can be created and no signing secret rotated (503 `webhooks_unavailable`). [The local profile](local-profile.md) sets it |
 | `WEBHOOK_DELIVERY_ENABLED` | `true` | housekeeper | Housekeeper: deliver webhooks. Since 0.2.0 only the housekeeper reads it; `false` turns delivery off for the deployment (deliveries wait) |
 | `WEBHOOK_FILE_EXPIRING_HOURS` | `24` | housekeeper | Added in 0.3.0. Send `file.expiring` this many hours before a file's `expires_at`, to endpoints subscribed to it (0 to 720; `0`: never) |
 | `WEBHOOK_TIMEOUT_SECS` | `10` | housekeeper | One attempt: resolve, connect, send and read the answer, at most this long (1 to 60) |

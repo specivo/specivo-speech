@@ -36,7 +36,7 @@ import threading
 import uuid
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from specivo_speech.core import logs, metrics, observability, pools
@@ -141,7 +141,7 @@ def _encoders(config: QueueConfig) -> frozenset[str] | None:
     return found
 
 
-def _register(
+def register(
     config: QueueConfig, settings: DaemonSettings, manager: Any, encoders: frozenset[str] | None = None
 ) -> uuid.UUID:
     """A new row in ``workers``: pools, devices, the models this worker can load and the
@@ -236,6 +236,20 @@ def _load_warm(manager: Any, warm: tuple[str, ...]) -> None:
         sys.exit(2)
 
 
+def prepare(settings: DaemonSettings, config: QueueConfig) -> tuple[Any, frozenset[str] | None]:
+    """What the workers of this process need before they register: the process hardened and
+    the sandbox checked, the models directory and the model pool with its warm models (None
+    for a media worker), the preset encoders of its ffmpeg."""
+    _harden(settings, config)
+    if not _media_only(config):
+        from specivo_speech.core import models_dir
+
+        models_dir.prepare(settings)  # ModelsDirError: the command prints the fix and exits 2
+    manager = None if _media_only(config) else _model_pool(settings)
+    _load_warm(manager, settings.warm_model_ids())
+    return manager, _encoders(config)
+
+
 def _run() -> None:
     from specivo_speech.store.engine import dispose_sync
 
@@ -244,25 +258,18 @@ def _run() -> None:
     settings.require_database_password()
     worker_id: uuid.UUID | None = None
     config = QueueConfig.from_settings(settings)
-    _harden(settings, config)
-    if not _media_only(config):
-        from specivo_speech.core import models_dir
-
-        models_dir.prepare(settings)  # ModelsDirError: the command prints the fix and exits 2
-    manager = None if _media_only(config) else _model_pool(settings)
-    _load_warm(manager, settings.warm_model_ids())
-    encoders = _encoders(config)
+    manager, encoders = prepare(settings, config)
     try:
         wait_for_schema(settings)
-        worker_id = _register(config, settings, manager, encoders)
+        worker_id = register(config, settings, manager, encoders)
         _check_stop()
     except StartAborted:
         log.info("Stopped while starting")
         if worker_id is not None:
-            _mark_stopped(worker_id)
+            mark_stopped(worker_id)
         dispose_sync()
         return
-    _serve(settings, config, worker_id, manager, encoders)
+    _serve(settings, Registered(worker_id, config, manager, encoders))
 
 
 def prime_metrics(worker_pools: Sequence[str], manager: Any) -> None:
@@ -290,7 +297,7 @@ def prime_metrics(worker_pools: Sequence[str], manager: Any) -> None:
             metrics.prime_audio("remote_call", remote_ids, location="remote")
 
 
-def _mark_stopped(worker_id: uuid.UUID) -> None:
+def mark_stopped(worker_id: uuid.UUID) -> None:
     try:
         report_state(worker_id, "stopped", [])
     except Exception as exc:
@@ -314,52 +321,69 @@ def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.
     return str(scratch.worker_dir(base, worker_id))
 
 
-def _serve(
-    settings: DaemonSettings,
-    config: QueueConfig,
-    worker_id: uuid.UUID,
-    manager: Any,
-    encoders: frozenset[str] | None = None,
-) -> None:
+@dataclass(frozen=True)
+class Registered:
+    """A worker with its row in ``workers``: what its loops need (see ``prepare``)."""
+
+    worker_id: uuid.UUID
+    config: QueueConfig
+    manager: Any
+    encoders: frozenset[str] | None
+
+
+def serve(settings: DaemonSettings, me: Registered, stop: threading.Event, hurry: threading.Event) -> bool:
+    """The loops of a registered worker until ``stop`` is set (``hurry``: without waiting for
+    the job in progress). Whether a job's thread was left running: the process must then end
+    with ``os._exit``."""
     from specivo_speech.blob.factory import open_store
-    from specivo_speech.media import runner
     from specivo_speech.media.policy import MediaPolicy
     from specivo_speech.queue.recovery import LeaseRecovery
     from specivo_speech.queue.wakeup import make_waiter
-    from specivo_speech.store.engine import dispose_sync, sync_engine
+    from specivo_speech.store.engine import sync_engine
     from specivo_speech.workers.daemon import Worker
 
-    blobs = open_store(settings, scratch_dir=_scratch_dir(settings, config, worker_id))
-    observability.HEARTBEATS.max_age_secs = config.lease_secs
-    observed = observability.start("daemon", settings, observability.HEARTBEATS.ready)
-    metrics.track_memory(",".join(config.pools))
-    prime_metrics(config.pools, manager)
-    report_state(worker_id, "idle", manager.loaded_ids() if manager is not None else [])
+    blobs = open_store(settings, scratch_dir=_scratch_dir(settings, me.config, me.worker_id))
+    report_state(me.worker_id, "idle", me.manager.loaded_ids() if me.manager is not None else [])
     worker = Worker(
-        worker_id=worker_id,
-        manager=manager,
+        worker_id=me.worker_id,
+        manager=me.manager,
         blobs=blobs,
-        config=config,
-        waiter=make_waiter(config, sync_engine()),
+        config=me.config,
+        waiter=make_waiter(me.config, sync_engine()),
         idle_unload_secs=settings.model_idle_unload_secs,
         idle_exit_secs=settings.idle_exit_after_secs,
-        hurry=hurry_flag,
-        media_policy=replace(MediaPolicy.from_settings(settings), encoders=encoders),
+        hurry=hurry,
+        media_policy=replace(MediaPolicy.from_settings(settings), encoders=me.encoders),
     )
-    recovery = LeaseRecovery(config).start()
+    recovery = LeaseRecovery(me.config).start()
     try:
-        worker.run(shutdown_flag)
+        worker.run(stop)
     finally:
         recovery.stop()
         worker.waiter.close()
         worker.finish_pending()
+    return worker.abandoned
+
+
+def _serve(settings: DaemonSettings, me: Registered) -> None:
+    """``serve`` as the whole process: its metrics, and its end."""
+    from specivo_speech.media import runner
+    from specivo_speech.store.engine import dispose_sync
+
+    observability.HEARTBEATS.max_age_secs = me.config.lease_secs
+    observed = observability.start("daemon", settings, observability.HEARTBEATS.ready)
+    metrics.track_memory(",".join(me.config.pools))
+    prime_metrics(me.config.pools, me.manager)
+    try:
+        abandoned = serve(settings, me, shutdown_flag, hurry_flag)
+    finally:
         if runner.kill_all():  # a tool of a job left running at shutdown
             log.warning("Killed media tools still running at shutdown")
-        _mark_stopped(worker_id)
+        mark_stopped(me.worker_id)
         observed.stop()
         dispose_sync()
     log.info("Daemon stopped")
-    if worker.abandoned:
+    if abandoned:
         logging.shutdown()
         os._exit(0)
 

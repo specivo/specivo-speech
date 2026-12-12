@@ -36,7 +36,7 @@ from typing import Any
 from sqlalchemy import URL, Connection, Engine, create_engine, event, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
 from specivo_speech.core import settings as core_settings
 from specivo_speech.core.settings import DatabaseSettings, load_database_settings
@@ -127,6 +127,7 @@ def make_async_engine(settings: DatabaseSettings | None = None, **options: Any) 
     url = settings.database_url
     if sqlite.is_sqlite(url):
         url = url.set(drivername=sqlite.ASYNC_DRIVER)
+        options.setdefault("poolclass", AsyncAdaptedQueuePool)  # the driver's default keeps no connection
     engine = create_async_engine(url, **_engine_options(url, options))
     _finish(engine.sync_engine, settings)
     return engine

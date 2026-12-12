@@ -84,7 +84,7 @@ def test_the_connection_settings(eng: Engine) -> None:
 
 
 async def test_the_async_engine_has_the_same_settings(settings: DatabaseSettings) -> None:
-    engine = store_engine.make_async_engine(settings, poolclass=NullPool)
+    engine = store_engine.make_async_engine(settings, pool_size=2, max_overflow=1, pool_timeout=1)  # as the API's
     with guard.unguarded():
         async with engine.begin() as conn:
             assert (await conn.exec_driver_sql("PRAGMA foreign_keys")).scalar_one() == 1

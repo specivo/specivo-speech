@@ -294,7 +294,11 @@ class TestAdminStatus:
         async def slow(*_args: object) -> None:
             await asyncio.sleep(1)
 
+        async def at_once() -> None:
+            """The database's probe has the same limit, and opening a connection can take longer."""
+
         monkeypatch.setattr(status, "_PROBE_TIMEOUT_SECS", 0.01)
+        monkeypatch.setattr(status, "ping", at_once)
         monkeypatch.setattr(status, "blob_io", slow)
         resp = await client.get(STATUS_URL, headers=operator_headers())
         assert (resp.status_code, resp.json()["blob_store"]["status"]) == (200, "unavailable")

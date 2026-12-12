@@ -88,6 +88,9 @@ class WebhookSettings(SecretKeySettings):
     # Housekeeper: `file.expiring` this many hours before a file's `expires_at`, to tenants
     # with an endpoint subscribed to it; 0: never sent. Added in 0.3.0.
     webhook_file_expiring_hours: float = Field(default=24.0, ge=0, le=24 * 30, alias="WEBHOOK_FILE_EXPIRING_HOURS")
+    # API: take webhook endpoints. False answers 503 `webhooks_unavailable`; the local profile
+    # sets it (it delivers none). Added in 0.4.0.
+    webhooks_enabled: EnvFlag = Field(default=True, alias="WEBHOOKS_ENABLED")
     # Housekeeper: deliver webhooks (the only process that does since 0.2.0).
     webhook_delivery_enabled: EnvFlag = Field(default=True, alias="WEBHOOK_DELIVERY_ENABLED")
     # One attempt: connect, send and the answer's status, all within this time.

@@ -3,7 +3,8 @@
 Specivo Speech runs as containers built from the repository, or natively from a checkout. No
 images are published: you build them yourself from a release tag. This page lists what a
 deployment needs and how to get the software onto it. How to lay the processes out is on
-[Deployment profiles](deployment-profiles.md).
+[Deployment profiles](deployment-profiles.md). For one person on one computer, one process without
+a database server is enough: [The local profile](local-profile.md).
 
 ## Requirements
 
@@ -81,7 +82,7 @@ uv run specivo-speech --help
 | Extra | Adds |
 |---|---|
 | `server` | The API, the database driver, migrations and the key commands |
-| `local` | The SQLite driver of the API, needed besides `server` by the single-user local profile |
+| `local` | The SQLite driver of the API, needed besides `server` by [the local profile](local-profile.md) |
 | `s3` | The S3 client, needed with `BLOB_STORE=s3` |
 | `daemon-cpu` | The engines on CPU torch |
 | `daemon` | The engines on CUDA torch (instead of `daemon-cpu`) |
@@ -115,6 +116,7 @@ Every process is one command, `specivo-speech` (or `python -m specivo_speech`):
 | `daemon` | A batch worker: the pools in `WORKER_POOLS` |
 | `housekeeper` | Webhook delivery, the retention and blob sweeps, tenant purges (added in 0.2.0) |
 | `realtime [proxy flags]` | The realtime worker (host and port from `REALTIME_HOST`, `REALTIME_PORT`) |
+| `local [--data-dir DIR] [--port P] [--rotate-key]` | The whole service in one process for one computer ([The local profile](local-profile.md)); added in 0.4.0 |
 | `migrate [--status \| --to REV]` | Migrate the database schema |
 | `tenants create \| list \| set \| suspend \| activate \| purge` | Manage tenants ([Tenants and keys](tenants-and-keys.md)); `purge` added in 0.2.0 |
 | `keys create \| list \| revoke` | Manage keys |

@@ -36,7 +36,7 @@ the address checks and the checked requests every outbound call goes through,
 `vendor_credentials` the endpoint rules and sealing of remote engines' credentials), `urlfetch/` (fetch by URL: `download` the checked
 GET with redirects re-checked, size and time limits; `sealing` the stored URL), `housekeeper/` (the
 housekeeper process: `retention` sweep, tenant `purge`, the blob sweep, webhook delivery and the
-`url_fetch` loop), `workers/` (batch daemon; `workers/inference.py`
+`url_fetch` loop), `local/` (the single-user local profile: all of it in one process), `workers/` (batch daemon; `workers/inference.py`
 runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
 
@@ -92,6 +92,16 @@ Rules:
   the frozen `store/alembic/sqlite_0011.sql` (never edit it); later revisions run on both, so
   alter tables with `op.batch_alter_table`. Never index a
   column that changes on every heartbeat (lease, heartbeat, `updated_at`, progress).
+- **Local profile:** `specivo-speech local` (`local/`) composes the API app, recognize, two
+  workers and the housekeeper as threads of one process on SQLite; it adds no behaviour of its
+  own. `core/settings_local.py` turns the data directory into settings before any is read: what
+  has no use in it is switched off there, not by asking "is this local?" elsewhere. So the
+  processes' parts must stay usable inside another process: no signal handlers, `os._exit` or
+  engine disposal in `daemon_main.serve` and `housekeeper.serve`, no state per process they do
+  not share safely. Recognize uses the batch worker's `ModelPool` as a guest (`pool.using`):
+  a guest never unloads a model of the running job, and an adapter with an in-memory entry point
+  holds its `engines.turns.FairLock` around each single model call. The key files are never
+  printed or logged; the lock on the data directory is what allows `recovery.take_over`.
 - **Queue:** jobs are rows of `jobs`, claimed with `FOR UPDATE SKIP LOCKED` by the
   workers of the job's `pool`. Every worker write is conditional on `claimed_by`. Back
   to `queued` only by: a transient failure (`attempts + 1`, `run_after` = backoff with

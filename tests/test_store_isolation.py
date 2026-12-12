@@ -692,6 +692,7 @@ WRITERS = {
     "outbox.add",
     "outbox.write",
     "keys.create",
+    "keys.adopt",
     "keys.touch_last_used",
     "idempotency.claim",
     "webhook_endpoints.create",

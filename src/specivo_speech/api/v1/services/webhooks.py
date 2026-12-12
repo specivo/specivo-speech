@@ -55,6 +55,13 @@ _UNAVAILABLE_RETRY_SECS = 300
 
 
 def _box(settings: Settings) -> SecretBox:
+    if not settings.webhooks_enabled:
+        raise retry_later(
+            503,
+            ErrorCode.WEBHOOKS_UNAVAILABLE,
+            "Webhooks are off in this deployment.",
+            _UNAVAILABLE_RETRY_SECS,
+        )
     current, previous = settings.secret_keys()
     box = secret_box(current, previous)
     if box is None:

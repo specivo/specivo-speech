@@ -65,30 +65,51 @@ def create(
     """Store a new key; ``expires_in_secs``: it stops working that long from now, on the
     database's clock (the one authentication compares with). Returns the row and the
     plain key (shown once, never stored)."""
+    expires_at = None if expires_in_secs is None else utc_after(expires_in_secs)
     for _ in range(_PREFIX_ATTEMPTS):
         key = keygen.generate_key()
-        stmt = (
-            insert(api_keys)
-            .values(
-                **identity(new_id()),
-                tenant_id=tenant.tenant_id,
-                name=name,
-                prefix=keygen.key_prefix(key),
-                key_hash=keygen.hash_key(key),
-                scopes=sorted(set(scopes)),
-                expires_at=None if expires_in_secs is None else utc_after(expires_in_secs),
-            )
-            .returning(*_KEY_COLUMNS)
-        )
         try:
             with conn.begin_nested():
-                row = one(conn, stmt, KeyRow)
+                row = _insert(conn, tenant, key, name=name, scopes=sorted(set(scopes)), expires_at=expires_at)
         except IntegrityError as exc:
             if not unique_violation(exc, "uq_api_keys_prefix", "api_keys.prefix"):
                 raise
             continue
         return row, key
     raise PrefixCollision(f"no free key prefix after {_PREFIX_ATTEMPTS} attempts")
+
+
+def _insert(conn: Connection, tenant: TenantContext, key: str, **values: Any) -> KeyRow:
+    stmt = (
+        insert(api_keys)
+        .values(
+            **identity(new_id()),
+            tenant_id=tenant.tenant_id,
+            prefix=keygen.key_prefix(key),
+            key_hash=keygen.hash_key(key),
+            **values,
+        )
+        .returning(*_KEY_COLUMNS)
+    )
+    return one(conn, stmt, KeyRow)
+
+
+@tenant_scoped
+def adopt(conn: Connection, tenant: TenantContext, key: str, **values: Any) -> KeyRow | None:
+    """Make ``key``, which the caller holds already, the tenant's only usable key: stored
+    with ``values`` (the columns of a new row) when it is unknown, and every other one
+    revoked. None, and nothing changed, when it was revoked before. For the local profile's
+    key file."""
+    own = api_keys.c.tenant_id == tenant.tenant_id
+    known = select(*_KEY_COLUMNS).where(own, api_keys.c.key_hash == keygen.hash_key(key))
+    row = one_or_none(conn, known, KeyRow)
+    if row is None:
+        row = _insert(conn, tenant, key, **values)
+    elif row.revoked_at is not None:
+        return None
+    others = update(api_keys).where(own, api_keys.c.id != row.id, api_keys.c.revoked_at.is_(None))
+    conn.execute(others.values(revoked_at=utcnow()))
+    return row
 
 
 @tenant_scoped

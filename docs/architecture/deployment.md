@@ -282,9 +282,43 @@ Since 0.3.0 every example migrates as a separate step with the schema owner's ro
 services with `MIGRATE_ON_START=false`, each as its own database role
 ([Database roles](../security/database-roles.md)).
 
+## One process on one computer
+
+Added in 0.4.0. `specivo-speech local` runs the same parts in one process, for one person
+([The local profile](../operators/local-profile.md)):
+
+```mermaid
+flowchart LR
+  C["your programs"] -->|"127.0.0.1, API key"| A
+  subgraph P["specivo-speech local"]
+    A["API and /v1/recognize"]
+    I["inference worker"]
+    M["media worker"]
+    H["housekeeper"]
+    MP["one model pool"]
+    A --- MP
+    I --- MP
+  end
+  A --> D[("speech.db<br/>blobs/")]
+  I --> D
+  M --> D
+  H --> D
+```
+
+- **SQLite** takes PostgreSQL's place. Every transaction takes the write lock when it begins, so
+  the queue's claims need no row locks. The schema is the same, and the migrations after `0011`
+  run on both databases.
+- **Wake-ups** stay inside the process: the commit that queues a job wakes the worker.
+- **One model pool** serves batch jobs and recognize calls. A call holds its model loaded while it
+  runs and never unloads a model of the running job; on a model both use, the two take turns
+  batch by batch.
+- **Recovery at start.** The lock on the data directory proves that no other worker runs, so
+  the jobs a crashed process left running go back to the queue at once, without waiting for their
+  leases.
+
 ## What is not built yet
 
-Not part of the current release: a single-user local profile without PostgreSQL, separate GPU
+Not part of the current release: separate GPU
 and CPU pools on one deployment, a scaler that starts a GPU machine when work waits, a reference
 multi-node setup, and published images. The GPU compose files and the systemd units were
 checked with `docker compose config` and by reading, not run on a GPU or systemd host.

@@ -6,6 +6,9 @@ compose examples, reached directly or through PgBouncer. The service needs nothi
 session: no session `SET`, no session advisory lock, no temporary table, no prepared statement.
 So the same code runs on a direct connection and behind a pooler in session or transaction mode.
 
+Only [the local profile](local-profile.md) uses SQLite instead, in one process and with a file it
+manages itself. The server processes refuse a `sqlite:` URL.
+
 ## Topologies
 
 | Topology | Compose files | `DATABASE_URL` of the services |

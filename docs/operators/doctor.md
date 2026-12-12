@@ -8,7 +8,8 @@ docker compose run --rm --no-deps api specivo-speech doctor --process api
 docker compose run --rm --no-deps media specivo-speech doctor --process media --strict
 ```
 
-`--process` is `api` (the default), `daemon`, `media`, `realtime` or `housekeeper`. `--json` prints
+`--process` is `api` (the default), `daemon`, `media`, `realtime`, `housekeeper` or `local`
+([below](#the-local-profile)). `--json` prints
 one object per check; `--no-database` skips the database checks. Nothing printed holds a secret,
 a connection string or a host name.
 
@@ -52,6 +53,22 @@ Each is `pass`, `warn`, `fail` or `skip` (not applicable here, e.g. not Linux).
 | `db_role_timeouts` | all | | `idle_in_transaction_session_timeout` is 0 for the role |
 
 The connection checks are explained on [The database](database.md#what-doctor-checks).
+
+### The local profile
+
+Added in 0.4.0. `specivo-speech doctor --process local [--data-dir DIR]` checks
+[the local profile](local-profile.md) with checks of its own, besides `user`, `sandbox_mode`,
+`landlock`, `seccomp_filter`, `ffmpeg_version` and `schema` from the table. It changes nothing and
+can run while the service does.
+
+| Check | Fails when |
+|---|---|
+| `data_dir`, `api_key_file`, `secret_key_file`, `database_file` | missing, owned by another user, open to others, or a symbolic link |
+| `sqlite_version` | (shows the version of the SQLite library) |
+| `sqlite_journal` | the database does not use the write-ahead log (the directory is on a network file system) |
+| `sqlite_foreign_keys` | foreign keys are not enforced, or a reference is broken |
+| `sqlite_integrity` | `PRAGMA quick_check` finds damage |
+
 
 ## Exit codes
 

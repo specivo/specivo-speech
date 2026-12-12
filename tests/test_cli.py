@@ -36,6 +36,7 @@ def test_every_documented_command_exists() -> None:
         "daemon",
         "housekeeper",
         "realtime",
+        "local",
         "migrate",
         "tenants",
         "keys",
