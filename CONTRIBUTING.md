@@ -90,9 +90,12 @@ make test-db-down
 ```
 
 `make compose-smoke-local` (and `compose-smoke-cpu-server`) starts a compose profile from scratch
-with its own project and free ports, runs a transcript of a synthetic recording (the models
-whisper-base and silero-vad-v6 are downloaded), restarts it and removes everything again; see
-[scripts/compose_smoke.py](scripts/compose_smoke.py). It builds images and needs Docker.
+with its own project and network names and no published host port, runs a transcript of a
+synthetic recording (the models whisper-base and silero-vad-v6 are downloaded), stops and starts
+it again, and then removes the stack, its volumes, its networks and the images it built. The base
+images (python, postgres, alpine) stay in the local image store. See
+[scripts/compose_smoke.py](scripts/compose_smoke.py). It builds images and needs Docker with
+Compose v2.
 
 Before you open a pull request:
 

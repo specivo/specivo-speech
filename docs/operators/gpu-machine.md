@@ -56,6 +56,11 @@ IDLE_EXIT_AFTER_SECS=900             # see below; 0 never exits
 The pool has no webhook key and no way out, so `REMOTE_ENGINES_ENABLED` is pinned to `false` in its
 compose file: remote engines run on the always-on server, not here.
 
+Current behaviour, to plan for: while a pool machine with remote engines off is live, the API
+stops offering remote models. Routing offers only the models that every live inference worker has
+registered as loadable, and this machine registers none of the remote ones, so requests for them
+are refused until the pool machine stops. The next branch changes this routing.
+
 Then install models and start:
 
 ```sh
@@ -85,9 +90,10 @@ API is gone with it, so clients must be able to start it.
 `IDLE_EXIT_AFTER_SECS` (default `0`, never) makes the inference or media daemon exit with `IDLE_EXIT_CODE` (default `0`; `99` in the GPU profiles, and it must be 0 or 3 to 124: 1 and 2 are taken, 125 and up too). Only that exit carries the code: a stop, a redeploy or a failure never does. The exit happens
 after that many seconds without a job. The count starts when the daemon starts and again at the
 end of each job. The daemon stops as on SIGTERM (its row in `workers` is marked stopped). The
-`gpu-vm` compose files give the daemon no restart policy (`restart: "no"`), so the exit leaves
-the container stopped. A service with `restart: unless-stopped`, as in `cpu-server`, would be
-started again at once: do not set `IDLE_EXIT_AFTER_SECS` there.
+`gpu-vm` and pool compose files give the GPU daemon no restart policy (`restart: "no"`), so the
+exit leaves the container stopped. Only the GPU daemon takes the idle exit: the media worker of
+every profile and the `cpu-server` daemon pin `IDLE_EXIT_AFTER_SECS` to `0` in their compose files,
+and `cpu-server` restarts its services with `restart: unless-stopped`.
 
 The service never powers a host off and has no endpoint for it. What an idle exit means for the
 machine is decided by a unit on the host. `deploy/gpu-vm/systemd/` holds an example:
@@ -99,8 +105,8 @@ machine is decided by a unit on the host. `deploy/gpu-vm/systemd/` holds an exam
 | `speech-gpu-idle.service` | Runs after an idle exit only, and powers the machine off as its example. Check your provider's billing first: some bill a powered-off machine until it is deleted. If yours does, the action deletes the machine through the provider's API or CLI, with the models kept on a separate volume or in a snapshot. Replace its `ExecStart` for your provider (stop or delete the instance through its CLI, scale a group to zero, or only log) |
 
 The units are for `compose.pool.yml`; with the standalone file the whole stack would stop with the
-daemon. A crash restarts the unit up to three times in 15 minutes (`Restart=on-failure`), then it
-fails: add an `OnFailure=` unit that alerts or stops the machine if an idle billed machine is a
+daemon. A crash restarts the unit up to three times in an hour (`Restart=on-failure`,
+`StartLimitIntervalSec=3600`), then it fails: add an `OnFailure=` unit that alerts or stops the machine if an idle billed machine is a
 risk for you. Install them as the comments in `speech-gpu.service` say, then `systemctl enable speech-gpu.service`.
 Check what happens with `IDLE_EXIT_AFTER_SECS=60` and the `poweroff` line commented out (the
 action only logs), before you rely on it: the marker file `/run/speech-gpu-idle` must appear after

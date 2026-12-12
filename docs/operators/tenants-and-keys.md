@@ -52,6 +52,12 @@ specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
 
 ## Keys
 
+Which account runs the commands: `--create-tenant` inserts the tenant, which only the schema
+owner's role may do, and every change made with `tenants` or `keys` writes an audit row with the
+actor `cli`, which PostgreSQL accepts only from the schema owner's role. Run them through the
+owner's service of the profile (`migrate`, or `speech-migrate` in `cpu-server`): see
+[Deployment profiles](deployment-profiles.md#every-profile).
+
 ```sh
 specivo-speech keys create --tenant acme --name uploader --scopes batch
 specivo-speech keys create --tenant acme --name dashboard --scopes read --expires-in-days 90
