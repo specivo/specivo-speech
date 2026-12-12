@@ -30,7 +30,7 @@ from specivo_speech.api.v1.services.conversions import check_against_media, chec
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
 from specivo_speech.blob.base import BlobStore
-from specivo_speech.core import conversions, edits, pools
+from specivo_speech.core import conversions, edits, output_sizes, pools
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.retention import new_job_expiry
 from specivo_speech.core.tenant import TenantContext
@@ -136,7 +136,8 @@ class _Submit:
         webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
         audio_ms = admission.estimated_audio_ms(file, self.idem.settings)
         admission.admit(conn, tenant, self.idem.settings, pools=(pools.MEDIA,), audio_ms=audio_ms)
-        admission.check_storage(conn, tenant, self.idem.settings, 1)  # its output adds to the stored files
+        reserved = output_sizes.edit_bytes(self.options, admission.output_source(file, audio_ms))
+        admission.check_output(conn, tenant, self.idem.settings, reserved)
         expiry = new_job_expiry(retention.periods(conn, tenant, self.idem.settings))
         job = jobs.create(
             conn,
@@ -155,6 +156,7 @@ class _Submit:
                 webhook_endpoint_id=self.body.webhook_endpoint_id,
                 metadata=self.body.metadata,
                 audio_ms=audio_ms,
+                reserved_bytes=reserved,
             ),
         )
         job_events.add(conn, tenant, job.id, "created", {"input_file_id": str(file.id)})

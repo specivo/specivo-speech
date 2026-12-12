@@ -171,6 +171,8 @@ class JobRow:
     trace_parent: str | None = None
     # The webhook endpoint its events go to; None: the tenant's default, else every subscribed one.
     webhook_endpoint_id: uuid.UUID | None = None
+    # The expected size of its outputs, counted as stored while it is open (a conversion or an edit).
+    reserved_bytes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

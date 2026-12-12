@@ -6,26 +6,42 @@ so one tenant's submissions are counted one after the other and its own limits a
 passed by requests at the same moment. Each limit is the tenant's own quota or the
 deployment's default (``core.quotas``); 0 is no limit.
 
-- ``max_queued_jobs``, ``max_queued_audio_hours`` (the tenant's queued jobs) and
-  ``POOL_MAX_QUEUED_HOURS`` (every tenant's queued audio in a pool the job enters; soft:
-  tenants submitting at the same moment may pass it together): 429 ``queue_full``.
+- ``max_queued_jobs`` and ``max_queued_audio_hours`` (the tenant's queued jobs): 429
+  ``queue_full``.
+- ``POOL_MAX_QUEUED_HOURS`` (every tenant's queued audio in a pool the job enters): 429
+  ``queue_full``, but only for a tenant that has its **fair share** of it queued already,
+  the ceiling divided by the tenants with jobs waiting there (the asking one included).
+  So one tenant alone may use the whole ceiling, and never keeps another out: a tenant
+  below its share, or with nothing queued, is let in above the ceiling. What waits can
+  therefore pass the ceiling, at most by the newcomers' shares and one long job each;
+  those over their share then wait until it has drained. Soft: tenants submitting at the same moment
+  do not see each other's jobs.
 - ``audio_hours_per_day`` and ``audio_hours_per_month`` (batch audio: usage records since
   the UTC day or month began, plus every queued or running job): 429 ``quota_exceeded``.
 - A job whose audio alone is more than one of these audio limits: 413 ``too_large`` with
   ``details.quota`` (not retryable: waiting never helps).
-- ``recognize_seconds_per_day`` (``POST /v1/recognize``, usage since the UTC day began;
-  soft: calls in progress are counted once answered): 429 ``quota_exceeded``.
+- ``recognize_seconds_per_day`` (``POST /v1/recognize``, usage since the UTC day began plus
+  the calls in flight, in every realtime process: ``realtime.quota``): 429
+  ``quota_exceeded``.
 - ``storage_gb`` (the tenant's uploads and conversion and edit outputs, not the internal
-  recognition copies, plus the upload): 413 ``too_large`` with ``details.quota``; a
-  conversion or edit is refused while the tenant is at its quota.
+  recognition copies, plus what its open conversions and edits are expected to write, plus
+  the upload or the new job's outputs): 413 ``too_large`` with ``details.quota``. The
+  expected size is ``core.output_sizes``, stored as ``jobs.reserved_bytes``. A wrong estimate
+  fails no job: outputs larger than reserved are kept and count with their real size.
+
+A tenant suspended (or being purged) since the key was checked is refused like its key: 401.
 
 A job's audio is known at submit only when its input was probed; otherwise it counts as
 the input's size at ``ADMISSION_AUDIO_KBPS`` (at most ``MEDIA_MAX_DURATION_SECS``), an
 estimate that the media worker's probe replaces with the real duration. 429s carry
-``Retry-After``: ``QUEUE_FULL_RETRY_AFTER_SECS`` for ``queue_full``, the seconds until the
-next UTC day or month for ``quota_exceeded``. ``details`` names the quota, its limit and
-what the tenant used (``quota``, ``limit``, ``used``, ``unit``; no ``used`` for the pool
-ceiling, which counts other tenants' jobs). A retried job is admitted again.
+``Retry-After``. For ``quota_exceeded`` it is the seconds until the next UTC day or month.
+For ``queue_full`` it is the time the tenant's own jobs need to drain enough of its queue at
+the pace of the last hour (``consumption.recent_pace``), between ``MIN_RETRY_AFTER_SECS`` and
+``MAX_RETRY_AFTER_SECS``; ``QUEUE_FULL_RETRY_AFTER_SECS`` when it finished fewer than two jobs
+in that hour. Other tenants matter to it only through the size of the fair share.
+``details`` names the quota, its limit and what the tenant used (``quota``, ``limit``,
+``used``, ``unit``; no ``used`` for the pool ceiling, which counts other tenants' jobs). A
+retried job is admitted again.
 """
 
 from __future__ import annotations
@@ -38,7 +54,8 @@ from typing import Any
 from sqlalchemy import Connection
 
 from specivo_speech.api.v1.errors import ApiError, ErrorCode
-from specivo_speech.core import quotas
+from specivo_speech.api.v1.security import unauthorized
+from specivo_speech.core import output_sizes, quotas
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos import clock, consumption, tenants
@@ -47,6 +64,8 @@ from specivo_speech.store.rows import FileRow, TenantRow
 
 HOUR_MS = 3_600_000
 GB = 1_000_000_000
+MIN_RETRY_AFTER_SECS = 5
+MAX_RETRY_AFTER_SECS = 3600
 
 _AUDIO_LIMITS = (quotas.MAX_QUEUED_AUDIO_HOURS, quotas.AUDIO_HOURS_PER_DAY, quotas.AUDIO_HOURS_PER_MONTH)
 _PERIODS: tuple[tuple[str, Period], ...] = (
@@ -63,6 +82,9 @@ class Exceeded:
     limit: float
     used: float | None  # None: not the tenant's own use (a pool every tenant shares)
     unit: str
+    # How much of the tenant's queue must drain before the job fits (jobs, or milliseconds
+    # of audio); None: not a queue limit.
+    excess: int | None = None
 
     def details(self) -> dict[str, Any]:
         found = {"quota": self.quota, "limit": self.limit, "used": self.used, "unit": self.unit}
@@ -76,11 +98,27 @@ def _over(used_ms: int, audio_ms: int, limit_hours: float) -> bool:
     return used_ms + audio_ms > limit_ms or used_ms >= limit_ms
 
 
+def _excess_ms(used_ms: int, audio_ms: int, limit_hours: float) -> int:
+    return max(1, math.ceil(used_ms + audio_ms - limit_hours * HOUR_MS))
+
+
 def _hours(ms: int) -> float:
     return round(ms / HOUR_MS, 3)
 
 
-def queue_full(exceeded: Exceeded, settings: Settings) -> ApiError:
+def _drain_secs(exceeded: Exceeded, pace: consumption.Pace | None) -> int | None:
+    """The seconds until ``exceeded.excess`` has drained at ``pace``; None: cannot tell."""
+    if pace is None or exceeded.excess is None:
+        return None
+    done = pace.jobs if exceeded.unit == "jobs" else pace.audio_ms
+    if done <= 0:
+        return None
+    secs = math.ceil(max(1, exceeded.excess) * pace.secs / done)
+    return min(MAX_RETRY_AFTER_SECS, max(MIN_RETRY_AFTER_SECS, secs))
+
+
+def queue_full(conn: Connection, tenant: TenantContext, exceeded: Exceeded, settings: Settings) -> ApiError:
+    wait = _drain_secs(exceeded, consumption.recent_pace(conn, tenant)) or settings.queue_full_retry_after_secs
     message = f"The queue is full ({exceeded.quota}); retry later."
     return ApiError(
         429,
@@ -88,7 +126,7 @@ def queue_full(exceeded: Exceeded, settings: Settings) -> ApiError:
         message,
         retryable=True,
         details=exceeded.details(),
-        headers={"Retry-After": str(settings.queue_full_retry_after_secs)},
+        headers={"Retry-After": str(wait)},
     )
 
 
@@ -138,10 +176,12 @@ def _queue_limits(
     found = consumption.open_jobs(conn, tenant)
     max_jobs = quotas.limit(held, quotas.MAX_QUEUED_JOBS, settings)
     if max_jobs and found.queued_jobs + 1 > max_jobs:
-        return Exceeded(quotas.MAX_QUEUED_JOBS, max_jobs, found.queued_jobs, "jobs")
+        excess = math.ceil(found.queued_jobs + 1 - max_jobs)
+        return Exceeded(quotas.MAX_QUEUED_JOBS, max_jobs, found.queued_jobs, "jobs", excess)
     max_hours = quotas.limit(held, quotas.MAX_QUEUED_AUDIO_HOURS, settings)
     if max_hours and _over(found.queued_audio_ms, audio_ms, max_hours):
-        return Exceeded(quotas.MAX_QUEUED_AUDIO_HOURS, max_hours, _hours(found.queued_audio_ms), "hours")
+        used, excess = _hours(found.queued_audio_ms), _excess_ms(found.queued_audio_ms, audio_ms, max_hours)
+        return Exceeded(quotas.MAX_QUEUED_AUDIO_HOURS, max_hours, used, "hours", excess)
     return None
 
 
@@ -155,14 +195,21 @@ def _alone(held: Any, settings: Settings, audio_ms: int) -> Exceeded | None:
     return None
 
 
-def _pool_ceiling(conn: Connection, settings: Settings, pools: Sequence[str], audio_ms: int) -> Exceeded | None:
+def _pool_ceiling(
+    conn: Connection, tenant: TenantContext, settings: Settings, pools: Sequence[str], audio_ms: int
+) -> Exceeded | None:
+    """The ceiling of every tenant's queued audio, for a tenant at its fair share of it."""
     ceiling = settings.pool_max_queued_hours
     if not ceiling:
         return None
     for pool in pools:
-        queued = consumption.pool_queued_audio_ms(conn, pool)
-        if _over(queued, audio_ms, ceiling):
-            return Exceeded("pool_max_queued_hours", ceiling, None, "hours")  # others' queue stays private
+        queue = consumption.pool_queue(conn, pool, tenant.tenant_id)
+        if not _over(queue.audio_ms, audio_ms, ceiling):
+            continue
+        share = ceiling / (queue.other_tenants + 1)
+        if queue.own_jobs and _over(queue.own_audio_ms, audio_ms, share):
+            excess = _excess_ms(queue.own_audio_ms, audio_ms, share)
+            return Exceeded("pool_max_queued_hours", ceiling, None, "hours", excess)  # others' queue stays private
     return None
 
 
@@ -177,7 +224,7 @@ def _period_quotas(
             continue
         if open_ms is None:
             open_ms = consumption.open_jobs(conn, tenant).open_audio_ms
-        used = consumption.used_audio_ms(conn, tenant, period, recognize=False) + open_ms
+        used = consumption.used_audio_ms(conn, tenant, period) + open_ms
         if _over(used, audio_ms, hours):
             return Exceeded(name, hours, _hours(used), "hours"), period
     return None
@@ -191,17 +238,20 @@ def lock_tenant(conn: Connection, tenant: TenantContext) -> TenantRow | None:
 
 def admit(
     conn: Connection, tenant: TenantContext, settings: Settings, *, pools: Sequence[str], audio_ms: int | None
-) -> TenantRow | None:
+) -> TenantRow:
     """Admit a new job of ``audio_ms`` (None: unknown, counts 0) that enters ``pools``,
     or raise its 429. Locks the tenant's row; returns it (its quotas, default language)."""
     own = tenants.get_own(conn, tenant, lock=True)
+    if own is None or own.status != "active":
+        raise unauthorized()
     audio = audio_ms or 0
-    alone = _alone(own.quotas if own else None, settings, audio)
+    alone = _alone(own.quotas, settings, audio)
     if alone is not None:
         raise never_fits(alone)
-    exceeded = _queue_limits(conn, tenant, own, settings, audio) or _pool_ceiling(conn, settings, pools, audio)
+    exceeded = _queue_limits(conn, tenant, own, settings, audio)
+    exceeded = exceeded or _pool_ceiling(conn, tenant, settings, pools, audio)
     if exceeded is not None:
-        raise queue_full(exceeded, settings)
+        raise queue_full(conn, tenant, exceeded, settings)
     over = _period_quotas(conn, tenant, own, settings, audio)
     if over is not None:
         raise quota_exceeded(conn, *over)
@@ -210,8 +260,16 @@ def admit(
 
 # -- storage -----------------------------------------------------------------------------
 
+_UPLOAD_REFUSED = "The upload would pass this tenant's storage quota; delete files first."
+_OUTPUT_REFUSED = (
+    "The job's output is expected to pass this tenant's storage quota (open conversions and edits count "
+    "with their expected size); delete files or wait for those jobs."
+)
 
-def check_storage(conn: Connection, tenant: TenantContext, settings: Settings, adding: int) -> None:
+
+def check_storage(
+    conn: Connection, tenant: TenantContext, settings: Settings, adding: int, message: str = _UPLOAD_REFUSED
+) -> None:
     """Refuse an upload of ``adding`` bytes that would take the tenant past ``storage_gb``
     (413 ``too_large`` with ``details.quota``). Locks the tenant's row."""
     own = tenants.get_own(conn, tenant, lock=True)
@@ -221,20 +279,27 @@ def check_storage(conn: Connection, tenant: TenantContext, settings: Settings, a
     used = consumption.storage_bytes(conn, tenant)
     if used + adding > limit_gb * GB:
         exceeded = Exceeded(quotas.STORAGE_GB, limit_gb, round(used / GB, 3), "gb")
-        message = "The upload would pass this tenant's storage quota; delete files first."
         raise ApiError(413, ErrorCode.TOO_LARGE, message, details=exceeded.details())
+
+
+def check_output(conn: Connection, tenant: TenantContext, settings: Settings, reserving: int) -> None:
+    """``check_storage`` for a job whose outputs are expected to take ``reserving`` bytes. The
+    job reserves them by being queued with ``reserved_bytes`` in the same transaction."""
+    check_storage(conn, tenant, settings, reserving, _OUTPUT_REFUSED)
+
+
+def output_source(file: FileRow, audio_ms: int | None) -> output_sizes.Source:
+    """What ``core.output_sizes`` reads of a job's input."""
+    return output_sizes.Source(audio_ms, file.bytes, file.media)
 
 
 # -- recognize ---------------------------------------------------------------------------
 
 
-def check_recognize(conn: Connection, tenant: TenantContext, held: Any, settings: Any) -> None:
-    """Refuse a recognize call when the tenant's recognize audio of the UTC day reached
-    ``recognize_seconds_per_day`` (``held``: the tenant's quotas as read with its key)."""
+def recognize_over(held: Any, settings: Any, used_ms: int, audio_ms: int = 0) -> Exceeded | None:
+    """``recognize_seconds_per_day`` when a call of ``audio_ms`` would pass it, or it is used
+    up (``held``: the tenant's quotas as read with its key)."""
     limit_secs = quotas.limit(held, quotas.RECOGNIZE_SECONDS_PER_DAY, settings)
-    if not limit_secs:
-        return
-    used = consumption.used_audio_ms(conn, tenant, "day", recognize=True)
-    if used >= limit_secs * 1000:
-        exceeded = Exceeded(quotas.RECOGNIZE_SECONDS_PER_DAY, limit_secs, round(used / 1000, 3), "seconds")
-        raise quota_exceeded(conn, exceeded, "day")
+    if not limit_secs or (used_ms < limit_secs * 1000 and used_ms + audio_ms <= limit_secs * 1000):
+        return None
+    return Exceeded(quotas.RECOGNIZE_SECONDS_PER_DAY, limit_secs, round(used_ms / 1000, 3), "seconds")

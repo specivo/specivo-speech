@@ -24,6 +24,7 @@ from specivo_speech.store.tables import (
     job_events,
     jobs,
     outbox_events,
+    recognize_calls,
     transcripts,
     url_fetches,
     vendor_credentials,
@@ -44,6 +45,7 @@ _ORDER: tuple[Table, ...] = (
     jobs,
     url_fetches,
     files,
+    recognize_calls,
     api_keys,
     vendor_credentials,
 )

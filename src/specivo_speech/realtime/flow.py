@@ -1,10 +1,11 @@
 """One recognize request, from the checked key to the answer.
 
 Ready check, routing, the body read into memory, the in-memory decode (at most
-``_MAX_PARALLEL_DECODES`` at once, refused as ``busy`` beyond), the length check, the
-silence shortcut, the model behind its gate with the deadline, the answer. Nothing is
-written anywhere; the usage record goes out after the answer, or for a 504 once the
-abandoned recognition ends (``realtime.usage``).
+``_MAX_PARALLEL_DECODES`` at once, refused as ``busy`` beyond), the length check, the day's
+quota (``realtime.quota``), the silence shortcut, the model behind its gate with the
+deadline, the answer. Before the answer only the call's row in the quota is written, for a
+tenant that has one; the usage record goes out after it, or for a 504 once the abandoned
+recognition ends (``realtime.usage``).
 """
 
 from __future__ import annotations
@@ -12,26 +13,24 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from fastapi import Request
 
-from specivo_speech.api.auth import Principal
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
 from specivo_speech.api.v1.routers import recognize as contract
-from specivo_speech.api.v1.services import admission
-from specivo_speech.core import metrics, quotas
-from specivo_speech.core.settings import RealtimeSettings, get_settings
-from specivo_speech.realtime import audio, usage
+from specivo_speech.core import metrics
+from specivo_speech.core.settings import RealtimeSettings
+from specivo_speech.realtime import audio, quota, usage
 from specivo_speech.realtime.body import bad_audio, read_audio
 from specivo_speech.realtime.gate import Busy
 from specivo_speech.realtime.pinned import PinnedModels
 from specivo_speech.realtime.service import DeadlineExceeded, Recognition, RecognizeService
 from specivo_speech.realtime.usage import RecognizeUsage
 from specivo_speech.registry.catalogue import ModelEntry
-from specivo_speech.store.engine import abegin
 
 log = logging.getLogger("realtime")
 
@@ -85,16 +84,6 @@ class Answer:
     usage: RecognizeUsage
 
 
-async def _within_quota(principal: Principal) -> None:
-    """429 ``quota_exceeded`` once the tenant's recognize audio of the UTC day reached its
-    ``recognize_seconds_per_day`` (``api.v1.services.admission``); no query without one."""
-    settings = get_settings()
-    if not quotas.limit(principal.tenant_quotas, quotas.RECOGNIZE_SECONDS_PER_DAY, settings):
-        return
-    async with abegin(principal.tenant) as conn:
-        await conn.run_sync(admission.check_recognize, principal.tenant, principal.tenant_quotas, settings)
-
-
 def _busy() -> ApiError:
     return retry_later(503, ErrorCode.BUSY, "The recogniser is busy; retry shortly.", 1)
 
@@ -111,6 +100,8 @@ class _Clock:
     deadline: float
     deadline_secs: float
     timings: dict[str, int]
+    # The call's row in the day's quota, until its usage record takes it over.
+    held: uuid.UUID | None = None
 
     def ms_since(self, t: float) -> int:
         return int((self.loop.time() - t) * 1000)
@@ -166,7 +157,7 @@ async def _run(request: Request, params: Params) -> Answer:
 
     if models is None or not models.ready:
         raise retry_later(503, ErrorCode.NOT_READY, "The models are loading.", 5)
-    await _within_quota(request.state.principal)
+    await quota.check(request.state.principal)
     service, entry, language = models.route(params.model, params.language)
     request.state.model_id = entry.id
 
@@ -181,14 +172,20 @@ async def _run(request: Request, params: Params) -> Answer:
 
     principal, device, request_id = request.state.principal, models.device, request.state.request_id
     audio_ms = decoded.duration_ms  # not ``decoded``: a 504's row must not keep the samples alive
+    call_id = clock.held = await quota.reserve(principal, audio_ms, clock.deadline_secs)
 
     def usage_of(compute_ms: int) -> RecognizeUsage:
-        return RecognizeUsage(principal, entry.id, audio_ms, compute_ms, device, request_id)
+        return RecognizeUsage(principal, entry.id, audio_ms, compute_ms, device, request_id, call_id)
 
     if decoded.rms_dbfs() < cfg.silence_dbfs:
         result, wait_ms, inference_ms = Recognition(text="", text_raw="", language=language), 0, 0
     else:
-        result, wait_ms, inference_ms = await _infer(clock, service, decoded, language, usage_of)
+        try:
+            result, wait_ms, inference_ms = await _infer(clock, service, decoded, language, usage_of)
+        except BaseException:  # a cancelled call too: no usage record will replace its row
+            if clock.held is not None:
+                request.app.state.abandoned_rows.release(principal, clock.held)
+            raise
 
     clock.timings["wait"] = wait_ms  # read by the metrics too
     timings = {**clock.timings, "wait": wait_ms, "inference": inference_ms, "total": clock.ms_since(start)}
@@ -274,6 +271,7 @@ async def _infer(
         if exc.finished is not None:
             rows: usage.AbandonedRows = clock.request.app.state.abandoned_rows
             rows.record_when_done(exc.finished, usage_of)
+            clock.held = None  # the record settles it
         raise ApiError(
             504, ErrorCode.DEADLINE_EXCEEDED, f"No result within {clock.deadline_secs:g}s.", retryable=True
         ) from exc

@@ -478,9 +478,7 @@ async def test_with_every_level_on_a_job_runs_remotely_and_says_so(
     ]
     # the remote call's audio is not counted twice against the batch audio quota
     with begin() as conn:
-        assert (
-            consumption.used_audio_ms(conn, north.context, "day", recognize=False) == rows["transcription"]["audio_ms"]
-        )
+        assert consumption.used_audio_ms(conn, north.context, "day") == rows["transcription"]["audio_ms"]
     # the audit row of the dispatch: where it went, never content or the secret
     (dispatched,) = [r for r in _rows(audit_log) if r["action"] == "remote.dispatched"]
     details = dispatched["details"]

@@ -76,6 +76,8 @@ class NewJob:
     trace_parent: str | None = field(default_factory=tracing.current_traceparent)
     # The webhook endpoint the job's events go to (the request's ``webhook_endpoint_id``).
     webhook_endpoint_id: uuid.UUID | None = None
+    # What its outputs are expected to take in the blob store (core.output_sizes); None: none.
+    reserved_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +200,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewJob) -> JobRow:
             audio_ms=new.audio_ms,
             trace_parent=tracing.valid_traceparent(new.trace_parent),
             webhook_endpoint_id=new.webhook_endpoint_id,
+            reserved_bytes=new.reserved_bytes,
         )
         .returning(*COLUMNS)
     )
@@ -668,7 +671,9 @@ class PoolLoad:
 @cross_tenant
 def load_by_pool(conn: Connection) -> dict[str, PoolLoad]:
     """Queued and running jobs of every tenant by pool. Reads only open jobs, through
-    ``ix_jobs_claim`` (queued) and ``ix_jobs_running`` (running), never finished ones."""
+    ``ix_jobs_claim`` (queued), ``ix_jobs_parked`` (the queued jobs of suspended tenants) and
+    ``ix_jobs_running`` (running), never finished ones. A parked job counts as queued and
+    never as the longest-waiting one: nobody can claim it."""
     # One statement, so one snapshot: a job claimed meanwhile is never counted twice or
     # not at all. Each branch keeps its own partial index.
     expired = func.count().filter(jobs.c.lease_expires_at < utcnow())
@@ -677,15 +682,22 @@ def load_by_pool(conn: Connection) -> dict[str, PoolLoad]:
     none = literal_column("NULL", UTCDateTime())
     queued = select(_QUEUED.label("status"), jobs.c.pool, func.count(), literal_column("0"), audio, oldest)
     running = select(_RUNNING.label("status"), jobs.c.pool, func.count(), expired, literal_column("0"), none)
+    parked = select(_QUEUED.label("status"), jobs.c.pool, func.count(), literal_column("0"), audio, none)
     stmt = union_all(
-        queued.where(jobs.c.status == _QUEUED).group_by(jobs.c.pool),
+        queued.where(jobs.c.status == _QUEUED, jobs.c.parked_at.is_(None)).group_by(jobs.c.pool),
+        parked.where(jobs.c.status == _QUEUED, jobs.c.parked_at.is_not(None)).group_by(jobs.c.pool),
         running.where(jobs.c.status == _RUNNING).group_by(jobs.c.pool),
     )
     load: dict[str, PoolLoad] = {}
     for status, pool, count, lost, audio_ms, first in conn.execute(stmt):
         now = load.get(pool, PoolLoad())
         if status == "queued":
-            load[pool] = replace(now, queued=count, queued_audio_ms=int(audio_ms), oldest_claimable=first)
+            load[pool] = replace(
+                now,
+                queued=now.queued + count,
+                queued_audio_ms=now.queued_audio_ms + int(audio_ms),
+                oldest_claimable=first or now.oldest_claimable,
+            )
         else:
             load[pool] = replace(now, running=count, expired_leases=lost)
     return load

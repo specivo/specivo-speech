@@ -13,7 +13,7 @@ from collections.abc import Iterator
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
-from sqlalchemy import Engine, event, inspect, text
+from sqlalchemy import Engine, event, insert, inspect, select, text
 from sqlalchemy.pool import NullPool
 
 from specivo_speech.store import guard, migrate
@@ -25,7 +25,7 @@ from tests.conftest import database_settings, make_direct_engine, reset_schema
 pytestmark = pytest.mark.pgbouncer
 
 # The newest revision.
-HEAD = "0012_service_leases"
+HEAD = "0013_reservations_and_parking"
 
 CATALOG = {
     "constraints": """
@@ -490,5 +490,54 @@ def test_the_webhook_routing_revision_upgrades_and_downgrades_with_data(store_en
                 assert conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 1  # noqa: S608
         migrate.move_to(HEAD, store_engines)
         assert migrate.current_revision(store_engines) == HEAD
+    finally:
+        reset_schema(store_engines)
+
+
+@pytest.mark.both_dialects
+def test_the_parking_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0013 on a database of 0012 with queued jobs of a suspended and of an active tenant: only
+    the first is parked, and its ``run_after`` stays; the downgrade drops the columns and the
+    calls in flight and keeps the jobs; the upgrade parks again."""
+    from specivo_speech.core.ids import new_id
+    from specivo_speech.store.repos._rows import identity
+    from specivo_speech.store.tables import jobs as jobs_table
+    from specivo_speech.store.tables import recognize_calls
+    from specivo_speech.store.tables import tenants as tenants_table
+    from specivo_speech.store.types import utc_after
+
+    ids = {"suspended": new_id(), "active": new_id()}
+    columns = (jobs_table.c.tenant_id, jobs_table.c.run_after, jobs_table.c.parked_at, jobs_table.c.reserved_bytes)
+    try:
+        with guard.unguarded(), store_engines.begin() as conn:
+            for status, tenant_id in ids.items():
+                conn.execute(insert(tenants_table).values(**identity(tenant_id), name=status, status=status))
+                conn.execute(
+                    insert(jobs_table).values(
+                        **identity(new_id()),
+                        tenant_id=tenant_id,
+                        type="conversion",
+                        request={},
+                        run_after=utc_after(600),
+                        reserved_bytes=1000,
+                    )
+                )
+            before = dict(conn.execute(select(jobs_table.c.tenant_id, jobs_table.c.run_after)).tuples().all())
+            conn.execute(
+                insert(recognize_calls).values(
+                    id=new_id(), tenant_id=ids["active"], audio_ms=1, expires_at=utc_after(60)
+                )
+            )
+        migrate.downgrade(store_engines, "0012_service_leases")
+        assert "recognize_calls" not in _tables(store_engines)
+        with store_engines.connect() as conn:
+            names = {column["name"] for column in inspect(conn).get_columns("jobs")}
+        assert not {"parked_at", "reserved_bytes"} & names
+        migrate.move_to(HEAD, store_engines)
+        with guard.unguarded(), store_engines.connect() as conn:
+            rows = {row.tenant_id: row for row in conn.execute(select(*columns))}
+        assert {tenant: row.run_after for tenant, row in rows.items()} == before
+        assert rows[ids["suspended"]].parked_at is not None and rows[ids["active"]].parked_at is None
+        assert all(row.reserved_bytes is None for row in rows.values())
     finally:
         reset_schema(store_engines)

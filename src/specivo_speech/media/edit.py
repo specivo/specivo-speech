@@ -50,6 +50,7 @@ from specivo_speech.core import edits, timemap
 from specivo_speech.core.conversions import Preset
 from specivo_speech.core.edits import Action, Applied, EditOptions, Range
 from specivo_speech.core.errors import MediaRefused
+from specivo_speech.core.output_sizes import sixteen_bit
 from specivo_speech.media import convert as media_convert
 from specivo_speech.media import edit_audio
 from specivo_speech.media import probe as media_probe
@@ -127,17 +128,8 @@ def output_of(options: EditOptions, info: MediaInfo) -> tuple[OutputFormat, Layo
     fmt = target.format
     if fmt.codec == "opus":
         fmt = replace(fmt, encoder_options=_VOIP)
-    width = 4 if chosen.preset == Preset.ARCHIVE and not _sixteen_bit(stream.codec) else 2
+    width = 4 if chosen.preset == Preset.ARCHIVE and not sixteen_bit(stream.codec) else 2
     return fmt, Layout(fmt.sample_rate, fmt.channels, width), chosen.preset
-
-
-# Sources of at most 16 bits: their archive stays 16-bit FLAC, as a conversion's does
-# (from 32-bit samples the FLAC encoder writes 24 bits).
-_SIXTEEN_BIT_PREFIXES = ("pcm_s16", "pcm_u8", "pcm_s8", "pcm_alaw", "pcm_mulaw", "adpcm_", "gsm", "amr")
-
-
-def _sixteen_bit(codec: str | None) -> bool:
-    return codec is not None and codec.startswith(_SIXTEEN_BIT_PREFIXES)
 
 
 # -- running the tools ---------------------------------------------------------------------

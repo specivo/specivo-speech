@@ -132,6 +132,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "job_events": g("SI"),
         "jobs": g("SIUD"),
         "outbox_events": g("I"),
+        "recognize_calls": _READ,
         "tenants": g("S", update=_LOCK_ONLY),
         "transcripts": g("SU"),
         "url_fetches": g("SIU"),
@@ -162,6 +163,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "alembic_version": _READ,
         "api_keys": _KEY_USE,
         "audit_log": _AUDIT,
+        "recognize_calls": g("SID"),
         "tenants": _READ,
         "usage_records": g("SI"),
     },
@@ -177,6 +179,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "job_events": g("SD"),
         "jobs": g("SUD"),
         "outbox_events": g("SIUD"),
+        "recognize_calls": g("SD"),
         # The sweeps' run leases (``store.leases``): take, renew, release; never delete.
         "service_leases": g("SIU"),
         "tenants": g("SU"),

@@ -64,14 +64,14 @@ def _quotas(conn: Connection, tenant: TenantContext, settings: Settings) -> Quot
     def hours(ms: int) -> float:
         return round(ms / HOUR_MS, 3)
 
-    day = consumption.used_audio_ms(conn, tenant, "day", recognize=False)
-    month = consumption.used_audio_ms(conn, tenant, "month", recognize=False)
+    day = consumption.used_audio_ms(conn, tenant, "day")
+    month = consumption.used_audio_ms(conn, tenant, "month")
     used = QuotaUse(
         queued_jobs=found.queued_jobs,
         queued_audio_hours=hours(found.queued_audio_ms),
         audio_hours_today=hours(day + found.open_audio_ms),
         audio_hours_this_month=hours(month + found.open_audio_ms),
-        recognize_seconds_today=round(consumption.used_audio_ms(conn, tenant, "day", recognize=True) / 1000, 3),
+        recognize_seconds_today=round(consumption.recognized_audio_ms(conn, tenant) / 1000, 3),
         storage_gb=round(consumption.storage_bytes(conn, tenant) / GB, 3),
     )
     limits = QuotaLimits(max_priority=quotas.max_priority(held), **values)

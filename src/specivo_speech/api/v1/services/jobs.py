@@ -124,6 +124,8 @@ def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, settings:
     if source is None or source.status != "ready":
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, "The job's input file is no longer available.")
     admission.admit(conn, tenant, settings, pools=(job.pool,), audio_ms=job.audio_ms)
+    if job.reserved_bytes is not None:  # a conversion or an edit: it reserves its outputs again
+        admission.check_output(conn, tenant, settings, job.reserved_bytes)
     previous = {"attempts": job.attempts, "error_code": (job.error or {}).get("code")}
     retried = jobs.retry(conn, tenant, job_id)
     if retried is None:  # changed meanwhile

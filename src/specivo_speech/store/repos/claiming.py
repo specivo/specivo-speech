@@ -1,12 +1,13 @@
 """The claim: which queued job a worker takes next (the queue's order).
 
-A job is claimable when it is ``queued`` in one of the worker's pools, its ``run_after``
-has come, its tenant is active, and its tenant runs fewer jobs in that pool than its
-running limit (``ClaimPolicy.max_running``, or the tenant's own ``max_running_jobs``
-quota). The order is the job's **effective priority** (high first), then the time it
-became claimable (``run_after``), then its age (UUID v7 id). The effective priority is
-the job's priority plus one for every ``ClaimPolicy.aging_secs`` it has been claimable,
-at most 9 (ageing: a low priority is delayed, never stuck behind a stream of higher ones).
+A job is claimable when it is ``queued`` in one of the worker's pools and not parked
+(``store.repos.parking``), its ``run_after`` has come, its tenant is active, and its
+tenant runs fewer jobs in that pool than its running limit (``ClaimPolicy.max_running``, or
+the tenant's own ``max_running_jobs`` quota). The order is the job's **effective
+priority** (high first), then the time it became claimable (``run_after``), then its age
+(UUID v7 id). The effective priority is the job's priority plus one for every
+``ClaimPolicy.aging_secs`` it has been claimable, at most 9 (ageing: a low priority is
+delayed, never stuck behind a stream of higher ones).
 
 Every read keeps the index-ordered plan of ``ix_jobs_claim`` (``Limit -> LockRows ->
 Index Scan``). The tenants at their running limit in a pool are read first, once per
@@ -103,7 +104,11 @@ def _claimable(lane: Lane) -> Select:
     the tenant's status (a primary-key probe) and the blocked tenants are per-row filters."""
     active = exists().where(tenants.c.id == jobs.c.tenant_id, tenants.c.status == _ACTIVE).correlate(jobs)
     stmt = select(jobs.c.id, jobs.c.priority, jobs.c.run_after, jobs.c.tenant_id).where(
-        jobs.c.status == _QUEUED, jobs.c.pool == lane.pool, jobs.c.run_after <= utcnow(), active
+        jobs.c.status == _QUEUED,
+        jobs.c.parked_at.is_(None),
+        jobs.c.pool == lane.pool,
+        jobs.c.run_after <= utcnow(),
+        active,
     )
     if lane.blocked:
         stmt = stmt.where(jobs.c.tenant_id.not_in(lane.blocked))

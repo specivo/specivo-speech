@@ -41,7 +41,7 @@ FAILED_KEYS = "failed_keys"
 _bearer = HTTPBearer(auto_error=False, description="An API key, `ssk_...`.")
 
 
-def _unauthorized() -> ApiError:
+def unauthorized() -> ApiError:
     return ApiError(401, ErrorCode.UNAUTHORIZED, "A valid API key is required.", headers={"WWW-Authenticate": "Bearer"})
 
 
@@ -60,7 +60,7 @@ async def _authenticated(token: str | None, host: str | None, settings: Settings
     missing token or one that is not shaped like a key costs no lookup: 401 at once,
     never counted."""
     if not token or not token.startswith(keys.KEY_PREFIX):
-        raise _unauthorized()
+        raise unauthorized()
     key_hash = keys.hash_key(token)
     attempt = rate_limit.Attempt(host, key_hash, keys.key_prefix(token))
     budget = rate_limit.Budget(settings.auth_failures_per_minute, settings.auth_failure_burst)
@@ -72,7 +72,7 @@ async def _authenticated(token: str | None, host: str | None, settings: Settings
     principal = await authenticate(token)
     if principal is None:
         rate_limit.AUTH_FAILURES.failed(attempt, budget)
-        raise _unauthorized()
+        raise unauthorized()
     rate_limit.AUTH_FAILURES.succeeded(key_hash)
     return principal
 
