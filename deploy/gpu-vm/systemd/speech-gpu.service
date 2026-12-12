@@ -36,7 +36,9 @@ TimeoutStopSec=90
 # want that instead.
 Restart=on-failure
 RestartSec=30
-StartLimitIntervalSec=900
+# Three starts within an hour, not 15 minutes: a crash that runs for minutes would otherwise
+# reset the count each time, and a billed machine would restart for ever.
+StartLimitIntervalSec=3600
 StartLimitBurst=3
 
 [Install]

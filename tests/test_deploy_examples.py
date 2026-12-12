@@ -221,9 +221,18 @@ _compose = pytest.mark.skipif(
 )
 
 
-def _render(profile: str, overlays: list[str], tmp_path: Path) -> dict:
+def _render(
+    profile: str,
+    overlays: list[str],
+    tmp_path: Path,
+    *,
+    values_extra: dict[str, str] | None = None,
+    shell: dict[str, str] | None = None,
+) -> dict:
     """The merged configuration, rendered without starting anything. The files are copied next
-    to an empty .env (cpu-server reads one through env_file)."""
+    to a .env (cpu-server reads one through env_file). ``values_extra`` adds or replaces .env
+    lines; ``shell`` sets variables exported in the caller's shell (compose interpolates them
+    before the .env)."""
     for path in (DEPLOY / profile).glob("compose*.yml"):
         shutil.copy(path, tmp_path / path.name)
     # The containers read the database settings from .env (env_file); the compose files read them
@@ -240,10 +249,12 @@ def _render(profile: str, overlays: list[str], tmp_path: Path) -> dict:
         "S3_ACCESS_KEY_ID": "k",
         "S3_SECRET_ACCESS_KEY": "s",
     }
+    values.update(values_extra or {})
     (tmp_path / ".env").write_text("".join(f"{name}={value}\n" for name, value in values.items()))
     env = {
         **{k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "DATABASE_", "PGBOUNCER_", "SPEECH_"))},
         "PGBOUNCER_SERVER_TLS_SSLMODE": "disable" if "compose.postgres.yml" in overlays else "verify-full",
+        **(shell or {}),
     }
     files = [arg for name in ["compose.yml", *overlays] for arg in ("-f", name)]
     profiles = ["--profile", "realtime", "--profile", "daemon"]
@@ -346,15 +357,23 @@ def test_the_database_overlays(profile: str, overlay: str, tmp_path: Path) -> No
 
 
 @_compose
+@pytest.mark.parametrize("owner", [None, "acme"])
 @pytest.mark.parametrize("profile", sorted(PROFILES))
-def test_the_bundled_database_gets_an_owner_that_is_no_superuser(profile: str, tmp_path: Path) -> None:
-    compose = _render(profile, OVERLAYS["postgres"], tmp_path)
+def test_the_bundled_database_gets_an_owner_that_is_no_superuser(
+    profile: str, owner: str | None, tmp_path: Path
+) -> None:
+    # The render's .env has no DATABASE_USER (the default owner name) or one of its own.
+    extra = {"DATABASE_USER": owner} if owner else None
+    compose = _render(profile, OVERLAYS["postgres"], tmp_path, values_extra=extra)
     postgres = compose["services"]["postgres"]
     env = postgres["environment"]
-    assert env["POSTGRES_USER"] == "postgres" and env["SCHEMA_OWNER"] == "speech"
+    name = owner or "speech"
+    assert env["POSTGRES_USER"] == "postgres" and env["SCHEMA_OWNER"] == name
     assert env["SCHEMA_OWNER_PASSWORD"] == OWNER_PASSWORD
+    # The migrate service connects as the owner the server creates: the rendered name must be
+    # there (no default in the test, so a service that lost the variable fails here).
     migrate = compose["services"][MIGRATE[profile]]["environment"]
-    assert migrate.get("DATABASE_USER", "speech") == "speech"  # cpu-server: from .env
+    assert migrate["DATABASE_USER"] == env["SCHEMA_OWNER"]
     [config] = postgres["configs"]
     assert config["target"].startswith("/docker-entrypoint-initdb.d/") and config["target"].endswith(".sh")
     script = compose["configs"][config["source"]]["content"].replace("$$", "$")
@@ -365,6 +384,72 @@ def test_the_bundled_database_gets_an_owner_that_is_no_superuser(profile: str, t
     assert statements.strip().startswith("SET log_min_error_statement = panic;")
     assert "--single-transaction" in script and "VERBOSITY=terse" in script
     assert "-h 127.0.0.1" in postgres["healthcheck"]["test"][-1]
+
+
+@_compose
+def test_cpu_server_migrate_takes_the_owner_password_exported_in_the_shell(tmp_path: Path) -> None:
+    # docs/operators/hardening.md: the owner's password is exported for the speech-migrate run only.
+    compose = _render("cpu-server", [], tmp_path, shell={"DATABASE_PASSWORD": "exported-owner-pw"})
+    assert compose["services"]["speech-migrate"]["environment"]["DATABASE_PASSWORD"] == "exported-owner-pw"
+
+
+@_compose
+def test_cpu_server_migrate_takes_the_owner_password_from_env_alone(tmp_path: Path) -> None:
+    compose = _render("cpu-server", [], tmp_path)
+    assert compose["services"]["speech-migrate"]["environment"]["DATABASE_PASSWORD"] == OWNER_PASSWORD
+
+
+@_compose
+def test_an_empty_owner_password_next_to_its_file_leaves_the_file_to_win(tmp_path: Path) -> None:
+    # An exported empty DATABASE_PASSWORD is "not set": the migrate service keeps the _FILE setting.
+    compose = _render(
+        "cpu-server",
+        [],
+        tmp_path,
+        values_extra={"DATABASE_PASSWORD": "", "DATABASE_PASSWORD_FILE": "/run/secrets/owner_pw"},
+        shell={"DATABASE_PASSWORD": ""},
+    )
+    migrate = compose["services"]["speech-migrate"]["environment"]
+    assert migrate["DATABASE_PASSWORD"] == ""
+    assert migrate["DATABASE_PASSWORD_FILE"] == "/run/secrets/owner_pw"
+
+
+@_compose
+def test_cpu_server_role_prefix_is_the_same_on_migrate_as_on_every_role(tmp_path: Path) -> None:
+    # roles grant names the roles with DB_ROLE_PREFIX; the services connect with the same prefix.
+    for source in ({"shell": {"DB_ROLE_PREFIX": "acme_"}}, {"values_extra": {"DB_ROLE_PREFIX": "acme_"}}):
+        compose = _render("cpu-server", [], tmp_path, **source)
+        services = compose["services"]
+        assert services["speech-migrate"]["environment"]["DB_ROLE_PREFIX"] == "acme_"
+        assert services["speech-api"]["environment"]["DATABASE_USER"] == "acme_api"
+
+
+def _interpolated(directory: str, *, pool: bool) -> set[str]:
+    """The names the compose files of a profile interpolate (``${NAME``), comments left out. The
+    pool is its own file; the profile's base file and its overlays are the rest."""
+    names: set[str] = set()
+    for path in (DEPLOY / directory).glob("compose*.yml"):
+        if (path.name == "compose.pool.yml") != pool:
+            continue
+        for line in path.read_text().splitlines():
+            code = re.sub(r"(^|\s)#.*$", "", line)
+            names |= set(re.findall(r"\$\{([A-Z_][A-Z0-9_]*)", code))
+    return names
+
+
+def _documented(profile: str) -> set[str]:
+    text = (DEPLOY.parent / "docs" / "operators" / "deployment-profiles.md").read_text()
+    match = re.search(rf"<!-- interpolated: {re.escape(profile)} -->\n(.*?)\n\s*<!-- /interpolated -->", text, re.S)
+    assert match, f"no interpolated list for {profile}"
+    return set(re.findall(r"`([A-Z][A-Z0-9_]*)`", match.group(1)))
+
+
+@pytest.mark.parametrize("profile", ["local", "cpu-server", "gpu-vm", "gpu-vm-pool"])
+def test_the_interpolated_names_are_documented(profile: str) -> None:
+    """The deployment guide lists exactly the names each profile interpolates; every other
+    setting counts only from .env."""
+    directory, pool = ("gpu-vm", True) if profile == "gpu-vm-pool" else (profile, False)
+    assert _documented(profile) == _interpolated(directory, pool=pool)
 
 
 # --- every setting of .env.example, through env_file ----------------------------------------------

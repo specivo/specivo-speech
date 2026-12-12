@@ -4,7 +4,8 @@
 # instead, use compose.pool.yml next to this file. systemd/ holds example host units for
 # an on-demand machine (idle exit). Operator guide: docs/operators/gpu-machine.md.
 # Clients authenticate with scoped keys made by the key command, e.g.
-#   docker compose exec api specivo-speech keys create --tenant main --create-tenant --name uploader --scopes batch
+#   docker compose run --rm --no-deps migrate specivo-speech keys create --tenant main --create-tenant --name uploader --scopes batch
+# (--create-tenant runs through the schema owner's service: the API's role cannot insert tenants.)
 # The database is a choice of compose files (COMPOSE_FILE in .env, see .env.example):
 #   compose.yml                          the services, no database: DATABASE_URL names yours
 #   + compose.postgres.yml               a bundled PostgreSQL (SPECIVO_SPEECH_PG_IMAGE, default postgres:19)
@@ -160,7 +161,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-}
       DATABASE_POOLER: ${DATABASE_POOLER:-none}
       DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
-      REMOTE_ENGINES_ENABLED: "false"   # no key and no way out in this profile (remote engines need the cpu-server stack)
+      REMOTE_ENGINES_ENABLED: "false"   # remote engines are off in this profile: they need the cpu-server stack
       <<: [*role-env, *no-db-secrets, *no-hf-token, *no-db-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
@@ -205,7 +206,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-}
       DATABASE_POOLER: ${DATABASE_POOLER:-none}
       DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
-      REMOTE_ENGINES_ENABLED: "false"   # no key and no way out in this profile (remote engines need the cpu-server stack)
+      REMOTE_ENGINES_ENABLED: "false"   # remote engines are off in this profile: they need the cpu-server stack
       SCRATCH_DIR: ""   # no scratch volume here: the default (the container's own disk)
       <<: [*role-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker

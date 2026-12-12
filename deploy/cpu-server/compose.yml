@@ -80,8 +80,10 @@
 #   services refuse to start and name the paths.
 # Settings: every service reads the .env next to this file (env_file). What reaches a container
 # is the .env's value, except what is blanked below (a secret the service does not hold, and the
-# *_FILE setting of a secret it does not hold) and what the service sets for itself (its ports, paths, role and the sizes of its memory limit, which keep
-# the default here when .env leaves them out).
+# *_FILE setting of a secret it does not hold) and what the service sets for itself: its ports,
+# paths and role, its memory and CPU limits, and the thread, memory-budget, batch and idle-exit
+# values those limits were set for. For those, cpu-server ignores the .env value (the compose
+# file's value wins), so a copied .env.example does not change the sizes of this stack.
 x-env-file: &env-file
   - path: .env
     required: false
@@ -178,6 +180,10 @@ services:
     command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
     environment:
       <<: [*no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-webhook-files, *no-s3-files, *no-hf-file, *no-otel-headers]
+      # Interpolated from the shell as well as .env, like the other profiles' migrate services:
+      # the owner's password may be exported for this one run (docs/operators/hardening.md).
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:-}
     read_only: true
     networks: [db_net]
 

@@ -176,7 +176,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-}
       DATABASE_POOLER: ${DATABASE_POOLER:-none}
       DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
-      REMOTE_ENGINES_ENABLED: "false"   # no key and no way out in this profile (remote engines need the cpu-server stack)
+      REMOTE_ENGINES_ENABLED: "false"   # remote engines are off in this profile: they need the cpu-server stack
       <<: [*role-env, *dev-env, *no-db-secrets, *no-hf-token, *no-db-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
@@ -264,7 +264,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-}
       DATABASE_POOLER: ${DATABASE_POOLER:-none}
       DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
-      REMOTE_ENGINES_ENABLED: "false"   # no key and no way out in this profile (remote engines need the cpu-server stack)
+      REMOTE_ENGINES_ENABLED: "false"   # remote engines are off in this profile: they need the cpu-server stack
       <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
