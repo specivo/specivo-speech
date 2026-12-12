@@ -39,6 +39,7 @@ _KEY_COLUMNS = (
     api_keys.c.created_at,
     api_keys.c.last_used_at,
     api_keys.c.revoked_at,
+    api_keys.c.remote_allowed,
     _USED_RECENTLY,
 )
 
@@ -112,6 +113,29 @@ def touch_last_used(conn: Connection, tenant: TenantContext, key_id: uuid.UUID) 
     conn.execute(stmt)
 
 
+@tenant_scoped
+def remote_still_allowed(conn: Connection, tenant: TenantContext, key_id: uuid.UUID | None) -> bool:
+    """Whether the tenant's key may still send audio to remote engines: it exists, is not
+    revoked or expired, has ``remote_allowed``, and its tenant is active. The worker's check
+    before audio leaves (its role reads only these columns of ``api_keys``). Added in 0.4.0."""
+    if key_id is None:
+        return False
+    stmt = (
+        select(api_keys.c.id)
+        .join(tenants, tenants.c.id == api_keys.c.tenant_id)
+        .where(
+            tenants.c.id == tenant.tenant_id,
+            tenants.c.status == "active",
+            api_keys.c.tenant_id == tenant.tenant_id,
+            api_keys.c.id == key_id,
+            api_keys.c.remote_allowed.is_(True),
+            api_keys.c.revoked_at.is_(None),
+            or_(api_keys.c.expires_at.is_(None), api_keys.c.expires_at > utcnow()),
+        )
+    )
+    return conn.execute(stmt).first() is not None
+
+
 @cross_tenant
 def find_by_hash(conn: Connection, key_hash: str) -> KeyAuth | None:
     """The usable key with this hash: not revoked, not expired, of an active tenant, with
@@ -155,6 +179,18 @@ def set_rate_limits(conn: Connection, prefix: str, rate_limits: dict[str, Any] |
 
 
 @cross_tenant
+def set_remote_allowed(conn: Connection, prefix: str, allowed: bool) -> bool:
+    """Whether the active key with this prefix may send audio to remote engines (within
+    its tenant's policy). Added in 0.4.0."""
+    stmt = (
+        update(api_keys)
+        .where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None))
+        .values(remote_allowed=allowed)
+    )
+    return changed(conn.execute(stmt))
+
+
+@cross_tenant
 def revoke_by_prefix(conn: Connection, prefix: str) -> bool:
     stmt = (
         update(api_keys).where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None)).values(revoked_at=utcnow())
@@ -175,6 +211,7 @@ def list_all(conn: Connection, tenant_name: str | None = None) -> list[KeyListin
             api_keys.c.last_used_at,
             api_keys.c.revoked_at,
             api_keys.c.expires_at,
+            api_keys.c.remote_allowed,
             and_(api_keys.c.expires_at.is_not(None), api_keys.c.expires_at <= utcnow()).label("expired"),
         )
         .join(tenants, tenants.c.id == api_keys.c.tenant_id)

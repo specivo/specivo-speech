@@ -1,8 +1,9 @@
 # Outbound requests
 
-Added in 0.2.0. The only requests the service makes on a client's behalf are
-[webhook](../integrators/webhooks.md) deliveries: a tenant chooses a URL and the housekeeper POSTs to
-it. A URL chosen by a client is an invitation to server-side request forgery (SSRF): aiming the
+Added in 0.2.0. The requests the service makes on a client's behalf are
+[webhook](../integrators/webhooks.md) deliveries (a tenant chooses a URL and the housekeeper POSTs to
+it), fetches by URL (since 0.4.0, also by the housekeeper) and, only when the operator turns them
+on, the inference daemon's calls to [remote engines](#remote-engines) (since 0.4.0). A URL chosen by a client is an invitation to server-side request forgery (SSRF): aiming the
 housekeeper at the database, the cloud's metadata service or an admin page on the private network.
 These rules keep a webhook on the public internet unless the operator says otherwise.
 
@@ -94,7 +95,9 @@ Since 0.2.0, deliveries are sent only by the housekeeper (`specivo-speech housek
 by the API, the inference daemon or the media worker. The housekeeper loads no model and reads
 no audio, so the one process that reaches out holds the least. The compose examples give only
 the housekeeper a way out (the `default` network); the inference daemon and the media worker sit
-on internal networks with PostgreSQL only (with S3, also a network that reaches the store).
+on internal networks with PostgreSQL only (with S3, also a network that reaches the store). The
+one exception is the inference daemon with remote engines on (below): it then needs a way out
+to the vendors, and only to them.
 Firewall rules for the housekeeper should allow outbound `443` (and whatever ports your
 receivers use), and nothing on the private networks it does not need.
 `WEBHOOK_DELIVERY_ENABLED=false` on the housekeeper turns delivery off for the deployment.
@@ -117,3 +120,17 @@ tenant ids, never URLs, bodies or secrets.
 
 - [Webhooks](../integrators/webhooks.md)
 - [Settings](../operators/settings.md#webhooks)
+
+## Remote engines
+
+Added in 0.4.0, off by default (`REMOTE_ENGINES_ENABLED`). With it on, the inference daemon
+calls the vendor of a remote model with a job's prepared audio, through the same checks as a
+webhook (resolved once, every address checked, connected to the checked address, metadata
+addresses refused, no redirects, one deadline, a bounded answer). The endpoints are the
+operator's: listed per model in the catalogue (`options.endpoints`) or set on the deployment's
+credential. A tenant's own credential, when the operator allows those at all, may only pick a
+listed endpoint and reaches public addresses only, over `https`; the deployment's may also
+reach `REMOTE_ENGINES_ALLOW_CIDRS`. Give the inference daemons a network with a way out to
+TCP 443 of the vendors only (`deploy/cpu-server/compose.remote-engines.yml` is an optional
+overlay with such a network, `speech-remote0`, to narrow in the host's firewall). See
+[Remote engines](../operators/remote-engines.md).

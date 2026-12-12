@@ -72,6 +72,7 @@ main options:
 | `priority` | 0 to 9, up to the tenant's maximum (`422 priority_not_allowed` above it) | 5 |
 | `retention` | `source`: `keep` or `delete_on_success`; `transcript_days`: how long the transcript is kept (added in 0.2.0, see [Retention](retention.md)) | `{"source": "keep"}`, the tenant's period |
 | `webhook_endpoint_id` | The webhook endpoint that receives this job's events (added in 0.3.0, see [Webhooks](webhooks.md#which-endpoint-gets-an-event)) | The tenant's default, else every subscribed endpoint |
+| `processing` | `any`: a remote engine may run the recognition when the deployment, your tenant and your key all allow its vendor; `local`: no audio leaves the deployment (added in 0.4.0) | `any` (local only unless remote engines are set up for you) |
 | `client_ref`, `metadata` | Your own reference and JSON, returned unchanged | None |
 
 Everything that cannot run on this deployment is refused here with `422` (for example

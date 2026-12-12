@@ -22,7 +22,7 @@ from specivo_speech.store.tables import metadata
 from tests.conftest import database_settings, reset_schema
 
 # The newest revision.
-HEAD = "0010_url_fetches"
+HEAD = "0011_remote_engines"
 
 CATALOG = {
     "constraints": """

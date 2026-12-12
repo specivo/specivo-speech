@@ -28,6 +28,8 @@ _RUNNING = literal_column("'running'")
 
 # The usage kind of POST /v1/recognize; every other kind is a batch job's.
 RECOGNIZE_KIND = "recognize"
+# ``usage.REMOTE_CALL``: a call to a remote engine, whose audio its job's record holds too.
+REMOTE_CALL_KIND = "remote_call"
 
 type Period = Literal["day", "month"]  # a UTC calendar day or month
 
@@ -71,7 +73,12 @@ def _period_start(period: Period) -> ColumnElement[datetime]:
 def used_audio_ms(conn: Connection, tenant: TenantContext, period: Period, *, recognize: bool) -> int:
     """Audio the tenant's usage records hold since the period started: recognize calls,
     or (``recognize=False``) every batch job."""
-    kind = usage_records.c.kind == RECOGNIZE_KIND if recognize else usage_records.c.kind != RECOGNIZE_KIND
+    # A remote call's audio is in its job's own record too: never counted twice.
+    kind = (
+        usage_records.c.kind == RECOGNIZE_KIND
+        if recognize
+        else usage_records.c.kind.not_in((RECOGNIZE_KIND, REMOTE_CALL_KIND))
+    )
     stmt = select(func.coalesce(func.sum(usage_records.c.audio_ms), 0)).where(
         usage_records.c.tenant_id == tenant.tenant_id,
         usage_records.c.at >= _period_start(period),

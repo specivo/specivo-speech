@@ -128,6 +128,9 @@ FORBIDDEN = {
         "CREATE TABLE probe (x int)",
     ],
     "worker": [
+        "SELECT key_hash FROM api_keys",
+        "SELECT * FROM api_keys",
+        "UPDATE api_keys SET remote_allowed = true",
         "SELECT * FROM api_keys",
         "SELECT * FROM webhook_endpoints",
         "SELECT * FROM audit_log",
@@ -136,6 +139,8 @@ FORBIDDEN = {
         "TRUNCATE jobs",
     ],
     "api": [
+        "SELECT sealed_secret FROM vendor_credentials",
+        "SELECT sealed_secret FROM deployment_vendor_credentials",
         "UPDATE api_keys SET revoked_at = now()",
         "UPDATE api_keys SET scopes = '{}'",
         "INSERT INTO api_keys (id) VALUES (gen_random_uuid())",
@@ -171,6 +176,41 @@ FORBIDDEN = {
 @pytest.mark.parametrize(("role", "sql"), [(r, s) for r, sqls in FORBIDDEN.items() for s in sqls])
 def test_a_role_is_refused_what_the_matrix_leaves_out(granted: dict[str, str], role: str, sql: str) -> None:
     assert _refused(granted[role], sql), f"{role} may run: {sql}"
+
+
+def test_the_column_grants_cover_what_the_remote_engines_read(granted: dict[str, str], north) -> None:
+    """The API stores and lists credentials without reading a sealed secret; the worker
+    reads the sealed secret and the submitting key's remote permission (those columns)."""
+    from specivo_speech.core import keys as keygen
+    from specivo_speech.core.ids import new_id
+    from specivo_speech.store.repos import keys, vendor_credentials
+    from specivo_speech.store.repos.vendor_credentials import NewCredential
+    from tests.conftest import store_key
+
+    key_id = store_key(north, keygen.KEY_PREFIX + "north-roles-remote-key-000000000", ["batch"])
+    api = _engine_as(granted["api"])
+    worker = _engine_as(granted["worker"])
+    try:
+        with guard.unguarded(), api.begin() as conn:
+            new = NewCredential(new_id(), "example-cloud", "https://api.example.com/v1", "v1.k.sealed")
+            vendor_credentials.put(conn, north.context, new)
+            again = vendor_credentials.put(
+                conn,
+                north.context,
+                NewCredential(new_id(), "example-cloud", "https://api.example.com/v1", "v1.k.sealed"),
+            )
+            assert again.sealed_secret is None
+            assert vendor_credentials.by_vendor(conn, north.context, own=True)["example-cloud"].id == again.id
+            assert vendor_credentials.effective(conn, north.context, "example-cloud", own=True) is not None
+        with guard.unguarded(), worker.begin() as conn:
+            found = vendor_credentials.effective(conn, north.context, "example-cloud", own=True, sealed=True)
+            assert found is not None and found.sealed_secret == "v1.k.sealed"
+            assert keys.remote_still_allowed(conn, north.context, key_id) is False
+        with guard.unguarded(), api.begin() as conn:
+            assert vendor_credentials.delete_own(conn, north.context, again.id) is not None
+    finally:
+        api.dispose()
+        worker.dispose()
 
 
 def test_the_housekeeper_expires_audit_rows_only_through_the_function(granted: dict[str, str]) -> None:

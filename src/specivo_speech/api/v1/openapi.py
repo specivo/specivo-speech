@@ -34,6 +34,7 @@ from specivo_speech.api.v1.routers import (
     transcriptions,
     transcripts,
     usage,
+    vendor_credentials,
     webhooks,
 )
 from specivo_speech.api.v1.schemas.conversions import ConversionRequest
@@ -105,6 +106,7 @@ ROUTERS: tuple[APIRouter, ...] = (
     webhooks.deliveries,
     deletion_receipts.router,
     usage.router,
+    vendor_credentials.router,
 )
 
 EXTRA_MODELS = (

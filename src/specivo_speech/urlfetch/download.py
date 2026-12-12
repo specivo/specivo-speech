@@ -1,7 +1,7 @@
 """One fetch of a URL's body: checked, bounded, handed to a sink.
 
 - The URL must match the tenant's allow-list (``allowed``) and pass the egress check
-  (``webhooks.egress``: ``https`` only, the host resolved once, every address public or in
+  (``net.egress``: ``https`` only, the host resolved once, every address public or in
   the deployment's allowance, the connection made to a checked address, TLS checked
   against the host name). The answer must be ``200``.
 - Redirects (301, 302, 303, 307, 308): at most ``MAX_REDIRECTS``, each target checked
@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import BinaryIO, cast
 from urllib.parse import urljoin
 
-from specivo_speech.webhooks import egress
+from specivo_speech.net import egress
 
 MAX_REDIRECTS = 3
 REDIRECTS = frozenset({301, 302, 303, 307, 308})

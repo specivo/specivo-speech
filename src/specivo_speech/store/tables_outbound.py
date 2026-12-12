@@ -1,4 +1,4 @@
-"""The outbound tables (webhooks since 0.2.0, fetch by URL since 0.4.0), on the schema's one
+"""The outbound tables (webhooks since 0.2.0, fetch by URL and vendor credentials since 0.4.0), on the schema's one
 ``MetaData``. ``store.tables`` re-exports them and its rules apply; import them from there."""
 
 from __future__ import annotations
@@ -194,4 +194,48 @@ url_fetches = Table(
         sqlite_where=text("status = 'pending'"),
     ),
     info=TENANT,
+)
+
+
+# Vendor credentials of remote engines (added in 0.4.0). A tenant's own credential for a
+# vendor wins over the deployment's (``deployment_vendor_credentials``). The secret is sealed
+# with SPEECH_SECRET_KEY (``core.secrets``, bound to the row): write-only, never answered.
+VENDOR_PATTERN_SQL = "length(vendor) BETWEEN 1 AND 40"
+
+
+def _credential_columns() -> list:
+    return [
+        Column("vendor", Text, nullable=False),
+        Column("label", Text, nullable=True),
+        # The base URL the adapter appends its path to (https; checked again at every call).
+        Column("endpoint", Text, nullable=False),
+        Column("region", Text, nullable=True),
+        Column("sealed_secret", Text, nullable=False),
+        _created_at(),
+        _updated_at(),
+        CheckConstraint(VENDOR_PATTERN_SQL, name="vendor_length"),
+        CheckConstraint("label IS NULL OR length(label) <= 100", name="label_length"),
+        CheckConstraint("length(endpoint) BETWEEN 1 AND 2048", name="endpoint_length"),
+        CheckConstraint("region IS NULL OR length(region) BETWEEN 1 AND 40", name="region_length"),
+    ]
+
+
+vendor_credentials = Table(
+    "vendor_credentials",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    *_credential_columns(),
+    UniqueConstraint("tenant_id", "id"),
+    UniqueConstraint("tenant_id", "vendor"),
+    info=TENANT,
+)
+
+# Deployment-wide credentials: no tenant (the operator's, ``specivo-speech remote``).
+deployment_vendor_credentials = Table(
+    "deployment_vendor_credentials",
+    metadata,
+    _uuid("id", primary_key=True),
+    *_credential_columns(),
+    UniqueConstraint("vendor"),
 )

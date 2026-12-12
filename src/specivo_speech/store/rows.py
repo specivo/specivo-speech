@@ -52,6 +52,8 @@ class KeyRow:
     created_at: datetime
     last_used_at: datetime | None
     revoked_at: datetime | None
+    # The key may send audio to remote engines (added in 0.4.0).
+    remote_allowed: bool
     # ``last_used_at`` is under ``keys.LAST_USED_EVERY_SECS`` old, on the database's clock
     # when the row was read: no new write is due.
     used_recently: bool
@@ -76,6 +78,7 @@ class KeyListing:
     last_used_at: datetime | None
     revoked_at: datetime | None
     expires_at: datetime | None
+    remote_allowed: bool
     # ``expires_at`` had passed when listed, on the database's clock.
     expired: bool
 
@@ -285,3 +288,26 @@ class OutboxEventRow:
     created_at: datetime
     # The endpoint it goes to when its writer knew it (``job.deleted``).
     endpoint_id: uuid.UUID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VendorCredentialRow:
+    """A vendor credential of a tenant (``tenant_id``) or of the deployment (None). The
+    secret stays sealed here; only a worker opens it, for one job."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID | None
+    vendor: str
+    label: str | None
+    endpoint: str
+    region: str | None
+    sealed_secret: str | None  # None when read without it
+    created_at: datetime
+    updated_at: datetime
+
+    @property
+    def scope(self) -> str:
+        return "deployment" if self.tenant_id is None else "tenant"
+
+    def __repr__(self) -> str:  # the sealed secret is not shown either
+        return f"VendorCredentialRow(id={self.id}, scope={self.scope}, vendor={self.vendor})"

@@ -71,7 +71,9 @@ from specivo_speech.store.tables_base import uuid_column as _uuid
 # The outbound tables live in their own module (this one stays readable); re-exported here.
 from specivo_speech.store.tables_outbound import DELIVERY_STATUSES as DELIVERY_STATUSES
 from specivo_speech.store.tables_outbound import FETCH_STATUSES as FETCH_STATUSES
+from specivo_speech.store.tables_outbound import deployment_vendor_credentials as deployment_vendor_credentials
 from specivo_speech.store.tables_outbound import url_fetches as url_fetches
+from specivo_speech.store.tables_outbound import vendor_credentials as vendor_credentials
 from specivo_speech.store.tables_outbound import webhook_deliveries as webhook_deliveries
 from specivo_speech.store.tables_outbound import webhook_endpoints as webhook_endpoints
 from specivo_speech.store.types import BigInt, JSONType, UTCDateTime, utcnow
@@ -125,6 +127,8 @@ api_keys = Table(
     _created_at(),
     Column("last_used_at", UTCDateTime(), nullable=True),
     Column("revoked_at", UTCDateTime(), nullable=True),
+    # The key may send audio to remote engines (within its tenant's policy); added in 0.4.0.
+    Column("remote_allowed", Boolean, nullable=False, server_default=text("false")),
     UniqueConstraint("key_hash"),
     UniqueConstraint("prefix"),
     UniqueConstraint("tenant_id", "id"),
@@ -481,7 +485,11 @@ usage_records = Table(
     Column("cost_micros", BigInt, nullable=True),
     Column("currency", Text, nullable=True),
     Column("cost_estimated", Boolean, nullable=False, server_default=text("false")),
+    # A remote call's id at the vendor (added in 0.4.0).
+    Column("vendor_request_id", Text, nullable=True),
+    Column("call_failed", Boolean, nullable=False, server_default=text("false")),
     CheckConstraint(_in("location", ("local", "remote")), name="location"),
+    CheckConstraint("vendor_request_id IS NULL OR length(vendor_request_id) <= 128", name="vendor_request_id_length"),
     CheckConstraint("currency IS NULL OR length(currency) = 3", name="currency"),
     Index("ix_usage_records_tenant_id_at", "tenant_id", "at"),
     info=TENANT,

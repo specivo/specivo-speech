@@ -68,17 +68,34 @@ class Action(enum.StrEnum):
     RETENTION_RUN = "retention.run"
     SCHEMA_MIGRATED = "schema.migrated"
     ROLES_GRANTED = "roles.granted"
+    # Remote engines (added in 0.4.0).
+    KEY_REMOTE_CHANGED = "key.remote_changed"
+    VENDOR_CREDENTIAL_CREATED = "vendor_credential.created"
+    VENDOR_CREDENTIAL_DELETED = "vendor_credential.deleted"
+    REMOTE_DISPATCHED = "remote.dispatched"
 
 
 # The keys ``details`` may carry, per action.
 DETAIL_KEYS: dict[Action, frozenset[str]] = {
-    Action.KEY_CREATED: frozenset({"prefix", "scopes", "operator", "expires_in_days", "requests_per_minute"}),
+    Action.KEY_CREATED: frozenset(
+        {"prefix", "scopes", "operator", "expires_in_days", "requests_per_minute", "remote_allowed"}
+    ),
     Action.KEY_REVOKED: frozenset({"prefix"}),
     Action.KEY_LIMIT_CHANGED: frozenset({"prefix", "requests_per_minute"}),
     Action.TENANT_CREATED: frozenset({"default_language"}),
     Action.TENANT_SUSPENDED: frozenset(),
     Action.TENANT_ACTIVATED: frozenset(),
-    Action.TENANT_SETTINGS_CHANGED: frozenset({"quotas", "retention", "egress_allow_cidrs", "url_fetch_prefixes"}),
+    Action.TENANT_SETTINGS_CHANGED: frozenset(
+        {
+            "quotas",
+            "retention",
+            "egress_allow_cidrs",
+            "url_fetch_prefixes",
+            "remote_vendors",
+            "remote_regions",
+            "remote_own_credentials",
+        }
+    ),
     Action.TENANT_PURGE_REQUESTED: frozenset(),
     Action.TENANT_PURGED: frozenset({"receipt_id", "counts", "blobs"}),
     Action.WEBHOOK_ENDPOINT_CREATED: frozenset({"events", "enabled", "default"}),
@@ -112,6 +129,25 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
     ),
     Action.SCHEMA_MIGRATED: frozenset({"from_revision", "to_revision"}),
     Action.ROLES_GRANTED: frozenset({"roles", "created", "passwords_set"}),
+    Action.KEY_REMOTE_CHANGED: frozenset({"prefix", "remote_allowed"}),
+    Action.VENDOR_CREDENTIAL_CREATED: frozenset({"vendor", "scope", "region", "endpoint_host", "replaced"}),
+    Action.VENDOR_CREDENTIAL_DELETED: frozenset({"vendor", "scope"}),
+    # Every time audio leaves the deployment: which job and file, to which vendor, host and
+    # region, under which credential; how many chunks and milliseconds. Never the audio.
+    Action.REMOTE_DISPATCHED: frozenset(
+        {
+            "job_id",
+            "file_id",
+            "vendor",
+            "endpoint_host",
+            "region",
+            "model",
+            "credential_id",
+            "credential_scope",
+            "chunks",
+            "audio_ms",
+        }
+    ),
 }
 
 ACTOR_KINDS = ("key", "cli", "system")

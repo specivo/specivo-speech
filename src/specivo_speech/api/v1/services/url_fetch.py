@@ -7,7 +7,7 @@ The API never connects to the URL. It checks, in this order:
    ``disabled``);
 2. ``SPEECH_SECRET_KEY``: without it the URL cannot be stored sealed, 503
    ``url_fetch_unavailable``;
-3. the URL's syntax and scheme (``webhooks.egress.parse_url``: no user name, fragment,
+3. the URL's syntax and scheme (``net.egress.parse_url``: no user name, fragment,
    control characters; ``https``, or ``http`` only with ``URL_FETCH_ALLOW_HTTP_LOOPBACK`` for
    local use): 422 ``url_not_allowed``, reason ``invalid_url`` or
    ``scheme_not_allowed``;
@@ -43,11 +43,11 @@ from specivo_speech.core.retention import source_expiry
 from specivo_speech.core.secrets import SecretBox, secret_box
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.net import egress
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import files, tenants, url_fetches
 from specivo_speech.store.repos.idempotency import Created
 from specivo_speech.urlfetch import sealing
-from specivo_speech.webhooks import egress
 
 _REASON_MESSAGES = {
     "disabled": "Fetch by URL is off in this deployment.",

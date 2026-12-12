@@ -56,6 +56,7 @@ REQUEST_BODY = {
                 "alignment_unavailable",
                 "diarization_unavailable",
                 "priority_not_allowed",
+                "policy_forbids_remote",
             ),
             503: ("not_ready",),
         },
@@ -78,5 +79,5 @@ async def create_transcription(
     with 422 (503 `not_ready` while no inference worker runs). Answers 202 with the job, `status:
     queued`, and its `Location`; follow it there."""
     idem = IdempotentCreate(principal.tenant, transcriptions.OPERATION, idempotency_key, settings)
-    answer = await transcriptions.create(request, principal.tenant, principal.key_id, store, idem)
+    answer = await transcriptions.create(request, principal, store, idem)
     return answer.response()

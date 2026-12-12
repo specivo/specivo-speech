@@ -129,6 +129,7 @@ require_batch = require("batch")
 require_operator = require("operator")
 require_recognize = require("recognize")
 require_webhooks = require("webhooks")
+require_admin = require("admin")
 
 WebhookAdmin = Annotated[Principal, Depends(require_webhooks)]
 
@@ -158,6 +159,7 @@ Reader = Annotated[Principal, Depends(require_read)]
 Writer = Annotated[Principal, Depends(require_batch)]
 Operator = Annotated[Principal, Depends(require_operator)]
 WebhookSender = Annotated[Principal, Depends(require_webhook_send)]
+Admin = Annotated[Principal, Depends(require_admin)]
 
 
 def prime_metrics(*, webhook_sends: bool) -> None:

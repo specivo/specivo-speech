@@ -151,6 +151,11 @@ class TranscriptionSettings(ResponseModel):
     word_timings: WordTimings
     diarization: DiarizationSettings
     retention: RetentionSettings
+    processing: str | None = open_string(
+        ("any", "local"),
+        "The request's `processing` (`any` or `local`); absent on jobs submitted before 0.4.0. Added in 0.4.0.",
+        default=None,
+    )
 
 
 class JobExpiry(ResponseModel):
@@ -227,6 +232,36 @@ class TimeMap(ResponseModel):
     )
 
 
+class RemoteUsage(ResponseModel):
+    """What a transcription sent to one remote engine (added in 0.4.0)."""
+
+    vendor: str
+    model: str = Field(description="The catalogue id of the remote model.")
+    calls: int = Field(
+        ge=0,
+        description="Calls that sent audio to the vendor, over every attempt of the job: one per chunk, retries "
+        "and failed calls included.",
+    )
+    failed_calls: int = Field(
+        default=0,
+        ge=0,
+        description="Of `calls`, those that failed after the audio was sent (a timeout, a broken connection, an "
+        "error answer or one that could not be read); the vendor may still bill them.",
+    )
+    audio_ms: int = Field(
+        ge=0,
+        description="Audio in milliseconds: what the vendor billed for a call that succeeded (at most a little over "
+        "the chunk), what was sent for a failed one.",
+    )
+    cost_micros: int | None = Field(
+        default=None,
+        description="Millionths of `currency`: the vendor's figures, else estimates (`cost_estimated`), for the calls "
+        "that succeeded; failed calls carry no cost. Null when no cost is known.",
+    )
+    currency: str | None = None
+    cost_estimated: bool = False
+
+
 class JobResult(ResponseModel):
     transcript_id: uuid.UUID | None = Field(default=None, description="Transcriptions: the transcript.")
     transcript_expires_at: datetime | None = Field(
@@ -234,6 +269,11 @@ class JobResult(ResponseModel):
         description="Transcriptions: when retention deletes the transcript (`request.expiry.transcript_days` after "
         "it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript "
         "is kept until deleted, or is already gone. Added in 0.3.0.",
+    )
+    remote_usage: list[RemoteUsage] | None = Field(
+        default=None,
+        description="Transcriptions that ran a stage on a remote engine: per vendor and model, the calls, the audio "
+        "sent and the cost. Absent when nothing left the deployment. Added in 0.4.0.",
     )
     output_file_ids: list[uuid.UUID] | None = Field(
         default=None,

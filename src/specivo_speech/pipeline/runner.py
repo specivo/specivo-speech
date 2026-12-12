@@ -253,7 +253,15 @@ class Runner:
         records, before, intact = [], "", True
         for planned in plan:
             key = chain(before, planned)
-            record = StageRecord(stage=str(planned.stage), model=_model_of(planned), library=_library_of(planned))
+            location, vendor, region = _place_of(planned)
+            record = StageRecord(
+                stage=str(planned.stage),
+                model=_model_of(planned),
+                library=_library_of(planned),
+                location=location,
+                vendor=vendor,
+                region=region,
+            )
             if planned.not_run is not None:
                 status = "ok" if planned.not_run.status == "ok" else "skipped"
                 records.append(record.but(status=status, reason=planned.not_run.reason, key=key))
@@ -356,8 +364,17 @@ class Runner:
         data = codec.dump(planned.stage, output)
         self._save(planned, data)
         duration_ms = round(elapsed * 1000)
+        # A remote route opened while the stage ran now knows its region.
+        location, vendor, region = _place_of(planned)
         done = self._records[index].but(
-            status="ok", progress=1.0, tries=tries, duration_ms=duration_ms, digest=_digest(data)
+            status="ok",
+            progress=1.0,
+            tries=tries,
+            duration_ms=duration_ms,
+            digest=_digest(data),
+            location=location,
+            vendor=vendor,
+            region=region,
         )
         finished = {"stage": str(planned.stage), "status": "ok", "tries": tries, "duration_ms": duration_ms}
         self._set(index, done, ("stage_finished", finished))
@@ -485,3 +502,14 @@ def _library_of(planned: PlannedStage) -> str | None:
     infos = (route.adapter.info() for route in planned.routes)
     libraries = sorted({f"{i.library} {i.version}" if i.version else i.library for i in infos})
     return ",".join(libraries) if libraries else None
+
+
+def _place_of(planned: PlannedStage) -> tuple[str | None, str | None, str | None]:
+    """Where the stage runs, when an adapter of it is remote: ``remote``, and the vendor
+    and region of the first remote route (``AdapterInfo.extra``); else all None."""
+    for route in planned.routes:
+        info = route.adapter.info()
+        if info.location == "remote":
+            extra = dict(info.extra)
+            return "remote", extra.get("vendor"), extra.get("region")
+    return None, None, None

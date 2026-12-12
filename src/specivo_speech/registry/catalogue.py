@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from specivo_speech.core import operator_only
 from specivo_speech.core.models_dir import CACHE_SUBDIRS
+from specivo_speech.core.remote_policy import Endpoint, endpoints_of
 from specivo_speech.core.settings import ConfigurationError
 
 Kind = Literal["recognizer", "aligner", "diarizer", "vad", "language_id", "punctuator"]
@@ -278,7 +279,7 @@ class ModelEntry(_Frozen):
     languages: tuple[str, ...] = ()
     tier: Tier = "balanced"
     capabilities: dict[str, Any] = Field(default_factory=dict)
-    devices: tuple[Device, ...]
+    devices: tuple[Device, ...] = ()
     pool: str | None = None
     artifacts: tuple[Artifact, ...] = ()
     licence: Licence = Field(default_factory=Licence)
@@ -300,7 +301,9 @@ class ModelEntry(_Frozen):
         if unknown:
             raise ValueError(f"capabilities a {self.kind} does not have: {', '.join(sorted(unknown))}")
         _check_window(self.capabilities.get("max_chunk_ms"))
-        if not self.devices:
+        if self.location == "remote":
+            _check_remote(self)
+        elif not self.devices:
             raise ValueError("at least one device")
         if self.kind in ("recognizer", "aligner") and not self.languages:
             raise ValueError(f"a {self.kind} lists its languages")
@@ -335,12 +338,43 @@ class ModelEntry(_Frozen):
         return next((d for d in self.devices if d.device == name), None)
 
     def cost(self) -> int:
-        """The least memory it needs on any device (the planner's last tie-break)."""
-        return min(d.memory_mb for d in self.devices)
+        """The least memory it needs on any device (the planner's last tie-break); 0 for a
+        remote model, which holds no memory here."""
+        return min((d.memory_mb for d in self.devices), default=0)
 
     def size(self) -> int:
         """Bytes to download (the pinned files of every artifact)."""
         return sum(f.size for a in self.artifacts for f in a.files)
+
+
+_VENDOR = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+# Adapters of remote models are named ``remote-...`` (``engines.remote.ADAPTERS``).
+REMOTE_ADAPTER_PREFIX = "remote-"
+
+
+def _check_remote(entry: ModelEntry) -> None:
+    """A remote model (``location: remote``) names its vendor (the key the tenant and
+    request policies use), runs on a ``remote-...`` adapter, a recogniser only, has no
+    weights to install and no device here, and lists its endpoints well-formed."""
+    if entry.vendor is None or not _VENDOR.match(entry.vendor):
+        raise ValueError("a remote model names its vendor: lower-case letters, digits and '-' (1 to 40)")
+    if not entry.adapter.startswith(REMOTE_ADAPTER_PREFIX):
+        raise ValueError(f"a remote model runs on a '{REMOTE_ADAPTER_PREFIX}...' adapter")
+    if entry.kind != "recognizer":
+        raise ValueError("only recognisers can be remote")
+    if entry.artifacts or entry.devices or entry.gated:
+        raise ValueError("a remote model has no artifacts, devices or gating here")
+    endpoints_of(entry.options)  # the vendor's endpoints and regions, the operator's list
+
+
+def vendor_endpoints(entries: Iterable[ModelEntry], vendor: str) -> tuple[Endpoint, ...]:
+    """Every endpoint the remote entries of ``vendor`` list (the operator's), in order."""
+    found: dict[str, Endpoint] = {}
+    for entry in entries:
+        if entry.location == "remote" and entry.vendor == vendor:
+            for endpoint in endpoints_of(entry.options):
+                found.setdefault(endpoint.url, endpoint)
+    return tuple(found.values())
 
 
 def primary(language: str) -> str:

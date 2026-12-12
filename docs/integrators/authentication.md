@@ -51,6 +51,12 @@ A `401` or a `403` is never retryable with the same key.
   it; do not put a key in a web page or a mobile app.
 - Use one key per client system, so one can be revoked without touching the others, and give
   each an expiry when the operator supports your rotation.
+- A job keeps running after the key that submitted it expires or is revoked, with one
+  exception (added in 0.4.0): a transcription that runs on a
+  [remote engine](index.md) needs its key still valid, with remote engines still allowed, when
+  the audio is sent. Otherwise the job fails with `policy_forbids_remote` and nothing more is
+  sent. Rotate keys so that their expiry does not fall while their remote jobs wait in the
+  queue.
 - Call the API over HTTPS. The operator puts TLS in front of the service.
 - The key's prefix (`ssk_` and the next 8 characters) is what appears in the operator's key list
   and the server logs; the rest never does.

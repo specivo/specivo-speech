@@ -79,6 +79,7 @@ class ErrorCode(StrEnum):
     INVALID_RANGES = "invalid_ranges"  # edits: ranges that conflict, or with the recording (added in 0.2.0)
     PRESET_UNAVAILABLE = "preset_unavailable"  # the media workers' ffmpeg lacks the encoder (added in 0.3.0)
     URL_NOT_ALLOWED = "url_not_allowed"  # fetch by URL: off, or the URL is not on the allow-list (added in 0.4.0)
+    POLICY_FORBIDS_REMOTE = "policy_forbids_remote"  # a pinned remote model the policy does not allow (0.4.0)
     # 429 (added in 0.3.0: rate limits, quotas, admission control)
     RATE_LIMITED = "rate_limited"
     QUOTA_EXCEEDED = "quota_exceeded"
@@ -90,6 +91,7 @@ class ErrorCode(StrEnum):
     BUSY = "busy"
     WEBHOOKS_UNAVAILABLE = "webhooks_unavailable"  # the deployment has no SPEECH_SECRET_KEY
     URL_FETCH_UNAVAILABLE = "url_fetch_unavailable"  # fetch by URL is on without SPEECH_SECRET_KEY (added in 0.4.0)
+    REMOTE_ENGINES_UNAVAILABLE = "remote_engines_unavailable"  # vendor credentials without SPEECH_SECRET_KEY (0.4.0)
     # 504 (recognize)
     DEADLINE_EXCEEDED = "deadline_exceeded"
 

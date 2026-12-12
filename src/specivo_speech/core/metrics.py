@@ -304,12 +304,12 @@ def prime(metric: Counter | Histogram, label_sets: Iterable[Iterable[str]]) -> N
         metric.labels(*(label(v) for v in values))
 
 
-def prime_audio(kind: str, model_ids: Iterable[str | None]) -> None:
+def prime_audio(kind: str, model_ids: Iterable[str | None], location: str = LOCAL) -> None:
     """``speech_audio_seconds_processed_total`` of ``kind`` and each model at 0 (``None``:
-    work without a model). Not with ``METRICS_TENANT_LABEL``: the tenants are not known in
-    advance."""
+    work without a model), at ``location`` (``local``, or ``remote`` for the calls to remote
+    engines). Not with ``METRICS_TENANT_LABEL``: the tenants are not known in advance."""
     if not _tenant_label:
-        prime(AUDIO_PROCESSED, [(kind, model or "", LOCAL, "") for model in model_ids])
+        prime(AUDIO_PROCESSED, [(kind, model or "", location, "") for model in model_ids])
 
 
 def prime_media_seconds(types: Iterable[str]) -> None:

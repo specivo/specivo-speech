@@ -323,12 +323,14 @@ def _status(record: StageRecord, warnings: Sequence[Mapping[str, Any]]) -> tuple
 
 def _ran(record: StageRecord, run: Run) -> dict[str, Any]:
     """Model, library, place and time of a stage that ran."""
-    fields: dict[str, Any] = {"location": "local"}
+    fields: dict[str, Any] = {"location": record.location or "local"}
     if record.model:
         fields["model"] = record.model
     if record.library:
         fields["library"] = record.library
-    if device := run.devices.get(record.stage):
+    if record.location == "remote":  # audio left the deployment: to whom, never a device here
+        fields.update({k: v for k, v in (("vendor", record.vendor), ("region", record.region)) if v})
+    elif device := run.devices.get(record.stage):
         fields["device"] = device
     if record.duration_ms is not None:
         fields["duration_ms"] = record.duration_ms

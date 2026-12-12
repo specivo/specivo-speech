@@ -46,7 +46,7 @@ from specivo_speech.core import pools
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import id_time, new_id
 from specivo_speech.core.retention import stored_secs
-from specivo_speech.core.settings import load_engine_settings
+from specivo_speech.core.settings import load_engine_settings, load_remote_settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import recognition_audio
 from specivo_speech.pipeline import planner
@@ -60,7 +60,7 @@ from specivo_speech.store.repos.transcripts import NewTranscript
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.transcript import build, storage, v1
-from specivo_speech.workers import inference
+from specivo_speech.workers import inference, remote_job
 from specivo_speech.workers.steps import LostClaim, hand_over, input_file, release_source, remove_quietly
 from specivo_speech.workers.supervisor import StopSignal
 
@@ -279,6 +279,7 @@ def _audio_ref(audio: _Audio) -> AudioRef:
 def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | None) -> _Outcome:
     """The job's stages through the runner (the model is loaded inside, untimed)."""
     job_plan = Plan.from_json(job.row.plan)
+    manager = _bound(job.row, job_plan, manager)
     planned = inference.stages(job_plan, manager, _audio_ref(audio), vad_options(), detection_policy())
     result = inference.run(job, planned, _audio_ref(audio), scratch, getattr(manager, "device", ""))
     record = result.record(StageName.RECOGNITION)
@@ -302,6 +303,7 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
         "transcribe_secs": round(transcribe_secs, 3),
         "device": manager.device,
         "warnings": warnings,
+        **_remote_facts(manager),
     }
     output = build.Output(
         segments=segments,
@@ -312,6 +314,17 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
         stage_fields={"language_id": _language_id_fields(job_plan, detection)},
     )
     return _Outcome(plan=job_plan, language=language, output=output, transcribe_secs=transcribe_secs, facts=facts)
+
+
+def _bound(job: JobRow, job_plan: Plan, manager: Any) -> Any:
+    """The pool as this job sees it: with its remote models' adapters (``remote_job``)."""
+    return remote_job.bind(job, job_plan, manager, load_remote_settings)
+
+
+def _remote_facts(manager: Any) -> dict[str, Any]:
+    """The job's result: what each remote engine was sent (none: nothing)."""
+    summary = manager.remote_usage() if isinstance(manager, remote_job.JobPool) else []
+    return {"remote_usage": summary} if summary else {}
 
 
 def _language_id_fields(job_plan: Plan, detection: Detection | None) -> dict[str, Any]:

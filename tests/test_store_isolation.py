@@ -46,6 +46,7 @@ from specivo_speech.store.repos import (
     transcripts,
     url_fetches,
     usage,
+    vendor_credentials,
     webhook_deliveries,
     webhook_endpoints,
     workers,
@@ -76,6 +77,7 @@ REPOSITORIES: tuple[ModuleType, ...] = (
     transcripts,
     url_fetches,
     usage,
+    vendor_credentials,
     webhook_deliveries,
     webhook_endpoints,
     workers,
@@ -295,6 +297,7 @@ def test_every_tenant_table_is_marked() -> None:
         "webhook_deliveries",
         "deletion_receipts",
         "url_fetches",
+        "vendor_credentials",
     }
     assert all(t.info.get("tenant_scoped") for t in TENANT_TABLES)
 
@@ -429,7 +432,13 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
         pending = files.create_pending(conn, north.context, files.NewPendingFile(id=new_id()))
         url_fetches.add(conn, north.context, pending.id, "sealed", "media.example.com")
         fetching = url_fetches.claim_due(conn, 10, 60)
+        credential = vendor_credentials.put(
+            conn,
+            north.context,
+            vendor_credentials.NewCredential(new_id(), "example-cloud", "https://api.example.com/v1", "sealed"),
+        )
     return {
+        "credential": credential.id,
         "pending": pending.id,
         "fetch_lease": fetching[0].lease_token,
         "endpoint": endpoint.id,
@@ -641,6 +650,19 @@ MATRIX = {
         lambda c, t, d: url_fetches.lease_state(c, t, d["pending"], d["fetch_lease"]),
         url_fetches.GONE,
     ),
+    "vendor_credentials.get_for_vendor": (
+        lambda c, t, d: vendor_credentials.get_for_vendor(c, t, "example-cloud"),
+        None,
+    ),
+    "vendor_credentials.list_own": (lambda c, t, d: vendor_credentials.list_own(c, t), []),
+    "vendor_credentials.delete_own": (lambda c, t, d: vendor_credentials.delete_own(c, t, d["credential"]), None),
+    "vendor_credentials.effective": (
+        lambda c, t, d: vendor_credentials.effective(c, t, "example-cloud", own=True, sealed=True),
+        None,
+    ),
+    "vendor_credentials.by_vendor": (lambda c, t, d: vendor_credentials.by_vendor(c, t, own=True), {}),
+    "keys.remote_still_allowed": (lambda c, t, d: keys.remote_still_allowed(c, t, d["key"]), False),
+    "usage.remote_calls": (lambda c, t, d: usage.remote_calls(c, t, d["job"]), []),
     "url_fetches.finish": (
         lambda c, t, d: url_fetches.finish(
             c, t, d["pending"], lease_token=d["fetch_lease"], outcome=url_fetches.Outcome("timeout", None, None)
@@ -669,6 +691,7 @@ WRITERS = {
     "deletions.announce_jobs",
     "deletions.record_purge",
     "url_fetches.add",
+    "vendor_credentials.put",
 }
 
 
@@ -719,6 +742,8 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
         delivery = webhook_deliveries.get(conn, north.context, north_data["delivery"])
         assert delivery is not None and (delivery.status, delivery.attempts) == ("pending", 0)
         assert outbox.take(conn, north.context, north_data["event"]) is not None
+        credential = vendor_credentials.get_for_vendor(conn, north.context, "example-cloud")
+        assert credential is not None and credential.id == north_data["credential"]
 
 
 def test_touch_last_used_of_another_tenants_key_changes_nothing(north_data, south: Tenant) -> None:

@@ -18,6 +18,7 @@
     specivo-speech keys list [--tenant NAME]
     specivo-speech keys revoke PREFIX [--tenant NAME]
     specivo-speech keys limit PREFIX --requests-per-minute 120   # or "none"
+    specivo-speech keys create ... --allow-remote   # remote engines: `specivo-speech remote --help`
 
 Quotas (added in 0.3.0, ``core.quotas``): a tenant's own value wins over the deployment's
 default (``TENANT_*`` settings); 0 is no limit, ``default`` removes the tenant's value. A key
@@ -148,6 +149,11 @@ def keys_parser() -> argparse.ArgumentParser:
     p.add_argument("--expires-in-days", type=int, default=None, help="the key stops working after this many days")
     p.add_argument("--requests-per-minute", type=int, default=None, help="the key's own rate limit (0 or unset: none)")
     p.add_argument("--create-tenant", action="store_true", help="create the tenant when it does not exist")
+    p.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="the key may send audio to remote engines its tenant allows (`specivo-speech remote --help`)",
+    )
     p = sub.add_parser("list", help="list keys (never the keys themselves)")
     p.add_argument("--tenant", default=None)
     p = sub.add_parser("limit", help="set or remove the rate limit of one key by its prefix")
@@ -279,7 +285,7 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
 
 
 # ``tenants.policy`` key of the egress allowance; a test keeps it equal to
-# ``webhooks.egress.TENANT_POLICY_KEY`` (that module needs the server extra).
+# ``net.egress.TENANT_POLICY_KEY`` (that module needs the server extra).
 EGRESS_KEY = "egress_allow_cidrs"
 _UNCHANGED: Any = object()
 
@@ -296,7 +302,7 @@ def _egress_value(text: str | None) -> Any:
     if word == "none":
         return []
     from specivo_speech.core.settings_webhooks import WebhookSettings
-    from specivo_speech.webhooks.egress import parse_networks, within_any
+    from specivo_speech.net.egress import parse_networks, within_any
 
     try:
         networks = parse_networks([part for part in text.split(",") if part.strip()])
@@ -393,7 +399,7 @@ def _show(conn: Any, args: argparse.Namespace) -> int:
         for name in quotas.QUOTAS:
             own = quotas.own_value(row.quotas, name)
             print(f"{name:28} {'default' if own is None else own}")
-        for key in (EGRESS_KEY, URL_FETCH_KEY):
+        for key in (EGRESS_KEY, URL_FETCH_KEY, "remote_vendors", "remote_regions"):
             print(f"{key:28} {_policy_shown(row.policy.get(key))}")
         return 0
     return _usage(conn, row.id, args)
@@ -474,6 +480,8 @@ def _create_key(conn: Any, args: argparse.Namespace) -> int:
         return _fail(f"tenant {args.tenant!r} has a key named {args.name!r}; pick another name")
     expires_in = None if args.expires_in_days is None else args.expires_in_days * 86400
     row, key = keys.create(conn, context, name=args.name, scopes=scopes, expires_in_secs=expires_in)
+    if args.allow_remote:
+        keys.set_remote_allowed(conn, row.prefix, True)
     if rpm:
         keys.set_rate_limits(conn, row.prefix, {"requests_per_minute": rpm})
     _audit(
@@ -486,6 +494,7 @@ def _create_key(conn: Any, args: argparse.Namespace) -> int:
         operator=args.operator,
         expires_in_days=args.expires_in_days,
         requests_per_minute=rpm or None,
+        remote_allowed=args.allow_remote or None,
     )
     print(key)
     print(_STORE_HINT, file=sys.stderr)

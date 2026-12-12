@@ -8,6 +8,7 @@
     specivo-speech tenants create NAME
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize
     specivo-speech models list | install MODEL_ID... | verify [MODEL_ID...]
+    specivo-speech remote credentials add|list|remove | tenant NAME | key PREFIX on|off | show NAME
     specivo-speech retention backfill [--dry-run]
     specivo-speech audit list [--tenant ID] [--action A] [--limit N] | retention [DAYS]
     specivo-speech roles list | sql | grant [--create] [--rotate]
@@ -44,6 +45,7 @@ commands:
   tenants       manage tenants
   keys          manage the API keys of tenants
   models        list, install and verify models in the models directory (MODELS_DIR)
+  remote        remote engines: vendor credentials, tenant and key policy
   retention     date rows stored before 0.2.0 (backfill; --dry-run first)
   audit         read the audit log, set how long it is kept
   roles         the database roles of the processes (grant, list, sql)
@@ -207,6 +209,12 @@ def _models(argv: Sequence[str]) -> int:
     return main(list(argv))
 
 
+def _remote(argv: Sequence[str]) -> int:
+    from specivo_speech.cli.remote import main
+
+    return main(list(argv))
+
+
 def _retention(argv: Sequence[str]) -> int:
     from specivo_speech.cli.retention import main
 
@@ -240,6 +248,7 @@ COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
     "tenants": _tenants,
     "keys": _keys,
     "models": _models,
+    "remote": _remote,
     "retention": _retention,
     "audit": _audit,
     "roles": _roles,

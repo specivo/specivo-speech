@@ -60,6 +60,10 @@ API_ROUTES = API_OPEN | {
     ("POST", "/v1/edits"),
     ("GET", "/v1/deletion-receipts/{receipt_id}"),
     ("DELETE", "/v1/transcripts/{transcript_id}"),
+    # Added in 0.4.0.
+    ("POST", "/v1/vendor-credentials"),
+    ("GET", "/v1/vendor-credentials"),
+    ("DELETE", "/v1/vendor-credentials/{credential_id}"),
 }
 
 REALTIME_OPEN = {

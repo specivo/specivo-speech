@@ -35,10 +35,10 @@ from specivo_speech.core.settings_security import check_prefix
 
 @dataclass(frozen=True)
 class Grant:
-    """Rights on one table: SELECT, INSERT (every column, or these), UPDATE (every
-    column, or these), DELETE."""
+    """Rights on one table: SELECT (every column, or these), INSERT (every column, or
+    these), UPDATE (every column, or these), DELETE."""
 
-    select: bool = False
+    select: bool | tuple[str, ...] = False
     insert: bool | tuple[str, ...] = False
     update: bool | tuple[str, ...] = False
     delete: bool = False
@@ -47,7 +47,11 @@ class Grant:
         kind, _, column = privilege.partition("(")
         column = column.rstrip(")")
         if kind == "SELECT":
-            return self.select
+            # A statement's reads are checked per table (``tests/role_guard.py``); column
+            # limits are proven against the database (``tests/test_db_roles.py``).
+            if not column:
+                return bool(self.select)
+            return self.select is True or (isinstance(self.select, tuple) and column in self.select)
         if kind == "DELETE":
             return self.delete
         if kind == "LOCK":  # FOR UPDATE / FOR SHARE: UPDATE on at least one column
@@ -58,10 +62,17 @@ class Grant:
         return rights is True or (isinstance(rights, tuple) and column in rights)
 
 
-def g(letters: str, *, insert: tuple[str, ...] | None = None, update: tuple[str, ...] | None = None) -> Grant:
-    """``g("SIUD")``: the letters of the rights; ``insert=``/``update=`` limit those to columns."""
+def g(
+    letters: str,
+    *,
+    select: tuple[str, ...] | None = None,
+    insert: tuple[str, ...] | None = None,
+    update: tuple[str, ...] | None = None,
+) -> Grant:
+    """``g("SIUD")``: the letters of the rights; ``select=``/``insert=``/``update=`` limit
+    those to columns."""
     return Grant(
-        select="S" in letters,
+        select=select if select is not None else "S" in letters,
         insert=insert if insert is not None else "I" in letters,
         update=update if update is not None else "U" in letters,
         delete="D" in letters,
@@ -90,6 +101,12 @@ _LOCK_ONLY = ("updated_at",)
 _READ = g("S")
 _KEY_USE = g("S", update=("last_used_at",))
 _AUDIT = g("", insert=AUDIT_INSERT)
+# Vendor credentials (remote engines, 0.4.0) without their sealed secret: what the API reads
+# (it writes a tenant's secret, never reads one back; only the worker opens one for a job).
+_CREDENTIAL_META = ("id", "vendor", "label", "endpoint", "region", "created_at", "updated_at")
+_CREDENTIAL_PUT = ("id", "created_at", "label", "endpoint", "region", "sealed_secret", "updated_at")
+# What the worker reads of the submitting key, to check it again before audio leaves.
+_KEY_REMOTE = ("id", "tenant_id", "remote_allowed", "revoked_at", "expires_at")
 _JOB_WORK = {
     "alembic_version": _READ,
     "deletion_receipts": g("SIU"),
@@ -119,13 +136,24 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "transcripts": g("SU"),
         "url_fetches": g("SIU"),
         "usage_records": _READ,
+        "vendor_credentials": g("ID", select=("tenant_id", *_CREDENTIAL_META), update=_CREDENTIAL_PUT),
+        "deployment_vendor_credentials": g("", select=_CREDENTIAL_META),
         "webhook_deliveries": g("SI"),
         "webhook_endpoints": g("SIUD"),
         "workers": _READ,
     },
     # A batch daemon with the inference pool (and maybe the media pool): runs jobs, writes
-    # transcripts. No keys, webhook endpoints, idempotency keys or audit log.
-    "worker": {**_JOB_WORK, "transcripts": g("SI")},
+    # transcripts. No keys, webhook endpoints or idempotency keys. For remote engines (0.4.0)
+    # it reads vendor credentials and the remote permission of the job's key (those columns
+    # only), and writes the audit row of each dispatch (insert only).
+    "worker": {
+        **_JOB_WORK,
+        "api_keys": g("", select=_KEY_REMOTE),
+        "transcripts": g("SI"),
+        "vendor_credentials": _READ,
+        "deployment_vendor_credentials": _READ,
+        "audit_log": _AUDIT,
+    },
     # A daemon with the media pool only (it runs ffmpeg on clients' files): jobs and files.
     # No keys, transcripts, webhook endpoints or audit log.
     "media": dict(_JOB_WORK),
@@ -153,6 +181,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "transcripts": g("SUD"),
         "url_fetches": g("SUD"),
         "usage_records": _READ,
+        "vendor_credentials": g("SD"),
         "webhook_deliveries": g("SIUD"),
         "webhook_endpoints": g("SUD"),
         "workers": g("SIUD"),
@@ -190,9 +219,7 @@ def _columns(columns: tuple[str, ...], quote: Callable[[str], str]) -> str:
 
 def _table_grants(grant: Grant) -> list[tuple[str, tuple[str, ...] | None]]:
     out: list[tuple[str, tuple[str, ...] | None]] = []
-    if grant.select:
-        out.append(("SELECT", None))
-    for kind, rights in (("INSERT", grant.insert), ("UPDATE", grant.update)):
+    for kind, rights in (("SELECT", grant.select), ("INSERT", grant.insert), ("UPDATE", grant.update)):
         if rights is True:
             out.append((kind, None))
         elif rights:
@@ -447,18 +474,33 @@ def _wanted(grant: Grant, privilege: str, cols: list[str]) -> set[str]:
     return set()
 
 
+def _table_held(conn: Connection, name: str, table: str, privilege: str) -> bool:
+    return bool(
+        conn.execute(
+            text("SELECT has_table_privilege(:who, :t, :p)"), {"who": name, "t": table, "p": privilege}
+        ).scalar_one()
+    )
+
+
+def _columns_held(conn: Connection, name: str, table: str, cols: list[str], privilege: str) -> set[str]:
+    found = conn.execute(
+        text("SELECT c FROM unnest(CAST(:cols AS text[])) c WHERE has_column_privilege(:who, :t, c, :p)"),
+        {"cols": cols, "who": name, "t": table, "p": privilege},
+    )
+    return {r[0] for r in found}
+
+
 def _held(conn: Connection, name: str, table: str, cols: list[str]) -> dict[str, set[str]]:
+    """``""`` for a right on the whole table, else the columns it is held on (SELECT,
+    INSERT, UPDATE may be granted per column)."""
     held: dict[str, set[str]] = {}
     for privilege in _PRIVILEGES:
         if privilege in ("INSERT", "UPDATE"):
-            found = conn.execute(
-                text("SELECT c FROM unnest(CAST(:cols AS text[])) c WHERE has_column_privilege(:who, :t, c, :p)"),
-                {"cols": cols, "who": name, "t": table, "p": privilege},
-            )
-            held[privilege] = {r[0] for r in found}
+            held[privilege] = _columns_held(conn, name, table, cols, privilege)
+        elif _table_held(conn, name, table, privilege):
+            held[privilege] = {""}
+        elif privilege == "SELECT":
+            held[privilege] = _columns_held(conn, name, table, cols, privilege)
         else:
-            can = conn.execute(
-                text("SELECT has_table_privilege(:who, :t, :p)"), {"who": name, "t": table, "p": privilege}
-            ).scalar_one()
-            held[privilege] = {""} if can else set()
+            held[privilege] = set()
     return held

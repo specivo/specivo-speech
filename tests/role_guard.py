@@ -44,7 +44,7 @@ PACKAGE = Path(__file__).resolve().parents[1] / "src" / "specivo_speech"
 _TABLES = {t.name for t in metadata.sorted_tables} | {"alembic_version"}
 
 MEDIA_JOBS = ("media_job", "conversion_job", "edit_job", "media_steps")
-INFERENCE_JOBS = ("transcribe_job", "inference")
+INFERENCE_JOBS = ("transcribe_job", "inference", "remote_job")
 AUTH = ("api/auth.py", "api/v1/security.py", "api/rate_limit.py")
 
 

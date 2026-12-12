@@ -150,6 +150,10 @@ AUDIT_ACTIONS = (
     "retention.run",
     "schema.migrated",
     "roles.granted",
+    "key.remote_changed",
+    "vendor_credential.created",
+    "vendor_credential.deleted",
+    "remote.dispatched",
 )
 AUDIT_ACTORS = ("key", "cli", "system")
 

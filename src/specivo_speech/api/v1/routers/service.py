@@ -7,12 +7,14 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 from fastapi.responses import Response
 
+from specivo_speech.api.auth import Principal
 from specivo_speech.api.blobs import Blobs
 from specivo_speech.api.v1.routers._contract import OPERATOR, READ, route
 from specivo_speech.api.v1.schemas.admin import AdminStatus, AuditLogPage, AuditLogQuery
 from specivo_speech.api.v1.schemas.health import Liveness, Readiness
 from specivo_speech.api.v1.schemas.service import Capabilities, ModelList
-from specivo_speech.api.v1.services import audit_log, capabilities, status
+from specivo_speech.api.v1.security import Reader
+from specivo_speech.api.v1.services import audit_log, capabilities, remote, status
 from specivo_speech.api.v1.settings import ApiSettings
 from specivo_speech.core import metrics
 from specivo_speech.store.engine import abegin
@@ -78,24 +80,28 @@ probes.add_api_route(
     tags=["models"],
     **route(scope=READ),
 )
-async def get_capabilities(settings: ApiSettings) -> Capabilities:
+async def get_capabilities(principal: Reader, settings: ApiSettings) -> Capabilities:
     """The models the running workers have installed, the pools, and the coverage table: for each language,
     which recognisers, aligners and language detection there are. A transcription is planned against
     exactly this, so a client can see before it submits that a language has no aligner here. Empty
-    `models` while no inference worker is running."""
-    return capabilities.capabilities(await _snapshot(settings), settings)
+    `models` while no inference worker is running. Remote models are listed only when the deployment, the
+    tenant's vendor allow-list and this key allow their vendor and a credential exists (`features.remote_engines`;
+    added in 0.4.0)."""
+    return capabilities.capabilities(await _snapshot(settings, principal), settings)
 
 
 @router.get("/models", response_model=ModelList, summary="List models", tags=["models"], **route(scope=READ))
-async def list_models(settings: ApiSettings) -> ModelList:
+async def list_models(principal: Reader, settings: ApiSettings) -> ModelList:
     """The `models` part of `GET /v1/capabilities`: the catalogue entries the running workers have
     installed, with devices, memory and licence."""
-    return capabilities.models(await _snapshot(settings))
+    return capabilities.models(await _snapshot(settings, principal))
 
 
-async def _snapshot(settings: ApiSettings) -> capabilities.Snapshot:
-    async with abegin() as conn:
-        return await conn.run_sync(capabilities.snapshot, capabilities.catalogue_of(settings))
+async def _snapshot(settings: ApiSettings, principal: Principal) -> capabilities.Snapshot:
+    async with abegin(principal.tenant) as conn:
+        return await conn.run_sync(
+            remote.snapshot_for, principal.tenant, settings, key_allowed=principal.remote_allowed
+        )
 
 
 @router.get(

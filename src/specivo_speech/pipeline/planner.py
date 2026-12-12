@@ -8,7 +8,8 @@ here (``PlanRefused``, a 422 at submit), never after the job waited in the queue
 
 Rules, in order (the models and routing design page, section 4):
 
-1. Policy: only local models exist yet, so nothing is removed.
+1. Policy: the caller removes the remote models the request's policy does not allow
+   from ``available`` first (``api.v1.services.transcriptions``; ``core.remote_policy``).
 2. Pins: a pinned model that is unknown or not available is ``model_unavailable``; one
    that does not cover the language is ``unsupported_language``. Never a substitute.
 3. Language: recognisers that list the language. For ``auto`` (or a candidate list,
@@ -255,9 +256,10 @@ def _pinned(
 
 def _serves(entry: ModelEntry, language: str, candidates: Sequence[str] = ()) -> bool:
     """A recogniser can take this request's language: for ``auto``, it detects the
-    language and covers every candidate."""
+    language and covers every candidate. A remote model never detects (no audio leaves
+    only to find its language); a detected language may still be routed to one."""
     if language == AUTO:
-        return entry.detects_language and all(entry.covers(c) for c in candidates)
+        return entry.location == "local" and entry.detects_language and all(entry.covers(c) for c in candidates)
     return entry.covers(language)
 
 
@@ -356,9 +358,10 @@ def _pinned_recognizer(entry: ModelEntry, request: Request, available: Available
     uncovered = [c for c in request.candidates if not entry.covers(c)]
     if uncovered:
         raise _unsupported(uncovered[0], available, entry.id)
-    if language == AUTO and not entry.detects_language and len(entry.languages) == 1:
+    detects = entry.detects_language and entry.location == "local"
+    if language == AUTO and not detects and len(entry.languages) == 1:
         language = entry.languages[0]  # a model of one language, pinned: its language
-    elif language == AUTO and not entry.detects_language:
+    elif language == AUTO and not detects:
         raise _no_detection(request, available)
     elif not _serves(entry, language, request.candidates):
         raise _unsupported(language, available, entry.id)

@@ -190,10 +190,12 @@ def _model_pool(settings: DaemonSettings) -> Any:
         budget.source,
         settings.aligners_kept,
     )
+    models = catalogue.load(settings.models_overlay_dir)
     return ModelPool(
         device=settings.device,
         compute_type=settings.compute_type,
-        catalogue=catalogue.load(settings.models_overlay_dir),
+        catalogue=models,
+        remote=_remote_models(settings, models),
         models_dir=settings.models_dir,
         diarize_device=settings.diarize_device,
         budget=budget,
@@ -204,6 +206,21 @@ def _model_pool(settings: DaemonSettings) -> Any:
         if settings.gigaam_batch_size is not None
         else GIGAAM_DECODE_BATCH_SIZE,
     )
+
+
+def _remote_models(settings: DaemonSettings, models: Any) -> tuple[str, ...]:
+    """The catalogue's remote models this worker registers: none unless
+    ``REMOTE_ENGINES_ENABLED``; an entry an adapter here cannot run is logged and left out."""
+    if not settings.remote_engines_enabled:
+        return ()
+    from specivo_speech.engines import remote
+
+    for entry in models:
+        if entry.location == "remote" and (why := remote.problem(entry)) is not None:
+            log.error("Remote model %s is not offered: %s", entry.id, why)
+    found = tuple(e.id for e in remote.runnable(models))
+    log.info("Remote engines are on; remote models offered: %s", ", ".join(found) or "none")
+    return found
 
 
 def _load_warm(manager: Any, warm: tuple[str, ...]) -> None:
@@ -268,6 +285,9 @@ def prime_metrics(worker_pools: Sequence[str], manager: Any) -> None:
         manager.prime_metrics(entries)
         stage_runner.prime_metrics(entries, manager.device)
         metrics.prime_audio(pools.TRANSCRIPTION, [e.id for e in entries if e.kind == "recognizer"])
+        remote_ids = tuple(getattr(manager, "remote", ()))
+        if remote_ids:  # the calls to remote engines (``remote_call`` records, added in 0.4.0)
+            metrics.prime_audio("remote_call", remote_ids, location="remote")
 
 
 def _mark_stopped(worker_id: uuid.UUID) -> None:

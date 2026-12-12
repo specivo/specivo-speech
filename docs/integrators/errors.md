@@ -38,7 +38,7 @@ Every error of `/v1` has the same body:
 |---|---|---|
 | 400 | `bad_request`: unparsable JSON or multipart, a bad cursor, both `job_id` and `file_id` on the webhook delivery list (added in 0.3.0); `bad_audio` (recognize, added in 0.2.0): the body is not decodable audio | No |
 | 401 | `unauthorized`: no key, or unknown, revoked, expired, or of a suspended tenant | No |
-| 403 | `insufficient_scope`, `address_not_allowed`, `forbidden` | No |
+| 403 | `insufficient_scope`, `address_not_allowed`, `forbidden`, `policy_forbids_remote` (added in 0.4.0: `POST /v1/vendor-credentials` when your tenant may not use credentials of its own, `details.level: tenant`, or your key may not use remote engines, `details.level: key`) | No |
 | 404 | `not_found`: unknown id, or another tenant's | No |
 | 405 | `method_not_allowed` | No |
 | 408 | `request_timeout`: an upload arrived too slowly; the connection is closed | Yes |
@@ -46,10 +46,10 @@ Every error of `/v1` has the same body:
 | 410 | `transcript_expired`: the transcript was deleted by retention; `transcript_deleted`: it was deleted with `DELETE /v1/transcripts/{id}` (both added in 0.2.0, see [Retention](retention.md)) | No |
 | 413 | `too_large`: body, file or transcript rendering above the deployment's limit (`details.max_bytes` for a transcript); added in 0.3.0, with `details.quota`: a job whose audio alone passes an audio quota, or a tenant's storage quota (`storage_gb`) | No |
 | 415 | `unsupported_media_type` | No |
-| 422 | `invalid_params` (with `fields`), `unsupported_language`, `language_detection_unavailable` (added in 0.2.0), `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed`, `invalid_ranges` (edits, added in 0.2.0), `preset_unavailable` (conversions and edits, added in 0.3.0: the media workers' ffmpeg lacks the preset's encoder; `details.preset`) | No |
+| 422 | `invalid_params` (with `fields`), `unsupported_language`, `language_detection_unavailable` (added in 0.2.0), `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed`, `invalid_ranges` (edits, added in 0.2.0), `preset_unavailable` (conversions and edits, added in 0.3.0: the media workers' ffmpeg lacks the preset's encoder; `details.preset`), `policy_forbids_remote` (added in 0.4.0: a pinned remote model the processing policy does not allow; `details.stage`, `details.model`, `details.vendor`, `details.level`: `deployment`, `request`, `key`, `tenant`, `credential` or `region`) | No |
 | 429 | Added in 0.3.0. `rate_limited`: the key's or tenant's requests per minute, the webhook `test`/`redeliver` limit, or too many failed keys from your address; `queue_full`: the tenant's or the pool's queue limits (`Retry-After` fixed by the deployment, 60 seconds by default); `quota_exceeded`: the tenant's audio of the UTC day or month, or its recognize seconds of the UTC day (`Retry-After` until the next UTC day or month). See [Rate limits and quotas](limits.md) | Yes, after `Retry-After` |
 | 500 | `internal_error` | Yes |
-| 503 | `not_ready` (no inference worker, the database unavailable; recognize: the pinned models are loading), `busy` (too many uploads or renderings at once; no free database connection within the pool's wait; recognize: the model's waiting room is full), `webhooks_unavailable` (added in 0.2.0: the deployment has no secret key for webhooks) | Yes, after `Retry-After` |
+| 503 | `not_ready` (no inference worker, the database unavailable; recognize: the pinned models are loading), `busy` (too many uploads or renderings at once; no free database connection within the pool's wait; recognize: the model's waiting room is full), `webhooks_unavailable` (added in 0.2.0: the deployment has no secret key for webhooks), `remote_engines_unavailable` (added in 0.4.0: vendor credentials cannot be stored without the deployment's secret key) | Yes, after `Retry-After` |
 | 504 | `deadline_exceeded` (recognize, added in 0.2.0): no result within the deadline | Yes |
 
 `invalid_language` and `format_unavailable` are reserved codes, not raised in this release.
@@ -78,6 +78,9 @@ exception is written only to the server log.
 | `handover_limit` | The job moved between worker pools too often | Report it |
 | `model_not_installed` | A worker lacks a model the plan needs | After the operator installs it |
 | `no_speech` | No speech was found | No |
+| `policy_forbids_remote` | Added in 0.4.0. The processing policy no longer allowed the remote engine while the job ran (the deployment, the tenant, its regions or the key changed after the submit, or the vendor credential was removed or replaced); nothing more was sent from then on | No |
+| `remote_unavailable` | Added in 0.4.0. The remote engine could not be used: the worker does not offer it, its credential does not open, or its endpoint's address was refused; nothing was sent | After the operator fixes it |
+| `remote_refused` | Added in 0.4.0. The remote engine's vendor refused the request or answered something that is not a transcription | Per `retryable` |
 | `unsupported_language`, `alignment_unavailable`, `diarization_unavailable` | A required stage had no model when the job ran | After the operator installs one |
 | `stage_failed`, `transcription_failed` | A stage failed | Per `retryable` |
 | `worker_crashed` | The job made its worker die repeatedly (most likely memory) | Not as is |
