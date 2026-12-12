@@ -325,7 +325,7 @@ def test_the_housekeeper_primes_before_its_loops_start(monkeypatch: pytest.Monke
     from specivo_speech.housekeeper import main as housekeeper
 
     order: list[str] = []
-    monkeypatch.setattr(housekeeper, "prime_metrics", lambda *, webhooks: order.append("prime"))
+    monkeypatch.setattr(housekeeper, "prime_metrics", lambda **_: order.append("prime"))
 
     class Loop:
         def start(self) -> Loop:

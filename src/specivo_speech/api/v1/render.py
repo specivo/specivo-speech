@@ -10,7 +10,14 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from specivo_speech.api.v1.schemas.files import FileResource, FileStatus, MediaInfo
+from specivo_speech.api.v1.schemas.files import (
+    FetchError,
+    FetchStatus,
+    FileFetch,
+    FileResource,
+    FileStatus,
+    MediaInfo,
+)
 from specivo_speech.api.v1.schemas.jobs import (
     JobError,
     JobEvent,
@@ -22,13 +29,46 @@ from specivo_speech.api.v1.schemas.jobs import (
     JobWarning,
 )
 from specivo_speech.api.v1.schemas.webhooks import WebhookDelivery, WebhookEndpoint
+from specivo_speech.store.repos.url_fetches import FetchState
 from specivo_speech.store.rows import FileRow, JobEventRow, JobRow, WebhookDeliveryRow, WebhookEndpointRow
 
 log = logging.getLogger("api.render")
 
 
-def file_resource(row: FileRow) -> FileResource:
+# Messages of a fetch's error codes: fixed, never with the URL.
+FETCH_MESSAGES = {
+    "url_not_allowed": "A redirect led off this tenant's allow-list, or changed the scheme.",
+    "address_not_allowed": "The URL's host resolves to an address this deployment does not call.",
+    "unresolvable": "The URL's host could not be resolved.",
+    "too_many_redirects": "The URL redirected more than 3 times.",
+    "http_status": "The server did not answer 200.",
+    "bad_response": "The server's answer could not be used (an encoded body, a bad length or redirect).",
+    "too_large": "The body is larger than this deployment fetches.",
+    "quota_exceeded": "The file would pass this tenant's storage quota.",
+    "timeout": "The server did not answer in time.",
+    "connection_failed": "The connection to the server failed.",
+    "tls_failed": "The TLS handshake failed.",
+    "invalid_url": "The URL is not valid.",
+    "scheme_not_allowed": "Only https URLs are fetched.",
+    "secret_unavailable": "The stored URL cannot be opened (SPEECH_SECRET_KEY changed).",
+    "file_gone": "The file was deleted before it was fetched.",
+    "internal_error": "The fetch failed inside the service.",
+}
+
+
+def file_fetch(state: FetchState | None) -> FileFetch | None:
+    if state is None:
+        return None
+    error = None
+    if state.last_error is not None:
+        message = FETCH_MESSAGES.get(state.last_error, "The fetch failed.")
+        error = FetchError(code=state.last_error, message=message, http_status=state.last_status_code)
+    return FileFetch(status=FetchStatus(state.status), host=state.host, attempts=state.attempts, error=error)
+
+
+def file_resource(row: FileRow, fetch: FetchState | None = None) -> FileResource:
     return FileResource(
+        fetch=file_fetch(fetch),
         id=row.id,
         status=FileStatus(row.status),
         role=row.role,

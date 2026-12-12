@@ -432,6 +432,25 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "urlfetch (the outbound GET of fetch by URL) imports only core and the egress checks"
+type = "forbidden"
+source_modules = ["specivo_speech.urlfetch"]
+forbidden_modules = [
+    "specivo_speech.api",
+    "specivo_speech.blob",
+    "specivo_speech.store",
+    "specivo_speech.queue",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.pipeline",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.housekeeper",
+    "specivo_speech.cli",
+    "fastapi",
+]
+
+[[tool.importlinter.contracts]]
 name = "housekeeper (sweeps, purges, webhook delivery) imports no engine, worker, media tool or API route"
 type = "forbidden"
 source_modules = ["specivo_speech.housekeeper"]

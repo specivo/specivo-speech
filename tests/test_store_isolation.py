@@ -44,6 +44,7 @@ from specivo_speech.store.repos import (
     purges,
     tenants,
     transcripts,
+    url_fetches,
     usage,
     webhook_deliveries,
     webhook_endpoints,
@@ -73,6 +74,7 @@ REPOSITORIES: tuple[ModuleType, ...] = (
     purges,
     tenants,
     transcripts,
+    url_fetches,
     usage,
     webhook_deliveries,
     webhook_endpoints,
@@ -292,6 +294,7 @@ def test_every_tenant_table_is_marked() -> None:
         "webhook_endpoints",
         "webhook_deliveries",
         "deletion_receipts",
+        "url_fetches",
     }
     assert all(t.info.get("tenant_scoped") for t in TENANT_TABLES)
 
@@ -423,7 +426,12 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
             webhook_deliveries.NewDelivery(endpoint.id, event.id, "job.succeeded", job.id, "{}"),
         )
         claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60))
+        pending = files.create_pending(conn, north.context, files.NewPendingFile(id=new_id()))
+        url_fetches.add(conn, north.context, pending.id, "sealed", "media.example.com")
+        fetching = url_fetches.claim_due(conn, 10, 60)
     return {
+        "pending": pending.id,
+        "fetch_lease": fetching[0].lease_token,
         "endpoint": endpoint.id,
         "delivery": delivery.id,
         "lease": claimed[0].lease_token,
@@ -622,12 +630,25 @@ MATRIX = {
         ),
         False,
     ),
+    "files.mark_fetched": (
+        lambda c, t, d: files.mark_fetched(c, t, d["pending"], files.StoredContent("k/x", 1, "0" * 64)),
+        False,
+    ),
+    "files.mark_failed": (lambda c, t, d: files.mark_failed(c, t, d["pending"]), False),
+    "url_fetches.states": (lambda c, t, d: url_fetches.states(c, t, [d["pending"]]), {}),
+    "url_fetches.finish": (
+        lambda c, t, d: url_fetches.finish(
+            c, t, d["pending"], lease_token=d["fetch_lease"], outcome=url_fetches.Outcome("timeout", None, None)
+        ),
+        False,
+    ),
 }
 
 # Tenant-scoped functions that only add rows of the caller's own tenant.
 WRITERS = {
     "files.create",
     "files.create_derived",
+    "files.create_pending",
     "jobs.create",
     "job_events.add",
     "transcripts.create",
@@ -642,6 +663,7 @@ WRITERS = {
     "deletions.record_jobs",
     "deletions.announce_jobs",
     "deletions.record_purge",
+    "url_fetches.add",
 }
 
 

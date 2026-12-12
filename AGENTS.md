@@ -31,15 +31,17 @@ serves only `/v1/recognize`, `/v1/recognize/status` and the probes since the 0.1
 `/api/v1/recognize*` routes went in 0.3.0), `webhooks/`
 (outbound calls: `events` the payloads, `signing` Standard Webhooks signatures and sealed
 secrets, `egress` the address checks and the one checked POST, `dispatch` the housekeeper's
-loop from the outbox to the receivers), `housekeeper/` (the housekeeper process: `retention`
-sweep, tenant `purge`, the blob sweep and webhook delivery), `workers/` (batch daemon; `workers/inference.py`
+loop from the outbox to the receivers), `urlfetch/` (fetch by URL: `download` the checked
+GET with redirects re-checked, size and time limits; `sealing` the stored URL), `housekeeper/` (the
+housekeeper process: `retention` sweep, tenant `purge`, the blob sweep, webhook delivery and the
+`url_fetch` loop), `workers/` (batch daemon; `workers/inference.py`
 runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
 
 Rules:
 
 - **Settings:** every environment variable is read in `core/settings.py` (with its parts
-  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py`, `core/settings_webhooks.py` and `core/settings_database.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py`, `core/settings_webhooks.py`, `core/settings_fetch.py` and `core/settings_database.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
   connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string.
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
@@ -222,6 +224,13 @@ Rules:
   events out to `webhook_deliveries` (to the job's own endpoint, else the tenant's default,
   else every subscribed one: `webhook_endpoints.targets`) and sends them with leases, like
   the job queue. The daemons make no outbound requests.
+- **Fetch by URL:** `POST /v1/files` with JSON `{"url": ...}` (`api/v1/services/url_fetch.py`)
+  checks syntax and the allow-list (`core/url_prefixes.py`: a deployment prefix of
+  `URL_FETCH_PREFIXES` and a tenant prefix of `tenants.policy["url_fetch_prefixes"]`), never
+  connects, and stores a `pending` file with its `url_fetches` row (the URL sealed like a webhook
+  secret). Only the housekeeper fetches (`housekeeper/url_fetch.py` through `urlfetch.download`,
+  which uses `webhooks.egress.connected`: the same address checks); redirects are re-checked
+  against both lists and the egress rules. No page parsing, playlists or site extractors, ever.
 - **Database roles and the audit log:** each process connects as its own role
   (`store/roles.py`: `MATRIX`, every right of every role; `specivo-speech roles grant`;
   `migrate` grants again after an upgrade). A new query that needs a right a role lacks fails

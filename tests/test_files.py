@@ -76,8 +76,8 @@ class TestUpload:
         )
         assert ("form", "file", "missing") in field_codes(resp)
 
-    async def test_json_is_unsupported_media(self, client: AsyncClient) -> None:
-        resp = await client.post("/v1/files", json={"file": "x"}, headers=auth_headers())
+    async def test_plain_text_is_unsupported_media(self, client: AsyncClient) -> None:
+        resp = await client.post("/v1/files", content=b"x", headers={**auth_headers(), "Content-Type": "text/plain"})
         assert error(resp, 415)["code"] == "unsupported_media_type"
 
     async def test_too_large_leaves_nothing_behind(self, client: AsyncClient, test_settings, monkeypatch) -> None:

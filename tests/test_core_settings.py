@@ -620,6 +620,10 @@ _HOUSEKEEPER_ONLY_INVALID = {
     "BLOB_ORPHAN_GRACE_SECS": "60",
     "BLOB_SWEEP_BATCH": "0",
     "BLOB_SWEEP_MAX_SECS": "0",
+    "URL_FETCH_PREFIXES": "ftp://media.example.com/in/",
+    "URL_FETCH_TENANT_DEFAULT": "everything",
+    "URL_FETCH_MAX_ATTEMPTS": "0",
+    "URL_FETCH_TIMEOUT_SECS": "0",
 }
 
 

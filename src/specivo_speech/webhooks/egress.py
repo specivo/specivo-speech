@@ -281,12 +281,14 @@ class Answer:
     excerpt: str  # the first characters of the answer's body, printable only
 
 
-class _Deadline:
-    """The attempt's one deadline: each step's socket timeout is what is left, and a
-    watchdog shuts the socket when it passes."""
+class Deadline:
+    """An attempt's one deadline: each step's socket timeout is what is left (at most
+    ``step_secs``, when given: a fetch's read timeout), and a watchdog shuts the socket when
+    the whole deadline passes."""
 
-    def __init__(self, seconds: float) -> None:
+    def __init__(self, seconds: float, step_secs: float | None = None) -> None:
         self._end = time.monotonic() + seconds
+        self._step = step_secs
         self._sock: socket.socket | None = None
         self._lock = threading.Lock()
         self.expired = False
@@ -300,10 +302,15 @@ class _Deadline:
             raise SendFailed("timeout", "The receiver did not answer in time.")
         return left
 
+    def step(self) -> float:
+        """The timeout of the next socket step: what is left, at most ``step_secs``."""
+        left = self.left()
+        return left if self._step is None else min(left, self._step)
+
     def watch(self, sock: socket.socket) -> socket.socket:
         with self._lock:
             self._sock = sock
-        sock.settimeout(self.left())
+        sock.settimeout(self.step())
         return sock
 
     def _fire(self) -> None:
@@ -319,14 +326,42 @@ class _Deadline:
         self._timer.cancel()
 
 
-def _connect(addresses: Sequence[IPAddress], port: int, deadline: _Deadline) -> socket.socket:
+def _connect(addresses: Sequence[IPAddress], port: int, deadline: Deadline) -> socket.socket:
     last: OSError | None = None
     for address in addresses:
         try:
-            return socket.create_connection((str(address), port), timeout=deadline.left())
+            return socket.create_connection((str(address), port), timeout=deadline.step())
         except OSError as exc:
             last = exc
     raise SendFailed("connection_failed", "Could not connect to the receiver.") from last
+
+
+def connected(target: Target, policy: EgressPolicy, deadline: Deadline) -> http.client.HTTPConnection:
+    """Resolve once, check every address, connect to a checked one (TLS for ``https``, the
+    certificate checked against the host name). The connection's socket is watched by
+    ``deadline``; close the connection when done. Raises ``EgressRefused`` or ``SendFailed``
+    (and ``ssl.SSLError`` or ``OSError``, which ``failure`` maps)."""
+    addresses = check(target, policy, timeout=deadline.step())
+    sock = deadline.watch(_connect(addresses, target.port, deadline))
+    if target.scheme == "https":
+        try:
+            sock = deadline.watch(ssl.create_default_context().wrap_socket(sock, server_hostname=target.host))
+        except BaseException:
+            sock.close()
+            raise
+    conn = http.client.HTTPConnection(target.host, target.port)
+    conn.sock = sock  # already connected to a checked address: never a second lookup
+    return conn
+
+
+def failure(exc: Exception, deadline: Deadline) -> SendFailed:
+    """The ``SendFailed`` an exception of a request on a ``connected`` connection means."""
+    if isinstance(exc, ssl.SSLError):
+        return SendFailed("timeout" if deadline.expired else "tls_failed", "The TLS handshake failed.")
+    if isinstance(exc, TimeoutError):
+        return SendFailed("timeout", "The receiver did not answer in time.")
+    code = "timeout" if deadline.expired else "connection_failed"
+    return SendFailed(code, "The connection to the receiver failed.")
 
 
 def excerpt(data: bytes) -> str:
@@ -334,20 +369,20 @@ def excerpt(data: bytes) -> str:
     return "".join(c if c.isprintable() else " " for c in text)[:EXCERPT_CHARS]
 
 
-def _exchange(sock: socket.socket, target: Target, body: bytes, headers: dict[str, str], deadline: _Deadline) -> Answer:
-    if target.scheme == "https":
-        context = ssl.create_default_context()
-        sock = deadline.watch(context.wrap_socket(sock, server_hostname=target.host))
-    conn = http.client.HTTPConnection(target.host, target.port)
-    conn.sock = sock  # already connected to a checked address: never a second lookup
+def _exchange(
+    conn: http.client.HTTPConnection, target: Target, body: bytes, headers: dict[str, str], deadline: Deadline
+) -> Answer:
+    sock = conn.sock  # getresponse() drops it from the connection when the answer closes it
+    assert sock is not None
+    conn.request("POST", target.path, body=body, headers={"Host": target.host_header, **headers})
+    sock.settimeout(deadline.left())
+    response = conn.getresponse()
     try:
-        conn.request("POST", target.path, body=body, headers={"Host": target.host_header, **headers})
-        sock.settimeout(deadline.left())
-        response = conn.getresponse()
         sock.settimeout(deadline.left())
         return Answer(response.status, excerpt(response.read(MAX_RESPONSE_BYTES)))
     finally:
-        conn.close()
+        response.close()
+        sock.close()
 
 
 def post(
@@ -361,22 +396,16 @@ def post(
     """One checked POST. Raises ``EgressRefused`` (the URL may not be called) or
     ``SendFailed`` (no HTTP answer); any HTTP status is an ``Answer``."""
     target = parse_url(url)
-    deadline = _Deadline(timeout)
-    sock: socket.socket | None = None
+    deadline = Deadline(timeout)
+    conn: http.client.HTTPConnection | None = None
     try:
-        addresses = check(target, policy, timeout=deadline.left())
-        sock = deadline.watch(_connect(addresses, target.port, deadline))
-        return _exchange(sock, target, body, headers, deadline)
-    except (SendFailed, EgressRefused):
+        conn = connected(target, policy, deadline)
+        return _exchange(conn, target, body, headers, deadline)
+    except (EgressRefused, SendFailed):
         raise
-    except ssl.SSLError as exc:
-        raise SendFailed("timeout" if deadline.expired else "tls_failed", "The TLS handshake failed.") from exc
-    except TimeoutError as exc:
-        raise SendFailed("timeout", "The receiver did not answer in time.") from exc
     except (OSError, http.client.HTTPException) as exc:
-        code = "timeout" if deadline.expired else "connection_failed"
-        raise SendFailed(code, "The connection to the receiver failed.") from exc
+        raise failure(exc, deadline) from exc
     finally:
         deadline.cancel()
-        if sock is not None:
-            sock.close()
+        if conn is not None:
+            conn.close()

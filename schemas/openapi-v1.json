@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Specivo Speech API",
-    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`). A conversion job (`POST /v1/conversions`, added in\n0.2.0) turns a file into checked audio for playback, recognition or the archive. An edit job\n(`POST /v1/edits`, added in 0.2.0) silences, beeps or cuts time ranges and proves the result,\nwith a time map (`schemas/speech-time-map-1.json`). A short\nphrase is recognised synchronously by `POST /v1/recognize`, which the realtime worker serves.\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401; an address with too many failed keys gets 429 `rate_limited` first), its networks\n  (403 `address_not_allowed`), its rate limits (429 `rate_limited`), the scope (403\n  `insufficient_scope`).\n- **Limits** (added in 0.3.0): a key's or tenant's requests per minute answer 429\n  `rate_limited`; every answer to such a key carries the IETF `RateLimit-Policy` and\n  `RateLimit` headers. A submit past the tenant's queue limits answers 429 `queue_full`,\n  past its daily or monthly audio 429 `quota_exceeded`; an upload past its storage 413\n  `too_large` with `details.quota`. Every 429 has `Retry-After`. `GET /v1/quotas` shows\n  the limits and what is used, `GET /v1/usage` the usage sums.\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention.\n",
+    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`). A conversion job (`POST /v1/conversions`, added in\n0.2.0) turns a file into checked audio for playback, recognition or the archive. An edit job\n(`POST /v1/edits`, added in 0.2.0) silences, beeps or cuts time ranges and proves the result,\nwith a time map (`schemas/speech-time-map-1.json`). A short\nphrase is recognised synchronously by `POST /v1/recognize`, which the realtime worker serves.\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401; an address with too many failed keys gets 429 `rate_limited` first), its networks\n  (403 `address_not_allowed`), its rate limits (429 `rate_limited`), the scope (403\n  `insufficient_scope`).\n- **Limits** (added in 0.3.0): a key's or tenant's requests per minute answer 429\n  `rate_limited`; every answer to such a key carries the IETF `RateLimit-Policy` and\n  `RateLimit` headers. A submit past the tenant's queue limits answers 429 `queue_full`,\n  past its daily or monthly audio 429 `quota_exceeded`; an upload past its storage 413\n  `too_large` with `details.quota`. Every 429 has `Retry-After`. `GET /v1/quotas` shows\n  the limits and what is used, `GET /v1/usage` the usage sums.\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention, a file's `fetch.status`.\n",
     "version": "0.3.0",
     "x-api-major": 1
   },
@@ -306,7 +306,7 @@
           "files"
         ],
         "summary": "Upload a file",
-        "description": "Store media for later jobs. `multipart/form-data` with a `file` part; the size limit applies\nwhile the body arrives (413 `too_large`). Answers 201 with the file, `status: ready`, and its\n`Location`. An idempotent replay compares the fields and the content's size and SHA-256.",
+        "description": "Store media for later jobs. `multipart/form-data` with a `file` part; the size limit applies\nwhile the body arrives (413 `too_large`). Answers 201 with the file, `status: ready`, and its\n`Location`. An idempotent replay compares the fields and the content's size and SHA-256.\n\nOr JSON with a `url` (added in 0.4.0, off unless the deployment turns it on): the URL must be\n`https` and on the allow-list of the deployment and of the tenant (422 `url_not_allowed` with\n`details.reason`: `disabled`, `invalid_url`, `scheme_not_allowed`, `not_on_allow_list`). Answers\n201 with the file `status: pending`; the service fetches it (redirects only within the\nallow-list, private and loopback addresses refused) and the file turns `ready` or `failed`, with\nthe reason in `fetch.error`. Poll `GET /v1/files/{id}`.",
         "operationId": "create_file_v1_files_post",
         "security": [
           {
@@ -346,7 +346,7 @@
         ],
         "responses": {
           "201": {
-            "description": "The file, `status: ready`.",
+            "description": "The file: `status: ready` after an upload, `status: pending` with `fetch` for a URL.",
             "content": {
               "application/json": {
                 "schema": {
@@ -520,7 +520,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`, `url_not_allowed`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -586,7 +586,7 @@
             }
           },
           "503": {
-            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`. Codes: `url_fetch_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -615,6 +615,11 @@
         "requestBody": {
           "required": true,
           "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileFetchRequest"
+              }
+            },
             "multipart/form-data": {
               "schema": {
                 "$ref": "#/components/schemas/FileUploadForm"
@@ -10834,6 +10839,7 @@
               "priority_not_allowed",
               "invalid_ranges",
               "preset_unavailable",
+              "url_not_allowed",
               "rate_limited",
               "quota_exceeded",
               "queue_full",
@@ -10841,6 +10847,7 @@
               "not_ready",
               "busy",
               "webhooks_unavailable",
+              "url_fetch_unavailable",
               "deadline_exceeded"
             ]
           },
@@ -10931,6 +10938,65 @@
         ],
         "title": "Features"
       },
+      "FetchError": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code",
+            "description": "Why the last attempt failed. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "url_not_allowed",
+              "address_not_allowed",
+              "unresolvable",
+              "too_many_redirects",
+              "http_status",
+              "bad_response",
+              "too_large",
+              "quota_exceeded",
+              "timeout",
+              "connection_failed",
+              "tls_failed",
+              "invalid_url",
+              "scheme_not_allowed",
+              "secret_unavailable",
+              "file_gone",
+              "internal_error"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "description": "For people; may change. Never contains the URL."
+          },
+          "http_status": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Status",
+            "description": "The server's status, for `http_status`."
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "FetchError"
+      },
+      "FetchStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "succeeded",
+          "failed"
+        ],
+        "title": "FetchStatus"
+      },
       "FieldError": {
         "properties": {
           "location": {
@@ -10974,6 +11040,43 @@
         "title": "FieldError",
         "description": "One invalid input field. Never carries the submitted value."
       },
+      "FileFetch": {
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/FetchStatus",
+            "description": "`pending` while the housekeeper fetches it (also between attempts); `succeeded`: the file is `ready`; `failed`: the file is `failed`."
+          },
+          "host": {
+            "type": "string",
+            "title": "Host",
+            "description": "The URL's host (the rest of the URL is never shown)."
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts",
+            "description": "Attempts made so far."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FetchError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last attempt's failure; while `pending` it is being tried again."
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "host",
+          "attempts"
+        ],
+        "title": "FileFetch",
+        "description": "How the content of a file created from a URL is being fetched (added in 0.4.0)."
+      },
       "FileList": {
         "properties": {
           "data": {
@@ -11013,7 +11116,7 @@
           },
           "status": {
             "$ref": "#/components/schemas/FileStatus",
-            "description": "`ready` after an upload. `deleted`: the content is gone (deleted by the client, with a file it was made from, by `retention.source = delete_on_success` of a job, by an edit's `delete_source`, or by expiry); the row stays while jobs refer to it, without `filename`, `client_ref`, `metadata` and `sha256` (cleared in 0.2.0)."
+            "description": "`ready` after an upload. `pending` while a file created from a URL is fetched, then `ready` or `failed` (see `fetch`). `deleted`: the content is gone (deleted by the client, with a file it was made from, by `retention.source = delete_on_success` of a job, by an edit's `delete_source`, or by expiry); the row stays while jobs refer to it, without `filename`, `client_ref`, `metadata` and `sha256` (cleared in 0.2.0)."
           },
           "role": {
             "type": "string",
@@ -11146,6 +11249,17 @@
               }
             ],
             "title": "Deleted At"
+          },
+          "fetch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileFetch"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set for a file created from a URL (added in 0.4.0); null for uploads and outputs."
           }
         },
         "type": "object",
@@ -15692,6 +15806,83 @@
           "file_id"
         ],
         "title": "EditRequest",
+        "type": "object"
+      },
+      "FileFetchRequest": {
+        "additionalProperties": false,
+        "description": "The JSON body of `POST /v1/files`: a file fetched from a URL (added in 0.4.0).",
+        "properties": {
+          "url": {
+            "description": "An `https` URL that answers a plain `GET` with the media bytes (a presigned object-storage URL, for example). It must start with one of the deployment's prefixes (`URL_FETCH_PREFIXES`) and one of the tenant's; off unless the deployment sets `URL_FETCH_ENABLED` (422 `url_not_allowed`). Never returned, logged or kept after the fetch: it is stored encrypted until then.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "description": "The original file name (no control characters), stored only when sent as this field (the multipart part's own file name is ignored). Shown back to the client; never used in a path or a download name.",
+                "maxLength": 255,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Filename"
+          },
+          "client_ref": {
+            "anyOf": [
+              {
+                "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Ref"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON, no NUL characters), returned unchanged. Not searchable.",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Metadata"
+          },
+          "ttl_seconds": {
+            "anyOf": [
+              {
+                "minimum": 60,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "As for an upload: counted from the create, not from the fetch.",
+            "title": "Ttl Seconds"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "FileFetchRequest",
         "type": "object"
       },
       "FileUploadForm": {

@@ -649,6 +649,57 @@ webhook_deliveries = Table(
     info=TENANT,
 )
 
+FETCH_STATUSES = ("pending", "succeeded", "failed")
+
+# Fetch by URL (added in 0.4.0): one row per file created from a URL, the housekeeper's
+# work item. The row lives as long as its file (deleted with it).
+url_fetches = Table(
+    "url_fetches",
+    metadata,
+    # The file's id: one fetch per file.
+    _uuid("id", primary_key=True),
+    Column("tenant_id", Uuid(as_uuid=True), nullable=False),
+    # The URL sealed with SPEECH_SECRET_KEY (``core.secrets``, bound to tenant and file): its
+    # query often holds a signature. Cleared when the fetch ends either way.
+    Column("sealed_url", Text, nullable=True),
+    # The URL's host only, for the operator's logs and the file resource.
+    Column("host", Text, nullable=False),
+    Column("status", Text, nullable=False, server_default=text("'pending'")),
+    Column("attempts", Integer, nullable=False, server_default=text("0")),
+    # When the next attempt is due; while one runs, when its lease runs out.
+    Column("next_attempt_at", UTCDateTime(), nullable=False, server_default=utcnow()),
+    # The housekeeper running an attempt now. No index (see the module rules).
+    _uuid("lease_token"),
+    Column("lease_expires_at", UTCDateTime(), nullable=True),
+    Column("last_error", Text, nullable=True),
+    Column("last_status_code", SmallInteger, nullable=True),
+    Column("finished_at", UTCDateTime(), nullable=True),
+    _created_at(),
+    _updated_at(),
+    UniqueConstraint("tenant_id", "id"),
+    ForeignKeyConstraint(
+        ["tenant_id", "id"],
+        ["files.tenant_id", "files.id"],
+        ondelete="CASCADE",
+        name="fk_url_fetches_tenant_id_id_files",
+    ),
+    CheckConstraint(_in("status", FETCH_STATUSES), name="status"),
+    CheckConstraint("attempts >= 0", name="attempts"),
+    CheckConstraint("(status = 'pending') = (finished_at IS NULL)", name="finished_at"),
+    CheckConstraint("status = 'pending' OR sealed_url IS NULL", name="sealed_url_cleared"),
+    CheckConstraint("(lease_token IS NULL) = (lease_expires_at IS NULL)", name="lease"),
+    CheckConstraint("length(host) BETWEEN 1 AND 255", name="host_length"),
+    CheckConstraint("last_error IS NULL OR length(last_error) <= 64", name="last_error_length"),
+    # The claim: pending fetches by due time.
+    Index(
+        "ix_url_fetches_due",
+        "next_attempt_at",
+        postgresql_where=text("status = 'pending'"),
+        sqlite_where=text("status = 'pending'"),
+    ),
+    info=TENANT,
+)
+
 idempotency_keys = Table(
     "idempotency_keys",
     metadata,

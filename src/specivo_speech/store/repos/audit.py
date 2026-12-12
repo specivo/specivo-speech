@@ -78,7 +78,7 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
     Action.TENANT_CREATED: frozenset({"default_language"}),
     Action.TENANT_SUSPENDED: frozenset(),
     Action.TENANT_ACTIVATED: frozenset(),
-    Action.TENANT_SETTINGS_CHANGED: frozenset({"quotas", "retention", "egress_allow_cidrs"}),
+    Action.TENANT_SETTINGS_CHANGED: frozenset({"quotas", "retention", "egress_allow_cidrs", "url_fetch_prefixes"}),
     Action.TENANT_PURGE_REQUESTED: frozenset(),
     Action.TENANT_PURGED: frozenset({"receipt_id", "counts", "blobs"}),
     Action.WEBHOOK_ENDPOINT_CREATED: frozenset({"events", "enabled", "default"}),

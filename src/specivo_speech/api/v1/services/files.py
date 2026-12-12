@@ -19,7 +19,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import file_resource
 from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel
 from specivo_speech.api.v1.schemas.files import FileList, FileListQuery, FileName, FileResource, FileStatus
-from specivo_speech.api.v1.services import admission, audit_trail, forms, retention
+from specivo_speech.api.v1.services import admission, audit_trail, forms, retention, url_fetch
 from specivo_speech.api.v1.services.creates import (
     FILE,
     Answer,
@@ -36,7 +36,7 @@ from specivo_speech.core.retention import SourceExpiry, source_expiry
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
-from specivo_speech.store.repos import deletions, files
+from specivo_speech.store.repos import deletions, files, url_fetches
 from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.repos.idempotency import Created
 from specivo_speech.store.rows import FileRow
@@ -143,8 +143,11 @@ async def create(
 ) -> Answer:
     idem = IdempotentCreate(tenant, OPERATION, key, settings)
     await idem.precheck()
-    if forms.media_type(request) != forms.MULTIPART:
-        raise forms.unsupported({forms.MULTIPART})
+    media = forms.media_type(request)
+    if media == forms.JSON:
+        return await url_fetch.create(request, tenant, settings, idem)
+    if media != forms.MULTIPART:
+        raise forms.unsupported({forms.MULTIPART, forms.JSON})
     reader = forms.FormReader(request, UPLOAD_PARTS, upload_body_limit(settings))
     return await create_from_upload(idem, _Create(request, settings, store.for_tenant(tenant), idem, reader))
 
@@ -155,9 +158,10 @@ async def create(
 async def get(tenant: TenantContext, file_id: uuid.UUID) -> FileResource:
     async with abegin(tenant) as conn:
         row = await conn.run_sync(files.get, tenant, file_id)
+        fetches = await conn.run_sync(url_fetches.states, tenant, [file_id]) if row is not None else {}
     if row is None:
         raise not_found("file")
-    return file_resource(row)
+    return file_resource(row, fetches.get(row.id))
 
 
 def _matches(query: FileListQuery) -> Callable[[files.ScannedFile], bool]:
@@ -180,8 +184,9 @@ async def list_files(tenant: TenantContext, query: FileListQuery, settings: Sett
         scanned = await conn.run_sync(files.scan, tenant, before=before, client_ref=query.client_ref, budget=budget)
         page = paging.select_page(scanned, limit=query.limit, read=budget, matches=_matches(query), key=lambda r: r.id)
         rows = await conn.run_sync(files.get_many, tenant, [r.id for r in page.rows])
+        fetches = await conn.run_sync(url_fetches.states, tenant, [r.id for r in rows])
     cursor = paging.encode(page.next_position, filters) if page.next_position else None
-    return FileList(data=[file_resource(r) for r in rows], next_cursor=cursor)
+    return FileList(data=[file_resource(r, fetches.get(r.id)) for r in rows], next_cursor=cursor)
 
 
 # -- content -----------------------------------------------------------------------

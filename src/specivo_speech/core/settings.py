@@ -26,6 +26,8 @@ defaults are the ones the processes used before they shared this module.
 - ``WebhookSettings`` (in ``core.settings_webhooks``): the secret key, the egress rules,
   the per-tenant webhook limits and webhook delivery (API and housekeeper; never the
   daemons or the realtime worker).
+- ``UrlFetchSettings`` (in ``core.settings_fetch``): fetch by URL, its allow-list and limits
+  (API and housekeeper). Added in 0.4.0.
 - ``RetentionSettings``: retention defaults and caps (API, housekeeper, ``tenants set``).
 - ``HousekeeperSettings``: the housekeeper process (sweeps, purges, webhook delivery).
 - ``QuotaSettings`` and ``MediaBudgetSettings`` (in ``core.settings_limits``, part of this
@@ -68,6 +70,7 @@ from specivo_speech.core.retention import KINDS, Limits
 from specivo_speech.core.routing_rules import RoutingRule, parse_routing_rules
 from specivo_speech.core.settings_base import COMMON_CONFIG, ConfigurationError, EnvFlag, SettingsBase
 from specivo_speech.core.settings_database import ApiPoolSettings, RealtimePoolSettings
+from specivo_speech.core.settings_fetch import UrlFetchSettings
 from specivo_speech.core.settings_limits import (
     AudioQuotaSettings,
     MediaBudgetSettings,
@@ -309,6 +312,7 @@ class Settings(
     BlobSettings,
     JobSettings,
     WebhookSettings,
+    UrlFetchSettings,
     RetentionSettings,
     QuotaSettings,
     MediaBudgetSettings,
@@ -708,7 +712,14 @@ class DaemonSettings(
 
 
 class HousekeeperSettings(
-    RetentionSettings, BlobSweepSettings, BlobSettings, WebhookSettings, ObservabilitySettings, DatabaseSettings
+    RetentionSettings,
+    BlobSweepSettings,
+    BlobSettings,
+    WebhookSettings,
+    UrlFetchSettings,
+    QuotaSettings,
+    ObservabilitySettings,
+    DatabaseSettings,
 ):
     """The housekeeper process (``specivo_speech.housekeeper``). Added in 0.2.0."""
 
