@@ -146,7 +146,7 @@ s3 = [
 ]
 
 # --------------------------------------------------------------------------
-# OpenTelemetry tracing (core.tracing). Optional: without it, or with OTEL_ENABLED=false,
+# OpenTelemetry tracing (core.tracing), in every image. Optional: without it, or with OTEL_ENABLED=false,
 # no span is made and nothing is exported. Spans go over OTLP/HTTP to
 # OTEL_EXPORTER_OTLP_ENDPOINT (read by the exporter itself).
 # --------------------------------------------------------------------------

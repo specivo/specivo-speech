@@ -31,6 +31,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.telemetry import TelemetryConfig
 from sqlalchemy.exc import DataError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -183,9 +184,22 @@ async def _unexpected(request: Request, exc: Exception) -> JSONResponse:
     return error_response(error, rid)
 
 
+_NO_FASTAPI_TELEMETRY: TelemetryConfig = {
+    "tracing": False,
+    "metrics": False,
+    "logs": False,
+    "auto_configure": False,  # also with FASTAPI_OTEL_AUTO_CONFIGURE=true
+}
+
+
 class SpeechAPI(FastAPI):
     """FastAPI with ``RequestContext`` outside the whole middleware stack (also outside
-    the error middleware that answers an unexpected exception)."""
+    the error middleware that answers an unexpected exception), and without FastAPI's own
+    OpenTelemetry signals: its spans carry the path and the query string. Ours are in
+    ``api.v1.observe``."""
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__(**options, telemetry=_NO_FASTAPI_TELEMETRY)
 
     def build_middleware_stack(self) -> ASGIApp:
         return RequestContext(super().build_middleware_stack())

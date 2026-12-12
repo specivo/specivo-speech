@@ -47,11 +47,11 @@ FROM build-base AS build-api
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra server --extra s3 --extra media
+    uv sync --frozen --no-install-project --extra server --extra s3 --extra otel --extra media
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra server --extra s3 --extra media
+    uv sync --frozen --no-editable --extra server --extra s3 --extra otel --extra media
 
 FROM build-base AS build-cpu
 # The engine extra of the CPU image: daemon-cpu (the default: WhisperX, pyannote,
@@ -62,21 +62,21 @@ ARG CPU_ENGINE_EXTRA=daemon-cpu
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra server --extra s3 --extra "${CPU_ENGINE_EXTRA}"
+    uv sync --frozen --no-install-project --extra server --extra s3 --extra otel --extra "${CPU_ENGINE_EXTRA}"
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra server --extra s3 --extra "${CPU_ENGINE_EXTRA}"
+    uv sync --frozen --no-editable --extra server --extra s3 --extra otel --extra "${CPU_ENGINE_EXTRA}"
 
 FROM build-base AS build-cuda
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra daemon --extra s3
+    uv sync --frozen --no-install-project --extra daemon --extra s3 --extra otel
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra daemon --extra s3
+    uv sync --frozen --no-editable --extra daemon --extra s3 --extra otel
 
 # ---------------------------------------------------------------------------
 # Runtime base: ffmpeg, curl for health checks, a non-root user, data directories.

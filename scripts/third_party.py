@@ -359,9 +359,9 @@ repository contains no third-party code. This file lists the third-party softwar
 it or building its container images brings in, with each component's licence.
 
 - **Python packages** are installed from `uv.lock`. Which ones depends on the extras: the `api`
-  image installs `server`, `media` and `s3`; the `cpu` image `server`, `s3` and `daemon-cpu` (or
-  `gigaam`); the `cuda` image `daemon` and `s3`. Packages reached only from `dev` are development
-  tools and ship in no image.
+  image installs `server`, `media`, `s3` and `otel`; the `cpu` image `server`, `s3`, `otel` and
+  `daemon-cpu` (or `gigaam`); the `cuda` image `daemon`, `s3` and `otel`. Packages reached only from
+  `dev` are development tools and ship in no image.
 - **Licence texts.** Each package's own licence and notice files are installed with it, in
   `site-packages/<name>-<version>.dist-info/` of the environment or image; the images keep them.
 - **Model weights** are not part of the software and ship nowhere: see `MODELS.md`.

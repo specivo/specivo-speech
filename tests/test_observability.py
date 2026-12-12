@@ -6,6 +6,8 @@ from __future__ import annotations
 import builtins
 import json
 import logging
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -374,6 +376,34 @@ async def test_submitted_jobs_count_once_committed_and_never_for_a_replay(
     with pytest.raises(RuntimeError):
         await client.post("/v1/transcriptions", json=body, headers=auth_headers())
     assert submitted() == before + 1
+
+
+async def test_fastapis_own_telemetry_stays_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its spans would carry the path and the query string (``client_ref``)."""
+    from specivo_speech.api.main import build_app, lifespan
+
+    monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
+    app = build_app(lifespan)
+    assert not app._telemetry["auto_configure"] and not app._native_telemetry.enabled()
+
+
+def test_every_image_is_built_with_the_otel_extra() -> None:
+    dockerfile = (Path(__file__).parent.parent / "Dockerfile").read_text(encoding="utf-8")
+    installs = [c for c in dockerfile.replace("\\\n", " ").splitlines() if "uv sync" in c and "--extra" in c]
+    assert len(installs) == 6 and all("--extra otel" in c for c in installs)
+
+
+def test_with_tracing_off_no_sdk_or_exporter_is_imported() -> None:
+    """Every image has the ``otel`` extra: off, it costs no import."""
+    code = (
+        "import sys; from specivo_speech.core import tracing; "
+        "from specivo_speech.core.settings_observability import ObservabilitySettings as S; "
+        "assert tracing.setup('api', S(OTEL_ENABLED=False)) is False\n"
+        "with tracing.span('job'): pass\n"
+        "print([m for m in sys.modules if m.startswith('opentelemetry')])"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60)
+    assert done.stdout.strip() == "[]"
 
 
 # -- the workers -----------------------------------------------------------------------
