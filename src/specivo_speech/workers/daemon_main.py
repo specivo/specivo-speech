@@ -233,7 +233,7 @@ def _load_warm(manager: Any, warm: tuple[str, ...]) -> None:
     try:
         manager.load_warm()
     except Exception as exc:
-        log.error("WARM_MODELS could not be loaded: %s", safe_error(exc))
+        log.error("WARM_MODELS could not be loaded: %s", safe_error(exc), exc_info=exc)
         sys.exit(2)
 
 

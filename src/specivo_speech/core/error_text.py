@@ -26,10 +26,14 @@ _CODE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _SQLSTATE = re.compile(r"^[0-9A-Z]{5}$")
 
 # Failures a library tells apart only in its text (libpq gives a failed connection no SQLSTATE):
-# the first phrase found gives the word; the text itself is never shown.
+# the first phrase found gives the word; the text itself is never shown. The phrases are
+# English: a server or a libpq that speaks another language gives no word.
 _PHRASES = (
     ("password authentication failed", "auth_failed"),
+    ("no password supplied", "no_password"),
+    ("permission denied for database", "no_connect_right"),
     ("no pg_hba.conf entry", "refused_by_pg_hba"),
+    ("certificate", "tls"),  # before "does not exist": a missing certificate file
     ("connection refused", "connection_refused"),
     ("timeout expired", "timeout"),
     ("timed out", "timeout"),
@@ -45,8 +49,8 @@ _PHRASES = (
     ("server closed the connection", "connection_lost"),
     ("connection is lost", "connection_lost"),
     ("connection is closed", "connection_lost"),
+    ("no such file or directory", "no_such_socket"),  # host is a Unix socket's directory
     ("does not exist", "no_such_database_or_role"),
-    ("certificate", "tls"),
     ("ssl", "tls"),
 )
 

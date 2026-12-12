@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Connection, Engine, text
 
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.doctor import Result, failed, passed, warned
 
 if TYPE_CHECKING:
@@ -88,7 +89,7 @@ def owner(me: Connected) -> Result:
 
 
 def unreachable(exc: BaseException) -> Result:
-    return failed("database", f"cannot connect: {type(exc).__name__}")
+    return failed("database", f"cannot connect: {safe_error(exc)}")
 
 
 def broken(exc: BaseException) -> Result:

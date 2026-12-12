@@ -60,6 +60,24 @@ def _sql(kind: type, driver: Exception) -> Exception:
             _sql(OperationalError, psycopg.OperationalError(f'password authentication failed for "{SECRET}"')),
             "OperationalError (OperationalError, auth_failed)",
         ),
+        *(
+            (_sql(OperationalError, psycopg.OperationalError(text)), f"OperationalError (OperationalError, {word})")
+            for text, word in [
+                (f'root certificate file "/{SECRET}" does not exist', "tls"),
+                ("SSL error: certificate verify failed", "tls"),
+                (f'FATAL: database "{SECRET}" does not exist', "no_such_database_or_role"),
+                ("fe_sendauth: no password supplied", "no_password"),
+                (f'FATAL: permission denied for database "{SECRET}"', "no_connect_right"),
+                (
+                    f'connection to server on socket "/{SECRET}/.s.PGSQL.5432" failed: No such file or directory',
+                    "no_such_socket",
+                ),
+            ]
+        ),
+        (
+            _sql(OperationalError, psycopg.OperationalError("Verbindung abgelehnt")),
+            "OperationalError (OperationalError)",
+        ),
         (_sql(IntegrityError, _sqlite_error()), "IntegrityError (IntegrityError, SQLITE_CONSTRAINT_UNIQUE)"),
         (RuntimeError(f"CUDA out of memory {SECRET}"), "RuntimeError (out_of_memory)"),
         (ExceptionGroup(SECRET, [ValueError(SECRET), KeyError(SECRET)]), "ExceptionGroup (of KeyError and ValueError)"),

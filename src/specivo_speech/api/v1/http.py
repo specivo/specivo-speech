@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -39,7 +40,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, bad_request, field_errors, invalid_params, retry_later
 from specivo_speech.api.v1.observe import header, observed
-from specivo_speech.core import metrics
+from specivo_speech.core import logs, metrics
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.ids import new_id
 
 log = logging.getLogger("api")
@@ -184,6 +186,21 @@ async def _unexpected(request: Request, exc: Exception) -> JSONResponse:
     return error_response(error, rid)
 
 
+def _lifespan_send(send: Send) -> Send:
+    """``send`` of the lifespan protocol: Starlette puts the whole traceback, messages included,
+    into ``lifespan.startup.failed`` and ``lifespan.shutdown.failed``, and uvicorn logs it as a
+    line's text. It is sent while the exception is handled, so it is still at hand here."""
+
+    async def clean(message: Message) -> None:
+        if message["type"] in ("lifespan.startup.failed", "lifespan.shutdown.failed"):
+            error = sys.exception()
+            why = f"{safe_error(error)}\n{logs.stack_without_messages(error)}" if error else "the reason is not known"
+            message = {**message, "message": why}
+        await send(message)
+
+    return clean
+
+
 _NO_FASTAPI_TELEMETRY: TelemetryConfig = {
     "tracing": False,
     "metrics": False,
@@ -196,10 +213,13 @@ class SpeechAPI(FastAPI):
     """FastAPI with ``RequestContext`` outside the whole middleware stack (also outside
     the error middleware that answers an unexpected exception), and without FastAPI's own
     OpenTelemetry signals: its spans carry the path and the query string. Ours are in
-    ``api.v1.observe``."""
+    ``api.v1.observe``. A failed start or stop reports its traceback without messages."""
 
     def __init__(self, **options: Any) -> None:
         super().__init__(**options, telemetry=_NO_FASTAPI_TELEMETRY)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await super().__call__(scope, receive, _lifespan_send(send) if scope["type"] == "lifespan" else send)
 
     def build_middleware_stack(self) -> ASGIApp:
         return RequestContext(super().build_middleware_stack())

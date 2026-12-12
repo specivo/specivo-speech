@@ -102,7 +102,9 @@ class PinnedModels:
             try:
                 self._prepare()
             except Exception as exc:
-                # the pool names the daemon's setting; on this worker it is REALTIME_MODELS
+                # The whole message, unlike a log line: only a key with the `operator` scope reads
+                # it (``realtime.status``), and it is set at the start, before any client's input.
+                # The pool names the daemon's setting; on this worker it is REALTIME_MODELS
                 message = str(exc).replace("WARM_MODELS:", "REALTIME_MODELS:")
                 self._load_error = f"{type(exc).__name__}: {message}"
                 why = safe_error(exc).replace("WARM_MODELS:", "REALTIME_MODELS:")

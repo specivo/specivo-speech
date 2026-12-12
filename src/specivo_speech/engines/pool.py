@@ -323,21 +323,28 @@ class ModelPool:
 
     def _load_each_warm(self, loadable: set[str]) -> None:
         for model_id in self.warm:
-            entry = self.catalogue.require(model_id)
-            if model_id not in loadable and self._fits_ever(entry):
+            try:
+                self._load_warm_one(model_id, model_id in loadable)
+            except Exception:
+                log.error("Warm model %s could not be loaded", model_id)  # the caller logs why
+                raise
+
+    def _load_warm_one(self, model_id: str, loadable: bool) -> None:
+        entry = self.catalogue.require(model_id)
+        if not loadable and self._fits_ever(entry):
+            raise ModelDoesNotFit(
+                f"WARM_MODELS: {model_id} cannot load on this worker: not installed, licence not "
+                f"accepted, or not listed for its device ('specivo-speech models list' shows why)"
+            )
+        slot = self._slot(entry.kind, model_id)
+        with self._lock:
+            if not self._fits_ever(entry, slot):
                 raise ModelDoesNotFit(
-                    f"WARM_MODELS: {model_id} cannot load on this worker: not installed, licence not "
-                    f"accepted, or not listed for its device ('specivo-speech models list' shows why)"
+                    f"WARM_MODELS: {model_id} needs {slot.need_mb} MB and {slot.decode_mb} MB to decode; "
+                    f"the {slot.domain} budget leaves {self._room_beside_pinned(slot.domain)} MB"
                 )
-            slot = self._slot(entry.kind, model_id)
-            with self._lock:
-                if not self._fits_ever(entry, slot):
-                    raise ModelDoesNotFit(
-                        f"WARM_MODELS: {model_id} needs {slot.need_mb} MB and {slot.decode_mb} MB to decode; "
-                        f"the {slot.domain} budget leaves {self._room_beside_pinned(slot.domain)} MB"
-                    )
-                slot.pinned = True
-            self._ensure(slot)
+            slot.pinned = True
+        self._ensure(slot)
 
     def unload_idle(self, idle_secs: float) -> list[str]:
         """Unload the models (warm ones excepted) not used for ``idle_secs`` (0: none).

@@ -27,7 +27,7 @@ from specivo_speech.core.settings_observability import ObservabilitySettings
 
 
 class NoQueryString(logging.Filter):
-    """Cuts the query string from the paths among a line's arguments: the access log's, and the
+    """Cuts the query string from the request targets among a line's arguments: the access log's, and the
     one of a refused WebSocket request, which uvicorn writes to its error log."""
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -37,7 +37,8 @@ class NoQueryString(logging.Filter):
 
 
 def _path_only(arg: object) -> object:
-    return arg.split("?", 1)[0] if isinstance(arg, str) and arg.startswith("/") else arg
+    # Every string, not only those that look like a path: a request may name ``*`` or a whole URL.
+    return arg.split("?", 1)[0] if isinstance(arg, str) else arg
 
 
 class ServerFormatter(MessagelessFormatter, DefaultFormatter):
