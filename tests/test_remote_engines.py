@@ -385,6 +385,35 @@ async def test_with_every_level_on_a_remote_model_is_shown_and_planned(
     assert resp.json()["request"]["transcription"]["models"]["recognition"] != REMOTE_ID
 
 
+@pytest.mark.parametrize(
+    ("setting", "offered"),
+    [("inference", False), ("gpu,inference", True)],
+    ids=["in the same pool", "in a pool of its own"],
+)
+async def test_a_worker_without_the_remote_model_takes_it_away_only_from_its_own_pool(
+    client: AsyncClient,
+    north: Tenant,
+    remote_worker: None,
+    tmp_path: Path,
+    vendor: Vendor,
+    setting: str,
+    offered: bool,
+) -> None:
+    from specivo_speech.api.main import app
+    from specivo_speech.core.settings import get_settings
+
+    settings = _api_settings(tmp_path, enabled=True).model_copy(update={"inference_pools": setting})
+    app.dependency_overrides[get_settings] = lambda: settings
+    _all_on(north, vendor.url)
+    helpers.register_inference_worker(helpers.TEST_MODELS, pool=setting.split(",")[0])
+    assert (REMOTE_ID in await _capability_ids(client, _headers())) is offered
+    file_id = await _upload(client, _headers())
+    resp = await client.post("/v1/transcriptions", headers=_headers(), json=_transcription(file_id))
+    assert resp.status_code == (202 if offered else 422), resp.text
+    if offered:
+        assert resp.json()["plan"]["pool"] == "inference"
+
+
 # -- 3. a job that runs remotely --------------------------------------------------------------
 
 

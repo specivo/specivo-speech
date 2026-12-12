@@ -276,6 +276,22 @@ def test_lease_recovery_series_cover_every_pool() -> None:
     assert _key("speech_job_failures_total", code="worker_crashed", outcome="failed", **media) in after
 
 
+def test_other_inference_pools_are_primed_like_the_built_in_one() -> None:
+    """The API with ``INFERENCE_POOLS=api_gpu``, a daemon with ``WORKER_POOLS=daemon_gpu``."""
+    from specivo_speech.api.main import app
+    from specivo_speech.api.main import prime_metrics as prime_api
+    from specivo_speech.workers.daemon_main import prime_metrics as prime_daemon
+
+    prime_api(app, ("api_gpu",))
+    prime_daemon(("daemon_gpu",), None)
+    after = _samples()
+    ours = {"type": "transcription", "pool": "daemon_gpu"}
+    assert _key("speech_jobs_submitted_total", type="transcription", pool="api_gpu") in after
+    assert _key("speech_jobs_finished_total", status="succeeded", **ours) in after
+    assert _key("speech_job_failures_total", code="worker_crashed", outcome="failed", **ours) in after
+    assert _key("speech_job_lease_losses_total", pool="daemon_gpu") in after
+
+
 def test_known_failures_are_primed_with_the_outcomes_they_have() -> None:
     """The primed outcomes follow ``is_retryable``: a missing model is retried, a vanished
     source fails the job; the media pool loads no model."""
@@ -339,7 +355,7 @@ def test_the_housekeeper_primes_before_its_loops_start(monkeypatch: pytest.Monke
     monkeypatch.setattr(housekeeper, "_blob_sweep", lambda *a, **k: None)
     monkeypatch.setattr(housekeeper, "_register", lambda: None)
     monkeypatch.setattr(housekeeper, "_set_state", lambda *a: None)
-    monkeypatch.setattr(housekeeper, "QueueGauges", lambda: type("G", (), {"refresh": lambda self: None})())
+    monkeypatch.setattr(housekeeper, "QueueGauges", lambda *a: type("G", (), {"refresh": lambda self: None})())
     monkeypatch.setattr("specivo_speech.store.migrate.wait_for_schema", lambda *a: True)
     monkeypatch.setattr("specivo_speech.blob.factory.open_store", lambda settings: None)
     monkeypatch.setattr("specivo_speech.store.engine.dispose_sync", lambda: None)

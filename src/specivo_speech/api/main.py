@@ -4,7 +4,7 @@ The realtime recognizer is a separate process (``specivo_speech.realtime``).
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 from fastapi import FastAPI
@@ -40,7 +40,7 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(prepare_schema, settings.migrate_on_start)
 
     observed = observability.start("api", settings, _ready_from_thread(app, asyncio.get_running_loop()))
-    prime_metrics(app)
+    prime_metrics(app, settings.inference_pool_names())
     try:
         yield
     finally:
@@ -58,12 +58,12 @@ def check_catalogue(settings: Settings) -> None:
     check_rules(settings.routing_rules, catalogue.cached(settings.models_overlay_dir).entries)
 
 
-def prime_metrics(app: FastAPI) -> None:
+def prime_metrics(app: FastAPI, inference_pools: Sequence[str] = (pools.INFERENCE,)) -> None:
     """The series this process exports, at 0 before its first request (``core.metrics.prime``):
-    its routes, rate limits and the jobs it can submit."""
+    its routes, rate limits and the jobs it can submit (into ``inference_pools`` and ``media``)."""
     observe.prime(app)
     security.prime_metrics(webhook_sends=True)
-    metrics.prime(metrics.JOBS_SUBMITTED, pools.job_types_in(pools.ALL))
+    metrics.prime(metrics.JOBS_SUBMITTED, pools.job_types_in((*inference_pools, pools.MEDIA)))
 
 
 def _ready_from_thread(app: FastAPI, loop: asyncio.AbstractEventLoop) -> Callable[[], bool]:

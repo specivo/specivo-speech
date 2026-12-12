@@ -3,12 +3,14 @@
 The catalogue (built-in plus ``MODELS_OVERLAY_DIR``) says what a model is; the workers
 table says who has it. A worker registers the catalogue ids it can load (installed in
 its ``MODELS_DIR``, adapter importable, device listed) at start and with every idle
-heartbeat. ``snapshot`` joins the two for the live workers of the inference pool (seen
-within ``LIVE_WORKER_SECS``). Any of them may claim a job, so a model is available only
-when **every** one of them can load it (the intersection; a worker that lacks a model
-others have is logged). The planner routes to exactly these models, and
-``GET /v1/capabilities`` and ``GET /v1/models`` show them, so the answer matches what
-runs. Remote models (added in 0.4.0) are narrowed per key by the processing policy
+heartbeat. ``snapshot`` joins the two for each inference pool of ``INFERENCE_POOLS``, from
+its live workers (seen within ``LIVE_WORKER_SECS``). Any worker of a pool may claim its
+jobs, so a model is available there only when **every** one of them can load it (the
+intersection; a worker that lacks a model others have is logged). A pool without a live
+worker is left out, except one marked ``on_demand`` (added in 0.4.0): it has the models its
+last worker had, and its jobs wait. The planner routes to exactly these models, pool by
+pool, and ``GET /v1/capabilities`` and ``GET /v1/models`` show them, so the answer matches
+what runs. Remote models (added in 0.4.0) are narrowed per key by the processing policy
 (``services.remote``) before they are planned or shown.
 
 ``conversion_presets`` (added in 0.3.0) comes from the encoders the live workers of the
@@ -23,6 +25,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 
 from sqlalchemy import Connection
 
@@ -39,75 +42,92 @@ from specivo_speech.api.v1.schemas.service import (
     PresetInfo,
 )
 from specivo_speech.core import conversions
-from specivo_speech.core import pools as pool_names
+from specivo_speech.core.pools import MEDIA, ON_DEMAND, InferencePool
 from specivo_speech.core.settings import Settings
 from specivo_speech.pipeline.planner import Available
+from specivo_speech.pipeline.pool_choice import PoolModels, joined
 from specivo_speech.registry import catalogue as cat
 from specivo_speech.registry import coverage
 from specivo_speech.registry.catalogue import TIERS, ModelEntry
 from specivo_speech.store import rows
 from specivo_speech.store.repos import workers
+from specivo_speech.store.repos.workers import LIVE_WORKER_SECS
 from specivo_speech.transcript import v1 as transcript_v1
 
 log = logging.getLogger("api.capabilities")
 
-# A worker counts as live when it was heard from within this many seconds (an idle
-# worker beats every JOB_HEARTBEAT_SECS, 30 by default).
-LIVE_WORKER_SECS = 300.0
-
 
 @dataclass(frozen=True)
 class Snapshot:
-    """The live inference workers' models, joined with the catalogue."""
+    """The inference workers' models by pool, joined with the catalogue."""
 
-    workers: int = 0
-    pools: dict[str, int] = field(default_factory=dict)  # pool -> live workers
-    model_pools: dict[str, list[str]] = field(default_factory=dict)  # model id -> pools
-    available: Available = field(default_factory=lambda: Available({}))
+    live: dict[str, int] = field(default_factory=dict)  # pool -> live workers (any pool but media)
+    # The pools a job can be planned for now, in order of preference.
+    pools: tuple[PoolModels, ...] = ()
     catalogue: cat.Catalogue = field(default_factory=cat.Catalogue)
     # Each conversion preset's availability on the live media workers (added in 0.3.0).
     presets: dict[conversions.Preset, conversions.Availability] = field(
         default_factory=lambda: conversions.availability([])
     )
 
+    @cached_property
+    def available(self) -> Available:
+        """The models of every pool together, in the catalogue's order."""
+        found = joined(self.pools).entries
+        return Available.of(e for e in self.catalogue if e.id in found)
+
+    def pools_with(self, model_id: str) -> list[str]:
+        return [pool.name for pool in self.pools if model_id in pool.available.entries]
+
 
 def _pools_of(pool: str) -> list[str]:
-    return [p for p in rows.pool_names(pool) if p != pool_names.MEDIA]
+    return [p for p in rows.pool_names(pool) if p != MEDIA]
 
 
-def _common(lists: list[list[str]]) -> set[str]:
-    """The ids every worker has; a warning names the ones only some have."""
+def _common(pool: str, lists: list[list[str]]) -> set[str]:
+    """The ids every worker of ``pool`` has; a warning names the ones only some have."""
     if not lists:
         return set()
     common = set(lists[0]).intersection(*lists[1:])
     uneven = set().union(*lists) - common
     if uneven:
         log.warning(
-            "Inference workers have different models installed; only the ones every worker has are routed to. "
-            "Install these on every inference worker: %s",
+            "Inference workers of the pool %s have different models installed; only the ones every worker has are "
+            "routed to. Install these on every inference worker of the pool: %s",
+            pool,
             ", ".join(sorted(uneven)),
         )
     return common
 
 
-def snapshot(conn: Connection, catalogue: cat.Catalogue) -> Snapshot:
+def snapshot(conn: Connection, settings: Settings) -> Snapshot:
     """What runs now (``conn``: any transaction; the workers table has no tenant)."""
-    rows = [(_pools_of(pool), ids) for pool, ids in workers.installed_models(conn, LIVE_WORKER_SECS)]
-    claimers = [ids for names, ids in rows if pool_names.INFERENCE in names]
-    common = _common(claimers)
-    pools: dict[str, int] = defaultdict(int)
-    for names, _ids in rows:
-        for name in names:
-            pools[name] += 1
-    entries = [e for e in catalogue if e.id in common]
+    catalogue = catalogue_of(settings)
+    installed: dict[str, list[list[str]]] = defaultdict(list)  # pool -> what each live worker has
+    for pools, ids in workers.installed_models(conn, LIVE_WORKER_SECS):
+        for name in _pools_of(pools):
+            installed[name].append(ids)
+    found: list[PoolModels] = []
+    for pool in settings.planned_pools():
+        ids = _pool_models(conn, pool, installed.get(pool.name, []))
+        if ids is not None:
+            entries = Available.of(e for e in catalogue if e.id in ids)
+            found.append(PoolModels(pool.name, entries, workers=len(installed.get(pool.name, []))))
     return Snapshot(
-        workers=len(claimers),
-        pools=dict(pools),
-        model_pools={e.id: [pool_names.INFERENCE] for e in entries},
-        available=Available.of(entries),
+        live={name: len(lists) for name, lists in installed.items()},
+        pools=tuple(found),
         catalogue=catalogue,
         presets=preset_availability(conn),
     )
+
+
+def _pool_models(conn: Connection, pool: InferencePool, live: list[list[str]]) -> set[str] | None:
+    """The ids a job of the pool can use (``live``: what each live worker has); None: no job
+    can be planned for it now."""
+    if live:
+        return _common(pool.name, live)
+    last = workers.last_installed(conn, pool.name) if pool.on_demand else None
+    return set(last) if last is not None else None
 
 
 def preset_availability(conn: Connection) -> dict[conversions.Preset, conversions.Availability]:
@@ -136,7 +156,7 @@ def _resource(entry: ModelEntry, pools: Sequence[str]) -> ModelResource:
 
 
 def models(snap: Snapshot) -> ModelList:
-    return ModelList(data=[_resource(e, snap.model_pools.get(e.id, [])) for e in snap.available.entries.values()])
+    return ModelList(data=[_resource(e, snap.pools_with(e.id)) for e in snap.available.entries.values()])
 
 
 def _coverage(available: Available) -> list[LanguageCoverage]:
@@ -153,13 +173,22 @@ def _coverage(available: Available) -> list[LanguageCoverage]:
     ]
 
 
+def _pool_infos(snap: Snapshot) -> list[PoolInfo]:
+    """The pools with a live worker, and those on demand whose last worker's models are known."""
+    waiting = {pool.name: 0 for pool in snap.pools if not pool.workers}
+    return [
+        PoolInfo(name=name, available="now" if count else ON_DEMAND, workers=count)
+        for name, count in sorted({**snap.live, **waiting}.items())
+    ]
+
+
 def capabilities(snap: Snapshot, settings: Settings) -> Capabilities:
     available = snap.available
     recognizers = available.of_kind("recognizer")
     word_timings = bool(available.of_kind("aligner")) or any(e.native_word_timings for e in recognizers)
     return Capabilities(
         transcript_format_versions=[transcript_v1.VERSION],
-        pools=[PoolInfo(name=name, available="now", workers=n) for name, n in sorted(snap.pools.items())],
+        pools=_pool_infos(snap),
         models=models(snap).data,
         languages=_coverage(available),
         tiers=[t for t in TIERS if any(e.tier == t for e in recognizers)],

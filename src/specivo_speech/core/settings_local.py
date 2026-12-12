@@ -7,7 +7,7 @@ into the variables the settings classes read, before any of them is read:
   service happens to be started in must not change where recordings go;
 - what the profile decides is set whatever the environment or ``.env`` says: the SQLite file,
   the local blob store, the directories, the secret key, and what it has no use for (webhooks,
-  fetch by URL, the metrics port, the idle exit);
+  fetch by URL, the metrics port, the idle exit, other inference pools);
 - what it only has another default for (``DEVICE=cpu``, ``COMPUTE_TYPE=int8``,
   ``WHISPER_BATCH_SIZE=1``, ``MODELS_DIR``, small connection pools) stays as set when the
   environment or ``.env`` sets it.
@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from specivo_speech.core import settings_base, settings_database
+from specivo_speech.core.pools import INFERENCE
 from specivo_speech.core.settings import RealtimeSettings, default_models_dir, load_daemon_settings
 
 # Below the data directory.
@@ -36,6 +37,7 @@ _FORCED = {
     "URL_FETCH_ENABLED": "false",
     "METRICS_PORT": "0",
     "IDLE_EXIT_AFTER_SECS": "0",
+    "INFERENCE_POOLS": INFERENCE,  # the pool of the process's one inference worker
 }
 _DEFAULTS = {
     "DEVICE": "cpu",

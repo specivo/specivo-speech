@@ -87,9 +87,11 @@ def narrowed(snap: Snapshot, allowed: Allowance) -> tuple[Snapshot, dict[str, st
     refused = {e.id: why for e in snap.available.entries.values() if (why := allowed.refusal(e)) is not None}
     if not refused:
         return snap, {}
-    kept = [e for e in snap.available.entries.values() if e.id not in refused]
-    pools = {k: v for k, v in snap.model_pools.items() if k not in refused}
-    return replace(snap, available=Available.of(kept), model_pools=pools), refused
+    pools = tuple(
+        replace(pool, available=Available.of(e for e in pool.available.entries.values() if e.id not in refused))
+        for pool in snap.pools
+    )
+    return replace(snap, pools=pools), refused
 
 
 def check_pins(pins: Mapping[str, str], refused: Mapping[str, str], snap: Snapshot) -> None:
@@ -120,7 +122,7 @@ def for_request(conn: Connection, asking: Asking, snap: Snapshot, pins: Mapping[
 def snapshot_for(conn: Connection, tenant: TenantContext, settings: Settings, *, key_allowed: bool) -> Snapshot:
     """What this key can use now (``GET /v1/capabilities``, ``GET /v1/models``): the live
     workers' models without the remote ones its policy refuses."""
-    snap = capabilities.snapshot(conn, capabilities.catalogue_of(settings))
+    snap = capabilities.snapshot(conn, settings)
     if not _has_remote(snap):
         return snap
     asking = Asking(tenant, settings, tenants.get_own(conn, tenant), key_allowed)

@@ -70,7 +70,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import NoDecode
 
-from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
+from specivo_speech.core.pools import DEFAULT_WORKER_POOLS, POOL_NAME_PATTERN
 from specivo_speech.core.retention import KINDS, Limits
 from specivo_speech.core.routing_rules import RoutingRule, parse_routing_rules
 from specivo_speech.core.secret_files import secret_value
@@ -90,6 +90,7 @@ from specivo_speech.core.settings_limits import (
     RunningLimitSettings,
 )
 from specivo_speech.core.settings_observability import ObservabilitySettings
+from specivo_speech.core.settings_pools import InferencePoolSettings
 from specivo_speech.core.settings_remote import RemoteCallSettings, RemoteEngineSettings
 from specivo_speech.core.settings_webhooks import WebhookSettings
 
@@ -302,6 +303,7 @@ class Settings(
     UrlFetchSettings,
     RemoteEngineSettings,
     RetentionSettings,
+    InferencePoolSettings,
     QuotaSettings,
     MediaBudgetSettings,
     ApiPoolSettings,
@@ -575,10 +577,6 @@ def load_remote_settings() -> RemoteCallSettings:
     return RemoteCallSettings()
 
 
-# A pool name: also part of the notification channel ``speech_jobs_<pool>``.
-POOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,39}$"
-
-
 class QueueSettings(RunningLimitSettings, PoolerSettings):
     """The job queue as a worker sees it (see ``queue.config.QueueConfig``).
 
@@ -754,6 +752,7 @@ class HousekeeperSettings(
     BlobSettings,
     WebhookSettings,
     UrlFetchSettings,
+    InferencePoolSettings,
     QuotaSettings,
     ObservabilitySettings,
     DatabaseSettings,

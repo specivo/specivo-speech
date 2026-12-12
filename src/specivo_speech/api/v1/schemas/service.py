@@ -64,7 +64,10 @@ class ModelResource(ResponseModel):
         "`language_detection`, `max_chunk_ms`, `recognize`, `streaming`, ...; aligner: `word_unit`; diarizer: "
         "`max_speakers`, `overlap`."
     )
-    pools: list[str] = Field(description="The pools whose running workers all have it installed.")
+    pools: list[str] = Field(
+        description="The inference pools that can run it: every running worker of the pool has it installed, or "
+        "the last worker of a pool that is started on demand had it."
+    )
     devices: list[ModelDevice]
     licence: ModelLicence
     gated: bool = Field(description="Its terms had to be accepted on the model hub to install it.")
@@ -73,15 +76,20 @@ class ModelResource(ResponseModel):
 
 
 class ModelList(ResponseModel):
-    """The models that running workers have installed (catalogue entries)."""
+    """The models that running workers have installed (catalogue entries), and those of the pools
+    that are started on demand."""
 
     data: list[ModelResource]
 
 
 class PoolInfo(ResponseModel):
     name: str
-    available: str = open_string(("now", "on_demand"), "`now`: a worker of the pool is running.")
-    workers: int
+    available: str = open_string(
+        ("now", "on_demand"),
+        "`now`: a worker of the pool is running. `on_demand` (sent since 0.4.0): none is, and a job for the pool "
+        "waits until one starts.",
+    )
+    workers: int = Field(description="The pool's running workers.")
 
 
 class LanguageCoverage(ResponseModel):
@@ -135,8 +143,9 @@ class PresetInfo(ResponseModel):
 
 
 class Capabilities(ResponseModel):
-    """What this deployment can run now: the models every running inference worker has
-    installed (any of them may take a job). The planner routes only to these models."""
+    """What this deployment can run now: for each inference pool, the models every running worker of
+    the pool has installed (any of them may take its jobs). The planner routes only to these models,
+    and runs all stages of a job in one pool (`models[].pools`)."""
 
     transcript_format_versions: list[int]
     pools: list[PoolInfo]

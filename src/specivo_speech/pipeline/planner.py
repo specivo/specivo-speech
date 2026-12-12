@@ -3,7 +3,8 @@
 ``plan(request, available, rules)`` takes the request (language, tier, pins per stage,
 word timings and diarization modes), the models available now (the catalogue entries
 that live workers registered as loadable) and the deployment's routing rules, and gives
-a ``Plan``, stored on the job and run by the worker as it is. What cannot run is refused
+a ``Plan``, stored on the job and run by the worker as it is. ``available`` is one pool's:
+``pipeline.pool_choice`` plans a request for each inference pool and takes the best match. What cannot run is refused
 here (``PlanRefused``, a 422 at submit), never after the job waited in the queue.
 
 Rules, in order (the models and routing design page, section 4):
@@ -137,6 +138,9 @@ class Plan:
     language_id: Choice = field(default_factory=lambda: Choice(NOT_NEEDED))
     candidates: tuple[str, ...] = ()
     code_switching: str = "off"
+    # The inference pool whose workers run the job (``pipeline.pool_choice``, added in 0.4.0);
+    # None: not chosen, the job goes to ``inference`` (``core.pools.planned``).
+    pool: str | None = None
 
     @property
     def recognizer(self) -> str:
@@ -182,6 +186,8 @@ class Plan:
             out["candidates"] = list(self.candidates)
         if self.code_switching != "off":
             out["code_switching"] = self.code_switching
+        if self.pool is not None:
+            out["pool"] = self.pool
         return out
 
     @classmethod
@@ -204,6 +210,7 @@ class Plan:
                 language_id=language_id,
                 candidates=tuple(str(c) for c in data.get("candidates") or ()),
                 code_switching=str(data.get("code_switching") or "off"),
+                pool=str(data["pool"]) if data.get("pool") else None,
                 **stages,
             )
         except (KeyError, TypeError, AttributeError) as exc:
@@ -275,7 +282,7 @@ def _unsupported(language: str, available: Available, model: str | None = None) 
     return PlanRefused(UNSUPPORTED_LANGUAGE, message, details)
 
 
-def _no_detection(request: Request, available: Available) -> PlanRefused:
+def no_detection(request: Request, available: Available) -> PlanRefused:
     """Detection is needed and nothing installed detects. A plain ``auto`` keeps the
     answer it had before detection options existed (``unsupported_language``, with
     ``reason``); ``language_candidates`` or ``code_switching`` get ``language_detection_unavailable``."""
@@ -311,7 +318,7 @@ def _by_rule(request: Request, available: Available, rules: Sequence[RoutingRule
     return None
 
 
-def _tier_distance(entry: ModelEntry, tier: str) -> tuple[int, int]:
+def tier_distance(entry: ModelEntry, tier: str) -> tuple[int, int]:
     wanted = TIERS.index(tier) if tier in TIERS else TIERS.index("balanced")
     have = TIERS.index(entry.tier)
     return abs(have - wanted), -have  # the nearer tier; on a tie the more accurate one
@@ -320,7 +327,7 @@ def _tier_distance(entry: ModelEntry, tier: str) -> tuple[int, int]:
 def _built_in_key(tier: str) -> Callable[[ModelEntry], tuple]:
     def key(entry: ModelEntry) -> tuple:
         return (
-            _tier_distance(entry, tier),
+            tier_distance(entry, tier),
             0 if len(entry.languages) == 1 else 1,
             0 if entry.location == "local" else 1,
             entry.cost(),
@@ -336,7 +343,7 @@ def _routed(request: Request, available: Available, rules: Sequence[RoutingRule]
     candidates = [e for e in available.of_kind("recognizer") if _serves(e, request.language, request.candidates)]
     if not candidates:
         raise (
-            _no_detection(request, available) if request.language == AUTO else _unsupported(request.language, available)
+            no_detection(request, available) if request.language == AUTO else _unsupported(request.language, available)
         )
     chosen = _by_rule(request, available, rules)
     if chosen is not None:
@@ -362,7 +369,7 @@ def _pinned_recognizer(entry: ModelEntry, request: Request, available: Available
     if language == AUTO and not detects and len(entry.languages) == 1:
         language = entry.languages[0]  # a model of one language, pinned: its language
     elif language == AUTO and not detects:
-        raise _no_detection(request, available)
+        raise no_detection(request, available)
     elif not _serves(entry, language, request.candidates):
         raise _unsupported(language, available, entry.id)
     return Choice(PLANNED, model=entry.id, rule="pin"), _listed(entry, language)
@@ -434,7 +441,7 @@ def _resolved(request: Request, available: Available) -> Request:
     installed = available.languages()
     if len(installed) == 1 and not candidates:
         return replace(request, language=installed[0])
-    raise _no_detection(request, available)
+    raise no_detection(request, available)
 
 
 def _aligners(available: Available, languages: Iterable[str]) -> dict[str, str]:

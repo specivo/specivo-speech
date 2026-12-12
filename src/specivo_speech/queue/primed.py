@@ -38,7 +38,7 @@ def failure_outcomes(pool: str) -> dict[str, tuple[str, ...]]:
 
 
 def _endings(kind: str, pool: str) -> list[str]:
-    last = pools.JOB_TYPE_POOLS[kind][-1] == pool
+    last = pools.ends_in(kind, pool)
     return [status for status in FINISHED_STATUSES if last or status != SUCCEEDED]
 
 
@@ -62,4 +62,4 @@ def prime_metrics(worker_pools: Sequence[str]) -> None:
     metrics.prime(metrics.JOB_CLAIMS, [(pool, aged_label(aged)) for pool in worker_pools for aged in (True, False)])
     for counter in (metrics.HANDBACKS, metrics.RETRIES):
         metrics.prime(counter, [(pool,) for pool in worker_pools])
-    recovery.prime_metrics()
+    recovery.prime_metrics(worker_pools)

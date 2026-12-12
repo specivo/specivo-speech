@@ -1,7 +1,7 @@
 """The coverage table: which stage has a model for which language.
 
 Derived from catalogue entries, never written by hand: ``GET /v1/capabilities`` answers
-it for the models every live inference worker has (``languages``), and the
+it for the models the inference pools can run (``languages``), and the
 documentation shows it for the whole built-in catalogue (``docs/operators/
 language-coverage.md``, written by ``python -m specivo_speech.registry.coverage``;
 ``--check`` fails when the checked-in page differs, as ``make lint`` runs it).

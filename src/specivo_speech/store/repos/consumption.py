@@ -43,9 +43,9 @@ RECOGNIZE_KIND = "recognize"
 REMOTE_CALL_KIND = "remote_call"
 # No batch job of its own: a remote call's audio would count twice.
 _NOT_JOBS = (RECOGNIZE_KIND, REMOTE_CALL_KIND)
-# The usage kinds (job types) whose work ends in each pool. A transcription leaves ``media``
+# The usage kinds (job types) whose work ends in the media pool. A transcription leaves it
 # without a record, so it is no measure of that pool.
-_FINISHED_IN = {pools.MEDIA: (pools.CONVERSION, pools.EDIT), pools.INFERENCE: (pools.TRANSCRIPTION,)}
+_MEDIA_KINDS = (pools.CONVERSION, pools.EDIT)
 
 type Period = Literal["day", "month"]  # a UTC calendar day or month
 
@@ -152,6 +152,17 @@ class Pace:
 PACE_WINDOW_SECS = 3600
 
 
+def _finished_in(pool: str | None) -> ColumnElement[bool]:
+    """The usage records of batch jobs that ended in ``pool`` (None: in any). A record keeps no
+    pool, so its job says which inference pool it was; one whose job is deleted counts in each."""
+    kind = usage_records.c.kind
+    if pool is None:
+        return kind.not_in(_NOT_JOBS)
+    if pool == pools.MEDIA:
+        return kind.in_(_MEDIA_KINDS)
+    return and_(kind == pools.TRANSCRIPTION, func.coalesce(jobs.c.pool, pool) == pool)
+
+
 @tenant_scoped
 def recent_pace(conn: Connection, tenant: TenantContext, pool: str | None = None) -> Pace | None:
     """The batch jobs the tenant finished in the last hour (``pool``: those that end in this
@@ -163,11 +174,10 @@ def recent_pace(conn: Connection, tenant: TenantContext, pool: str | None = None
     t = usage_records.c
     audio = func.coalesce(func.sum(func.coalesce(jobs.c.audio_ms, t.audio_ms)), 0)
     same_job = and_(jobs.c.tenant_id == t.tenant_id, jobs.c.id == t.job_id)
-    of_kind = t.kind.not_in(_NOT_JOBS) if pool is None else t.kind.in_(_FINISHED_IN[pool])
     found = conn.execute(
         select(func.count(), audio, func.min(t.at), utcnow())
         .select_from(usage_records.outerjoin(jobs, same_job))
-        .where(t.tenant_id == tenant.tenant_id, t.at >= utc_after(-PACE_WINDOW_SECS), of_kind)
+        .where(t.tenant_id == tenant.tenant_id, t.at >= utc_after(-PACE_WINDOW_SECS), _finished_in(pool))
     ).one()
     count, audio_ms, first, now = found
     if count < 2:

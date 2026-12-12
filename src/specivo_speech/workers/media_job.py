@@ -5,10 +5,10 @@ recognition audio. The media worker copies the input into a scratch directory of
 job's own, probes it, converts it with the ``recognition`` preset and checks the
 output (``media.prepare``), stores the audio as a derived file of the input (role
 ``recognition``, under the tenant's keys) and the probe on the input's row, and hands
-the job over to the ``inference`` pool, all in one transaction. A media worker never
-loads a model; an inference worker never starts ffmpeg. The tools see only the job's
-scratch directory (``media.launcher``): this worker copies the input in and the
-output out.
+the job over to the inference pool of its plan (``core.pools.planned``), all in one
+transaction. A media worker never loads a model; an inference worker never starts
+ffmpeg. The tools see only the job's scratch directory (``media.launcher``): this worker
+copies the input in and the output out.
 
 Outcomes:
 
@@ -137,7 +137,7 @@ def _record(
             "prepared",
             {"file_id": str(copy_id), "duration_ms": prepared.output.duration_ms},
         )
-        return hand_over(conn, job, worker_id, pools.INFERENCE), existing is not None
+        return hand_over(conn, job, worker_id, pools.planned(job.plan)), existing is not None
 
 
 def _already_prepared(job: JobRow, worker_id: uuid.UUID, source: FileRow) -> HandedOver | None:
@@ -146,7 +146,7 @@ def _already_prepared(job: JobRow, worker_id: uuid.UUID, source: FileRow) -> Han
     with begin(tenant) as conn:
         if source.role != "recognition" and files.recognition_copy(conn, tenant, source.id) is None:
             return None
-        return hand_over(conn, job, worker_id, pools.INFERENCE)
+        return hand_over(conn, job, worker_id, pools.planned(job.plan))
 
 
 def _prepare(job: JobRow, source: FileRow, work: Path, policy: MediaPolicy, stop: StopSignal) -> Prepared:

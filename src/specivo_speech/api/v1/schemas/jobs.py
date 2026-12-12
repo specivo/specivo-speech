@@ -377,7 +377,8 @@ class JobResource(ResponseModel):
         "`model`; `models`: for the alignment the aligner of every language, for the recognition only the "
         "languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, "
         "`tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: "
-        "the `language_id` stage, and `candidates` and `code_switching` when the request gave them. The shape "
+        "the `language_id` stage, and `candidates` and `code_switching` when the request gave them. Added in 0.4.0: "
+        "`pool`, the inference pool that runs the job. The shape "
         "may grow inside `/v1`.",
     )
     input_file_id: uuid.UUID | None

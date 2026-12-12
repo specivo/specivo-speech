@@ -1,24 +1,30 @@
 """``POST /v1/transcriptions``: check the request as it will run, then queue the job.
 
 The job starts in the ``media`` pool, which prepares the recognition audio and hands
-it over to the ``inference`` pool; when the file already has recognition audio (an
-earlier transcription made it), it starts in the ``inference`` pool.
+it over to the inference pool of its plan; when the file already has recognition audio (an
+earlier transcription made it), it starts in that pool.
 
 Every default is filled in here (the tenant's language, the tier) and the planner
 (``pipeline.planner``) chooses the model of each stage from what the running workers
-have installed and the deployment's routing rules (``ROUTING_RULES``). The request and
-the plan are stored on the job; the worker runs the plan as it is. Whatever can be
+have installed and the deployment's routing rules (``ROUTING_RULES``), for each pool of
+``INFERENCE_POOLS``, and the best match is the job's pool (``pipeline.pool_choice``). The
+request and the plan are stored on the job; the worker runs the plan as it is. Whatever can be
 refused is refused now with 422: a language no installed model covers
 (``unsupported_language``), a pinned model that is unknown or not installed
 (``model_unavailable``), word timings or diarization ``required`` with no model for
-them (``alignment_unavailable``, ``diarization_unavailable``). While no inference worker
-runs, the answer is 503 ``not_ready``.
+them (``alignment_unavailable``, ``diarization_unavailable``). While no job can be planned
+for any pool (no inference worker runs), the answer is 503 ``not_ready``.
+
+A request that a limit refuses is told so before it is told that it cannot run. So the plan
+is made inside the admission, when that first needs the job's pool (``_Planning``).
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from fastapi import Request
@@ -59,7 +65,7 @@ from specivo_speech.core.ids import new_id
 from specivo_speech.core.retention import new_job_expiry, source_expiry
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.pipeline import planner
+from specivo_speech.pipeline import planner, pool_choice
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import files, job_events, jobs, tenants
 from specivo_speech.store.repos.idempotency import Created
@@ -79,6 +85,7 @@ class Plan:
     request: dict[str, Any]  # the job's request: {"transcription": {...}}
     plan: dict[str, Any]  # the planner's plan (jobs.plan)
     model_id: str
+    pool: str  # the inference pool that runs it
 
 
 def _pins(options: TranscriptionOptions) -> dict[str, str]:
@@ -123,7 +130,7 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
     language and quotas); ``snap``: what the running workers have installed."""
     _check_priority(options, own)
     retention_service.check_transcript_days(settings, options.retention.transcript_days if options.retention else None)
-    if snap.workers == 0:
+    if not snap.pools:
         raise retry_later(503, ErrorCode.NOT_READY, "No inference worker is running; retry later.")
     mode = options.diarization if isinstance(options.diarization, DiarizationMode) else options.diarization.mode
     wanted = planner.Request(
@@ -136,7 +143,7 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
         code_switching=str(options.code_switching),
     )
     try:
-        decided = planner.plan(wanted, snap.available, settings.routing_rules, known=snap.catalogue.__contains__)
+        decided = pool_choice.choose(wanted, snap.pools, settings.routing_rules, known=snap.catalogue.__contains__)
     except planner.PlanRefused as exc:
         raise _refused(exc) from None
     retention = options.retention.source if options.retention else SourceRetention.KEEP
@@ -156,7 +163,8 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
         settings_of_job["language_candidates"] = list(decided.candidates)
     if decided.code_switching != "off":
         settings_of_job["code_switching"] = decided.code_switching
-    return Plan(request={"transcription": settings_of_job}, plan=decided.to_json(), model_id=decided.recognizer)
+    stored = decided.to_json()
+    return Plan({"transcription": settings_of_job}, stored, model_id=decided.recognizer, pool=pools.planned(stored))
 
 
 def _remote_grant(job_plan: Plan, remote_allowed: bool) -> dict[str, Any]:
@@ -169,14 +177,45 @@ def _remote_grant(job_plan: Plan, remote_allowed: bool) -> dict[str, Any]:
 
 def _plan_now(
     conn: Connection, tenant: TenantContext, options: TranscriptionOptions, settings: Settings, remote_allowed: bool
-) -> tuple[TenantRow | None, Plan]:
+) -> Plan:
     """The plan against what runs now, narrowed by the processing policy of this request
     (``remote``: the remote models the tenant, the key or the request do not allow are gone)."""
     own = tenants.get_own(conn, tenant)
-    snap = capabilities.snapshot(conn, capabilities.catalogue_of(settings))
+    snap = capabilities.snapshot(conn, settings)
     asking = remote.Asking(tenant, settings, own, remote_allowed, str(options.processing))
     snap = remote.for_request(conn, asking, snap, _pins(options))
-    return own, plan(options, settings, own, snap)
+    return plan(options, settings, own, snap)
+
+
+def _only_pool(settings: Settings) -> tuple[str, ...]:
+    """The inference pool of a job that is not planned (yet): certain only with one pool."""
+    names = settings.inference_pool_names()
+    return names if len(names) == 1 else ()
+
+
+class _Planning:
+    """The job's plan, made once, when it is first asked for. A refusal is kept for ``result``:
+    asked for the pool only, the admission still answers with its own limits first."""
+
+    def __init__(self, make: Callable[[], Plan], settings: Settings) -> None:
+        self._make, self._settings = make, settings
+
+    @cached_property
+    def _outcome(self) -> Plan | ApiError:
+        try:
+            return self._make()
+        except ApiError as exc:
+            return exc
+
+    def inference_pool(self) -> tuple[str, ...]:
+        outcome = self._outcome
+        return (outcome.pool,) if isinstance(outcome, Plan) else _only_pool(self._settings)
+
+    def result(self) -> Plan:
+        outcome = self._outcome
+        if isinstance(outcome, ApiError):
+            raise outcome
+        return outcome
 
 
 @dataclass(frozen=True)
@@ -198,10 +237,15 @@ class _Submit:
         copy = files.recognition_copy(conn, tenant, file_id) if file.role != "recognition" else file
         prepared = copy is not None
         audio_ms = admission.estimated_audio_ms(copy or file, self.settings)
-        route = (pools.INFERENCE,) if prepared else (pools.MEDIA, pools.INFERENCE)
+        planning = _Planning(
+            lambda: _plan_now(conn, tenant, self.options, self.settings, self.remote_allowed), self.settings
+        )
+        first = () if prepared else (pools.MEDIA,)
         webhooks.check_job_endpoint(conn, tenant, self.options.webhook_endpoint_id)
-        admission.admit(conn, tenant, self.settings, pools=route, audio_ms=audio_ms)
-        _own, job_plan = _plan_now(conn, tenant, self.options, self.settings, self.remote_allowed)
+        admission.admit(
+            conn, tenant, self.settings, pools=lambda: (*first, *planning.inference_pool()), audio_ms=audio_ms
+        )
+        job_plan = planning.result()
         retention = self.options.retention
         expiry = new_job_expiry(
             retention_service.periods(conn, tenant, self.settings), retention.transcript_days if retention else None
@@ -216,7 +260,7 @@ class _Submit:
                 input_file_id=file_id,
                 retain_secs=expiry.retain_secs,
                 key_id=self.key_id,
-                pool=pools.INFERENCE if prepared else pools.MEDIA,
+                pool=job_plan.pool if prepared else pools.MEDIA,
                 priority=self.options.priority,
                 primary_model_id=job_plan.model_id,
                 max_attempts=self.settings.max_file_retries + 1,
@@ -318,8 +362,8 @@ class _Multipart:
 
 def _room_for_one_more(conn: Connection, tenant: TenantContext, settings: Settings) -> None:
     """Before an upload is received: the queue takes a job, and the tenant has room for a
-    byte more (the job is admitted again with its size once stored)."""
-    admission.admit(conn, tenant, settings, pools=(pools.MEDIA, pools.INFERENCE), audio_ms=None)
+    byte more (the job is admitted again with its size and its pool once stored)."""
+    admission.admit(conn, tenant, settings, pools=(pools.MEDIA, *_only_pool(settings)), audio_ms=None)
     admission.check_storage(conn, tenant, settings, 1)
 
 

@@ -29,7 +29,7 @@ from typing import Any
 from sqlalchemy import Connection, Engine, func, select
 
 from specivo_speech.core.error_text import safe_error
-from specivo_speech.core.settings import POOL_NAME_PATTERN
+from specivo_speech.core.pools import POOL_NAME_PATTERN
 
 log = logging.getLogger("store.notify")
 
