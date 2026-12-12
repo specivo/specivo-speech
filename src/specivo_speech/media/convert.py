@@ -51,9 +51,10 @@ from specivo_speech.core.conversions import (
     source_problems,
 )
 from specivo_speech.core.errors import MediaRefused
+from specivo_speech.core.output_sizes import ARCHIVE_DEFAULT_RATE, ARCHIVE_MAX_RATE, BITRATE_KBPS, RECOGNITION_RATE
 from specivo_speech.media import probe as media_probe
 from specivo_speech.media.formats import FILE_DECODE, InputGuard, output_guard
-from specivo_speech.media.policy import MediaPolicy
+from specivo_speech.media.policy import NO_HOOKS, Hooks, MediaPolicy
 from specivo_speech.media.probe import AudioStream, MediaInfo
 from specivo_speech.media.room import require_room
 from specivo_speech.media.runner import (
@@ -83,9 +84,6 @@ log = logging.getLogger("media.convert")
 GAP_FILL = "aresample=async=1"
 # Single-pass EBU R128 loudness normalisation for speech (``loudness: speech``).
 LOUDNORM = "loudnorm=I=-16:TP=-1.5:LRA=11"
-# The archive keeps the source's rate up to this; a source that states none gets 48 kHz.
-ARCHIVE_MAX_RATE = 192_000
-ARCHIVE_DEFAULT_RATE = 48_000
 # Leeway for container overhead on top of the encoded size.
 _OUTPUT_SLACK_BYTES = 1024 * 1024
 _TOLERANCE_MS = 200
@@ -158,7 +156,7 @@ def _playback(container: Container | None, channels: int) -> OutputFormat:
         extension=muxer,
         sample_rate=48_000,
         channels=channels,
-        bitrate_kbps=32 * channels,
+        bitrate_kbps=BITRATE_KBPS[Preset.PLAYBACK] * channels,
     )
 
 
@@ -170,7 +168,7 @@ def _playback_aac(channels: int) -> OutputFormat:
         extension="m4a",
         sample_rate=44_100,
         channels=channels,
-        bitrate_kbps=64 * channels,
+        bitrate_kbps=BITRATE_KBPS[Preset.PLAYBACK_AAC] * channels,
         muxer_options=("-movflags", "+faststart"),
         rereads_output=True,
     )
@@ -202,7 +200,7 @@ def output_format(options: Options, stream: AudioStream, channels: int) -> Outpu
     if options.preset == Preset.PLAYBACK_AAC:
         return _playback_aac(channels)
     if options.preset == Preset.RECOGNITION:
-        return _flac(16_000, 1, "s16")
+        return _flac(RECOGNITION_RATE, 1, "s16")
     rate = min(stream.sample_rate, ARCHIVE_MAX_RATE) if stream.sample_rate else ARCHIVE_DEFAULT_RATE
     return _flac(rate, channels, None)
 
@@ -499,9 +497,7 @@ def _remove(workdir: Path) -> None:
             entry.unlink(missing_ok=True)
 
 
-def convert(
-    source: Path, workdir: Path, options: Options, policy: MediaPolicy, stop: Callable[[], bool] | None = None
-) -> Converted:
+def convert(source: Path, workdir: Path, options: Options, policy: MediaPolicy, hooks: Hooks = NO_HOOKS) -> Converted:
     """Convert ``source`` (a file directly in ``workdir``) as ``options`` say and check
     every output. Raises ``MediaRefused``, ``ScratchFull``, ``ToolStopped`` or
     ``ToolFailed`` (``signal``: killed from outside); leaves only the input behind when
@@ -510,12 +506,14 @@ def convert(
         raise ValueError("the source must be in the working directory")
     if source.stat().st_size > policy.max_input_bytes:
         raise MediaRefused("file_too_large")
+    stop = hooks.stop
     info = media_probe.probe(source, workdir, policy, stop)
     media_probe.check(info, policy)
     stream = choose_stream(info, options.stream, options.start_ms)
     planned = targets(options, stream)
     for target in planned:
         policy.require_encoder(target.format.encoder)
+    hooks.probed(info)
     secs = policy.budget_secs(info, source.stat().st_size)
     _check_room(workdir, planned, secs, policy.max_output_bytes)
     # Every output together: the bytes the deployment allows, and twice one output's time.

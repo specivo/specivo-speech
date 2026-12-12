@@ -275,6 +275,13 @@ jobs = Table(
     # default endpoint, else every subscribed one. No foreign key: a deleted endpoint
     # leaves the id, and the job's events then go nowhere. Never queried: no index.
     _uuid("webhook_endpoint_id"),
+    # What the job's outputs are expected to take in the blob store (added in 0.4.0; a
+    # conversion or an edit, core.output_sizes). Counted against ``storage_gb`` while the
+    # job is open: nothing has to release it. Null: the job writes no stored file.
+    Column("reserved_bytes", BigInt, nullable=True),
+    # Set on the queued jobs of a tenant when it is suspended, cleared when it is activated
+    # (added in 0.4.0; store.repos.parking). A parked job is not in ix_jobs_claim.
+    Column("parked_at", UTCDateTime(), nullable=True),
     UniqueConstraint("tenant_id", "id"),
     # Purge deletes a tenant's jobs before its keys: NO ACTION, no index on key_id.
     ForeignKeyConstraint(
@@ -356,8 +363,8 @@ JOBS_POOL_NAME_DDL = "ALTER TABLE jobs ADD CONSTRAINT ck_jobs_pool_name CHECK (p
 event.listen(jobs, "after_create", DDL(JOBS_STORAGE_DDL).execute_if(dialect="postgresql"))
 event.listen(jobs, "after_create", DDL(JOBS_POOL_NAME_DDL).execute_if(dialect="postgresql"))
 
-# The claim: WHERE status = 'queued' AND pool IN (:pools) AND run_after <= now()
-# ORDER BY priority DESC, id. run_after is a key column so that jobs waiting for a
+# The claim: WHERE status = 'queued' AND parked_at IS NULL AND pool IN (:pools)
+# AND run_after <= now() ORDER BY priority DESC, id. run_after is a key column so that jobs waiting for a
 # retry are skipped inside the index (no heap visit); it costs no HOT update, since
 # run_after only changes together with status.
 Index(
@@ -366,8 +373,16 @@ Index(
     jobs.c.priority.desc(),
     jobs.c.run_after,
     jobs.c.id,
-    postgresql_where=text("status = 'queued'"),
-    sqlite_where=text("status = 'queued'"),
+    postgresql_where=text("status = 'queued' AND parked_at IS NULL"),
+    sqlite_where=text("status = 'queued' AND parked_at IS NULL"),
+)
+# The parked jobs: what activating a tenant returns to the queue, and the rest of the
+# operator's count of queued jobs.
+Index(
+    "ix_jobs_parked",
+    jobs.c.tenant_id,
+    postgresql_where=text("status = 'queued' AND parked_at IS NOT NULL"),
+    sqlite_where=text("status = 'queued' AND parked_at IS NOT NULL"),
 )
 
 job_events = Table(
@@ -492,6 +507,21 @@ usage_records = Table(
     CheckConstraint("vendor_request_id IS NULL OR length(vendor_request_id) <= 128", name="vendor_request_id_length"),
     CheckConstraint("currency IS NULL OR length(currency) = 3", name="currency"),
     Index("ix_usage_records_tenant_id_at", "tenant_id", "at"),
+    info=TENANT,
+)
+
+# The audio of recognize calls in flight (added in 0.4.0), only for a tenant with a
+# ``recognize_seconds_per_day`` quota: written once a call's length is known, replaced by its
+# usage record in one transaction. A row past ``expires_at`` counts nothing (its process was
+# killed); the tenant's next finished call deletes it. Read by tenant: a handful of rows.
+recognize_calls = Table(
+    "recognize_calls",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    Column("audio_ms", BigInt, nullable=False),
+    Column("expires_at", UTCDateTime(), nullable=False),
+    UniqueConstraint("tenant_id", "id"),
     info=TENANT,
 )
 

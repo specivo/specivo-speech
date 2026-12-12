@@ -50,6 +50,7 @@ from specivo_speech.core import edits, timemap
 from specivo_speech.core.conversions import Preset
 from specivo_speech.core.edits import Action, Applied, EditOptions, Range
 from specivo_speech.core.errors import MediaRefused
+from specivo_speech.core.output_sizes import sixteen_bit
 from specivo_speech.media import convert as media_convert
 from specivo_speech.media import edit_audio
 from specivo_speech.media import probe as media_probe
@@ -65,7 +66,7 @@ from specivo_speech.media.convert import (
 )
 from specivo_speech.media.edit_audio import Layout, Window
 from specivo_speech.media.formats import FILE_DECODE, PCM_INPUT
-from specivo_speech.media.policy import MediaPolicy
+from specivo_speech.media.policy import NO_HOOKS, Hooks, MediaPolicy
 from specivo_speech.media.probe import MediaInfo
 from specivo_speech.media.room import require_room
 from specivo_speech.media.runner import (
@@ -127,17 +128,8 @@ def output_of(options: EditOptions, info: MediaInfo) -> tuple[OutputFormat, Layo
     fmt = target.format
     if fmt.codec == "opus":
         fmt = replace(fmt, encoder_options=_VOIP)
-    width = 4 if chosen.preset == Preset.ARCHIVE and not _sixteen_bit(stream.codec) else 2
+    width = 4 if chosen.preset == Preset.ARCHIVE and not sixteen_bit(stream.codec) else 2
     return fmt, Layout(fmt.sample_rate, fmt.channels, width), chosen.preset
-
-
-# Sources of at most 16 bits: their archive stays 16-bit FLAC, as a conversion's does
-# (from 32-bit samples the FLAC encoder writes 24 bits).
-_SIXTEEN_BIT_PREFIXES = ("pcm_s16", "pcm_u8", "pcm_s8", "pcm_alaw", "pcm_mulaw", "adpcm_", "gsm", "amr")
-
-
-def _sixteen_bit(codec: str | None) -> bool:
-    return codec is not None and codec.startswith(_SIXTEEN_BIT_PREFIXES)
 
 
 # -- running the tools ---------------------------------------------------------------------
@@ -372,9 +364,7 @@ def _run_edit(run: _Run, source: Path, info: MediaInfo, options: EditOptions) ->
     )
 
 
-def edit(
-    source: Path, workdir: Path, options: EditOptions, policy: MediaPolicy, stop: Callable[[], bool] | None = None
-) -> Edited:
+def edit(source: Path, workdir: Path, options: EditOptions, policy: MediaPolicy, hooks: Hooks = NO_HOOKS) -> Edited:
     """Edit ``source`` (a file directly in ``workdir``) as ``options`` say and check the
     output. Raises ``MediaRefused``, ``ScratchFull``, ``ToolStopped`` or ``ToolFailed``
     (``signal``: killed from outside); leaves only the input behind when it raises."""
@@ -382,9 +372,11 @@ def edit(
         raise ValueError("the source must be in the working directory")
     if source.stat().st_size > policy.max_input_bytes:
         raise MediaRefused("file_too_large")
-    info = media_probe.probe(source, workdir, policy, stop)
+    info = media_probe.probe(source, workdir, policy, hooks.stop)
     media_probe.check(info, policy)
-    run = _Run(workdir, policy, stop, policy.budget_secs(info, source.stat().st_size))
+    if options.stream < len(info.audio):  # else the plan refuses it
+        hooks.probed(info)
+    run = _Run(workdir, policy, hooks.stop, policy.budget_secs(info, source.stat().st_size))
     try:
         return _run_edit(run, source, info, options)
     except BaseException:

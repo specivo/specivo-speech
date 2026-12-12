@@ -14,11 +14,12 @@ job priority a tenant may ask for (5). Everything else is off until the operator
 | Answer | When | Retry |
 |---|---|---|
 | `429 rate_limited` | The key's or the tenant's requests per minute are used up, or too many invalid keys came from your address | After `Retry-After` |
-| `429 queue_full` | A submit would pass the tenant's queued jobs or queued audio, or the deployment's queued audio for the pool | After `Retry-After` (60 seconds by default) |
-| `429 quota_exceeded` | A submit would pass the tenant's audio of the UTC day or month; a recognize call when its seconds of the UTC day are used up | After `Retry-After`: the seconds until the next UTC day or month |
-| `413 too_large` with `details.quota` | The job alone is more than an audio limit allows, or an upload, conversion or edit would pass the tenant's storage | No: waiting never helps |
+| `429 queue_full` | A submit would pass the tenant's queued jobs or queued audio, or the deployment's queued audio for the pool | After `Retry-After`: 5 seconds to 15 minutes |
+| `429 quota_exceeded` | A submit would pass the tenant's audio of the UTC day or month; a recognize call that does not fit in its seconds of the UTC day | After `Retry-After`: the seconds until the next UTC day or month; a few seconds when only your recognize calls in progress are in the way |
+| `413 too_large` with `details.quota` | The job alone is more than an audio limit allows, or an upload, conversion or edit would pass the tenant's storage | No, unless `retryable` is true: then only the expected outputs of your open conversions and edits are in the way, and it fits when they have ended |
 
-A `429` is worth retrying; a `413` is not. The error body's `details` names the limit:
+A `429` is worth retrying; a `413` only when its `retryable` is true (no `Retry-After`: retry when one
+of your conversions or edits has ended). The error body's `details` names the limit:
 
 ```json
 {
@@ -36,6 +37,10 @@ A `429` is worth retrying; a `413` is not. The error body's `details` names the 
 `unit` is `jobs`, `hours`, `seconds` or `gb` (10^9 bytes). The deployment's ceiling for the whole
 pool (`quota: pool_max_queued_hours`) has no `used`, because that number counts other tenants'
 jobs.
+
+`Retry-After` of `queue_full` is how long your own queue needs to make room at the pace of your last
+hour, between 5 seconds and 15 minutes; with too little history it is a fixed value (60 seconds by
+default).
 
 ## Request rate limits
 
@@ -96,30 +101,41 @@ admitted again, like a new one.
 
 - **Queue limits:** the tenant's queued jobs (`max_queued_jobs`) and their audio
   (`max_queued_audio_hours`), and the deployment's queued audio per pool. Over them:
-  `429 queue_full`.
+  `429 queue_full`. A full pool refuses only tenants that already have their fair share of it
+  queued (its ceiling divided by the tenants waiting there).
 - **Audio per UTC day and month** (`audio_hours_per_day`, `audio_hours_per_month`): the batch
   audio of finished jobs since the day or month began, plus every queued and running job. Over
   them: `429 quota_exceeded`.
 - **A job larger than a limit by itself:** `413 too_large`.
-- **Storage** (`storage_gb`): your uploads plus conversion and edit outputs that are not deleted.
-  An upload is checked before its body is read and again with its real size; a conversion or edit
-  is refused while the tenant is at its quota. Over it: `413 too_large` with
-  `details.quota: "storage_gb"`. Delete files to make room.
+- **Storage** (`storage_gb`): your uploads plus conversion and edit outputs that are not deleted,
+  plus the expected outputs of your queued and running conversions and edits. An upload is checked
+  before its body is read and again with its real size; a conversion or edit is refused when its
+  expected outputs do not fit, and a retry of one is checked again. Over it: `413 too_large` with
+  `details.quota: "storage_gb"`. `retryable: true` means that it would fit without your open jobs:
+  wait for them, the expected size is on the high side and the real one replaces it when a job
+  ends. Otherwise delete files to make room.
 
 A job's audio is its probed duration. Before the media worker has probed the input, it counts as
-the file's size at 128 kbit/s (the operator's `ADMISSION_AUDIO_KBPS`). When a transcription's
+the file's size at 128 kbit/s (the operator's `ADMISSION_AUDIO_KBPS`); for a conversion or an edit of a
+WAV, AIFF or FLAC file it is read from the file's header. When a transcription's
 input is probed, the media worker checks the day and month quotas again with the real length; a
 job that no longer fits fails with the job error `quota_exceeded` (not retried automatically).
-Retry it later with `POST /v1/jobs/{id}/retry`.
+Retry it later with `POST /v1/jobs/{id}/retry`. A conversion or an edit whose outputs turn out, once
+the input is probed, not to fit in the storage quota fails with the same code before anything is
+written: delete files, then retry it.
 
 An idempotent replay (the same `Idempotency-Key` and body) is answered before admission runs, so
 it is never refused by a limit.
 
 ### Realtime recognition
 
-`POST /v1/recognize` answers `429 quota_exceeded` once the tenant's recognised audio of the UTC
-day reaches `recognize_seconds_per_day`. Calls still in progress are counted when they are
-answered, so a tenant can pass the limit slightly.
+`POST /v1/recognize` answers `429 quota_exceeded` when the call's audio no longer fits in
+`recognize_seconds_per_day` for the UTC day. Calls still in progress count, and one that ends
+without a result (`503 busy`) gives its audio back. `Retry-After` is therefore short (about one
+call's deadline) when only calls in progress are in the way, and runs until the next UTC day when
+the audio already recognized leaves no room. Very many calls at the same moment may get
+`503 busy` instead. A recording longer than the whole quota gets
+`413 too_large` with `details.quota`.
 
 ### Priorities
 

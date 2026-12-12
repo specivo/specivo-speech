@@ -91,7 +91,7 @@ flowchart TD
 ```
 
 Every read keeps the index-ordered plan of the partial index on queued jobs (`ix_jobs_claim`:
-`pool, priority DESC, run_after, id`): PostgreSQL reads the head of the queue in order and stops
+`pool, priority DESC, run_after, id`, parked jobs left out): PostgreSQL reads the head of the queue in order and stops
 at the first row it can lock (`Limit -> LockRows -> Index Scan`), never a join, a sort or a count
 per queued row, so a claim stays fast however many jobs wait. With ageing, the claim reads the
 head of each of the ten priorities (one index probe each), picks the best by effective priority
@@ -109,7 +109,20 @@ hand-over: the hand-over sets its `run_after` to that moment, so it also queues 
 in hand-over order. If another worker takes the chosen job first, the claim takes the pool's
 best job instead. The `media` pool has no affinity; `0` turns it off.
 
-A suspended tenant's jobs stay `queued` and are not claimed until the tenant is activated.
+### Suspended tenants
+
+`tenants suspend` parks the tenant's queued jobs in the same transaction: they stay `queued` with their priority, `run_after` and id, and get `parked_at`, which takes them out of
+`ix_jobs_claim`, so a claim reads none of them however many there are. `tenants activate` clears it
+and wakes the pools: the jobs are back in their earlier order, a backoff that has not ended still
+runs. Their `run_after` moves on by the time they were parked, so ageing counts what a job waited before
+and after, never the suspension: a backlog that returns does not overtake other tenants' higher
+priorities. Both hold the tenant's row lock,
+which every submit and retry takes first, so a job is either parked with the rest or refused with
+`401`. A job that was running when its tenant was suspended runs on; if its worker gives it back
+(a retry, a hand-back, the next stage in another pool), it is not parked, and the claim skips it by
+its tenant's status until the tenant is active. Such a job (at most what was running) counts
+the rest of the suspension as waiting; the pool ceiling and the longest-wait gauge leave it out
+until then, and the activation wakes its pool as well.
 
 ## Lease and heartbeat
 
@@ -267,7 +280,7 @@ job. It loads no model and claims no job. Its threads:
 
 | Thread | Every | What it does |
 |---|---|---|
-| `retention-sweep` | `HOUSEKEEPER_SWEEP_SECS` (300 s) | Deletes expired files, transcripts, job records, old file tombstones, receipts, `Idempotency-Key` records, old webhook deliveries, and carries out tenant purges ([Retention and deletion](../operators/retention.md)). Since 0.3.0 it also writes the `file.expiring` events (step `expiry_notices`) and, as its last step, expires the audit log ([The audit log](../security/audit-log.md)) |
+| `retention-sweep` | `HOUSEKEEPER_SWEEP_SECS` (300 s) | Deletes expired files, transcripts, job records, old file tombstones, receipts, `Idempotency-Key` records, expired `recognize_calls`, old webhook deliveries, and carries out tenant purges ([Retention and deletion](../operators/retention.md)). Since 0.3.0 it also writes the `file.expiring` events (step `expiry_notices`) and, as its last step, expires the audit log ([The audit log](../security/audit-log.md)) |
 | `blob-sweep` | `BLOB_SWEEP_SECS` (3600 s) | Removes blobs without a row ([Blob storage](../operators/blob-storage.md)) |
 | `webhooks` | `WEBHOOK_POLL_SECS` (2 s) | The dispatcher above |
 | heartbeat | 15 s | Keeps its `workers` row (`kind: housekeeper`) alive and, since 0.3.0, refreshes the deployment-wide queue gauges (`speech_jobs_queued`, `speech_queue_oldest_wait_seconds`, ...): only the housekeeper exports them, so a dashboard never sums the same queue from several processes ([Monitoring](../operators/monitoring.md)) |

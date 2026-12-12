@@ -26,7 +26,8 @@ waits for the next run). A row that fails is logged and skipped; the others go o
    reads and no file was made from (the others are not candidates). No content and no
    receipt: the receipt of the deletion stays.
 5. **Receipts** older than ``RETENTION_RECEIPT_DAYS``.
-6. Expired ``Idempotency-Key`` records.
+6. Expired ``Idempotency-Key`` records, and the rows of recognize calls whose process was
+   killed (``recognize_calls``, added in 0.4.0).
 7. **Webhook deliveries** and outbox events older than ``WEBHOOK_DELIVERIES_KEEP_DAYS``.
 8. **Expiry notices** (added in 0.3.0, ``housekeeper.notices``): ``file.expiring`` events
    for files that expire within ``WEBHOOK_FILE_EXPIRING_HOURS``.
@@ -57,7 +58,17 @@ from specivo_speech.core.retention import DAY, Limits
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.housekeeper import notices, purge
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import audit, clock, deletions, expiry, files, idempotency, transcripts, url_fetches
+from specivo_speech.store.repos import (
+    audit,
+    clock,
+    deletions,
+    expiry,
+    files,
+    idempotency,
+    recognize_calls,
+    transcripts,
+    url_fetches,
+)
 from specivo_speech.webhooks import dispatch
 
 log = logging.getLogger("housekeeper.retention")
@@ -79,6 +90,7 @@ class RetentionReport:
     tombstones: int = 0
     receipts: int = 0
     idempotency_keys: int = 0
+    recognize_calls: int = 0  # calls in flight of a killed process, past their expiry
     webhook_deliveries: int = 0
     url_fetches_expired: int = 0  # fetches by URL pending too long: failed, URL cleared
     expiry_notices: int = 0  # file.expiring events written
@@ -217,6 +229,7 @@ class RetentionSweeper:
             ("tombstones", self._tombstones),
             ("receipts", self._receipts),
             ("idempotency_keys", self._idempotency_keys),
+            ("recognize_calls", self._recognize_calls),
             ("webhook_deliveries", self._webhook_deliveries),
             ("expiry_notices", self._expiry_notices),
             ("audit_log", self._audit_log),
@@ -436,6 +449,10 @@ class RetentionSweeper:
             report.idempotency_keys += gone
             if gone < self.batch:
                 return
+
+    def _recognize_calls(self, report: RetentionReport, budget: _Budget) -> None:
+        with begin() as conn:  # a handful of rows: one statement
+            report.recognize_calls += recognize_calls.sweep(conn)
 
     def _webhook_deliveries(self, report: RetentionReport, budget: _Budget) -> None:
         if self.webhooks.keep_secs is not None:

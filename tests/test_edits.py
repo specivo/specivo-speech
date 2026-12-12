@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import timemap
@@ -26,6 +26,7 @@ from specivo_speech.queue.config import QueueConfig
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import workers
+from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.store.tables import outbox_events, usage_records
 from specivo_speech.webhooks import dispatch, signing
 from specivo_speech.workers.daemon import Worker
@@ -49,6 +50,22 @@ def _worker(store: BlobStore) -> Worker:
         pools=("media",), heartbeat_secs=0.05, lease_secs=30, backoff_secs=60, poll_secs=0.01, shutdown_grace_secs=5
     )
     return Worker(worker_id=worker_id, manager=None, blobs=store, config=queue, media_policy=MediaPolicy(threads=1))
+
+
+async def test_an_edit_past_the_storage_quota_fails_before_it_is_written(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    from specivo_speech.store.repos import tenants
+
+    source = await upload(client, media_samples.video(tmp_path / "a.mp4").read_bytes())
+    resp = await _edit(client, source["id"], {"start_ms": 0, "end_ms": 500}, output={"preset": "archive"})
+    assert resp.status_code == 202, resp.text
+    with guard.unguarded(), begin() as conn:
+        conn.execute(update(jobs_table).values(reserved_bytes=1))  # as if it had looked tiny
+        tenants.set_quota(conn, north.id, "storage_gb", 0.0001)
+    assert _worker(helpers.store_of(test_settings)).round(threading.Event())
+    job = (await client.get(f"/v1/jobs/{resp.json()['id']}", headers=auth_headers())).json()
+    assert job["status"] == "failed" and job["error"]["code"] == "quota_exceeded"
 
 
 async def _edit(client: AsyncClient, file_id: str, *ranges: dict, headers=None, **options: Any):

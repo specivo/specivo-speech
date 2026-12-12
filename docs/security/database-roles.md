@@ -14,7 +14,7 @@ operator's commands (`keys`, `tenants`, `retention`, `audit`, `roles`). The serv
 | `speech_api` | the API | read keys and record their use (`last_used_at` only); read tenants and lock a tenant's row (admission, webhook endpoint creates); files, jobs, job events, transcripts (read, mark deleted), deletion receipts, idempotency keys, webhook endpoints and deliveries, outbox events (insert); read usage records (`GET /v1/usage`, `GET /v1/quotas`) and workers; read and append the audit log |
 | `speech_worker` | a daemon with the inference pool (or both pools) | jobs (read, update), files, job events, transcripts (insert), deletion receipts, usage records, outbox events (insert), workers; read tenants and lock a tenant's row |
 | `speech_media` | a daemon with the media pool only | the same as `speech_worker` without transcripts |
-| `speech_realtime` | the realtime worker | read keys and record their use; tenants read only; usage records; append to the audit log |
+| `speech_realtime` | the realtime worker | read keys and record their use; tenants read only; usage records; its calls in flight (`recognize_calls`); append to the audit log |
 | `speech_housekeeper` | the housekeeper | expiry and purges (delete on the tenant tables but usage records), webhook delivery and the outbox (it inserts the `file.deleted` and `file.expiring` events it causes), the blob sweep, the sweeps' run leases (`service_leases`: take, renew, give back, never delete), the queue gauges, workers; append to the audit log; run `audit_log_expire` |
 
 The exact matrix, column by column, is `MATRIX` in `src/specivo_speech/store/roles.py`. None of

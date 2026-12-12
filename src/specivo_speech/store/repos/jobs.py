@@ -43,7 +43,16 @@ from sqlalchemy import delete as sql_delete
 from specivo_speech.core import metrics, pools, tracing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.notify import wake
-from specivo_speech.store.repos._rows import RowLock, all_rows, changed, identity, locked, one, one_or_none
+from specivo_speech.store.repos._rows import (
+    RowLock,
+    all_rows,
+    changed,
+    identity,
+    locked,
+    of_active_tenant,
+    one,
+    one_or_none,
+)
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import files, jobs
@@ -76,6 +85,8 @@ class NewJob:
     trace_parent: str | None = field(default_factory=tracing.current_traceparent)
     # The webhook endpoint the job's events go to (the request's ``webhook_endpoint_id``).
     webhook_endpoint_id: uuid.UUID | None = None
+    # What its outputs are expected to take in the blob store (core.output_sizes); None: none.
+    reserved_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +209,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewJob) -> JobRow:
             audio_ms=new.audio_ms,
             trace_parent=tracing.valid_traceparent(new.trace_parent),
             webhook_endpoint_id=new.webhook_endpoint_id,
+            reserved_bytes=new.reserved_bytes,
         )
         .returning(*COLUMNS)
     )
@@ -370,10 +382,13 @@ def delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> bool:
 
 
 @tenant_scoped
-def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow | None:
+def retry(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, reserved_bytes: int | None = None
+) -> JobRow | None:
     """Put a ``failed`` job back in the queue with fresh attempts, lease losses and
     hand-overs; None when not failed. Its stage records and progress are cleared: a
-    retried job starts from its first stage (checkpoints end with the job)."""
+    retried job starts from its first stage (checkpoints end with the job).
+    ``reserved_bytes``: what its outputs are expected to take now (None: none)."""
     stmt = (
         update(jobs)
         .where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id, jobs.c.status == "failed")
@@ -389,6 +404,7 @@ def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow 
             error=None,
             result=None,
             run_after=utcnow(),
+            reserved_bytes=reserved_bytes,
             started_at=None,
             finished_at=None,
             expires_at=None,
@@ -580,6 +596,16 @@ def set_audio_ms(
 
 
 @tenant_scoped
+def set_reserved_bytes(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID, reserved_bytes: int
+) -> bool:
+    """What the job's outputs are expected to take, as its worker's probe tells (it replaces
+    the estimate made at submit). False when the job is no longer ours."""
+    stmt = update(jobs).where(*_mine(tenant, job_id, worker_id)).values(reserved_bytes=reserved_bytes)
+    return changed(conn.execute(stmt))
+
+
+@tenant_scoped
 def recover_lease(
     conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, max_lease_losses: int, error: dict[str, Any]
 ) -> LeaseOutcome | None:
@@ -668,24 +694,33 @@ class PoolLoad:
 @cross_tenant
 def load_by_pool(conn: Connection) -> dict[str, PoolLoad]:
     """Queued and running jobs of every tenant by pool. Reads only open jobs, through
-    ``ix_jobs_claim`` (queued) and ``ix_jobs_running`` (running), never finished ones."""
+    ``ix_jobs_claim`` (queued), ``ix_jobs_parked`` (the queued jobs of suspended tenants) and
+    ``ix_jobs_running`` (running), never finished ones. A suspended tenant's job, parked or
+    not, counts as queued and never as the longest-waiting one: nobody can claim it."""
     # One statement, so one snapshot: a job claimed meanwhile is never counted twice or
     # not at all. Each branch keeps its own partial index.
     expired = func.count().filter(jobs.c.lease_expires_at < utcnow())
     audio = func.coalesce(func.sum(jobs.c.audio_ms), 0)
-    oldest = func.min(jobs.c.run_after).filter(jobs.c.run_after <= utcnow())
+    oldest = func.min(jobs.c.run_after).filter(jobs.c.run_after <= utcnow(), of_active_tenant())
     none = literal_column("NULL", UTCDateTime())
     queued = select(_QUEUED.label("status"), jobs.c.pool, func.count(), literal_column("0"), audio, oldest)
     running = select(_RUNNING.label("status"), jobs.c.pool, func.count(), expired, literal_column("0"), none)
+    parked = select(_QUEUED.label("status"), jobs.c.pool, func.count(), literal_column("0"), audio, none)
     stmt = union_all(
-        queued.where(jobs.c.status == _QUEUED).group_by(jobs.c.pool),
+        queued.where(jobs.c.status == _QUEUED, jobs.c.parked_at.is_(None)).group_by(jobs.c.pool),
+        parked.where(jobs.c.status == _QUEUED, jobs.c.parked_at.is_not(None)).group_by(jobs.c.pool),
         running.where(jobs.c.status == _RUNNING).group_by(jobs.c.pool),
     )
     load: dict[str, PoolLoad] = {}
     for status, pool, count, lost, audio_ms, first in conn.execute(stmt):
         now = load.get(pool, PoolLoad())
         if status == "queued":
-            load[pool] = replace(now, queued=count, queued_audio_ms=int(audio_ms), oldest_claimable=first)
+            load[pool] = replace(
+                now,
+                queued=now.queued + count,
+                queued_audio_ms=now.queued_audio_ms + int(audio_ms),
+                oldest_claimable=first or now.oldest_claimable,
+            )
         else:
             load[pool] = replace(now, running=count, expired_leases=lost)
     return load

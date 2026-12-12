@@ -11,6 +11,7 @@ from sqlalchemy import Connection, insert, select, update
 
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.repos import parking
 from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none
 from specivo_speech.store.rows import TenantRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
@@ -46,7 +47,8 @@ def list_all(conn: Connection) -> list[TenantRow]:
 
 @cross_tenant
 def set_status(conn: Connection, tenant_id: uuid.UUID, status: str) -> bool:
-    """Suspend or reactivate a tenant (its keys stop or start working at once)."""
+    """Suspend or reactivate a tenant: its keys stop or start working at once, and its queued
+    jobs are parked or returned to the queue (``parking``) in the same transaction."""
     if status not in _SETTABLE_STATUSES:
         raise ValueError(f"status must be one of {', '.join(_SETTABLE_STATUSES)}")
     stmt = (
@@ -54,7 +56,14 @@ def set_status(conn: Connection, tenant_id: uuid.UUID, status: str) -> bool:
         .where(tenants.c.id == tenant_id, tenants.c.status.in_(_SETTABLE_STATUSES))
         .values(status=status, updated_at=utcnow())
     )
-    return changed(conn.execute(stmt))
+    if not changed(conn.execute(stmt)):
+        return False
+    # The UPDATE holds the tenant's row, which every submit and retry locks first.
+    if status == "active":
+        parking.unpark(conn, tenant_id)
+    else:
+        parking.park(conn, tenant_id)
+    return True
 
 
 @cross_tenant

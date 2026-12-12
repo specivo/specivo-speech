@@ -13791,11 +13791,13 @@
           },
           "recognize_seconds_today": {
             "type": "number",
-            "title": "Recognize Seconds Today"
+            "title": "Recognize Seconds Today",
+            "description": "Recognize audio of the UTC day, calls in flight included when a quota applies."
           },
           "storage_gb": {
             "type": "number",
-            "title": "Storage Gb"
+            "title": "Storage Gb",
+            "description": "Stored files plus the expected outputs of queued and running conversions and edits, in GB."
           }
         },
         "type": "object",

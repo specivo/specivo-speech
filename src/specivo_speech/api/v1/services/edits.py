@@ -25,12 +25,13 @@ from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldError, invali
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.edits import EditRequest
-from specivo_speech.api.v1.services import admission, edit_segments, forms, retention, webhooks
+from specivo_speech.api.v1.services import admission, edit_segments, forms, reservations, retention, webhooks
 from specivo_speech.api.v1.services.conversions import check_against_media, check_preset, check_priority, field_error
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
 from specivo_speech.blob.base import BlobStore
-from specivo_speech.core import conversions, edits, pools
+from specivo_speech.core import conversions, edits, output_sizes, pools
+from specivo_speech.core.audio_header import Header
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.retention import new_job_expiry
 from specivo_speech.core.tenant import TenantContext
@@ -125,6 +126,7 @@ class _Submit:
     options: edits.EditOptions
     idem: IdempotentCreate
     request_hash: str
+    header: Header | None = None  # of a file nobody probed yet
 
     def __call__(self, conn: Connection, tenant: TenantContext) -> JobRow:
         check_priority(conn, tenant, self.body.priority)
@@ -134,9 +136,11 @@ class _Submit:
         _check_source(file, self.options)
         _check_against_media(conn, file, self.options)
         webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
-        audio_ms = admission.estimated_audio_ms(file, self.idem.settings)
+        given = reservations.Input(file, self.header, self.idem.settings)
+        audio_ms = given.audio_ms
         admission.admit(conn, tenant, self.idem.settings, pools=(pools.MEDIA,), audio_ms=audio_ms)
-        admission.check_storage(conn, tenant, self.idem.settings, 1)  # its output adds to the stored files
+        estimate = output_sizes.edit(self.options, given.source)
+        reserved = admission.reserve_output(conn, tenant, self.idem.settings, estimate)
         expiry = new_job_expiry(retention.periods(conn, tenant, self.idem.settings))
         job = jobs.create(
             conn,
@@ -155,6 +159,7 @@ class _Submit:
                 webhook_endpoint_id=self.body.webhook_endpoint_id,
                 metadata=self.body.metadata,
                 audio_ms=audio_ms,
+                reserved_bytes=reserved,
             ),
         )
         job_events.add(conn, tenant, job.id, "created", {"input_file_id": str(file.id)})
@@ -177,7 +182,11 @@ async def create(
 
     async def create_job() -> Answer:
         source = edit_segments.Source(tenant, store, idem.settings)
-        resolved = replace(submit, options=await with_segments(source, body.file_id, options))
+        resolved = replace(
+            submit,
+            options=await with_segments(source, body.file_id, options),
+            header=await reservations.peek(store, tenant, body.file_id),
+        )
         async with abegin(tenant) as conn:
             job = await conn.run_sync(resolved, tenant)
         return Answer(202, job_resource(job), job_location(job.id))

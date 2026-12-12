@@ -8,6 +8,7 @@
   in the storage format of ``UTCDateTime`` on each dialect. Leases and retry times are
   compared across hosts, so they never use a worker's clock. Every column that SQL
   compares against "now" defaults to ``utcnow()``.
+- ``utc_moved(column, since)``: a stored time moved on by the time passed since another one.
 - ``utc_trunc(unit, when)``: the start of the UTC ``day`` or ``month`` ``when`` is in.
 - ``any_true(column)``: whether a boolean column is true in any row of the group.
 - ``json_is_number(element)``: whether a JSON element is a number.
@@ -108,6 +109,26 @@ def _utc_after_pg(element: utc_after, compiler: SQLCompiler, **kw: Any) -> str:
 def _utc_after_sqlite(element: utc_after, compiler: SQLCompiler, **kw: Any) -> str:
     seconds = compiler.process(list(element.clauses)[0], **kw)
     return f"(strftime('%Y-%m-%d %H:%M:%f', 'now', ({seconds}) || ' seconds') || '000')"
+
+
+class utc_moved(FunctionElement[datetime]):
+    """``column + (now - since)``: both stored times (``UTCDateTime``)."""
+
+    type = UTCDateTime()
+    inherit_cache = True
+
+
+@compiles(utc_moved, "postgresql")
+def _utc_moved_pg(element: utc_moved, compiler: SQLCompiler, **kw: Any) -> str:
+    column, since = (compiler.process(clause, **kw) for clause in element.clauses)
+    return f"({column} + (now() - {since}))"
+
+
+@compiles(utc_moved, "sqlite")
+def _utc_moved_sqlite(element: utc_moved, compiler: SQLCompiler, **kw: Any) -> str:
+    column, since = (compiler.process(clause, **kw) for clause in element.clauses)
+    passed = f"((julianday('now') - julianday({since})) * 86400.0)"
+    return f"(strftime('%Y-%m-%d %H:%M:%f', {column}, {passed} || ' seconds') || '000')"
 
 
 class _utc_trunc(FunctionElement[datetime]):

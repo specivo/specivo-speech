@@ -86,7 +86,7 @@ def _over_audio_quota(conn: Connection, tenant: TenantContext, policy: MediaPoli
             continue
         if open_ms is None:
             open_ms = consumption.open_jobs(conn, tenant).open_audio_ms
-        if consumption.used_audio_ms(conn, tenant, period, recognize=False) + open_ms > hours * 3_600_000:
+        if consumption.used_audio_ms(conn, tenant, period) + open_ms > hours * 3_600_000:
             return True
     return False
 

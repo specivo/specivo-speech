@@ -1,7 +1,8 @@
 """An edit job, run by a worker of the ``media`` pool from start to end. Added in 0.2.0.
 
 The worker copies the input into a scratch directory of the job's own, edits it as the
-job's request says (``request.edit``, see ``core.edits``) and checks the output
+job's request says (``request.edit``, see ``core.edits``) once its probe shows that the output
+fits in the tenant's storage (``workers.output_room``), and checks the output
 (``media.edit``: format, decoded length, silent and beeped ranges measured). Then, in
 one transaction: the job's result (conditional on the job still being ours), the output
 as a file (``role: edited``, ``derived_from`` the input), the decoded duration as the
@@ -26,24 +27,26 @@ import logging
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Connection
 
 from specivo_speech.blob.base import BlobStore
-from specivo_speech.core import edits, pools, timemap
+from specivo_speech.core import edits, output_sizes, pools, timemap
 from specivo_speech.core.errors import FileInUse, InvalidJobRequest, MediaRefused, SourceMissing
 from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.edit import Edited, edit
-from specivo_speech.media.policy import MediaPolicy
+from specivo_speech.media.policy import Hooks, MediaPolicy
 from specivo_speech.media.room import require_room
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import deletions, files, job_events, jobs, outbox, usage
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import DeletionReceiptRow, FileRow, JobRow
 from specivo_speech.workers.media_steps import StoredOutput, copy_in, run_tools, store_output
+from specivo_speech.workers.output_room import OutputRoom
 from specivo_speech.workers.steps import (
     LostClaim,
     finish_deletion,
@@ -210,12 +213,12 @@ def _create_output(conn: Connection, job: JobRow, source: FileRow, edited: Edite
 
 
 def _run(
-    job: JobRow, source: FileRow, directory: Path, policy: MediaPolicy, stop: StopSignal
+    job: JobRow, source: FileRow, directory: Path, room: OutputRoom, stop: StopSignal
 ) -> tuple[edits.EditOptions, Edited]:
     options = options_of(job)
 
     def run() -> Edited:
-        return edit(directory / "input", directory, options, policy, stop.is_set)
+        return edit(directory / "input", directory, options, room.policy, Hooks(stop.is_set, room))
 
     return options, run_tools(job, source, run, stop)
 
@@ -226,7 +229,7 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     (the caller records it)."""
     tenant = TenantContext(job.tenant_id)
     blobs = store.for_tenant(tenant)
-    options_of(job)  # a request that cannot run fails before any work
+    asked = options_of(job)  # a request that cannot run fails before any work
     with begin(tenant) as conn:
         source = input_file(conn, tenant, job)
     if (source.bytes or 0) > policy.max_input_bytes:
@@ -236,7 +239,8 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     with job_scratch(store.scratch_dir, job.id) as work:
         require_room(work, source.bytes or 0)  # the PCM and the output: ``media.edit``, once probed
         copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
-        options, edited = _run(job, source, work, policy, stop)
+        room = OutputRoom(job, worker_id, source, policy, partial(output_sizes.edit_bytes, asked))
+        options, edited = _run(job, source, work, room, stop)
         # Finishing: a lost lease or a cancel stops it here, before anything is stored.
         stop.finishing.set()
         stop.check_finishing()

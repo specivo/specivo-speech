@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,22 @@ if TYPE_CHECKING:
 
 # A probe's JSON answer is small; anything bigger is refused.
 _PROBE_OUTPUT_BYTES = 1024 * 1024
+
+
+def _nothing(_info: MediaInfo) -> None:
+    pass
+
+
+@dataclass(frozen=True)
+class Hooks:
+    """What a run asks its caller. Added in 0.4.0."""
+
+    stop: Callable[[], bool] | None = None  # true: stop the tool
+    # Told the input's probe once it is accepted, before any output is written; may raise.
+    probed: Callable[[MediaInfo], None] = _nothing
+
+
+NO_HOOKS = Hooks()
 
 
 @dataclass(frozen=True)
@@ -32,9 +49,11 @@ class MediaPolicy:
     # All outputs of one conversion job together (added in 0.2.0).
     max_output_bytes: int = 4 * 1024 * 1024 * 1024
     # The deployment's batch audio quotas (``core.quotas``; 0: none), checked again
-    # with the probed duration (added in 0.3.0).
+    # with the probed duration (added in 0.3.0), and its storage quota, with the outputs the
+    # probe lets expect (added in 0.4.0).
     tenant_audio_hours_per_day: float = 0.0
     tenant_audio_hours_per_month: float = 0.0
+    tenant_storage_gb: float = 0.0
     # The preset encoders this worker's ffmpeg has (``media.encoders``, found at the
     # daemon's start; added in 0.3.0). None: not checked, every encoder is tried.
     encoders: frozenset[str] | None = None
@@ -54,6 +73,7 @@ class MediaPolicy:
             max_output_bytes=s.media_max_output_bytes,
             tenant_audio_hours_per_day=s.tenant_audio_hours_per_day,
             tenant_audio_hours_per_month=s.tenant_audio_hours_per_month,
+            tenant_storage_gb=s.tenant_storage_gb,
         )
 
     def require_encoder(self, encoder: str) -> None:

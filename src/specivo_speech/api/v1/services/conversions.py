@@ -11,7 +11,7 @@ after its end. The request is stored with every default filled in (``request.con
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from fastapi import Request
 from sqlalchemy import Connection
@@ -21,11 +21,13 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.conversions import ConversionRequest
 from specivo_speech.api.v1.schemas.transcriptions import SourceRetention
-from specivo_speech.api.v1.services import admission, capabilities, forms, webhooks
+from specivo_speech.api.v1.services import admission, capabilities, forms, reservations, webhooks
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
 from specivo_speech.api.v1.services.files import readable
-from specivo_speech.core import conversions, pools, quotas
+from specivo_speech.blob.base import BlobStore
+from specivo_speech.core import conversions, output_sizes, pools, quotas
+from specivo_speech.core.audio_header import Header
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.retention import new_job_expiry
 from specivo_speech.core.tenant import TenantContext
@@ -85,6 +87,7 @@ class _Submit:
     options: conversions.Options
     idem: IdempotentCreate
     request_hash: str
+    header: Header | None = None  # of a file nobody probed yet
 
     def __call__(self, conn: Connection, tenant: TenantContext) -> JobRow:
         check_priority(conn, tenant, self.body.priority)
@@ -94,9 +97,11 @@ class _Submit:
         check_against_media(file, self.options.stream, self.options.start_ms)
         check_preset(conn, self.options.preset)
         webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
-        audio_ms = admission.estimated_audio_ms(file, self.idem.settings)
+        given = reservations.Input(file, self.header, self.idem.settings)
+        audio_ms = given.audio_ms
         admission.admit(conn, tenant, self.idem.settings, pools=(pools.MEDIA,), audio_ms=audio_ms)
-        admission.check_storage(conn, tenant, self.idem.settings, 1)  # its output adds to the stored files
+        estimate = output_sizes.conversion(self.options, given.source)
+        reserved = admission.reserve_output(conn, tenant, self.idem.settings, estimate)
         retention = self.body.retention.source if self.body.retention else SourceRetention.KEEP
         request = {"conversion": {**self.options.to_json(), "retention": {"source": str(retention)}}}
         expiry = new_job_expiry(retention_service.periods(conn, tenant, self.idem.settings))
@@ -117,6 +122,7 @@ class _Submit:
                 webhook_endpoint_id=self.body.webhook_endpoint_id,
                 metadata=self.body.metadata,
                 audio_ms=audio_ms,
+                reserved_bytes=reserved,
             ),
         )
         job_events.add(conn, tenant, job.id, "created", {"input_file_id": str(file.id)})
@@ -124,7 +130,9 @@ class _Submit:
         return job
 
 
-async def create(request: Request, tenant: TenantContext, key_id: uuid.UUID, idem: IdempotentCreate) -> Answer:
+async def create(
+    request: Request, tenant: TenantContext, key_id: uuid.UUID, idem: IdempotentCreate, store: BlobStore
+) -> Answer:
     await idem.precheck()
     if forms.media_type(request) != forms.JSON:
         raise forms.unsupported({forms.JSON})
@@ -134,8 +142,9 @@ async def create(request: Request, tenant: TenantContext, key_id: uuid.UUID, ide
     submit = _Submit(key_id, body, options, idem, request_hash)
 
     async def create_job() -> Answer:
+        ready = replace(submit, header=await reservations.peek(store, tenant, body.file_id))
         async with abegin(tenant) as conn:
-            job = await conn.run_sync(submit, tenant)
+            job = await conn.run_sync(ready, tenant)
         return Answer(202, job_resource(job), job_location(job.id))
 
     async def known() -> str:

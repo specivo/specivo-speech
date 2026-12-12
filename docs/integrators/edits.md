@@ -413,6 +413,7 @@ A failed job's `error.code`:
 
 | Code | Why |
 |---|---|
+| `quota_exceeded` | Added in 0.4.0. Once the input was probed, the expected output did not fit in the tenant's [storage quota](limits.md#admission-at-submit). Delete files, then retry the job |
 | `range_out_of_bounds` | A range starts at or after the end of the recording |
 | `range_too_short` | A range is too short to verify in the output's codec |
 | `beep_too_high` | `beep.frequency_hz` is above 45 % of the output's sample rate (a telephone recording at 8 kHz edited to `archive` takes at most 3600 Hz) |

@@ -33,7 +33,7 @@ marks those "checked".
 | [Connection pools](#connection-pools) | `API_DB_POOL_*` | `WORKER_DB_POOL_*` | `WORKER_DB_POOL_*` | `REALTIME_DB_POOL_*` (checks `API_DB_POOL_*`) | `WORKER_DB_POOL_*` |
 | [API](#api) | yes | `MODELS_OVERLAY_DIR` | | checked; uses `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
 | [Behind a reverse proxy](#behind-a-reverse-proxy) | yes | | | yes | |
-| [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_AUDIO_HOURS_*` | | yes | |
+| [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_AUDIO_HOURS_*`, `TENANT_STORAGE_GB` | | yes | |
 | [Blob store](#blob-store) | yes | yes | yes | checked | |
 | [Blob sweep](#blob-sweep) | | | yes | | |
 | [Job queue](#job-queue) | | yes | | | |
@@ -48,8 +48,8 @@ marks those "checked".
 
 The log, metrics and tracing settings (`LOG_FORMAT`, `LOG_LEVEL`, `METRICS_*`, `OTEL_*`) are
 read by every process. The tenant quotas' defaults are read by the API and the realtime worker;
-the daemons read the running limit and the batch audio quotas among them (the media worker
-checks a file's audio once it is probed).
+the daemons read the running limit and the batch audio and storage quotas among them (the media
+worker checks a file's audio and the room for its outputs once it is probed).
 
 ## Database
 
@@ -134,9 +134,10 @@ the throttle of failed key lookups. A tenant's own quota (`specivo-speech tenant
 limit is 0 to 10^9. [Quotas and limits](quotas.md) explains how they work together; clients see
 them as described in [Rate limits and quotas](../integrators/limits.md).
 
-Read by the API and the realtime worker. The daemons read `TENANT_MAX_RUNNING_JOBS` (the claim)
-and `TENANT_AUDIO_HOURS_PER_DAY` / `_PER_MONTH` (the media worker checks them again once its
-probe knows a transcription's length): give those the same values on the API and the daemons.
+Read by the API and the realtime worker. The daemons read `TENANT_MAX_RUNNING_JOBS` (the claim),
+`TENANT_AUDIO_HOURS_PER_DAY` / `_PER_MONTH` and `TENANT_STORAGE_GB` (the media worker checks them
+again once its probe knows a transcription's length, or the size of a conversion's outputs): give
+those the same values on the API and the daemons.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -146,11 +147,11 @@ probe knows a transcription's length): give those the same values on the API and
 | `TENANT_MAX_RUNNING_JOBS` | `0` | Daemons (and the API, for `GET /v1/quotas`). Running jobs of one tenant in one pool; the claim skips a tenant at its limit. Soft: claims at the same moment may pass it. 0 to 100000. Quota `max_running_jobs` |
 | `TENANT_AUDIO_HOURS_PER_DAY` | `0` | Batch audio of one tenant per UTC day: what ran plus what is queued or running. Quota `audio_hours_per_day` |
 | `TENANT_AUDIO_HOURS_PER_MONTH` | `0` | The same per UTC calendar month. Quota `audio_hours_per_month` |
-| `TENANT_RECOGNIZE_SECONDS_PER_DAY` | `0` | Realtime worker. Audio of `POST /v1/recognize` per UTC day. Quota `recognize_seconds_per_day` |
-| `TENANT_STORAGE_GB` | `0` | Stored files of one tenant in GB (10^9 bytes): uploads and conversion and edit outputs, not the internal recognition copies. Quota `storage_gb` |
-| `POOL_MAX_QUEUED_HOURS` | `0` | Queued audio of every tenant together in one pool. A job that would pass it gets 429 `queue_full`. Soft across tenants |
-| `QUEUE_FULL_RETRY_AFTER_SECS` | `60` | `Retry-After` of a 429 `queue_full` (1 to 3600) |
-| `ADMISSION_AUDIO_KBPS` | `128` | Bit rate an input counts at for the audio limits until the media worker has probed it (8 to 10000) |
+| `TENANT_RECOGNIZE_SECONDS_PER_DAY` | `0` | Realtime worker. Audio of `POST /v1/recognize` per UTC day, calls in flight included. Quota `recognize_seconds_per_day` |
+| `TENANT_STORAGE_GB` | `0` | Stored files of one tenant in GB (10^9 bytes): uploads, conversion and edit outputs, and the expected outputs of open conversions and edits, not the internal recognition copies. Quota `storage_gb` |
+| `POOL_MAX_QUEUED_HOURS` | `0` | Queued audio of every tenant together in one pool. A job that would pass it gets 429 `queue_full` when its tenant already has its [fair share](quotas.md#the-pool-ceiling-and-fair-shares) queued. Soft across tenants |
+| `QUEUE_FULL_RETRY_AFTER_SECS` | `60` | `Retry-After` of a 429 `queue_full` for a tenant that finished fewer than two jobs in the last hour (1 to 3600); otherwise it follows [the tenant's own pace](quotas.md#retry-after-of-queue_full) |
+| `ADMISSION_AUDIO_KBPS` | `128` | Bit rate an input counts at for the audio limits until the media worker has probed it (8 to 10000). A conversion or an edit of a WAV, AIFF or FLAC file uses its header instead |
 | `AUTH_FAILURES_PER_MINUTE` | `30` | Failed lookups of `ssk_` keys per client address and key prefix, per minute and process, before 429 `rate_limited`. Counted before the database is asked. `0` turns the throttle off |
 | `AUTH_FAILURE_BURST` | `10` | Failed lookups allowed at once before the per-minute rate applies (1 to 100000) |
 
@@ -363,7 +364,7 @@ webhook and retention settings.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `HOUSEKEEPER_SWEEP_SECS` | `300` | How often the retention sweep runs (expiry, receipts, idempotency keys, old deliveries, tenant purges) |
+| `HOUSEKEEPER_SWEEP_SECS` | `300` | How often the retention sweep runs (expiry, receipts, idempotency keys, recognize calls of a killed process, old deliveries, tenant purges) |
 | `HOUSEKEEPER_SWEEP_BATCH` | `500` | Rows per step and query (1 to 10000) |
 | `HOUSEKEEPER_SWEEP_MAX_SECS` | `120` | Longest retention sweep run; the rest waits for the next one |
 | `MIGRATE_ON_START` | `true` | Migrate at start, as the other processes do |

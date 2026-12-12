@@ -5,10 +5,11 @@ from __future__ import annotations
 import uuid
 from typing import Any, Literal
 
-from sqlalchemy import Connection, Executable, Select
+from sqlalchemy import ColumnElement, Connection, Executable, Select, exists, literal_column
 
 from specivo_speech.core.ids import id_time
 from specivo_speech.store.rows import from_row
+from specivo_speech.store.tables import jobs, tenants
 
 
 def identity(row_id: uuid.UUID) -> dict[str, Any]:
@@ -57,3 +58,9 @@ def upsert_insert(conn: Connection) -> Any:
 def changed(result: Any) -> bool:
     """True when a single-row UPDATE or DELETE matched its row."""
     return result.rowcount == 1
+
+
+def of_active_tenant() -> ColumnElement[bool]:
+    """The job's tenant is active (a primary-key probe per row), as the claim requires."""
+    active = literal_column("'active'")
+    return exists().where(tenants.c.id == jobs.c.tenant_id, tenants.c.status == active).correlate(jobs)
