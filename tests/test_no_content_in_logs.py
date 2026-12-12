@@ -290,7 +290,7 @@ async def test_a_failure_whose_message_quotes_content_reaches_no_log_span_or_met
 
 def test_no_service_logger_hides_its_records() -> None:
     """The capture above sees what reaches the root logger: no module of the service
-    turns propagation off (uvicorn's access log has its own filter, ``cli._NoQueryString``)."""
+    turns propagation off (uvicorn's lines: ``tests/test_server_logs.py``)."""
     source = Path(__file__).parent.parent / "src" / "specivo_speech"
     assert not [p for p in source.rglob("*.py") if "propagate" in p.read_text(encoding="utf-8")]
 
