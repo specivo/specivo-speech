@@ -54,7 +54,9 @@ class Workers:
         self._run("housekeeper", lambda: housekeeper.serve(HousekeeperSettings(), self.stop))
 
     def _work(self, member: daemon_main.Registered) -> None:
-        if daemon_main.serve(self.settings, member, self.stop, self.hurry):
+        # The local profile never exits idle (settings_local), so the exit code is not used here.
+        abandoned, _ = daemon_main.serve(self.settings, member, self.stop, self.hurry)
+        if abandoned:
             self.abandoned = True
 
     def _run(self, name: str, loops: Callable[[], None]) -> None:

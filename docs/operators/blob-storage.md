@@ -38,7 +38,8 @@ S3_KEY_PREFIX=speech/                     # optional, when the bucket is shared
 - Leave the two key settings empty to use boto3's own credential chain: `AWS_*` variables,
   shared credentials files, or an instance or pod role.
 - `S3_CA_BUNDLE` names a CA file when a private certificate authority signed the endpoint's
-  certificate.
+  certificate. It reaches the containers that hold the S3 keys (the API, the inference daemon,
+  the media worker and the housekeeper), so the file must be mounted into each of them.
 - Uploads larger than one part (`S3_PART_SIZE_MB`, 16 MiB) go up as a multipart upload that is
   aborted on any error. The largest blob is 10,000 parts (about 156 GiB at 16 MiB).
 - The media worker needs the endpoint on its network. Attach the endpoint, or a proxy that

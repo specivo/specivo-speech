@@ -34,7 +34,7 @@ BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short
 
 .PHONY: help install lint format test test-pgbouncer test-db-up test-db-down dev-up dev-down \
 	dev-key supply-chain licence-check third-party-notices sandbox-test complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi openapi-compat transcript-schema time-map-schema coverage-doc \
-	dev-models-dir
+	dev-models-dir compose-smoke compose-smoke-local compose-smoke-cpu-server
 
 help:  ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t 18
@@ -88,6 +88,16 @@ test:  ## The test suite against the test database (make test-db-up first; start
 # test-db-up's): run it on its own. Needs 10 GB free (PGBOUNCER_MIN_FREE_GB).
 test-pgbouncer:  ## The tests marked pgbouncer through PgBouncer on :5456 (PGBOUNCER_MODE=transaction|session)
 	PGBOUNCER_MODE=$(PGBOUNCER_MODE) PYTEST_ARGS="$(ARGS)" scripts/test-pgbouncer.sh
+
+# The compose profiles end to end: a fresh start, a transcript, a restart, cleanup. Each run
+# has its own compose project and free ports. cpu-server needs its image first (see the script).
+compose-smoke-local:  ## Smoke test of deploy/local: builds api and cpu, transcript, restart (SMOKE_ARGS=--keep|--data-dir)
+	python3 scripts/compose_smoke.py local $(SMOKE_ARGS)
+
+compose-smoke-cpu-server:  ## Smoke test of deploy/cpu-server from SPECIVO_SPEECH_IMAGE:IMAGE_TAG (SMOKE_IMAGE_TAG, SMOKE_ARGS)
+	python3 scripts/compose_smoke.py cpu-server --image-tag $(or $(SMOKE_IMAGE_TAG),smoke-cpu) $(SMOKE_ARGS)
+
+compose-smoke: compose-smoke-local compose-smoke-cpu-server  ## Both profiles
 
 test-db-up:  ## Start the test PostgreSQL on localhost:5455 (TLS on) and the S3 server on :9455 (tmpfs)
 	$(TEST_COMPOSE) up -d --wait

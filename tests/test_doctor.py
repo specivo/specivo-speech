@@ -543,7 +543,7 @@ def test_the_connection_probes_against_the_test_database(db, store_engines) -> N
         engine.dispose()
 
 
-@pytest.mark.parametrize("process", ["daemon", "housekeeper", "api"])
+@pytest.mark.parametrize("process", ["daemon", "housekeeper", "api", "realtime"])
 def test_the_connection_checks_of_each_process(db, environ, process: str) -> None:
     from specivo_speech.store import guard
     from tests.conftest import TEST_POOLER, database_env
@@ -552,7 +552,13 @@ def test_the_connection_checks_of_each_process(db, environ, process: str) -> Non
         environ.setenv(name, value)
     environ.setenv("ENVIRONMENT", "development")
     with guard.unguarded():
-        results = {r.name: r for r in cli.connection_checks(process, cli._settings(process))}
+        s = cli._settings(process)
+        # The production path: the pool settings are the process's own, the database settings
+        # come from _database_settings (the realtime worker's connect with the API's).
+        results = {r.name: r for r in cli._database_checks(process, s)}
+        # The configuration checks read the database URL of the same settings (the realtime
+        # worker has none of its own: it connects with the API's).
+        configured = {r.name for r in cli.config_checks(process, s)}
     expected = {"db_tls", "db_pooler", "db_connections", "db_migration_path", "db_role_timeouts"}
     if process == "daemon":
         expected.add("queue_listen")
@@ -560,7 +566,8 @@ def test_the_connection_checks_of_each_process(db, environ, process: str) -> Non
         expected.add("service_leases")
     if TEST_POOLER:
         expected.add("db_server_tls")  # PgBouncer's own link to the test database
-    assert set(results) == expected
+    assert expected <= set(results)
+    assert "db_url" in configured, process
     assert results["db_pooler"].status is not FAIL
     if TEST_POOLER:
         # The test database runs with TLS on, and PgBouncer's server_tls_sslmode defaults to prefer.

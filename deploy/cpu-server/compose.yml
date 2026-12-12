@@ -36,9 +36,10 @@
 #   speech_housekeeper) with data rights only and MIGRATE_ON_START=false. Set the
 #   roles' passwords in .env: SPEECH_DB_PASSWORD_API, _REALTIME, _WORKER, _MEDIA,
 #   _HOUSEKEEPER. The owner needs CREATEROLE for --create (or a DBA runs the output of
-#   `specivo-speech roles sql`). env_file hands the whole .env to every container:
-#   x-no-db-secrets blanks the owner's and every role's password in each service but
-#   speech-migrate, and each service sets only its own role's password.
+#   `specivo-speech roles sql`). Settings: every service reads the whole .env (env_file);
+#   the anchors below blank what a service does not hold (see "Secrets" in the blocks
+#   below), and each service sets its own role's password. The owner's password reaches
+#   speech-migrate only.
 # - Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
 #   daemon, the media worker and the housekeeper (BLOB_STORE=local). For S3-compatible object storage
 #   instead, set in .env (see .env.example) and drop the `blobs` mounts:
@@ -77,9 +78,19 @@
 #   Only the operator may be able to change it or the models directory: owned by
 #   10005 or root, no group or other write (sudo chmod -R go-w DIR), else the
 #   services refuse to start and name the paths.
+# Settings: every service reads the .env next to this file (env_file). What reaches a container
+# is the .env's value, except what is blanked below (a secret the service does not hold, and the
+# *_FILE setting of a secret it does not hold) and what the service sets for itself: its ports,
+# paths and role, its memory and CPU limits, and the thread, memory-budget, batch and idle-exit
+# values those limits were set for. For those, cpu-server ignores the .env value (the compose
+# file's value wins), so a copied .env.example does not change the sizes of this stack.
+x-env-file: &env-file
+  - path: .env
+    required: false
+
 x-common: &common
   image: ${SPECIVO_SPEECH_IMAGE:-specivo/specivo-speech}:${IMAGE_TAG:?set IMAGE_TAG}
-  env_file: .env
+  env_file: *env-file
   restart: unless-stopped
   oom_score_adj: 500
   pids_limit: 256
@@ -91,38 +102,73 @@ x-common: &common
     driver: json-file
     options: {max-size: 10m, max-file: "3", compress: "true"}
 
-# env_file passes every line of .env; these blank the database passwords a service must
-# not hold (an empty value is "not set").
+# Secrets a service does not hold, blanked (an empty value is "not set").
 x-no-db-secrets: &no-db-secrets
   DATABASE_PASSWORD: ""
-  DATABASE_PASSWORD_FILE: ""
   SPEECH_DB_PASSWORD_API: ""
-  SPEECH_DB_PASSWORD_API_FILE: ""
   SPEECH_DB_PASSWORD_WORKER: ""
-  SPEECH_DB_PASSWORD_WORKER_FILE: ""
   SPEECH_DB_PASSWORD_MEDIA: ""
-  SPEECH_DB_PASSWORD_MEDIA_FILE: ""
   SPEECH_DB_PASSWORD_REALTIME: ""
-  SPEECH_DB_PASSWORD_REALTIME_FILE: ""
   SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
-  SPEECH_DB_PASSWORD_HOUSEKEEPER_FILE: ""
 
-# The webhook key (SPEECH_SECRET_KEY, and the earlier keys of a rotation) seals and opens the
-# endpoints' signing secrets: only speech-api and speech-housekeeper use it (the daemons no
-# longer read it since 0.3.0; the realtime worker loads it unused), so the other services get it
-# blanked like the passwords above.
+# The webhook key (SPEECH_SECRET_KEY and the earlier keys of a rotation) seals the endpoints'
+# signing secrets and the URL of a fetch: only speech-api and speech-housekeeper hold it. The
+# inference daemon opens remote engines' vendor credentials with it, but only when the
+# remote-engines overlay (compose.remote-engines.yml) gives it the key.
 x-no-webhook-secrets: &no-webhook-secrets
   SPEECH_SECRET_KEY: ""
   SPEECH_PREVIOUS_SECRET_KEYS: ""
+
+# The S3 keys: the services that read blobs (api, daemon, media, housekeeper) hold them.
+x-no-s3-keys: &no-s3-keys
+  S3_ACCESS_KEY_ID: ""
+  S3_SECRET_ACCESS_KEY: ""
+  AWS_ACCESS_KEY_ID: ""
+  AWS_SECRET_ACCESS_KEY: ""
+  AWS_SESSION_TOKEN: ""
+
+x-no-otel-headers: &no-otel-headers
+  OTEL_EXPORTER_OTLP_HEADERS: ""
+  OTEL_EXPORTER_OTLP_TRACES_HEADERS: ""
+  OTEL_EXPORTER_OTLP_METRICS_HEADERS: ""
+  OTEL_EXPORTER_OTLP_LOGS_HEADERS: ""
+
+
+# The model hub token: only the one-off `models` service holds it (gated models).
+x-no-hf-token: &no-hf-token
+  HF_TOKEN: ""
+
+# A *_FILE setting follows its secret: a service gets it from the .env only when it holds that
+# secret (the anchors below mirror the ones above, one per secret). S3_CA_BUNDLE is not a secret:
+# it goes wherever the S3 keys go. The schema owner's file and the role files belong to migrate
+# alone: a long-running service takes its own password from the compose file (the role's
+# variable), and DATABASE_PASSWORD_FILE would win over it. A file a service needs must be mounted
+# into it (see the compose.override.yml example in the settings guide).
+x-no-db-files: &no-db-files
+  DATABASE_PASSWORD_FILE: ""
+  SPEECH_DB_PASSWORD_API_FILE: ""
+  SPEECH_DB_PASSWORD_WORKER_FILE: ""
+  SPEECH_DB_PASSWORD_MEDIA_FILE: ""
+  SPEECH_DB_PASSWORD_REALTIME_FILE: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER_FILE: ""
+
+x-no-webhook-files: &no-webhook-files
   SPEECH_SECRET_KEY_FILE: ""
   SPEECH_PREVIOUS_SECRET_KEYS_FILE: ""
+
+x-no-s3-files: &no-s3-files
+  S3_ACCESS_KEY_ID_FILE: ""
+  S3_SECRET_ACCESS_KEY_FILE: ""
+  S3_CA_BUNDLE: ""
+
+x-no-hf-file: &no-hf-file
+  HF_TOKEN_FILE: ""
 
 # Every process serves /metrics, /healthz and /readyz on its own probe port (METRICS_PORT),
 # apart from its API port and with no key, so it is never published: the health checks
 # below reach it inside the container, Prometheus over the service's metrics_<service>
 # network (deploy/observability scrapes :9400).
 x-role-env: &role-env
-  <<: *no-db-secrets
   MIGRATE_ON_START: "false"
   METRICS_PORT: "9400"
   METRICS_HOST: 0.0.0.0
@@ -132,7 +178,12 @@ services:
     <<: *common
     restart: "no"
     command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
-    environment: *no-webhook-secrets
+    environment:
+      <<: [*no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-webhook-files, *no-s3-files, *no-hf-file, *no-otel-headers]
+      # Interpolated from the shell as well as .env, like the other profiles' migrate services:
+      # the owner's password may be exported for this one run (docs/operators/hardening.md).
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:-}
     read_only: true
     networks: [db_net]
 
@@ -140,10 +191,11 @@ services:
     <<: *common
     command: ["specivo-speech", "api"]
     environment:
-      <<: *role-env
+      <<: [*role-env, *no-db-secrets, *no-hf-token, *no-db-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
       TMPDIR: /data/scratch
+      BLOB_LOCAL_DIR: /data/blobs
     depends_on:
       speech-migrate: {condition: service_completed_successfully}
     cpus: 0.5
@@ -171,24 +223,23 @@ services:
     <<: *common
     command: ["specivo-speech", "realtime"]
     environment:
-      <<: [*role-env, *no-webhook-secrets]
+      <<: [*role-env, *no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-db-files, *no-webhook-files, *no-s3-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}realtime
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:?set SPEECH_DB_PASSWORD_REALTIME}
+      REALTIME_HOST: 0.0.0.0
       REALTIME_PORT: "8000"
-      DEVICE: cpu   # here, not in .env: environment wins over env_file
+      DEVICE: cpu   # here, not in .env: this container's engines are CPU engines
       MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
-      # Threads of a pinned Whisper model: no more than the CPUs below (the default, 8,
-      # oversubscribes them). Pinning more than gigaam-v4-ctc also needs a larger
-      # mem_limit: the catalogue's memory_mb of every pinned model together, plus the
-      # largest decode_mb among them.
-      WHISPER_THREADS: "2"
-      # Torch threads of the whole process (GigaAM): the CPUs below.
-      TORCH_NUM_THREADS: "2"
+      # Threads of a pinned Whisper model and of the process's torch models: no more than the
+      # CPUs below (the defaults follow the host's cores and oversubscribe them).
+      WHISPER_THREADS: 2
+      TORCH_NUM_THREADS: 2
       # Pinned models that do not fit this (MB: memory_mb of all of them plus the largest
       # decode_mb) keep the worker not ready with a clear log line, instead of being
-      # killed at mem_limit. gigaam-v4-ctc: 1450 + 950.
-      REALTIME_MEMORY_BUDGET_MB: "2400"
+      # killed at mem_limit. gigaam-v4-ctc: 1450 + 950. Pinning more also needs a larger
+      # mem_limit: the memory_mb of every pinned model together, plus the largest decode_mb.
+      REALTIME_MEMORY_BUDGET_MB: 2400
     cpus: 2
     mem_limit: 3500m
     memswap_limit: 3500m
@@ -223,10 +274,12 @@ services:
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
     environment:
-      <<: [*role-env, *no-webhook-secrets]
+      IDLE_EXIT_AFTER_SECS: "0"   # a media worker or a restarting daemon never takes the idle exit
+      <<: [*role-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
       SCRATCH_DIR: /data/scratch
+      BLOB_LOCAL_DIR: /data/blobs
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in speech-media
       DEVICE: cpu
       COMPUTE_TYPE: int8
@@ -234,11 +287,11 @@ services:
       MODELS_READ_ONLY: "true"
       # Threads of Whisper and of every torch model (GigaAM, the aligners, pyannote): no
       # more than the CPUs below (the defaults follow the host's cores and oversubscribe them).
-      WHISPER_THREADS: "2"
-      TORCH_NUM_THREADS: "2"
+      WHISPER_THREADS: 2
+      TORCH_NUM_THREADS: 2
       # Chunks Whisper decodes at once. The default, 16, needs about 8 GB of working memory
       # with whisper-small and gives a CPU no speed; 4 needs about 2 GB.
-      WHISPER_BATCH_SIZE: "4"
+      WHISPER_BATCH_SIZE: 4
       # Memory sizing. The model pool counts each loaded model's catalogue memory_mb (CPU)
       # against this budget, and leaves room for the decode_mb of the running job's models
       # (the largest one, not the sum); a model whose memory_mb plus decode_mb exceeds the
@@ -250,7 +303,7 @@ services:
       # is the budget plus about 1.5 GB for the process (libraries, audio, buffers). On a
       # smaller server run whisper-base: WORKER_MEMORY_BUDGET_MB=3200 and mem_limit 5g, or
       # 7300 and 9g when jobs ask for speakers. MODELS.md has every figure.
-      WORKER_MEMORY_BUDGET_MB: "8600"
+      WORKER_MEMORY_BUDGET_MB: 8600
     cpus: 2
     mem_limit: 10g
     memswap_limit: 10g
@@ -288,7 +341,7 @@ services:
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
     environment:
-      <<: [*no-db-secrets, *no-webhook-secrets]
+      <<: [*no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-db-files, *no-webhook-files, *no-s3-files, *no-otel-headers]
       MODELS_DIR: /models
       DEVICE: cpu
     volumes:
@@ -304,9 +357,10 @@ services:
     # the sweeps stop between items.
     command: ["specivo-speech", "housekeeper"]
     environment:
-      <<: *role-env
+      <<: [*role-env, *no-db-secrets, *no-hf-token, *no-db-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:?set SPEECH_DB_PASSWORD_HOUSEKEEPER}
+      BLOB_LOCAL_DIR: /data/blobs
     stop_grace_period: 30s
     cpus: 0.5
     mem_limit: 512m
@@ -341,11 +395,13 @@ services:
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
     environment:
-      <<: [*role-env, *no-webhook-secrets]
+      IDLE_EXIT_AFTER_SECS: "0"   # a media worker or a restarting daemon never takes the idle exit
+      <<: [*role-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}media
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch
+      BLOB_LOCAL_DIR: /data/blobs
       MEDIA_THREADS: "1"
     cpus: 1
     mem_limit: 1536m

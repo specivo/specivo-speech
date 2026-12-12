@@ -52,6 +52,8 @@ log = logging.getLogger("daemon")
 shutdown_flag = threading.Event()
 # A second SIGTERM/SIGINT: do not wait for the grace period, hand the job back now.
 hurry_flag = threading.Event()
+# Set by any stop signal: an idle exit then ends with 0, as a signal always did.
+signal_received = threading.Event()
 
 
 class StartAborted(Exception):
@@ -60,6 +62,7 @@ class StartAborted(Exception):
 
 def _handle_signal(signum: int, _frame: object) -> None:
     name = signal.Signals(signum).name
+    signal_received.set()
     if shutdown_flag.is_set():
         log.info("Received %s again; handing the current job back now", name)
         hurry_flag.set()
@@ -332,10 +335,10 @@ class Registered:
     encoders: frozenset[str] | None
 
 
-def serve(settings: DaemonSettings, me: Registered, stop: threading.Event, hurry: threading.Event) -> bool:
+def serve(settings: DaemonSettings, me: Registered, stop: threading.Event, hurry: threading.Event) -> tuple[bool, int]:
     """The loops of a registered worker until ``stop`` is set (``hurry``: without waiting for
-    the job in progress). Whether a job's thread was left running: the process must then end
-    with ``os._exit``."""
+    the job in progress). Whether a job's thread was left running (the process must then end
+    with ``os._exit``), and the exit code the loop ends with (``Worker.exit_code``)."""
     from specivo_speech.blob.factory import open_store
     from specivo_speech.media.policy import MediaPolicy
     from specivo_speech.queue.recovery import LeaseRecovery
@@ -353,6 +356,7 @@ def serve(settings: DaemonSettings, me: Registered, stop: threading.Event, hurry
         waiter=make_waiter(me.config, sync_engine()),
         idle_unload_secs=settings.model_idle_unload_secs,
         idle_exit_secs=settings.idle_exit_after_secs,
+        idle_exit_code=settings.idle_exit_code,
         hurry=hurry,
         media_policy=replace(MediaPolicy.from_settings(settings), encoders=me.encoders),
     )
@@ -363,7 +367,7 @@ def serve(settings: DaemonSettings, me: Registered, stop: threading.Event, hurry
         recovery.stop()
         worker.waiter.close()
         worker.finish_pending()
-    return worker.abandoned
+    return worker.abandoned, worker.exit_code
 
 
 def _serve(settings: DaemonSettings, me: Registered) -> None:
@@ -376,7 +380,7 @@ def _serve(settings: DaemonSettings, me: Registered) -> None:
     metrics.track_memory(",".join(me.config.pools))
     prime_metrics(me.config.pools, me.manager)
     try:
-        abandoned = serve(settings, me, shutdown_flag, hurry_flag)
+        abandoned, code = serve(settings, me, shutdown_flag, hurry_flag)
     finally:
         if runner.kill_all():  # a tool of a job left running at shutdown
             log.warning("Killed media tools still running at shutdown")
@@ -387,6 +391,8 @@ def _serve(settings: DaemonSettings, me: Registered) -> None:
     if abandoned:
         logging.shutdown()
         os._exit(0)
+    if code and not signal_received.is_set():
+        raise SystemExit(code)
 
 
 if __name__ == "__main__":

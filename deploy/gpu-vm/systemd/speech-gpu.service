@@ -1,7 +1,8 @@
 # Example host unit: run the GPU daemon of compose.pool.yml (the remote pool; not the
 # standalone compose.yml, whose database and API must not stop with the daemon) and follow it.
 #
-# The daemon exits with code 0 when it has had no job for IDLE_EXIT_AFTER_SECS. This unit
+# The daemon exits with its IDLE_EXIT_CODE (99 in compose.pool.yml) when it has had no job for
+# IDLE_EXIT_AFTER_SECS. This unit
 # then ends successfully, and speech-gpu-idle.service decides what the HOST does about it.
 # The service itself never powers anything off. A manual `systemctl stop` is not an idle
 # exit and triggers nothing.
@@ -35,7 +36,9 @@ TimeoutStopSec=90
 # want that instead.
 Restart=on-failure
 RestartSec=30
-StartLimitIntervalSec=900
+# Three starts within an hour, not 15 minutes: a crash that runs for minutes would otherwise
+# reset the count each time, and a billed machine would restart for ever.
+StartLimitIntervalSec=3600
 StartLimitBurst=3
 
 [Install]

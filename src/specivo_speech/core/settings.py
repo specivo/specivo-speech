@@ -725,7 +725,19 @@ class DaemonSettings(
     # job's end); 0 never exits. The service never powers a host off: a host unit reacts
     # to the exit (deploy/gpu-vm/systemd).
     idle_exit_after_secs: float = Field(default=0.0, ge=0, alias="IDLE_EXIT_AFTER_SECS")
+    # The exit code of an idle exit only (never a stop signal, a failure or a redeploy). 0 is
+    # allowed, but then an idle exit cannot be told from a stop, and a host that acts on the code
+    # never acts. 1 and 2 are Python's and the command line's own errors, and 125 and up belong to
+    # the shell and to Docker, so those are refused.
+    idle_exit_code: int = Field(default=0, ge=0, le=124, alias="IDLE_EXIT_CODE")
     migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")
+
+    @field_validator("idle_exit_code")
+    @classmethod
+    def _idle_exit_code_is_free(cls, v: int) -> int:
+        if v in (1, 2):
+            raise ValueError("IDLE_EXIT_CODE: 1 and 2 are taken (Python and command-line errors); use 0 or 3 to 124")
+        return v
 
     @field_validator("warm_models")
     @classmethod

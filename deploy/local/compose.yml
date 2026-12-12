@@ -1,20 +1,3 @@
-# Logs and tracing (.env.example, "Observability"), for every service. The OTEL_EXPORTER_OTLP_*
-# and the other variables without a value here are the OpenTelemetry SDK's own: passed on when
-# set, left out when not (it would take an empty value for a setting).
-x-observability-env: &observability-env
-  LOG_FORMAT: ${LOG_FORMAT:-text}
-  LOG_LEVEL: ${LOG_LEVEL:-INFO}
-  OTEL_ENABLED: ${OTEL_ENABLED:-false}
-  OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-}
-  OTEL_RESOURCE_ATTRIBUTES:
-  OTEL_TRACES_SAMPLER:
-  OTEL_TRACES_SAMPLER_ARG:
-  OTEL_EXPORTER_OTLP_ENDPOINT:
-  OTEL_EXPORTER_OTLP_HEADERS:
-  OTEL_EXPORTER_OTLP_TIMEOUT:
-  OTEL_EXPORTER_OTLP_COMPRESSION:
-  OTEL_EXPORTER_OTLP_CERTIFICATE:
-
 # Local development stack: make dev-up / dev-down (compose project specivo-speech-dev).
 #
 #   PostgreSQL   localhost:5454          (compose.postgres.yml)
@@ -81,45 +64,80 @@ x-observability-env: &observability-env
 # and MIGRATE_ON_START=false. Development passwords below; set SPEECH_DB_PASSWORD_<ROLE>
 # to change them (the migrate service gives a role its password when it creates it, or
 # with `roles grant --rotate`).
-x-db-env: &db-env
-  DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
-  # The development database password is accepted only here.
-  ENVIRONMENT: development
-  # Where the database is (no credentials in it): compose.postgres.yml sets it to the bundled
-  # server, compose.pgbouncer.yml to PgBouncer; for your own server set it in the environment.
-  DATABASE_URL: ${DATABASE_URL:-}
-  DATABASE_POOLER: ${DATABASE_POOLER:-none}
+
+# Settings: every service reads the .env next to this file (env_file, optional). Values there
+# reach every container, except the ones blanked below (a secret the service does not hold, and
+# the *_FILE setting of a secret it does not hold) and the ones set here, which are the container's
+# own (ports, paths, the process's role). A tuned value keeps its default when .env leaves it out.
+x-env-file: &env-file
+  - path: .env
+    required: false
+
+# Secrets a service does not hold, blanked (an empty value is "not set" for the settings).
+x-no-db-secrets: &no-db-secrets
+  DATABASE_PASSWORD: ""
+  SPEECH_DB_PASSWORD_API: ""
+  SPEECH_DB_PASSWORD_WORKER: ""
+  SPEECH_DB_PASSWORD_MEDIA: ""
+  SPEECH_DB_PASSWORD_REALTIME: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
+x-no-webhook-secrets: &no-webhook-secrets
+  SPEECH_SECRET_KEY: ""
+  SPEECH_PREVIOUS_SECRET_KEYS: ""
+x-no-s3-keys: &no-s3-keys
+  S3_ACCESS_KEY_ID: ""
+  S3_SECRET_ACCESS_KEY: ""
+  AWS_ACCESS_KEY_ID: ""
+  AWS_SECRET_ACCESS_KEY: ""
+  AWS_SESSION_TOKEN: ""
+
+x-no-otel-headers: &no-otel-headers
+  OTEL_EXPORTER_OTLP_HEADERS: ""
+  OTEL_EXPORTER_OTLP_TRACES_HEADERS: ""
+  OTEL_EXPORTER_OTLP_METRICS_HEADERS: ""
+  OTEL_EXPORTER_OTLP_LOGS_HEADERS: ""
+
+x-no-hf-token: &no-hf-token
+  HF_TOKEN: ""
+# A *_FILE setting follows its secret: a service gets it from the .env only when it holds that
+# secret (the anchors below mirror the ones above, one per secret). S3_CA_BUNDLE is not a secret:
+# it goes wherever the S3 keys go. The schema owner's file and the role files belong to migrate
+# alone: a long-running service takes its own password from the compose file (the role's
+# variable), and DATABASE_PASSWORD_FILE would win over it. A file a service needs must be mounted
+# into it (see the compose.override.yml example in the settings guide).
+x-no-db-files: &no-db-files
+  DATABASE_PASSWORD_FILE: ""
+  SPEECH_DB_PASSWORD_API_FILE: ""
+  SPEECH_DB_PASSWORD_WORKER_FILE: ""
+  SPEECH_DB_PASSWORD_MEDIA_FILE: ""
+  SPEECH_DB_PASSWORD_REALTIME_FILE: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER_FILE: ""
+
+x-no-webhook-files: &no-webhook-files
+  SPEECH_SECRET_KEY_FILE: ""
+  SPEECH_PREVIOUS_SECRET_KEYS_FILE: ""
+
+x-no-s3-files: &no-s3-files
+  S3_ACCESS_KEY_ID_FILE: ""
+  S3_SECRET_ACCESS_KEY_FILE: ""
+  S3_CA_BUNDLE: ""
+
+x-no-hf-file: &no-hf-file
+  HF_TOKEN_FILE: ""
+
+# Every process serves /metrics, /healthz and /readyz on METRICS_PORT with no key, never
+# published: the health checks reach it inside the container, Prometheus over the service's own
+# metrics_<service> network (below).
+x-role-env: &role-env
   MIGRATE_ON_START: "false"
-  # The probe port of every process (/metrics, /healthz, /readyz; no key): never published.
-  # Prometheus reaches it over the service's own metrics_<service> network (below).
   METRICS_PORT: "9400"
   METRICS_HOST: 0.0.0.0
 
-# Retention (docs/operators/retention.md): the API, the housekeeper and the operator's commands
-# must read the same values. Every RETENTION_* setting with its default; unset or empty: the default.
-x-retention-env: &retention-env
-  RETENTION_SOURCE_HOURS: ${RETENTION_SOURCE_HOURS:-24}
-  RETENTION_SOURCE_MAX_HOURS: ${RETENTION_SOURCE_MAX_HOURS:-720}
-  RETENTION_OUTPUT_DAYS: ${RETENTION_OUTPUT_DAYS:-7}
-  RETENTION_OUTPUT_MAX_DAYS: ${RETENTION_OUTPUT_MAX_DAYS:-90}
-  RETENTION_TRANSCRIPT_DAYS: ${RETENTION_TRANSCRIPT_DAYS:-30}
-  RETENTION_TRANSCRIPT_MAX_DAYS: ${RETENTION_TRANSCRIPT_MAX_DAYS:-365}
-  RETENTION_JOB_DAYS: ${RETENTION_JOB_DAYS:-90}
-  RETENTION_JOB_MAX_DAYS: ${RETENTION_JOB_MAX_DAYS:-365}
-  RETENTION_RECEIPT_DAYS: ${RETENTION_RECEIPT_DAYS:-365}
-  RETENTION_USAGE_MONTHS: ${RETENTION_USAGE_MONTHS:-13}
-
-x-owner-env: &owner-env
-  <<: [*db-env, *observability-env, *retention-env]
-  # Straight to the database, also behind PgBouncer (empty: DATABASE_URL).
-  MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
-  DATABASE_USER: ${DATABASE_USER:-speech}
-  DATABASE_PASSWORD: ${DATABASE_PASSWORD:-devpassword}
-  SPEECH_DB_PASSWORD_API: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
-  SPEECH_DB_PASSWORD_WORKER: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
-  SPEECH_DB_PASSWORD_MEDIA: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
-  SPEECH_DB_PASSWORD_REALTIME: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
-  SPEECH_DB_PASSWORD_HOUSEKEEPER: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
+# The dev stack's passwords: a development database and the roles' defaults; set
+# SPEECH_DB_PASSWORD_<ROLE> in .env to change them (the migrate service gives a role its password
+# when it creates it, or with `roles grant --rotate`).
+x-dev-env: &dev-env
+  ENVIRONMENT: development
 
 services:
   migrate:
@@ -129,8 +147,20 @@ services:
       context: ../..
       target: api
     command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
+    env_file: *env-file
     environment:
-      <<: *owner-env
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      <<: [*role-env, *dev-env, *no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-webhook-files, *no-s3-files, *no-hf-file, *no-otel-headers]
+      # The schema owner, with its password; the roles' passwords are given to roles grant.
+      DATABASE_USER: ${DATABASE_USER:-speech}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:-devpassword}
+      SPEECH_DB_PASSWORD_API: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
+      SPEECH_DB_PASSWORD_WORKER: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
+      SPEECH_DB_PASSWORD_MEDIA: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
+      SPEECH_DB_PASSWORD_REALTIME: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
+      SPEECH_DB_PASSWORD_HOUSEKEEPER: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -141,13 +171,17 @@ services:
       context: ../..
       target: api
     command: ["specivo-speech", "api"]
+    env_file: *env-file
     environment:
-      <<: [*db-env, *observability-env, *retention-env]
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      REMOTE_ENGINES_ENABLED: "false"   # remote engines are off in this profile: they need the cpu-server stack
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-hf-token, *no-db-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
       TMPDIR: /data/scratch
-      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
-      ROUTING_RULES: ${ROUTING_RULES:-}
+      BLOB_LOCAL_DIR: /data/blobs
     # Read-only root. An upload is spooled to TMPDIR while it arrives: a disk-backed volume,
     # not tmpfs, since memory is the wrong place for it. At the defaults up to
     # MAX_CONCURRENT_UPLOADS (8) x MAX_UPLOAD_BYTES (2 GiB) = 16 GiB at once; a full volume
@@ -178,11 +212,18 @@ services:
       context: ../..
       target: cpu
     command: ["specivo-speech", "realtime"]
+    env_file: *env-file
     environment:
-      <<: [*db-env, *observability-env]
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      DEVICE: cpu   # the CPU image: this container's engines are CPU engines
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-db-files, *no-webhook-files, *no-s3-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}realtime
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
+      REALTIME_HOST: 0.0.0.0
       REALTIME_PORT: "8000"
+      MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
     volumes:
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
@@ -218,16 +259,22 @@ services:
     # default), plus WORKER_FINISH_GRACE_SECS (10 s) for a job storing its result; the
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
+    env_file: *env-file
     environment:
-      <<: [*db-env, *observability-env]
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      REMOTE_ENGINES_ENABLED: "false"   # remote engines are off in this profile: they need the cpu-server stack
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
       SCRATCH_DIR: /data/scratch
+      BLOB_LOCAL_DIR: /data/blobs
+      MODELS_DIR: /models
+      MODELS_READ_ONLY: "true"
       DEVICE: cpu
       COMPUTE_TYPE: int8
-      TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
-      MODELS_READ_ONLY: "true"
     # Read-only root. Models are read from /models, results go to the blob store; with S3 the
     # copy of a job's input is on this disk-backed volume. /tmp: small library caches.
     read_only: true
@@ -259,10 +306,11 @@ services:
       target: cpu
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
+    env_file: *env-file
     environment:
-      <<: *observability-env
+      <<: [*no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-db-files, *no-webhook-files, *no-s3-files, *no-otel-headers]
+      MODELS_DIR: /models
       DEVICE: cpu
-      HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
     volumes:
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models
 
@@ -277,10 +325,15 @@ services:
       target: api
     command: ["specivo-speech", "housekeeper"]
     stop_grace_period: 30s
+    env_file: *env-file
     environment:
-      <<: [*db-env, *observability-env, *retention-env]
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-hf-token, *no-db-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
+      BLOB_LOCAL_DIR: /data/blobs
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=10005,gid=10005
@@ -318,12 +371,18 @@ services:
       target: api
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
+    env_file: *env-file
     environment:
-      <<: [*db-env, *observability-env]
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      IDLE_EXIT_AFTER_SECS: "0"   # a media worker or a restarting daemon never takes the idle exit
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}media
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch
+      BLOB_LOCAL_DIR: /data/blobs
       MEDIA_THREADS: "1"
     read_only: true
     # Scratch: a disk-backed volume, not tmpfs (tmpfs counts against the memory
@@ -333,17 +392,15 @@ services:
     # container has no capabilities (no device nodes) and no-new-privileges (no setuid).
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=10005,gid=10005
+    volumes:
+      - media-scratch:/data/scratch
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 64
     cpus: 1
     mem_limit: 1536m
     memswap_limit: 1536m
-    volumes:
-      - media-scratch:/data/scratch
-      # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
-      # (read-write). With S3, drop this mount and add a network that reaches the endpoint.
-      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     # An internal network with PostgreSQL only: nothing else, no way out. metrics_media is
     # internal too and holds only this worker and Prometheus.
     networks: [media_db, metrics_media]

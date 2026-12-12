@@ -53,20 +53,72 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
 ## Every profile
 
 1. **Configuration.** How settings reach the processes differs by example:
-    - `cpu-server` passes a `.env` file next to the compose file into every container
-      (`env_file`). Copy `.env.example` from the repository root to it and set at least
+    - Every profile passes a `.env` file next to the compose file into every container
+      (`env_file`; optional, the settings' defaults apply without it). The compose files need Docker
+      Compose 2.24.4 or newer and are tested with 5.7.1. Each service is blanked
+      of the secrets it does not hold, and a `*_FILE` setting goes with its secret (a service
+      that holds the secret gets the file setting too; a file it names must be mounted into the
+      container, see the override example in [Settings](settings.md)). The container's own values
+      (ports, paths, its role) are set in the compose file. Copy `.env.example` from the repository root to it and set at least
       `COMPOSE_FILE`, `DATABASE_URL` (unless the bundled server serves it), `DATABASE_PASSWORD`,
-      the five `SPEECH_DB_PASSWORD_<ROLE>` and `IMAGE_TAG`. The services that load models set `DEVICE: cpu` in
-      the compose file, so a `DEVICE` in `.env` does not move them to a GPU.
-    - `gpu-vm` reads `.env` only to fill the `${...}` values in the compose file
-      (`COMPOSE_FILE`, `DATABASE_URL`, `DATABASE_PASSWORD`, `SPEECH_DB_PASSWORD_<ROLE>`,
-      `HF_TOKEN`, `ROUTING_RULES`, `MAX_UPLOAD_BYTES`, `MODELS_HOST_DIR`,
-      `DEVICE`, `COMPUTE_TYPE`, every `RETENTION_*`). Any other setting, such as `S3_*` or `MAX_FILE_RETRIES`, goes
-      into the `environment:` of each service that needs it.
+      the five `SPEECH_DB_PASSWORD_<ROLE>` and `IMAGE_TAG`. In `local` and `cpu-server` the services that load models
+      set `DEVICE: cpu` in the compose file, so a `DEVICE` in `.env` does not move them to a GPU;
+      the GPU profiles use `cuda` unless `DEVICE` says otherwise.
+    - What a profile interpolates. Docker Compose fills each `${NAME}` of the compose files from
+      the shell first and then from `.env`. Only the names listed under each profile below are
+      interpolated in that profile's files; a value exported in the shell reaches a container
+      only for those names. Every other setting counts only from `.env`, which reaches every
+      container through `env_file`, and a service that needs a setting sets it in its
+      `environment:`. `DATABASE_URL`, `DATABASE_POOLER` and `DB_ROLE_PREFIX` are set explicitly
+      in every service that uses the database, so the shell or `--env-file` reaches all of them.
     - `local` needs no `.env`: `make dev-up` runs it with the bundled PostgreSQL,
       `ENVIRONMENT=development` and the development passwords.
-      The `${...}` values of the compose file, every `RETENTION_*` among them, can be set in the
-      environment or in a `.env` next to it.
+
+    <!-- tests/test_deploy_examples.py compares these lists with the compose files. -->
+    The names each profile interpolates:
+
+    <!-- interpolated: local -->
+    `DATABASE_NAME`, `DATABASE_PASSWORD`, `DATABASE_POOLER`, `DATABASE_URL`, `DATABASE_USER`,
+    `DB_ROLE_PREFIX`, `DEV_HTTP_PORT`, `DEV_POSTGRES_PORT`, `DEV_REALTIME_PORT`,
+    `MODELS_HOST_DIR`, `PGBOUNCER_CLIENT_TLS_CERT_FILE`, `PGBOUNCER_CLIENT_TLS_KEY_FILE`,
+    `PGBOUNCER_CLIENT_TLS_SSLMODE`, `PGBOUNCER_DB_HOST`, `PGBOUNCER_DB_PORT`,
+    `PGBOUNCER_MAX_CLIENT_CONN`, `PGBOUNCER_POOL_MODE`, `PGBOUNCER_POOL_SIZE`,
+    `PGBOUNCER_SERVER_TLS_CA_FILE`, `PGBOUNCER_SERVER_TLS_SSLMODE`, `SPECIVO_SPEECH_PG_IMAGE`,
+    `SPEECH_DAEMON_DB_NETWORK`, `SPEECH_DATA_DIR`, `SPEECH_DB_NETWORK`,
+    `SPEECH_DB_PASSWORD_API`, `SPEECH_DB_PASSWORD_HOUSEKEEPER`, `SPEECH_DB_PASSWORD_MEDIA`,
+    `SPEECH_DB_PASSWORD_REALTIME`, `SPEECH_DB_PASSWORD_WORKER`, `SPEECH_MEDIA_DB_NETWORK`
+    <!-- /interpolated -->
+
+    <!-- interpolated: cpu-server -->
+    `DATABASE_NAME`, `DATABASE_PASSWORD`, `DATABASE_USER`, `DB_ROLE_PREFIX`, `IMAGE_TAG`,
+    `MEDIA_DB_NETWORK`, `MODELS_HOST_DIR`, `PGBOUNCER_CLIENT_TLS_CERT_FILE`,
+    `PGBOUNCER_CLIENT_TLS_KEY_FILE`, `PGBOUNCER_CLIENT_TLS_SSLMODE`, `PGBOUNCER_DB_HOST`,
+    `PGBOUNCER_DB_PORT`, `PGBOUNCER_MAX_CLIENT_CONN`, `PGBOUNCER_POOL_MODE`,
+    `PGBOUNCER_POOL_SIZE`, `PGBOUNCER_SERVER_TLS_CA_FILE`, `PGBOUNCER_SERVER_TLS_SSLMODE`,
+    `SPECIVO_SPEECH_IMAGE`, `SPECIVO_SPEECH_PG_IMAGE`, `SPEECH_DATA_DIR`, `SPEECH_DB_NETWORK`,
+    `SPEECH_DB_PASSWORD_API`, `SPEECH_DB_PASSWORD_HOUSEKEEPER`, `SPEECH_DB_PASSWORD_MEDIA`,
+    `SPEECH_DB_PASSWORD_REALTIME`, `SPEECH_DB_PASSWORD_WORKER`, `SPEECH_METRICS_NETWORKS`,
+    `SPEECH_PREVIOUS_SECRET_KEYS`, `SPEECH_SECRET_KEY`
+    <!-- /interpolated -->
+
+    <!-- interpolated: gpu-vm -->
+    `COMPUTE_TYPE`, `DATABASE_NAME`, `DATABASE_PASSWORD`, `DATABASE_POOLER`, `DATABASE_URL`,
+    `DATABASE_USER`, `DB_ROLE_PREFIX`, `DEVICE`, `HTTP_PORT`, `IDLE_EXIT_CODE`,
+    `MIGRATION_DATABASE_URL`, `MODELS_HOST_DIR`, `PGBOUNCER_CLIENT_TLS_CERT_FILE`,
+    `PGBOUNCER_CLIENT_TLS_KEY_FILE`, `PGBOUNCER_CLIENT_TLS_SSLMODE`, `PGBOUNCER_DB_HOST`,
+    `PGBOUNCER_DB_PORT`, `PGBOUNCER_MAX_CLIENT_CONN`, `PGBOUNCER_POOL_MODE`,
+    `PGBOUNCER_POOL_SIZE`, `PGBOUNCER_SERVER_TLS_CA_FILE`, `PGBOUNCER_SERVER_TLS_SSLMODE`,
+    `SPECIVO_SPEECH_PG_IMAGE`, `SPEECH_DAEMON_DB_NETWORK`, `SPEECH_DATA_DIR`, `SPEECH_DB_NETWORK`,
+    `SPEECH_DB_PASSWORD_API`, `SPEECH_DB_PASSWORD_HOUSEKEEPER`, `SPEECH_DB_PASSWORD_MEDIA`,
+    `SPEECH_DB_PASSWORD_REALTIME`, `SPEECH_DB_PASSWORD_WORKER`, `SPEECH_MEDIA_DB_NETWORK`,
+    `SPEECH_METRICS_NETWORKS`
+    <!-- /interpolated -->
+
+    <!-- interpolated: gpu-vm-pool -->
+    `COMPUTE_TYPE`, `DATABASE_POOLER`, `DATABASE_URL`, `DB_ROLE_PREFIX`, `DEVICE`,
+    `IDLE_EXIT_CODE`, `MODELS_HOST_DIR`, `PGSSLMODE`, `PGSSLROOTCERT`, `S3_ACCESS_KEY_ID`,
+    `S3_BUCKET`, `S3_SECRET_ACCESS_KEY`, `SPEECH_DATA_DIR`, `SPEECH_DB_PASSWORD_WORKER`
+    <!-- /interpolated -->
 
     A setting with a value the process cannot accept stops it at start with
     `specivo-speech: invalid settings`, one line per variable, and exit code 2: check
@@ -93,12 +145,14 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
    the schema owner: it migrates the database and grants each process its role
    (`roles grant --create`; with `compose.pgbouncer.yml` it also writes PgBouncer's
    `auth_file`). The other services run with `MIGRATE_ON_START=false`.
-5. **Make keys** (see [Tenants and keys](tenants-and-keys.md); the service is `speech-api` in the
-   `cpu-server` example):
+5. **Make keys** (see [Tenants and keys](tenants-and-keys.md)). A tenant is created by the schema
+   owner's service, `migrate` (`speech-migrate` in the `cpu-server` example), whose
+   `DATABASE_PASSWORD` must be set for the run (in `.env` or exported); the API's role cannot
+   insert a tenant:
 
     ```sh
-    docker compose exec api specivo-speech keys create --tenant main --create-tenant \
-      --name uploader --scopes batch
+    docker compose run --rm --no-deps migrate specivo-speech keys create --tenant main \
+      --create-tenant --name uploader --scopes batch
     ```
 
 6. **Check** `GET /readyz`, then `GET /v1/capabilities` with the new key: it lists the models the
@@ -136,6 +190,9 @@ live inference worker has.
 - **Resources.** Hard memory limits (swap equal to memory), a raised out-of-memory score, and a
   low CPU weight for the batch daemon, so realtime requests and the host's other services keep
   priority. Adjust the `cpus` and `mem_limit` values to your server; see the memory sizing below.
+  The sizes that go with them (`WHISPER_THREADS`, `TORCH_NUM_THREADS`, `WHISPER_BATCH_SIZE`,
+  `REALTIME_MEMORY_BUDGET_MB`, `WORKER_MEMORY_BUDGET_MB`) are written in the cpu-server compose
+  file, not read from `.env`: change them there, together with the limits.
 - **Probes.** Every service sets `METRICS_PORT=9400` (never published) for Prometheus and its
   health check; `deploy/observability` scrapes those ports over each service's own metrics
   network ([Monitoring](monitoring.md#the-metrics-networks)).
@@ -184,7 +241,29 @@ model_unavailable`. Size each worker for the models it runs:
 - **The allocator.** The `cpu` image sets `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072`
   (since 0.3.0): glibc keeps freed memory in per-thread arenas by default, which the container's
   limit counts, so an unloaded model gave little memory back. Override both in the service's
-  `environment:` to tune them.
+  `environment:` to tune them. The figures below keep them: the settings hold about 240 MB less
+  anonymous memory once the models are loaded and about 40 MB less after they are unloaded, and
+  the runs agree more closely with each other.
+
+  | Point (container cgroup, MB) | With the settings: anonymous / total | Without: anonymous / total |
+  |---|---|---|
+  | Before the first job (no model loaded) | 220 / 328 | 223 / 335 |
+  | Right after the last model loaded (the job still running) | 873 / 1337 | 1117 / 1516 |
+  | After the job (models still loaded) | 957 / 1288 | 997 / 1247 |
+  | After unload (30 s without use) | 598 / 938 | 635 / 895 |
+
+  After the unload the anonymous memory is lower with the settings, but the total is slightly
+  higher (938 against 895 MB): the difference lies outside anonymous memory, in the rest of the
+  container's cgroup memory (page cache and other non-anonymous memory).
+
+  Measured on arm64 Linux in Docker Desktop (a VM of 6 vCPUs and 3.9 GB), with `whisper-base`
+  (int8, CPU), `silero-vad-v6` and the English aligner `wav2vec2-base-960h-en`: one synthetic
+  recording of 105 s with word timings, three runs of each setting. The daemon ran from the `cpu`
+  image with `MODEL_IDLE_UNLOAD_SECS=30`, and its cgroup's `memory.current` (total, including the
+  page cache of the model files) and the `anon` line of `memory.stat` (anonymous memory) were read
+  at each point. "Without" starts the daemon with `env -u MALLOC_ARENA_MAX -u
+  MALLOC_TRIM_THRESHOLD_`, so the process has neither variable. The figures are means of three
+  runs; the total varies by a few hundred MB between runs, the anonymous memory by less.
 - **Threads.** Keep `WHISPER_THREADS` and `TORCH_NUM_THREADS` at most the container's `cpus` (the
   example sets `2` on both workers). `TORCH_NUM_THREADS` limits every torch model of the process
   (GigaAM, the aligners, pyannote); without it they follow the host's cores, not the

@@ -15,6 +15,10 @@
 # Data: the named volume postgres_data, or SPEECH_DATA_DIR/postgres.
 x-bundled: &bundled
   DATABASE_URL: postgresql://postgres:5432/${DATABASE_NAME:-speech}
+# The schema owner: migrate connects as it. The other services set their own role.
+x-bundled-owner: &bundled-owner
+  <<: *bundled
+  DATABASE_USER: ${DATABASE_USER:-speech}
 
 services:
   postgres:
@@ -40,7 +44,7 @@ services:
       retries: 10
 
   speech-migrate:
-    environment: *bundled
+    environment: *bundled-owner
     depends_on:
       postgres: {condition: service_healthy}
   speech-api:

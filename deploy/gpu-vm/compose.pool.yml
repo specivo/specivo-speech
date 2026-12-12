@@ -4,6 +4,8 @@
 # claims inference jobs from the same queue and can be switched off when it has none
 # (IDLE_EXIT_AFTER_SECS and the units in systemd/). Needs the NVIDIA container toolkit.
 #
+# Settings: the .env next to this file reaches the daemon and the models service (env_file),
+# except what is blanked below. The pool holds no schema owner's password and no other role's.
 # Run it from this directory with its own .env (see .env.example in the repository root):
 #   docker compose -f compose.pool.yml up -d
 #   docker compose -f compose.pool.yml run --rm models install MODEL_ID... --device cuda
@@ -33,22 +35,67 @@
 # Data directory: SPEECH_DATA_DIR/models holds the models, as in the other profiles
 # (MODELS_HOST_DIR overrides it); no blobs and no database live here.
 
-# Logs and tracing (.env.example, "Observability"), for every service. The OTEL_EXPORTER_OTLP_*
-# and the other variables without a value here are the OpenTelemetry SDK's own: passed on when
-# set, left out when not (it would take an empty value for a setting).
-x-observability-env: &observability-env
-  LOG_FORMAT: ${LOG_FORMAT:-text}
-  LOG_LEVEL: ${LOG_LEVEL:-INFO}   # systemd/ recognises an idle exit by an INFO line
-  OTEL_ENABLED: ${OTEL_ENABLED:-false}
-  OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-}
-  OTEL_RESOURCE_ATTRIBUTES:
-  OTEL_TRACES_SAMPLER:
-  OTEL_TRACES_SAMPLER_ARG:
-  OTEL_EXPORTER_OTLP_ENDPOINT:
-  OTEL_EXPORTER_OTLP_HEADERS:
-  OTEL_EXPORTER_OTLP_TIMEOUT:
-  OTEL_EXPORTER_OTLP_COMPRESSION:
-  OTEL_EXPORTER_OTLP_CERTIFICATE:
+x-env-file: &env-file
+  - path: .env
+    required: false
+
+# The daemon holds only its own role's password, the object storage keys and the model
+# hub token is not its (the models service holds it). No webhook key (no remote-engines
+# overlay here), so a remote-engine job on the pool cannot open a vendor credential (accepted;
+# see the GPU machine guide).
+# While a pool machine with remote engines off is live, the API offers only
+# the models every live inference worker has, so it stops offering the remote models (see
+# the GPU machine guide).
+x-no-db-secrets: &no-db-secrets
+  DATABASE_PASSWORD: ""
+  SPEECH_DB_PASSWORD_API: ""
+  SPEECH_DB_PASSWORD_WORKER: ""
+  SPEECH_DB_PASSWORD_MEDIA: ""
+  SPEECH_DB_PASSWORD_REALTIME: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
+x-no-webhook-secrets: &no-webhook-secrets
+  SPEECH_SECRET_KEY: ""
+  SPEECH_PREVIOUS_SECRET_KEYS: ""
+x-no-s3-keys: &no-s3-keys
+  S3_ACCESS_KEY_ID: ""
+  S3_SECRET_ACCESS_KEY: ""
+  AWS_ACCESS_KEY_ID: ""
+  AWS_SECRET_ACCESS_KEY: ""
+  AWS_SESSION_TOKEN: ""
+
+x-no-otel-headers: &no-otel-headers
+  OTEL_EXPORTER_OTLP_HEADERS: ""
+  OTEL_EXPORTER_OTLP_TRACES_HEADERS: ""
+  OTEL_EXPORTER_OTLP_METRICS_HEADERS: ""
+  OTEL_EXPORTER_OTLP_LOGS_HEADERS: ""
+
+x-no-hf-token: &no-hf-token
+  HF_TOKEN: ""
+# A *_FILE setting follows its secret: a service gets it from the .env only when it holds that
+# secret (the anchors below mirror the ones above, one per secret). S3_CA_BUNDLE is not a secret:
+# it goes wherever the S3 keys go. The schema owner's file and the role files belong to migrate
+# alone: a long-running service takes its own password from the compose file (the role's
+# variable), and DATABASE_PASSWORD_FILE would win over it. A file a service needs must be mounted
+# into it (see the compose.override.yml example in the settings guide).
+x-no-db-files: &no-db-files
+  DATABASE_PASSWORD_FILE: ""
+  SPEECH_DB_PASSWORD_API_FILE: ""
+  SPEECH_DB_PASSWORD_WORKER_FILE: ""
+  SPEECH_DB_PASSWORD_MEDIA_FILE: ""
+  SPEECH_DB_PASSWORD_REALTIME_FILE: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER_FILE: ""
+
+x-no-webhook-files: &no-webhook-files
+  SPEECH_SECRET_KEY_FILE: ""
+  SPEECH_PREVIOUS_SECRET_KEYS_FILE: ""
+
+x-no-s3-files: &no-s3-files
+  S3_ACCESS_KEY_ID_FILE: ""
+  S3_SECRET_ACCESS_KEY_FILE: ""
+  S3_CA_BUNDLE: ""
+
+x-no-hf-file: &no-hf-file
+  HF_TOKEN_FILE: ""
 
 x-daemon-env: &daemon-env
   DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
@@ -77,24 +124,24 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 512
+    env_file: *env-file
     environment:
-      <<: [*daemon-env, *observability-env]
+      REMOTE_ENGINES_ENABLED: "false"   # remote engines are off in this profile: they need the cpu-server stack
+      SCRATCH_DIR: ""   # no scratch volume here: the default (the container's own disk)
+      <<: [*daemon-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DEVICE: ${DEVICE:-cuda}
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
       WORKER_POOLS: inference
+      MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
       # Object storage of the always-on deployment (required: a local directory is not shared).
       BLOB_STORE: s3
       S3_BUCKET: ${S3_BUCKET:?set S3_BUCKET}
-      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
-      S3_REGION: ${S3_REGION:-us-east-1}
-      S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-path}
-      S3_KEY_PREFIX: ${S3_KEY_PREFIX:-}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY}
-      # Exit with code 0 after this many seconds without a job (0: never); what the exit
-      # means for the machine is the host unit's decision (systemd/).
-      IDLE_EXIT_AFTER_SECS: ${IDLE_EXIT_AFTER_SECS:-0}
+      # Exit with code 99 after IDLE_EXIT_AFTER_SECS without a job (0 in .env: never); the host
+      # unit reads this code (systemd/run-gpu-daemon.sh).
+      IDLE_EXIT_CODE: ${IDLE_EXIT_CODE:-99}
       # TLS to the database (libpq's defaults; a parameter in DATABASE_URL wins): verified
       # against the system's certificate authorities unless .env says otherwise.
       PGSSLMODE: ${PGSSLMODE:-verify-full}
@@ -125,9 +172,10 @@ services:
     entrypoint: ["specivo-speech", "models"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    env_file: *env-file
     environment:
-      <<: *observability-env
+      <<: [*no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-db-files, *no-webhook-files, *no-s3-files, *no-otel-headers]
       DEVICE: ${DEVICE:-cuda}
-      HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
+      MODELS_DIR: /models
     volumes:
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models

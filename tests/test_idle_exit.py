@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from specivo_speech.core.settings import ConfigurationError, DaemonSettings
 from specivo_speech.engines import memory
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.workers import daemon as daemon_module
@@ -30,7 +31,7 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     return fake
 
 
-def _worker(monkeypatch: pytest.MonkeyPatch, idle_exit_secs: float, jobs: list[Any]) -> Worker:
+def _worker(monkeypatch: pytest.MonkeyPatch, idle_exit_secs: float, jobs: list[Any], idle_exit_code: int = 0) -> Worker:
     """A worker that finds the queued ``jobs`` one by one, then nothing; no database."""
     monkeypatch.setattr(daemon_module.claims, "claim", lambda *a, **k: jobs.pop(0) if jobs else None)
     monkeypatch.setattr(Worker, "idle", lambda self: None)
@@ -41,6 +42,7 @@ def _worker(monkeypatch: pytest.MonkeyPatch, idle_exit_secs: float, jobs: list[A
         blobs=object(),  # ty: ignore[invalid-argument-type]
         config=QueueConfig(poll_secs=0.01),
         idle_exit_secs=idle_exit_secs,
+        idle_exit_code=idle_exit_code,
     )
     monkeypatch.setattr(worker.waiter, "wait", lambda *a, **k: None)
     return worker
@@ -70,6 +72,37 @@ def test_a_job_restarts_the_idle_time(monkeypatch: pytest.MonkeyPatch, clock: _C
     clock.now += 20
     worker.round(stop)
     assert stop.is_set()
+
+
+def test_a_real_idle_exit_ends_with_the_idle_exit_code(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> None:
+    stop = threading.Event()
+    worker = _worker(monkeypatch, 300, [], idle_exit_code=99)
+    worker.last_active = clock.now
+    worker.round(stop)
+    assert worker.exit_code == 0, "not yet idle"
+    clock.now += 300
+    worker.round(stop)
+    assert stop.is_set() and worker.exit_code == 99
+
+
+def test_a_stop_without_idleness_keeps_exit_code_zero(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> None:
+    stop = threading.Event()
+    worker = _worker(monkeypatch, 300, [], idle_exit_code=99)
+    worker.last_active = clock.now
+    stop.set()  # a stop signal or a redeploy: the loop ends, nobody went idle
+    worker.round(stop)
+    assert not worker.idled and worker.exit_code == 0
+
+
+@pytest.mark.parametrize("code", [0, 3, 99, 124])
+def test_idle_exit_code_accepts_the_plain_and_the_free_codes(code: int) -> None:
+    assert DaemonSettings(IDLE_EXIT_CODE=code).idle_exit_code == code
+
+
+@pytest.mark.parametrize("code", [-1, 1, 2, 125, 126, 127, 128, 137, 255, 256])
+def test_idle_exit_code_refuses_codes_with_a_meaning(code: int) -> None:
+    with pytest.raises(ConfigurationError, match="IDLE_EXIT_CODE"):
+        DaemonSettings(IDLE_EXIT_CODE=code)
 
 
 def test_zero_never_exits(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> None:

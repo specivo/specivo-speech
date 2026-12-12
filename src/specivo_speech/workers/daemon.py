@@ -105,8 +105,10 @@ class Worker:
     waiter: Waiter = field(default_factory=PollingWaiter)
     media_policy: MediaPolicy = field(default_factory=MediaPolicy)
     idle_unload_secs: float = 0
-    # Stop the loop (exit code 0) after this many seconds with no job; 0 never stops it.
+    # Stop the loop after this many seconds with no job (0: never), see ``exit_code``.
     idle_exit_secs: float = 0
+    # The exit code of a real idle exit (IDLE_EXIT_CODE); ``idled`` is set only by that exit.
+    idle_exit_code: int = 0
     # Monotonic time of the start or of the last job's end: where idleness is counted from.
     last_active: float = field(default_factory=time.monotonic)
     reconnect_delay: float = 2.0
@@ -117,6 +119,7 @@ class Worker:
     hurry: threading.Event = field(default_factory=threading.Event)
     # Set once a job was left running at shutdown (the process must exit).
     abandoned: bool = False
+    idled: bool = False
     abandoned_thread: JobThread | None = None
     # The tenants served last in the media pool, which yield their turn (``claims.TenantTurns``).
     # None: made from ``config.tenant_turns``.
@@ -158,6 +161,7 @@ class Worker:
             self.idle()
             if self._idle_exit_due():
                 log.info("No job for %.0f s (IDLE_EXIT_AFTER_SECS); stopping", self.idle_exit_secs)
+                self.idled = True
                 shutdown.set()
                 return False
             self.waiter.wait(self.config.poll_secs, shutdown)
@@ -339,6 +343,11 @@ class Worker:
         except OSError as exc:
             log.warning("Could not list the installed models: %s", safe_error(exc))
             return None
+
+    @property
+    def exit_code(self) -> int:
+        """The process's exit code after its loop: IDLE_EXIT_CODE after a real idle exit, else 0."""
+        return self.idle_exit_code if self.idled else 0
 
     def _idle_exit_due(self) -> bool:
         return self.idle_exit_secs > 0 and time.monotonic() - self.last_active >= self.idle_exit_secs

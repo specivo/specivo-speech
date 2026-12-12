@@ -362,10 +362,9 @@ Spans go out over OTLP/HTTP; the exporter reads the standard `OTEL_EXPORTER_OTLP
 `OTEL_SERVICE_NAME` defaults to `specivo-speech-<process>`; one value for a whole deployment
 names every process the same.
 
-In the compose examples, set them in `.env`: `cpu-server` passes the whole file on; `local` and
-`gpu-vm` pass `LOG_*`, `OTEL_ENABLED`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`,
-`OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` and the `ENDPOINT`, `HEADERS`, `TIMEOUT`,
-`COMPRESSION` and `CERTIFICATE` of `OTEL_EXPORTER_OTLP_*`.
+In the compose examples, set them in `.env`: every service reads the whole file (`env_file`),
+the `OTEL_*` variables included. A variable set to nothing is removed before the exporter starts,
+so an empty `OTEL_EXPORTER_OTLP_ENDPOINT=` means "not set".
 
 ### A collector in the compose examples
 
