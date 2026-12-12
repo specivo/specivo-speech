@@ -369,7 +369,11 @@ source_modules = [
     "specivo_speech.cli",
     "specivo_speech.housekeeper",
 ]
-forbidden_modules = ["specivo_speech.store.tables"]
+forbidden_modules = [
+    "specivo_speech.store.tables",
+    "specivo_speech.store.tables_base",
+    "specivo_speech.store.tables_outbound",
+]
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
