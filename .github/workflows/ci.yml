@@ -159,6 +159,32 @@ jobs:
           PGBOUNCER_MODE: ${{ matrix.mode }}
         run: make test-pgbouncer PGBOUNCER_MODE="$PGBOUNCER_MODE"
 
+  # The compose profiles end to end (scripts/compose_smoke.py): a fresh start, a transcript
+  # from a synthetic recording, doctor in every process, a restart, cleanup. The runner's disk
+  # holds the cpu image's build; the models download from the model hub during the run.
+  compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space on the runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          df -h /
+      - name: Build the cpu image (the cpu-server profile runs it)
+        run: docker build --target cpu -t specivo/specivo-speech:smoke-cpu .
+      - name: Smoke test of deploy/cpu-server
+        run: make compose-smoke-cpu-server SMOKE_IMAGE_TAG=smoke-cpu
+      - name: Smoke test of deploy/local (builds api and cpu from this checkout)
+        run: make compose-smoke-local
+      - name: Disk after the run
+        if: always()
+        run: docker system df
+
   # The /v1 API document may only grow between releases: compare it with the one at the
   # last release tag. No earlier tag (the first release, a fresh fork) skips the check.
   openapi-compat:

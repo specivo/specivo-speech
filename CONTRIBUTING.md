@@ -89,6 +89,11 @@ make lint          # ruff, ty, import-linter, generated files, supply chain, lic
 make test-db-down
 ```
 
+`make compose-smoke-local` (and `compose-smoke-cpu-server`) starts a compose profile from scratch
+with its own project and free ports, runs a transcript of a synthetic recording (the models
+whisper-base and silero-vad-v6 are downloaded), restarts it and removes everything again; see
+[scripts/compose_smoke.py](scripts/compose_smoke.py). It builds images and needs Docker.
+
 Before you open a pull request:
 
 - `make lint` and the tests your change can affect pass.
