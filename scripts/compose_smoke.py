@@ -5,7 +5,8 @@
     python3 scripts/compose_smoke.py cpu-server [--data-dir] [--keep] [--image-tag TAG]
 
 The script copies the profile's compose files and writes a .env into a scratch directory,
-then, with its own compose project name, its own network names and free host ports:
+then, with its own compose project name and its own network names (no host port is published:
+every call goes through `compose exec`):
 
 1. builds the images (local only, from this checkout: targets api and cpu);
 2. downloads the two smallest models (whisper-base, silero-vad-v6) into the scratch models directory;
@@ -13,18 +14,23 @@ then, with its own compose project name, its own network names and free host por
 4. creates a tenant key (`keys create`; the key lives in this process's memory only);
 5. uploads a synthetic recording, waits for its job and checks the transcript for the words it says;
 6. runs `doctor` in every process of the profile;
-7. restarts every service and checks that the same transcript is still readable.
+7. stops the stack (its volumes stay), starts it again and checks that the containers are new
+   and that the same transcript is still readable.
 
 Isolation from a real stack on the same machine: the run uses its own compose project, its own
-external and metrics network names (a network created for the run is removed by the run), free
-host ports, and a copy of the caller's environment that keeps only what Docker needs, so a
-DATABASE_URL or a COMPOSE_* variable exported in the shell reaches nothing.
+external and metrics network names (a network created for the run is removed by the run), and a
+copy of the caller's environment that keeps only what Docker needs, so a DATABASE_URL or a
+COMPOSE_* variable exported in the shell reaches nothing.
 
-Cleanup runs on every way out (success, a failed step, an exception, Ctrl-C): the stack goes down
-with its volumes and the images it built, the run's networks are removed, and the scratch
-directory is emptied through a container (its files belong to uid 10005 on Linux) and removed.
-Every removal is checked; anything left is reported and makes the run fail. A failed step prints
-the last log lines of each service that is not healthy, with the run's secrets redacted.
+Cleanup runs on every way out (success, a failed step, an exception, SIGTERM, Ctrl-C): the stack
+goes down with its volumes and the images it built, the run's networks are removed, and the
+scratch directory is emptied through a container (its files belong to uid 10005 on Linux) and
+removed. Signals are ignored while the cleanup runs, so a second Ctrl-C does not abort it. Every
+removal is checked: containers, volumes, networks and images carrying the run's project are
+listed afterwards, and anything left, or a listing that fails, is reported and makes the run fail.
+A network that is already gone is not a problem. A failed step prints the last log lines of each
+service that is not healthy, with the run's secrets redacted. Without Docker on PATH the script
+exits with status 2 before it creates anything.
 --keep leaves everything for inspection. --data-dir sets SPEECH_DATA_DIR (blobs and models as
 directories of the run) instead of the named volumes.
 
@@ -36,7 +42,7 @@ The recording is scripts/smoke/quick-brown-fox.wav: synthetic, made with the mac
 `afconvert -f WAVE -d LEI16@16000 -c 1`. It contains no real speaker.
 
 Standard library only. Exit status: 0 when every step and the cleanup passed, 1 when a step or
-the cleanup failed, 2 when the prerequisites are missing, 130 on Ctrl-C.
+the cleanup failed, 2 when the prerequisites are missing, 130 when interrupted (Ctrl-C or SIGTERM).
 """
 
 from __future__ import annotations
@@ -47,12 +53,14 @@ import os
 import secrets
 import shlex
 import shutil
-import socket
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,7 +70,12 @@ EXPECTED_WORDS = ("quick", "brown", "fox")
 MODELS = ("whisper-base", "silero-vad-v6")
 HEALTHY_TIMEOUT = "900"  # seconds: docker compose --wait-timeout takes a plain number
 JOB_TIMEOUT_SECS = 900
-API_URL = "http://127.0.0.1:8000"  # inside the API container; the port is not published
+# The API inside its own container (every container listens on 8000); the call is made with
+# `compose exec`, and no port of the stack is published on the host.
+API_URL = "http://127.0.0.1:8000"
+# The image of the throwaway containers that give the run's directories to uid 10005 and empty
+# them again. Pinned by tag and digest, so a run does not follow a moving alpine tag.
+ALPINE = "alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
 ROLES = ("API", "REALTIME", "WORKER", "MEDIA", "HOUSEKEEPER")
 COMPOSE_FILES = ("compose.yml", "compose.postgres.yml")
 LOCAL_BUILT = ("migrate", "api", "realtime", "daemon", "models", "housekeeper", "media")
@@ -105,6 +118,8 @@ class Profile:
     external_networks: tuple[str, ...]
     # Compose profiles `up` starts. The one-off models service has profile tools: it is run only.
     profiles: tuple[str, ...]
+    # Services whose host ports the run drops (`ports: !override []`): every call goes through exec.
+    unpublished: tuple[str, ...]
 
 
 PROFILE_TABLE = {
@@ -124,6 +139,7 @@ PROFILE_TABLE = {
         # so the profile has no external network left once the bundled database is used.
         external_networks=(),
         profiles=("realtime", "daemon"),
+        unpublished=("api", "realtime", "postgres"),
     ),
     "cpu-server": Profile(
         name="cpu-server",
@@ -140,19 +156,13 @@ PROFILE_TABLE = {
         # speech_net is the one external network that stays external with the bundled database.
         external_networks=("speech_net",),
         profiles=(),
+        unpublished=(),
     ),
 }
 
 
 class SmokeError(RuntimeError):
     pass
-
-
-def free_port() -> int:
-    """A port that is free at the moment of the call (bound and released: a small race)."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def clean_environment() -> dict[str, str]:
@@ -236,9 +246,6 @@ class Stack:
             # the 3.9 GB Docker VM's budget, so the worker would not register it. The cpu-server
             # example sets the same batch.
             "WHISPER_BATCH_SIZE": "4",
-            "DEV_POSTGRES_PORT": str(free_port()),
-            "DEV_HTTP_PORT": str(free_port()),
-            "DEV_REALTIME_PORT": str(free_port()),
             # Every fixed network name of the examples, moved under the run's project name.
             "SPEECH_DB_NETWORK": self.network_name("db"),
             "SPEECH_DAEMON_DB_NETWORK": self.network_name("daemon_db"),
@@ -254,11 +261,16 @@ class Stack:
         if self.use_data_dir:
             values["SPEECH_DATA_DIR"] = str(self.data_dir)
         overrides = []
+        # Per service: the build context (local: the copied files would build from the scratch
+        # directory, so the context is this checkout) and the dropped host ports.
+        parts: dict[str, list[str]] = {}
         if self.profile.builds:
-            # The copied files would build from the scratch directory: point the build
-            # context at this checkout.
-            builds = "".join(f"  {svc}:\n    build:\n      context: {REPO}\n" for svc in LOCAL_BUILT)
-            overrides.append("services:\n" + builds)
+            for svc in LOCAL_BUILT:
+                parts.setdefault(svc, []).append(f"    build:\n      context: {REPO}\n")
+        for svc in self.profile.unpublished:
+            parts.setdefault(svc, []).append("    ports: !override []\n")
+        if parts:
+            overrides.append("services:\n" + "".join(f"  {svc}:\n{''.join(lines)}" for svc, lines in parts.items()))
         networks = [
             f"  {net}:\n    external: true\n    name: {self.network_name(net)}\n"
             for net in self.profile.external_networks
@@ -279,7 +291,7 @@ class Stack:
         # so the host needs no sudo.
         for path in owned:
             subprocess.run(
-                ["docker", "run", "--rm", "-v", f"{path}:/d", "alpine", "chown", "-R", "10005:10005", "/d"],
+                ["docker", "run", "--rm", "-v", f"{path}:/d", ALPINE, "chown", "-R", "10005:10005", "/d"],
                 check=True,
                 capture_output=True,
                 env=clean_environment(),
@@ -288,10 +300,11 @@ class Stack:
     def create_networks(self) -> None:
         for net in self.profile.external_networks:
             name = self.network_name(net)
+            # Recorded before the create: a create that fails part way still gets removed.
+            self.networks_created.append(name)
             subprocess.run(
                 ["docker", "network", "create", name], check=True, capture_output=True, env=clean_environment()
             )
-            self.networks_created.append(name)
 
     def build(self) -> None:
         if self.profile.builds:
@@ -406,9 +419,19 @@ class Stack:
                     f"{result.stdout.decode(errors='replace')[-800:]}"
                 )
 
+    def container_ids(self) -> set[str]:
+        """The ids of the run's containers, stopped ones included."""
+        result = self.compose("ps", "-a", "-q", check=False)
+        return set(result.stdout.decode().split())
+
     def restart(self) -> None:
-        self.compose("restart", "-t", "60")
+        """Stop and remove the containers, keep the volumes, start again: the transcript read
+        afterwards comes from the same volumes, through new containers."""
+        before = self.container_ids()
+        self.compose("down", "-t", "60", every_profile=True)
         self.start()
+        if before & self.container_ids():
+            raise SmokeError("a container survived the restart: the restart did not recreate it")
 
     def report_failed_services(self) -> None:
         """Print the state and the last log lines of every service of the run (after a failed step)."""
@@ -430,7 +453,8 @@ class Stack:
             print(text.rstrip(), file=sys.stderr)
 
     def tear_down(self) -> list[str]:
-        """Stop the stack with its volumes and images, remove the run's networks. Returns problems."""
+        """Stop the stack with its volumes and images, remove the run's networks, then list what
+        still carries the run's project. Returns the problems (an empty list: all gone)."""
         problems: list[str] = []
         if self.files_written:
             result = self.compose(
@@ -440,26 +464,57 @@ class Stack:
                 tail = redact(result.stderr.decode(errors="replace")[-600:], self.secrets_seen)
                 problems.append(f"docker compose down failed ({result.returncode}): {tail}")
         for name in self.networks_created:
-            result = subprocess.run(
-                ["docker", "network", "rm", name], capture_output=True, check=False, env=clean_environment()
-            )
-            if result.returncode != 0:
-                problems.append(f"network {name} not removed")
-        left = subprocess.run(
-            ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={self.project}"],
-            capture_output=True,
-            check=False,
-            env=clean_environment(),
-        )
-        if left.stdout.strip():
-            problems.append(f"containers of project {self.project} still exist")
+            problems += remove_network(name)
+        problems += self.leftovers()
         return problems
+
+    def leftovers(self) -> list[str]:
+        """Containers, volumes, networks and images of the run's project that still exist. A
+        listing that fails is a problem too: nothing is taken as gone on its failure."""
+        problems: list[str] = []
+        label = f"label=com.docker.compose.project={self.project}"
+        listings = {
+            "containers": ["docker", "ps", "-aq", "--filter", label],
+            "volumes": ["docker", "volume", "ls", "-q", "--filter", label],
+            "networks": ["docker", "network", "ls", "--format", "{{.Name}}"],
+            "images": ["docker", "image", "ls", "--format", "{{.Repository}}"],
+        }
+        for kind, command in listings.items():
+            result = subprocess.run(command, capture_output=True, check=False, env=clean_environment())
+            if result.returncode != 0:
+                problems.append(f"listing the {kind} failed ({result.returncode})")
+                continue
+            names = result.stdout.decode(errors="replace").split()
+            if kind == "networks":
+                names = [name for name in names if name.startswith(f"{self.project}_")]
+            elif kind == "images":
+                names = [name for name in names if name.startswith(f"{self.project}-")]
+            if names:
+                problems.append(f"{kind} of project {self.project} still exist: {names[:5]}")
+        return problems
+
+
+def remove_network(name: str) -> list[str]:
+    """Remove one network of the run. A network that is already gone is not a problem."""
+    result = subprocess.run(
+        ["docker", "network", "rm", name], capture_output=True, check=False, env=clean_environment()
+    )
+    if result.returncode == 0:
+        return []
+    text = result.stderr.decode(errors="replace").lower()
+    if "not found" in text or "no such network" in text:
+        return []
+    return [f"network {name} not removed: {result.stderr.decode(errors='replace').strip()[-300:]}"]
 
 
 def remove_directory(path: Path) -> list[str]:
     """Empty the scratch directory through a container (its files belong to uid 10005), then remove it."""
     if not path.exists():
         return []
+    if shutil.which("docker") is None:
+        # Nothing ran in a container without Docker, so nothing in the directory is owned by uid 10005.
+        shutil.rmtree(path, ignore_errors=True)
+        return [] if not path.exists() else [f"{path} still exists"]
     problems: list[str] = []
     result = subprocess.run(
         [
@@ -468,7 +523,7 @@ def remove_directory(path: Path) -> list[str]:
             "--rm",
             "-v",
             f"{path}:/w",
-            "alpine",
+            ALPINE,
             "sh",
             "-c",
             "rm -rf /w/* /w/.[!.]* /w/..?* 2>/dev/null; ls -A /w",
@@ -552,6 +607,7 @@ def image_missing(profile: Profile, image_tag: str) -> bool:
 def run(profile: Profile, *, data_dir: bool, image_tag: str, keep: bool, fail_at: str | None = None) -> int:
     workdir = Path(tempfile.mkdtemp(prefix=f"speech-smoke-{profile.name}-"))
     stack = Stack(profile, workdir, image_tag, data_dir)
+    print(f"project {stack.project} ({profile.name}), directory {workdir}", flush=True)
     status = 1
     try:
         if image_missing(profile, image_tag):
@@ -570,17 +626,34 @@ def run(profile: Profile, *, data_dir: bool, image_tag: str, keep: bool, fail_at
     return status
 
 
+def _interrupt(signum: int, frame: object) -> None:
+    """SIGTERM takes the path of Ctrl-C: the run stops and its cleanup runs."""
+    raise KeyboardInterrupt
+
+
+@contextmanager
+def _shielded() -> Iterator[None]:
+    """Ignore SIGINT and SIGTERM while the cleanup runs: a second signal does not abort it."""
+    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def _clean_up(stack: Stack, workdir: Path, keep: bool, status: int) -> int:
     """Remove everything the run made (or keep it); a failed removal makes the run fail."""
     if keep:
         print(f"kept: project {stack.project}, networks {stack.networks_created}, directory {workdir}")
         return status
-    problems: list[str] = []
-    try:
-        problems += stack.tear_down()
-    except (OSError, subprocess.SubprocessError) as exc:
-        problems.append(f"teardown: {type(exc).__name__}: {exc}")
-    problems += remove_directory(workdir)
+    with _shielded():
+        problems: list[str] = []
+        try:
+            problems += stack.tear_down()
+        except (OSError, subprocess.SubprocessError) as exc:
+            problems.append(f"teardown: {type(exc).__name__}: {exc}")
+        problems += remove_directory(workdir)
     if problems:
         for problem in problems:
             print(f"CLEANUP FAILED: {redact(problem, stack.secrets_seen)}", file=sys.stderr)
@@ -590,6 +663,7 @@ def _clean_up(stack: Stack, workdir: Path, keep: bool, status: int) -> int:
 
 
 def main() -> int:
+    signal.signal(signal.SIGTERM, _interrupt)
     parser = argparse.ArgumentParser(description="Smoke test of a compose profile.")
     parser.add_argument("profile", choices=sorted(PROFILE_TABLE))
     parser.add_argument("--data-dir", action="store_true", help="set SPEECH_DATA_DIR (a directory of the run)")
@@ -604,6 +678,9 @@ def main() -> int:
     args = parser.parse_args()
     if not FIXTURE.exists():
         print(f"missing test recording: {FIXTURE}", file=sys.stderr)
+        return 2
+    if shutil.which("docker") is None:
+        print("docker is not on PATH: install Docker with Compose v2 and start its daemon", file=sys.stderr)
         return 2
     try:
         return run(
