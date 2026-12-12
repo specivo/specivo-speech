@@ -280,7 +280,7 @@ services:
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
       SCRATCH_DIR: /data/scratch
       BLOB_LOCAL_DIR: /data/blobs
-      WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in speech-media
+      WORKER_POOLS: ${DAEMON_WORKER_POOLS:-inference}   # no ffmpeg here: uploads are decoded in speech-media
       DEVICE: cpu
       COMPUTE_TYPE: int8
       MODELS_DIR: /models

@@ -26,10 +26,12 @@
 # - S3-compatible object storage as the blob store (BLOB_STORE=s3 and the S3_* values in
 #   .env): a local directory cannot be shared between two hosts. The always-on side must
 #   use the same bucket.
-# - The same models installed here as on the CPU workers. The API routes a job only to
-#   models that every live inference worker has, and sets pools by workload, not by
-#   hardware: while both a CPU daemon and this daemon run, either may claim a job. To make
-#   the GPU the only inference worker while it is up, stop the CPU daemon (see
+# - A pool of its own for this machine when a CPU daemon runs too: DAEMON_WORKER_POOLS=gpu
+#   in this .env, DAEMON_WORKER_POOLS=cpu and INFERENCE_POOLS=gpu:on_demand,cpu in the
+#   always-on one. The API then plans each job for one pool, on the models of that pool
+#   alone, and a job for this one waits until the machine is up. Without them both daemons
+#   serve the one pool `inference`: either may claim a job, and the API routes only to
+#   models that every live worker of the pool has, so install the same models on both (see
 #   docs/operators/gpu-machine.md).
 #
 # Data directory: SPEECH_DATA_DIR/models holds the models, as in the other profiles
@@ -43,9 +45,10 @@ x-env-file: &env-file
 # hub token is not its (the models service holds it). No webhook key (no remote-engines
 # overlay here), so a remote-engine job on the pool cannot open a vendor credential (accepted;
 # see the GPU machine guide).
-# While a pool machine with remote engines off is live, the API offers only
-# the models every live inference worker has, so it stops offering the remote models (see
-# the GPU machine guide).
+# The API offers only the models every live worker of a pool has: while this machine shares
+# its pool with a worker that has remote engines on, the API stops offering the remote models
+# there. In a pool of its own (DAEMON_WORKER_POOLS) this machine takes none away (see the GPU
+# machine guide).
 x-no-db-secrets: &no-db-secrets
   DATABASE_PASSWORD: ""
   SPEECH_DB_PASSWORD_API: ""
@@ -131,7 +134,7 @@ services:
       <<: [*daemon-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DEVICE: ${DEVICE:-cuda}
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
-      WORKER_POOLS: inference
+      WORKER_POOLS: ${DAEMON_WORKER_POOLS:-inference}
       MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
       # Object storage of the always-on deployment (required: a local directory is not shared).
