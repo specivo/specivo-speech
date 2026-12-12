@@ -149,7 +149,7 @@ def refuse_playlists(path: Path) -> None:
 
 def _refusal(exc: ToolFailed) -> MediaRefused:
     if exc.reason in LIMIT_REASONS:
-        return MediaRefused("media_limit_exceeded", f"probe {exc.reason}")
+        return MediaRefused("media_limit_exceeded", f"probe {exc.reason}", limit=exc.reason)
     if exc.reason == "crash":
         return MediaRefused("unsupported_input", "probe crashed", crashed=True)
     if "not on whitelist" in exc.result.stderr:

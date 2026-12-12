@@ -30,6 +30,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store import guard
 from specivo_speech.store.engine import abegin, async_engine, begin
 from specivo_speech.store.repos import (
+    audit,
     claiming,
     clock,
     consumption,
@@ -67,6 +68,7 @@ from tests.databases import ON_SQLITE
 pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 REPOSITORIES: tuple[ModuleType, ...] = (
+    audit,
     claiming,
     clock,
     consumption,
@@ -693,6 +695,8 @@ MATRIX = {
     "vendor_credentials.by_vendor": (lambda c, t, d: vendor_credentials.by_vendor(c, t, own=True), {}),
     "keys.remote_still_allowed": (lambda c, t, d: keys.remote_still_allowed(c, t, d["key"]), False),
     "usage.remote_calls": (lambda c, t, d: usage.remote_calls(c, t, d["job"]), []),
+    "audit.clear_addresses": (lambda c, t, d: audit.clear_addresses(c, t), 0),
+    "audit.record_tool_killed": (lambda c, t, d: audit.record_tool_killed(c, t, d["running"], "cpu"), False),
     "url_fetches.finish": (
         lambda c, t, d: url_fetches.finish(
             c, t, d["pending"], lease_token=d["fetch_lease"], outcome=url_fetches.Outcome("timeout", None, None)

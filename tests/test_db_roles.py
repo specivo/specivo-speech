@@ -10,7 +10,7 @@ from collections.abc import Iterator
 
 import pytest
 from sqlalchemy import Engine, text
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.pool import NullPool
 
 from specivo_speech.store import guard, migrate, roles
@@ -119,6 +119,11 @@ FORBIDDEN = {
         "DELETE FROM usage_records",
         "INSERT INTO jobs (id) VALUES (gen_random_uuid())",
         "SELECT audit_log_expire(10)",
+        "SELECT audit_log_clear_addresses(gen_random_uuid())",
+        "INSERT INTO outbox_events (id, type, dispatched_at) VALUES (gen_random_uuid(), 'job.succeeded', now())",
+        "INSERT INTO usage_records (kind, at) VALUES ('conversion', now())",
+        "INSERT INTO usage_records (kind, location, cost_micros) VALUES ('remote_call', 'remote', 1)",
+        "UPDATE outbox_events SET payload = '{}'",
         "CREATE TABLE probe (x int)",
     ],
     "worker": [
@@ -131,6 +136,10 @@ FORBIDDEN = {
         "UPDATE tenants SET quotas = '{}'",
         "DELETE FROM jobs",
         "DELETE FROM usage_records",
+        "INSERT INTO usage_records (kind, at) VALUES ('transcription', now())",
+        "INSERT INTO outbox_events (id, type, dispatched_at) VALUES (gen_random_uuid(), 'job.succeeded', now())",
+        "INSERT INTO audit_log (actor_kind, action) VALUES ('cli', 'key.created')",
+        "SELECT audit_log_clear_addresses(gen_random_uuid())",
         "TRUNCATE jobs",
     ],
     "api": [
@@ -144,8 +153,11 @@ FORBIDDEN = {
         "DELETE FROM audit_log",
         "INSERT INTO audit_log (db_role, actor_kind, action) VALUES ('nobody', 'system', 'key.created')",
         "INSERT INTO audit_log (at, actor_kind, action) VALUES (now(), 'system', 'key.created')",
+        "INSERT INTO audit_log (actor_kind, action) VALUES ('cli', 'key.created')",
         "SELECT * FROM audit_settings",
         "SELECT audit_log_expire(10)",
+        "SELECT audit_log_clear_addresses(gen_random_uuid())",
+        "SELECT audit_media_tool_killed(gen_random_uuid(), gen_random_uuid(), 'cpu')",
         "DELETE FROM files",
         "DELETE FROM usage_records",
         "TRUNCATE tenants",
@@ -155,11 +167,14 @@ FORBIDDEN = {
         "SELECT * FROM files",
         "SELECT * FROM transcripts",
         "SELECT * FROM audit_log",
+        "INSERT INTO audit_log (actor_kind, action) VALUES ('cli', 'key.created')",
         "UPDATE api_keys SET scopes = '{}'",
         "DELETE FROM usage_records",
     ],
     "housekeeper": [
         "UPDATE audit_log SET action = 'key.created'",
+        "UPDATE audit_log SET ip = NULL",
+        "INSERT INTO audit_log (actor_kind, action) VALUES ('cli', 'key.created')",
         "DELETE FROM audit_log",
         "UPDATE audit_settings SET retention_days = 30",
         "INSERT INTO api_keys (id) VALUES (gen_random_uuid())",
@@ -218,6 +233,71 @@ def test_the_housekeeper_expires_audit_rows_only_through_the_function(granted: d
             assert conn.execute(text("SELECT audit_log_expire(10)")).scalar_one() >= 0
     finally:
         eng.dispose()
+
+
+def test_a_schema_owner_that_is_no_superuser_writes_cli_rows(store_engines) -> None:
+    """The trigger goes by who owns the table. The test database's owner is a superuser, so a
+    plain role gets the table for the length of one transaction."""
+    name = f"{PREFIX}plain_owner"
+    with guard.unguarded(), store_engines.connect() as conn, conn.begin() as tx:
+        conn.execute(text(f'CREATE ROLE "{name}"'))
+        conn.execute(text(f'GRANT INSERT, SELECT ON audit_log TO "{name}"'))
+        conn.execute(text(f'GRANT USAGE, CREATE ON SCHEMA public TO "{name}"'))
+        conn.execute(text("SELECT set_config('role', :name, true)"), {"name": name})
+        with pytest.raises(ProgrammingError, match="only the schema owner"), conn.begin_nested():
+            conn.execute(text("INSERT INTO audit_log (actor_kind, action) VALUES ('cli', 'key.created')"))
+        conn.execute(text("SELECT set_config('role', 'none', true)"))
+        conn.execute(text(f'ALTER TABLE audit_log OWNER TO "{name}"'))
+        conn.execute(text("SELECT set_config('role', :name, true)"), {"name": name})
+        conn.execute(text("INSERT INTO audit_log (actor_kind, action) VALUES ('cli', 'key.created')"))
+        tx.rollback()
+
+
+def _audit_rows(store_engines, columns: str) -> list[tuple]:
+    with guard.unguarded(), store_engines.connect() as conn:
+        return [tuple(row) for row in conn.execute(text(f"SELECT {columns} FROM audit_log ORDER BY id"))]
+
+
+def test_the_housekeeper_clears_addresses_of_a_purged_tenant_only(granted, store_engines, north) -> None:
+    from specivo_speech.store.repos import audit
+
+    with guard.unguarded(), store_engines.begin() as conn:
+        conn.execute(text("DELETE FROM audit_log"))
+        conn.execute(
+            text("INSERT INTO audit_log (tenant_id, actor_kind, action, ip) VALUES (:t, 'key', 'a.b', '192.0.2.7')"),
+            {"t": north.id},
+        )
+    eng = _engine_as(granted["housekeeper"])
+    try:
+        with eng.begin() as conn:
+            assert audit.clear_addresses(conn, north.context) == 0  # the tenant is active
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text("UPDATE tenants SET status = 'deleting' WHERE id = :t"), {"t": north.id})
+        with eng.begin() as conn:
+            assert audit.clear_addresses(conn, north.context) == 1
+    finally:
+        eng.dispose()
+    assert _audit_rows(store_engines, "tenant_id, actor_kind, action, ip") == [(north.id, "key", "a.b", None)]
+
+
+def test_the_media_role_records_a_killed_tool_only_through_the_function(granted, store_engines, north) -> None:
+    from specivo_speech.store.repos import audit
+    from tests import helpers
+
+    with guard.unguarded(), store_engines.begin() as conn:
+        conn.execute(text("DELETE FROM audit_log"))
+    job = helpers.running_conversion(north)
+    eng = _engine_as(granted["media"])
+    try:
+        with eng.begin() as conn:
+            assert audit.record_tool_killed(conn, north.context, job, "memory")
+        with pytest.raises(DBAPIError, match="unknown reason"), eng.begin() as conn:
+            audit.record_tool_killed(conn, north.context, job, "free text of a worker")
+    finally:
+        eng.dispose()
+    assert _audit_rows(store_engines, "db_role, tenant_id, actor_kind, action, target_kind, target_id, details") == [
+        (granted["media"], north.id, "system", "media.tool_killed", "job", str(job), {"limit": "memory"})
+    ]
 
 
 def test_the_audit_row_names_the_writing_role(granted: dict[str, str], store_engines) -> None:
@@ -327,6 +407,7 @@ def test_the_guard_works_out_the_rights_a_statement_needs() -> None:
     assert role_guard.missing("media", {"api_keys": {"SELECT"}}) == ["SELECT on api_keys"]
     assert role_guard.missing("api", {"api_keys": {"UPDATE(scopes)"}}) == ["UPDATE(scopes) on api_keys"]
     assert role_guard.missing("api", {"audit_log_expire": {"EXECUTE"}}) == ["EXECUTE on audit_log_expire"]
+    assert role_guard.missing("media", {"audit_media_tool_killed": {"EXECUTE"}}) == []
 
 
 def test_a_membership_or_attribute_beyond_the_matrix_fails_the_check(granted: dict[str, str], store_engines) -> None:

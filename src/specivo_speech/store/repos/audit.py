@@ -10,14 +10,19 @@ the tenant's name; its audit rows must not keep it).
 
 Writers: the CLI (key, tenant, retention, migration and grant changes), the API (webhook
 endpoint changes, deletions, failed-key throttling, reads of the audit log) and the
-housekeeper (automatic disabling of webhook endpoints, retention runs, purges). The
-database adds ``id``, ``at`` and ``db_role`` (the service roles may not set them).
-Every row is also logged (logger ``audit``), a copy outside the database.
+housekeeper (automatic disabling of webhook endpoints, retention runs, purges), the batch
+daemon (audio sent to a vendor, media tools killed for passing a limit). The database adds
+``id``, ``at`` and ``db_role`` (the service roles may not set them), and on PostgreSQL refuses
+the actor kind ``cli`` from any role but the schema owner (migration ``0015_audit_hardening``).
+SQLite has no roles: whoever opens the file writes what it likes. Every row is also logged
+(logger ``audit``), a copy outside the database.
 
 Reading is deployment-wide (``GET /v1/admin/audit-log``, scope ``operator``;
 ``specivo-speech audit list``). Rows go only through ``audit_log_expire`` (migration
 ``0007_audit_log``; on SQLite ``expire`` does the same itself), after
-``audit_settings.retention_days``, set by the schema owner (``set_retention``).
+``audit_settings.retention_days``, set by the schema owner (``set_retention``). A row never
+changes, but for one thing: the purge of a tenant clears the client addresses in its rows
+(``clear_addresses``).
 """
 
 from __future__ import annotations
@@ -34,15 +39,19 @@ from typing import Any
 
 from sqlalchemy import Connection, delete, func, insert, select, update
 
+from specivo_speech.core.audit_actors import ACTOR_KINDS, SYSTEM
+from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos import clock
 from specivo_speech.store.repos._rows import all_rows
-from specivo_speech.store.scope import cross_tenant
-from specivo_speech.store.tables import audit_log, audit_settings
+from specivo_speech.store.scope import cross_tenant, tenant_scoped
+from specivo_speech.store.tables import audit_log, audit_settings, jobs, tenants
 
 log = logging.getLogger("audit")
 
 MIN_RETENTION_DAYS = 30  # as ``audit_settings`` and ``audit_log_expire`` have it
 _MAX_EXPIRE_BATCH = 10_000
+# ``media.tool_killed`` rows of one tenant in an hour, as ``audit_media_tool_killed`` has it.
+TOOL_KILLED_PER_HOUR = 10
 
 
 class Action(enum.StrEnum):
@@ -77,6 +86,7 @@ class Action(enum.StrEnum):
     VENDOR_CREDENTIAL_CREATED = "vendor_credential.created"
     VENDOR_CREDENTIAL_DELETED = "vendor_credential.deleted"
     REMOTE_DISPATCHED = "remote.dispatched"
+    MEDIA_TOOL_KILLED = "media.tool_killed"
 
 
 # The keys ``details`` may carry, per action.
@@ -101,7 +111,7 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
         }
     ),
     Action.TENANT_PURGE_REQUESTED: frozenset(),
-    Action.TENANT_PURGED: frozenset({"receipt_id", "counts", "blobs"}),
+    Action.TENANT_PURGED: frozenset({"receipt_id", "counts", "blobs", "addresses"}),
     Action.WEBHOOK_ENDPOINT_CREATED: frozenset({"events", "enabled", "default"}),
     Action.WEBHOOK_ENDPOINT_UPDATED: frozenset({"fields", "enabled", "default"}),
     Action.WEBHOOK_ENDPOINT_DELETED: frozenset(),
@@ -153,9 +163,9 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
             "audio_ms",
         }
     ),
+    Action.MEDIA_TOOL_KILLED: frozenset({"limit"}),
 }
 
-ACTOR_KINDS = ("key", "cli", "system")
 # A string value in ``details``: an id, a code, a name of a setting or scope; nothing a
 # client wrote (those never match: no spaces, at most 64 characters).
 _TOKEN = re.compile(r"^[A-Za-z0-9_.:@/+-]{1,64}$")
@@ -241,6 +251,10 @@ def record(conn: Connection, entry: AuditEntry) -> None:
     values = entry.values()
     # Inline: no RETURNING of the generated id (only the API's role may read the log).
     conn.execute(insert(audit_log).inline().values(**values))
+    _log_copy(values)
+
+
+def _log_copy(values: Mapping[str, Any]) -> None:
     log.info(
         "audit action=%s actor=%s key=%s tenant=%s target=%s:%s request_id=%s",
         values["action"],
@@ -335,3 +349,55 @@ def expire(conn: Connection, batch: int) -> int:
     if removed:
         record(conn, AuditEntry(Action.AUDIT_LOG_EXPIRED, "system", details={"rows": removed, "retention_days": days}))
     return removed
+
+
+@tenant_scoped
+def clear_addresses(conn: Connection, tenant: TenantContext) -> int:
+    """Clear the client addresses in the rows of a tenant that is being purged, or was; how
+    many rows had one. Nothing for any other tenant.
+
+    On PostgreSQL through the owner's function ``audit_log_clear_addresses``: no process role
+    may update audit rows itself. On SQLite the same statement here."""
+    if conn.dialect.name == "postgresql":
+        return int(conn.execute(select(func.audit_log_clear_addresses(tenant.tenant_id))).scalar_one())
+    purged = select(tenants.c.id).where(tenants.c.id == tenant.tenant_id, tenants.c.status.in_(("deleting", "deleted")))
+    stmt = update(audit_log).where(
+        audit_log.c.tenant_id == tenant.tenant_id, audit_log.c.ip.is_not(None), purged.exists()
+    )
+    return conn.execute(stmt.values(ip=None)).rowcount
+
+
+@tenant_scoped
+def record_tool_killed(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, limit: str) -> bool:
+    """A ``media.tool_killed`` row for the tenant's running job: a media tool was killed for
+    passing ``limit`` (``cpu``, ``memory``, ``output``, ``timeout``). False without a row when
+    the tenant has ``TOOL_KILLED_PER_HOUR`` of the last hour already.
+
+    On PostgreSQL through the owner's function ``audit_media_tool_killed``: the media worker,
+    which reads clients' files, may write no other audit row. On SQLite the same steps here."""
+    limit = str(limit)  # an enum's member otherwise
+    entry = AuditEntry(
+        Action.MEDIA_TOOL_KILLED,
+        SYSTEM,
+        tenant_id=tenant.tenant_id,
+        target_kind="job",
+        target_id=str(job_id),
+        details={"limit": limit},
+    )
+    if conn.dialect.name == "postgresql":
+        call = func.audit_media_tool_killed(tenant.tenant_id, job_id, limit)
+        if written := bool(conn.execute(select(call)).scalar_one()):
+            _log_copy(entry.values())
+        return written
+    running = select(jobs.c.id).where(
+        jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id, jobs.c.status == "running"
+    )
+    recent = select(func.count()).where(
+        audit_log.c.tenant_id == tenant.tenant_id,
+        audit_log.c.action == str(Action.MEDIA_TOOL_KILLED),
+        audit_log.c.at > clock.now(conn) - timedelta(hours=1),
+    )
+    if conn.execute(running).first() is None or conn.execute(recent).scalar_one() >= TOOL_KILLED_PER_HOUR:
+        return False
+    record(conn, entry)
+    return True

@@ -79,7 +79,7 @@ class MediaRefused(OwnMessage, PermanentFileError):
     """The media worker refused the file: ``code`` is one of ``MEDIA_REFUSALS``; ``detail`` is
     made of fixed words and numbers (it is logged)."""
 
-    def __init__(self, code: str, detail: str = "", *, crashed: bool = False) -> None:
+    def __init__(self, code: str, detail: str = "", *, crashed: bool = False, limit: str | None = None) -> None:
         if code not in MEDIA_REFUSALS:
             raise ValueError(f"unknown media refusal code: {code}")
         super().__init__(f"{code}: {detail}" if detail else code)
@@ -87,3 +87,5 @@ class MediaRefused(OwnMessage, PermanentFileError):
         self.detail = detail
         # The tool died of a signal on the file (a decoder bug the file may exploit).
         self.crashed = crashed
+        # The limit a tool was killed for passing (``media.runner.LIMIT_REASONS``), if it was.
+        self.limit = limit

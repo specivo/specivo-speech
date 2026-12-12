@@ -159,7 +159,7 @@ def convert(
             raise
         log.debug("ffmpeg refused a file: %s", safe_error(exc))
         if exc.reason in LIMIT_REASONS:
-            raise MediaRefused("media_limit_exceeded", f"conversion {exc.reason}") from exc
+            raise MediaRefused("media_limit_exceeded", f"conversion {exc.reason}", limit=exc.reason) from exc
         crashed = exc.reason == "crash"
         raise MediaRefused("unsupported_input", f"conversion {exc.reason}", crashed=crashed) from exc
     except BaseException:

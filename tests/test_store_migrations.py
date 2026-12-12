@@ -28,7 +28,7 @@ from tests.conftest import database_settings, make_direct_engine, reset_schema
 pytestmark = pytest.mark.pgbouncer
 
 # The newest revision.
-HEAD = "0014_usage_sums_index"
+HEAD = "0015_audit_hardening"
 
 CATALOG = {
     "constraints": """
@@ -562,3 +562,38 @@ def test_the_wait_for_the_database_says_why(monkeypatch: pytest.MonkeyPatch, cap
         migrate.wait_for_schema(True, threading.Event(), max_wait_secs=0.05)
     assert str(raised.value) == f"PostgreSQL not ready after 0s: {why}"
     assert "Waiting for PostgreSQL" in caplog.text and why in caplog.text and "marker" not in caplog.text
+
+
+@pytest.mark.both_dialects
+def test_the_audit_hardening_revision_upgrades_and_downgrades_with_rows(store_engines: Engine) -> None:
+    """0015 on a database of 0014 with audit rows: those of ``cli`` stay, and only a purged
+    tenant's rows lose their address. The downgrade keeps the rows."""
+    from specivo_speech.core.ids import new_id
+    from specivo_speech.store.repos._rows import identity
+    from specivo_speech.store.tables import audit_log
+    from specivo_speech.store.tables import tenants as tenants_table
+
+    ids = {"deleted": new_id(), "active": new_id()}
+    read = select(audit_log.c.tenant_id, audit_log.c.actor_kind, audit_log.c.ip).order_by(audit_log.c.id)
+    try:
+        migrate.downgrade(store_engines, "0014_usage_sums_index")
+        with guard.unguarded(), store_engines.begin() as conn:
+            for status, tenant_id in ids.items():
+                conn.execute(insert(tenants_table).values(**identity(tenant_id), name=status, status=status))
+                for kind in ("cli", "key"):
+                    row = {"tenant_id": tenant_id, "actor_kind": kind, "action": "key.created", "ip": "192.0.2.7"}
+                    conn.execute(insert(audit_log).values(**row))
+        migrate.run_migrations(store_engines)
+        expected = [(ids["deleted"], "cli", None), (ids["deleted"], "key", None)]
+        expected += [(ids["active"], "cli", "192.0.2.7"), (ids["active"], "key", "192.0.2.7")]
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert [tuple(row) for row in conn.execute(read)] == expected
+        migrate.downgrade(store_engines, "0014_usage_sums_index")
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert [tuple(row) for row in conn.execute(read)] == expected
+            if store_engines.dialect.name == "postgresql":
+                left = "SELECT proname FROM pg_proc WHERE proname LIKE 'audit\\_%' ORDER BY 1"
+                assert conn.execute(text(left)).scalars().all() == ["audit_log_expire"]
+        migrate.run_migrations(store_engines)
+    finally:
+        reset_schema(store_engines)

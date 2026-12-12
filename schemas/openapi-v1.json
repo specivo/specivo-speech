@@ -10616,7 +10616,8 @@
               "key.remote_changed",
               "vendor_credential.created",
               "vendor_credential.deleted",
-              "remote.dispatched"
+              "remote.dispatched",
+              "media.tool_killed"
             ]
           },
           "actor_kind": {
@@ -10677,7 +10678,7 @@
               }
             ],
             "title": "Target Id",
-            "description": "Its id (a key's public prefix for `key_prefix`)."
+            "description": "Its id (for `key_prefix`, only in entries written before 0.4.0: a key's public prefix)."
           },
           "ip": {
             "anyOf": [
@@ -10689,7 +10690,7 @@
               }
             ],
             "title": "Ip",
-            "description": "The client address as the API saw it (after a trusted proxy's forwarding header)."
+            "description": "The client address as the API saw it (after a trusted proxy's forwarding header). Cleared when the tenant is purged."
           },
           "request_id": {
             "anyOf": [

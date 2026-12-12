@@ -159,14 +159,15 @@ longer claimed. Then the housekeeper, at the start of its next sweep:
    cleared), so the name can be used again;
 6. deletes blobs once more, to catch anything stored while the rows were being deleted.
 
-Steps 3 to 5 happen in one transaction. The tenant's `usage_records` are kept: they hold counts
+Steps 3 to 5 happen in one transaction, which also clears the client addresses in the tenant's
+[audit rows](../security/audit-log.md) (since 0.4.0); the rows themselves stay. The tenant's `usage_records` are kept: they hold counts
 and durations, no content, and you may need them for billing. They go like everyone's, after
 `RETENTION_USAGE_MONTHS` ([Usage records](#usage-records)). The purge receipt is kept until
 `RETENTION_RECEIPT_DAYS`.
 
 A request that had passed its key check before the purge began (a long upload, say) may still
 store a row after step 3. So every sweep looks at a purged tenant again and deletes anything
-left, rows and blobs, with another `purge` receipt, until one such check has run 24 hours or
+left, rows, blobs and addresses, with another `purge` receipt, until one such check has run 24 hours or
 more after the purge. A housekeeper that was down meanwhile still makes that check.
 
 ## Receipts are the audit trail

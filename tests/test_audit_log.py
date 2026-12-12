@@ -18,7 +18,7 @@ from specivo_speech.store import guard, migrate
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import audit, clock
 from specivo_speech.store.tables import audit_log, audit_settings
-from tests import v1
+from tests import helpers, v1
 from tests.conftest import Tenant, auth_headers, operator_headers
 from tests.databases import ON_SQLITE
 from tests.webhooks_kit import local_settings, register
@@ -125,6 +125,9 @@ def test_operator_commands_are_audited(db: Engine, capsys) -> None:
     created = rows[1]
     assert created.details == {"prefix": prefix, "scopes": ["read"], "operator": False}
     assert set(rows[5].details) == {"quotas", "retention"} and rows[5].details["quotas"] == {"max_priority": 7}
+    of_the_key = [r for r in rows if r.action.startswith("key.")]
+    assert {r.target_kind for r in of_the_key} == {"key"} and len({r.target_id for r in of_the_key}) == 1
+    assert all(r.details["prefix"] == prefix for r in of_the_key)
     stored = repr([(r.details, r.target_id) for r in rows])
     assert "lake" not in stored and "ci" not in stored.replace("cli", "") and key not in stored
 
@@ -163,6 +166,23 @@ def test_the_audit_command_lists_rows_and_sets_the_retention(db: Engine, capsys)
     with guard.unguarded(), begin() as conn:
         assert audit.retention_days(conn) == 730
         conn.execute(update(audit_settings).values(retention_days=365))
+
+
+def test_the_audit_command_lists_one_tenants_rows(db: Engine, north: Tenant, south: Tenant, capsys) -> None:
+    from specivo_speech.cli.audit import main
+
+    with begin() as conn:
+        for tenant, target in ((north, "north-key"), (south, "south-key")):
+            audit.record(
+                conn, audit.AuditEntry(audit.Action.KEY_CREATED, "system", tenant_id=tenant.id, target_id=target)
+            )
+        audit.record(conn, audit.AuditEntry(audit.Action.RETENTION_RUN, "system"))
+    for given in (north.name, str(north.id)):
+        assert main(["list", "--json", "--tenant", given]) == 0
+        out = capsys.readouterr().out
+        assert "north-key" in out and len(out.splitlines()) == 1
+    assert main(["list", "--tenant", "nobody"]) == 1
+    assert "no tenant named 'nobody'" in capsys.readouterr().err
 
 
 @pytest.mark.pg_only  # revisions before the first SQLite schema
@@ -357,7 +377,44 @@ def test_a_purge_is_audited_without_the_tenant_name(db: Engine, tmp_path) -> Non
     assert result.done
     [row] = audit_rows("tenant.purged")
     assert (row.tenant_id, row.target_id, row.actor_kind) == (tenant.id, str(tenant.id), "system")
-    assert set(row.details) == {"receipt_id", "counts", "blobs"} and "orchard" not in repr(row)
+    assert set(row.details) == {"receipt_id", "counts", "blobs", "addresses"} and "orchard" not in repr(row)
+
+
+def _row_with_address(tenant: Tenant) -> None:
+    with begin() as conn:
+        audit.record(conn, audit.AuditEntry(audit.Action.KEY_CREATED, "key", tenant_id=tenant.id, ip="192.0.2.7"))
+
+
+def test_a_purge_clears_the_tenants_client_addresses(db: Engine, north: Tenant, south: Tenant, tmp_path) -> None:
+    from specivo_speech.blob.local import LocalBlobStore
+    from specivo_speech.housekeeper import purge
+    from specivo_speech.store.repos import tenants
+
+    _row_with_address(north)
+    _row_with_address(south)
+    with begin() as conn:
+        assert audit.clear_addresses(conn, north.context) == 0  # only of a tenant being purged
+        tenants.mark_deleting(conn, north.id)
+    purge.purge_pending(LocalBlobStore(tmp_path))
+    assert [(r.tenant_id, r.ip) for r in audit_rows("key.created")] == [(north.id, None), (south.id, "192.0.2.7")]
+    [row] = audit_rows("tenant.purged")
+    assert row.details["addresses"] == 1
+    _row_with_address(north)  # a request that was under way when the purge ran
+    with begin() as conn:
+        assert audit.clear_addresses(conn, north.context) == 1
+
+
+def test_one_tenant_cannot_flood_the_log_with_killed_tools(db: Engine, north: Tenant, south: Tenant) -> None:
+    job, other = helpers.running_conversion(north), helpers.running_conversion(south)
+    with begin(north.context) as conn:
+        assert not audit.record_tool_killed(conn, north.context, other, "cpu")  # another tenant's job
+        written = [audit.record_tool_killed(conn, north.context, job, "cpu") for _ in range(12)]
+    assert written == [True] * audit.TOOL_KILLED_PER_HOUR + [False] * 2
+    with begin(south.context) as conn:
+        assert audit.record_tool_killed(conn, south.context, other, "output")
+    rows = audit_rows("media.tool_killed")
+    assert len(rows) == audit.TOOL_KILLED_PER_HOUR + 1
+    assert (rows[0].actor_kind, rows[0].target_id, rows[0].details) == ("system", str(job), {"limit": "cpu"})
 
 
 # -- the migration --------------------------------------------------------------------------------

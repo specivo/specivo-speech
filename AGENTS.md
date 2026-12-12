@@ -47,7 +47,9 @@ Rules:
   connections use `database_url` (built with `URL.create` from `DATABASE_URL`, which never
   holds credentials, plus `DATABASE_USER` and the password; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string. A
-  `DATABASE_PASSWORD_FILE` is read again for every new connection (`store/engine.py`).
+  `DATABASE_PASSWORD_FILE` is read again for every new connection (`store/engine.py`). Every
+  `SecretStr` setting has a `<NAME>_FILE` twin read through `core/secret_files.py` (a test
+  checks it).
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
   `webhooks`, `admin`) never reach beyond that tenant. Deployment-wide views (`/v1/admin/status`) need
   the `operator` scope, granted only by `keys create --operator` (never by `--scopes`,
@@ -315,7 +317,11 @@ Rules:
   `store.repos.audit.record` in the change's transaction (the API through
   `api/v1/services/audit_trail.py`); details are ids, counts and setting names from the
   action's allow-list, never content. Inserts into `audit_log` stay `inline()` (no RETURNING:
-  the service roles may not read it). Rows go only through the owner's `audit_log_expire`.
+  the service roles may not read it). The actor kinds are in `core/audit_actors.py`; PostgreSQL
+  refuses `cli` from any role but the schema owner. Rows go only through the owner's
+  `audit_log_expire`, change only through `audit_log_clear_addresses` (a purge), and the media
+  worker writes only through `audit_media_tool_killed`: such functions are `SECURITY DEFINER` with a
+  fixed `search_path`, listed in `roles.EXECUTE`, and the repository does the same steps on SQLite.
 - **Media tools:** ffmpeg and ffprobe run only through `media.runner.run_media_tool`
   (argument templates with slots, no shell, whitelists of protocols, containers and
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import Connection, and_, insert, or_, select, update
@@ -178,15 +179,24 @@ def find_by_hash(conn: Connection, key_hash: str) -> KeyAuth | None:
     return one_or_none(conn, stmt, KeyAuth)
 
 
+@dataclass(frozen=True)
+class OwnedKey:
+    """An active key found by its prefix, and whose it is."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    tenant_name: str
+
+
 @cross_tenant
-def owner_of_prefix(conn: Connection, prefix: str) -> str | None:
-    """The tenant name of the active (not revoked) key with this prefix, or None."""
+def active_by_prefix(conn: Connection, prefix: str) -> OwnedKey | None:
+    """The active (not revoked) key with this prefix, or None."""
     stmt = (
-        select(tenants.c.name)
-        .join(api_keys, api_keys.c.tenant_id == tenants.c.id)
+        select(api_keys.c.id, api_keys.c.tenant_id, tenants.c.name.label("tenant_name"))
+        .join(tenants, api_keys.c.tenant_id == tenants.c.id)
         .where(api_keys.c.prefix == prefix, api_keys.c.revoked_at.is_(None))
     )
-    return conn.execute(stmt).scalar_one_or_none()
+    return one_or_none(conn, stmt, OwnedKey)
 
 
 @cross_tenant

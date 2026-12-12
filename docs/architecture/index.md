@@ -96,7 +96,7 @@ row in PostgreSQL:
 | `outbox_events` | `job.succeeded`, `job.failed` and `job.cancelled`, written in the transaction that ends the job; the housekeeper's webhook dispatcher fans each one out (added in 0.2.0). Since 0.3.0 also `job.deleted`, `file.deleted` and `file.expiring`, and the endpoint a job named |
 | `webhook_endpoints`, `webhook_deliveries` | Added in 0.2.0. Each tenant's receivers (URL, events, sealed secret, health) and one row per event and endpoint: status, attempts, next attempt, lease, last answer. See [The queue](queue.md#webhook-delivery) |
 | `tenants`, `api_keys` | Who may call, with which scopes; a tenant's own retention periods, quotas (added in 0.3.0) and webhook egress allowance (added in 0.3.0), and its status (`deleting` while the housekeeper purges it). A key may carry its own requests-per-minute limit |
-| `audit_log`, `audit_settings` | Added in 0.3.0. One row per operator or security action, appended by the processes and expired only through a function the housekeeper's role runs. See [The audit log](../security/audit-log.md) |
+| `audit_log`, `audit_settings` | Added in 0.3.0. One row per operator or security action, appended by the processes; expired, and cleared of a purged tenant's client addresses, only through functions the housekeeper's role runs. See [The audit log](../security/audit-log.md) |
 
 ## Rules that hold everywhere
 

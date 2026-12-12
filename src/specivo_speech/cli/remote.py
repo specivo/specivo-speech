@@ -251,18 +251,17 @@ def _set_tenant(conn: Any, args: argparse.Namespace) -> int:
 
 
 def _key(conn: Any, args: argparse.Namespace) -> int:
-    from specivo_speech.store.repos import keys, tenants
+    from specivo_speech.store.repos import keys
 
     allowed = args.state == "on"
-    owner = keys.owner_of_prefix(conn, args.prefix)
-    if owner is None or not keys.set_remote_allowed(conn, args.prefix, allowed):
+    key = keys.active_by_prefix(conn, args.prefix)
+    if key is None or not keys.set_remote_allowed(conn, args.prefix, allowed):
         return _fail(f"no active key with prefix {args.prefix!r}")
-    row = tenants.get_by_name(conn, owner)
     _audit(
         conn,
         "key.remote_changed",
-        row.id if row is not None else None,
-        ("key_prefix", args.prefix),
+        key.tenant_id,
+        ("key", str(key.id)),
         prefix=args.prefix,
         remote_allowed=allowed,
     )

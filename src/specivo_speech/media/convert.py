@@ -438,7 +438,7 @@ def _past_end(run: _Run, exc: MediaRefused) -> MediaRefused:
 def refusal(exc: ToolFailed) -> MediaRefused:
     log.debug("ffmpeg refused a file: %s", safe_error(exc))
     if exc.reason in LIMIT_REASONS:
-        return MediaRefused("media_limit_exceeded", f"conversion {exc.reason}")
+        return MediaRefused("media_limit_exceeded", f"conversion {exc.reason}", limit=exc.reason)
     return MediaRefused("unsupported_input", f"conversion {exc.reason}", crashed=exc.reason == "crash")
 
 

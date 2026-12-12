@@ -13,6 +13,7 @@ from typing import Any
 from pydantic import AwareDatetime, Field
 
 from specivo_speech.api.v1.schemas.common import ListQuery, Page, ResponseModel, open_string
+from specivo_speech.core.audit_actors import ACTOR_KINDS
 
 WORKER_KINDS = ("inference", "media", "housekeeper")
 WORKER_STATES = ("starting", "loading", "idle", "busy", "draining", "error")
@@ -154,8 +155,8 @@ AUDIT_ACTIONS = (
     "vendor_credential.created",
     "vendor_credential.deleted",
     "remote.dispatched",
+    "media.tool_killed",
 )
-AUDIT_ACTORS = ("key", "cli", "system")
 
 
 class AuditEntry(ResponseModel):
@@ -166,16 +167,19 @@ class AuditEntry(ResponseModel):
     at: datetime = Field(description="When the action was recorded, on the database's clock.")
     action: str = open_string(AUDIT_ACTIONS, "What happened, `<object>.<verb>`.")
     actor_kind: str = open_string(
-        AUDIT_ACTORS,
+        ACTOR_KINDS,
         "`key`: an API request (`actor_key_id`, `ip`, `request_id`); `cli`: an operator's `specivo-speech` "
         "command; `system`: the service itself (the housekeeper, the key check's throttle).",
     )
     actor_key_id: uuid.UUID | None = Field(description="The API key of the request, for `key`.")
     tenant_id: uuid.UUID | None = Field(description="The tenant the action concerns; null for deployment-wide ones.")
     target_kind: str | None = Field(description="What the action concerns: `key`, `tenant`, `file`, ...")
-    target_id: str | None = Field(description="Its id (a key's public prefix for `key_prefix`).")
+    target_id: str | None = Field(
+        description="Its id (for `key_prefix`, only in entries written before 0.4.0: a key's public prefix)."
+    )
     ip: str | None = Field(
-        description="The client address as the API saw it (after a trusted proxy's forwarding header)."
+        description="The client address as the API saw it (after a trusted proxy's forwarding header). "
+        "Cleared when the tenant is purged."
     )
     request_id: str | None = Field(
         description="The request's id (`X-Request-Id`). A client may choose it: use it to find log lines, not as proof."

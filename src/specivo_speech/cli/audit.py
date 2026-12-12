@@ -1,6 +1,6 @@
 """``specivo-speech audit``: the audit log (added in 0.3.0).
 
-    specivo-speech audit list [--tenant ID] [--action ACTION] [--since T] [--limit 50] [--json]
+    specivo-speech audit list [--tenant NAME|ID] [--action ACTION] [--since T] [--limit 50] [--json]
     specivo-speech audit retention            # how long rows are kept
     specivo-speech audit retention 730        # keep 730 days (0: for ever; else 30 to 36500)
 
@@ -39,7 +39,7 @@ def parser() -> argparse.ArgumentParser:
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("list", help="rows, newest first")
-    p.add_argument("--tenant", type=uuid.UUID, help="a tenant's id")
+    p.add_argument("--tenant", help="only rows about this tenant: its name, or its id (a purged tenant has no name)")
     p.add_argument("--action", help="e.g. key.created")
     p.add_argument("--since", type=_aware, help="ISO time, e.g. 2026-12-01T00:00:00+00:00")
     p.add_argument("--until", type=_aware, help="ISO time")
@@ -60,13 +60,30 @@ def _line(row: Any) -> str:
     )
 
 
+def _tenant_id(conn: Any, given: str) -> uuid.UUID | None:
+    """The id of the tenant with this name, or the id given itself."""
+    from specivo_speech.store.repos import tenants
+
+    row = tenants.get_by_name(conn, given)
+    if row is not None:
+        return row.id
+    try:
+        return uuid.UUID(given)
+    except ValueError:
+        return None
+
+
 def _list(conn: Any, args: argparse.Namespace) -> int:
     from specivo_speech.store.repos import audit
 
     if not 1 <= args.limit <= 1000:
         print("error: --limit is 1 to 1000", file=sys.stderr)
         return 2
-    where = audit.AuditFilter(tenant_id=args.tenant, action=args.action, since=args.since, until=args.until)
+    tenant_id = None
+    if args.tenant is not None and (tenant_id := _tenant_id(conn, args.tenant)) is None:
+        print(f"error: no tenant named {args.tenant!r} (a purged tenant is found by its id)", file=sys.stderr)
+        return 1
+    where = audit.AuditFilter(tenant_id=tenant_id, action=args.action, since=args.since, until=args.until)
     for row in audit.page(conn, where, args.limit):
         if args.json:
             print(json.dumps(asdict(row), default=str, sort_keys=True))
