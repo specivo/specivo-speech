@@ -169,8 +169,8 @@ async def test_endpoint(principal: WebhookAdmin, limit: Sends, endpoint_id: uuid
 async def list_deliveries(
     principal: WebhookAdmin, query: Annotated[WebhookDeliveryQuery, Query()]
 ) -> WebhookDeliveryList:
-    """Newest first; filter by `job_id` or `file_id` (not both: 400), `endpoint_id` and `status`. Kept 30 days
-    by default."""
+    """Newest first; filter by `job_id`, `file_id` or `transcript_id` (only one of them: else 400),
+    `endpoint_id` and `status`. Kept 30 days by default."""
     return await webhooks.list_deliveries(principal.tenant, query)
 
 

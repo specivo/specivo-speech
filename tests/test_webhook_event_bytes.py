@@ -19,6 +19,7 @@ from specivo_speech.store.rows import JobRow
 EVENT = uuid.UUID("0190a1b2-c3d4-7e5f-8a6b-112233445566")
 SUBJECT = uuid.UUID("0190a1b2-c3d4-7e5f-8a6b-665544332211")
 RECEIPT = uuid.UUID("0190a1b2-c3d4-7e5f-8a6b-aabbccddeeff")
+JOB = uuid.UUID("0190a1b2-c3d4-7e5f-8a6b-010203040506")
 AT = datetime(2026, 5, 1, 8, 30, tzinfo=UTC)
 
 HEAD = (
@@ -52,6 +53,11 @@ DELETED_AT = '"deleted_at":"2026-05-01T08:30:00.000Z"'
             events.JOB_DELETED,
             events.deleted(events.JOB_DELETED, SUBJECT, cause="api", at=AT, receipt_id=None),
             f'{{"job":{{{IDS},"cause":"api",{DELETED_AT},"receipt_id":null}}}}',
+        ),
+        (
+            events.TRANSCRIPT_DELETED,
+            events.transcript_deleted(SUBJECT, JOB, cause="job_delete", at=AT, receipt_id=RECEIPT),
+            f'{{"transcript":{{{IDS},"cause":"job_delete",{DELETED_AT},"receipt_id":"{RECEIPT}","job_id":"{JOB}"}}}}',
         ),
     ],
 )

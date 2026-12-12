@@ -152,6 +152,7 @@ def expired(conn: Connection, limit: int, exclude: Collection[uuid.UUID] = ()) -
 @dataclass(frozen=True)
 class Gone:
     id: uuid.UUID
+    job_id: uuid.UUID
     blob_key: str
 
 
@@ -172,6 +173,6 @@ def mark_deleted(
         stmt = stmt.where(transcripts.c.expires_at <= utcnow())
     # The checksum goes too (it could confirm a guessed text), as on a file's tombstone.
     stmt = stmt.values(deleted_at=utcnow(), deleted_by=by, sha256="").returning(
-        transcripts.c.id, transcripts.c.blob_key
+        transcripts.c.id, transcripts.c.job_id, transcripts.c.blob_key
     )
     return all_rows(conn, stmt, Gone)

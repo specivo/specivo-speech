@@ -25,14 +25,17 @@ own). ``delete_files`` (in the caller's transaction):
 4. writes a receipt: the cause, who asked (key, job), the file ids (the ones asked for
    first), the number of blobs to remove, and the time.
 
-Transcripts (``delete_transcripts``: ``DELETE /v1/transcripts/{id}`` and expiry) become
-tombstones the same way; expired job records are deleted by ``expiry.delete_expired_jobs`` and
+Transcripts (``delete_transcripts``: ``DELETE /v1/transcripts/{id}``, ``DELETE /v1/jobs/{id}``
+of their job, and expiry) become tombstones the same way (the job's deletion then removes the
+row too); expired job records are deleted by ``expiry.delete_expired_jobs`` and
 recorded with ``record_jobs``.
 
 Every deleted file (but recognition audio, which is internal) and job record also writes a
 webhook event in the deletion's transaction (added in 0.3.0): ``file.deleted`` and
 ``job.deleted`` with the id, the cause, the time and the receipt; never a name or
-anything a client wrote.
+anything a client wrote. A deleted transcript writes ``transcript.deleted`` (added in 0.4.0)
+with its job's id too, to the endpoint its job named. Only a row that was live writes one, so
+a transcript deleted before its job is told once.
 
 The caller commits, removes the blobs and then records how many went (``complete``):
 the API before it answers, a worker right after its finishing transaction. A blob
@@ -176,6 +179,7 @@ def delete_transcripts(
     ids = [g.id for g in gone]
     keys = [g.blob_key for g in gone]
     receipt_id = _receipt(conn, tenant, asked, transcript_ids=[str(i) for i in ids], blobs=len(keys))
+    _announce_transcripts(conn, tenant, gone, Gone(asked.cause, receipt_id, clock.now(conn)))
     return Deletion(receipt_id, [], keys, transcript_ids=ids)
 
 
@@ -233,6 +237,19 @@ def _announce_files(conn: Connection, tenant: TenantContext, going: Sequence[Fil
     for file in going:
         if file.role != "recognition":
             _announce(conn, tenant, webhook_events.FILE_DELETED, (file.id, gone.endpoint_id), gone)
+
+
+def _announce_transcripts(
+    conn: Connection, tenant: TenantContext, going: Sequence[transcripts.Gone], gone: Gone
+) -> None:
+    """``transcript.deleted`` for each, to the endpoint its job named."""
+    named = jobs.webhook_endpoints_of(conn, tenant, {t.job_id for t in going})
+    for t in going:
+        data = webhook_events.transcript_deleted(
+            t.id, t.job_id, cause=gone.cause, at=gone.at, receipt_id=gone.receipt_id
+        )
+        event = outbox.NewEvent(webhook_events.TRANSCRIPT_DELETED, t.id, data, named.get(t.job_id))
+        outbox.write(conn, tenant, event)
 
 
 @tenant_scoped

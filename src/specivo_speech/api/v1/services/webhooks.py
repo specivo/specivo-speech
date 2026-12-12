@@ -327,13 +327,14 @@ def check_job_endpoint(conn: Connection, tenant: TenantContext, endpoint_id: uui
 
 
 async def list_deliveries(tenant: TenantContext, query: WebhookDeliveryQuery) -> WebhookDeliveryList:
-    if query.job_id is not None and query.file_id is not None:
-        raise bad_request("Pass either job_id or file_id, not both.")
+    subjects = [i for i in (query.job_id, query.file_id, query.transcript_id) if i is not None]
+    if len(subjects) > 1:
+        raise bad_request("Pass only one of job_id, file_id and transcript_id.")
     filters = paging.digest(query.model_dump(mode="json", exclude={"limit", "cursor"}))
     before = paging.decode_id(query.cursor, filters)
     where = DeliveryFilter(
         endpoint_id=query.endpoint_id,
-        subject_id=query.job_id or query.file_id,
+        subject_id=subjects[0] if subjects else None,
         status=query.status.value if query.status else None,
     )
     async with abegin(tenant) as conn:

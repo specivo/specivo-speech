@@ -22,6 +22,8 @@ times only, never a file name, client reference, metadata or text:
   expiry gets a new notice).
 - ``file.deleted`` and ``job.deleted`` (``deleted``):
   ``{"file": {"id", "cause", "deleted_at", "receipt_id"}}``; ``cause`` as the deletion receipt's.
+- ``transcript.deleted`` (``transcript_deleted``, added in 0.4.0): the same fields and the
+  ``job_id`` the transcript belonged to.
 """
 
 from __future__ import annotations
@@ -41,10 +43,19 @@ JOB_CANCELLED = "job.cancelled"
 JOB_DELETED = "job.deleted"
 FILE_EXPIRING = "file.expiring"
 FILE_DELETED = "file.deleted"
+TRANSCRIPT_DELETED = "transcript.deleted"
 PING = "ping"
 
 # The events an endpoint can subscribe to.
-SUBSCRIBABLE: tuple[str, ...] = (JOB_SUCCEEDED, JOB_FAILED, JOB_CANCELLED, JOB_DELETED, FILE_EXPIRING, FILE_DELETED)
+SUBSCRIBABLE: tuple[str, ...] = (
+    JOB_SUCCEEDED,
+    JOB_FAILED,
+    JOB_CANCELLED,
+    JOB_DELETED,
+    FILE_EXPIRING,
+    FILE_DELETED,
+    TRANSCRIPT_DELETED,
+)
 # Events whose body is the job as the API renders it (the others send their stored payload).
 JOB_STATUS_EVENTS: frozenset[str] = frozenset({JOB_SUCCEEDED, JOB_FAILED, JOB_CANCELLED})
 _STATUS_OF = {JOB_SUCCEEDED: "succeeded", JOB_FAILED: "failed", JOB_CANCELLED: "cancelled"}
@@ -85,6 +96,15 @@ def deleted(
     kind = event_type.partition(".")[0]
     receipt = None if receipt_id is None else str(receipt_id)
     return {kind: {"id": str(subject_id), "cause": cause, "deleted_at": iso_millis(at), "receipt_id": receipt}}
+
+
+def transcript_deleted(
+    transcript_id: uuid.UUID, job_id: uuid.UUID, *, cause: str, at: datetime, receipt_id: uuid.UUID | None
+) -> dict[str, Any]:
+    """``transcript.deleted``."""
+    data = deleted(TRANSCRIPT_DELETED, transcript_id, cause=cause, at=at, receipt_id=receipt_id)
+    data["transcript"]["job_id"] = str(job_id)
+    return data
 
 
 # -- the request body -------------------------------------------------------------------

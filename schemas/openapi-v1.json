@@ -7949,7 +7949,7 @@
           "webhooks"
         ],
         "summary": "List webhook deliveries",
-        "description": "Newest first; filter by `job_id` or `file_id` (not both: 400), `endpoint_id` and `status`. Kept 30 days\nby default.",
+        "description": "Newest first; filter by `job_id`, `file_id` or `transcript_id` (only one of them: else 400),\n`endpoint_id` and `status`. Kept 30 days by default.",
         "operationId": "list_deliveries_v1_webhook_deliveries_get",
         "security": [
           {
@@ -8028,6 +8028,25 @@
               "title": "File Id"
             },
             "description": "Deliveries of `file.*` events about this file. Not with `job_id`. Added in 0.3.0."
+          },
+          {
+            "name": "transcript_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Deliveries of `transcript.*` events about this transcript. Not with `job_id` or `file_id`. Added in 0.4.0.",
+              "title": "Transcript Id"
+            },
+            "description": "Deliveries of `transcript.*` events about this transcript. Not with `job_id` or `file_id`. Added in 0.4.0."
           },
           {
             "name": "endpoint_id",
@@ -10989,7 +11008,7 @@
           "cause": {
             "type": "string",
             "title": "Cause",
-            "description": "`api`: `DELETE /v1/files/{id}` or `DELETE /v1/transcripts/{id}`; `delete_source`: an edit; `retention`: a job's `retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` (its outputs); `expiry`: the housekeeper, at the expiry (`expires_at`) of files, transcripts or job records; `purge`: the tenant's purge by the operator. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`api`: `DELETE /v1/files/{id}` or `DELETE /v1/transcripts/{id}`; `delete_source`: an edit; `retention`: a job's `retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` (its outputs; since 0.4.0 its transcript too, on a receipt of its own); `expiry`: the housekeeper, at the expiry (`expires_at`) of files, transcripts or job records; `purge`: the tenant's purge by the operator. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "api",
               "delete_source",
@@ -11032,7 +11051,7 @@
               }
             ],
             "title": "Job Id",
-            "description": "The job that deleted them, or whose outputs they were."
+            "description": "The job that deleted them, or whose outputs or transcript they were."
           },
           "blobs": {
             "type": "integer",
@@ -11070,7 +11089,7 @@
             },
             "type": "array",
             "title": "Transcript Ids",
-            "description": "The transcripts deleted (their rows stay as tombstones)."
+            "description": "The transcripts deleted (their rows stay as tombstones while the job does)."
           },
           "job_ids": {
             "items": {
@@ -11906,6 +11925,12 @@
             ],
             "title": "Deleted At"
           },
+          "notify_before_expiry": {
+            "type": "boolean",
+            "title": "Notify Before Expiry",
+            "description": "Whether a `file.expiring` webhook is sent before it expires: as the upload or fetch asked, `true` for job outputs. Added in 0.4.0.",
+            "default": true
+          },
           "fetch": {
             "anyOf": [
               {
@@ -11925,12 +11950,6 @@
           "role",
           "bytes",
           "sha256",
-          "notify_before_expiry": {
-            "type": "boolean",
-            "title": "Notify Before Expiry",
-            "description": "Whether a `file.expiring` webhook is sent before it expires: as the upload or fetch asked, `true` for job outputs. Added in 0.4.0.",
-            "default": true
-          },
           "filename",
           "client_ref",
           "metadata",
@@ -15528,6 +15547,7 @@
               "job.deleted",
               "file.expiring",
               "file.deleted",
+              "transcript.deleted",
               "ping"
             ]
           },
@@ -15556,6 +15576,19 @@
             ],
             "title": "File Id",
             "description": "The file a `file.*` event is about (null for other events). Added in 0.3.0."
+          },
+          "transcript_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Transcript Id",
+            "description": "The transcript a `transcript.*` event is about (null for other events). Added in 0.4.0."
           },
           "status": {
             "type": "string",
@@ -15731,7 +15764,8 @@
               "job.cancelled",
               "job.deleted",
               "file.expiring",
-              "file.deleted"
+              "file.deleted",
+              "transcript.deleted"
             ]
           },
           "enabled": {
@@ -15783,7 +15817,7 @@
           "default": {
             "type": "boolean",
             "title": "Default",
-            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and of their transcripts, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
             "default": false
           },
           "created_at": {
@@ -15830,10 +15864,10 @@
               "$ref": "#/components/schemas/WebhookEvent"
             },
             "type": "array",
-            "maxItems": 6,
+            "maxItems": 7,
             "minItems": 1,
             "title": "Events",
-            "description": "The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, by a client or its expiry). Their `data` holds ids, the cause and times only."
+            "description": "The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, by a client or its expiry). Added in 0.4.0: `transcript.deleted` (a transcript was deleted, by a client, with its job or at its expiry). Their `data` holds ids, the cause and times only."
           },
           "description": {
             "anyOf": [
@@ -15853,7 +15887,7 @@
           "default": {
             "type": "boolean",
             "title": "Default",
-            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and of their transcripts, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
             "default": false
           }
         },
@@ -15908,9 +15942,9 @@
                   "$ref": "#/components/schemas/WebhookEvent"
                 },
                 "type": "array",
-                "maxItems": 6,
+                "maxItems": 7,
                 "minItems": 1,
-                "description": "The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, by a client or its expiry). Their `data` holds ids, the cause and times only."
+                "description": "The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, by a client or its expiry). Added in 0.4.0: `transcript.deleted` (a transcript was deleted, by a client, with its job or at its expiry). Their `data` holds ids, the cause and times only."
               },
               {
                 "type": "null"
@@ -15997,7 +16031,8 @@
               "job.cancelled",
               "job.deleted",
               "file.expiring",
-              "file.deleted"
+              "file.deleted",
+              "transcript.deleted"
             ]
           },
           "enabled": {
@@ -16049,7 +16084,7 @@
           "default": {
             "type": "boolean",
             "title": "Default",
-            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and of their transcripts, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
             "default": false
           },
           "created_at": {
@@ -16093,7 +16128,8 @@
           "job.cancelled",
           "job.deleted",
           "file.expiring",
-          "file.deleted"
+          "file.deleted",
+          "transcript.deleted"
         ],
         "title": "WebhookEvent",
         "description": "An event type an endpoint can receive."
@@ -16805,6 +16841,12 @@
             "default": null,
             "description": "As for an upload: counted from the create, not from the fetch.",
             "title": "Ttl Seconds"
+          },
+          "notify_before_expiry": {
+            "default": true,
+            "description": "`false`: no `file.expiring` webhook about this file. The other file events are not affected. Added in 0.4.0.",
+            "title": "Notify Before Expiry",
+            "type": "boolean"
           }
         },
         "required": [
@@ -16841,12 +16883,6 @@
           },
           "client_ref": {
             "anyOf": [
-          },
-          "notify_before_expiry": {
-            "default": true,
-            "description": "`false`: no `file.expiring` webhook about this file. The other file events are not affected. Added in 0.4.0.",
-            "title": "Notify Before Expiry",
-            "type": "boolean"
               {
                 "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
                 "maxLength": 200,
@@ -16888,6 +16924,12 @@
             "default": null,
             "description": "Delete the file this many seconds after the upload, whether jobs used it or not (a file a queued or running job reads waits for it). Without it, the file is kept the tenant's source period (`RETENTION_SOURCE_HOURS` by default) after its last job ended. At most the deployment's cap (`RETENTION_SOURCE_MAX_HOURS`; above it: 422 `invalid_params`, `out_of_range`). Added in 0.2.0.",
             "title": "Ttl Seconds"
+          },
+          "notify_before_expiry": {
+            "default": true,
+            "description": "`false`: no `file.expiring` webhook about this file. The other file events are not affected. Added in 0.4.0.",
+            "title": "Notify Before Expiry",
+            "type": "boolean"
           }
         },
         "required": [
@@ -16924,12 +16966,6 @@
           },
           "alignment": {
             "anyOf": [
-          },
-          "notify_before_expiry": {
-            "default": true,
-            "description": "`false`: no `file.expiring` webhook about this file. The other file events are not affected. Added in 0.4.0.",
-            "title": "Notify Before Expiry",
-            "type": "boolean"
               {
                 "maxLength": 100,
                 "minLength": 1,

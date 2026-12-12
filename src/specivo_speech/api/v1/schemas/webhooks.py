@@ -31,6 +31,7 @@ class WebhookEvent(StrEnum):
     JOB_DELETED = webhook_events.JOB_DELETED
     FILE_EXPIRING = webhook_events.FILE_EXPIRING
     FILE_DELETED = webhook_events.FILE_DELETED
+    TRANSCRIPT_DELETED = webhook_events.TRANSCRIPT_DELETED
 
 
 EVENT_TYPES = (*SUBSCRIBABLE, PING)
@@ -59,14 +60,15 @@ Events = Annotated[
         description="The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was "
         "deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; "
         "the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, "
-        "by a client or its expiry). Their `data` holds ids, the cause and times only.",
+        "by a client or its expiry). Added in 0.4.0: `transcript.deleted` (a transcript was deleted, by a client, "
+        "with its job or at its expiry). Their `data` holds ids, the cause and times only.",
     ),
 ]
 DEFAULT_TEXT = (
-    "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and "
-    "file events, go to the default alone when it subscribes to their type (also while it is disabled: then "
-    "nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every "
-    "endpoint that receives them. "
+    "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and of "
+    "their transcripts, and file events, go to the default alone when it subscribes to their type (also while it "
+    "is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they "
+    "go to every endpoint that receives them. "
     "Making one the default makes the previous default an ordinary endpoint."
 )
 
@@ -182,6 +184,10 @@ class WebhookDelivery(ResponseModel):
     file_id: uuid.UUID | None = Field(
         default=None, description="The file a `file.*` event is about (null for other events). Added in 0.3.0."
     )
+    transcript_id: uuid.UUID | None = Field(
+        default=None,
+        description="The transcript a `transcript.*` event is about (null for other events). Added in 0.4.0.",
+    )
     status: str = open_string(
         DeliveryStatus,
         "`pending` (an attempt is due or running), `succeeded` (a 2xx answer), `failed` (the retry schedule ran out).",
@@ -206,6 +212,11 @@ class WebhookDeliveryQuery(ListQuery):
     job_id: uuid.UUID | None = None
     file_id: uuid.UUID | None = Field(
         default=None, description="Deliveries of `file.*` events about this file. Not with `job_id`. Added in 0.3.0."
+    )
+    transcript_id: uuid.UUID | None = Field(
+        default=None,
+        description="Deliveries of `transcript.*` events about this transcript. Not with `job_id` or `file_id`. "
+        "Added in 0.4.0.",
     )
     endpoint_id: uuid.UUID | None = None
     status: DeliveryStatus | None = None
