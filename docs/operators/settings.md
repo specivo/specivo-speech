@@ -146,10 +146,10 @@ probe knows a transcription's length): give those the same values on the API and
 | `TENANT_MAX_RUNNING_JOBS` | `0` | Daemons (and the API, for `GET /v1/quotas`). Running jobs of one tenant in one pool; the claim skips a tenant at its limit. Soft: claims at the same moment may pass it. 0 to 100000. Quota `max_running_jobs` |
 | `TENANT_AUDIO_HOURS_PER_DAY` | `0` | Batch audio of one tenant per UTC day: what ran plus what is queued or running. Quota `audio_hours_per_day` |
 | `TENANT_AUDIO_HOURS_PER_MONTH` | `0` | The same per UTC calendar month. Quota `audio_hours_per_month` |
-| `TENANT_RECOGNIZE_SECONDS_PER_DAY` | `0` | Realtime worker. Audio of `POST /v1/recognize` per UTC day. Quota `recognize_seconds_per_day` |
-| `TENANT_STORAGE_GB` | `0` | Stored files of one tenant in GB (10^9 bytes): uploads and conversion and edit outputs, not the internal recognition copies. Quota `storage_gb` |
-| `POOL_MAX_QUEUED_HOURS` | `0` | Queued audio of every tenant together in one pool. A job that would pass it gets 429 `queue_full`. Soft across tenants |
-| `QUEUE_FULL_RETRY_AFTER_SECS` | `60` | `Retry-After` of a 429 `queue_full` (1 to 3600) |
+| `TENANT_RECOGNIZE_SECONDS_PER_DAY` | `0` | Realtime worker. Audio of `POST /v1/recognize` per UTC day, calls in flight included. Quota `recognize_seconds_per_day` |
+| `TENANT_STORAGE_GB` | `0` | Stored files of one tenant in GB (10^9 bytes): uploads, conversion and edit outputs, and the expected outputs of open conversions and edits, not the internal recognition copies. Quota `storage_gb` |
+| `POOL_MAX_QUEUED_HOURS` | `0` | Queued audio of every tenant together in one pool. A job that would pass it gets 429 `queue_full` when its tenant already has its [fair share](quotas.md#the-pool-ceiling-and-fair-shares) queued. Soft across tenants |
+| `QUEUE_FULL_RETRY_AFTER_SECS` | `60` | `Retry-After` of a 429 `queue_full` for a tenant that finished fewer than two jobs in the last hour (1 to 3600); otherwise it follows [the tenant's own pace](quotas.md#retry-after-of-queue_full) |
 | `ADMISSION_AUDIO_KBPS` | `128` | Bit rate an input counts at for the audio limits until the media worker has probed it (8 to 10000) |
 | `AUTH_FAILURES_PER_MINUTE` | `30` | Failed lookups of `ssk_` keys per client address and key prefix, per minute and process, before 429 `rate_limited`. Counted before the database is asked. `0` turns the throttle off |
 | `AUTH_FAILURE_BURST` | `10` | Failed lookups allowed at once before the per-minute rate applies (1 to 100000) |

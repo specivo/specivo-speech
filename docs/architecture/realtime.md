@@ -31,8 +31,12 @@ flowchart TD
 
 - The deadline is `RECOGNIZE_DEADLINE_SECONDS` (8 s) from the start of the request, or
   `RECOGNIZE_LONG_DEADLINE_SECONDS` (20 s) for audio longer than one window.
-- The `recognize_seconds_per_day` quota is soft: calls in progress count only once they are
-  answered.
+- For a tenant with a `recognize_seconds_per_day` quota, the used-up quota is checked before the
+  body is read, and the call's own audio after the length check: the call commits a row of
+  `recognize_calls` (one insert), then reads the day's usage and every call in flight in all
+  realtime processes (one read), and is refused when it does not fit. No lock is taken. The usage
+  record replaces the row in one transaction; a row left by a killed process expires 60 seconds
+  after the call's deadline ([Quotas and limits](../operators/quotas.md#recognize-calls-in-flight)).
 - The decode and body slots are fixed at 2 and 16 per worker.
 
 ## The gate of a pinned model

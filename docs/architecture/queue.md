@@ -91,7 +91,7 @@ flowchart TD
 ```
 
 Every read keeps the index-ordered plan of the partial index on queued jobs (`ix_jobs_claim`:
-`pool, priority DESC, run_after, id`): PostgreSQL reads the head of the queue in order and stops
+`pool, priority DESC, run_after, id`, parked jobs left out): PostgreSQL reads the head of the queue in order and stops
 at the first row it can lock (`Limit -> LockRows -> Index Scan`), never a join, a sort or a count
 per queued row, so a claim stays fast however many jobs wait. With ageing, the claim reads the
 head of each of the ten priorities (one index probe each), picks the best by effective priority
@@ -109,7 +109,16 @@ hand-over: the hand-over sets its `run_after` to that moment, so it also queues 
 in hand-over order. If another worker takes the chosen job first, the claim takes the pool's
 best job instead. The `media` pool has no affinity; `0` turns it off.
 
-A suspended tenant's jobs stay `queued` and are not claimed until the tenant is activated.
+### Suspended tenants
+
+`tenants suspend` parks the tenant's queued jobs in the same transaction: they stay `queued` with their priority, `run_after` and id, and get `parked_at`, which takes them out of
+`ix_jobs_claim`, so a claim reads none of them however many there are. `tenants activate` clears it
+and wakes the pools: the jobs are back in their earlier order, a backoff that has not ended still
+runs, and the time they were parked counts as waiting for ageing. Both hold the tenant's row lock,
+which every submit and retry takes first, so a job is either parked with the rest or refused with
+`401`. A job that was running when its tenant was suspended runs on; if its worker gives it back
+(a retry, a hand-back, the next stage in another pool), it is not parked, and the claim skips it by
+its tenant's status until the tenant is active.
 
 ## Lease and heartbeat
 

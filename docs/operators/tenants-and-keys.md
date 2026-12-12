@@ -23,8 +23,9 @@ specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
 - `--default-language` is used when a job names no language.
 - `--max-priority` is the highest job priority (0 to 9) the tenant may ask for; above it a
   request gets `422 priority_not_allowed`.
-- `suspend` stops every key of the tenant at once (`401`), and its queued jobs wait unclaimed
-  until `activate`.
+- `suspend` stops every key of the tenant at once (`401`) and parks its queued jobs until
+  `activate` returns them, in their earlier order
+  ([The queue](../architecture/queue.md#suspended-tenants)). Jobs already running run on.
 - `--source-hours`, `--output-days`, `--transcript-days` and `--job-days` (added in 0.2.0) give
   the tenant its own retention periods, up to the deployment's caps; `default` goes back to the
   deployment's value. `--max-priority` and these flags may be given alone or together

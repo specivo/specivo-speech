@@ -189,8 +189,8 @@ counts beyond what the output holds.
 At submit: `404` (no such file of your tenant), `409` `file_not_ready`, `file_deleted`,
 `file_failed`, `idempotency_key_reused`, `idempotency_key_in_progress`, `415` (not JSON),
 `422` `invalid_params`, `priority_not_allowed`, `preset_unavailable` (added in 0.3.0); and the
-tenant's limits, added in 0.3.0: `429` `queue_full`, `quota_exceeded`, `413` `too_large` (storage
-at its quota, or a job larger than an audio quota; see [Rate limits and quotas](limits.md)).
+tenant's limits, added in 0.3.0: `429` `queue_full`, `quota_exceeded`, `413` `too_large` (the
+expected outputs do not fit in the storage quota, or a job larger than an audio quota; see [Rate limits and quotas](limits.md)).
 
 A failed job's `error.code`:
 

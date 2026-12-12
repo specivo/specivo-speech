@@ -101,13 +101,17 @@ flowchart TD
 - Admission runs in the transaction that inserts the job, with the tenant's row locked
   (`FOR NO KEY UPDATE`; locks are taken tenant, then file, then job), so one tenant's
   submissions are counted one after the other. The pool ceiling (`POOL_MAX_QUEUED_HOURS`) counts
-  every tenant's queued audio and is soft across tenants.
+  every tenant's queued audio, refuses only a tenant that has its
+  [fair share](../operators/quotas.md#the-pool-ceiling-and-fair-shares) queued already, and is
+  soft across tenants. A tenant found suspended under the lock gets `401`.
 - A job's audio is its input's probed duration. An input not yet probed counts as its size at
   `ADMISSION_AUDIO_KBPS` (128 kbit/s), at most `MEDIA_MAX_DURATION_SECS`; the estimate is stored
   as `jobs.audio_ms` and replaced by the media worker's probe. Daily and monthly audio is the
   usage records since the UTC day or month began plus the `audio_ms` of every queued and running
   job.
 - An upload, a conversion and an edit are also checked against the tenant's `storage_gb`. A
+  conversion or an edit stores the expected size of its outputs on the job
+  (`jobs.reserved_bytes`), which counts as stored while the job is open. A
   retry (`POST /v1/jobs/{id}/retry`) is admitted again like a new job.
 
 The limits and their settings are on [Quotas and limits](../operators/quotas.md); the answers a

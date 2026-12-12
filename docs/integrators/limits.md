@@ -37,6 +37,10 @@ A `429` is worth retrying; a `413` is not. The error body's `details` names the 
 pool (`quota: pool_max_queued_hours`) has no `used`, because that number counts other tenants'
 jobs.
 
+`Retry-After` of `queue_full` is how long your own queue needs to make room at the pace of your last
+hour, between 5 seconds and an hour; with too little history it is a fixed value (60 seconds by
+default).
+
 ## Request rate limits
 
 The operator can give a key its own requests per minute, and a tenant a limit for all its keys
@@ -96,15 +100,18 @@ admitted again, like a new one.
 
 - **Queue limits:** the tenant's queued jobs (`max_queued_jobs`) and their audio
   (`max_queued_audio_hours`), and the deployment's queued audio per pool. Over them:
-  `429 queue_full`.
+  `429 queue_full`. A full pool refuses only tenants that already have their fair share of it
+  queued (its ceiling divided by the tenants waiting there).
 - **Audio per UTC day and month** (`audio_hours_per_day`, `audio_hours_per_month`): the batch
   audio of finished jobs since the day or month began, plus every queued and running job. Over
   them: `429 quota_exceeded`.
 - **A job larger than a limit by itself:** `413 too_large`.
-- **Storage** (`storage_gb`): your uploads plus conversion and edit outputs that are not deleted.
-  An upload is checked before its body is read and again with its real size; a conversion or edit
-  is refused while the tenant is at its quota. Over it: `413 too_large` with
-  `details.quota: "storage_gb"`. Delete files to make room.
+- **Storage** (`storage_gb`): your uploads plus conversion and edit outputs that are not deleted,
+  plus the expected outputs of your queued and running conversions and edits. An upload is checked
+  before its body is read and again with its real size; a conversion or edit is refused when its
+  expected outputs do not fit, and a retry of one is checked again. Over it: `413 too_large` with
+  `details.quota: "storage_gb"`. Delete files to make room, or wait for running conversions: the
+  expected size is on the high side, and the real one replaces it when a job ends.
 
 A job's audio is its probed duration. Before the media worker has probed the input, it counts as
 the file's size at 128 kbit/s (the operator's `ADMISSION_AUDIO_KBPS`). When a transcription's
@@ -117,9 +124,10 @@ it is never refused by a limit.
 
 ### Realtime recognition
 
-`POST /v1/recognize` answers `429 quota_exceeded` once the tenant's recognised audio of the UTC
-day reaches `recognize_seconds_per_day`. Calls still in progress are counted when they are
-answered, so a tenant can pass the limit slightly.
+`POST /v1/recognize` answers `429 quota_exceeded` when the call's audio no longer fits in
+`recognize_seconds_per_day` for the UTC day. Calls still in progress count, and one that ends
+without a result (`503 busy`) gives its audio back. A recording longer than the whole quota gets
+`413 too_large` with `details.quota`.
 
 ### Priorities
 
