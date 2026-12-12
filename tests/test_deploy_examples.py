@@ -420,6 +420,11 @@ def test_the_bundled_database_gets_an_owner_that_is_no_superuser(profile: str, t
     script = compose["configs"][config["source"]]["content"].replace("$$", "$")
     assert "CREATEROLE NOSUPERUSER" in script and "ALTER ROLE CURRENT_USER PASSWORD NULL" in script
     assert OWNER_PASSWORD not in script
+    # A statement that fails is in neither the server's log nor psql's message.
+    statements = script.split("<<'SQL'\n", 1)[1]
+    assert statements.strip().startswith("SET log_min_error_statement = panic;")
+    assert "--single-transaction" in script and "VERBOSITY=terse" in script
+    assert "-h 127.0.0.1" in postgres["healthcheck"]["test"][-1]
 
 
 def _has_read_only_root(service: dict) -> bool:

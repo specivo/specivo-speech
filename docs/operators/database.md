@@ -78,6 +78,14 @@ the network; for maintenance, use the container:
 docker compose exec postgres psql -U postgres
 ```
 
+The first start does this in one transaction. When it fails (a `DATABASE_USER` PostgreSQL does not
+allow, such as a name that starts with `pg_`), `docker compose logs postgres` shows the error
+without the statement, which would hold the password. The data directory is not empty any more, so
+a second start (`cpu-server` makes it by itself) skips the step and leaves a server without the
+owner and with a password on `postgres`: correct `.env`, remove the new volume
+(`docker compose down`, then `docker volume rm <project>_postgres_data`, or empty
+`$SPEECH_DATA_DIR/postgres`) and start again.
+
 This is done once, on an empty data directory. A data directory that exists is used as it is. If
 it was created by an earlier version, `DATABASE_USER` is that cluster's superuser: everything keeps
 working, and `doctor` warns (`schema_owner`). PostgreSQL does not let the superuser a cluster was
@@ -162,7 +170,7 @@ The connection settings are read by every process and command except `models`.
 | `WORKER_DB_POOL_SIZE`, `_MAX_OVERFLOW`, `_TIMEOUT_SECS` | `2`, `4`, `10` | The pool of each daemon, the housekeeper and the commands |
 | `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLKEY` | unset | libpq's own TLS defaults, used where the URL does not set the parameter |
 | `DB_ROLE_PREFIX` | `speech_` | The names of the process roles |
-| `SPEECH_DB_PASSWORD_<ROLE>`, `..._FILE` | unset | Read by `roles grant` only: the password each process role gets |
+| `SPEECH_DB_PASSWORD_<ROLE>`, `..._FILE` | unset | Read by `roles grant` only: the password each process role gets. The file wins over the variable |
 
 The compose examples also read `DATABASE_NAME`, `SPECIVO_SPEECH_PG_IMAGE`, the network names and
 the `PGBOUNCER_*` settings above.

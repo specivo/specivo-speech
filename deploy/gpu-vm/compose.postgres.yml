@@ -31,7 +31,8 @@ services:
       - ${SPEECH_DATA_DIR:-postgres_data}${SPEECH_DATA_DIR:+/postgres}:/var/lib/postgresql
     networks: [db_net, daemon_db, media_db]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DATABASE_USER:-speech} -d ${DATABASE_NAME:-speech}"]
+      # Over TCP: the temporary server of the first start listens on its socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${DATABASE_USER:-speech} -d ${DATABASE_NAME:-speech}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -51,11 +52,16 @@ services:
 
 configs:
   # Run by the postgres image on the first start only (an empty data directory): the schema
-  # owner, and no password for the superuser, so no network connection can log in as it.
+  # owner, and no password for the superuser, so no network connection can log in as it. One
+  # transaction; a statement that fails is not quoted in the server's log or psql's message (it
+  # holds the password). After a failure the data directory is not empty any more, so the next
+  # start would skip this: remove the new volume (or folder) and start again.
   schema_owner:
     content: |
       if [ "$$SCHEMA_OWNER" != "$$POSTGRES_USER" ]; then
-        psql -v ON_ERROR_STOP=1 --no-psqlrc -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" <<'SQL'
+        psql -v ON_ERROR_STOP=1 -v VERBOSITY=terse --no-psqlrc --single-transaction \
+          -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f - <<'SQL'
+      SET log_min_error_statement = panic;
       \getenv owner SCHEMA_OWNER
       \getenv password SCHEMA_OWNER_PASSWORD
       \getenv database POSTGRES_DB
