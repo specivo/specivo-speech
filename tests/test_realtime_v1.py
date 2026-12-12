@@ -105,6 +105,22 @@ async def test_key_refusals_in_the_v1_order_and_body(db, north, recognize_key):
         _assert_v1_error(await c.post(URL, content=_wav(), headers=forwarded), 403, "address_not_allowed")
 
 
+async def test_a_key_out_of_its_rate_limit_is_refused_again_without_a_lookup(db, recognize_key, monkeypatch):
+    from specivo_speech.api.v1 import security
+
+    app, _ = _make(db)
+    _restrict(recognize_key, rate_limits={"requests_per_minute": 1})
+    async with _client(app) as c:
+        assert (await c.post(URL, content=_wav(), headers=_h(recognize_key))).status_code == 200
+        first = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+        monkeypatch.setattr(security, "authenticate", None)  # a lookup would fail
+        again = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+    for resp in (first, again):
+        _assert_v1_error(resp, 429, "rate_limited", retryable=True)
+        assert 55 <= int(resp.headers["Retry-After"]) <= 60
+        assert resp.headers["RateLimit"].startswith('"key";r=0;')
+
+
 async def test_the_daily_recognize_quota(db, north, recognize_key):
     from specivo_speech.store.repos import tenants, usage
 

@@ -78,12 +78,17 @@ minute and 30 rows a minute per process (the rest are counted in `auth.throttle_
 with `keys create --requests-per-minute` or `keys limit`, a tenant with its
 `requests_per_minute` quota or `TENANT_REQUESTS_PER_MINUTE`. Before 0.3.0 a key that carried
 limits was refused with 403 `forbidden`; now they are enforced. Each answer to a limited key
-carries the IETF `RateLimit-Policy` and `RateLimit` headers. See
-[Quotas and limits](../operators/quotas.md).
+carries the IETF `RateLimit-Policy` and `RateLimit` headers. They are counted per process, so N
+replicas allow up to N times the limit. See [Quotas and limits](../operators/quotas.md).
 
-Keys are not cached: every request looks its key up in the database, so a revoked or expired
+No request is let in without looking its key up in the database, so a revoked or expired
 key, or a key of a suspended tenant, is refused from the next request on, by the API and the
-realtime worker alike. The lookup is one read outside a transaction. A key's last use
+realtime worker alike. Only a refusal may skip the lookup (added in 0.4.0): a key out of its own
+rate limit gets the same 429 again while its bucket is empty, for at most 5 seconds after its last
+lookup, so a key revoked in that time may get 429 before its 401. The process remembers such a key
+by the SHA-256 hash of the whole key, never by its prefix, so wrong keys cannot cause a refusal of
+the real one by its rate limit, and only keys the lookup found are remembered, so a flood of wrong
+keys takes no room there. The lookup is one read outside a transaction. A key's last use
 (`last_used` in `keys list`) is recorded only after the key passed every check above, so a
 refused request never updates it, and at most once a minute per key, so a busy key costs no
 write per request. That write is best effort (whether a minute has passed is decided on the database's clock since

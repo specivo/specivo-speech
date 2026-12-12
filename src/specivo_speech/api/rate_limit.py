@@ -1,5 +1,5 @@
-"""Request rate limits in the process: token buckets per key and per tenant, and a
-throttle of failed key lookups per client address.
+"""Request rate limits in the process: token buckets per key and per tenant, the keys
+refused lately, and a throttle of failed key lookups per client address.
 
 **Per key and tenant.** A key's ``rate_limits`` (``{"requests_per_minute": N}``, set
 with ``specivo-speech keys limit``) and its tenant's ``requests_per_minute`` quota
@@ -15,6 +15,14 @@ token is back). Every answer to a limited key carries the IETF headers
 ``q`` the quota per window ``w`` (seconds), ``r`` the requests left now, ``t`` the
 seconds until the bucket is full again.
 
+**Keys refused lately.** A key refused by its own limit is remembered for ``RECHECK_SECS``
+(``RefusedKeys``): while its bucket stays empty, its requests get the same 429 without a
+key lookup. Remembered under the SHA-256 of the whole token (never the token, and never its
+public prefix, which would let anyone's wrong keys refuse the real one), and only after the
+lookup found the key, so tokens that are no keys are never in the table and push nothing
+out of it. Python's dictionaries compare two digests only after their per-process random
+hashes match, and a digest cannot be chosen, so the lookup's timing tells a guesser nothing.
+
 **Failed lookups.** A key-shaped bearer token (``ssk_...``) that is not a usable key
 costs one database lookup; a missing or other token costs none and is never counted.
 Each client address (an IPv6 one by its /64; one shared bucket for a missing or
@@ -27,9 +35,10 @@ A token that authenticated in the last ``KNOWN_GOOD_SECS`` passes the throttle (
 still looked up, so a revoked key stops at once and loses its pass), so clients behind
 one proxy address keep working while someone there sends bad keys.
 
-Buckets live in each process (each API replica and the realtime worker): a deployment
-with several replicas allows up to that many times the limit. The tables are bounded
-(``MAX_TRACKED``); the least recently used entry goes first.
+Buckets live in each process (each API replica and each realtime worker) and are not
+shared, by design: N processes allow up to N times the limit. The limits that must hold
+across processes are the quotas checked in the database (``api.v1.services.admission``).
+The tables are bounded (``MAX_TRACKED``); the least recently used entry goes first.
 """
 
 from __future__ import annotations
@@ -42,6 +51,7 @@ from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from specivo_speech.api.auth import Principal
 from specivo_speech.core import quotas
 
 WINDOW_SECS = 60
@@ -49,6 +59,9 @@ WINDOW_SECS = 60
 MAX_TRACKED = 10_000
 # How long a key that authenticated passes the failed-lookup throttle of its address.
 KNOWN_GOOD_SECS = 600.0
+# How long a key refused by its own limit may be refused again without a lookup: the most
+# a revocation, a suspended tenant or a raised limit waits for such a key.
+RECHECK_SECS = 5.0
 
 # The field of a key's ``rate_limits`` this release reads.
 KEY_REQUESTS_PER_MINUTE = "requests_per_minute"
@@ -154,19 +167,63 @@ class Buckets:
             return Verdict(True, {})
         now = self._clock()
         buckets = [(limit, self._bucket(limit, now)) for limit in limits]
-        refused = [(limit, bucket) for limit, bucket in buckets if not bucket.available(now)]
-        if not refused:
-            for _, bucket in buckets:
-                bucket.take()
-        verdict_headers = headers(buckets)
-        if refused:
-            wait = max(bucket.wait_secs() for _, bucket in refused)
-            names = tuple(limit.name for limit, _ in refused)
-            return Verdict(False, {**verdict_headers, "Retry-After": str(wait)}, wait, names)
-        return Verdict(True, verdict_headers)
+        refused = _refusal(buckets, now)
+        if refused is not None:
+            return refused
+        for _, bucket in buckets:
+            bucket.take()
+        return Verdict(True, headers(buckets))
+
+    def still_refused(self, limits: list[Limit], name: str) -> Verdict | None:
+        """The refusal ``check`` would answer while the bucket of the limit ``name`` is
+        empty, else None. Takes no token and makes no bucket: ``limits`` may be out of
+        date, and a bucket that is gone or has another size now is for ``check`` to judge."""
+        buckets = []
+        for limit in limits:
+            bucket = self._table.get((limit.name, limit.owner))
+            if bucket is None or bucket.capacity != limit.per_minute:
+                return None
+            buckets.append((limit, bucket))
+        refused = _refusal(buckets, self._clock())
+        return refused if refused is not None and name in refused.refused_by else None
 
     def clear(self) -> None:
         self._table.clear()
+
+
+def _refusal(buckets: list[tuple[Limit, TokenBucket]], now: float) -> Verdict | None:
+    """The verdict when one of these buckets is empty; None: every one has a token."""
+    refused = [(limit, bucket) for limit, bucket in buckets if not bucket.available(now)]
+    if not refused:
+        return None
+    wait = max(bucket.wait_secs() for _, bucket in refused)
+    names = tuple(limit.name for limit, _ in refused)
+    return Verdict(False, {**headers(buckets), "Retry-After": str(wait)}, wait, names)
+
+
+class RefusedKeys[P]:
+    """What the last lookup found for each key its own limit refused lately (by the token's
+    hash), kept ``RECHECK_SECS`` from that lookup: a refusal without one does not extend it."""
+
+    def __init__(self, clock: Clock = time.monotonic) -> None:
+        self._clock = clock
+        self._table: Table[str, tuple[P, float]] = Table()
+
+    def get(self, key_hash: str) -> P | None:
+        found = self._table.get(key_hash)
+        return found[0] if found is not None and found[1] > self._clock() else None
+
+    def put(self, key_hash: str, principal: P) -> None:
+        self._table.put(key_hash, (principal, self._clock() + RECHECK_SECS))
+
+    def forget(self, key_hash: str) -> None:
+        self._table.pop(key_hash)
+
+    def clear(self) -> None:
+        self._table.clear()
+
+    def __len__(self) -> int:
+        return len(self._table)
 
 
 def headers(buckets: list[tuple[Limit, TokenBucket]]) -> dict[str, str]:
@@ -305,10 +362,12 @@ class AuthThrottle:
 
 # The process's tables (the API and the realtime worker each have their own).
 BUCKETS = Buckets()
+REFUSED_KEYS: RefusedKeys[Principal] = RefusedKeys()
 AUTH_FAILURES = AuthThrottle()
 
 
 def clear() -> None:
     """Forget every bucket (tests)."""
     BUCKETS.clear()
+    REFUSED_KEYS.clear()
     AUTH_FAILURES.clear()

@@ -133,9 +133,10 @@ Rules:
 - **Limits:** tenant quotas live in `tenants.quotas` (names and defaults in
   `core/quotas.py`; a tenant's own value wins over the `TENANT_*` setting; 0 is no
   limit). Request rate limits and the throttle of failed key lookups are in-process token
-  buckets (`api/rate_limit.py`), applied by the key check (`api/v1/security.py`), which
-  leaves the `RateLimit` headers for `api/v1/http.py`. Admission control and the audio and
-  storage quotas run in the inserting transaction with the tenant's row locked
+  buckets (`api/rate_limit.py`), per process by contract (never shared), applied by the key check
+  (`api/v1/security.py`), which leaves the `RateLimit` headers for `api/v1/http.py`. Only a refusal
+  may skip the key lookup (`RefusedKeys`: by the whole key's hash, never its prefix). Admission
+  control and the audio and storage quotas run in the inserting transaction with the tenant's row locked
   (`api/v1/services/admission.py`); a new create calls `admission.admit` before
   `jobs.create`, and one whose job writes stored files also stores what
   `admission.reserve_output` answers for its estimate (`services/reservations.py`, from the probe or

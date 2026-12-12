@@ -19,9 +19,10 @@ stored network written in that form.
 
 **Cost.** The lookup is one indexed SELECT outside a transaction (no BEGIN or COMMIT). A
 key's ``last_used_at`` is written by ``record_use`` only after the key passed every check,
-and at most once a minute: a key used within the last minute costs no write. There is no
-cache of keys, so a revoked or expired key, or one of a suspended tenant, is refused from
-the next request on.
+and at most once a minute: a key used within the last minute costs no write. No key is let
+in without its lookup, so a revoked or expired key, or one of a suspended tenant, is refused
+from the next request on. Only a refusal may skip the lookup: that of a key out of its own
+rate limit, for a few seconds (``api.rate_limit.RefusedKeys``).
 """
 
 from __future__ import annotations

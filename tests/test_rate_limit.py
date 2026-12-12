@@ -3,13 +3,19 @@ failed key lookups per client address."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
 import pytest
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import update
+from httpx import ASGITransport, AsyncClient, Response
+from sqlalchemy import Engine, event, update
 
 from specivo_speech.api import rate_limit
+from specivo_speech.core import keys
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
+from specivo_speech.store.repos import keys as key_repo
 from specivo_speech.store.repos import tenants
 from specivo_speech.store.tables import api_keys
 from tests.conftest import TEST_API_KEY, Tenant, auth_headers, other_headers, store_key
@@ -58,6 +64,22 @@ class TestBuckets:
         table.get("a")
         table.put("c", 3)
         assert (table.get("a"), table.get("b"), table.get("c"), len(table)) == (1, None, 3, 2)
+
+    def test_still_refused_answers_as_check_and_changes_nothing(self) -> None:
+        clock = FakeClock()
+        buckets = rate_limit.Buckets(clock)
+        key, tenant = rate_limit.Limit("key", "k", 1), rate_limit.Limit("tenant", "t", 10)
+        assert buckets.still_refused([key, tenant], "key") is None  # no bucket yet, and none made
+        assert len(buckets._table) == 0
+        buckets.check([key, tenant])
+        assert buckets.still_refused([key, tenant], "key") == buckets.check([key, tenant])
+        assert buckets.still_refused([key, tenant], "tenant") is None  # the key's bucket refuses, not the tenant's
+        # an outdated size of a bucket is left to ``check``, which would start a new one
+        assert buckets.still_refused([key, rate_limit.Limit("tenant", "t", 5)], "key") is None
+        assert buckets.check([rate_limit.Limit("tenant", "t", 10)]).headers["RateLimit"] == '"tenant";r=8;t=12'
+        clock.now += 60
+        assert buckets.still_refused([key, tenant], "key") is None
+        assert buckets.check([key, tenant]).allowed  # the token was not taken
 
     @pytest.mark.parametrize(
         ("limits", "expected"),
@@ -210,6 +232,187 @@ class TestOverHttp:
         monkeypatch.setattr(test_settings, "tenant_requests_per_minute", 1)
         assert (await client.get("/v1/models", headers=auth_headers())).status_code == 200
         assert error(await client.get("/v1/models", headers=auth_headers()), 429)["code"] == "rate_limited"
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    """One clock for the buckets and the keys refused lately."""
+    fake = FakeClock()
+    monkeypatch.setattr(rate_limit.BUCKETS, "_clock", fake)
+    monkeypatch.setattr(rate_limit.REFUSED_KEYS, "_clock", fake)
+    return fake
+
+
+@pytest.fixture
+def statements() -> Iterator[list[str]]:
+    """Every SQL statement any engine ran, in order."""
+    seen: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        seen.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", record)
+    yield seen
+    event.remove(Engine, "before_cursor_execute", record)
+
+
+async def _get(client: AsyncClient, headers: dict[str, str] | None = None) -> Response:
+    return await client.get("/v1/models", headers=headers or auth_headers())
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _refused(client: AsyncClient, north: Tenant) -> Response:
+    """The key of ``auth_headers()``, limited to one request a minute, refused after a lookup."""
+    _limit_key(north, 1)
+    assert (await _get(client)).status_code == 200
+    resp = await _get(client)
+    assert resp.status_code == 429
+    return resp
+
+
+@pytest.mark.both_dialects
+class TestRefusedWithoutALookup:
+    async def test_the_same_answer_without_a_query(
+        self, client: AsyncClient, north: Tenant, clock: FakeClock, statements: list[str]
+    ) -> None:
+        with begin() as conn:
+            tenants.set_quota(conn, north.id, "requests_per_minute", 10)
+        after_lookup = await _refused(client, north)
+        statements.clear()
+        again = await _get(client)
+        assert statements == []
+        assert (again.status_code, again.headers["Retry-After"]) == (429, "60")
+        for name in ("Retry-After", "RateLimit", "RateLimit-Policy"):
+            assert again.headers[name] == after_lookup.headers[name]
+        assert error(again, 429) == error(after_lookup, 429)
+
+    async def test_served_again_as_soon_as_a_token_is_back(
+        self, client: AsyncClient, north: Tenant, clock: FakeClock
+    ) -> None:
+        await _refused(client, north)
+        _limit_key(north, 60)
+        clock.now += rate_limit.RECHECK_SECS
+        for _ in range(60):
+            assert (await _get(client)).status_code == 200
+        assert (await _get(client)).status_code == 429
+        assert (await _get(client)).status_code == 429
+        clock.now += 1  # one token, well within the time a refusal is remembered
+        assert (await _get(client)).status_code == 200
+
+    async def test_wrong_keys_never_refuse_the_real_one(
+        self, client: AsyncClient, north: Tenant, clock: FakeClock, test_settings, monkeypatch
+    ) -> None:
+        """Wrong keys with the real key's prefix: no refusal, no token, no memory."""
+        monkeypatch.setattr(test_settings, "auth_failures_per_minute", 0)  # each one reaches the lookup
+        _limit_key(north, 2)
+        assert (await _get(client)).status_code == 200
+        tracked = len(rate_limit.BUCKETS._table)
+        wrong = [f"{keys.key_prefix(TEST_API_KEY)}_wrong_{n}" for n in range(30)]
+        wrong += [keys.generate_key() for _ in range(30)]
+        for token in wrong:
+            assert error(await _get(client, _bearer(token)), 401)["code"] == "unauthorized"
+        assert (len(rate_limit.BUCKETS._table), len(rate_limit.REFUSED_KEYS)) == (tracked, 0)
+        resp = await _get(client)
+        assert (resp.status_code, resp.headers["RateLimit"]) == (200, '"key";r=0;t=60')
+
+    async def test_a_flood_of_wrong_keys_does_not_free_a_refused_one(
+        self, client: AsyncClient, north: Tenant, clock: FakeClock, test_settings, monkeypatch, statements: list[str]
+    ) -> None:
+        monkeypatch.setattr(test_settings, "auth_failures_per_minute", 0)
+        monkeypatch.setattr(rate_limit.BUCKETS._table, "_max", 2)
+        monkeypatch.setattr(rate_limit.REFUSED_KEYS._table, "_max", 2)
+        await _refused(client, north)
+        for _ in range(20):
+            assert (await _get(client, _bearer(keys.generate_key()))).status_code == 401
+        statements.clear()
+        assert (await _get(client)).status_code == 429
+        assert statements == []
+        # A wrong key with the refused one's prefix gets the answer of any wrong key.
+        assert (await _get(client, _bearer(keys.key_prefix(TEST_API_KEY) + "_wrong"))).status_code == 401
+
+    @pytest.mark.parametrize("how", ["revoked", "expired", "suspended"])
+    async def test_a_key_that_stopped_is_401_at_once_or_within_the_recheck(
+        self, client: AsyncClient, north: Tenant, clock: FakeClock, how: str
+    ) -> None:
+        def stop() -> None:
+            with guard.unguarded(), begin() as conn:
+                if how == "revoked":
+                    key_repo.revoke_by_prefix(conn, keys.key_prefix(TEST_API_KEY))
+                elif how == "expired":
+                    past = datetime.now(UTC) - timedelta(seconds=1)
+                    conn.execute(update(api_keys).where(api_keys.c.tenant_id == north.id).values(expires_at=past))
+                else:
+                    tenants.set_status(conn, north.id, "suspended")
+
+        await _refused(client, north)
+        stop()
+        assert (await _get(client)).status_code == 429  # its bucket is empty, no lookup
+        clock.now += rate_limit.RECHECK_SECS
+        assert (await _get(client)).status_code == 401  # long before the bucket refills
+        assert len(rate_limit.REFUSED_KEYS) == 0
+
+    async def test_a_key_not_refused_stops_on_the_next_request(
+        self, client: AsyncClient, north: Tenant, clock: FakeClock
+    ) -> None:
+        _limit_key(north, 1)
+        assert (await _get(client)).status_code == 200  # the bucket is empty now, but nothing was refused
+        with guard.unguarded(), begin() as conn:
+            key_repo.revoke_by_prefix(conn, keys.key_prefix(TEST_API_KEY))
+        assert (await _get(client)).status_code == 401
+
+    async def test_refusals_do_not_put_off_the_next_lookup(
+        self, client: AsyncClient, north: Tenant, clock: FakeClock, statements: list[str]
+    ) -> None:
+        await _refused(client, north)
+        statements.clear()
+        for _ in range(10):
+            clock.now += rate_limit.RECHECK_SECS / 4
+            assert (await _get(client)).status_code == 429
+        assert len([s for s in statements if "key_hash" in s]) == 2  # in two and a half rechecks
+
+    async def test_a_changed_limit_counts_within_the_recheck(
+        self, client: AsyncClient, north: Tenant, clock: FakeClock
+    ) -> None:
+        await _refused(client, north)
+        _limit_key(north, 30)
+        clock.now += rate_limit.RECHECK_SECS
+        resp = await _get(client)
+        assert (resp.status_code, resp.headers["RateLimit-Policy"]) == (200, '"key";q=30;w=60')
+
+    async def test_another_address_learns_nothing_new(
+        self, client: AsyncClient, north: Tenant, clock: FakeClock
+    ) -> None:
+        """Outside the key's networks the answer stays 403, also while the key is refused."""
+        from specivo_speech.api.main import app
+
+        with guard.unguarded(), begin() as conn:
+            conn.execute(update(api_keys).where(api_keys.c.tenant_id == north.id).values(allowed_cidrs=["127.0.0.0/8"]))
+        await _refused(client, north)
+        transport = ASGITransport(app=app, client=("192.0.2.10", 40000))
+        async with AsyncClient(transport=transport, base_url="http://test") as other:
+            resp = await _get(other)
+        assert error(resp, 403)["code"] == "address_not_allowed"
+        assert "RateLimit" not in resp.headers
+
+    async def test_the_tenants_bucket_counts_after_the_lookup(
+        self, client: AsyncClient, north: Tenant, clock: FakeClock, statements: list[str]
+    ) -> None:
+        with begin() as conn:
+            tenants.set_quota(conn, north.id, "requests_per_minute", 1)
+        assert (await _get(client)).status_code == 200
+        for _ in range(2):
+            statements.clear()
+            resp = await _get(client)
+            assert (resp.status_code, resp.headers["RateLimit-Policy"]) == (429, '"tenant";q=1;w=60')
+            assert len(statements) == 1
+
+    async def test_the_key_itself_is_not_kept(self, client: AsyncClient, north: Tenant, clock: FakeClock) -> None:
+        await _refused(client, north)
+        assert list(rate_limit.REFUSED_KEYS._table._items) == [keys.hash_key(TEST_API_KEY)]
+        assert TEST_API_KEY not in repr(rate_limit.REFUSED_KEYS._table._items)
 
 
 class TestFailedLookups:

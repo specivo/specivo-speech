@@ -49,8 +49,12 @@ together. Each is a token bucket: up to N requests at once, refilled at N per mi
 takes a token from every bucket that applies; when one is empty the answer is `429 rate_limited`
 with `Retry-After`, the seconds until a token is back.
 
-The buckets are kept in each API process (and in the realtime worker). Behind several API
-replicas a client may get up to that many times the limit.
+The buckets are kept in each API process (and in each realtime worker) and are not shared. Behind
+several API replicas a client may get up to that many times the limit, and the headers of two
+answers may come from different replicas: follow `Retry-After`, and do not count on the extra.
+
+A key refused by its own limit may wait up to 5 seconds for a change of its limit to count, and
+may get this `429` instead of `401` for that long after it was revoked or has expired.
 
 ### The RateLimit headers
 
