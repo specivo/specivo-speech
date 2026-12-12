@@ -59,16 +59,18 @@ The connection checks are explained on [The database](database.md#what-doctor-ch
 Added in 0.4.0. `specivo-speech doctor --process local [--data-dir DIR]` checks
 [the local profile](local-profile.md) with checks of its own, besides `user`, `sandbox_mode`,
 `landlock`, `seccomp_filter`, `ffmpeg_version` and `schema` from the table. It changes nothing and
-can run while the service does.
+can run while the service does. On macOS, which has no sandbox for the media tools,
+`sandbox_mode` is a warning here and not a failure
+([what that means](local-profile.md#transcribe-only-files-you-trust)).
 
 | Check | Fails when |
 |---|---|
 | `data_dir`, `api_key_file`, `secret_key_file`, `database_file` | missing, owned by another user, open to others, or a symbolic link |
+| `data_files` (`blobs`, `scratch`, `.env`, the database's own files) | one that exists is owned by another user, open to others, or a symbolic link |
 | `sqlite_version` | (shows the version of the SQLite library) |
 | `sqlite_journal` | the database does not use the write-ahead log (the directory is on a network file system) |
 | `sqlite_foreign_keys` | foreign keys are not enforced, or a reference is broken |
 | `sqlite_integrity` | `PRAGMA quick_check` finds damage |
-
 
 ## Exit codes
 

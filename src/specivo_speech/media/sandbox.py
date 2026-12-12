@@ -33,6 +33,11 @@ from specivo_speech.media import launcher, runner
 log = logging.getLogger("media.sandbox")
 
 MODES = ("required", "best_effort", "off")
+# What ``off`` means to somebody who runs the service on a computer of their own.
+OFF_WARNING = (
+    "Media tools run without a sandbox (MEDIA_SANDBOX=off; only Linux has one): ffmpeg reads every file with "
+    "the rights of your account. Transcribe only files you trust, and keep ffmpeg up to date"
+)
 _PR_SET_DUMPABLE = 4
 _PR_SET_CHILD_SUBREAPER = 36
 

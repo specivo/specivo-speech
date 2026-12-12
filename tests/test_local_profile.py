@@ -28,8 +28,10 @@ import pytest
 
 from specivo_speech.cli import local as command
 from specivo_speech.core import keys as keygen
+from specivo_speech.core.settings import RealtimeSettings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.local import credentials
+from specivo_speech.local.app import build_app
 from specivo_speech.local.datadir import DataDir, DataDirError
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import keys, tenants
@@ -78,12 +80,47 @@ def test_a_directory_that_holds_only_models_is_closed(tmp_path: Path) -> None:
     assert _mode(tmp_path / "data") == 0o700
 
 
-def test_a_directory_with_data_open_to_others_is_refused(data: DataDir) -> None:
-    data.database.touch()
-    data.path.chmod(0o750)
+@pytest.mark.parametrize("holds", ["speech.db", "notes.txt"])
+def test_a_directory_in_use_and_open_to_others_is_refused(tmp_path: Path, holds: str) -> None:
+    """Also one that holds something else: it is not ours to close."""
+    found = DataDir.at(tmp_path / "data")
+    (found.path / "models").mkdir(parents=True)
+    (found.path / holds).touch()
+    found.path.chmod(0o750)
     with pytest.raises(DataDirError, match=r"mode 0750.*chmod 700"):
+        found.create()
+    assert _mode(found.path) == 0o750
+
+
+@pytest.mark.parametrize("name", ["speech.db", "speech.db-wal", "speech.db-shm", ".env", "blobs", "scratch"])
+def test_what_is_in_the_directory_is_its_owners_alone(data: DataDir, tmp_path: Path, name: str) -> None:
+    file = data.path / name
+    if file.is_dir():
+        file.chmod(0o755)
+    else:
+        file.touch(mode=0o644)
+        file.chmod(0o644)
+    with pytest.raises(DataDirError, match=r"chmod (600|700)"):
         data.create()
-    assert _mode(data.path) == 0o750
+    if file.is_dir():
+        file.rmdir()
+    else:
+        file.unlink()
+    file.symlink_to(tmp_path / "elsewhere")  # also one that leads nowhere
+    with pytest.raises(DataDirError, match="symbolic link"):
+        data.create()
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_a_directory_that_cannot_be_written_is_refused(data: DataDir) -> None:
+    data.path.chmod(0o500)
+    try:
+        with pytest.raises(DataDirError, match=r"Permission denied"), data.locked():
+            pass
+        with pytest.raises(DataDirError, match=r"cannot write .*secret-key: Permission denied"):
+            credentials.secret_key(data)
+    finally:
+        data.path.chmod(0o700)
 
 
 def test_a_second_process_is_refused(data: DataDir) -> None:
@@ -214,12 +251,15 @@ def _doctor(data: Path, *args: str) -> tuple[int, dict[str, str]]:
 def test_doctor_checks_the_directory(stored: DataDir) -> None:
     credentials.ensure_api_key(stored)
     credentials.secret_key(stored)
-    stored.database.chmod(0o600)
+    for file in stored.files:
+        if file.is_file():
+            file.chmod(0o600)  # the profile's umask
     _, found = _doctor(stored.path)
-    files = ("data_dir", "api_key_file", "secret_key_file", "database_file")
+    files = ("data_dir", "api_key_file", "secret_key_file", "database_file", "data_files")
     sqlite = ("schema", "sqlite_version", "sqlite_journal", "sqlite_foreign_keys", "sqlite_integrity")
     assert {name: found.get(name) for name in (*files, *sqlite)} == dict.fromkeys((*files, *sqlite), "pass")
     assert not {"db_url", "environment", "network_reach"} & set(found)  # a server's
+    assert found["sandbox_mode"] == ("pass" if sys.platform.startswith("linux") else "warn")
 
     stored.api_key.chmod(0o644)
     code, found = _doctor(stored.path, "--no-database")
@@ -389,6 +429,74 @@ def test_the_key_is_rotated_by_a_command(local: Local) -> None:
     assert local.call("GET", "/v1/models", headers={"Authorization": f"Bearer {old}"}).status_code == 401
     with sqlite3.connect(local.data / "speech.db") as db:  # the new key may do what the old one could
         assert db.execute("SELECT remote_allowed FROM api_keys WHERE revoked_at IS NULL").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("step", ["schema", "workers"])
+def test_a_signal_during_the_start_ends_the_process(local: Local, step: str) -> None:
+    proc = local.popen("--port", "0", FAKE_SIGTERM_IN=step)
+    assert proc.wait(20) == 0, local.output()
+    assert "Traceback" not in local.output()
+    assert "API key: in" not in local.output()  # nothing answers there
+
+
+def _refused(local: Local, **env: str) -> str:
+    """What a start that exits with 2 says: one line, after the log."""
+    before = len(local.output())
+    assert local.popen("--port", "0", **env).wait(20) == 2, local.output()
+    said = local.output()[before:]
+    assert "Traceback" not in said and said.count("specivo-speech: ") == 1
+    return said[said.index("specivo-speech: ") :].strip()
+
+
+def test_a_database_that_cannot_be_used_ends_the_start_with_one_line(local: Local) -> None:
+    local.stop(local.start())
+    assert "is too old: the local profile needs" in _refused(local, FAKE_OLD_SQLITE="1")
+    with sqlite3.connect(local.data / "speech.db") as db:
+        db.execute("UPDATE alembic_version SET version_num = '9999_from_the_future'")
+    said = _refused(local)
+    assert "9999_from_the_future" in said and "a newer version made it" in said and "\n" not in said
+    for name in ("speech.db", "speech.db-wal", "speech.db-shm"):
+        (local.data / name).unlink(missing_ok=True)
+    (local.data / "speech.db").touch(mode=0o600)
+    (local.data / "speech.db").write_bytes(b"not a database " * 100)
+    said = _refused(local)
+    assert "file is not a database" in said and "\n" not in said
+
+
+@pytest.mark.parametrize(
+    ("host", "status"),
+    [
+        ("127.0.0.1:8000", 200),
+        ("localhost", 200),
+        ("LOCALHOST:9", 200),
+        ("rebound.example.com", 400),
+        ("127.0.0.1.example.com:8000", 400),
+        ("localhost:x", 400),
+        ("", 400),
+    ],
+)
+async def test_only_this_computers_own_name_is_answered(host: str, status: int) -> None:
+    app = build_app(None, RealtimeSettings())
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        answer = await client.get("/healthz", headers={"Host": host})
+    assert answer.status_code == status, answer.text
+    if status == 400:
+        assert answer.json()["error"]["code"] == "bad_request" and answer.headers["X-Request-Id"]
+
+
+def test_the_env_file_is_the_data_directorys(local: Local) -> None:
+    """One in the directory the service is started in belongs to something else."""
+    (local.cwd / ".env").write_text("REALTIME_MODELS=no-such-model\nWORKER_DB_POOL_SIZE=many\n")
+    local.stop(local.start())
+    (local.data / ".env").touch(mode=0o600)
+    (local.data / ".env").write_text("REALTIME_MODELS=no-such-model\n")
+    assert "no-such-model" in _refused(local)
+
+
+def test_running_without_a_sandbox_is_said(local: Local) -> None:
+    local.start(MEDIA_SANDBOX="off")
+    assert "Media tools run without a sandbox" in local.output()
 
 
 def test_a_port_in_use_ends_the_start(local: Local) -> None:

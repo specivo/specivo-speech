@@ -3,10 +3,12 @@
     speech.db (and -wal, -shm)   the database
     blobs/  scratch/  models/    stored files, temporary audio, models
     api-key  secret-key          see ``local.credentials``
+    .env                         settings, if you need any
     lock                         held by the running process
 
 Only its owner may read it (mode 0700): it holds the API key, the recordings and the
-transcripts. A directory or a key file that others can read or change stops the start. The lock
+transcripts. The directory, or anything of the above in it, that others can read or change, that
+belongs to somebody else or is a symbolic link stops the start. The lock
 (``flock``: the system drops it with the process, however that ends) keeps a second process
 off the directory, so the running one knows it is the only writer of the database and the only
 worker.
@@ -53,14 +55,31 @@ class DataDir:
         """``path`` as given on the command line (None: the default), not checked."""
         return cls((path or settings_local.default_data_dir()).expanduser().resolve())
 
+    @property
+    def files(self) -> list[Path]:
+        """What is in the directory and must be its owner's alone, besides the key files
+        (``local.credentials`` checks them where it reads them). Not the models: they are no
+        secret, and ``core.models_dir`` checks who may change them."""
+        named = [settings_local.BLOBS, settings_local.SCRATCH, settings_local.ENV_FILE, "lock"]
+        database = [settings_local.DATABASE + suffix for suffix in ("", "-wal", "-shm", "-journal")]
+        return [found for name in (*named, *database) if os.path.lexists(found := self.path / name)]
+
+    def check(self) -> None:
+        """Refuse the directory when it, or something in it, is not its owner's alone."""
+        for path in (self.path, *self.files):
+            require_private(path)
+
     def create(self) -> None:
-        """The directory and those in it, made when missing. One that holds no data yet (for
-        example only models: ``models install`` made it) is closed to others first."""
+        """The directory and those in it, made when missing. One that is empty or holds only
+        models (``models install`` made it) is closed to others; any other that is open is
+        refused: it may be a directory of something else."""
         try:
             self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if not (self.database.exists() or self.api_key.exists()) and self.path.stat().st_uid == os.getuid():
+            found = self.path.stat()
+            unused = {entry.name for entry in self.path.iterdir()} <= {settings_local.MODELS}
+            if unused and found.st_uid == os.getuid() and found.st_mode & _OTHERS:
                 self.path.chmod(0o700)
-            require_private(self.path)
+            self.check()
             for name in (settings_local.BLOBS, settings_local.SCRATCH, settings_local.MODELS):
                 (self.path / name).mkdir(mode=0o700, exist_ok=True)
         except OSError as exc:
@@ -69,7 +88,10 @@ class DataDir:
     @contextmanager
     def locked(self) -> Generator[None]:
         """Hold the directory for this process alone; ``DataDirError`` when another has it."""
-        fd = os.open(self.path / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fd = os.open(self.path / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise DataDirError(f"cannot use the data directory {self.path}: {exc.strerror}") from None
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

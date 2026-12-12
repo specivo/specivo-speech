@@ -1,7 +1,7 @@
 # Settings
 
 Every setting is an environment variable. Each process also reads a `.env` file in its working
-directory when one is there. An empty variable counts as unset, so the default applies. A value
+directory when one is there ([the local profile](local-profile.md#settings): in its data directory). An empty variable counts as unset, so the default applies. A value
 the process cannot accept (a bad pool name, a heartbeat longer than half the lease, a grace period
 below its minimum, a number that is not a number) stops the process or command at start with
 `specivo-speech: invalid settings` and one line per variable, and exit code 2. The message names

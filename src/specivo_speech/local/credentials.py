@@ -95,7 +95,10 @@ def _audit(conn: Connection, action: audit.Action, row: KeyRow, **details: objec
 
 def _write_new(path: Path, value: str) -> None:
     """``value`` and a newline in a file that must not exist, never readable by others."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise DataDirError(f"cannot write {path}: {exc.strerror}") from None
     with os.fdopen(fd, "w") as file:
         file.write(value + "\n")
         file.flush()

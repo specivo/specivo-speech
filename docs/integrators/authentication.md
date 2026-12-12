@@ -11,6 +11,14 @@ Keys are made by the operator with `specivo-speech keys create` (see
 [Tenants and keys](../operators/tenants-and-keys.md)) and printed once. The service stores only
 a hash, so a lost key cannot be shown again: ask for a new one and have the old one revoked.
 
+The examples of this guide put the key in curl's arguments (`-H "Authorization: Bearer
+$SPEECH_KEY"`). On a computer that other people use too, do not: every user can see the arguments
+of a running command. Hand curl the header on its standard input instead:
+
+```sh
+printf 'Authorization: Bearer %s\n' "$SPEECH_KEY" | curl -s -H @- "$SPEECH_URL/v1/capabilities"
+```
+
 ## A key is a tenant
 
 A key belongs to one tenant, and it sees only that tenant's files, jobs and transcripts. There

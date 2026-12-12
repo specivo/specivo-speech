@@ -15,7 +15,7 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-from specivo_speech.core import settings_database, settings_local
+from specivo_speech.core import settings_base, settings_database, settings_local
 from specivo_speech.core.settings import (
     DaemonSettings,
     HousekeeperSettings,
@@ -224,33 +224,41 @@ def test_no_room_beside_the_job_is_busy() -> None:
 
 @pytest.fixture
 def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
-    """An environment of the test's own, and a directory whose ``.env`` is read (the suite
+    """An environment of the test's own, whose working directory has a ``.env`` (the suite
     turns that off)."""
     for settings in (DaemonSettings, Settings, HousekeeperSettings, RealtimeSettings):
         monkeypatch.setitem(cast(Any, settings.model_config), "env_file", ".env")
     made = {name: os.environ[name] for name in ("PATH", "HOME") if name in os.environ}
     monkeypatch.setattr(os, "environ", made)
     monkeypatch.setattr(settings_database, "_sqlite_accepted", False)
+    monkeypatch.setattr(settings_base, "_env_file", None)
     monkeypatch.chdir(tmp_path)
     return made
 
 
 def test_the_profile_decides_what_it_is(environment: dict[str, str], tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text("BLOB_STORE=s3\nS3_BUCKET=speech\nDATABASE_URL=postgresql://db/speech\n")
+    (tmp_path / "a dir").mkdir()
+    (tmp_path / "a dir" / ".env").write_text("BLOB_STORE=s3\nS3_BUCKET=speech\nDATABASE_URL=postgresql://db/s\n")
+    (tmp_path / ".env").write_text("DEVICE=cuda\nWORKER_MEMORY_BUDGET_MB=1\n")  # of something else
     environment.update(WEBHOOK_DELIVERY_ENABLED="true", URL_FETCH_ENABLED="true", METRICS_PORT="9400")
     settings_local.apply(tmp_path / "a dir", "k" * 40)
     daemon, api, housekeeper = load_daemon_settings(), Settings(), HousekeeperSettings()
     assert daemon.database_url.database == str(tmp_path / "a dir" / "speech.db")
     assert (daemon.blob_store, daemon.blob_local_dir) == ("local", str(tmp_path / "a dir" / "blobs"))
     assert (daemon.device, daemon.compute_type, daemon.models_dir) == ("cpu", "int8", tmp_path / "a dir" / "models")
+    assert daemon.worker_memory_budget_mb != 1 and daemon.whisper_batch_size == 1
     assert not (api.webhooks_enabled or api.url_fetch_enabled or housekeeper.webhook_delivery_enabled)
     assert (api.metrics_port, api.secret_keys()[0]) == (0, "k" * 40)
 
 
 def test_the_environment_and_the_env_file_change_the_rest(environment: dict[str, str], tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text(f"DEVICE=cuda\nMODELS_DIR={tmp_path / 'elsewhere'}\nWARM_MODELS=whisper-base\n")
-    environment.update(COMPUTE_TYPE="float16", REALTIME_MODELS="whisper-small,whisper-base")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / ".env").write_text(
+        f"DEVICE=cuda\nMODELS_DIR={tmp_path / 'elsewhere'}\nWARM_MODELS=whisper-base\n"
+    )
+    environment.update(COMPUTE_TYPE="float16", WHISPER_BATCH_SIZE="4", REALTIME_MODELS="whisper-small,whisper-base")
     settings_local.apply(tmp_path / "data", "k" * 40)
     daemon = load_daemon_settings()
     assert (daemon.device, daemon.compute_type, daemon.models_dir) == ("cuda", "float16", tmp_path / "elsewhere")
+    assert daemon.whisper_batch_size == 4
     assert daemon.warm_model_ids() == ("whisper-base", "whisper-small")

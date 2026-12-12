@@ -26,7 +26,7 @@ Checks (each ``pass``, ``warn``, ``fail`` or ``skip``):
   ``service_leases`` (housekeeper: who holds each run lease), ``db_role_timeouts``
   (``idle_in_transaction_session_timeout`` set for the role);
 - the local profile (``--process local [--data-dir DIR]``): ``data_dir``, ``api_key_file``,
-  ``secret_key_file`` and ``database_file`` (open to their owner only), besides ``user`` and
+  ``secret_key_file``, ``database_file`` and ``data_files`` (open to their owner only), besides ``user`` and
   the media tools;
 - on SQLite (the local profile) instead of the database and connection checks: ``schema``,
   ``sqlite_version``, ``sqlite_journal`` (write-ahead log), ``sqlite_foreign_keys``
@@ -120,7 +120,12 @@ def media_checks(process: str, s: Any) -> list[Result]:
     if process not in _MEDIA_PROCESSES:
         return []
     mode = str(s.media_sandbox)
-    return [media.sandbox_mode(mode), media.landlock(mode), media.seccomp_filter(mode), media.ffmpeg_version()]
+    sandbox_mode = media.sandbox_mode(mode)
+    if process == "local" and mode == "off" and not sys.platform.startswith("linux"):
+        from specivo_speech.doctor import local
+
+        sandbox_mode = local.sandbox_off()
+    return [sandbox_mode, media.landlock(mode), media.seccomp_filter(mode), media.ffmpeg_version()]
 
 
 def database_checks(process: str, s: Any) -> list[Result]:
@@ -160,9 +165,10 @@ def _sqlite_checks() -> list[Result]:
     """The local profile's database file: no roles, TLS, pooler or connection budget there."""
     from specivo_speech.doctor import database, sqlite
     from specivo_speech.store import migrate
-    from specivo_speech.store.engine import begin, sync_engine
+    from specivo_speech.store.engine import sync_engine
 
-    with begin() as conn:
+    # no transaction: the checks read the whole file, and the service may be writing
+    with sync_engine().connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
         results = sqlite.checks(conn)
     return [database.schema(migrate.current_revision(sync_engine()), migrate.head_revision()), *results]
 

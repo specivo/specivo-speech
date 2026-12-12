@@ -85,6 +85,9 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" "$SPEECH_URL/v1/jobs/JOB_ID/trans
 curl -s -H "Authorization: Bearer $SPEECH_KEY" "$SPEECH_URL/v1/jobs/JOB_ID/transcript?format=srt"
 ```
 
+On a computer that other people use too, keep the key out of curl's arguments
+([Authentication](docs/integrators/authentication.md)).
+
 The contract is the OpenAPI document [`schemas/openapi-v1.json`](schemas/openapi-v1.json); the
 transcript and time-map formats have JSON Schemas in [`schemas/`](schemas/). Errors are one JSON
 body with a stable `code`; creates take an `Idempotency-Key`.

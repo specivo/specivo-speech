@@ -101,7 +101,12 @@ Rules:
   not share safely. Recognize uses the batch worker's `ModelPool` as a guest (`pool.using`):
   a guest never unloads a model of the running job, and an adapter with an in-memory entry point
   holds its `engines.turns.FairLock` around each single model call. The key files are never
-  printed or logged; the lock on the data directory is what allows `recovery.take_over`.
+  printed or logged; the lock on the data directory is what allows `recovery.take_over`. An old
+  lease does not mean a dead worker there (the computer slept): the sweep spares the jobs in
+  `recovery.IN_HAND`. `.env` is the data directory's, never the working directory's.
+- **Request bodies:** FastAPI reads a JSON body whole before the key check, so
+  `api.upload_limits.JsonBodyLimit` caps every path at `MAX_JSON_BODY`. A route that takes more
+  limits its body itself and is listed in `api.main.OWN_BODY_LIMITS`.
 - **Queue:** jobs are rows of `jobs`, claimed with `FOR UPDATE SKIP LOCKED` by the
   workers of the job's `pool`. Every worker write is conditional on `claimed_by`. Back
   to `queued` only by: a transient failure (`attempts + 1`, `run_after` = backoff with

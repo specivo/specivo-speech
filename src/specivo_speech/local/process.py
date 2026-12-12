@@ -13,7 +13,7 @@ import os
 import signal
 import socket
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -30,7 +30,7 @@ from specivo_speech.core.settings import (
     load_daemon_settings,
 )
 from specivo_speech.local import credentials
-from specivo_speech.local.datadir import DataDir, DataDirError, require_private
+from specivo_speech.local.datadir import DataDir, DataDirError
 
 if TYPE_CHECKING:
     from specivo_speech.local.workers import Workers
@@ -44,10 +44,14 @@ _DRAIN_SECS = 5
 
 
 class Stop:
-    """The process's signal handler, and what it sets: ``requested``, then ``hurry``."""
+    """The process's signal handler, and what it sets: ``requested``, then ``hurry``. A worker
+    that failed and the end of the server set ``requested`` too; ``signalled`` is a signal's."""
 
     def __init__(self) -> None:
         self.requested, self.hurry = threading.Event(), threading.Event()
+        self.signalled = False
+        # Ends the server, also one that is still starting (its own handler comes later).
+        self.end_server: Callable[[], None] = lambda: None
 
     def handle(self, signum: int, _frame: Any = None) -> None:
         name = signal.Signals(signum).name
@@ -56,7 +60,9 @@ class Stop:
             self.hurry.set()
             return
         log.info("Received %s; stopping", name)
+        self.signalled = True
         self.requested.set()
+        self.end_server()
 
     @contextmanager
     def on_signals(self) -> Generator[None]:
@@ -70,15 +76,27 @@ class Stop:
 
 class _Server(uvicorn.Server):
     """uvicorn under the process's handler: it takes the signals while it serves, and would
-    raise them again when it is done."""
+    raise them again when it is done. ``greeting`` is printed once it answers."""
 
-    def __init__(self, config: uvicorn.Config, stop: Stop) -> None:
+    def __init__(self, config: uvicorn.Config, stop: Stop, greeting: str) -> None:
         super().__init__(config)
-        self._stop = stop
+        self._stop, self._greeting = stop, greeting
+        stop.end_server = self.end
+
+    def end(self) -> None:
+        self.should_exit = True
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets)
+        if not self.started:
+            return
+        if self.should_exit:  # a signal during the start: uvicorn leaves now, without the app's shutdown
+            await self.shutdown(sockets)
+        else:
+            print(self._greeting, flush=True)
 
     def handle_exit(self, sig: int, frame: Any) -> None:
         self._stop.handle(sig, frame)
-        self.should_exit = True
         self.force_exit = self._stop.hurry.is_set()
 
 
@@ -91,11 +109,13 @@ def run(data_dir: Path | None, port: int) -> int:
 
 
 def _bound(port: int) -> socket.socket:
-    """The server's socket, not listening yet: a port in use ends the start before any work."""
+    """The server's socket, listening: a port in use ends the start before any work, and no
+    other program can take the port while the models load. Who connects meanwhile waits."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         listener.bind((HOST, port))
+        listener.listen()
     except (OSError, OverflowError) as exc:
         listener.close()
         reason = exc.strerror if isinstance(exc, OSError) else "no such port"
@@ -115,14 +135,14 @@ def attach(data_dir: Path | None) -> None:
     data = DataDir.at(data_dir)
     if not data.database.exists():
         raise DataDirError(f"no data in {data.path}: start `specivo-speech local` once first")
-    require_private(data.path)
+    data.check()
     settings_local.apply(data.path, credentials.secret_key(data))
 
 
 @contextmanager
 def _opened(data_dir: Path | None) -> Generator[DataDir]:
     """The data directory, locked, with the settings made from it and the schema current."""
-    from specivo_speech.store import engine, migrate
+    from specivo_speech.store import engine
 
     os.umask(0o077)  # every file of this process is its user's alone
     data = DataDir.at(data_dir)
@@ -130,11 +150,25 @@ def _opened(data_dir: Path | None) -> Generator[DataDir]:
     with data.locked():
         settings_local.apply(data.path, credentials.secret_key(data))
         logs.configure("local", load_daemon_settings())
-        migrate.prepare_schema(True)
+        _prepare_database(data)
         try:
             yield data
         finally:
             engine.dispose_sync()
+
+
+def _prepare_database(data: DataDir) -> None:
+    """The schema, current; a database that cannot be used ends the start with one line."""
+    from sqlalchemy.exc import DatabaseError
+
+    from specivo_speech.store import migrate, sqlite
+
+    try:
+        migrate.prepare_schema(True)
+    except (migrate.MigrationError, sqlite.SQLiteError) as exc:
+        raise DataDirError(f"cannot use {data.database}: {exc}") from None
+    except DatabaseError as exc:
+        raise DataDirError(f"cannot use {data.database}: {exc.orig}") from None
 
 
 def _serve(data: DataDir, listener: socket.socket, stop: Stop) -> int:
@@ -143,17 +177,16 @@ def _serve(data: DataDir, listener: socket.socket, stop: Stop) -> int:
 
     settings = load_daemon_settings()
     workers = _workers(settings, stop)
-    server = _Server(_server_config(workers.manager), stop)
-    workers.on_failure = lambda: setattr(server, "should_exit", True)
+    address = f"http://{HOST}:{listener.getsockname()[1]}"
+    server = _Server(_server_config(workers.manager), stop, f"Specivo Speech: {address}\nAPI key: in {data.api_key}")
+    workers.on_failure = server.end
     observability.HEARTBEATS.max_age_secs = workers.config.lease_secs
     observed = observability.start("local", settings)
     metrics.track_memory("local")
     daemon_main.prime_metrics(workers.config.pools, workers.manager)
     try:
-        if not stop.requested.is_set():  # no signal during the start
+        if not stop.requested.is_set():  # no signal yet; a later one ends the server's start too
             workers.start()
-            port = listener.getsockname()[1]
-            print(f"Specivo Speech: http://{HOST}:{port}\nAPI key: in {data.api_key}", flush=True)
             server.run(sockets=[listener])
     finally:
         stop.requested.set()  # also when the server ended by itself
@@ -162,7 +195,7 @@ def _serve(data: DataDir, listener: socket.socket, stop: Stop) -> int:
             log.warning("Killed media tools still running at shutdown")
         observed.stop()
     log.info("Stopped")
-    code = 0 if server.started and not workers.failed else 1
+    code = 0 if (server.started or stop.signalled) and not workers.failed else 1
     if workers.abandoned:
         logging.shutdown()
         os._exit(code)
@@ -173,11 +206,14 @@ def _workers(settings: DaemonSettings, stop: Stop) -> Workers:
     """The workers, not started: the jobs of an earlier process taken over, the models loaded."""
     from specivo_speech.core import pools
     from specivo_speech.local.workers import Workers
+    from specivo_speech.media import sandbox
     from specivo_speech.queue import recovery
     from specivo_speech.queue.config import QueueConfig
     from specivo_speech.workers import daemon_main
 
-    config = replace(QueueConfig.from_settings(settings), pools=(pools.INFERENCE, pools.MEDIA))
+    if settings.media_sandbox == "off":
+        log.warning(sandbox.OFF_WARNING)
+    config = replace(QueueConfig.from_settings(settings), pools=(pools.INFERENCE, pools.MEDIA), only_process=True)
     if recovered := recovery.take_over(config.max_lease_losses):
         log.info("Queued %d jobs again that the last process left running", recovered)
     manager, encoders = daemon_main.prepare(settings, config)
