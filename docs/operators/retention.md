@@ -75,7 +75,8 @@ rest of the run, and the others go on.
    older than the longest job retention (`RETENTION_JOB_MAX_DAYS`, at least 7 days). With no
    cap on job records, file tombstones are kept.
 6. **Receipts** older than `RETENTION_RECEIPT_DAYS` are deleted.
-7. Expired **`Idempotency-Key` records** are deleted.
+7. Expired **`Idempotency-Key` records** are deleted, and the rows a killed realtime process left of its
+   [calls in flight](quotas.md#recognize-calls-in-flight).
 8. **Webhook deliveries** and outbox events older than `WEBHOOK_DELIVERIES_KEEP_DAYS` are
    deleted.
 

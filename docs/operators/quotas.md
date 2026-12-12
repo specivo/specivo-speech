@@ -84,15 +84,17 @@ replay is answered before admission and never refused.
   recognition copies do not. Queued and running conversions and edits count with the
   [expected size of their outputs](#storage-reserved-for-outputs). An upload is checked before its
   body is read and again with its real size; a conversion or an edit is refused when its expected
-  outputs do not fit.
+  outputs do not fit. The refusal is retryable when they would fit without the reservations of
+  other open jobs, and says so; when stored files are in the way, only deleting some helps.
 - **A tenant suspended meanwhile** gets `401`, as its keys do.
 
 Before the media worker has probed a file, its audio counts as its size at
 `ADMISSION_AUDIO_KBPS` (128 kbit/s), capped at `MEDIA_MAX_DURATION_SECS`. When the media
 worker prepares a transcription's input, its probe gives the real length, which replaces the
 estimate, and the day and month quotas are checked again; a transcription that no longer fits
-fails with the job error `quota_exceeded`, and can be retried later. Conversions and edits are
-not checked again after submit.
+fails with the job error `quota_exceeded`, and can be retried later. For a conversion or an edit
+it checks the [storage](#storage-reserved-for-outputs) again the same way, not the audio quotas.
+A conversion or an edit of a WAV, AIFF or FLAC file counts with the length its header tells.
 
 ### Storage reserved for outputs
 
@@ -112,19 +114,26 @@ not subtracted) times what its format takes per second:
 | `recognition` (FLAC, 16 kHz, mono) | 115 MB: the uncompressed samples |
 | `archive` (FLAC at the source's rate) | 346 MB at 48 kHz from a 16-bit source, 518 MB from any other: the uncompressed samples |
 
-Real FLAC of speech is about half of that. Length, channels, sample rate and codec come from the
-file's probe. A file that was never probed counts as 48 kHz stereo of 16 bits, as long as its size
-says at `ADMISSION_AUDIO_KBPS`; an edit that keeps the format of such a file counts as large as the
-file.
+Real FLAC of speech is about half of that. An archive of a lossless source (PCM, FLAC, ALAC) is never
+counted much larger than the source: the uncompressed samples or the source's size plus 15 percent,
+whichever is less (with `split` of a FLAC or ALAC source, that much per channel).
 
-When the estimate is wrong:
+Length, channels, sample rate and codec come from the file's probe. Before the first job probed the
+file, the API reads them from its first 64 KB when it is WAV, AIFF or FLAC, recognised by content,
+whatever the client called it. What such a header declares about the length is not trusted beyond what
+the file's size allows. Any other file nobody probed counts as 48 kHz stereo of 16 bits, as long as
+its size says at `ADMISSION_AUDIO_KBPS`; an edit that keeps the format of such a file counts as large
+as the file. That is only a guess, so it refuses nothing while the tenant has room left: the job
+reserves what there is, at most.
 
-- **Too high** (a large uncompressed upload that was never probed is the usual case): a tenant close
-  to its quota may be refused a job that would have fitted. The difference is free again when the
-  job ends. Raise `ADMISSION_AUDIO_KBPS` when clients mostly send WAV.
-- **Too low** (a long, never probed recording of a very low bit rate): the outputs are kept, the
-  job succeeds, and they count with their real size from then on, so the tenant can end above its
-  quota by the difference. `MEDIA_MAX_OUTPUT_BYTES` bounds one job.
+The media worker then replaces the reservation with the estimate of its own probe, before it writes
+anything. When the outputs need more than was reserved and no longer fit, the job fails with the job
+error `quota_exceeded`. The file keeps its probe, so the next request for it is refused at once. A job
+that needs no more than it reserved is never refused here, also when the quota was lowered meanwhile.
+
+The estimate is on the high side: a tenant close to its quota may be refused a job that would just have
+fitted, and the difference is free again when the job ends. Outputs that turn out larger all the same
+are kept and count with their real size; `MEDIA_MAX_OUTPUT_BYTES` bounds one job.
 
 ### The pool ceiling and fair shares
 
@@ -138,29 +147,42 @@ nothing queued, whatever its length. So no tenant can keep the others out.
 With a ceiling of 100 hours: tenant A alone queues 100 hours. B comes and may queue 50; A gets
 `queue_full` until its own queue is below 50 hours or the pool has room again.
 
-What waits can therefore pass the ceiling: with two tenants by up to half of it, with ten that each
-came when the pool was full by up to about twice it, plus one long job per tenant. Set
-`TENANT_MAX_QUEUED_AUDIO_HOURS` as well for a hard limit per tenant. The jobs of suspended tenants
-do not count.
+What waits can therefore pass the ceiling. With `n` tenants that fill their share one after the
+other it is at most the ceiling × (1 + 1/2 + ... + 1/n), plus one job each: 1.5 times the ceiling
+for two tenants, 2.9 times for ten. Set `TENANT_MAX_QUEUED_AUDIO_HOURS` as well for a hard limit per
+tenant. The jobs of suspended tenants do not count.
+
+The point at which a tenant is refused tells it roughly how many tenants have jobs waiting in the
+pool (never which, nor how much). Leave the ceiling off where that must not be known.
 
 ### Retry-After of queue_full
 
 The time the tenant needs to make room, at its own pace: the batch jobs it finished in the last hour
-(their number for `max_queued_jobs`, their audio for the audio limits) over the time since the first
-of them. It is at least 5 seconds and at most an hour. With fewer than two jobs finished in the last
-hour the answer carries `QUEUE_FULL_RETRY_AFTER_SECS` (60). Other tenants matter only through
-the size of the fair share.
+(their number for `max_queued_jobs`, the length of their inputs for the audio limits) over the time
+since the first of them. For the pool's ceiling only jobs that ended in that pool count:
+conversions and edits for `media`, transcriptions for `inference`. Room means at most an empty queue
+of its own. The answer is at least 5 seconds and at most 15 minutes. With fewer than two such jobs in
+the last hour it is `QUEUE_FULL_RETRY_AFTER_SECS` (60). Other tenants matter only through the size of
+the fair share.
 
 ### Recognize calls in flight
 
 For a tenant with `recognize_seconds_per_day`, a call counts from the moment its length is known,
-before the model runs, in every realtime process: it writes a row of `recognize_calls`, which its
-usage record replaces. A call is refused when its length no longer fits, so the quota is never
-passed; a call longer than the whole quota gets `413 too_large`. At the very end of the quota two
-calls at the same moment can both be refused where one would have fitted. A call that ends without
-a usage record (`503 busy`, an error) gives its audio back. A killed process leaves its rows behind:
-they stop counting 60 seconds after the call's deadline. Without the quota the call makes no extra
-query.
+before the model runs, in every realtime process: it adds a row of `recognize_calls`, which its
+usage record replaces. The reservations of one tenant run one after the other, so the quota is never
+passed and as many calls get in as fit. What a refused call is told:
+
+- the recorded audio of the day leaves no room for it: `429 quota_exceeded`, `Retry-After` until the
+  next UTC day;
+- only calls in progress are in the way: `429 quota_exceeded`, `Retry-After` of the call's deadline
+  (`RECOGNIZE_DEADLINE_SECONDS`), by when they are recorded or gone;
+- the call is longer than the whole quota: `413 too_large`;
+- the tenant has so many calls at once that the reservation waits more than 2 seconds, or half of the
+  call's time left: `503 busy`.
+
+A call that ends without a usage record (`503 busy`, an error, a client that went away) gives its audio
+back. A killed process leaves its rows behind: they stop counting 60 seconds after the call's
+deadline, and the housekeeper deletes them. Without the quota the call makes no extra query.
 
 ## Sharing the workers
 

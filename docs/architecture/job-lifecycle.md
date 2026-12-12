@@ -111,7 +111,9 @@ flowchart TD
   job.
 - An upload, a conversion and an edit are also checked against the tenant's `storage_gb`. A
   conversion or an edit stores the expected size of its outputs on the job
-  (`jobs.reserved_bytes`), which counts as stored while the job is open. A
+  (`jobs.reserved_bytes`), which counts as stored while the job is open. The media worker puts the
+  estimate of its own probe in its place before it writes anything; a job whose outputs no longer
+  fit fails with `quota_exceeded`. A
   retry (`POST /v1/jobs/{id}/retry`) is admitted again like a new job.
 
 The limits and their settings are on [Quotas and limits](../operators/quotas.md); the answers a

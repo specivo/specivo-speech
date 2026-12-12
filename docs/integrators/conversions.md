@@ -179,7 +179,7 @@ A succeeded job's `result`:
   0.2.0 the map also names `output_file_id` (null when a `split` made several outputs).
 
 The input's own `media` is filled in by the first conversion or transcription that reads it
-(not by a clip of a file whose duration was not exact). Usage records count the audio of every
+(not by a clip of a file whose duration was not exact), or by one that fails with `quota_exceeded`. Usage records count the audio of every
 output, so a `split` of a one-hour stereo recording counts two hours. Since 0.3.0 that is the
 decoded samples of the outputs, so silence filled into a gap is counted, but a gap no longer
 counts beyond what the output holds.
@@ -204,13 +204,14 @@ A failed job's `error.code`:
 | `too_many_channels` | `split` of a stream with more than 8 channels |
 | `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder for the preset |
 | `media_limit_exceeded` | A time, CPU, memory or size limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for all outputs together |
+| `quota_exceeded` | Added in 0.4.0. Once the input was probed, the expected outputs did not fit in the tenant's [storage quota](limits.md#admission-at-submit). Delete files, then retry the job |
 | `media_check_failed` | An output did not pass its checks |
 | `media_failed` | A tool was killed twice, or no attempt was left |
 | `source_missing` | The input was deleted while the job ran |
 | `invalid_request` | The stored request cannot be run by this worker (an older worker during an upgrade) |
 
 None is retried automatically (`retryable: false`). The same request fails the same way again,
-except `media_failed` and `media_limit_exceeded` (on a less busy deployment, or after the
+except `quota_exceeded` (once there is room), `media_failed` and `media_limit_exceeded` (on a less busy deployment, or after the
 operator raised a limit). A deployment whose ffmpeg lacks a preset's encoder shows it in
 `conversion_presets` and refuses the request at submit; before 0.3.0 such a job failed with
 `unsupported_input`.
