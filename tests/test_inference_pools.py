@@ -72,6 +72,12 @@ def _set_audio(job_id: str, audio_ms: int) -> None:
         conn.execute(update(jobs_table).where(jobs_table.c.id == uuid.UUID(job_id)).values(audio_ms=audio_ms))
 
 
+def _backdate_usage() -> None:
+    """The usage records are a minute old: a pace needs time between the first one and now."""
+    with guard.unguarded(), begin() as conn:
+        conn.execute(update(usage_records).values(at=utc_after(-60)))
+
+
 async def _capabilities(client: AsyncClient) -> dict[str, Any]:
     resp = await client.get("/v1/capabilities", headers=auth_headers())
     assert resp.status_code == 200, resp.text
@@ -469,8 +475,7 @@ class TestAdmission:
             helpers.move_to_pool(north.context, job_id, pool)
             with begin() as conn:
                 usage.add(conn, north.context, Usage(kind="transcription", audio_ms=1000, job_id=job_id))
-        with guard.unguarded(), begin() as conn:
-            assert len(conn.execute(select(usage_records.c.job_id)).all()) == 3
+        _backdate_usage()
         with begin() as conn:
             found = {
                 pool: consumption.recent_pace(conn, north.context, pool)
@@ -485,6 +490,7 @@ class TestAdmission:
         for _ in range(3):
             with begin() as conn:
                 usage.add(conn, north.context, Usage(kind="transcription", audio_ms=1000, job_id=new_id()))
+        _backdate_usage()
         with begin() as conn:
             gpu, media = (consumption.recent_pace(conn, north.context, pool) for pool in ("gpu", "media"))
         assert gpu is not None and gpu.jobs == 2
