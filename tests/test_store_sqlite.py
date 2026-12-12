@@ -143,6 +143,8 @@ def test_a_lock_held_too_long_is_told_apart(settings: DatabaseSettings, eng: Eng
         with pytest.raises(OperationalError) as locked:
             conn.execute(text("SELECT 1"))
     assert sqlite.is_locked(locked.value) and store_engine.db_unreachable(locked.value)
+    assert store_engine.unreachable_reason(locked.value) == "Database locked by another transaction for over 10s"
+    assert store_engine.unreachable_reason(OSError("refused")) == "Database unreachable (refused)"
     assert not sqlite.is_locked(ValueError())
 
 

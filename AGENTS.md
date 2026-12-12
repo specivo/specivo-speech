@@ -100,7 +100,8 @@ Rules:
   `cancel_requested` is set ends `cancelled` instead on each of these (a retry clears
   the flag); a running one learns of it from its heartbeat and stops at its next
   `stop.check()`. Whatever makes a job
-  claimable now calls `store.notify.wake()` in the same transaction; a final failure
+  claimable now calls `store.notify.wake()` in the same transaction (NOTIFY on PostgreSQL,
+  a condition inside the process on SQLite; `queue/wakeup.py` picks the waiter); a final failure
   writes the `job.failed` outbox event in its transaction. The job runs in a thread
   watched by `workers/supervisor.py`; it checks `stop.check()` before each slow step.
   Never index lease or heartbeat columns; sweeps find expired leases through

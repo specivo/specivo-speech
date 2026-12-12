@@ -620,6 +620,14 @@ def recover_lease(
 
 
 @cross_tenant
+def end_all_leases(conn: Connection) -> int:
+    """Let the lease of every running job run out now; how many. The sweep then recovers
+    them (``recover_lease``). Only where no worker can be running (``queue.recovery.take_over``)."""
+    stmt = update(jobs).where(jobs.c.status == _RUNNING).values(lease_expires_at=utc_after(-1))
+    return conn.execute(stmt).rowcount
+
+
+@cross_tenant
 def expired_leases(conn: Connection, limit: int = 100) -> list[ExpiredLease]:
     """Running jobs of every tenant whose lease ran out (read through ``ix_jobs_running``).
 

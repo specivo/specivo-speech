@@ -34,6 +34,8 @@ from typing import Any
 
 from sqlalchemy import URL, Connection, Engine, event
 
+from specivo_speech.store import notify
+
 log = logging.getLogger("store.sqlite")
 
 DIALECT = "sqlite"
@@ -87,8 +89,8 @@ def install(engine: Engine) -> None:
     check_version()
     event.listen(engine, "connect", _on_connect)
     event.listen(engine, "begin", _on_begin)
-    event.listen(engine, "commit", _on_end)
-    event.listen(engine, "rollback", _on_end)
+    event.listen(engine, "commit", _on_commit)
+    event.listen(engine, "rollback", _on_rollback)
 
 
 def _on_connect(dbapi_connection: Any, record: Any) -> None:
@@ -108,7 +110,19 @@ def _on_begin(conn: Connection) -> None:
     conn.info[_STARTED] = time.monotonic()
 
 
-def _on_end(conn: Connection) -> None:
+def _on_commit(conn: Connection) -> None:
+    """Just before the commit. A worker woken here sees the job all the same: its claim
+    begins a transaction, which waits for this one's write lock."""
+    notify.WAKEUPS.deliver(conn)
+    _log_if_slow(conn)
+
+
+def _on_rollback(conn: Connection) -> None:
+    notify.WAKEUPS.forget(conn)
+    _log_if_slow(conn)
+
+
+def _log_if_slow(conn: Connection) -> None:
     started = conn.info.pop(_STARTED, None)
     if started is None:
         return

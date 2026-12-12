@@ -222,6 +222,14 @@ def db_unreachable(exc: BaseException) -> bool:
     return isinstance(exc, OperationalError) or commit_outcome_unknown(exc)
 
 
+def unreachable_reason(exc: BaseException) -> str:
+    """What to log about a ``db_unreachable`` error: on SQLite the file is there, but another
+    transaction keeps its write lock."""
+    if sqlite.is_locked(exc):
+        return f"Database locked by another transaction for over {sqlite.BUSY_TIMEOUT_SECS:g}s"
+    return f"Database unreachable ({str(exc).strip()[:200]})"
+
+
 def commit_outcome_unknown(exc: BaseException) -> bool:
     """True when the connection broke, so the transaction may have committed or not.
 

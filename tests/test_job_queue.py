@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from specivo_speech.core.ids import new_id
 from specivo_speech.queue import failures, recovery
 from specivo_speech.queue.config import QueueConfig
-from specivo_speech.queue.wakeup import ListeningWaiter, PollingWaiter, make_waiter
+from specivo_speech.queue.wakeup import ListeningWaiter, LocalWaiter, PollingWaiter, make_waiter
 from specivo_speech.store import engine as store_engine
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
@@ -549,11 +549,11 @@ class TestWakeUps:
         assert waiter.wait(0.5, threading.Event()) is False
         assert time.monotonic() - begun >= 0.45 and Broken.calls == 1  # waited, did not spin
 
-    def test_listen_off_or_another_dialect_polls(self) -> None:
+    def test_the_waiter_fits_the_database(self) -> None:
         from sqlalchemy import create_engine
 
         assert isinstance(make_waiter(QueueConfig(listen=False), store_engine.sync_engine()), PollingWaiter)
-        assert isinstance(make_waiter(QueueConfig(), create_engine("sqlite://")), PollingWaiter)
+        assert isinstance(make_waiter(QueueConfig(), create_engine("sqlite://")), LocalWaiter)
         assert isinstance(make_waiter(QueueConfig(), store_engine.sync_engine()), ListeningWaiter)
 
     def test_a_pool_name_is_a_plain_identifier(self) -> None:

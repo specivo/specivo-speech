@@ -59,6 +59,13 @@ def heartbeat(conn: Connection, worker_id: uuid.UUID) -> bool:
 
 
 @cross_tenant
+def mark_all_stopped(conn: Connection) -> int:
+    """Every row of an earlier process (``queue.recovery.take_over``); how many."""
+    stmt = update(workers).where(workers.c.state != "stopped").values(state="stopped", current_job_id=None, models=[])
+    return conn.execute(stmt).rowcount
+
+
+@cross_tenant
 def list_live(conn: Connection, max_age_secs: float) -> list[WorkerRow]:
     """Workers seen within ``max_age_secs`` that have not stopped, oldest first."""
     stmt = (

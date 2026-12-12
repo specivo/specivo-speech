@@ -10,7 +10,8 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from sqlalchemy import Engine, text
@@ -33,6 +34,29 @@ def use_sqlite() -> None:
     os.environ["DATABASE_URL"] = f"sqlite:///{_dir / 'speech.db'}"
     for name in ("DATABASE_USER", "DATABASE_PASSWORD", "MIGRATION_DATABASE_URL", "SPEECH_TEST_POOLER"):
         os.environ.pop(name, None)
+
+
+@contextmanager
+def sqlite_store(directory: Path) -> Generator[Engine]:
+    """The store on a migrated SQLite file of its own, whatever ``SELECTOR`` is."""
+    from sqlalchemy.pool import NullPool
+
+    from specivo_speech.core import settings_database
+    from specivo_speech.core.settings import DatabaseSettings
+    from specivo_speech.store import engine, migrate
+
+    accepted, engines = settings_database._sqlite_accepted, (engine._sync, engine._async)
+    settings_database.accept_sqlite()
+    settings = DatabaseSettings(DATABASE_URL=f"sqlite:///{directory / 'speech.db'}")
+    sync = engine.make_sync_engine(settings, pool_size=8)
+    try:
+        migrate.run_migrations(sync)
+        engine.configure(sync=sync, async_=engine.make_async_engine(settings, poolclass=NullPool))
+        yield sync
+    finally:
+        sync.dispose()
+        engine._sync, engine._async = engines
+        settings_database.accept_sqlite(accepted)
 
 
 def clean_up() -> None:

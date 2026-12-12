@@ -8,6 +8,8 @@ call, so the worker never spins. ``QueueConfig.listen`` is off (polling only) wi
 ``QUEUE_LISTEN=false``, and by default behind a transaction pooler
 (``DATABASE_POOLER=transaction``), where LISTEN cannot work: it would register on whichever
 server connection ran it, and the notifications would never reach this worker.
+On SQLite (the local profile) the worker is a thread of the process that queues the jobs and
+is woken inside it (``store.notify.InProcessWakeups``).
 """
 
 from __future__ import annotations
@@ -15,12 +17,13 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable, Sequence
 from typing import Protocol
 
 from sqlalchemy import Engine
 
 from specivo_speech.queue.config import QueueConfig
-from specivo_speech.store.notify import PgListener
+from specivo_speech.store.notify import WAKEUPS, InProcessWakeups, PgListener
 
 log = logging.getLogger("daemon.wakeup")
 
@@ -77,9 +80,38 @@ class ListeningWaiter:
         self._listener.close()
 
 
+class LocalWaiter:
+    """Wait for a wake-up of the pools inside this process, at most ``timeout``."""
+
+    def __init__(self, pools: Sequence[str], wakeups: InProcessWakeups = WAKEUPS) -> None:
+        self._wakeups = wakeups
+        self._seen = wakeups.seen(pools)
+
+    def wait(self, timeout: float, shutdown: threading.Event) -> bool:
+        deadline = time.monotonic() + timeout
+        while not shutdown.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            now = self._wakeups.wait(self._seen, min(remaining, _SLICE_SECS))
+            if now is not None:
+                self._seen = now
+                return True
+        return False
+
+    def close(self) -> None:
+        pass
+
+
+# How a worker is woken, per database (``QUEUE_LISTEN=false``: not at all, it polls).
+_WAITERS: dict[str, Callable[[QueueConfig, Engine], Waiter]] = {
+    "postgresql": lambda config, engine: ListeningWaiter(PgListener(engine, config.pools)),
+    "sqlite": lambda config, engine: LocalWaiter(config.pools),
+}
+
+
 def make_waiter(config: QueueConfig, engine: Engine) -> Waiter:
-    """A listening waiter when ``config.listen`` and the database is PostgreSQL, else polling
-    (no listener connection is opened then)."""
-    if config.listen and engine.dialect.name == "postgresql":
-        return ListeningWaiter(PgListener(engine, config.pools))
-    return PollingWaiter()
+    """The waiter of the engine's database when ``config.listen``, else polling (no listener
+    connection is opened then)."""
+    make = _WAITERS.get(engine.dialect.name) if config.listen else None
+    return PollingWaiter() if make is None else make(config, engine)

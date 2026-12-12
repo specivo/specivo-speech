@@ -24,7 +24,10 @@ Checks (each ``pass``, ``warn``, ``fail`` or ``skip``):
   process's pool against the server's free connections and the role's limit),
   ``db_migration_path`` (``MIGRATION_DATABASE_URL`` direct and the owner's),
   ``service_leases`` (housekeeper: who holds each run lease), ``db_role_timeouts``
-  (``idle_in_transaction_session_timeout`` set for the role).
+  (``idle_in_transaction_session_timeout`` set for the role);
+- on SQLite (the local profile) instead of the database and connection checks: ``schema``,
+  ``sqlite_version``, ``sqlite_journal`` (write-ahead log), ``sqlite_foreign_keys``
+  (enforced, none broken) and ``sqlite_integrity`` (``PRAGMA quick_check``).
 
 Exit code 0 when nothing failed, 1 when a check failed (with ``--strict`` also a warning,
 or a skipped sandbox check), 2 for a usage or settings error. Nothing printed holds a
@@ -130,11 +133,11 @@ def _database_checks(process: str, s: Any) -> list[Result]:
     from specivo_speech.core.settings_security import RoleSettings
     from specivo_speech.doctor import config, database
     from specivo_speech.store import migrate
-    from specivo_speech.store.engine import begin
+    from specivo_speech.store.engine import begin, sync_engine
 
+    if sync_engine().dialect.name == "sqlite":
+        return _sqlite_checks()
     with begin() as conn:
-        if conn.dialect.name != "postgresql":
-            return [database.not_postgresql()]
         me = database.who(conn)
         if me is None:  # no alembic_version: never migrated
             return [database.schema(None, migrate.head_revision())]
@@ -144,6 +147,17 @@ def _database_checks(process: str, s: Any) -> list[Result]:
     if hasattr(s, "migrate_on_start"):
         results.append(config.migrate_on_start(s.migrate_on_start, me.owns_schema or me.superuser))
     return results + connection_checks(process, _database_settings(process, s))
+
+
+def _sqlite_checks() -> list[Result]:
+    """The local profile's database file: no roles, TLS, pooler or connection budget there."""
+    from specivo_speech.doctor import database, sqlite
+    from specivo_speech.store import migrate
+    from specivo_speech.store.engine import begin, sync_engine
+
+    with begin() as conn:
+        results = sqlite.checks(conn)
+    return [database.schema(migrate.current_revision(sync_engine()), migrate.head_revision()), *results]
 
 
 def _database_settings(process: str, s: Any) -> Any:

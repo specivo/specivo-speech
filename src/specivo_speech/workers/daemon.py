@@ -58,7 +58,7 @@ from specivo_speech.queue.claims import CANCELLED, LEASE_LOST
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.wakeup import PollingWaiter, Waiter
 from specivo_speech.stages.errors import StageStopped
-from specivo_speech.store.engine import db_unreachable
+from specivo_speech.store.engine import db_unreachable, unreachable_reason
 from specivo_speech.store.rows import JobRow
 from specivo_speech.workers import conversion_job, edit_job, inference, media_job, transcribe_job
 from specivo_speech.workers.steps import HandedOver, LostClaim
@@ -136,7 +136,7 @@ class Worker:
                 delay = self.reconnect_delay
             except Exception as exc:
                 if db_unreachable(exc):
-                    log.warning("Database unreachable (%s); retrying in %.0fs", str(exc).strip()[:200], delay)
+                    log.warning("%s; retrying in %.0fs", unreachable_reason(exc), delay)
                     shutdown.wait(timeout=delay)
                     delay = min(delay * 2, _MAX_RECONNECT_DELAY)
                 else:
@@ -310,7 +310,7 @@ class Worker:
             self.record_failure(job, error)
         except Exception as inner:
             if db_unreachable(inner):
-                log.warning("Database unreachable while recording the failure of job %s; recording it later", job.id)
+                log.warning("%s; recording the failure of job %s later", unreachable_reason(inner), job.id)
                 self.unrecorded = (job, error)
                 return
             log.exception("Could not record the failure of job %s; handing it back", job.id)

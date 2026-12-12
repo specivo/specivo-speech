@@ -129,8 +129,8 @@ jobs:
       - run: uv sync --frozen --extra server --extra local --extra daemon-cpu --extra dev
       - name: Tests on SQLite
         run: uv run --frozen pytest -q -m "both_dialects and not s3 and not pg_only"
-      - name: Tests of the SQLite store
-        run: uv run --frozen pytest -q tests/test_store_sqlite.py
+      - name: Tests of the SQLite store and queue
+        run: uv run --frozen pytest -q tests/test_store_sqlite.py tests/test_queue_sqlite.py
 
   # The tests marked pgbouncer again, through PgBouncer in each pool mode (make
   # test-pgbouncer: the script starts the test database and PgBouncer and stops them).

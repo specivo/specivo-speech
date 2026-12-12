@@ -50,6 +50,22 @@ def recover_expired_leases(
     return recovered
 
 
+def take_over(max_lease_losses: int) -> int:
+    """Recover at once what earlier processes left behind: every running job's lease ends now
+    and every worker row is marked stopped; how many jobs came back. Only for a process that
+    knows no other worker runs (the local profile, under the lock of its data directory),
+    before it starts its own."""
+    with begin() as conn:
+        workers.mark_all_stopped(conn)
+        left = jobs.end_all_leases(conn)
+    recovered = 0
+    while found := recover_expired_leases(max_lease_losses):
+        recovered += len(found)
+    if recovered < left:
+        log.warning("%d of %d jobs left running come back with a later sweep", left - recovered, left)
+    return recovered
+
+
 # How a recovered job can end here (else it is queued again).
 _ENDINGS = ("failed", "cancelled")
 
