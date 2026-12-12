@@ -6448,6 +6448,27 @@
               }
             }
           },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
           "422": {
             "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`.",
             "content": {
@@ -6903,6 +6924,27 @@
               }
             }
           },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
           "422": {
             "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`.",
             "content": {
@@ -7325,6 +7367,27 @@
           },
           "404": {
             "description": "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9442,6 +9505,27 @@
           },
           "403": {
             "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`). Codes: `policy_forbids_remote`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself.",
             "content": {
               "application/json": {
                 "schema": {

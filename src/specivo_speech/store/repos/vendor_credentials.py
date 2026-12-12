@@ -15,14 +15,14 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Connection, String, Table, Uuid, delete, func, literal, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Connection, String, Table, Uuid, delete, literal, select
 
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, changed, identity, one_or_none
+from specivo_speech.store.repos._rows import all_rows, changed, identity, one_or_none, upsert_insert
 from specivo_speech.store.rows import VendorCredentialRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import deployment_vendor_credentials, vendor_credentials
+from specivo_speech.store.types import utcnow
 
 
 @dataclass(frozen=True)
@@ -66,9 +66,9 @@ def _upsert(conn: Connection, table: Table, values: dict, conflict: list[str]) -
     # columns, and the API's role may not read ``sealed_secret``.
     replaced = {name: values[name] for name in ("id", "created_at", "label", "endpoint", "region", "sealed_secret")}
     stmt = (
-        insert(table)
+        upsert_insert(conn)(table)
         .values(**values)
-        .on_conflict_do_update(index_elements=conflict, set_={**replaced, "updated_at": func.now()})
+        .on_conflict_do_update(index_elements=conflict, set_={**replaced, "updated_at": utcnow()})
         .returning(*_columns(table))
     )
     row = one_or_none(conn, stmt, VendorCredentialRow)

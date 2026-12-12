@@ -30,6 +30,9 @@ from tests.conftest import Tenant, auth_headers, other_headers
 from tests.webhook_receiver import Receiver, Reply, running_receiver
 from tests.webhooks_kit import config, local_settings, make_all_due, register, set_delivery, set_endpoint
 
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
+
 
 @pytest.fixture
 def test_settings(tmp_path):
@@ -400,6 +403,7 @@ async def test_the_loop_delivers_in_the_background(client, receiver, test_settin
     assert _verified(endpoint, receiver.received[0])["type"] == "job.succeeded"
 
 
+@pytest.mark.pg_only  # SKIP LOCKED
 def test_two_housekeepers_fan_an_event_out_once(north: Tenant):
     """The fan-out takes each event under a row lock and marks it in the same transaction."""
     from specivo_speech.core.ids import new_id

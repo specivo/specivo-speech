@@ -4,6 +4,9 @@ The repository ships compose examples in `deploy/`. They are starting points to 
 installer, and they will change in later releases. How the processes are placed in each, with
 diagrams, is on the architecture page [Deployment profiles](../architecture/deployment.md).
 
+For one person on one computer no example is needed: `specivo-speech local` is the whole service
+in one process, without a database server ([The local profile](local-profile.md)).
+
 | Example | For | Database | Realtime |
 |---|---|---|---|
 | `deploy/local` | Development on your machine (`make dev-up`) | The bundled PostgreSQL (`make dev-up`), or your own | Optional profile |

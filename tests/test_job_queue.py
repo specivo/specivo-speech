@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from specivo_speech.core.ids import new_id
 from specivo_speech.queue import failures, recovery
 from specivo_speech.queue.config import QueueConfig
-from specivo_speech.queue.wakeup import ListeningWaiter, PollingWaiter, make_waiter
+from specivo_speech.queue.wakeup import ListeningWaiter, LocalWaiter, PollingWaiter, make_waiter
 from specivo_speech.store import engine as store_engine
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
@@ -28,8 +28,8 @@ from specivo_speech.store.types import utc_after
 from tests import helpers
 from tests.conftest import Tenant
 
-# Also run through PgBouncer (make test-pgbouncer).
-pytestmark = pytest.mark.pgbouncer
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 OTHER_WORKER = uuid.UUID("01900000-0000-7000-8000-000000000002")
 
@@ -449,6 +449,7 @@ class TestFailure:
         assert _get(north, job.id).status == "running"
 
 
+@pytest.mark.pg_only
 @pytest.mark.listen
 class TestWakeUps:
     """NOTIFY per pool when a job becomes claimable; LISTEN wakes a waiting worker."""
@@ -548,11 +549,11 @@ class TestWakeUps:
         assert waiter.wait(0.5, threading.Event()) is False
         assert time.monotonic() - begun >= 0.45 and Broken.calls == 1  # waited, did not spin
 
-    def test_listen_off_or_another_dialect_polls(self) -> None:
+    def test_the_waiter_fits_the_database(self) -> None:
         from sqlalchemy import create_engine
 
         assert isinstance(make_waiter(QueueConfig(listen=False), store_engine.sync_engine()), PollingWaiter)
-        assert isinstance(make_waiter(QueueConfig(), create_engine("sqlite://")), PollingWaiter)
+        assert isinstance(make_waiter(QueueConfig(), create_engine("sqlite://")), LocalWaiter)
         assert isinstance(make_waiter(QueueConfig(), store_engine.sync_engine()), ListeningWaiter)
 
     def test_a_pool_name_is_a_plain_identifier(self) -> None:
@@ -578,8 +579,8 @@ class TestConstraints:
             {"finished_at": datetime.now(UTC)},
             {"priority": 10},
             {"status": "paused"},
-            {"pool": "Media"},
-            {"pool": "media-1"},
+            pytest.param({"pool": "Media"}, marks=pytest.mark.pg_only),  # a regular expression
+            pytest.param({"pool": "media-1"}, marks=pytest.mark.pg_only),
             {"pool": ""},
             {"handbacks": -1},
         ],
@@ -614,6 +615,7 @@ class TestTenants:
 
 
 class TestSweep:
+    @pytest.mark.pg_only  # SKIP LOCKED
     def test_a_job_locked_by_another_transaction_is_skipped(self, north: Tenant, db: Engine) -> None:
         _job(north)
         job = helpers.claim()

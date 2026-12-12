@@ -24,6 +24,9 @@ from tests import helpers
 from tests.conftest import make_tenant, store_key
 from tests.v1 import create_job
 
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
+
 PINNED = datetime(2026, 6, 1, 12, 0, 0, 123456, tzinfo=UTC)
 PINNED_MS = datetime(2026, 6, 1, 12, 0, 0, 123000, tzinfo=UTC)
 

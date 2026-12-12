@@ -85,6 +85,9 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" "$SPEECH_URL/v1/jobs/JOB_ID/trans
 curl -s -H "Authorization: Bearer $SPEECH_KEY" "$SPEECH_URL/v1/jobs/JOB_ID/transcript?format=srt"
 ```
 
+On a computer that other people use too, keep the key out of curl's arguments
+([Authentication](docs/integrators/authentication.md)).
+
 The contract is the OpenAPI document [`schemas/openapi-v1.json`](schemas/openapi-v1.json); the
 transcript and time-map formats have JSON Schemas in [`schemas/`](schemas/). Errors are one JSON
 body with a stable `code`; creates take an `Idempotency-Key`.
@@ -115,6 +118,9 @@ The compose examples in [`deploy/`](deploy/) are starting points:
 | `deploy/local` | Development and trying it out on your machine (`make dev-up`) |
 | `deploy/cpu-server` | One always-on server, with an existing PostgreSQL |
 | `deploy/gpu-vm` | One GPU machine running the whole stack, or joining an always-on deployment as an inference worker |
+
+For one person on one computer, `specivo-speech local` runs everything in one process on SQLite,
+without Docker or a database server: [The local profile](docs/operators/local-profile.md).
 
 Read [Deployment profiles](docs/operators/deployment-profiles.md), [Installation](docs/operators/installation.md)
 (building the images from a release tag) and the [hardening checklist](docs/operators/hardening.md)

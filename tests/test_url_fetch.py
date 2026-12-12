@@ -35,6 +35,9 @@ from tests.conftest import TEST_SECRET_KEY, Tenant, auth_headers
 from tests.webhook_receiver import Receiver, Reply, running_receiver
 from tests.webhooks_kit import LOOPBACK, local_settings
 
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
+
 AUDIO = b"RIFF" + bytes(range(256)) * 64  # synthetic bytes; nothing here decodes them
 STRICT = EgressPolicy()
 

@@ -4,9 +4,10 @@
 #                         test PostgreSQL 5455, test S3 server 9455, test PgBouncer 5456.
 
 RUN = uv run --frozen
-# The extras of the development environment: the API, the S3 client, the CPU engines (mocked in the
-# tests, but imported), OpenTelemetry (its tests) and the dev tools.
-EXTRAS = --extra server --extra s3 --extra daemon-cpu --extra otel --extra dev
+# The extras of the development environment: the API, the local profile's SQLite driver, the S3
+# client, the CPU engines (mocked in the tests, but imported), OpenTelemetry (its tests) and the
+# dev tools.
+EXTRAS = --extra server --extra local --extra s3 --extra daemon-cpu --extra otel --extra dev
 
 # PostgreSQL image of the test and dev stacks.
 SPECIVO_SPEECH_PG_IMAGE ?= postgres:19

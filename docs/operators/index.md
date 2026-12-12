@@ -14,6 +14,7 @@ on [Security model](../security/index.md#what-the-operator-must-provide).
 | Inference worker | `specivo-speech daemon` with `WORKER_POOLS=inference` | One per GPU, or per few CPU cores |
 | Realtime worker | `specivo-speech realtime` | Optional, for synchronous recognition |
 | Housekeeper | `specivo-speech housekeeper` (added in 0.2.0): webhook delivery, retention and blob sweeps, tenant purges ([Retention and deletion](retention.md)) | One (a second one is safe) |
+| Everything in one process | `specivo-speech local` (added in 0.4.0): instead of all of the above and PostgreSQL, for one person on one computer ([The local profile](local-profile.md)) | One per data directory |
 | PostgreSQL | Version 19: your own server, or the bundled one of the compose examples, optionally behind PgBouncer ([The database](database.md)) | One server, shared by all processes |
 | Blob store | A directory every process mounts (one host), or an S3-compatible bucket | |
 
@@ -149,6 +150,7 @@ throttled key lookups, migrations, role grants) are kept apart from the logs, in
 - [The database](database.md)
 - [Deployment profiles](deployment-profiles.md)
 - [The data directory](data-directory.md)
+- [The local profile](local-profile.md)
 - [The GPU machine](gpu-machine.md)
 - [Hardening checklist](hardening.md) and [the doctor command](doctor.md)
 - [Monitoring](monitoring.md)

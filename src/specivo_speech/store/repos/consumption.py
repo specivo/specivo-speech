@@ -21,7 +21,7 @@ from sqlalchemy import ColumnElement, Connection, func, literal_column, select
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import files, jobs, usage_records
-from specivo_speech.store.types import UTCDateTime, utcnow
+from specivo_speech.store.types import utc_trunc, utcnow
 
 _QUEUED = literal_column("'queued'")
 _RUNNING = literal_column("'running'")
@@ -66,7 +66,7 @@ def pool_queued_audio_ms(conn: Connection, pool: str) -> int:
 
 def _period_start(period: Period) -> ColumnElement[datetime]:
     """The start of the current UTC day or month on the database's clock (SQL)."""
-    return func.date_trunc(period, utcnow(), "UTC", type_=UTCDateTime())
+    return utc_trunc(period, utcnow())
 
 
 @tenant_scoped

@@ -22,6 +22,9 @@ export SPEECH_URL=http://localhost:8037
 export SPEECH_KEY=ssk_...
 ```
 
+On a computer that other people use too, keep the key out of curl's arguments
+([Authentication](authentication.md)).
+
 ## 1. Check what the deployment can do
 
 ```sh

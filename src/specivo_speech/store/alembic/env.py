@@ -5,7 +5,8 @@ The runner (``store.migrate``) passes an open connection in
 transaction that first takes ``pg_advisory_xact_lock``: a second process starting at
 the same time waits, then finds the schema at head and does nothing. The lock goes with
 the transaction, also when the process dies, so it works through a transaction pooler
-as well.
+as well. On SQLite the runner has opened the transaction itself (``store.sqlite``), and it
+commits it.
 """
 
 from __future__ import annotations

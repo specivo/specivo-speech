@@ -8,7 +8,7 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass
 
-PROCESSES = ("api", "daemon", "media", "realtime", "housekeeper")
+PROCESSES = ("api", "daemon", "media", "realtime", "housekeeper", "local")
 
 
 class Status(enum.StrEnum):

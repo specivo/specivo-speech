@@ -45,6 +45,15 @@ def locked(stmt: Select, lock: RowLock) -> Select:
     return stmt.with_for_update(read=lock == "share")
 
 
+def upsert_insert(conn: Connection) -> Any:
+    """The dialect's INSERT construct, which has ``on_conflict_do_update``."""
+    if conn.dialect.name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert
+    else:
+        from sqlalchemy.dialects.postgresql import insert
+    return insert
+
+
 def changed(result: Any) -> bool:
     """True when a single-row UPDATE or DELETE matched its row."""
     return result.rowcount == 1

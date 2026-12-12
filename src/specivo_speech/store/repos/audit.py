@@ -16,8 +16,8 @@ Every row is also logged (logger ``audit``), a copy outside the database.
 
 Reading is deployment-wide (``GET /v1/admin/audit-log``, scope ``operator``;
 ``specivo-speech audit list``). Rows go only through ``audit_log_expire`` (migration
-``0007_audit_log``), after ``audit_settings.retention_days``, set by the schema owner
-(``set_retention``).
+``0007_audit_log``; on SQLite ``expire`` does the same itself), after
+``audit_settings.retention_days``, set by the schema owner (``set_retention``).
 """
 
 from __future__ import annotations
@@ -29,16 +29,20 @@ import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Connection, func, insert, select, update
+from sqlalchemy import Connection, delete, func, insert, select, update
 
+from specivo_speech.store.repos import clock
 from specivo_speech.store.repos._rows import all_rows
 from specivo_speech.store.scope import cross_tenant
 from specivo_speech.store.tables import audit_log, audit_settings
 
 log = logging.getLogger("audit")
+
+MIN_RETENTION_DAYS = 30  # as ``audit_settings`` and ``audit_log_expire`` have it
+_MAX_EXPIRE_BATCH = 10_000
 
 
 class Action(enum.StrEnum):
@@ -301,7 +305,7 @@ def retention_days(conn: Connection) -> int | None:
 def set_retention(conn: Connection, days: int) -> None:
     """Keep audit rows ``days`` days (0: keep every row; else 30 to 36500). Schema owner
     only. LookupError when the settings row is missing (a schema before 0007)."""
-    if days != 0 and not 30 <= days <= 36500:
+    if days != 0 and not MIN_RETENTION_DAYS <= days <= 36500:
         raise ValueError("the audit log is kept 0 (for ever) or 30 to 36500 days")
     done = conn.execute(update(audit_settings).where(audit_settings.c.id == 1).values(retention_days=days))
     if done.rowcount != 1:
@@ -310,8 +314,23 @@ def set_retention(conn: Connection, days: int) -> None:
 
 @cross_tenant
 def expire(conn: Connection, batch: int) -> int:
-    """Delete at most ``batch`` rows past the retention through ``audit_log_expire`` (the
-    housekeeper; PostgreSQL only, 0 elsewhere); how many went."""
-    if conn.dialect.name != "postgresql":
+    """Delete at most ``batch`` rows past the retention (the housekeeper); how many went.
+
+    On PostgreSQL through the owner's function ``audit_log_expire``: no process role may
+    delete audit rows itself. SQLite has neither roles nor functions: the same steps here."""
+    if conn.dialect.name == "postgresql":
+        return int(conn.execute(select(func.audit_log_expire(batch))).scalar_one())
+    days = retention_days(conn)
+    if not days:
         return 0
-    return int(conn.execute(select(func.audit_log_expire(batch))).scalar_one())
+    days = max(days, MIN_RETENTION_DAYS)
+    due = (
+        select(audit_log.c.id)
+        .where(audit_log.c.at < clock.now(conn) - timedelta(days=days))
+        .order_by(audit_log.c.at)
+        .limit(min(max(batch, 1), _MAX_EXPIRE_BATCH))
+    )
+    removed = conn.execute(delete(audit_log).where(audit_log.c.id.in_(due))).rowcount
+    if removed:
+        record(conn, AuditEntry(Action.AUDIT_LOG_EXPIRED, "system", details={"rows": removed, "retention_days": days}))
+    return removed

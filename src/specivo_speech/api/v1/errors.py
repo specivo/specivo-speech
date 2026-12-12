@@ -89,7 +89,7 @@ class ErrorCode(StrEnum):
     # 503
     NOT_READY = "not_ready"
     BUSY = "busy"
-    WEBHOOKS_UNAVAILABLE = "webhooks_unavailable"  # the deployment has no SPEECH_SECRET_KEY
+    WEBHOOKS_UNAVAILABLE = "webhooks_unavailable"  # no SPEECH_SECRET_KEY, or webhooks are turned off
     URL_FETCH_UNAVAILABLE = "url_fetch_unavailable"  # fetch by URL is on without SPEECH_SECRET_KEY (added in 0.4.0)
     REMOTE_ENGINES_UNAVAILABLE = "remote_engines_unavailable"  # vendor credentials without SPEECH_SECRET_KEY (0.4.0)
     # 504 (recognize)

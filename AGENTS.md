@@ -36,7 +36,7 @@ the address checks and the checked requests every outbound call goes through,
 `vendor_credentials` the endpoint rules and sealing of remote engines' credentials), `urlfetch/` (fetch by URL: `download` the checked
 GET with redirects re-checked, size and time limits; `sealing` the stored URL), `housekeeper/` (the
 housekeeper process: `retention` sweep, tenant `purge`, the blob sweep, webhook delivery and the
-`url_fetch` loop), `workers/` (batch daemon; `workers/inference.py`
+`url_fetch` loop), `local/` (the single-user local profile: all of it in one process), `workers/` (batch daemon; `workers/inference.py`
 runs a job's stages), `cli/`. Tests in
 `tests/` run against a real PostgreSQL with the ML libraries mocked.
 
@@ -81,9 +81,32 @@ Rules:
   raises, in production too, so a unit of work never mixes tenants.
   References between tenant tables are composite foreign keys `(tenant_id, x_id)`. Ids
   are UUID v7 from `core.ids.new_id()`; timestamps are `UTCDateTime` and SQL compares
-  them with `store.types.utcnow()` / `utc_after()`. Keep repositories portable to
-  SQLite where it costs nothing (no PostgreSQL-only types in the tables). Never index a
+  them with `store.types.utcnow()` / `utc_after()`. The same repositories run on PostgreSQL
+  and on SQLite (the single-user local profile): no PostgreSQL-only types in the tables, no
+  raw SQL, and what differs between the two lives in `store/sqlite.py` (connections,
+  `BEGIN IMMEDIATE`, the migration runner), `store/types.py` (expressions compiled per
+  dialect), `store/errors.py` (which constraint failed) and `repos/_rows.py` (upserts), not
+  in branches in the repositories. A second transaction opened inside the first waits for its
+  write lock on SQLite: never nest them. A server process refuses a `sqlite:` URL
+  (`settings_database.accept_sqlite`). SQLite starts at revision `0011_remote_engines` from
+  the frozen `store/alembic/sqlite_0011.sql` (never edit it); later revisions run on both, so
+  alter tables with `op.batch_alter_table`. Never index a
   column that changes on every heartbeat (lease, heartbeat, `updated_at`, progress).
+- **Local profile:** `specivo-speech local` (`local/`) composes the API app, recognize, two
+  workers and the housekeeper as threads of one process on SQLite; it adds no behaviour of its
+  own. `core/settings_local.py` turns the data directory into settings before any is read: what
+  has no use in it is switched off there, not by asking "is this local?" elsewhere. So the
+  processes' parts must stay usable inside another process: no signal handlers, `os._exit` or
+  engine disposal in `daemon_main.serve` and `housekeeper.serve`, no state per process they do
+  not share safely. Recognize uses the batch worker's `ModelPool` as a guest (`pool.using`):
+  a guest never unloads a model of the running job, and an adapter with an in-memory entry point
+  holds its `engines.turns.FairLock` around each single model call. The key files are never
+  printed or logged; the lock on the data directory is what allows `recovery.take_over`. An old
+  lease does not mean a dead worker there (the computer slept): the sweep spares the jobs in
+  `recovery.IN_HAND`. `.env` is the data directory's, never the working directory's.
+- **Request bodies:** FastAPI reads a JSON body whole before the key check, so
+  `api.upload_limits.JsonBodyLimit` caps every path at `MAX_JSON_BODY`. A route that takes more
+  limits its body itself and is listed in `api.main.OWN_BODY_LIMITS`.
 - **Queue:** jobs are rows of `jobs`, claimed with `FOR UPDATE SKIP LOCKED` by the
   workers of the job's `pool`. Every worker write is conditional on `claimed_by`. Back
   to `queued` only by: a transient failure (`attempts + 1`, `run_after` = backoff with
@@ -92,7 +115,8 @@ Rules:
   `cancel_requested` is set ends `cancelled` instead on each of these (a retry clears
   the flag); a running one learns of it from its heartbeat and stops at its next
   `stop.check()`. Whatever makes a job
-  claimable now calls `store.notify.wake()` in the same transaction; a final failure
+  claimable now calls `store.notify.wake()` in the same transaction (NOTIFY on PostgreSQL,
+  a condition inside the process on SQLite; `queue/wakeup.py` picks the waiter); a final failure
   writes the `job.failed` outbox event in its transaction. The job runs in a thread
   watched by `workers/supervisor.py`; it checks `stop.check()` before each slow step.
   Never index lease or heartbeat columns; sweeps find expired leases through
@@ -335,7 +359,7 @@ Python 3.13 (`.python-version`; 3.14 is blocked by WhisperX and GigaAM pins), `u
 PostgreSQL 19 (`SPECIVO_SPEECH_PG_IMAGE` overrides the image of the test and dev stacks).
 
 ```
-make install                  # .venv with server, s3, daemon-cpu, otel and dev extras
+make install                  # .venv with server, local, s3, daemon-cpu, otel and dev extras
 make lint                     # ruff check, ruff format --check, ty check, lint-imports, OpenAPI and transcript schema current, openapi-compat
 make openapi-compat           # /v1 only grew since the last release tag (oasdiff; skips without it)
 make format                   # ruff --fix and ruff format
@@ -373,6 +397,11 @@ make sbom [TARGET=..] [IMAGE=..]  # CycloneDX SBOM of a local image
   tables, no prepared statements. The test guard refuses such statements
   (`store/guard.py`, `SessionStateError`). Tests that should also pass through PgBouncer are
   marked `pgbouncer` (module `pytestmark`); those that need LISTEN are marked `listen`.
+- Tests marked `both_dialects` (module `pytestmark`) also pass on SQLite:
+  `SPEECH_TEST_DB=sqlite uv run pytest -m "both_dialects and not s3 and not pg_only"` (a file
+  in a temporary directory, no server; CI job `test-sqlite`). Mark the test of a PostgreSQL
+  feature in such a module `pg_only`. `tests/databases.py` is what the fixtures do per
+  database.
 - Tests marked `s3` run against the S3-compatible test server (Versity S3 Gateway in
   `deploy/test/compose.yml`). They fail, not skip, when it is down; deselect them on
   purpose with `-m "not s3"`.

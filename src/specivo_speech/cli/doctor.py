@@ -24,7 +24,13 @@ Checks (each ``pass``, ``warn``, ``fail`` or ``skip``):
   process's pool against the server's free connections and the role's limit),
   ``db_migration_path`` (``MIGRATION_DATABASE_URL`` direct and the owner's),
   ``service_leases`` (housekeeper: who holds each run lease), ``db_role_timeouts``
-  (``idle_in_transaction_session_timeout`` set for the role).
+  (``idle_in_transaction_session_timeout`` set for the role);
+- the local profile (``--process local [--data-dir DIR]``): ``data_dir``, ``api_key_file``,
+  ``secret_key_file``, ``database_file`` and ``data_files`` (open to their owner only), besides ``user`` and
+  the media tools;
+- on SQLite (the local profile) instead of the database and connection checks: ``schema``,
+  ``sqlite_version``, ``sqlite_journal`` (write-ahead log), ``sqlite_foreign_keys``
+  (enforced, none broken) and ``sqlite_integrity`` (``PRAGMA quick_check``).
 
 Exit code 0 when nothing failed, 1 when a check failed (with ``--strict`` also a warning,
 or a skipped sandbox check), 2 for a usage or settings error. Nothing printed holds a
@@ -37,11 +43,12 @@ import argparse
 import json
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from specivo_speech.doctor import PROCESSES, Result, Status
 
-_MEDIA_PROCESSES = ("daemon", "media", "realtime")
+_MEDIA_PROCESSES = ("daemon", "media", "realtime", "local")
 _SYMBOLS = {Status.PASS: "ok  ", Status.WARN: "WARN", Status.FAIL: "FAIL", Status.SKIP: "skip"}
 
 
@@ -52,6 +59,9 @@ def parser() -> argparse.ArgumentParser:
         "process's container, with its settings.",
     )
     ap.add_argument("--process", choices=PROCESSES, default="api", help="the process to check (default: api)")
+    ap.add_argument(
+        "--data-dir", type=Path, default=None, help="--process local: its data directory, if not the default"
+    )
     ap.add_argument("--json", action="store_true", help="one JSON object per check")
     ap.add_argument("--strict", action="store_true", help="a warning, or a skipped sandbox check, fails too")
     ap.add_argument("--no-database", action="store_true", help="skip the database checks")
@@ -110,7 +120,12 @@ def media_checks(process: str, s: Any) -> list[Result]:
     if process not in _MEDIA_PROCESSES:
         return []
     mode = str(s.media_sandbox)
-    return [media.sandbox_mode(mode), media.landlock(mode), media.seccomp_filter(mode), media.ffmpeg_version()]
+    sandbox_mode = media.sandbox_mode(mode)
+    if process == "local" and mode == "off" and not sys.platform.startswith("linux"):
+        from specivo_speech.doctor import local
+
+        sandbox_mode = local.sandbox_off()
+    return [sandbox_mode, media.landlock(mode), media.seccomp_filter(mode), media.ffmpeg_version()]
 
 
 def database_checks(process: str, s: Any) -> list[Result]:
@@ -130,11 +145,11 @@ def _database_checks(process: str, s: Any) -> list[Result]:
     from specivo_speech.core.settings_security import RoleSettings
     from specivo_speech.doctor import config, database
     from specivo_speech.store import migrate
-    from specivo_speech.store.engine import begin
+    from specivo_speech.store.engine import begin, sync_engine
 
+    if sync_engine().dialect.name == "sqlite":
+        return _sqlite_checks()
     with begin() as conn:
-        if conn.dialect.name != "postgresql":
-            return [database.not_postgresql()]
         me = database.who(conn)
         if me is None:  # no alembic_version: never migrated
             return [database.schema(None, migrate.head_revision())]
@@ -144,6 +159,18 @@ def _database_checks(process: str, s: Any) -> list[Result]:
     if hasattr(s, "migrate_on_start"):
         results.append(config.migrate_on_start(s.migrate_on_start, me.owns_schema or me.superuser))
     return results + connection_checks(process, _database_settings(process, s))
+
+
+def _sqlite_checks() -> list[Result]:
+    """The local profile's database file: no roles, TLS, pooler or connection budget there."""
+    from specivo_speech.doctor import database, sqlite
+    from specivo_speech.store import migrate
+    from specivo_speech.store.engine import sync_engine
+
+    # no transaction: the checks read the whole file, and the service may be writing
+    with sync_engine().connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        results = sqlite.checks(conn)
+    return [database.schema(migrate.current_revision(sync_engine()), migrate.head_revision()), *results]
 
 
 def _database_settings(process: str, s: Any) -> Any:
@@ -235,6 +262,27 @@ def _migration_path(s: Any) -> list[Result]:
     ]
 
 
+def _local_settings(data_dir: Path | None) -> Any:
+    from specivo_speech.doctor import local
+    from specivo_speech.local.datadir import DataDir
+
+    return local.settings(DataDir.at(data_dir))
+
+
+def _groups(args: argparse.Namespace) -> list[Callable[[str, Any], list[Result]]]:
+    """The checks of the process. The local profile has its directory's in place of those of a
+    server's settings and container; it has no file to check before its first start."""
+    if args.process != "local":
+        database = [] if args.no_database else [database_checks]
+        return [config_checks, host_checks, media_checks, *database]
+    from specivo_speech.doctor import host, local
+    from specivo_speech.local.datadir import DataDir
+
+    data = DataDir.at(args.data_dir)
+    database = [database_checks] if data.database.exists() and not args.no_database else []
+    return [lambda *_: [host.user(), *local.checks(data)], media_checks, *database]
+
+
 def exit_code(results: list[Result], strict: bool) -> int:
     for r in results:
         if r.status is Status.FAIL:
@@ -259,13 +307,11 @@ def main(argv: list[str] | None = None) -> int:
     from specivo_speech.core.settings_base import ConfigurationError
 
     try:
-        s = _settings(args.process)
+        s = _settings(args.process) if args.process != "local" else _local_settings(args.data_dir)
     except (ConfigurationError, ValidationError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    groups: list[Callable[[str, Any], list[Result]]] = [config_checks, host_checks, media_checks]
-    if not args.no_database:
-        groups.append(database_checks)
+    groups = _groups(args)
     results = [r for group in groups for r in group(args.process, s)]
     _print(results, args.json)
     code = exit_code(results, args.strict)

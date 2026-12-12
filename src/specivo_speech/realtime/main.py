@@ -31,23 +31,20 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
 
-from fastapi import BackgroundTasks, FastAPI, Query, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
 from specivo_speech.api.v1 import http as v1_http
 from specivo_speech.api.v1 import observe, security
 from specivo_speech.api.v1.errors import ErrorCode, retry_later
 from specivo_speech.api.v1.readiness import ReadyCache
-from specivo_speech.api.v1.routers import recognize as contract
 from specivo_speech.api.v1.routers._contract import route
 from specivo_speech.api.v1.routers.service import METRICS_ROUTE, get_metrics
 from specivo_speech.api.v1.schemas.health import Liveness, Readiness
-from specivo_speech.api.v1.schemas.recognize import RecognizeQuery, RecognizeStatus
 from specivo_speech.core import metrics, observability
 from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
-from specivo_speech.realtime import flow, http, status, usage
+from specivo_speech.realtime import http, routes
 from specivo_speech.realtime.pinned import PinnedModels, build
 from specivo_speech.realtime.service import RecognizeService
 from specivo_speech.store import engine as store_engine
@@ -108,10 +105,7 @@ def create_app(
         openapi_url=None,
     )
     app.state.models = models if models is not None else (PinnedModels.of(service) if service else None)
-    app.state.settings = settings or get_realtime_settings()
-    app.state.decode_slots = flow.Slots(flow.MAX_PARALLEL_DECODES)
-    app.state.body_slots = flow.Slots(flow.MAX_PARALLEL_BODIES)
-    app.state.abandoned_rows = usage.AbandonedRows()
+    routes.prepare(app, settings or get_realtime_settings())
     http.install(app)
 
     app.add_api_route("/healthz", healthz, methods=["GET"], response_model=Liveness, **route(scope=None))
@@ -119,8 +113,7 @@ def create_app(
     app.add_api_route(
         "/metrics", get_metrics, methods=["GET"], response_class=Response, include_in_schema=False, **METRICS_ROUTE
     )
-    app.add_api_route(http.RECOGNIZE_PATH, recognize, methods=["POST"], **contract.route_kwargs())
-    app.add_api_route(http.STATUS_PATH, recognize_status, methods=["GET"], **contract.status_route_kwargs())
+    routes.add(app)
     return app
 
 
@@ -156,9 +149,8 @@ def prime_metrics(app: FastAPI) -> None:
     models: PinnedModels = app.state.models
     observe.prime(app)
     security.prime_metrics(webhook_sends=False)
-    flow.prime_metrics(models.ids)
+    routes.prime_metrics(models)
     metrics.prime(metrics.MODEL_LOAD_SECONDS, [(model_id, models.device) for model_id in models.ids])
-    metrics.prime_audio(usage.KIND, models.ids)
     media_runner.prime_metrics()
 
 
@@ -196,24 +188,6 @@ async def readyz(request: Request) -> Readiness:
     if models is None or not models.ready or not await DATABASE_READY.ready():
         raise retry_later(503, ErrorCode.NOT_READY, "The service is not ready.")
     return Readiness()
-
-
-# -- /v1/recognize ------------------------------------------------------------------
-
-
-async def recognize_status(request: Request) -> RecognizeStatus:
-    """The worker's pinned models, gates and slots (``realtime.status``); the `operator` scope."""
-    state = request.app.state
-    return status.snapshot(state.models, state.settings, state.decode_slots, state.body_slots)
-
-
-async def recognize(
-    request: Request, query: Annotated[RecognizeQuery, Query()], background: BackgroundTasks
-) -> dict[str, Any]:
-    params = flow.Params(query.model, query.language, query.words, query.text)
-    answer = await flow.run(request, params)
-    background.add_task(usage.record, answer.usage)
-    return answer.body
 
 
 app = create_app()

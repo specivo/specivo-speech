@@ -80,8 +80,7 @@ def main() -> None:
 
 
 def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
-    """Start, serve until ``stop`` is set, stop."""
-    from specivo_speech.blob.factory import open_store
+    """Start, serve until ``stop`` is set, stop: ``serve`` as the whole process."""
     from specivo_speech.store.engine import dispose_sync
     from specivo_speech.store.migrate import wait_for_schema
 
@@ -94,6 +93,24 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
     worker_id = _register()
     observability.HEARTBEATS.beat()
     observed = observability.start("housekeeper", settings, observability.HEARTBEATS.ready)
+    try:
+        _loops(settings, worker_id, stop)
+    finally:
+        observability.HEARTBEATS.stopped()
+        observed.stop()
+        dispose_sync()
+    log.info("Housekeeper stopped")
+
+
+def serve(settings: HousekeeperSettings, stop: threading.Event) -> None:
+    """The housekeeper's loops until ``stop`` is set, inside a process that has prepared the
+    database, its metrics and its logs (the local profile)."""
+    _loops(settings, _register(), stop)
+
+
+def _loops(settings: HousekeeperSettings, worker_id: uuid.UUID, stop: threading.Event) -> None:
+    from specivo_speech.blob.factory import open_store
+
     gauges = QueueGauges()
     running: list[Any] = []
     try:
@@ -124,10 +141,6 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
     finally:
         _stop_all(running)
         _set_state(worker_id, "stopped")
-        observability.HEARTBEATS.stopped()
-        observed.stop()
-        dispose_sync()
-    log.info("Housekeeper stopped")
 
 
 # The worker row's state after a retention run: ``error`` while steps fail (the store or

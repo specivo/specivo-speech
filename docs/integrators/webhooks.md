@@ -54,8 +54,8 @@ Rules for the URL, checked now and again before every delivery:
   query in ASCII (percent-encode other characters).
 
 A refused URL answers `422 invalid_params` with a field error on `url`. A tenant has at most 20
-endpoints by default (`409 webhook_endpoint_limit`). A deployment that has not set its secret key
-answers `503 webhooks_unavailable`.
+endpoints by default (`409 webhook_endpoint_limit`). A deployment that has not set its secret key,
+or has webhooks turned off, answers `503 webhooks_unavailable`.
 
 `POST /v1/webhook-endpoints` takes no `Idempotency-Key`: the secret is shown once, so a replay
 could not show it again. If a create times out, list the endpoints and delete the one you do not

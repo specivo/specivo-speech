@@ -432,6 +432,11 @@ class RealtimeSettings(ProxySettings, SandboxSettings, RealtimePoolSettings, Obs
             raise ValueError(f"REALTIME_MODELS: at most {MAX_PINNED_MODELS} models")
         return ",".join(names)
 
+    @property
+    def names_models(self) -> bool:
+        """The deployment names the pinned models (not the default one)."""
+        return bool(self.models) or "model" in self.model_fields_set
+
     def pinned_model_ids(self) -> tuple[str, ...]:
         """The pinned models in order: ``REALTIME_MODELS``, else ``REALTIME_MODEL``."""
         return tuple(self.models.split(",")) if self.models else (self.model,)

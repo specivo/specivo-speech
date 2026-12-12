@@ -125,7 +125,7 @@ async def run(request: Request, params: Params) -> Answer:
         code = OK
         return answer
     except ApiError as exc:
-        code = str(exc.code)
+        code = request.state.error_code = str(exc.code)  # also for the failure log line
         raise
     finally:
         _observe(request, code, time.monotonic() - started)

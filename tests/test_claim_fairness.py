@@ -6,7 +6,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import text, update
 
 from specivo_speech.core import quotas
 from specivo_speech.core.ids import new_id
@@ -15,11 +15,12 @@ from specivo_speech.queue.config import QueueConfig
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import claiming, jobs, tenants
+from specivo_speech.store.tables import tenants as tenants_table
 from tests import helpers
 from tests.conftest import Tenant, make_tenant
 
-# Also run through PgBouncer (make test-pgbouncer).
-pytestmark = pytest.mark.pgbouncer
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 HOUR = 3600.0
 
@@ -123,9 +124,8 @@ class TestRunningLimit:
 
     def test_a_malformed_quota_counts_as_unset(self, north: Tenant) -> None:
         with guard.unguarded(), begin() as conn:
-            conn.execute(
-                text('UPDATE tenants SET quotas = \'{"max_running_jobs": "lots"}\' WHERE id = :id'), {"id": north.id}
-            )
+            stmt = update(tenants_table).where(tenants_table.c.id == north.id)
+            conn.execute(stmt.values(quotas={"max_running_jobs": "lots"}))
         for _ in range(2):
             _job(north)
         policy = claiming.ClaimPolicy(max_running=1)
@@ -222,6 +222,7 @@ def _run_one_at_a_time(
     return taken
 
 
+@pytest.mark.pg_only
 class TestPlan:
     """With many queued jobs the claim reads ``ix_jobs_claim`` in order and stops at the
     first row that passes, with the tenant filters per row: no sort, no hash join."""

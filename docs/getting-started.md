@@ -45,7 +45,8 @@ export SPEECH_URL=http://localhost:8037
 ```
 
 `make dev-key` creates a tenant `dev` and a key with the `admin` and `operator` scopes, for
-development only. The key is printed once.
+development only. The key is printed once. On a computer that other people use too,
+keep the key out of curl's arguments ([Authentication](integrators/authentication.md)).
 
 ## 4. Transcribe a file
 

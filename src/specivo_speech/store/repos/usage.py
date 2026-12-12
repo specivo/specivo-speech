@@ -8,13 +8,13 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, case, func, insert, literal_column, null, select
+from sqlalchemy import Connection, case, func, insert, null, select
 
 from specivo_speech.core import metrics, pools
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.scope import tenant_scoped
 from specivo_speech.store.tables import usage_records
-from specivo_speech.store.types import UTCDateTime
+from specivo_speech.store.types import any_true, utc_trunc
 
 
 @dataclass(frozen=True)
@@ -76,13 +76,6 @@ class UsageSum:
     compute_ms: int
 
 
-def _truncated(period: str) -> Any:
-    """The record's UTC day or month. Literal arguments (from ``GROUPS`` only), so the
-    SELECT and the GROUP BY are the same expression for PostgreSQL."""
-    unit, zone = literal_column(f"'{period}'"), literal_column("'UTC'")
-    return func.date_trunc(unit, usage_records.c.at, zone, type_=UTCDateTime())
-
-
 @tenant_scoped
 def sums(
     conn: Connection, tenant: TenantContext, start: datetime, end: datetime, group_by: Sequence[str]
@@ -96,7 +89,7 @@ def sums(
     period = "day" if "day" in group_by else "month" if "month" in group_by else None
     assert set(group_by) <= set(GROUPS)
     grouped: dict[str, Any] = {
-        "period_start": _truncated(period) if period else None,
+        "period_start": utc_trunc(period, usage_records.c.at) if period else None,
         "kind": usage_records.c.kind if "kind" in group_by else None,
         "model_id": usage_records.c.model_id if "model" in group_by else None,
     }
@@ -136,7 +129,7 @@ def remote_calls(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> 
             func.count().filter(usage_records.c.call_failed.is_(True)).label("failed"),
             func.coalesce(func.sum(usage_records.c.audio_ms), 0).label("audio_ms"),
             func.sum(usage_records.c.cost_micros).label("cost_micros"),
-            func.bool_or(usage_records.c.cost_estimated).label("estimated"),
+            any_true(usage_records.c.cost_estimated).label("estimated"),
         )
         .where(
             usage_records.c.tenant_id == tenant.tenant_id,

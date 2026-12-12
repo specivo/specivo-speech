@@ -24,6 +24,9 @@ from tests.conftest import auth_headers, other_headers
 from tests.transcript_checks import assert_valid
 from tests.v1 import CONTENT, create_job, error, field_codes, transcribe, upload
 
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
+
 
 def _rows(table, **where):
     stmt = select(table)

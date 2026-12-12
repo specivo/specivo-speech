@@ -76,7 +76,7 @@ from specivo_speech.store.tables_outbound import url_fetches as url_fetches
 from specivo_speech.store.tables_outbound import vendor_credentials as vendor_credentials
 from specivo_speech.store.tables_outbound import webhook_deliveries as webhook_deliveries
 from specivo_speech.store.tables_outbound import webhook_endpoints as webhook_endpoints
-from specivo_speech.store.types import BigInt, JSONType, UTCDateTime, utcnow
+from specivo_speech.store.types import BigInt, JSONType, UTCDateTime, db_role_default, utcnow
 
 JOB_STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
 FINISHED_STATUSES = ("succeeded", "failed", "cancelled")
@@ -603,7 +603,7 @@ audit_log = Table(
     metadata,
     Column("id", BigInt, Identity(always=True), primary_key=True),
     Column("at", UTCDateTime(), nullable=False, server_default=utcnow()),
-    Column("db_role", Text, nullable=False, server_default=text("CURRENT_USER")),
+    Column("db_role", Text, nullable=False, server_default=db_role_default()),
     _uuid("tenant_id"),
     Column("actor_kind", Text, nullable=False),
     # The key that acted (``api_keys.id``; kind ``key``).
@@ -618,7 +618,8 @@ audit_log = Table(
     Column("details", JSONType, nullable=False, server_default=text("'{}'")),
     CheckConstraint(_in("actor_kind", AUDIT_ACTOR_KINDS), name="actor_kind"),
     # Actions grow: named in code (``store.repos.audit.Action``); here only their shape.
-    CheckConstraint("action ~ '^[a-z][a-z_]*\\.[a-z][a-z_]*$'", name="action_format"),
+    # PostgreSQL only: SQLite has no regular expressions of its own.
+    CheckConstraint("action ~ '^[a-z][a-z_]*\\.[a-z][a-z_]*$'", name="action_format").ddl_if(dialect="postgresql"),
     CheckConstraint(
         "length(coalesce(target_kind, '')) <= 40 AND length(coalesce(target_id, '')) <= 100 "
         "AND length(coalesce(ip, '')) <= 64 AND length(coalesce(request_id, '')) <= 128",

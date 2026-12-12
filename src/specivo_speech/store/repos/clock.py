@@ -5,7 +5,8 @@ Stored times that SQL compares against "now" come from the database's clock
 in another container or on another host). Code that must decide in Python whether such
 a time has passed reads "now" here, inside its transaction, instead of using
 ``datetime.now``. On PostgreSQL it is the transaction's start, the same value every
-``utcnow()`` and ``utc_after()`` of that transaction uses.
+``utcnow()`` and ``utc_after()`` of that transaction uses. On SQLite it is the time of the
+statement, so two statements of one transaction may be a moment apart.
 """
 
 from __future__ import annotations

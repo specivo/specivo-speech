@@ -33,6 +33,7 @@ from specivo_speech.core import models_dir
 from specivo_speech.core.settings import load_engine_settings
 from specivo_speech.engines import batching, recognition_audio
 from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
+from specivo_speech.engines.turns import FairLock
 from specivo_speech.engines.versions import library_version
 from specivo_speech.registry import installed
 from specivo_speech.stages.protocols import ModelEntry, StageContext
@@ -164,6 +165,8 @@ class WhisperRecognizer:
     _languages: tuple[str, ...] = ()
     # The language detected for an audio file: (its identity, the language).
     _detected_for: tuple[tuple[str, int, int], str] | None = None
+    # Held around each call of the model (``engines.turns``).
+    _turn: FairLock = field(default_factory=FairLock)
 
     def info(self) -> AdapterInfo:
         return AdapterInfo(name="faster-whisper", library="faster-whisper", version=library_version("faster-whisper"))
@@ -203,7 +206,7 @@ class WhisperRecognizer:
             pcm = recognition_audio.read_pcm(
                 audio.path, chunk.start_ms, min(chunk.end_ms, chunk.start_ms + MAX_CHUNK_MS)
             )
-            with out_of_memory_as_exhausted("identifying the language"):
+            with self._turn, out_of_memory_as_exhausted("identifying the language"):
                 found = model.languages(pcm)
             spans.append(_span(chunk, found, tuple(candidates or ()), self._languages))
             ctx.report((i + 1) / len(chunks))
@@ -226,7 +229,7 @@ class WhisperRecognizer:
             for batch in batching.by_length(own, size):
                 ctx.check()
                 pcms = [recognition_audio.read_pcm(audio.path, c.start_ms, c.end_ms) for c in batch]
-                with out_of_memory_as_exhausted("recognising", batch_size=len(batch)):
+                with self._turn, out_of_memory_as_exhausted("recognising", batch_size=len(batch)):
                     texts = model.transcribe(pcms, language)
                 for chunk, text in zip(batch, texts, strict=True):
                     yield _chunk_result(chunk, text, language)
@@ -239,10 +242,10 @@ class WhisperRecognizer:
             raise RuntimeError("the Whisper model is not loaded")
         model = self._model
         if language is None:
-            with out_of_memory_as_exhausted("detecting the language"):
+            with self._turn, out_of_memory_as_exhausted("detecting the language"):
                 found = model.languages(pcm)
             language = _best_language(found, (), self._languages)
-        with out_of_memory_as_exhausted("recognising"):
+        with self._turn, out_of_memory_as_exhausted("recognising"):
             [text] = model.transcribe([pcm], language)
         return _SPACES.sub(" ", text).strip(), language
 
@@ -269,7 +272,7 @@ class WhisperRecognizer:
             if total >= _WINDOW_SAMPLES:
                 break
         pcm = np.concatenate(pieces) if pieces else recognition_audio.read_pcm(audio.path, 0, MAX_CHUNK_MS)
-        with out_of_memory_as_exhausted("detecting the language"):
+        with self._turn, out_of_memory_as_exhausted("detecting the language"):
             found = model.languages(pcm)
         return _best_language(found, options.candidates, self._languages)
 

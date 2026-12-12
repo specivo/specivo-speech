@@ -21,6 +21,9 @@ from tests import helpers
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.v1 import CONTENT, create_job, error, field_codes, transcribe, upload
 
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
+
 HOUR_MS = 3_600_000
 
 

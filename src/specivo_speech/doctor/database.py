@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Connection, Engine, text
 
-from specivo_speech.doctor import Result, failed, passed, skipped, warned
+from specivo_speech.doctor import Result, failed, passed, warned
 
 if TYPE_CHECKING:
     from specivo_speech.core.settings_database import DatabaseAddress
@@ -93,10 +93,6 @@ def unreachable(exc: BaseException) -> Result:
 
 def broken(exc: BaseException) -> Result:
     return failed("database", f"a database check failed: {type(exc).__name__}: {str(exc)[:200]}")
-
-
-def not_postgresql() -> Result:
-    return skipped("db_role", "not PostgreSQL")
 
 
 # -- the connection: TLS, pooler, wake-ups, connection budget, migration path ----------------------

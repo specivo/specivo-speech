@@ -42,7 +42,7 @@ behind it (`make licence-check`) and its allowlist are described in
 
 ## Python packages
 
-187 packages. *Extras* names the extras of `pyproject.toml` that install a package on
+188 packages. *Extras* names the extras of `pyproject.toml` that install a package on
 some platform (`base`: every install).
 
 | Package | Version | Licence | Extras |
@@ -50,6 +50,7 @@ some platform (`base`: every install).
 | aiohappyeyeballs | 2.6.1 | PSF-2.0 | daemon, daemon-cpu |
 | aiohttp | 3.14.5 | Apache-2.0 AND MIT | daemon, daemon-cpu |
 | aiosignal | 1.4.0 | Apache-2.0 | daemon, daemon-cpu |
+| aiosqlite | 0.21.0 | MIT | local |
 | alembic | 1.18.4 | MIT | daemon, daemon-cpu, server |
 | annotated-doc | 0.0.7 | MIT | server |
 | annotated-types | 0.7.0 | MIT | base, dev, server |
@@ -222,7 +223,7 @@ some platform (`base`: every install).
 | transformers | 4.57.6 | Apache-2.0 | daemon, daemon-cpu |
 | triton | 3.4.0, 3.6.0 | MIT | daemon, daemon-cpu |
 | ty | 1.1.0 | MIT | dev |
-| typing-extensions | 4.16.0 | PSF-2.0 | base, daemon, daemon-cpu, dev, gigaam, otel, server |
+| typing-extensions | 4.16.0 | PSF-2.0 | base, daemon, daemon-cpu, dev, gigaam, local, otel, server |
 | typing-inspection | 0.4.5 | MIT | server |
 | tzdata | 2026.1 | Apache-2.0 | daemon, daemon-cpu, gigaam, server |
 | urllib3 | 2.8.0 | MIT | daemon, daemon-cpu, dev, otel, s3 |

@@ -71,7 +71,11 @@ per-run token (a tool cannot fake it), and the tool does not run.
 |---|---|
 | `required` | Default on Linux. A process that runs media tools (the daemon, the realtime worker) refuses to start below Landlock ABI 4 (Linux 6.7), and warns below ABI 6 (Linux 6.12) that a tool could signal it |
 | `best_effort` | Use what the kernel offers; a warning at start names each missing protection |
-| `off` | Limits only. Default on other systems (macOS has no Landlock); for development only |
+| `off` | Limits only. Default on other systems (macOS has no Landlock). For development, and for [the local profile](../operators/local-profile.md#transcribe-only-files-you-trust) on macOS |
+
+Without the sandbox a file that exploits a decoder has every right of the account that runs the
+service. A server for other people's files needs `required`. The local profile on macOS logs a
+warning at every start: it is for files from sources you trust.
 
 Landlock must be enabled in the kernel's LSM list and allowed by the container runtime's seccomp
 profile (Docker's default profile allows it).
