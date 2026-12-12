@@ -1,6 +1,7 @@
 """Lease recovery: return jobs whose worker died to the queue, by a loop in every daemon.
 
-The same loop deletes the rows of workers not seen for ``WORKER_ROWS_KEEP_DAYS``.
+The same loop deletes the rows of workers not seen for ``WORKER_ROWS_KEEP_DAYS`` (the newest
+of each inference pool stays: ``workers.prune``).
 Nothing else runs in it: the slower sweeps (blobs, retention, expired idempotency keys)
 run in the housekeeper process, so they never delay the recovery of a job.
 
@@ -26,7 +27,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Collection, Generator
+from collections.abc import Collection, Generator, Sequence
 from contextlib import contextmanager
 
 from specivo_speech.core import metrics, pools
@@ -106,11 +107,13 @@ def take_over(max_lease_losses: int) -> int:
 _ENDINGS = ("failed", "cancelled")
 
 
-def prime_metrics() -> None:
+def prime_metrics(worker_pools: Sequence[str] = ()) -> None:
     """What a lease recovery counts, at 0: every daemon recovers the jobs of every pool
-    (``jobs.expired_leases`` has no pool filter), so these cover all pools."""
-    pairs = pools.job_types_in(pools.ALL)
-    metrics.prime(metrics.LEASE_LOSSES, [(pool,) for pool in pools.ALL])
+    (``jobs.expired_leases`` has no pool filter), so these cover the built-in pools and the
+    daemon's own (another daemon's inference pool is not known here)."""
+    covered = tuple(dict.fromkeys((*pools.ALL, *worker_pools)))
+    pairs = pools.job_types_in(covered)
+    metrics.prime(metrics.LEASE_LOSSES, [(pool,) for pool in covered])
     metrics.prime(metrics.JOBS_FINISHED, [(kind, status, pool) for kind, pool in pairs for status in _ENDINGS])
     metrics.prime(metrics.JOB_FAILURES, [(kind, pool, str(WORKER_CRASHED["code"]), "failed") for kind, pool in pairs])
 

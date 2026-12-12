@@ -150,8 +150,9 @@ bits or owners a network mount fakes; keep those in order yourself. See
 
 ## Models and licences
 
-- Install the same models on every inference worker; the API routes only to models every live
-  inference worker has.
+- Install the same models on every inference worker of a pool; the API routes only to models every
+  live worker of the pool has. Give workers with other models
+  [a pool of their own](gpu-machine.md#a-pool-of-its-own).
 - Models whose weights are non-commercial or have no clear licence install only with
   `--accept-licence MODEL_ID`. Read the licence first. See [Models](models.md#installing).
 

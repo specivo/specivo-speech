@@ -1618,7 +1618,7 @@
           "transcriptions"
         ],
         "summary": "Create a transcription job",
-        "description": "JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)\nand the options as a JSON part (`options`) for one-call clients. The request is checked as it will\nrun (the tenant's default language filled in, the model of each stage chosen from what the running\nworkers have installed, see `GET /v1/capabilities`); everything that can be refused is refused here\nwith 422 (503 `not_ready` while no inference worker runs). Answers 202 with the job, `status:\nqueued`, and its `Location`; follow it there.",
+        "description": "JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)\nand the options as a JSON part (`options`) for one-call clients. The request is checked as it will\nrun (the tenant's default language filled in, the model of each stage chosen from what the running\nworkers have installed, see `GET /v1/capabilities`); everything that can be refused is refused here\nwith 422 (503 `not_ready` while no worker that could run it is running). Answers 202 with the job, `status:\nqueued`, and its `Location`; follow it there.",
         "operationId": "create_transcription_v1_transcriptions_post",
         "security": [
           {
@@ -5411,7 +5411,7 @@
           "models"
         ],
         "summary": "What this deployment can run",
-        "description": "The models the running workers have installed, the pools, and the coverage table: for each language,\nwhich recognisers, aligners and language detection there are. A transcription is planned against\nexactly this, so a client can see before it submits that a language has no aligner here. Empty\n`models` while no inference worker is running. Remote models are listed only when the deployment, the\ntenant's vendor allow-list and this key allow their vendor and a credential exists (`features.remote_engines`;\nadded in 0.4.0).",
+        "description": "The models the running workers have installed, the pools, and the coverage table: for each language,\nwhich recognisers, aligners and language detection there are. A transcription is planned against\nexactly this, so a client can see before it submits that a language has no aligner here. Empty\n`models` while no inference worker is running; a pool with `available: on_demand` keeps the models of\nits last worker. Remote models are listed only when the deployment, the tenant's vendor allow-list and\nthis key allow their vendor and a credential exists (`features.remote_engines`; added in 0.4.0).",
         "operationId": "get_capabilities_v1_capabilities_get",
         "responses": {
           "200": {
@@ -10485,7 +10485,7 @@
             },
             "type": "array",
             "title": "Pools",
-            "description": "`media`, then `inference`, then any other pool that has open jobs or live workers, by name."
+            "description": "`media`, then `inference`, then any other pool that `INFERENCE_POOLS` names or that has open jobs or live workers, by name."
           },
           "workers": {
             "items": {
@@ -10840,7 +10840,7 @@
           "limits"
         ],
         "title": "Capabilities",
-        "description": "What this deployment can run now: the models every running inference worker has\ninstalled (any of them may take a job). The planner routes only to these models."
+        "description": "What this deployment can run now: for each inference pool, the models every running worker of\nthe pool has installed (any of them may take its jobs). The planner routes only to these models,\nand runs all stages of a job in one pool (`models[].pools`)."
       },
       "ConversionRetention": {
         "properties": {
@@ -12415,7 +12415,7 @@
               }
             ],
             "title": "Plan",
-            "description": "Transcriptions: the model of each stage as the planner chose it at submit, with the reason (`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable`, `not_requested` or `not_needed`; `model`; `models`: for the alignment the aligner of every language, for the recognition only the languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: the `language_id` stage, and `candidates` and `code_switching` when the request gave them. The shape may grow inside `/v1`."
+            "description": "Transcriptions: the model of each stage as the planner chose it at submit, with the reason (`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable`, `not_requested` or `not_needed`; `model`; `models`: for the alignment the aligner of every language, for the recognition only the languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: the `language_id` stage, and `candidates` and `code_switching` when the request gave them. Added in 0.4.0: `pool`, the inference pool that runs the job. The shape may grow inside `/v1`."
           },
           "input_file_id": {
             "anyOf": [
@@ -13249,7 +13249,7 @@
           "data"
         ],
         "title": "ModelList",
-        "description": "The models that running workers have installed (catalogue entries)."
+        "description": "The models that running workers have installed (catalogue entries), and those of the pools\nthat are started on demand."
       },
       "ModelResource": {
         "properties": {
@@ -13317,7 +13317,7 @@
             },
             "type": "array",
             "title": "Pools",
-            "description": "The pools whose running workers all have it installed."
+            "description": "The inference pools that can run it: every running worker of the pool has it installed, or the last worker of a pool that is started on demand had it."
           },
           "devices": {
             "items": {
@@ -13549,7 +13549,7 @@
           "available": {
             "type": "string",
             "title": "Available",
-            "description": "`now`: a worker of the pool is running. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`now`: a worker of the pool is running. `on_demand` (sent since 0.4.0): none is, and a job for the pool waits until one starts. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "now",
               "on_demand"
@@ -13557,7 +13557,8 @@
           },
           "workers": {
             "type": "integer",
-            "title": "Workers"
+            "title": "Workers",
+            "description": "The pool's running workers."
           }
         },
         "type": "object",

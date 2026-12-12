@@ -24,7 +24,9 @@ routing, the realtime worker and the deployment profiles.
 A daemon runs both pools by default (`WORKER_POOLS=inference,media`), so one daemon takes a
 job from upload to transcript. The deployment profiles split them: a daemon with
 `WORKER_POOLS=media` only runs ffmpeg and loads no model, and a daemon with
-`WORKER_POOLS=inference` only runs models and never starts ffmpeg.
+`WORKER_POOLS=inference` only runs models and never starts ffmpeg. A deployment can have several
+inference pools, for example `gpu` and `cpu`, and the planner picks one for each job
+([Pools](model-routing.md#pools)).
 
 ```mermaid
 flowchart LR

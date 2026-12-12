@@ -36,8 +36,9 @@ worker, the housekeeper and the blob store. It must provide:
 - **S3-compatible object storage**, the same bucket on both sides. A local blob directory cannot
   be shared by two hosts ([Blob storage](blob-storage.md)). On the always-on side set
   `BLOB_STORE=s3` and drop the `blobs` mounts.
-- **The same models installed** on the GPU machine and on every other inference worker: the API
-  routes a job only to models every live inference worker has.
+- **The models of its pool installed.** The API routes a job only to models that every live
+  worker of a pool has. With [a pool of its own](#a-pool-of-its-own) the GPU machine has its own
+  set; while it shares one pool with other inference workers, install the same models on all.
 
 On the GPU machine, in `deploy/gpu-vm/`, create `.env` with at least:
 
@@ -50,16 +51,18 @@ S3_ENDPOINT_URL=https://s3.example.test
 S3_ACCESS_KEY_ID=...
 S3_SECRET_ACCESS_KEY=...
 SPEECH_DATA_DIR=/srv/speech          # models live in $SPEECH_DATA_DIR/models
+#DAEMON_WORKER_POOLS=gpu             # next to a CPU daemon: see "A pool of its own"
 IDLE_EXIT_AFTER_SECS=900             # see below; 0 never exits
 ```
 
 The pool has no webhook key and no way out, so `REMOTE_ENGINES_ENABLED` is pinned to `false` in its
 compose file: remote engines run on the always-on server, not here.
 
-Plan for this: while a pool machine with remote engines off is live, the API
-stops offering remote models. Routing offers only the models that every live inference worker has
-registered as loadable, and this machine registers none of the remote ones, so requests for them
-are refused until the pool machine stops.
+This machine registers none of the remote models. In a pool of its own that changes nothing for the
+workers of the other pools: their remote models stay available. Inside one pool the limit holds:
+while this machine is live in a pool it shares with workers that have remote engines on, the API
+stops offering that pool's remote models, since routing offers only what every live worker of the
+pool has, and requests for them are refused until this machine stops.
 
 Then install models and start:
 
@@ -72,11 +75,71 @@ docker compose -f compose.pool.yml up -d
 
 The daemon registers in `workers`; `GET /v1/admin/status` on the API shows it with its version.
 
-**Pools are not split by hardware in 0.3.0.** Every inference worker, CPU or GPU, claims from the
-one `inference` pool, so a CPU daemon that is running may take a job before the GPU machine
-does. To make the GPU the inference worker while it is up, stop the CPU server's `speech-daemon`
-for that time, or run the GPU machine as the only inference worker. Separate `gpu` and `cpu`
-pools are planned.
+Without further settings every inference worker, CPU or GPU, claims from the one `inference` pool.
+That fits a GPU machine that is the only inference worker. Next to a CPU daemon either may take any
+job, so give each a pool of its own.
+
+## A pool of its own
+
+Added in 0.4.0. With two inference pools the API decides at submit which of them runs a job. The
+compose files need no edit; set this in the two `.env` files:
+
+```
+# The always-on side (deploy/cpu-server)
+DAEMON_WORKER_POOLS=cpu
+INFERENCE_POOLS=gpu:on_demand,cpu
+
+# The GPU machine (deploy/gpu-vm/compose.pool.yml)
+DAEMON_WORKER_POOLS=gpu
+```
+
+`DAEMON_WORKER_POOLS` is what the compose examples call the inference daemon's `WORKER_POOLS`
+(default `inference`); outside compose set `WORKER_POOLS=gpu`. The names are yours.
+`INFERENCE_POOLS` is read by the API and the housekeeper.
+
+How a job gets its pool:
+
+- One worker runs every stage of a job, so each pool is judged on its own: the models that every
+  live worker **of that pool** has. The two sides may have different models installed.
+- Among the pools that can run the request these decide, in this order: a pinned model or a
+  [routing rule](models.md#choosing-models-routing-rules), the nearest tier, a local recogniser before
+  a remote one, the pool where fewer `preferred` stages (word timings, diarization) are missing, and
+  the order in `INFERENCE_POOLS`. With large models on the GPU and small ones on the CPU,
+  `tier: accurate` goes to the GPU and `tier: fast` to the CPU; what both could run equally well
+  goes to the first pool. A CPU pool without a diarizer still takes `tier: fast` jobs that only
+  prefer speakers: install the aligners and the diarizer in both pools, or let clients require them.
+- The job keeps its pool (`plan.pool` in `GET /v1/jobs/{id}`). It is not moved when the other pool
+  is idle, and a retry runs in the same pool.
+
+`:on_demand` marks a pool whose machine is started when work waits. While none of its workers is
+alive, the API plans with the models its last worker had; the job is accepted and waits in the
+queue. Start the machine once after you set this up, and again after you change its models, so that
+the API knows them. The record of each pool's last worker is kept however long the machine stays
+off (`WORKER_ROWS_KEEP_DAYS` does not delete it).
+
+A pool without the flag is never chosen while it has no live worker, for example while the CPU daemon
+restarts. What the other pool can run goes there meanwhile, so a `tier: fast` job may be planned for
+the GPU and wait for it (a routing rule does not prevent that, since a rule whose model is away is
+passed over; a request that pins a model only the CPU pool has is never sent to the GPU). What only the missing pool could run is
+answered `503 not_ready`, and the client retries. Remove a pool that is gone for good from
+`INFERENCE_POOLS`: as long as it is named, requests for its models get that 503 for ever, not a 422
+that says they cannot run.
+
+`GET /v1/capabilities` shows an on-demand pool without a worker as `available: on_demand` with
+`workers: 0`, and leaves a missing pool without the flag out;
+`specivo-speech doctor` in the API's container checks the two sides against each other
+([`inference_pools`](doctor.md#checks)).
+
+**A pool that does not come back.** Jobs queued for a pool stay queued until a worker claims from it.
+When the GPU machine is gone for good, let another worker serve its pool too, for example
+`DAEMON_WORKER_POOLS=cpu,gpu` on the CPU server (that worker needs the models those jobs were
+planned with; a job whose model is missing fails), and take `gpu` out of `INFERENCE_POOLS` so that no
+new job is planned for it. While that worker serves both pools, a `gpu` job is planned on the models
+every live worker of `gpu` has, its own too. Helping out does not change what the API knows of a GPU
+machine that is off: the last worker that served `gpu` alone counts before one that served it next
+to another pool. The same holds for jobs still queued in `inference` when you rename the
+pools: keep `inference` among the pools of one daemon (`DAEMON_WORKER_POOLS=cpu,inference`) until
+they are done.
 
 ## Standalone
 
@@ -113,10 +176,12 @@ action only logs), before you rely on it: the marker file `/run/speech-gpu-idle`
 an idle exit and not after `systemctl stop`.
 
 Starting the machine when work arrives is the job of a scaler outside the service. It can read
-`speech_jobs_queued{pool="inference"}` from the housekeeper's probe port (`METRICS_PORT`;
+`speech_jobs_queued{pool="inference"}` (with a pool of its own, `pool="gpu"`) from the housekeeper's probe port (`METRICS_PORT`;
 `deploy/observability/targets/` lists the scrape targets) or the queue per pool from
-`GET /v1/admin/status`, and start the machine through the provider. A job submitted while no
-worker is alive waits in the queue; it is not refused.
+`GET /v1/admin/status`, and start the machine through the provider. A job queued for a pool without
+a live worker waits. A new one is accepted only while its models are known: with `:on_demand`
+([above](#a-pool-of-its-own)), or while another worker of the pool is alive; else the answer is
+`503 not_ready`.
 
 ## Memory on the GPU machine
 

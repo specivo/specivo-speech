@@ -476,6 +476,7 @@ COMPOSE_ONLY = {
     "SPEECH_MEDIA_DB_NETWORK": "the name of the media worker's database network (compose)",
     "MEDIA_DB_NETWORK": "the name of the media worker's database network (cpu-server)",
     "SPEECH_METRICS_NETWORKS": "the prefix of the metrics networks' names (compose)",
+    "DAEMON_WORKER_POOLS": "the pools of the inference daemon, its WORKER_POOLS (interpolation)",
     "DATABASE_NAME": "the database name of the bundled PostgreSQL and PgBouncer overlays",
     "PGBOUNCER_POOL_MODE": "the PgBouncer overlay (compose)",
     "PGBOUNCER_DB_HOST": "the PgBouncer overlay (compose)",
@@ -615,7 +616,8 @@ OVERRIDES: dict[tuple[str, str], dict[str, frozenset[str]]] = {
         "8600": frozenset({"cpu-server"}),
     },
     ("daemon", "WORKER_POOLS"): {
-        "inference": frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"}),
+        # The compose files' own name for it (DAEMON_WORKER_POOLS, default inference).
+        "sentinel-daemon_worker_pools": frozenset({"cpu-server", "gpu-vm", "gpu-vm-pool", "local"}),
     },
     ("housekeeper", "BLOB_LOCAL_DIR"): {
         "/data/blobs": frozenset({"cpu-server", "gpu-vm", "local"}),
@@ -738,7 +740,7 @@ REASONS: dict[str, str] = {
     "SCRATCH_DIR": "the scratch volume inside the container",
     "DEVICE": "the engines of this container: CPU in the CPU profiles and the local stack (GPU profiles keep .env's)",
     "COMPUTE_TYPE": "int8 for the CPU daemon",
-    "WORKER_POOLS": "the pool the service serves (inference or media)",
+    "WORKER_POOLS": "the pool the service serves (media, or the inference daemon's DAEMON_WORKER_POOLS)",
     "MODELS_DIR": "the models directory inside the container: /models, mounted there",
     "MODELS_READ_ONLY": "the workers only read the models directory",
     "REALTIME_HOST": "the realtime worker listens on every interface of its container (compose publishes the port)",
@@ -1029,8 +1031,9 @@ def test_the_cpu_server_sizes_do_not_follow_a_copied_env_example(tmp_path: Path)
             "WHISPER_BATCH_SIZE": "4",
             "WORKER_MEMORY_BUDGET_MB": "8600",
             "IDLE_EXIT_AFTER_SECS": "0",
+            "WORKER_POOLS": "inference",
         },
-        "speech-media": {"IDLE_EXIT_AFTER_SECS": "0"},
+        "speech-media": {"IDLE_EXIT_AFTER_SECS": "0", "WORKER_POOLS": "media"},
     }
     for service, wanted in expected.items():
         environment = services[service]["environment"]

@@ -112,7 +112,7 @@ def serve(settings: HousekeeperSettings, stop: threading.Event) -> None:
 def _loops(settings: HousekeeperSettings, worker_id: uuid.UUID, stop: threading.Event) -> None:
     from specivo_speech.blob.factory import open_store
 
-    gauges = QueueGauges()
+    gauges = QueueGauges(settings.inference_pool_names())
     running: list[Any] = []
     try:
         delivery = delivery_config(settings)

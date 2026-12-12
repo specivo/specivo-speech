@@ -230,7 +230,7 @@ jobs = Table(
     Column("type", Text, nullable=False),
     Column("status", Text, nullable=False, server_default=text("'queued'")),
     Column("stage", Text, nullable=True),
-    # The worker pool that runs the job (inference, media, ...); workers claim only
+    # The worker pool that runs the job (media, or an inference pool); workers claim only
     # their configured pools.
     Column("pool", Text, nullable=False, server_default=text("'media'")),
     Column("priority", SmallInteger, nullable=False, server_default=text("5")),
@@ -359,7 +359,7 @@ JOBS_STORAGE_DDL = (
     "ALTER TABLE jobs SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.02, autovacuum_vacuum_threshold = 1000)"
 )
 # A pool name is a plain identifier: part of the notification channel speech_jobs_<pool>
-# (core.settings.POOL_NAME_PATTERN). PostgreSQL only; the length check above is portable.
+# (core.pools.POOL_NAME_PATTERN). PostgreSQL only; the length check above is portable.
 JOBS_POOL_NAME_DDL = "ALTER TABLE jobs ADD CONSTRAINT ck_jobs_pool_name CHECK (pool ~ '^[a-z][a-z0-9_]{0,39}$')"
 event.listen(jobs, "after_create", DDL(JOBS_STORAGE_DDL).execute_if(dialect="postgresql"))
 event.listen(jobs, "after_create", DDL(JOBS_POOL_NAME_DDL).execute_if(dialect="postgresql"))

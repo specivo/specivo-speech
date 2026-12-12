@@ -50,7 +50,7 @@ retried job is admitted again.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -64,6 +64,10 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos import clock, consumption, tenants
 from specivo_speech.store.repos.consumption import Period
 from specivo_speech.store.rows import FileRow, TenantRow
+
+# The pools a job enters. A function is asked only when the pool ceiling is checked: to know
+# the inference pool of a transcription, it has to be planned.
+type Route = Sequence[str] | Callable[[], Sequence[str]]
 
 HOUR_MS = 3_600_000
 GB = 1_000_000_000
@@ -215,13 +219,13 @@ def _alone(held: Any, settings: Settings, audio_ms: int) -> Exceeded | None:
 
 
 def _pool_ceiling(
-    conn: Connection, tenant: TenantContext, settings: Settings, pools: Sequence[str], audio_ms: int
+    conn: Connection, tenant: TenantContext, settings: Settings, pools: Route, audio_ms: int
 ) -> Exceeded | None:
     """The ceiling of every tenant's queued audio, for a tenant at its fair share of it."""
     ceiling = settings.pool_max_queued_hours
     if not ceiling:
         return None
-    for pool in pools:
+    for pool in pools if isinstance(pools, Sequence) else pools():
         queue = consumption.pool_queue(conn, pool, tenant.tenant_id)
         if not _over(queue.audio_ms, audio_ms, ceiling):
             continue
@@ -256,7 +260,7 @@ def lock_tenant(conn: Connection, tenant: TenantContext) -> TenantRow | None:
 
 
 def admit(
-    conn: Connection, tenant: TenantContext, settings: Settings, *, pools: Sequence[str], audio_ms: int | None
+    conn: Connection, tenant: TenantContext, settings: Settings, *, pools: Route, audio_ms: int | None
 ) -> TenantRow:
     """Admit a new job of ``audio_ms`` (None: unknown, counts 0) that enters ``pools``,
     or raise its 429. Locks the tenant's row; returns it (its quotas, default language)."""

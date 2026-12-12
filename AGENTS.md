@@ -43,7 +43,7 @@ runs a job's stages), `cli/`. Tests in
 Rules:
 
 - **Settings:** every environment variable is read in `core/settings.py` (with its parts
-  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py`, `core/settings_webhooks.py`, `core/settings_fetch.py`, `core/settings_remote.py` and `core/settings_database.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
+  `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py`, `core/settings_webhooks.py`, `core/settings_fetch.py`, `core/settings_remote.py`, `core/settings_pools.py` and `core/settings_database.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
   connections use `database_url` (built with `URL.create` from `DATABASE_URL`, which never
   holds credentials, plus `DATABASE_USER` and the password; one driver, psycopg 3, for the
   sync and the async engine), never a hand-formatted connection string. A
@@ -226,8 +226,12 @@ Rules:
   may not be shipped are never in the repository; `MODELS.md` carries the attributions.
 - **Routing:** `pipeline/planner.py` decides at submit which model runs each stage
   (pins, language coverage, `ROUTING_RULES`, the built-in order) against the models
-  every live inference worker registered as loadable (`workers.installed`; any of them
-  may claim the job, so a model only some have is not routed to); what cannot run is a
+  every live worker of one inference pool registered as loadable (`workers.installed`; any of
+  them may claim the job, so a model only some have is not routed to); one worker runs all
+  stages, so `pipeline/pool_choice.py` plans the request per pool of `INFERENCE_POOLS` and the
+  best match (pin or rule, tier, local before remote, fewer missing `preferred` stages, pool
+  order) is the plan's `pool` (`core.pools.planned`; `core/pools.py` holds the names); a request
+  only a pool without live workers could run is 503 `not_ready`; what cannot run is a
   422 then (`unsupported_language`, `language_detection_unavailable`, `model_unavailable`,
   `alignment_unavailable`, `diarization_unavailable`), never a failure in the queue. A
   detected language is routed on its own: the plan holds the detector (`language_id`) and a

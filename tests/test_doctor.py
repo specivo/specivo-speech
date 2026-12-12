@@ -564,6 +564,8 @@ def test_the_connection_checks_of_each_process(db, environ, process: str) -> Non
         expected.add("queue_listen")
     if process == "housekeeper":
         expected.add("service_leases")
+    if process == "api":
+        expected.add("inference_pools")
     if TEST_POOLER:
         expected.add("db_server_tls")  # PgBouncer's own link to the test database
     assert expected <= set(results)

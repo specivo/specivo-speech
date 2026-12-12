@@ -214,7 +214,7 @@ services:
       BLOB_LOCAL_DIR: /data/blobs
       DEVICE: ${DEVICE:-cuda}
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
-      WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
+      WORKER_POOLS: ${DAEMON_WORKER_POOLS:-inference}   # no ffmpeg here: uploads are decoded in the media service
       MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
       # Exit with code 99 after IDLE_EXIT_AFTER_SECS without a job (0 in .env: never). The

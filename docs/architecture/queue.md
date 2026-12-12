@@ -310,9 +310,7 @@ is recovered by any live daemon, with or without a housekeeper.
 
 ## What is not built yet
 
-These are not part of the current release: separate GPU and CPU pools chosen by the planner
-(today there are two pools, `media` and `inference`, so a CPU daemon and a GPU machine claim from
-the same `inference` pool), and a weighted fair share between tenants in the `inference` pool.
+Not part of the current release: a weighted fair share between tenants in the inference pools.
 
 ## What's next
 

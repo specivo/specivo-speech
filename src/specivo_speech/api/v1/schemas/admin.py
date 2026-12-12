@@ -117,7 +117,8 @@ class AdminStatus(ResponseModel):
     database: DatabaseHealth
     blob_store: BlobStoreHealth
     pools: list[PoolStatus] = Field(
-        description="`media`, then `inference`, then any other pool that has open jobs or live workers, by name."
+        description="`media`, then `inference`, then any other pool that `INFERENCE_POOLS` names or that has "
+        "open jobs or live workers, by name."
     )
     workers: list[WorkerStatus] = Field(description="Oldest first.")
 

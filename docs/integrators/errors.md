@@ -49,8 +49,15 @@ Every error of `/v1` has the same body:
 | 422 | `invalid_params` (with `fields`), `unsupported_language`, `language_detection_unavailable` (added in 0.2.0), `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed`, `invalid_ranges` (edits, added in 0.2.0), `preset_unavailable` (conversions and edits, added in 0.3.0: the media workers' ffmpeg lacks the preset's encoder; `details.preset`), `policy_forbids_remote` (added in 0.4.0: a pinned remote model the processing policy does not allow; `details.stage`, `details.model`, `details.vendor`, `details.level`: `deployment`, `request`, `key`, `tenant`, `credential` or `region`) | No |
 | 429 | Added in 0.3.0. `rate_limited`: the key's or tenant's requests per minute, the webhook `test`/`redeliver` limit, or too many failed keys from your address; `queue_full`: the tenant's or the pool's queue limits (`Retry-After` follows the pace of the tenant's own jobs, 5 seconds to 15 minutes); `quota_exceeded`: the tenant's audio of the UTC day or month, or its recognize seconds of the UTC day (`Retry-After` until the next UTC day or month; about a call's deadline when only recognize calls in progress are in the way). See [Rate limits and quotas](limits.md) | Yes, after `Retry-After` |
 | 500 | `internal_error` | Yes |
-| 503 | `not_ready` (no inference worker, the database unavailable; recognize: the pinned models are loading), `busy` (too many uploads or renderings at once; no free database connection within the pool's wait; recognize: the model's waiting room is full, or too many calls of a tenant with a daily quota at the same moment), `webhooks_unavailable` (added in 0.2.0: the deployment has no secret key for webhooks, or webhooks are turned off), `remote_engines_unavailable` (added in 0.4.0: vendor credentials cannot be stored without the deployment's secret key) | Yes, after `Retry-After` |
+| 503 | `not_ready` (no inference worker, or none of those that have the models the request needs; the database unavailable; recognize: the pinned models are loading), `busy` (too many uploads or renderings at once; no free database connection within the pool's wait; recognize: the model's waiting room is full, or too many calls of a tenant with a daily quota at the same moment), `webhooks_unavailable` (added in 0.2.0: the deployment has no secret key for webhooks, or webhooks are turned off), `remote_engines_unavailable` (added in 0.4.0: vendor credentials cannot be stored without the deployment's secret key) | Yes, after `Retry-After` |
 | 504 | `deadline_exceeded` (recognize, added in 0.2.0): no result within the deadline | Yes |
+
+Added in 0.4.0: a deployment can run its models in several worker pools, and one pool runs a whole
+job. `unsupported_language`, `language_detection_unavailable`, `model_unavailable`,
+`alignment_unavailable` and `diarization_unavailable` then carry `details.reason: no_single_pool`
+when everything the request needs is installed, but not in one pool, for example a pinned recogniser
+in one and the required diarizer in another. Change the pins, or ask for less (`preferred` instead of
+`required`); `GET /v1/capabilities` lists the pools of each model (`models[].pools`).
 
 `invalid_language` and `format_unavailable` are reserved codes, not raised in this release.
 

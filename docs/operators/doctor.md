@@ -41,6 +41,7 @@ Each is `pass`, `warn`, `fail` or `skip` (not applicable here, e.g. not Linux).
 | `schema` | all | not at this version's head | |
 | `db_role` | all | a superuser; the process's role lacks a right | the schema owner; another role than the process's (a daemon's follows `WORKER_POOLS`: `speech_media` for the media pool alone, else `speech_worker`); more rights than the matrix |
 | `schema_owner` | all | | the tables' owner is a superuser |
+| `inference_pools` | API (PostgreSQL) | the worker rows cannot be read | Added in 0.4.0. A pool of `INFERENCE_POOLS` has no live worker (one marked `on_demand`: never had a worker, so its models are unknown); a live worker claims from a pool `INFERENCE_POOLS` does not name. With the default setting and no inference worker at all it passes and says so |
 | `migrate_on_start` | api, daemon, media, housekeeper | `true` with a data role | `true` with the owner |
 | `db_url` | all | `DATABASE_URL` unset, not PostgreSQL, or holding credentials (also `MIGRATION_DATABASE_URL`) | `options=` in `DATABASE_URL` behind a pooler: PgBouncer refuses it unless `ignore_startup_parameters` or `track_extra_parameters` lists it; use `ALTER ROLE ... SET` |
 | `db_tls` | all | TLS not in use to a remote host; the client key (`sslkey`) cannot be read | `sslmode=disable` to a remote host; `verify-ca`, or a weaker mode than `verify-full`; a client key readable by others. A Unix socket, loopback and the bundled hosts `postgres` and `pgbouncer` pass. Behind a pooler this is the link to the pooler |

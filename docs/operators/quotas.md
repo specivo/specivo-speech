@@ -189,7 +189,7 @@ pool (never which, nor how much). Leave the ceiling off where that must not be k
 The time the tenant needs to make room, at its own pace: the batch jobs it finished in the last hour
 (their number for `max_queued_jobs`, the length of their inputs for the audio limits) over the time
 since the first of them. For the pool's ceiling only jobs that ended in that pool count:
-conversions and edits for `media`, transcriptions for `inference`. Room means at most an empty queue
+conversions and edits for `media`, the transcriptions that ran in it for an inference pool. Room means at most an empty queue
 of its own. The answer is at least 5 seconds and at most 15 minutes. With fewer than two such jobs in
 the last hour it is `QUEUE_FULL_RETRY_AFTER_SECS` (60). Other tenants matter only through the size of
 the fair share.

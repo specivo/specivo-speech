@@ -274,7 +274,7 @@ services:
       MODELS_READ_ONLY: "true"
       DEVICE: cpu
       COMPUTE_TYPE: int8
-      WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
+      WORKER_POOLS: ${DAEMON_WORKER_POOLS:-inference}   # no ffmpeg here: uploads are decoded in the media service
     # Read-only root. Models are read from /models, results go to the blob store; with S3 the
     # copy of a job's input is on this disk-backed volume. /tmp: small library caches.
     read_only: true

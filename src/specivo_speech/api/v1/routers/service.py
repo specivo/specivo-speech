@@ -84,9 +84,9 @@ async def get_capabilities(principal: Reader, settings: ApiSettings) -> Capabili
     """The models the running workers have installed, the pools, and the coverage table: for each language,
     which recognisers, aligners and language detection there are. A transcription is planned against
     exactly this, so a client can see before it submits that a language has no aligner here. Empty
-    `models` while no inference worker is running. Remote models are listed only when the deployment, the
-    tenant's vendor allow-list and this key allow their vendor and a credential exists (`features.remote_engines`;
-    added in 0.4.0)."""
+    `models` while no inference worker is running; a pool with `available: on_demand` keeps the models of
+    its last worker. Remote models are listed only when the deployment, the tenant's vendor allow-list and
+    this key allow their vendor and a credential exists (`features.remote_engines`; added in 0.4.0)."""
     return capabilities.capabilities(await _snapshot(settings, principal), settings)
 
 

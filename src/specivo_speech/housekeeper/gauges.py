@@ -16,25 +16,26 @@ database's clock.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 
 from sqlalchemy import Connection
 
 from specivo_speech.core import metrics, pools
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import clock, jobs, webhook_deliveries, workers
+from specivo_speech.store.repos.workers import LIVE_WORKER_SECS
 
 log = logging.getLogger("housekeeper.gauges")
 
 QUEUE_GAUGES_SECS = 15.0
-# A worker heard from within this many seconds is alive (as in GET /v1/admin/status).
-LIVE_WORKER_SECS = 300.0
 
 
 class QueueGauges:
     """Sets the gauges from one read; remembers the label sets it has set."""
 
-    def __init__(self) -> None:
-        self._pools: set[str] = {pools.MEDIA, pools.INFERENCE}
+    def __init__(self, inference_pools: Iterable[str] = ()) -> None:
+        """``inference_pools``: those of ``INFERENCE_POOLS``, exported at 0 before their first job."""
+        self._pools: set[str] = {pools.MEDIA, pools.INFERENCE, *inference_pools}
         self._workers: set[tuple[str, str]] = set()
 
     def refresh(self) -> bool:
