@@ -29,7 +29,6 @@ from specivo_speech.api.auth import Principal
 from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldCode, FieldError, invalid_params, retry_later
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
-from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.common import RequestModel
 from specivo_speech.api.v1.schemas.files import FileName
 from specivo_speech.api.v1.schemas.transcriptions import (
@@ -49,13 +48,13 @@ from specivo_speech.api.v1.services.creates import (
     create_from_upload,
     discard_upload,
     idempotent,
-    job_location,
+    job_created,
     store_upload,
     upload_body_limit,
 )
 from specivo_speech.api.v1.services.files import FileFields, new_file, readable
 from specivo_speech.blob.base import BlobStore, TenantBlobs
-from specivo_speech.core import pools, quotas
+from specivo_speech.core import pools, quotas, tracing
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.retention import new_job_expiry, source_expiry
 from specivo_speech.core.settings import Settings
@@ -225,15 +224,12 @@ class _Submit:
                 webhook_endpoint_id=self.options.webhook_endpoint_id,
                 metadata=self.options.metadata,
                 audio_ms=audio_ms,
+                trace_parent=tracing.current_traceparent(),
             ),
         )
         job_events.add(conn, tenant, job.id, "created", {"input_file_id": str(file_id)})
         self.idem.complete(conn, Created(JOB, job.id, 202, self.request_hash))
         return job
-
-
-def _answer(job: JobRow) -> Answer:
-    return Answer(202, job_resource(job), job_location(job.id))
 
 
 # -- JSON: a file uploaded before ----------------------------------------------------
@@ -257,7 +253,7 @@ async def _from_json(
     async def create() -> Answer:
         async with abegin(tenant) as conn:
             job = await conn.run_sync(_for_file, tenant, body, submit)
-        return _answer(job)
+        return job_created(job)
 
     async def unused() -> str:
         return request_hash
@@ -317,7 +313,7 @@ class _Multipart:
         except BaseException as exc:
             await discard_upload(self.blobs, stored, exc)
             raise
-        return _answer(job)
+        return job_created(job)
 
 
 def _room_for_one_more(conn: Connection, tenant: TenantContext, settings: Settings) -> None:

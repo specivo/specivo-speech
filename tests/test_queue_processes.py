@@ -115,7 +115,12 @@ def _submit(tenant: Tenant, data: Path) -> uuid.UUID:
             conn,
             tenant.context,
             jobs.NewJob(
-                id=new_id(), request=request, plan=helpers.plan_of(request), input_file_id=file_id, pool="inference"
+                id=new_id(),
+                request=request,
+                plan=helpers.plan_of(request),
+                input_file_id=file_id,
+                pool="inference",
+                trace_parent=None,
             ),
         ).id
 

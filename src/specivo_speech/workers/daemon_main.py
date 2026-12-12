@@ -40,6 +40,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from specivo_speech.core import logs, metrics, observability, pools
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import DaemonSettings, load_daemon_settings
@@ -118,7 +119,7 @@ def _harden(settings: DaemonSettings, config: QueueConfig) -> None:
     try:
         sandbox.check(settings.media_sandbox)
     except sandbox.SandboxUnavailable as exc:
-        log.error("%s", exc)
+        log.error("%s", safe_error(exc))
         sys.exit(1)
 
 
@@ -232,7 +233,7 @@ def _load_warm(manager: Any, warm: tuple[str, ...]) -> None:
     try:
         manager.load_warm()
     except Exception as exc:
-        log.error("WARM_MODELS could not be loaded: %s", exc)
+        log.error("WARM_MODELS could not be loaded: %s", safe_error(exc), exc_info=exc)
         sys.exit(2)
 
 
@@ -301,7 +302,7 @@ def mark_stopped(worker_id: uuid.UUID) -> None:
     try:
         report_state(worker_id, "stopped", [])
     except Exception as exc:
-        log.warning("Could not mark the worker stopped: %s", exc)
+        log.warning("Could not mark the worker stopped: %s", safe_error(exc))
 
 
 def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.UUID) -> str:
@@ -317,7 +318,7 @@ def _scratch_dir(settings: DaemonSettings, config: QueueConfig, worker_id: uuid.
             live = {w.id for w in workers.list_live(conn, 2 * config.lease_secs)}
         scratch.remove_stale(base, live | {worker_id}, min_age_secs=config.lease_secs)
     except Exception as exc:
-        log.warning("Could not clean the scratch directory: %s", str(exc).strip()[:200])
+        log.warning("Could not clean the scratch directory: %s", safe_error(exc))
     return str(scratch.worker_dir(base, worker_id))
 
 

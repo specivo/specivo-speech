@@ -247,7 +247,7 @@ class TestPoolShare:
     def _queue(tenant: Tenant, hours: int, pool: str = "media") -> None:
         with begin(tenant.context) as conn:
             for _ in range(hours):
-                new = jobs.NewJob(id=new_id(), request={}, pool=pool, audio_ms=HOUR_MS)
+                new = jobs.NewJob(id=new_id(), request={}, pool=pool, audio_ms=HOUR_MS, trace_parent=None)
                 jobs.create(conn, tenant.context, new)
 
     async def test_one_tenant_may_use_the_whole_ceiling(self, client: AsyncClient, north: Tenant) -> None:
@@ -373,7 +373,9 @@ class TestRetryAfter:
         with guard.unguarded(), begin() as conn:
             conn.execute(update(jobs_table).where(jobs_table.c.id == job).values(audio_ms=HOUR_MS * 2))
             done = jobs.create(
-                conn, north.context, jobs.NewJob(new_id(), {}, type="conversion", pool="media", audio_ms=HOUR_MS)
+                conn,
+                north.context,
+                jobs.NewJob(new_id(), {}, type="conversion", pool="media", audio_ms=HOUR_MS, trace_parent=None),
             )
             assert jobs.cancel(conn, north.context, done.id) is not None
         self._finished(north, [10, 5], audio_ms=6 * HOUR_MS, job_id=done.id)

@@ -27,7 +27,9 @@ HOUR = 3600.0
 
 def _job(tenant: Tenant, priority: int = 5, pool: str = "inference") -> uuid.UUID:
     with begin() as conn:
-        return jobs.create(conn, tenant.context, jobs.NewJob(id=new_id(), request={}, priority=priority, pool=pool)).id
+        return jobs.create(
+            conn, tenant.context, jobs.NewJob(id=new_id(), request={}, priority=priority, pool=pool, trace_parent=None)
+        ).id
 
 
 def _claim(policy: claiming.ClaimPolicy, pools: tuple[str, ...] = ("inference",)) -> uuid.UUID | None:

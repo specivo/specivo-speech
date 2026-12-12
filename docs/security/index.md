@@ -77,9 +77,10 @@ limits as the API does.
   transcript text, client file names, `client_ref` or `metadata` values, or key material. A
   failed job records `{code, message, retryable}` with a fixed message per code. Since 0.3.0
   the server log of a failed job holds its stack and the type of each exception in the chain,
-  but not their messages: an engine error could quote the transcript. Other warning lines keep
-  database, blob store and storage error texts, cut at 200 characters. The access log of the API is off unless
-  `--access-log` is given, and drops query strings.
+  but not their messages: an engine error could quote the transcript. Every other line about
+  an error is the same: its type and a code (an SQLSTATE, an S3 error code, an operating system
+  error name), and a message only where the service wrote it itself. The access log of the API
+  is off unless `--access-log` is given, and drops query strings.
 - **Nothing private in metrics or traces** (added in 0.3.0). Metric labels hold bounded values
   (routes as templates, codes, pools, model ids); no job, file, key or request id. The tenant
   label is off unless `METRICS_TENANT_LABEL=true`, and then holds the tenant's id, never its

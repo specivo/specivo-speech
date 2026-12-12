@@ -30,6 +30,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from specivo_speech.core import operator_only
+from specivo_speech.core.error_text import OwnMessage
 from specivo_speech.core.models_dir import CACHE_SUBDIRS
 from specivo_speech.core.remote_policy import Endpoint, endpoints_of
 from specivo_speech.core.settings import ConfigurationError
@@ -87,7 +88,7 @@ class CatalogueError(ConfigurationError):
     """A catalogue or overlay file is not valid (the message names the file and field)."""
 
 
-class UnknownModel(ValueError):
+class UnknownModel(OwnMessage, ValueError):
     """A model id the catalogue does not have, or of another kind than asked (a job's
     plan names it: the API's and the worker's catalogues differ). Not retried."""
 

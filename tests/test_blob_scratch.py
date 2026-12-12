@@ -40,6 +40,13 @@ def test_directories_of_workers_that_no_longer_run_are_removed(tmp_path: Path) -
     assert other.exists() and upper.exists()
 
 
+def test_a_scratch_directory_that_cannot_be_read_is_named(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    base = tmp_path / "scratch"
+    base.write_bytes(b"not a directory")
+    assert scratch.remove_stale(base, set()) == 0
+    assert f"the scratch directory {base}: NotADirectoryError (ENOTDIR)" in caplog.text
+
+
 def test_a_recent_directory_is_left_alone(tmp_path: Path) -> None:
     """A worker registered a moment ago may not be in the live list yet."""
     fresh, old = new_id(), new_id()

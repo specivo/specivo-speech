@@ -23,14 +23,13 @@ from sqlalchemy import Connection
 
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldError, invalid_params
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
-from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.edits import EditRequest
 from specivo_speech.api.v1.services import admission, edit_segments, forms, reservations, retention, webhooks
 from specivo_speech.api.v1.services.conversions import check_against_media, check_preset, check_priority, field_error
-from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_location
+from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_created
 from specivo_speech.api.v1.services.files import readable
 from specivo_speech.blob.base import BlobStore
-from specivo_speech.core import conversions, edits, output_sizes, pools
+from specivo_speech.core import conversions, edits, output_sizes, pools, tracing
 from specivo_speech.core.audio_header import Header
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.retention import new_job_expiry
@@ -160,6 +159,7 @@ class _Submit:
                 metadata=self.body.metadata,
                 audio_ms=audio_ms,
                 reserved_bytes=reserved,
+                trace_parent=tracing.current_traceparent(),
             ),
         )
         job_events.add(conn, tenant, job.id, "created", {"input_file_id": str(file.id)})
@@ -189,7 +189,7 @@ async def create(
         )
         async with abegin(tenant) as conn:
             job = await conn.run_sync(resolved, tenant)
-        return Answer(202, job_resource(job), job_location(job.id))
+        return job_created(job)
 
     async def known() -> str:
         return request_hash

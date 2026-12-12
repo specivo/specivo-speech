@@ -22,12 +22,15 @@ from specivo_speech.api.v1.schemas.jobs import JobResource
 from specivo_speech.api.v1.services.forms import FormReader
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import TenantBlobs, TooLarge
+from specivo_speech.core import metrics
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin, commit_outcome_unknown
 from specivo_speech.store.repos import files, jobs, transcripts, url_fetches
 from specivo_speech.store.repos.idempotency import IdempotencyRow
+from specivo_speech.store.rows import JobRow
 
 log = logging.getLogger("api.creates")
 
@@ -57,6 +60,13 @@ def file_location(file_id: uuid.UUID) -> str:
 
 def job_location(job_id: uuid.UUID) -> str:
     return f"/v1/jobs/{job_id}"
+
+
+def job_created(job: JobRow) -> Answer:
+    """The answer to the request that created ``job``, once its transaction is committed; the
+    job counts in ``speech_jobs_submitted_total`` here, so one rolled back never does."""
+    metrics.JOBS_SUBMITTED.labels(metrics.label(job.type), metrics.label(job.pool)).inc()
+    return Answer(202, job_resource(job), job_location(job.id))
 
 
 async def idempotent(
@@ -171,4 +181,4 @@ async def discard_upload(blobs: TenantBlobs, stored: StoredUpload, error: BaseEx
         await blob_io(blobs.delete, stored.key)
     except Exception as exc:
         # An orphan; the blob sweep removes it.
-        log.warning("Could not remove the content of upload %s: %s", stored.file_id, str(exc).strip()[:200])
+        log.warning("Could not remove the content of upload %s: %s", stored.file_id, safe_error(exc))

@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import uuid
 
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import leases
 
@@ -65,4 +66,4 @@ class RunLease:
             with begin() as conn:
                 leases.release(conn, self.name, self.holder)
         except Exception as exc:
-            log.warning("Could not release the lease %s: %s", self.name, str(exc).strip()[:200])
+            log.warning("Could not release the lease %s: %s", self.name, safe_error(exc))

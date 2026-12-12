@@ -30,6 +30,7 @@ from collections.abc import Collection, Generator
 from contextlib import contextmanager
 
 from specivo_speech.core import metrics, pools
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.failures import WORKER_CRASHED, job_cancelled, job_failed
@@ -78,7 +79,7 @@ def recover_expired_leases(
         try:
             outcome = _recover_one(found, max_lease_losses)
         except Exception as exc:
-            log.warning("Could not recover job %s: %s", found.id, str(exc).strip()[:200])
+            log.warning("Could not recover job %s: %s", found.id, safe_error(exc))
             continue
         if outcome is not None:
             recovered.append((found, outcome))
@@ -185,5 +186,5 @@ class LeaseRecovery:
                     prune_worker_rows(self._config.worker_rows_keep_secs)
                     next_prune = time.monotonic() + _PRUNE_EVERY_SECS
             except Exception as exc:
-                log.warning("Lease recovery failed: %s", str(exc).strip()[:200])
+                log.warning("Lease recovery failed: %s", safe_error(exc))
             self._stop.wait(self._config.sweep_secs)

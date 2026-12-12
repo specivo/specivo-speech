@@ -8,12 +8,15 @@ nullability. Alembic's own comparison runs as well; the catalog test is the stri
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 
+import psycopg
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import Engine, event, insert, inspect, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
 from specivo_speech.store import guard, migrate
@@ -544,3 +547,18 @@ def test_the_parking_revision_upgrades_and_downgrades_with_data(store_engines: E
         assert all(row.reserved_bytes is None for row in rows.values())
     finally:
         reset_schema(store_engines)
+
+
+def test_the_wait_for_the_database_says_why(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    def down(migrate_on_start: bool) -> None:
+        raise OperationalError(
+            "SELECT 1", {}, psycopg.OperationalError("connection to marker failed: Connection refused")
+        )
+
+    monkeypatch.setattr(migrate, "prepare_schema", down)
+    caplog.set_level("INFO")
+    why = "OperationalError (OperationalError, connection_refused)"
+    with pytest.raises(migrate.MigrationError) as raised:
+        migrate.wait_for_schema(True, threading.Event(), max_wait_secs=0.05)
+    assert str(raised.value) == f"PostgreSQL not ready after 0s: {why}"
+    assert "Waiting for PostgreSQL" in caplog.text and why in caplog.text and "marker" not in caplog.text

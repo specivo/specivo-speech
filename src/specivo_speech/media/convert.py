@@ -50,6 +50,7 @@ from specivo_speech.core.conversions import (
     Preset,
     source_problems,
 )
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.output_sizes import ARCHIVE_DEFAULT_RATE, ARCHIVE_MAX_RATE, BITRATE_KBPS, RECOGNITION_RATE
 from specivo_speech.media import probe as media_probe
@@ -435,7 +436,7 @@ def _past_end(run: _Run, exc: MediaRefused) -> MediaRefused:
 
 
 def refusal(exc: ToolFailed) -> MediaRefused:
-    log.debug("ffmpeg refused a file: %s", exc.result.stderr[-2000:])
+    log.debug("ffmpeg refused a file: %s", safe_error(exc))
     if exc.reason in LIMIT_REASONS:
         return MediaRefused("media_limit_exceeded", f"conversion {exc.reason}")
     return MediaRefused("unsupported_input", f"conversion {exc.reason}", crashed=exc.reason == "crash")

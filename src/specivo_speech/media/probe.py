@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from specivo_speech.core import conversions
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media.formats import FILE_PROBE, FILE_STREAMS, looks_like_playlist
 from specivo_speech.media.policy import MediaPolicy
@@ -171,7 +172,7 @@ def _run(path: Path, workdir: Path, policy: MediaPolicy, stop: Callable[[], bool
     except ToolFailed as exc:
         if exc.reason == "signal":
             raise
-        log.debug("ffprobe refused a file: %s", exc.result.stderr[-2000:])
+        log.debug("ffprobe refused a file: %s", safe_error(exc))
         raise _refusal(exc) from exc
     return result.stdout
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from specivo_speech.core.error_text import OwnMessage
+
 
 class PermanentFileError(Exception):
     """Retrying the file cannot help: the input or the request itself is wrong.
@@ -34,7 +36,7 @@ class FileInUse(Exception):  # noqa: N818 (an outcome, not a failure)
     """A file to delete, or one that would go with it, is read by a queued or running job."""
 
 
-class ScratchFull(RuntimeError):
+class ScratchFull(OwnMessage, RuntimeError):
     """Not enough room in the scratch directory for this file now (retried later)."""
 
 
@@ -73,8 +75,9 @@ MEDIA_REFUSALS: dict[str, str] = {
 MEDIA_FAILED = ("media_failed", MEDIA_REFUSALS["media_failed"])
 
 
-class MediaRefused(PermanentFileError):
-    """The media worker refused the file: ``code`` is one of ``MEDIA_REFUSALS``."""
+class MediaRefused(OwnMessage, PermanentFileError):
+    """The media worker refused the file: ``code`` is one of ``MEDIA_REFUSALS``; ``detail`` is
+    made of fixed words and numbers (it is logged)."""
 
     def __init__(self, code: str, detail: str = "", *, crashed: bool = False) -> None:
         if code not in MEDIA_REFUSALS:

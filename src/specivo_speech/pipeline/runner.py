@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from specivo_speech.core import metrics, tracing
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.pipeline.drivers import DRIVERS, Carry, Route, RouteLoadFailed, halve_batch
 from specivo_speech.pipeline.records import FAILED, StageRecord
 from specivo_speech.pipeline.retry import RetryPolicy
@@ -318,7 +319,9 @@ class Runner:
         try:
             data = self.journal.load_checkpoint(str(planned.stage))
         except Exception as exc:  # best effort: the stage runs again
-            log.warning("Job %s: the checkpoint of stage %s could not be read: %s", self.job_id, planned.stage, exc)
+            log.warning(
+                "Job %s: the checkpoint of stage %s could not be read: %s", self.job_id, planned.stage, safe_error(exc)
+            )
             data = None
         output = codec.load(planned.stage, data) if data is not None else None
         if data is None or output is None:
@@ -387,7 +390,9 @@ class Runner:
         except StageStopped:
             raise
         except Exception as exc:
-            log.warning("Job %s: the checkpoint of stage %s was not stored: %s", self.job_id, planned.stage, exc)
+            log.warning(
+                "Job %s: the checkpoint of stage %s was not stored: %s", self.job_id, planned.stage, safe_error(exc)
+            )
 
     def _tries(self, index: int, planned: PlannedStage, state: PipelineState) -> tuple[Any, int, float]:
         """The stage's output, the tries it took, and the seconds they ran (the waits
@@ -434,7 +439,12 @@ class Runner:
             try:
                 self._set(index, record, event)
             except Exception as journal_error:  # the stage's own error is the one that counts
-                log.warning("Job %s: the failure of stage %s was not recorded: %s", self.job_id, stage, journal_error)
+                log.warning(
+                    "Job %s: the failure of stage %s was not recorded: %s",
+                    self.job_id,
+                    stage,
+                    safe_error(journal_error),
+                )
             raise StageFailed(stage, exc) from exc
         log.warning("Job %s: preferred stage %s failed (%s); going on", self.job_id, stage, type(exc).__name__)
         # A permanent failure keeps its own code (``alignment_unavailable``: no model

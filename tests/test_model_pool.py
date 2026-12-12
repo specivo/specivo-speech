@@ -300,6 +300,20 @@ def test_warm_models_are_pinned_and_must_fit(rig: Rig) -> None:
         rig.pool(host_mb=3500, warm=("rec-a", "rec-c")).load_warm()
 
 
+def test_the_log_names_the_warm_model_that_failed(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    p = rig.pool(host_mb=2100, warm=("rec-a",))
+
+    def broken(slot: object) -> None:
+        raise RuntimeError("a library's words")
+
+    monkeypatch.setattr(p, "_ensure", broken)
+    with pytest.raises(RuntimeError):
+        p.load_warm()
+    assert "Warm model rec-a could not be loaded" in caplog.text and "library" not in caplog.text
+
+
 def test_a_warm_model_that_cannot_load_here_stops_the_start(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("specivo_speech.registry.installed.loadable_ids", lambda cat, models_dir, devices: ["vad"])
     p = rig.pool(host_mb=4000, warm=("vad", "rec-a"))
@@ -570,6 +584,19 @@ def test_the_daemon_builds_the_pool_from_its_settings_and_stops_on_bad_warm_mode
     with pytest.raises(SystemExit) as stopped:
         daemon_main._load_warm(Broken(), ("whisper-base",))
     assert stopped.value.code == 2
+
+
+def test_a_failed_warm_load_is_logged_with_its_stack(caplog: pytest.LogCaptureFixture) -> None:
+    from specivo_speech.workers import daemon_main
+
+    class Broken:
+        def load_warm(self) -> None:
+            raise RuntimeError("a library's words")
+
+    with pytest.raises(SystemExit):
+        daemon_main._load_warm(Broken(), ("whisper-base",))
+    (record,) = [r for r in caplog.records if "WARM_MODELS" in r.message]
+    assert record.exc_info is not None and "library" not in record.message
 
 
 def test_the_cpu_server_examples_realtime_budget_holds_its_pinned_model() -> None:

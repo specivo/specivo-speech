@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 import uvicorn
 
 from specivo_speech.core import logs, metrics, observability, settings_local
+from specivo_speech.core.server_logs import uvicorn_log_config
 from specivo_speech.core.settings import (
     ConfigurationError,
     DaemonSettings,
@@ -234,6 +235,7 @@ def _server_config(manager: Any) -> uvicorn.Config:
     return uvicorn.Config(
         build_app(models, recognize),
         access_log=False,
+        log_config=uvicorn_log_config(recognize),
         proxy_headers=False,
         timeout_graceful_shutdown=_DRAIN_SECS,
     )

@@ -7,6 +7,7 @@ file of its own.
 from __future__ import annotations
 
 import asyncio
+import errno
 import threading
 import time
 from collections.abc import Iterator
@@ -146,7 +147,9 @@ def test_a_lock_held_too_long_is_told_apart(settings: DatabaseSettings, eng: Eng
             conn.execute(text("SELECT 1"))
     assert sqlite.is_locked(locked.value) and store_engine.db_unreachable(locked.value)
     assert store_engine.unreachable_reason(locked.value) == "Database locked by another transaction for over 10s"
-    assert store_engine.unreachable_reason(OSError("refused")) == "Database unreachable (refused)"
+    assert store_engine.unreachable_reason(ConnectionRefusedError(errno.ECONNREFUSED, "db.example")) == (
+        "Database unreachable (ConnectionRefusedError (ECONNREFUSED))"
+    )
     assert not sqlite.is_locked(ValueError())
 
 

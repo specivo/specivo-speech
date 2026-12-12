@@ -37,6 +37,7 @@ from alembic.util.exc import CommandError
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.pool import NullPool
 
+from specivo_speech.core.error_text import OwnMessage, safe_error
 from specivo_speech.store import sqlite
 
 log = logging.getLogger("migrate")
@@ -47,7 +48,7 @@ ALEMBIC_DIR = Path(__file__).parent / "alembic"
 MIGRATION_LOCK_KEY = 7_211_934_001
 
 
-class MigrationError(RuntimeError):
+class MigrationError(OwnMessage, RuntimeError):
     pass
 
 
@@ -231,7 +232,7 @@ def move_to(revision: str, engine: Engine | None = None) -> None:
 def wait_for_schema(migrate_on_start: bool, stop: threading.Event, max_wait_secs: float = 60) -> bool:
     """At a daemon's start: wait until PostgreSQL answers (backing off up to 10 s), then
     ``prepare_schema``. False when ``stop`` was set meanwhile (a signal during the start);
-    ``RuntimeError`` when the database is not ready within ``max_wait_secs``."""
+    ``MigrationError`` when the database is not ready within ``max_wait_secs``."""
     from sqlalchemy.exc import OperationalError
 
     deadline = time.monotonic() + max_wait_secs
@@ -243,8 +244,8 @@ def wait_for_schema(migrate_on_start: bool, stop: threading.Event, max_wait_secs
         except OperationalError as exc:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RuntimeError(f"PostgreSQL not ready after {max_wait_secs:.0f}s: {exc}") from exc
-            log.info("Waiting for PostgreSQL (%.0fs left)", remaining)
+                raise MigrationError(f"PostgreSQL not ready after {max_wait_secs:.0f}s: {safe_error(exc)}") from exc
+            log.info("Waiting for PostgreSQL (%.0fs left): %s", remaining, safe_error(exc))
             stop.wait(min(delay, remaining))
             delay = min(delay * 2, 10.0)
     return False

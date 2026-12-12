@@ -12,7 +12,9 @@ Spans:
 - ``job`` for each claim of a job by a worker, a child of the request that created the
   job (its ``traceparent`` is stored on the job row, ``jobs.trace_parent``), hours later
   if need be; under it one ``stage`` span per stage that runs, ``model.load`` and
-  ``media.tool``.
+  ``media.tool``;
+- ``webhook.delivery`` (client) for each attempt to deliver a webhook, in the trace of the
+  job it is about. The receiver is a third party: it gets no ``traceparent``.
 
 A job stores the ``traceparent`` to continue also when this API process traces nothing:
 the client's own one, so the workers' spans still join the client's trace.
@@ -28,7 +30,7 @@ import contextvars
 import re
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 
 from specivo_speech.core.settings_base import ConfigurationError
 from specivo_speech.core.settings_observability import ObservabilitySettings
@@ -57,11 +59,19 @@ ATTRIBUTES = frozenset(
         "error.type",
         "media.operation",
         "media.result",
+        "webhook.delivery.id",
+        "webhook.endpoint.id",
+        "webhook.event.type",
+        "webhook.attempt",
     }
 )
 
 # The traceparent a job created now should carry (set per request by the API).
 _incoming: contextvars.ContextVar[str | None] = contextvars.ContextVar("speech_traceparent", default=None)
+
+
+# Who the span is for: a step inside the process, an answered request, a call to another service.
+Kind = Literal["internal", "server", "client"]
 
 
 class _State:
@@ -155,9 +165,18 @@ class Span:
         self.set("error.code", code)
         self._span.set_status(Status(StatusCode.ERROR, type(error).__name__))
 
+    def refused(self, code: str) -> None:
+        """Ended with an error code and no exception."""
+        if self._span is None:
+            return
+        from opentelemetry.trace import Status, StatusCode
+
+        self.set("error.code", code)
+        self._span.set_status(Status(StatusCode.ERROR, code))
+
 
 @contextmanager
-def span(name: str, *, parent: str | None = None, server: bool = False, **attributes: object) -> Generator[Span]:
+def span(name: str, *, parent: str | None = None, kind: Kind = "internal", **attributes: object) -> Generator[Span]:
     """A span (a no-op without tracing). ``parent``: a ``traceparent`` to continue (a
     stored job's, a request's header); else the current span's child. Attribute keys are
     written with ``_`` for ``.`` (``job_id`` is ``job.id``)."""
@@ -168,11 +187,12 @@ def span(name: str, *, parent: str | None = None, server: bool = False, **attrib
     from opentelemetry.trace import SpanKind
 
     context = _state.propagator.extract({"traceparent": parent}) if valid_traceparent(parent) else None
-    kind = SpanKind.SERVER if server else SpanKind.INTERNAL
     # Neither the exception (an event) nor its message (the status description) is
     # recorded: either could quote content. ``failed`` records the type.
     start = tracer.start_as_current_span
-    with start(name, context=context, kind=kind, record_exception=False, set_status_on_exception=False) as current:
+    with start(
+        name, context=context, kind=SpanKind[kind.upper()], record_exception=False, set_status_on_exception=False
+    ) as current:
         handle = Span(current)
         for key, value in attributes.items():
             handle.set(key.replace("_", "."), value)

@@ -38,6 +38,7 @@ from collections.abc import Generator
 from pathlib import Path
 
 from specivo_speech.core import operator_only
+from specivo_speech.core.error_text import OwnMessage
 from specivo_speech.core.settings import ConfigurationError, EngineSettings, load_engine_settings
 
 log = logging.getLogger("models_dir")
@@ -80,7 +81,7 @@ class ModelsDirError(ConfigurationError):
     """The models directory cannot be used by this process (the message says why and how to fix it)."""
 
 
-class ModelNotInstalled(RuntimeError):
+class ModelNotInstalled(OwnMessage, RuntimeError):
     """A model is not installed in the models directory. Not a property of the file: the
     job's retry may find it once the operator has installed it."""
 

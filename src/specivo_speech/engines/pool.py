@@ -58,6 +58,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from specivo_speech.core import metrics, tracing
+from specivo_speech.core.error_text import OwnMessage, safe_error
 from specivo_speech.engines import memory
 from specivo_speech.registry import installed
 from specivo_speech.registry.catalogue import Catalogue, ModelEntry, UnknownModel, primary
@@ -131,7 +132,7 @@ ADAPTERS: dict[str, Callable[[], Any]] = {
 }
 
 
-class ModelDoesNotFit(RuntimeError):
+class ModelDoesNotFit(OwnMessage, RuntimeError):
     """A model needs more memory than the budget leaves beside the warm models."""
 
 
@@ -322,21 +323,28 @@ class ModelPool:
 
     def _load_each_warm(self, loadable: set[str]) -> None:
         for model_id in self.warm:
-            entry = self.catalogue.require(model_id)
-            if model_id not in loadable and self._fits_ever(entry):
+            try:
+                self._load_warm_one(model_id, model_id in loadable)
+            except Exception:
+                log.error("Warm model %s could not be loaded", model_id)  # the caller logs why
+                raise
+
+    def _load_warm_one(self, model_id: str, loadable: bool) -> None:
+        entry = self.catalogue.require(model_id)
+        if not loadable and self._fits_ever(entry):
+            raise ModelDoesNotFit(
+                f"WARM_MODELS: {model_id} cannot load on this worker: not installed, licence not "
+                f"accepted, or not listed for its device ('specivo-speech models list' shows why)"
+            )
+        slot = self._slot(entry.kind, model_id)
+        with self._lock:
+            if not self._fits_ever(entry, slot):
                 raise ModelDoesNotFit(
-                    f"WARM_MODELS: {model_id} cannot load on this worker: not installed, licence not "
-                    f"accepted, or not listed for its device ('specivo-speech models list' shows why)"
+                    f"WARM_MODELS: {model_id} needs {slot.need_mb} MB and {slot.decode_mb} MB to decode; "
+                    f"the {slot.domain} budget leaves {self._room_beside_pinned(slot.domain)} MB"
                 )
-            slot = self._slot(entry.kind, model_id)
-            with self._lock:
-                if not self._fits_ever(entry, slot):
-                    raise ModelDoesNotFit(
-                        f"WARM_MODELS: {model_id} needs {slot.need_mb} MB and {slot.decode_mb} MB to decode; "
-                        f"the {slot.domain} budget leaves {self._room_beside_pinned(slot.domain)} MB"
-                    )
-                slot.pinned = True
-            self._ensure(slot)
+            slot.pinned = True
+        self._ensure(slot)
 
     def unload_idle(self, idle_secs: float) -> list[str]:
         """Unload the models (warm ones excepted) not used for ``idle_secs`` (0: none).
@@ -638,7 +646,7 @@ class ModelPool:
         try:
             slot.adapter.unload()
         except Exception as exc:
-            log.warning("Unloading %s failed: %s", slot.entry.id, exc)
+            log.warning("Unloading %s failed: %s", slot.entry.id, safe_error(exc))
         slot.loaded = False
         metrics.MODEL_LOADED.labels(*_labels(slot)).set(0)
 
@@ -700,7 +708,7 @@ class PooledAligner:
         try:
             self.pool.load("aligner", model_id)
         except Exception as exc:
-            log.warning("Preloading aligner %s failed; the alignment stage tries again: %s", model_id, exc)
+            log.warning("Preloading aligner %s failed; the alignment stage tries again: %s", model_id, safe_error(exc))
 
     def align(
         self, audio: AudioRef, segments: Sequence[RecSegment], language: str, *, ctx: StageContext

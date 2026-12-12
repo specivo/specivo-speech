@@ -403,8 +403,12 @@ class TestConsumptionRepo:
         from specivo_speech.store.repos import jobs
 
         with begin() as conn:
-            jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference", audio_ms=1000))
-            jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference"))
+            jobs.create(
+                conn,
+                north.context,
+                jobs.NewJob(id=new_id(), request={}, pool="inference", audio_ms=1000, trace_parent=None),
+            )
+            jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference", trace_parent=None))
         helpers.claim()
         with begin(north.context) as conn:
             found = consumption.open_jobs(conn, north.context)

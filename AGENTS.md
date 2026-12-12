@@ -367,7 +367,13 @@ Rules:
   template. Deployment-wide gauges come from the housekeeper only (`housekeeper/gauges.py`).
   Spans (`core.tracing`, the optional `otel` extra) take only the keys of
   `tracing.ATTRIBUTES` with id-shaped values and record exceptions by type; a job carries
-  its creator's `traceparent` (`jobs.trace_parent`) so the workers' spans join that trace.
+  its creator's `traceparent` (`jobs.trace_parent`, passed to `jobs.create` by the caller) so the
+  workers' and the webhook deliveries' spans join that trace. Third parties get no `traceparent`.
+  An exception goes into a log line only through `core.error_text.safe_error` (its type and a
+  code) or as `exc_info`; `tests/test_log_calls.py` fails on any other way. An error class whose
+  every message we write ourselves may derive from `OwnMessage`, and is then logged whole. A
+  counter of stored things is incremented after the commit, never inside the transaction.
+  uvicorn is started with `core.server_logs.uvicorn_log_config`.
 
 ## Build and test
 

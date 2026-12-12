@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import Connection
 
 from specivo_speech.core import metrics, pools
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import HandOverLimit
 from specivo_speech.core.observability import HEARTBEATS
 from specivo_speech.core.quotas import aged_priority
@@ -255,7 +256,7 @@ class Heartbeat:
                 workers.heartbeat(conn, self._worker_id)
             HEARTBEATS.beat()
         except Exception as exc:
-            log.warning("Worker heartbeat failed: %s", str(exc).strip()[:200])
+            log.warning("Worker heartbeat failed: %s", safe_error(exc))
         self._call_on_beat()
 
     def _call_on_beat(self) -> None:
@@ -264,7 +265,7 @@ class Heartbeat:
         try:
             self._on_beat()
         except Exception as exc:
-            log.warning("Heartbeat hook failed: %s", str(exc).strip()[:200])
+            log.warning("Heartbeat hook failed: %s", safe_error(exc))
 
     def beat(self) -> bool:
         """One beat; False once the job is lost (the caller stops beating)."""
@@ -278,7 +279,7 @@ class Heartbeat:
             if answer.cancel_requested:
                 self.cancel_requested.set()
         except Exception as exc:
-            log.warning("Heartbeat for job %s failed: %s", self._job_id, str(exc).strip()[:200])
+            log.warning("Heartbeat for job %s failed: %s", self._job_id, safe_error(exc))
             if time.monotonic() - self._last_ok < self._config.lease_secs:
                 return True
             log.warning("Job %s: no heartbeat for a whole lease; presuming it lost", self._job_id)

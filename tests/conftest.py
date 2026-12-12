@@ -10,6 +10,8 @@ Tables are truncated before each test that uses the database.
 from __future__ import annotations
 
 import os
+import sys
+import threading
 import uuid
 from collections.abc import AsyncGenerator, Iterator
 from dataclasses import dataclass
@@ -222,6 +224,14 @@ def _stored_transcripts_are_valid(monkeypatch: pytest.MonkeyPatch) -> None:
         return encode(document)
 
     monkeypatch.setattr(storage, "encode", checked)
+
+
+@pytest.fixture(autouse=True)
+def _own_exception_hooks() -> Iterator[None]:
+    """``core.logs.configure`` (a command started in a test) sets the process's hooks."""
+    hooks = sys.excepthook, threading.excepthook
+    yield
+    sys.excepthook, threading.excepthook = hooks
 
 
 @pytest.fixture(autouse=True)

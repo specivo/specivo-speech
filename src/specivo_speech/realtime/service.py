@@ -231,6 +231,8 @@ class RecognizeService:
             )
             self._ready.set()
         except Exception as exc:  # reported by the health endpoint
+            # The whole message, unlike a log line: only a key with the `operator` scope reads it
+            # (``realtime.status``), and it is set at the start, before any client's input.
             self.load_error = f"{type(exc).__name__}: {exc}"
             log.exception("Model %s failed to load", self.recognizer.model_id)
 

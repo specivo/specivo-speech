@@ -68,6 +68,7 @@ from pathlib import Path
 from typing import IO
 
 from specivo_speech.core import metrics, tracing
+from specivo_speech.core.error_text import OwnMessage
 from specivo_speech.media import launcher
 from specivo_speech.media.formats import InputGuard
 
@@ -156,7 +157,7 @@ LIMIT_REASONS = frozenset({RunResult.TIMEOUT, RunResult.CPU, RunResult.OUTPUT, R
 _OUT_OF_MEMORY = ("cannot allocate memory", "out of memory", "enomem")
 
 
-class ToolFailed(Exception):
+class ToolFailed(OwnMessage):
     """The tool did not finish cleanly. ``reason``: ``exit`` (it refused the input),
     ``crash`` (it died of SIGSEGV, SIGABRT, ... on the input), ``memory`` (its address
     space limit), ``cpu``, ``timeout``, ``output`` (a size limit), or ``signal``

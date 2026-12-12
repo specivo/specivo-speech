@@ -40,6 +40,7 @@ from typing import Any
 from sqlalchemy import Connection
 
 from specivo_speech.api.v1.errors import ApiError, ErrorCode
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
@@ -161,7 +162,7 @@ class IdempotentCreate:
                 await conn.run_sync(repo.release, self.tenant, self.ref, lock_token=token)
         except Exception as exc:
             # The lock runs out and a retry takes the key over.
-            log.warning("Could not release an idempotency key: %s", str(exc).strip()[:200])
+            log.warning("Could not release an idempotency key: %s", safe_error(exc))
 
     @contextlib.asynccontextmanager
     async def renewing(self) -> AsyncGenerator[None]:
@@ -190,7 +191,7 @@ class IdempotentCreate:
                         lock_secs=self.settings.idempotency_lock_secs,
                     )
             except Exception as exc:
-                log.warning("Could not renew an idempotency lock: %s", str(exc).strip()[:200])
+                log.warning("Could not renew an idempotency lock: %s", safe_error(exc))
                 continue
             if not ours:
                 return  # taken over: completing will fail and the request answers as a second one

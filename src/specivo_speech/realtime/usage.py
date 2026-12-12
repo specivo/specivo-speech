@@ -64,6 +64,8 @@ async def record(item: RecognizeUsage) -> None:
                 await conn.run_sync(recognize_calls.settle, tenant, item.call_id)
     except Exception as exc:
         log.warning("request %s: usage record not written: %s", item.request_id, type(exc).__name__)
+        return
+    entry.count_processed(tenant)
 
 
 async def _release(principal: Principal, call_id: uuid.UUID) -> None:

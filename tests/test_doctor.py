@@ -170,7 +170,7 @@ def test_a_broken_database_check_is_named_and_the_rest_still_runs(monkeypatch) -
 
     monkeypatch.setattr(cli, "_database_checks", down)
     [result] = cli.database_checks("api", object())
-    assert "cannot connect" in result.detail
+    assert result.detail == "cannot connect: OperationalError (Exception, sqlalchemy e3q8)"
 
 
 def test_a_bad_setting_exits_2_without_a_traceback(environ, capsys) -> None:

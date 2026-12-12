@@ -72,7 +72,13 @@ def _request(retention: str = "delete_on_success", language: str = "th", **setti
     }
 
 
-def _submit(tenant: Tenant, blobs: BlobStore, request: dict | None = None, max_attempts: int = 3) -> uuid.UUID:
+def _submit(
+    tenant: Tenant,
+    blobs: BlobStore,
+    request: dict | None = None,
+    max_attempts: int = 3,
+    trace_parent: str | None = None,
+) -> uuid.UUID:
     file_id = new_id()
     key = blob_keys.file_content(tenant.context, file_id)
     blobs.put_bytes(key, b"spoken words")
@@ -91,6 +97,7 @@ def _submit(tenant: Tenant, blobs: BlobStore, request: dict | None = None, max_a
                 input_file_id=file_id,
                 max_attempts=max_attempts,
                 pool="inference",
+                trace_parent=trace_parent,
             ),
         )
     return job.id

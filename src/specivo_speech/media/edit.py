@@ -49,6 +49,7 @@ from typing import Any
 from specivo_speech.core import edits, timemap
 from specivo_speech.core.conversions import Preset
 from specivo_speech.core.edits import Action, Applied, EditOptions, Range
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.output_sizes import sixteen_bit
 from specivo_speech.media import convert as media_convert
@@ -138,7 +139,7 @@ def output_of(options: EditOptions, info: MediaInfo) -> tuple[OutputFormat, Layo
 def _refused(exc: ToolFailed, what: str) -> MediaRefused:
     if exc.reason == "signal":
         raise exc
-    log.debug("ffmpeg failed (%s): %s", what, exc.result.stderr[-2000:])
+    log.debug("ffmpeg failed (%s): %s", what, safe_error(exc))
     refusal = media_convert.refusal(exc)
     if what == "input":
         return refusal

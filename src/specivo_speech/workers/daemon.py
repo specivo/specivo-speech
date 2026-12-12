@@ -50,6 +50,7 @@ from typing import Any
 from specivo_speech.blob import scratch
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import logs, metrics, pools, tracing
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
@@ -140,7 +141,7 @@ class Worker:
                     shutdown.wait(timeout=delay)
                     delay = min(delay * 2, _MAX_RECONNECT_DELAY)
                 else:
-                    log.exception("Worker loop error: %s", exc)
+                    log.exception("Worker loop error: %s", safe_error(exc))
                     shutdown.wait(timeout=self.config.poll_secs)
         log.info("Shutdown requested; worker loop stops")
 
@@ -233,7 +234,7 @@ class Worker:
             return stopped
         if isinstance(error, MediaRefused):
             # A refused upload is the file's fault, not the service's: no traceback.
-            log.info("Job %s refused its input: %s", job.id, error)
+            log.info("Job %s refused its input: %s", job.id, safe_error(error))
         else:
             # The stack without the exceptions' messages (they may quote content); the job
             # records a code and a fixed message.
@@ -278,7 +279,7 @@ class Worker:
             self.record_failure(job, error)
             return
         except Exception as exc:
-            log.warning("Could not record the failure of job %s at exit: %s", job.id, str(exc).strip()[:200])
+            log.warning("Could not record the failure of job %s at exit: %s", job.id, safe_error(exc))
         self._hand_back(job)
 
     # -- helpers -------------------------------------------------------------
@@ -288,7 +289,7 @@ class Worker:
             claims.hand_back(job, self.worker_id)
         except Exception as exc:
             # The lease runs out and the sweep returns the job (one lease loss).
-            log.warning("Could not hand job %s back: %s", job.id, str(exc).strip()[:200])
+            log.warning("Could not hand job %s back: %s", job.id, safe_error(exc))
 
     def _end_cancelled(self, job: JobRow) -> None:
         try:
@@ -297,7 +298,7 @@ class Worker:
                 return
         except Exception as exc:
             # The lease runs out; the sweep ends it ``cancelled`` (cancel_requested is set).
-            log.warning("Could not end job %s as cancelled: %s", job.id, str(exc).strip()[:200])
+            log.warning("Could not end job %s as cancelled: %s", job.id, safe_error(exc))
             return
         self._drop_work(job)
 
@@ -324,7 +325,7 @@ class Worker:
             claims.report_state(self.worker_id, "idle", self._models())
             self.last_beat = time.monotonic()
         except Exception as exc:
-            log.warning("Could not reset the worker state: %s", exc)
+            log.warning("Could not reset the worker state: %s", safe_error(exc))
 
     def _models(self) -> list[str]:
         return self.manager.loaded_ids() if self.manager is not None else []
@@ -336,7 +337,7 @@ class Worker:
         try:
             return self.manager.loadable()
         except OSError as exc:
-            log.warning("Could not list the installed models: %s", exc)
+            log.warning("Could not list the installed models: %s", safe_error(exc))
             return None
 
     def _idle_exit_due(self) -> bool:

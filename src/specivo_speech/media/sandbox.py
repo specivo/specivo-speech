@@ -28,6 +28,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from specivo_speech.core.error_text import OwnMessage
 from specivo_speech.media import launcher, runner
 
 log = logging.getLogger("media.sandbox")
@@ -42,7 +43,7 @@ _PR_SET_DUMPABLE = 4
 _PR_SET_CHILD_SUBREAPER = 36
 
 
-class SandboxUnavailable(RuntimeError):
+class SandboxUnavailable(OwnMessage, RuntimeError):
     """``MEDIA_SANDBOX=required`` on a system without Landlock."""
 
 

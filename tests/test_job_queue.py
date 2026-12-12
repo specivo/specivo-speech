@@ -39,7 +39,9 @@ def _job(tenant: Tenant, priority: int = 5, max_attempts: int = 3, pool: str = "
         return jobs.create(
             conn,
             tenant.context,
-            jobs.NewJob(id=new_id(), request={}, priority=priority, max_attempts=max_attempts, pool=pool),
+            jobs.NewJob(
+                id=new_id(), request={}, priority=priority, max_attempts=max_attempts, pool=pool, trace_parent=None
+            ),
         ).id
 
 
@@ -148,7 +150,9 @@ class TestPools:
 
     def test_the_new_jobs_default_pool_is_inference(self, north: Tenant) -> None:
         with begin() as conn:
-            job = jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference"))
+            job = jobs.create(
+                conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference", trace_parent=None)
+            )
         assert job.pool == "inference"
 
 
@@ -164,7 +168,13 @@ def _planned(
             conn,
             tenant.context,
             jobs.NewJob(
-                id=new_id(), request={}, plan=plan, pool="inference", priority=priority, primary_model_id=recognizer
+                id=new_id(),
+                request={},
+                plan=plan,
+                pool="inference",
+                priority=priority,
+                primary_model_id=recognizer,
+                trace_parent=None,
             ),
         ).id
     if ago:
@@ -474,7 +484,9 @@ class TestWakeUps:
         listener = self._listener("inference")
         try:
             with pytest.raises(RuntimeError), begin() as conn:
-                jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference"))
+                jobs.create(
+                    conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference", trace_parent=None)
+                )
                 raise RuntimeError("roll back")
             assert listener.wait(0.3) is False
         finally:

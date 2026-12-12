@@ -634,6 +634,7 @@ async def test_a_stored_request_the_worker_cannot_run_fails_at_once(
                     }
                 },
                 input_file_id=uuid.UUID(source["id"]),
+                trace_parent=None,
             ),
         )
     assert _worker(store).round(threading.Event())

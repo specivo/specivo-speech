@@ -33,7 +33,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from specivo_speech.core.settings import ProxySettings
+    from specivo_speech.core.settings import Settings
 
 USAGE = """usage: specivo-speech COMMAND [ARGS...]
 
@@ -117,13 +117,16 @@ def realtime_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def api_options(args: argparse.Namespace, settings: ProxySettings) -> dict[str, Any]:
+def api_options(args: argparse.Namespace, settings: Settings) -> dict[str, Any]:
     """``uvicorn.run`` keyword arguments of the API: the flags given, else the settings."""
+    from specivo_speech.core.server_logs import uvicorn_log_config
+
     return {
         "host": args.host,
         "port": args.port,
         "reload": args.reload,
         "access_log": args.access_log,
+        "log_config": uvicorn_log_config(settings, reload=args.reload),
         **settings.uvicorn_proxy_options(**proxy_overrides(args)),
     }
 
@@ -138,27 +141,8 @@ def _api(argv: Sequence[str]) -> int:
     settings = get_settings()
     logs.configure("api", settings)  # the rest of it (metrics, tracing) with the app
     settings.require_database_password()
-    if args.access_log:
-        install_access_log_filter()
     uvicorn.run("specivo_speech.api.main:app", **api_options(args, settings))
     return 0
-
-
-class _NoQueryString:
-    """A filter of uvicorn's access log: the path without its query string (list filters
-    such as ``client_ref`` are the client's data)."""
-
-    def filter(self, record: Any) -> bool:
-        args = record.args
-        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
-            record.args = (*args[:2], args[2].split("?", 1)[0], *args[3:])
-        return True
-
-
-def install_access_log_filter() -> None:
-    import logging
-
-    logging.getLogger("uvicorn.access").addFilter(_NoQueryString())
 
 
 def _daemon(argv: Sequence[str]) -> int:
