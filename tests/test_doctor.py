@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -88,38 +90,95 @@ def test_network_reach(tmp_path: Path) -> None:
     assert host.network_reach("media", tmp_path / "none").status is SKIP
 
 
-def test_mounted_sockets(tmp_path: Path, monkeypatch) -> None:
-    import os
+@pytest.fixture
+def mounted_socket(tmp_path: Path):
+    """A listening socket in ``<dir>/run`` (AF_UNIX paths are short), and how to say what is
+    mounted: ``mounts(*points, root=<file system of />)`` writes the mountinfo in ``tmp_path``."""
     import shutil
     import socket
     import tempfile
 
-    short = Path(tempfile.mkdtemp(prefix="sp", dir="/tmp")) / "run"  # AF_UNIX paths are short
-    short.mkdir()
-    sock_path = short / "s.sock"
+    top = Path(tempfile.mkdtemp(prefix="sp", dir="/tmp"))
+    (top / "run").mkdir()
+    (tmp_path / "self").mkdir()
+
+    def mounts(*points: object, root: str = "overlay") -> None:
+        lines = [f"30 29 0:50 / / rw,relatime master:1 - {root} {root} rw"]
+        lines += [f"36 35 98:0 / {point} rw - ext3 /dev/root rw" for point in points]
+        (tmp_path / "self" / "mountinfo").write_text("\n".join(lines) + "\n")
+
     server = socket.socket(socket.AF_UNIX)
     try:
-        server.bind(str(sock_path))
-        (tmp_path / "self").mkdir()
-        line = "36 35 98:0 / {} rw - ext3 /dev/root rw\n"
-        (tmp_path / "self" / "mountinfo").write_text(line.format("/") + line.format(sock_path))
-        assert host.mounted_sockets(tmp_path).status is FAIL
-        (tmp_path / "self" / "mountinfo").write_text(line.format("/"))
-        assert host.mounted_sockets(tmp_path).status is PASS
-        # Inside a mounted directory (/var/run, the host's root), not itself a mount.
-        (tmp_path / "self" / "mountinfo").write_text(line.format("/") + line.format(short.parent))
-        (short.parent / "link").symlink_to(short)
-        assert host.mounted_sockets(tmp_path).status is PASS  # the process's own socket
-        uid = os.geteuid()
-        monkeypatch.setattr(host.os, "geteuid", lambda: uid + 1)
-        result = host.mounted_sockets(tmp_path)
-        assert result.status is FAIL and "1 mounted directories" in result.detail
-        monkeypatch.setattr(host, "_RUNTIME_MOUNTS", (str(short.parent),))
-        assert host.mounted_sockets(tmp_path).status is PASS
+        server.bind(str(top / "run" / "s.sock"))
+        yield top, mounts
     finally:
         server.close()
-        shutil.rmtree(short.parent)
+        shutil.rmtree(top)
+
+
+def _as_user(monkeypatch, uid: int) -> None:
+    monkeypatch.setattr(host.os, "geteuid", lambda: uid)
+
+
+def test_mounted_sockets(tmp_path: Path, monkeypatch, mounted_socket) -> None:
+    top, mounts = mounted_socket
+    mounts(top / "run" / "s.sock")
+    assert host.mounted_sockets(tmp_path).status is FAIL
+    mounts()
+    assert host.mounted_sockets(tmp_path).status is PASS
+    # Inside a mounted directory (/var/run, the host's root), not itself a mount.
+    mounts(top)
+    (top / "link").symlink_to(top / "run")
+    assert host.mounted_sockets(tmp_path).status is PASS  # the process's own socket
+    _as_user(monkeypatch, os.geteuid() + 1)
+    result = host.mounted_sockets(tmp_path)
+    assert result.status is FAIL and "1 mounted directories" in result.detail
+    monkeypatch.setattr(host, "_RUNTIME_MOUNTS", (str(top),))
+    assert host.mounted_sockets(tmp_path).status is PASS
     assert host.mounted_sockets(tmp_path / "none").status is SKIP
+
+
+def test_a_plain_hosts_own_sockets_are_no_failure(tmp_path: Path, monkeypatch, mounted_socket) -> None:
+    top, mounts = mounted_socket
+    _as_user(monkeypatch, os.geteuid() + 1)
+    mounts(top, root="ext4")
+    result = host.mounted_sockets(tmp_path)
+    assert result.status is SKIP and "not in a container" in result.detail
+    mounts(top, "/etc/hostname", root="btrfs")  # a container whose root is no overlay
+    assert host.mounted_sockets(tmp_path).status is FAIL
+
+
+def test_a_search_for_sockets_that_stopped_early_says_so(tmp_path: Path, monkeypatch, mounted_socket) -> None:
+    top, mounts = mounted_socket
+    mounts(top)
+    for n in range(5):
+        (top / f"file-{n}").touch()
+    monkeypatch.setattr(host, "_SOCKET_ENTRIES", 3)
+    result = host.mounted_sockets(tmp_path)
+    assert result.status is WARN and "among the first 3" in result.detail
+
+
+def test_roots_own_sockets_count(tmp_path: Path, monkeypatch) -> None:
+    """The Docker socket belongs to root, so a process that runs as root may not pass it over."""
+    from types import SimpleNamespace
+
+    def entry(uid: int):
+        info = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660, st_uid=uid)
+        return SimpleNamespace(stat=lambda follow_symlinks: info)
+
+    _as_user(monkeypatch, 0)
+    assert host._is_foreign_socket(entry(0)) and host._is_foreign_socket(entry(10005))
+    _as_user(monkeypatch, 10005)
+    assert host._is_foreign_socket(entry(0)) and not host._is_foreign_socket(entry(10005))
+
+
+def test_upload_spool(tmp_path: Path, monkeypatch) -> None:
+    assert host.upload_spool(tmp_path, 1).status is PASS
+    assert "TMPDIR is not set" in host.upload_spool(None, 1).detail
+    result = host.upload_spool(tmp_path, 2**62)
+    assert result.status is WARN and "MAX_UPLOAD_BYTES" in result.detail
+    result = host.upload_spool(tmp_path / "none", 1)
+    assert result.status is FAIL and str(tmp_path) not in result.detail
 
 
 def test_world_writable(tmp_path: Path) -> None:

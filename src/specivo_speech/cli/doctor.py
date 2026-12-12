@@ -12,7 +12,7 @@ Checks (each ``pass``, ``warn``, ``fail`` or ``skip``):
   ``seccomp_profile`` (the container's), ``read_only_root``, ``mounted_sockets``
   (mounted themselves or inside a mounted directory),
   ``network_reach`` (interfaces, default route; a media daemon should have none),
-  ``scratch_dir`` (daemons: not world-writable);
+  ``scratch_dir`` (daemons: not world-writable), ``upload_spool`` (the API's ``TMPDIR``);
 - the media tools (daemon, media, realtime): ``sandbox_mode``, ``landlock`` (the kernel's
   ABI), ``seccomp_filter`` (the launcher's self-test), ``ffmpeg_version`` (7.1 or later);
 - the database: ``database`` (reachable), ``schema`` (at this version's head), ``db_role``
@@ -116,6 +116,8 @@ def host_checks(process: str, s: Any) -> list[Result]:
         host.mounted_sockets(),
         host.network_reach("media" if _pools(process, s) == (MEDIA,) else process),
     ]
+    if process == "api":
+        results.append(host.upload_spool(s.upload_spool_dir, s.max_upload_bytes))
     if process in ("daemon", "media"):
         results.append(host.world_writable(getattr(s, "scratch_dir", None)))
     return results
