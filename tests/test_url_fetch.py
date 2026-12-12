@@ -1,7 +1,7 @@
 """Fetch by URL: the allow-lists, the checked GET, and the API and housekeeper end to end.
 
-The media server runs on 127.0.0.1; the settings allow loopback (``EGRESS_ALLOW_CIDRS`` and
-``WEBHOOK_ALLOW_HTTP_LOOPBACK``), as a deployment whose object store is on the same machine
+The media server runs on 127.0.0.1; the settings allow loopback (``URL_FETCH_ALLOW_CIDRS`` and
+``URL_FETCH_ALLOW_HTTP_LOOPBACK``), as a deployment whose object store is on the same machine
 would. Private addresses are refused through a resolver that answers with one.
 """
 
@@ -50,7 +50,7 @@ def _base(server: Receiver) -> str:
 
 
 def _rules(allowed: download.Allowed | None = None, policy: EgressPolicy = LOOPBACK, **limits: Any) -> download.Rules:
-    values = {"max_bytes": 1 << 20, "timeout_secs": 5.0, "read_timeout_secs": 2.0, **limits}
+    values: dict[str, Any] = {"max_bytes": 1 << 20, "timeout_secs": 5.0, "read_timeout_secs": 2.0, **limits}
     return download.Rules(
         allowed=allowed or (lambda _t: True),
         policy=policy,
@@ -77,6 +77,9 @@ def _read_all(body: Any) -> bytes:
         "https://user@media.example.com/in/",
         "ftp://media.example.com/in/",
         "https://media.example.com/in/../out/",
+        "https://media.example.com/in;v=1/",
+        "https://media.example.com/in/%2525/",
+        "http://media.example.com/in/",  # http: only for loopback, with the flag
         "https:///in/",
         "",
     ],
@@ -96,6 +99,39 @@ def test_a_prefix_matches_by_host_port_and_path():
     assert not prefix.matches("https", "media.example.com", 443, "/in/../private/a.wav")
     assert not prefix.matches("https", "media.example.com", 443, "/in/%2e%2e/private/a.wav")
     assert not prefix.matches("https", "media.example.com", 443, "/in/..%2fprivate")
+    assert not prefix.matches("https", "media.example.com", 443, "/in/...")
+
+
+@pytest.mark.parametrize("path", ["/media/..;/private/x", "/media/%252e%252e/x", "/media/a;b/x", "/media/%2E%2E/x"])
+def test_path_tricks_never_match(path: str):
+    prefix = url_prefixes.parse_prefix("https://media.example.com/media/")
+    assert not prefix.matches("https", "media.example.com", 443, path)
+
+
+def test_http_prefixes_need_the_flag_and_a_loopback_host():
+    with pytest.raises(ValueError):
+        url_prefixes.parse_prefix("http://127.0.0.1:9000/in/")
+    assert url_prefixes.parse_prefix("http://127.0.0.1:9000/in/", http_loopback=True).port == 9000
+    assert url_prefixes.parse_prefix("http://localhost/in/", http_loopback=True).host == "localhost"
+    with pytest.raises(ValueError):
+        url_prefixes.parse_prefix("http://media.example.com/in/", http_loopback=True)
+
+
+def test_the_settings_refuse_an_http_prefix_without_the_flag():
+    from specivo_speech.core.settings_base import ConfigurationError
+    from specivo_speech.core.settings_fetch import UrlFetchSettings
+
+    with pytest.raises(ConfigurationError):
+        UrlFetchSettings(URL_FETCH_PREFIXES="http://127.0.0.1:9000/in/")
+    on = UrlFetchSettings(URL_FETCH_PREFIXES="http://127.0.0.1:9000/in/", URL_FETCH_ALLOW_HTTP_LOOPBACK="true")
+    assert on.url_fetch_prefixes == ("http://127.0.0.1:9000/in/",)
+
+
+def test_the_fetch_policy_does_not_take_the_webhook_allowance(test_settings):
+    hooks_only = test_settings.model_copy(update={"egress_allow_cidrs": ("10.0.0.0/8",), "url_fetch_allow_cidrs": ()})
+    policy = url_fetch.fetch_policy(hooks_only)
+    assert policy.allow == () and not egress.address_allowed(ipaddress.ip_address("10.1.2.3"), policy)
+    assert url_fetch.fetch_policy(test_settings).http_loopback is True
 
 
 def test_a_tenant_list_narrows_the_deployment_list():
@@ -148,7 +184,7 @@ def test_a_name_resolving_to_public_and_private_addresses_is_refused(monkeypatch
 
 
 def test_a_redirect_within_the_list_is_followed_and_one_off_it_is_refused(server: Receiver):
-    allowed = url_prefixes.allow_list((f"{_base(server)}/in/",), True, None)
+    allowed = url_prefixes.allow_list((f"{_base(server)}/in/",), True, None, http_loopback=True)
 
     def on_list(t: egress.Target) -> bool:
         return allowed.allows(t.scheme, t.host, t.port, t.path)
@@ -214,6 +250,25 @@ def test_a_body_cut_short_is_not_taken_for_the_whole_file(server: Receiver):
     assert failed.value.code == "connection_failed" and failed.value.transient
 
 
+def test_a_content_length_of_other_digits_is_refused(server: Receiver):
+    server.script = [Reply(200, AUDIO[:10], headers={"Content-Length": "\u00b2"}, length=False)]
+    with pytest.raises(download.FetchFailed) as failed:
+        download.fetch(f"{_base(server)}/in/a.wav", _rules(), _read_all)
+    assert failed.value.code == "bad_response"
+
+
+def test_a_known_length_past_the_quota_is_refused_before_reading(server: Receiver):
+    server.script = [Reply(200, AUDIO)]
+    with pytest.raises(download.FetchFailed) as failed:
+        download.fetch(f"{_base(server)}/in/a.wav", _rules(quota_bytes=100), _read_all)
+    assert failed.value.code == "quota_exceeded" and not failed.value.transient
+
+
+def test_a_site_local_ipv6_address_is_refused():
+    assert not egress.address_allowed(ipaddress.ip_address("fec0::1"), STRICT)
+    assert egress.address_allowed(ipaddress.ip_address("2001:4860::1"), STRICT)
+
+
 def test_an_error_status_says_whether_to_try_again(server: Receiver):
     server.script = [Reply(503, b"busy"), Reply(404, b"no")]
     with pytest.raises(download.FetchFailed) as first:
@@ -239,7 +294,13 @@ NAMED = "https://media.example.com/in/"
 @pytest.fixture
 def test_settings(tmp_path, server: Receiver):
     """Fetch by URL on; the deployment allows the local media server and one named host."""
-    return local_settings(tmp_path, url_fetch_enabled=True, url_fetch_prefixes=(f"{_base(server)}/", NAMED))
+    return local_settings(
+        tmp_path,
+        url_fetch_enabled=True,
+        url_fetch_prefixes=(f"{_base(server)}/", NAMED),
+        url_fetch_allow_http_loopback=True,
+        url_fetch_allow_cidrs=("127.0.0.0/8",),
+    )
 
 
 def _tenant_prefixes(tenant: Tenant, prefixes: list[str] | None) -> None:
@@ -258,6 +319,7 @@ def _config(settings: Any, **changes: Any) -> url_fetch.FetchConfig:
         "concurrency": 2,
         "poll_secs": 0.05,
         "quota_defaults": settings,
+        "http_loopback": True,
     }
     values.update(changes)
     return url_fetch.FetchConfig(**values)
@@ -393,10 +455,139 @@ async def test_a_file_deleted_before_its_fetch_is_not_fetched(client: AsyncClien
     _tenant_prefixes(north, [f"{_base(server)}/"])
     file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
     assert (await client.delete(f"/v1/files/{file_id}", headers=auth_headers())).status_code == 204
-    assert url_fetch.fetch_due(_config(settings), helpers.store_of(settings)) == []
-    assert server.received == []
+    # Closed by the deletion itself, with no claim in between: the sealed URL is gone at once.
     row = _fetch_row(file_id)
     assert row["status"] == "failed" and row["last_error"] == "file_gone" and row["sealed_url"] is None
+    assert row["finished_at"] is not None
+    assert url_fetch.fetch_due(_config(settings), helpers.store_of(settings)) == []
+    assert server.received == []
+
+
+def _stored(settings: Any, tenant: Tenant, file_id: str) -> bool:
+    from specivo_speech.blob import keys as blob_keys
+
+    context = TenantContext(tenant.id)
+    return helpers.store_of(settings).for_tenant(context).exists(blob_keys.file_content(context, uuid.UUID(file_id)))
+
+
+async def _claimed_and_fetched(client: AsyncClient, settings: Any, tenant: Tenant, server: Receiver) -> Any:
+    _tenant_prefixes(tenant, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    config = _config(settings)
+    (claimed,) = url_fetch.claim(config, 1)
+    server.script = [Reply(200, AUDIO)]
+    outcome, stored = url_fetch.attempt(claimed, config, helpers.store_of(settings))
+    assert outcome.ok and stored is not None and _stored(settings, tenant, file_id)
+    return file_id, config, claimed, outcome, stored
+
+
+async def test_a_file_deleted_during_its_download_keeps_nothing(client: AsyncClient, test_settings, north, server):
+    settings = test_settings
+    file_id, config, claimed, outcome, stored = await _claimed_and_fetched(client, settings, north, server)
+    assert (await client.delete(f"/v1/files/{file_id}", headers=auth_headers())).status_code == 204
+    recorded = url_fetch.record(claimed, outcome, stored, config, helpers.store_of(settings))
+    assert recorded.error == "file_gone"
+    row = _fetch_row(file_id)
+    assert row["status"] == "failed" and row["last_error"] == "file_gone" and row["sealed_url"] is None
+    assert not _stored(settings, north, file_id)
+
+
+async def test_a_file_no_longer_pending_turns_a_success_into_file_gone(
+    client: AsyncClient, test_settings, north, server
+):
+    from specivo_speech.store.tables import files as files_table
+
+    settings = test_settings
+    file_id, config, claimed, outcome, stored = await _claimed_and_fetched(client, settings, north, server)
+    with guard.unguarded(), begin() as conn:  # the file left pending some other way; the fetch did not
+        conn.execute(update(files_table).where(files_table.c.id == uuid.UUID(file_id)).values(status="failed"))
+    recorded = url_fetch.record(claimed, outcome, stored, config, helpers.store_of(settings))
+    assert recorded.error == "file_gone"
+    row = _fetch_row(file_id)
+    assert row["status"] == "failed" and row["last_error"] == "file_gone" and row["sealed_url"] is None
+    assert not _stored(settings, north, file_id)
+
+
+async def test_a_purge_during_the_download_removes_what_was_stored(
+    client: AsyncClient, test_settings, north, server, caplog
+):
+    from sqlalchemy import delete
+
+    from specivo_speech.store.tables import files as files_table
+
+    settings = test_settings
+    file_id, config, claimed, outcome, stored = await _claimed_and_fetched(client, settings, north, server)
+    with guard.unguarded(), begin() as conn:  # the purge deletes the file; its fetch goes with it
+        conn.execute(delete(files_table).where(files_table.c.id == uuid.UUID(file_id)))
+    with caplog.at_level("INFO", logger="housekeeper.url_fetch"):
+        recorded = url_fetch.record(claimed, outcome, stored, config, helpers.store_of(settings))
+    assert recorded.error == "file_gone"
+    assert not _stored(settings, north, file_id)
+    assert "was deleted meanwhile" in caplog.text and "lease ran out" not in caplog.text
+
+
+@pytest.mark.parametrize("length", [True, False])
+async def test_a_body_past_the_remaining_quota_ends_quota_exceeded(
+    client: AsyncClient, test_settings, north, server, monkeypatch, length: bool
+):
+    from types import SimpleNamespace
+
+    from specivo_speech.store.repos import consumption
+
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    # One GB allowed, all but 1000 bytes used: the 16 KB body does not fit.
+    monkeypatch.setattr(consumption, "storage_bytes", lambda conn, tenant: url_fetch.GB - 1000)
+    config = _config(settings, quota_defaults=SimpleNamespace(tenant_storage_gb=1))
+    server.script = [Reply(200, AUDIO, length=length)]
+    url_fetch.fetch_due(config, helpers.store_of(settings))
+    file = await _file(client, file_id)
+    assert file["status"] == "failed" and file["fetch"]["error"]["code"] == "quota_exceeded"
+    assert not _stored(settings, north, file_id)
+
+
+async def test_the_retention_sweep_fails_fetches_pending_too_long(client: AsyncClient, test_settings, north, server):
+    from datetime import UTC, datetime
+
+    from specivo_speech.core.settings import RetentionSettings
+    from specivo_speech.housekeeper.retention import RetentionSweeper
+
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    old = (await _create(client, f"{_base(server)}/in/old.wav")).json()["id"]
+    new = (await _create(client, f"{_base(server)}/in/new.wav")).json()["id"]
+    with guard.unguarded(), begin() as conn:
+        conn.execute(
+            update(url_fetches)
+            .where(url_fetches.c.id == uuid.UUID(old))
+            .values(created_at=datetime(2000, 1, 1, tzinfo=UTC))
+        )
+    sweeper = RetentionSweeper(helpers.store_of(settings), RetentionSettings().retention_limits())
+    sweeper.fetch_max_age_secs = 86400.0
+    report = sweeper.run_once()
+    assert report.url_fetches_expired == 1 and not report.failed_steps
+    row = _fetch_row(old)
+    assert row["status"] == "failed" and row["last_error"] == "expired" and row["sealed_url"] is None
+    file = await _file(client, old)
+    assert file["status"] == "failed" and file["fetch"]["error"]["code"] == "expired"
+    assert _fetch_row(new)["status"] == "pending" and _fetch_row(new)["sealed_url"] is not None
+
+
+def test_the_backstop_never_cuts_a_fetch_short(test_settings):
+    short = test_settings.model_copy(update={"url_fetch_max_age_secs": 3600.0})
+    assert url_fetch.max_age_secs(short) > 3 * short.url_fetch_timeout_secs
+    assert url_fetch.max_age_secs(test_settings) == 86400.0
+
+
+async def test_fetch_off_is_answered_before_the_body_is_read(client: AsyncClient, tmp_path):
+    from specivo_speech.core.settings import get_settings
+    from tests.conftest import app, get_test_settings
+
+    app.dependency_overrides[get_settings] = lambda: get_test_settings(tmp_path)
+    headers = {**auth_headers(), "Content-Type": "application/json"}
+    resp = await client.post("/v1/files", content=b"{not json", headers=headers)
+    assert resp.status_code == 422 and resp.json()["error"]["details"] == {"reason": "disabled"}, resp.text
 
 
 async def test_the_same_key_with_another_url_is_refused(client: AsyncClient, test_settings, north, server):

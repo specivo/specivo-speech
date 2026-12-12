@@ -59,7 +59,9 @@ Rules:
   `make openapi-compat` (also the last step of `make lint`) checks that against the last release tag.
 - **Command:** each `specivo-speech` subcommand has its own argparse parser; `--help`
   must not start a process or connect to the database.
-- **Store:** SQLAlchemy Core, no ORM. `store/tables.py` is the schema; only the
+- **Store:** SQLAlchemy Core, no ORM. `store/tables.py` is the schema (the outbound tables in
+  `store/tables_outbound.py`, the shared `MetaData` in `store/tables_base.py`, both re-exported
+  by `store/tables.py`: import tables from there); only the
   repositories in `store/repos/` touch the tables. A repository function is a plain sync
   function on a `Connection`; the caller owns the transaction (`store.engine.begin()` in
   the daemon and the commands, `abegin()` plus `conn.run_sync(...)` in the API; `aread()`,
@@ -229,8 +231,11 @@ Rules:
   `URL_FETCH_PREFIXES` and a tenant prefix of `tenants.policy["url_fetch_prefixes"]`), never
   connects, and stores a `pending` file with its `url_fetches` row (the URL sealed like a webhook
   secret). Only the housekeeper fetches (`housekeeper/url_fetch.py` through `urlfetch.download`,
-  which uses `webhooks.egress.connected`: the same address checks); redirects are re-checked
-  against both lists and the egress rules. No page parsing, playlists or site extractors, ever.
+  which uses `webhooks.egress.connected`: the same address checks, with the fetch's own
+  `URL_FETCH_ALLOW_CIDRS` and `URL_FETCH_ALLOW_HTTP_LOOPBACK`, never the webhooks' allowances);
+  redirects are re-checked against both lists and the egress rules. A deletion closes the
+  file's fetch in its transaction (URL cleared); the retention sweep fails fetches pending
+  longer than `URL_FETCH_MAX_AGE_SECS`. No page parsing, playlists or site extractors, ever.
 - **Database roles and the audit log:** each process connects as its own role
   (`store/roles.py`: `MATRIX`, every right of every role; `specivo-speech roles grant`;
   `migrate` grants again after an upgrade). A new query that needs a right a role lacks fails

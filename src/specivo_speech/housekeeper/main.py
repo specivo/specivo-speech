@@ -217,6 +217,7 @@ def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Calla
             expiring_notice_secs=settings.webhook_file_expiring_hours * 3600,
         ),
     )
+    sweeper.fetch_max_age_secs = url_fetch_max_age(settings)
     sweeper.on_result = on_result
     every = settings.housekeeper_sweep_secs
     return SweepLoop(
@@ -281,3 +282,11 @@ def url_fetch_loop(config: Any, store: Any) -> Any:
     from specivo_speech.housekeeper.url_fetch import Fetcher
 
     return Fetcher(config, store).start()
+
+
+def url_fetch_max_age(settings: HousekeeperSettings) -> float:
+    """How long the retention sweep lets a fetch by URL stay pending (it runs whether or not
+    the fetch loop does)."""
+    from specivo_speech.housekeeper.url_fetch import max_age_secs
+
+    return max_age_secs(settings)

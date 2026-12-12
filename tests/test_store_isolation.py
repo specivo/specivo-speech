@@ -636,6 +636,11 @@ MATRIX = {
     ),
     "files.mark_failed": (lambda c, t, d: files.mark_failed(c, t, d["pending"]), False),
     "url_fetches.states": (lambda c, t, d: url_fetches.states(c, t, [d["pending"]]), {}),
+    "url_fetches.close_for_files": (lambda c, t, d: url_fetches.close_for_files(c, t, [d["pending"]]), 0),
+    "url_fetches.lease_state": (
+        lambda c, t, d: url_fetches.lease_state(c, t, d["pending"], d["fetch_lease"]),
+        url_fetches.GONE,
+    ),
     "url_fetches.finish": (
         lambda c, t, d: url_fetches.finish(
             c, t, d["pending"], lease_token=d["fetch_lease"], outcome=url_fetches.Outcome("timeout", None, None)

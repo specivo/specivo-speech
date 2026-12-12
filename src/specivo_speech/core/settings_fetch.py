@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BeforeValidator, Field, field_validator
+from pydantic import BeforeValidator, Field, field_validator, model_validator
 from pydantic_settings import NoDecode
 
 from specivo_speech.core.settings_base import COMMON_CONFIG, EnvFlag, SettingsBase
@@ -49,13 +49,49 @@ class UrlFetchSettings(SettingsBase):
     # Housekeeper: fetches in flight at once, and how often it looks for new ones.
     url_fetch_concurrency: int = Field(default=2, ge=1, le=32, alias="URL_FETCH_CONCURRENCY")
     url_fetch_poll_secs: float = Field(default=5.0, gt=0, le=300, alias="URL_FETCH_POLL_SECS")
+    # Plain http:// prefixes, for a media server on this machine only (the prefix's host and
+    # every address it resolves to loopback, and loopback in URL_FETCH_ALLOW_CIDRS). Local
+    # development and tests; separate from the webhooks' WEBHOOK_ALLOW_HTTP_LOOPBACK.
+    url_fetch_allow_http_loopback: EnvFlag = Field(default=False, alias="URL_FETCH_ALLOW_HTTP_LOOPBACK")
+    # Networks a fetch may reach although they are private, loopback or link-local
+    # (comma-separated CIDRs). Separate from EGRESS_ALLOW_CIDRS (webhooks) and from a tenant's
+    # webhook allowance: a fetch reaches only public addresses and these. Cloud metadata
+    # addresses are refused whatever this says.
+    url_fetch_allow_cidrs: Annotated[tuple[str, ...], BeforeValidator(_comma_list), NoDecode] = Field(
+        default=(), alias="URL_FETCH_ALLOW_CIDRS"
+    )
+    # The retention sweep fails a fetch still pending this long after the file was created
+    # (also when the fetch loop is off) and clears its URL. Never shorter than the longest
+    # a fetch can take with the attempts, timeouts and retry waits configured.
+    url_fetch_max_age_secs: float = Field(default=86400.0, ge=3600, le=30 * 86400, alias="URL_FETCH_MAX_AGE_SECS")
 
     @field_validator("url_fetch_prefixes")
     @classmethod
-    def _prefixes(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+    def _fetch_prefixes(cls, v: tuple[str, ...]) -> tuple[str, ...]:
         from specivo_speech.core.url_prefixes import parse_prefix
 
         try:
-            return tuple(parse_prefix(text).text for text in v)
+            return tuple(parse_prefix(text, http_loopback=True).text for text in v)
         except ValueError as exc:
             raise ValueError(f"URL_FETCH_PREFIXES: {exc}") from exc
+
+    @field_validator("url_fetch_allow_cidrs")
+    @classmethod
+    def _fetch_networks(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        import ipaddress
+
+        try:
+            return tuple(str(ipaddress.ip_network(cidr, strict=False)) for cidr in v)
+        except ValueError as exc:
+            raise ValueError(f"URL_FETCH_ALLOW_CIDRS: {exc}") from exc
+
+    @model_validator(mode="after")
+    def _http_prefixes(self) -> UrlFetchSettings:
+        from specivo_speech.core.url_prefixes import parse_prefix
+
+        for text in self.url_fetch_prefixes:
+            try:
+                parse_prefix(text, http_loopback=self.url_fetch_allow_http_loopback)
+            except ValueError as exc:
+                raise ValueError(f"URL_FETCH_PREFIXES: {exc}") from exc
+        return self

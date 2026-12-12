@@ -5,8 +5,11 @@ A prefix is ``https://host[:port]/path/``: a scheme, a host, an optional port an
 ends in ``/``; no user name, query or fragment. A URL matches a prefix when its scheme, host
 (lower case, IDNA) and port are the same and its path starts with the prefix's path. A path
 that must end in ``/`` cannot match a longer name by accident (``/rec`` would match
-``/recordings-private``); a URL whose path has a ``.`` or ``..`` segment (also
-percent-encoded) never matches, so ``/media/../private`` is not inside ``/media/``.
+``/recordings-private``); a URL whose path has a segment of dots only (also
+percent-encoded), a ``;``, a ``%25``, a backslash or an encoded ``/`` or ``\\`` never
+matches, so neither ``/media/../private`` nor ``/media/..;/private`` nor
+``/media/%252e%252e/private`` is inside ``/media/``. ``http://`` prefixes exist only with
+``URL_FETCH_ALLOW_HTTP_LOOPBACK`` and a loopback host.
 
 A URL may be fetched when it matches one of the deployment's prefixes (``URL_FETCH_PREFIXES``)
 **and** one of its tenant's (``tenants.policy["url_fetch_prefixes"]``); a tenant without its
@@ -63,9 +66,9 @@ def _host(raw: str) -> str:
         raise ValueError("the host is not a valid name") from exc
 
 
-def parse_prefix(text: str) -> Prefix:
+def parse_prefix(text: str, *, http_loopback: bool = False) -> Prefix:
     """A prefix from its text; ``ValueError`` (naming what is wrong, never the text) when it
-    is not one."""
+    is not one. ``http://`` only with ``http_loopback`` and a loopback host."""
     text = text.strip()
     if not text or len(text) > MAX_PREFIX_CHARS or any(c.isspace() or ord(c) < 32 for c in text):
         raise ValueError("a prefix is a URL of at most 1024 characters, without spaces")
@@ -80,22 +83,42 @@ def parse_prefix(text: str) -> Prefix:
         raise ValueError("a prefix has no user name, query or fragment")
     path = parts.path or "/"
     if not path.endswith("/") or has_dot_segments(path) or not path.isascii():
-        raise ValueError("a prefix's path ends with '/' and has no '.' or '..' segments (ASCII only)")
+        raise ValueError(
+            "a prefix's path ends with '/', is ASCII and has no dot-only segment, ';', '%25',"
+            " backslash or encoded slash"
+        )
     scheme = parts.scheme.lower()
-    return Prefix(scheme, _host(hostname), port or _DEFAULT_PORTS[scheme], path)
+    host = _host(hostname)
+    if scheme == "http" and not (http_loopback and _loopback(host)):
+        raise ValueError("an http:// prefix needs URL_FETCH_ALLOW_HTTP_LOOPBACK and a loopback host")
+    return Prefix(scheme, host, port or _DEFAULT_PORTS[scheme], path)
 
 
-def parse_prefixes(values: Sequence[str]) -> tuple[Prefix, ...]:
-    return tuple(parse_prefix(str(v)) for v in values)
+def _loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
+
+
+def parse_prefixes(values: Sequence[str], *, http_loopback: bool = False) -> tuple[Prefix, ...]:
+    return tuple(parse_prefix(str(v), http_loopback=http_loopback) for v in values)
+
+
+# Never in a path that may match: a backslash or an encoded "/" or "\" (read as a separator
+# by some servers), ";" (path parameters: "/media/..;/x" is "/x" to some servers) and "%25"
+# (an encoded "%": decoded twice, "%252e%252e" becomes "..").
+_REFUSED_IN_PATH = ("%2f", "%5c", "\\", ";", "%25")
 
 
 def has_dot_segments(path: str) -> bool:
-    """A ``.`` or ``..`` segment in the path (before any query), also percent-encoded, or a
-    backslash or an encoded ``/`` that a server may read as a separator."""
+    """A path that may not match: a segment of dots only (``.``, ``..``, ``...``; also
+    percent-encoded), or one of ``_REFUSED_IN_PATH`` anywhere before the query."""
     raw = path.split("?", 1)[0]
-    if "%2f" in raw.lower() or "%5c" in raw.lower() or "\\" in raw:
+    lowered = raw.lower()
+    if any(token in lowered for token in _REFUSED_IN_PATH):
         return True
-    return any(segment in (".", "..") for segment in unquote(raw).split("/"))
+    return any(segment and set(segment) == {"."} for segment in unquote(raw).split("/"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,15 +135,17 @@ class AllowList:
         )
 
 
-def allow_list(deployment: Sequence[str], inherit: bool, tenant_policy: Mapping[str, Any] | None) -> AllowList:
+def allow_list(
+    deployment: Sequence[str], inherit: bool, tenant_policy: Mapping[str, Any] | None, *, http_loopback: bool = False
+) -> AllowList:
     """The allow-list of one tenant: the deployment's prefixes and the tenant's own (absent:
     the deployment's when ``inherit``, else none). A malformed stored list allows nothing."""
-    ours = parse_prefixes(deployment)
+    ours = parse_prefixes(deployment, http_loopback=http_loopback)
     own = tenant_policy.get(TENANT_POLICY_KEY) if isinstance(tenant_policy, Mapping) else None
     if own is None:
         return AllowList(ours, ours if inherit else ())
     try:
-        theirs = parse_prefixes(own) if isinstance(own, list) else ()
+        theirs = parse_prefixes(own, http_loopback=http_loopback) if isinstance(own, list) else ()
     except ValueError:
         theirs = ()
     return AllowList(ours, theirs)

@@ -8,8 +8,8 @@ The API never connects to the URL. It checks, in this order:
 2. ``SPEECH_SECRET_KEY``: without it the URL cannot be stored sealed, 503
    ``url_fetch_unavailable``;
 3. the URL's syntax and scheme (``webhooks.egress.parse_url``: no user name, fragment,
-   control characters; ``https``, or ``http`` only when the deployment allows plain http to
-   loopback for local use): 422 ``url_not_allowed``, reason ``invalid_url`` or
+   control characters; ``https``, or ``http`` only with ``URL_FETCH_ALLOW_HTTP_LOOPBACK`` for
+   local use): 422 ``url_not_allowed``, reason ``invalid_url`` or
    ``scheme_not_allowed``;
 4. the allow-list (``core.url_prefixes``: a deployment prefix and a tenant prefix): 422
    ``url_not_allowed``, reason ``not_on_allow_list``;
@@ -76,7 +76,7 @@ def _target(url: str, settings: Settings) -> egress.Target:
         target = egress.parse_url(url)
     except egress.EgressRefused as exc:
         raise not_allowed("scheme_not_allowed" if exc.code == "scheme_not_allowed" else "invalid_url") from None
-    if target.scheme != "https" and not settings.webhook_allow_http_loopback:
+    if target.scheme != "https" and not settings.url_fetch_allow_http_loopback:
         raise not_allowed("scheme_not_allowed")
     return target
 
@@ -86,7 +86,12 @@ def check_allowed(conn: Connection, tenant: TenantContext, settings: Settings, t
     the tenant."""
     own = tenants.get_own(conn, tenant)
     inherit = settings.url_fetch_tenant_default == "inherit"
-    allow = url_prefixes.allow_list(settings.url_fetch_prefixes, inherit, own.policy if own else None)
+    allow = url_prefixes.allow_list(
+        settings.url_fetch_prefixes,
+        inherit,
+        own.policy if own else None,
+        http_loopback=settings.url_fetch_allow_http_loopback,
+    )
     if not allow.allows(target.scheme, target.host, target.port, target.path):
         raise not_allowed("not_on_allow_list")
 
@@ -131,8 +136,8 @@ class _UrlCreate:
 
 async def create(request: Request, tenant: TenantContext, settings: Settings, idem: IdempotentCreate) -> Answer:
     """The JSON create of ``POST /v1/files`` (``idem.precheck`` done by the caller)."""
+    box = _box(settings)  # off, or no secret key: answered before the body is read
     body = await forms.json_body(request, FileFetchRequest)
-    box = _box(settings)
     target = _target(body.url, settings)
     retention.check_ttl(settings, body.ttl_seconds, location="body")
     request_hash = fingerprint(idem.operation, body.model_dump(mode="json"))

@@ -112,6 +112,7 @@ class FetchErrorCode(StrEnum):
     SCHEME_NOT_ALLOWED = "scheme_not_allowed"
     SECRET_UNAVAILABLE = "secret_unavailable"
     FILE_GONE = "file_gone"
+    EXPIRED = "expired"
     INTERNAL_ERROR = "internal_error"
 
 

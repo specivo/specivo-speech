@@ -336,11 +336,13 @@ def _prefixes_value(text: str | None) -> Any:
     from specivo_speech.core.settings_fetch import UrlFetchSettings
     from specivo_speech.core.url_prefixes import parse_prefixes, within
 
+    settings = UrlFetchSettings()
+    http = settings.url_fetch_allow_http_loopback
     try:
-        prefixes = parse_prefixes([part for part in text.split(",") if part.strip()])
+        prefixes = parse_prefixes([part for part in text.split(",") if part.strip()], http_loopback=http)
     except ValueError as exc:
         raise ValueError(f"--url-fetch-prefixes: {exc}") from None
-    allowed = parse_prefixes(UrlFetchSettings().url_fetch_prefixes)
+    allowed = parse_prefixes(settings.url_fetch_prefixes, http_loopback=http)
     outside = [p.text for p in prefixes if not within(p, allowed)]
     if outside or not prefixes:
         raise ValueError(

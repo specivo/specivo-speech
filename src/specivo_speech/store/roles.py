@@ -117,7 +117,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "outbox_events": g("I"),
         "tenants": g("S", update=_LOCK_ONLY),
         "transcripts": g("SU"),
-        "url_fetches": g("SI"),
+        "url_fetches": g("SIU"),
         "usage_records": _READ,
         "webhook_deliveries": g("SI"),
         "webhook_endpoints": g("SIUD"),

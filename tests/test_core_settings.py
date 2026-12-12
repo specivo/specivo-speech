@@ -624,6 +624,8 @@ _HOUSEKEEPER_ONLY_INVALID = {
     "URL_FETCH_TENANT_DEFAULT": "everything",
     "URL_FETCH_MAX_ATTEMPTS": "0",
     "URL_FETCH_TIMEOUT_SECS": "0",
+    "URL_FETCH_ALLOW_CIDRS": "not-a-network",
+    "URL_FETCH_MAX_AGE_SECS": "60",
 }
 
 

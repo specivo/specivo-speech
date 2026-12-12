@@ -9,7 +9,8 @@ Rules (the security design, section "Outbound requests"):
   moment later (DNS rebinding) cannot redirect it.
 - Refused unless the allowance lists them (``EGRESS_ALLOW_CIDRS``, narrowed per tenant
   by ``for_tenant``, added in 0.3.0): loopback, private ranges, link-local,
-  carrier-grade NAT, multicast, reserved and unspecified addresses, and the same hidden
+  carrier-grade NAT, multicast, reserved, unspecified and IPv6 site-local (``fec0::/10``)
+  addresses, and the same hidden
   in IPv6 (IPv4-mapped, IPv4-compatible, 6to4, Teredo, NAT64). Cloud metadata addresses
   are refused even when listed.
 - No user name or password in the URL; no redirects followed (a 3xx is a failed attempt);
@@ -163,7 +164,9 @@ def _embedded_v4(addr: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
 
 
 def _public(addr: IPAddress) -> bool:
-    return addr.is_global and not addr.is_multicast
+    # fec0::/10 (deprecated site-local) still routes inside some sites; ``is_global`` says yes.
+    site_local = isinstance(addr, ipaddress.IPv6Address) and addr.is_site_local
+    return addr.is_global and not addr.is_multicast and not site_local
 
 
 def address_allowed(addr: IPAddress, policy: EgressPolicy) -> bool:

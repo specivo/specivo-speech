@@ -60,6 +60,13 @@ class Limits:
     max_bytes: int
     timeout_secs: float
     read_timeout_secs: float
+    # The tenant's remaining storage (None: no quota): a longer body is ``quota_exceeded``.
+    quota_bytes: int | None = None
+
+    @property
+    def sink_bytes(self) -> int:
+        """The most the sink may store: the smaller of both limits."""
+        return self.max_bytes if self.quota_bytes is None else min(self.max_bytes, self.quota_bytes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,11 +149,17 @@ def _check_answer(response: http.client.HTTPResponse, limits: Limits) -> None:
     if encoding != "identity":
         raise FetchFailed("bad_response", "The server sent an encoded body (only identity is accepted).")
     length = response.getheader("Content-Length")
-    if length is not None:
-        if not length.strip().isdigit():
-            raise FetchFailed("bad_response", "The server sent an invalid Content-Length.")
-        if int(length) > limits.max_bytes:
-            raise FetchFailed("too_large", f"The body is larger than {limits.max_bytes} bytes.")
+    if length is None:
+        return
+    digits = length.strip()
+    # ASCII digits only: str.isdigit() also takes "²" and other digits int() refuses.
+    if not digits or not digits.isascii() or not digits.isdigit():
+        raise FetchFailed("bad_response", "The server sent an invalid Content-Length.")
+    size = int(digits)
+    if size > limits.max_bytes:
+        raise FetchFailed("too_large", f"The body is larger than {limits.max_bytes} bytes.")
+    if limits.quota_bytes is not None and size > limits.quota_bytes:
+        raise FetchFailed("quota_exceeded", "The body would pass the tenant's storage quota.")
 
 
 class _Body(io.RawIOBase):

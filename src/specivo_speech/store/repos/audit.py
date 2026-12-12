@@ -104,6 +104,7 @@ DETAIL_KEYS: dict[Action, frozenset[str]] = {
             "receipts",
             "idempotency_keys",
             "webhook_deliveries",
+            "url_fetches_expired",
             "tenants_purged",
             "blobs_removed",
             "errors",

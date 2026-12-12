@@ -19,7 +19,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Connection, and_, insert, select, update
+from sqlalchemy import Connection, and_, insert, or_, select, update
 
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
@@ -32,6 +32,8 @@ _F = url_fetches
 _PENDING = "pending"
 # What a fetch whose file is no longer pending ends with.
 FILE_GONE = "file_gone"
+# What the retention sweep ends a fetch pending too long with.
+EXPIRED = "expired"
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,20 +83,61 @@ class Claimed:
     lease_token: uuid.UUID
 
 
+def _closed(error: str) -> dict[str, Any]:
+    return {
+        "status": "failed",
+        "sealed_url": None,
+        "last_error": error,
+        "lease_token": None,
+        "lease_expires_at": None,
+        "finished_at": utcnow(),
+        "updated_at": utcnow(),
+    }
+
+
 def _close_orphans(conn: Connection, ids: list[uuid.UUID]) -> None:
-    conn.execute(
+    conn.execute(update(_F).where(_F.c.id.in_(ids), _F.c.status == _PENDING).values(**_closed(FILE_GONE)))
+
+
+@tenant_scoped
+def close_for_files(conn: Connection, tenant: TenantContext, file_ids: Collection[uuid.UUID]) -> int:
+    """Close the pending fetches of files being deleted (in the deletion's transaction):
+    ``failed``, ``file_gone``, the sealed URL cleared at once. An attempt in flight then
+    finds its fetch closed and removes what it stored."""
+    if not file_ids:
+        return 0
+    stmt = (
         update(_F)
-        .where(_F.c.id.in_(ids), _F.c.status == _PENDING)
-        .values(
-            status="failed",
-            sealed_url=None,
-            last_error=FILE_GONE,
-            lease_token=None,
-            lease_expires_at=None,
-            finished_at=utcnow(),
-            updated_at=utcnow(),
-        )
+        .where(_F.c.tenant_id == tenant.tenant_id, _F.c.id.in_(list(file_ids)), _F.c.status == _PENDING)
+        .values(**_closed(FILE_GONE))
     )
+    return conn.execute(stmt).rowcount or 0
+
+
+@cross_tenant
+def close_stale(conn: Connection, max_age_secs: float, batch: int) -> int:
+    """The retention sweep's backstop: fail up to ``batch`` fetches still pending
+    ``max_age_secs`` after their file was created (none running: no live lease), clear
+    their URLs and fail their files. Also when the fetch loop is off. Rows another
+    transaction holds (file or fetch) are skipped."""
+    due = (
+        select(_F.c.id)
+        .join(files, and_(files.c.tenant_id == _F.c.tenant_id, files.c.id == _F.c.id))
+        .where(
+            _F.c.status == _PENDING,
+            _F.c.created_at < utc_after(-max_age_secs),
+            or_(_F.c.lease_expires_at.is_(None), _F.c.lease_expires_at < utcnow()),
+        )
+        .order_by(_F.c.created_at)
+        .limit(batch)
+        .with_for_update(of=(files.c.id, _F.c.id), skip_locked=True)
+    )
+    ids = list(conn.execute(due).scalars())
+    if not ids:
+        return 0
+    conn.execute(update(_F).where(_F.c.id.in_(ids)).values(**_closed(EXPIRED)))
+    conn.execute(update(files).where(files.c.id.in_(ids), files.c.status == _PENDING).values(status="failed"))
+    return len(ids)
 
 
 @cross_tenant
@@ -163,6 +206,33 @@ class Outcome:
     @property
     def final(self) -> bool:
         return self.ok or self.retry_in is None
+
+
+# What ``lease_state`` finds of an attempt's fetch.
+HELD = "held"  # pending, this attempt's lease: it may record its outcome
+LOST = "lost"  # pending under another lease (this one ran out): another attempt records
+SUCCEEDED = "succeeded"  # another attempt stored the content
+CLOSED = "closed"  # failed meanwhile: the file deleted, the fetch expired or failed
+GONE = "gone"  # no row: the file was purged with its tenant
+
+
+@tenant_scoped
+def lease_state(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, lease_token: uuid.UUID) -> str:
+    """Lock the file and its fetch (in that order, as a deletion does) and say whether this
+    attempt still holds the fetch (``HELD``) or what became of it."""
+    conn.execute(
+        select(files.c.id).where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id).with_for_update()
+    )
+    row = conn.execute(
+        select(_F.c.status, _F.c.lease_token)
+        .where(_F.c.tenant_id == tenant.tenant_id, _F.c.id == file_id)
+        .with_for_update()
+    ).one_or_none()
+    if row is None:
+        return GONE
+    if row.status == _PENDING:
+        return HELD if row.lease_token == lease_token else LOST
+    return SUCCEEDED if row.status == "succeeded" else CLOSED
 
 
 @tenant_scoped

@@ -10960,6 +10960,7 @@
               "scheme_not_allowed",
               "secret_unavailable",
               "file_gone",
+              "expired",
               "internal_error"
             ]
           },
