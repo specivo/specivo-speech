@@ -1031,8 +1031,9 @@ def test_the_cpu_server_sizes_do_not_follow_a_copied_env_example(tmp_path: Path)
             "WHISPER_BATCH_SIZE": "4",
             "WORKER_MEMORY_BUDGET_MB": "8600",
             "IDLE_EXIT_AFTER_SECS": "0",
+            "WORKER_POOLS": "inference",
         },
-        "speech-media": {"IDLE_EXIT_AFTER_SECS": "0"},
+        "speech-media": {"IDLE_EXIT_AFTER_SECS": "0", "WORKER_POOLS": "media"},
     }
     for service, wanted in expected.items():
         environment = services[service]["environment"]
