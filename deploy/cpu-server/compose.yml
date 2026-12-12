@@ -18,15 +18,17 @@
 #   Prometheus (deploy/observability). Prometheus never joins a database network, and
 #   no two services share a network for metrics: the media worker stays isolated.
 # - Configuration: copy .env.example from the repository root to .env next to this file.
-# - PostgreSQL is an existing server, reached through the external network `db_net`;
-#   connection settings come from .env (see .env.example). A direct connection or a
-#   transaction pooler (PgBouncer in transaction mode) both work: the engines turn off
-#   psycopg's prepared statements, and the migration lock is held per transaction.
-#   Behind a transaction pooler set QUEUE_LISTEN=false: the daemon then polls for new
-#   jobs every QUEUE_POLL_SECS instead of waiting for a notification.
+# - PostgreSQL is an existing server by default (COMPOSE_FILE=compose.yml in .env),
+#   reached through the external networks db_net (SPEECH_DB_NETWORK, default speech_db)
+#   and media_db_net (MEDIA_DB_NETWORK); DATABASE_URL in .env names it. Add
+#   compose.postgres.yml for a bundled PostgreSQL, and compose.pgbouncer.yml for PgBouncer
+#   in front of either (COMPOSE_FILE=compose.yml:compose.pgbouncer.yml). Behind a pooler of
+#   your own, set DATABASE_POOLER (transaction or session) and MIGRATION_DATABASE_URL (a
+#   direct route for migrate); in transaction mode the daemons poll for new jobs every
+#   QUEUE_POLL_SECS instead of waiting for a notification.
 # - Hard memory limits (swap = memory), a raised OOM score, and the batch daemon at low
 #   CPU weight, so the host's other services keep priority.
-# - Database roles (0.3.0): POSTGRES_USER and POSTGRES_PASSWORD in .env are the schema
+# - Database roles: DATABASE_USER and DATABASE_PASSWORD in .env are the schema
 #   owner's, used only by the one-off `speech-migrate` service (run at every `up`): it
 #   migrates and grants each process its own role (`specivo-speech roles grant
 #   --create`). Every other service connects as its role (DB_ROLE_PREFIX, default
@@ -92,8 +94,8 @@ x-common: &common
 # env_file passes every line of .env; these blank the database passwords a service must
 # not hold (an empty value is "not set").
 x-no-db-secrets: &no-db-secrets
-  POSTGRES_PASSWORD: ""
-  POSTGRES_PASSWORD_FILE: ""
+  DATABASE_PASSWORD: ""
+  DATABASE_PASSWORD_FILE: ""
   SPEECH_DB_PASSWORD_API: ""
   SPEECH_DB_PASSWORD_WORKER: ""
   SPEECH_DB_PASSWORD_MEDIA: ""
@@ -132,8 +134,8 @@ services:
     command: ["specivo-speech", "api"]
     environment:
       <<: *role-env
-      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}api
-      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
+      DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
+      DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
     depends_on:
       speech-migrate: {condition: service_completed_successfully}
     cpus: 0.5
@@ -154,8 +156,8 @@ services:
     command: ["specivo-speech", "realtime"]
     environment:
       <<: [*role-env, *no-webhook-secrets]
-      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}realtime
-      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:?set SPEECH_DB_PASSWORD_REALTIME}
+      DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}realtime
+      DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:?set SPEECH_DB_PASSWORD_REALTIME}
       REALTIME_PORT: "8000"
       DEVICE: cpu   # here, not in .env: environment wins over env_file
       MODELS_DIR: /models
@@ -206,8 +208,8 @@ services:
     stop_grace_period: 50s
     environment:
       <<: [*role-env, *no-webhook-secrets]
-      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
-      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
+      DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
+      DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
       WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in speech-media
       DEVICE: cpu
       COMPUTE_TYPE: int8
@@ -280,8 +282,8 @@ services:
     command: ["specivo-speech", "housekeeper"]
     environment:
       <<: *role-env
-      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
-      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:?set SPEECH_DB_PASSWORD_HOUSEKEEPER}
+      DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
+      DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:?set SPEECH_DB_PASSWORD_HOUSEKEEPER}
     stop_grace_period: 30s
     cpus: 0.5
     mem_limit: 512m
@@ -317,8 +319,8 @@ services:
     stop_grace_period: 50s
     environment:
       <<: [*role-env, *no-webhook-secrets]
-      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}media
-      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}
+      DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}media
+      DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch
       MEDIA_THREADS: "1"
@@ -345,7 +347,7 @@ services:
     # and attach the database to it:
     #   docker network create --internal speech_media_db
     #   docker network connect speech_media_db <postgres or pooler container>
-    # and set POSTGRES_HOST in .env to a name the database has on it. With
+    # and set DATABASE_URL in .env to a host name the database has on it. With
     # BLOB_STORE=s3 the worker also needs the endpoint: attach the endpoint (or a proxy
     # that forwards only to it) to this network as well, never a network with a way out.
     # metrics_media is internal too and holds only this worker and Prometheus: attach
@@ -366,8 +368,14 @@ volumes:
 
 networks:
   default:
+  # The database's networks. External: the database (or its pooler) is attached to them.
+  # compose.postgres.yml and compose.pgbouncer.yml turn them into internal networks of this
+  # project instead. db_net: the API, the realtime worker, the housekeeper and migrate.
+  # media_db_net holds the database (or its pooler) for the two daemons; a database that is
+  # not a container on this host cannot be attached to it: use compose.pgbouncer.yml.
   db_net:
     external: true
+    name: ${SPEECH_DB_NETWORK:-speech_db}
   media_db_net:
     external: true
     name: ${MEDIA_DB_NETWORK:-speech_media_db}

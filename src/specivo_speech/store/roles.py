@@ -177,6 +177,8 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "job_events": g("SD"),
         "jobs": g("SUD"),
         "outbox_events": g("SIUD"),
+        # The sweeps' run leases (``store.leases``): take, renew, release; never delete.
+        "service_leases": g("SIU"),
         "tenants": g("SU"),
         "transcripts": g("SUD"),
         "url_fetches": g("SUD"),
@@ -301,6 +303,8 @@ class GrantReport:
     passwords_set: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     database_restricted: bool = False
+    # Role name -> the SCRAM verifier just set on the server (for PgBouncer's auth_file).
+    verifiers: dict[str, str] = field(default_factory=dict)
 
 
 def existing_roles(conn: Connection, names: Iterable[str]) -> set[str]:
@@ -328,31 +332,140 @@ def scram_verifier(conn: Connection, name: str, password: str) -> str:
     return pgconn.encrypt_password(password.encode(), name.encode(), b"scram-sha-256").decode()
 
 
+def _verifier_for(conn: Connection, name: str, password: str, known: str | None) -> str:
+    if known is not None and scram_matches(known, password):
+        return known
+    return scram_verifier(conn, name, password)
+
+
+_VERIFIER = re.compile(r"SCRAM-SHA-256\$([0-9]+):([A-Za-z0-9+/=]+)\$([A-Za-z0-9+/=]+):([A-Za-z0-9+/=]+)")
+
+
+def scram_matches(verifier: str, password: str) -> bool:
+    """Whether ``verifier`` (SCRAM-SHA-256, RFC 7677) was made from ``password``. Compared
+    on the raw UTF-8 bytes: a non-ASCII password that SASLprep changes reads as no match
+    (a new verifier is then made, which is only less convenient)."""
+    import base64
+    import hashlib
+    import hmac
+
+    match = _VERIFIER.fullmatch(verifier)
+    if match is None:
+        return False
+    iterations, salt, stored_key, server_key = match.groups()
+    try:
+        salted = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(salt), int(iterations))
+        stored = hashlib.sha256(hmac.digest(salted, b"Client Key", "sha256")).digest()
+        server = hmac.digest(salted, b"Server Key", "sha256")
+        return hmac.compare_digest(stored, base64.b64decode(stored_key)) and hmac.compare_digest(
+            server, base64.b64decode(server_key)
+        )
+    except ValueError:
+        return False
+
+
+def userlist(verifiers: Mapping[str, str]) -> str:
+    """PgBouncer's ``auth_file`` lines (``"role" "verifier"``), sorted by role."""
+    for name, verifier in verifiers.items():
+        if '"' in name or _VERIFIER.fullmatch(verifier) is None:
+            raise ValueError(f"not a role and SCRAM verifier: {name}")
+    return "".join(f'"{name}" "{verifiers[name]}"\n' for name in sorted(verifiers))
+
+
+def merge_userlist(existing: str, verifiers: Mapping[str, str], ours: Iterable[str]) -> str:
+    """``existing`` auth_file content with this deployment's roles (``ours``) replaced by
+    ``verifiers``: every other line (another service's users, comments) is kept as it is."""
+    owned = set(ours) | set(verifiers)
+    kept = []
+    for line in existing.splitlines():
+        match = _USERLIST_LINE.fullmatch(line)
+        if match is None or match.group(1) not in owned:
+            kept.append(line + "\n")
+    return "".join(kept) + userlist(verifiers)
+
+
+_USERLIST_LINE = re.compile(r'\s*"([^"]+)"\s+"([^"]*)".*')
+
+
+def parse_userlist(content: str) -> dict[str, str]:
+    """The ``"role" "secret"`` lines of an auth_file (others are skipped)."""
+    found: dict[str, str] = {}
+    for line in content.splitlines():
+        match = re.fullmatch(r'\s*"([^"]+)"\s+"([^"]*)"\s*', line)
+        if match is not None:
+            found[match.group(1)] = match.group(2)
+    return found
+
+
+# The role PgBouncer's ``auth_query`` runs as (``roles sql --pgbouncer-auth-query``).
+PGBOUNCER_ROLE = "pgbouncer"
+PGBOUNCER_SCHEMA = "pgbouncer"
+PGBOUNCER_FUNCTION = "user_lookup"
+
+
+def pgbouncer_auth_query_statements(prefix: str, quote: Callable[[str], str]) -> list[str]:
+    """SQL for a superuser: a ``SECURITY DEFINER`` lookup function that returns the SCRAM
+    verifier of the service's own login roles only (the exact names of ``role_names``, never
+    the lookup role or a superuser), callable by the lookup role alone. A new schema of its
+    own: ``CREATE SCHEMA`` fails rather than take over one that exists."""
+    who = quote(role_name(prefix, PGBOUNCER_ROLE))
+    schema = quote(PGBOUNCER_SCHEMA)
+    function = f"{schema}.{quote(PGBOUNCER_FUNCTION)}(text)"
+    # check_prefix: role names are [a-z0-9_] only, safe in a literal.
+    names = ", ".join(f"'{name}'" for name in role_names(prefix).values())
+    return [
+        f"CREATE ROLE {who} WITH {ROLE_ATTRIBUTES}",
+        f"CREATE SCHEMA {schema}",
+        f"REVOKE ALL ON SCHEMA {schema} FROM PUBLIC",
+        f"CREATE FUNCTION {schema}.{quote(PGBOUNCER_FUNCTION)}"
+        "(p_user text, OUT usename name, OUT passwd text) "
+        "RETURNS record LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ "
+        "SELECT rolname, rolpassword FROM pg_catalog.pg_authid WHERE rolname = p_user AND rolcanlogin "
+        f"AND (rolvaliduntil IS NULL OR rolvaliduntil > now()) AND rolname = ANY (ARRAY[{names}]::name[]) "
+        "AND NOT rolsuper $$",
+        f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC",
+        f"GRANT USAGE ON SCHEMA {schema} TO {who}",
+        f"GRANT EXECUTE ON FUNCTION {function} TO {who}",
+    ]
+
+
+def _set_password(conn: Connection, name: str, verifier: str, present: set[str], report: GrantReport) -> None:
+    """Give an existing role its new verifier, or create the role with it."""
+    quote = conn.dialect.identifier_preparer.quote
+    if name in present:
+        conn.exec_driver_sql(password_statement(name, verifier, quote))
+        report.passwords_set.append(name)
+    else:
+        conn.exec_driver_sql(create_statement(name, verifier, quote))
+        present.add(name)
+        report.created.append(name)
+    report.verifiers[name] = verifier
+
+
 def apply(
     conn: Connection,
     prefix: str,
     *,
     passwords: Mapping[str, str] | None = None,
     create: bool = False,
+    reuse: Mapping[str, str] | None = None,
 ) -> GrantReport:
     """Grant the matrix to every role that exists (in the caller's transaction, as the
     schema owner). ``passwords`` (role -> password): ``create`` makes the missing roles
-    that have one; a role that exists gets its new password (rotation). The database's
-    PUBLIC rights are narrowed when the connected role owns the database."""
+    that have one; a role that exists gets its new password (rotation). ``reuse`` (role
+    name -> verifier, e.g. from PgBouncer's auth_file): a verifier of the same password is
+    set again instead of a new one, so a running PgBouncer that holds it keeps working. The
+    database's PUBLIC rights are narrowed when the connected role owns the database."""
     passwords = passwords or {}
+    reuse = reuse or {}
     quote = conn.dialect.identifier_preparer.quote
     names = role_names(prefix)
     report = GrantReport()
     present = existing_roles(conn, names.values())
     for role, name in names.items():
         password = passwords.get(role)
-        if name not in present and create and password:
-            conn.exec_driver_sql(create_statement(name, scram_verifier(conn, name, password), quote))
-            present.add(name)
-            report.created.append(name)
-        elif name in present and password:
-            conn.exec_driver_sql(password_statement(name, scram_verifier(conn, name, password), quote))
-            report.passwords_set.append(name)
+        if password and (name in present or create):
+            _set_password(conn, name, _verifier_for(conn, name, password, reuse.get(name)), present, report)
         if name not in present:
             report.missing.append(name)
             continue

@@ -72,7 +72,7 @@ still succeeds: the failure is logged and the sweep removes the blob later.
 A thread of the housekeeper (since 0.2.0; the daemons ran it before) removes blobs that no row
 needs. Expired content is deleted by the retention sweep
 ([Retention and deletion](retention.md)); this sweep catches what is left behind. Only one
-housekeeper of a deployment sweeps per interval (a PostgreSQL advisory lock); the others skip that interval. The first run comes 60 s
+housekeeper of a deployment sweeps per interval (a run lease, [Run leases](database.md#run-leases)); the others skip that interval. The first run comes 60 s
 after start, then every `BLOB_SWEEP_SECS` (3600). `0` turns it off.
 
 A run deletes, once they are older than `BLOB_ORPHAN_GRACE_SECS` (24 hours):

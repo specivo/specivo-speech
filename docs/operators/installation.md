@@ -11,7 +11,7 @@ deployment needs and how to get the software onto it. How to lay the processes o
 |---|---|
 | Linux kernel | 6.7 or later, with Landlock in the kernel's LSM list, for the media sandbox (`MEDIA_SANDBOX=required`, the default). 6.12 or later for the full sandbox. Older kernels: see [Kernel](#kernel) |
 | Docker | Docker Engine with Compose. The default seccomp profile is enough: it allows the Landlock system calls |
-| PostgreSQL | Version 19, the version the examples and the tests use. A direct connection or a transaction pooler (PgBouncer in transaction mode) |
+| PostgreSQL | Version 19, the version the examples and the tests use: your own server or the bundled one of the compose examples, directly or behind a pooler in session or transaction mode ([The database](database.md)) |
 | Blob store | A directory shared by every process (one host), or an S3-compatible bucket |
 | GPU (optional) | An NVIDIA GPU with the NVIDIA container toolkit, for the `cuda` image |
 | Disk | The images (the `cpu` and `cuda` images carry torch and are several GB), the models you install (see [Models](models.md)), and room for uploads and transcripts |
@@ -87,8 +87,9 @@ uv run specivo-speech --help
 | `gigaam` | GigaAM only, on CPU torch |
 
 Each process reads its settings from the environment and from a `.env` file in its working
-directory. Copy `.env.example` to `.env` and set at least `POSTGRES_PASSWORD`,
-`POSTGRES_HOST` and `BLOB_LOCAL_DIR` (or the S3 settings). On a host without a GPU also set
+directory. Copy `.env.example` to `.env` and set at least `DATABASE_URL` (for example
+`postgresql://db.example.test:5432/speech?sslmode=verify-full&sslrootcert=system`, without
+credentials), `DATABASE_USER`, `DATABASE_PASSWORD` and `BLOB_LOCAL_DIR` (or the S3 settings). On a host without a GPU also set
 `DEVICE=cpu` and `COMPUTE_TYPE=int8`: the daemon's defaults are `cuda` and `float16`. Then run
 each process:
 
@@ -130,5 +131,6 @@ with code 1.
 ## What's next
 
 - [Deployment profiles](deployment-profiles.md)
+- [The database](database.md)
 - [Settings](settings.md)
 - [Production checklist](production.md)

@@ -19,10 +19,13 @@ from sqlalchemy.pool import NullPool
 from specivo_speech.store import guard, migrate
 from specivo_speech.store.engine import make_sync_engine
 from specivo_speech.store.tables import metadata
-from tests.conftest import database_settings, reset_schema
+from tests.conftest import database_settings, make_direct_engine, reset_schema
+
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
 
 # The newest revision.
-HEAD = "0011_remote_engines"
+HEAD = "0012_service_leases"
 
 CATALOG = {
     "constraints": """
@@ -145,7 +148,9 @@ def test_concurrent_migrations_wait_for_each_other(store_engines: Engine) -> Non
     import sys
     import time
 
-    lock_engine = make_sync_engine(database_settings(), poolclass=NullPool)
+    # The test's own session lock on the database itself: behind a transaction pooler the
+    # migrating processes go through the pooler, the holder never does.
+    lock_engine = make_direct_engine()
     procs: list[subprocess.Popen] = []
     try:
         migrate.downgrade(store_engines, "base")
@@ -191,17 +196,7 @@ def test_a_role_without_ddl_rights_starts_when_migrations_are_off(store_engines:
     with guard.unguarded(), store_engines.begin() as conn:
         for sql in admin_sql:
             conn.execute(text(sql))
-    from specivo_speech.core.settings import DatabaseSettings
-    from tests.conftest import TEST_PG_HOST, TEST_PG_PORT
-
-    settings = DatabaseSettings(
-        ENVIRONMENT="development",
-        POSTGRES_HOST=TEST_PG_HOST,
-        POSTGRES_PORT=TEST_PG_PORT,
-        POSTGRES_USER=role,
-        POSTGRES_PASSWORD=password,
-        POSTGRES_DB="transcribe",
-    )
+    settings = database_settings(role, password)
     limited = make_sync_engine(settings, poolclass=NullPool)
     try:
         migrate.prepare_schema(False, limited)
@@ -217,8 +212,12 @@ def test_a_role_without_ddl_rights_starts_when_migrations_are_off(store_engines:
 
 def test_the_migration_command(store_engines: Engine, capsys, monkeypatch) -> None:
     from specivo_speech.cli.migrate import main
+    from specivo_speech.store import engine as store_engine
 
-    monkeypatch.setattr(migrate, "_engine", lambda engine: (store_engines, False))
+    monkeypatch.setattr(migrate, "_engine", lambda engine, migration=True: (store_engines, False))
+    # The command switches the process to the migration engine: the test's, restored after.
+    monkeypatch.setattr(store_engine, "make_migration_engine", lambda settings=None: store_engines)
+    monkeypatch.setattr(store_engine, "_sync", store_engine._sync)
     assert main(["--status"]) == 0
     assert f"head:    {HEAD}" in capsys.readouterr().out
     assert main(["--to", "nope"]) == 1

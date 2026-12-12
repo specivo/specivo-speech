@@ -75,28 +75,15 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    services:
-      postgres:
-        # Repository variable SPECIVO_SPEECH_PG_IMAGE overrides the image.
-        image: ${{ vars.SPECIVO_SPEECH_PG_IMAGE || 'postgres:19' }}
-        env:
-          POSTGRES_USER: transcribe
-          POSTGRES_PASSWORD: devpassword
-          POSTGRES_DB: transcribe
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U transcribe -d transcribe"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    # The test database of deploy/test/compose.yml (TLS on, port 5455), as `make test-db-up`:
+    # a service container cannot take the server's command-line settings.
     env:
       ENVIRONMENT: development
-      POSTGRES_HOST: localhost
-      POSTGRES_PORT: "5432"
-      POSTGRES_USER: transcribe
-      POSTGRES_PASSWORD: devpassword
-      POSTGRES_DB: transcribe
+      DATABASE_URL: postgresql://localhost:5455/transcribe
+      DATABASE_USER: transcribe
+      DATABASE_PASSWORD: devpassword
+      # Repository variable SPECIVO_SPEECH_PG_IMAGE overrides the image.
+      SPECIVO_SPEECH_PG_IMAGE: ${{ vars.SPECIVO_SPEECH_PG_IMAGE || 'postgres:19' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,11 +102,38 @@ jobs:
       - run: uv sync --frozen --extra server --extra s3 --extra daemon-cpu --extra dev
       # The tests marked s3 run against the S3-compatible test server; they fail, not skip,
       # when it is down. Same compose file and port (9455) as `make test`.
-      - name: Start the S3 test server
-        run: docker compose -p specivo-speech-test -f deploy/test/compose.yml up -d --wait test-s3
+      - name: Start the test database and the S3 test server
+        run: docker compose -p specivo-speech-test -f deploy/test/compose.yml up -d --wait test-db test-s3
       # ML libraries are mocked: no model weights are downloaded.
       - name: Run tests
         run: uv run --frozen pytest -q
+
+  # The tests marked pgbouncer again, through PgBouncer in each pool mode (make
+  # test-pgbouncer: the script starts the test database and PgBouncer and stops them).
+  test-pgbouncer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [transaction, session]
+    env:
+      SPECIVO_SPEECH_PG_IMAGE: ${{ vars.SPECIVO_SPEECH_PG_IMAGE || 'postgres:19' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          # The uv of the Dockerfile's UV_IMAGE; update both together.
+          version: "0.10.4"
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null
+      - run: uv sync --frozen --extra server --extra s3 --extra daemon-cpu --extra dev
+      - name: Tests through PgBouncer
+        env:
+          PGBOUNCER_MODE: ${{ matrix.mode }}
+        run: make test-pgbouncer PGBOUNCER_MODE="$PGBOUNCER_MODE"
 
   # The /v1 API document may only grow between releases: compare it with the one at the
   # last release tag. No earlier tag (the first release, a fresh fork) skips the check.

@@ -1,7 +1,7 @@
 # Specivo Speech: development commands. `make help` lists them.
 #
 # Ports (local machine):  dev API 8037, dev realtime 8038, dev PostgreSQL 5454,
-#                         test PostgreSQL 5455, test S3 server 9455.
+#                         test PostgreSQL 5455, test S3 server 9455, test PgBouncer 5456.
 
 RUN = uv run --frozen
 # The extras of the development environment: the API, the S3 client, the CPU engines (mocked in the
@@ -13,14 +13,15 @@ SPECIVO_SPEECH_PG_IMAGE ?= postgres:19
 export SPECIVO_SPEECH_PG_IMAGE
 
 TEST_COMPOSE = docker compose -p specivo-speech-test -f deploy/test/compose.yml
-DEV_COMPOSE = docker compose -p specivo-speech-dev -f deploy/local/compose.yml
+DEV_COMPOSE = docker compose -p specivo-speech-dev -f deploy/local/compose.yml -f deploy/local/compose.postgres.yml
 # Optional dev services: make dev-up PROFILES="--profile realtime --profile daemon"
 PROFILES ?=
 
 # The test database (deploy/test/compose.yml). Override to use another server.
-TEST_DB_ENV = ENVIRONMENT=$${ENVIRONMENT:-development} POSTGRES_HOST=$${POSTGRES_HOST:-localhost} POSTGRES_PORT=$${POSTGRES_PORT:-5455} \
-	POSTGRES_USER=$${POSTGRES_USER:-transcribe} POSTGRES_PASSWORD=$${POSTGRES_PASSWORD:-devpassword} \
-	POSTGRES_DB=$${POSTGRES_DB:-transcribe}
+TEST_DB_ENV = ENVIRONMENT=$${ENVIRONMENT:-development} DATABASE_URL=$${DATABASE_URL:-postgresql://localhost:5455/transcribe} \
+	DATABASE_USER=$${DATABASE_USER:-transcribe} DATABASE_PASSWORD=$${DATABASE_PASSWORD:-devpassword}
+# PgBouncer's pool mode for test-pgbouncer: transaction or session.
+PGBOUNCER_MODE ?= transaction
 
 # Version from pyproject.toml: the one version source.
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
@@ -30,7 +31,7 @@ TARGET ?= cpu
 # The release branch this branch was cut from (newest local release/*).
 BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/release/*' | head -1)
 
-.PHONY: help install lint format test test-db-up test-db-down dev-up dev-down \
+.PHONY: help install lint format test test-pgbouncer test-db-up test-db-down dev-up dev-down \
 	dev-key supply-chain licence-check third-party-notices sandbox-test complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi openapi-compat transcript-schema time-map-schema coverage-doc \
 	dev-models-dir
 
@@ -78,15 +79,20 @@ format:  ## Fix lint findings that ruff can fix, and format
 	$(RUN) ruff format .
 
 test:  ## The test suite against the test database (make test-db-up first; starts the S3 server)
-	@echo "Test database: $(TEST_DB_ENV)" | sed 's/POSTGRES_PASSWORD=[^ ]*/POSTGRES_PASSWORD=***/'
+	@echo "Test database: $(TEST_DB_ENV)" | sed 's/DATABASE_PASSWORD=[^ ]*/DATABASE_PASSWORD=***/'
 	$(TEST_COMPOSE) up -d --wait test-s3
 	$(TEST_DB_ENV) $(RUN) pytest -q $(ARGS)
 
-test-db-up:  ## Start the test PostgreSQL on localhost:5455 and the S3 server on :9455 (tmpfs)
+# Starts test-db and PgBouncer itself and takes the whole test stack down afterwards (also
+# test-db-up's): run it on its own. Needs 10 GB free (PGBOUNCER_MIN_FREE_GB).
+test-pgbouncer:  ## The tests marked pgbouncer through PgBouncer on :5456 (PGBOUNCER_MODE=transaction|session)
+	PGBOUNCER_MODE=$(PGBOUNCER_MODE) PYTEST_ARGS="$(ARGS)" scripts/test-pgbouncer.sh
+
+test-db-up:  ## Start the test PostgreSQL on localhost:5455 (TLS on) and the S3 server on :9455 (tmpfs)
 	$(TEST_COMPOSE) up -d --wait
 
-test-db-down:  ## Stop and remove the test PostgreSQL
-	$(TEST_COMPOSE) down -v
+test-db-down:  ## Stop and remove the test PostgreSQL (and PgBouncer, if a run left it)
+	$(TEST_COMPOSE) --profile pgbouncer down -v
 
 # The dev stack's models directory (deploy/local/models unless MODELS_HOST_DIR is set):
 # created, and on Linux given to uid 10005 (the containers' user) by a throw-away

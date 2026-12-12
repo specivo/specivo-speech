@@ -1,0 +1,53 @@
+# Overlay: a bundled PostgreSQL, the usual choice on a standalone GPU machine
+# (COMPOSE_FILE=compose.yml:compose.postgres.yml in .env). Without it, DATABASE_URL names your
+# own server and the database's networks are external (compose.yml).
+#
+#   docker compose -f compose.yml -f compose.postgres.yml [-f compose.pgbouncer.yml] up -d
+#
+# The schema owner is DATABASE_USER (default speech) with DATABASE_PASSWORD, on the
+# database DATABASE_NAME (default speech); the postgres image creates them on first start.
+# Data: the named volume postgres_data, or SPEECH_DATA_DIR/postgres.
+x-bundled: &bundled
+  DATABASE_URL: postgresql://postgres:5432/${DATABASE_NAME:-speech}
+
+services:
+  postgres:
+    image: ${SPECIVO_SPEECH_PG_IMAGE:-postgres:19}
+    environment:
+      POSTGRES_USER: ${DATABASE_USER:-speech}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD}
+      POSTGRES_DB: ${DATABASE_NAME:-speech}
+    volumes:
+      - ${SPEECH_DATA_DIR:-postgres_data}${SPEECH_DATA_DIR:+/postgres}:/var/lib/postgresql
+    networks: [db_net, daemon_db, media_db]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DATABASE_USER:-speech} -d ${DATABASE_NAME:-speech}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    environment: *bundled
+    depends_on:
+      postgres: {condition: service_healthy}
+  api:
+    environment: *bundled
+  daemon:
+    environment: *bundled
+  media:
+    environment: *bundled
+  housekeeper:
+    environment: *bundled
+
+volumes:
+  postgres_data:
+
+networks:
+  # Internal networks of this project, holding the bundled server (and PgBouncer, with
+  # compose.pgbouncer.yml) and its clients.
+  db_net: !override
+    internal: true
+  daemon_db: !override
+    internal: true
+  media_db: !override
+    internal: true

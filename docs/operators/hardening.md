@@ -36,7 +36,8 @@ and network and are what the doctor catches when you change an example.
 | TLS in front of the API and the realtime worker | Yours: a reverse proxy | none |
 | The proxy's address is the only one trusted for `X-Forwarded-For` | `FORWARDED_ALLOW_IPS` set to it, never `*` | `forwarded_allow_ips` |
 | The probe port (`METRICS_PORT`, 9400) is never published | No `ports:` entry for it; Prometheus joins each service's own internal metrics network (`metrics_<service>`), never a database network | none |
-| TLS to PostgreSQL and the object store off the private network | libpq's `PGSSLMODE`; `verify-full` by default in `compose.pool.yml` | none |
+| TLS to PostgreSQL off the private network | `sslmode=verify-full` in `DATABASE_URL` (or libpq's `PGSSLMODE`, `verify-full` by default in `compose.pool.yml`); `PGBOUNCER_SERVER_TLS_SSLMODE=verify-full` for PgBouncer's link to a server on another host ([TLS](database.md#tls)) | `db_tls`, `db_server_tls`, `db_migration_tls` |
+| TLS to the object store off the private network | An `https` endpoint | none |
 
 ## The media worker
 
@@ -56,9 +57,14 @@ and network and are what the doctor catches when you change an example.
 | Services never migrate | `MIGRATE_ON_START=false` | `migrate_on_start` |
 | The tables' owner is not a superuser | Yours: a role of its own | `schema_owner` |
 | Secrets are not shared | cpu-server blanks the owner's and every other role's password in each service | `db_role` |
+| No credentials in the database URL | `DATABASE_URL` without user or password (refused); the password in `DATABASE_PASSWORD` or a `DATABASE_PASSWORD_FILE` not readable by others | `db_url` |
+| Stuck transactions end | `ALTER ROLE ... SET idle_in_transaction_session_timeout` for each role | `db_role_timeouts` |
+| Behind a pooler: the mode declared, migrations direct | `DATABASE_POOLER`, `MIGRATION_DATABASE_URL` ([Poolers](database.md#poolers)) | `db_pooler`, `queue_listen`, `db_migration_path` |
+| The pools fit the server | Pool sizes within `max_connections` or the pooler's limits ([Connection budget](database.md#connection-budget)) | `db_connections` |
+| PgBouncer holds no password in clear | SCRAM verifiers in its `auth_file` from `roles grant --pgbouncer-userlist`, or `auth_query` ([PgBouncer authentication](database.md#pgbouncer-authentication)) | none |
 
 In the cpu-server example one `.env` reaches every container, so each service blanks the
-passwords it must not hold (`x-no-db-secrets`). Keep the owner's `POSTGRES_PASSWORD` out of `.env`
+passwords it must not hold (`x-no-db-secrets`). Keep the owner's `DATABASE_PASSWORD` out of `.env`
 where you can, and export it only for the `speech-migrate` run.
 
 ## Configuration

@@ -7,9 +7,11 @@ connection of its own (outside the pool) and polls as a fallback. Other dialects
 nothing here: the single-user local profile wakes its worker in-process, and every
 worker polls anyway.
 
-``LISTEN`` needs a session connection: behind a transaction pooler, turn it off
-(``QUEUE_LISTEN=false``) and rely on polling. Sending (``pg_notify`` inside the
-transaction) works through such a pooler too.
+``LISTEN`` needs a session connection: behind a transaction pooler
+(``DATABASE_POOLER=transaction``) the workers do not listen and rely on polling
+(``queue.wakeup``). Sending (``pg_notify`` inside the transaction) works through such a
+pooler too. This module is the only place that may send ``LISTEN`` (the test suite's
+statement check refuses it elsewhere).
 """
 
 from __future__ import annotations
@@ -108,3 +110,34 @@ class PgListener:
                 conn.close()
             except Exception as exc:
                 log.debug("Closing the listener connection failed: %s", exc)
+
+
+def probe_delivery(engine: Engine, timeout: float = 3.0) -> bool:
+    """Whether a notification sent from a pooled transaction reaches a listener on a
+    connection of its own within ``timeout`` (``doctor``'s ``queue_listen``). Behind a
+    transaction pooler it does not: LISTEN registers on whichever server connection ran it."""
+    import secrets
+
+    from psycopg import sql
+
+    name = f"speech_doctor_{secrets.token_hex(6)}"
+    pooled = engine.raw_connection()
+    conn = pooled.driver_connection
+    if conn is None:
+        pooled.close()
+        raise RuntimeError("no driver connection")
+    pooled.detach()
+    try:
+        if not conn.autocommit:
+            conn.rollback()
+            conn.autocommit = True
+        conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(name)))
+        with engine.begin() as sender:
+            sender.execute(select(func.pg_notify(name, "")))
+        gen = conn.notifies(timeout=timeout, stop_after=1)
+        try:
+            return sum(1 for _ in gen) > 0
+        finally:
+            gen.close()
+    finally:
+        conn.close()

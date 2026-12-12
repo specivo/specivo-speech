@@ -4,7 +4,10 @@
 poll interval ran out, or when shutdown was requested (False). The PostgreSQL waiter
 listens for the pool's notifications (``store.notify``); if listening fails (no
 connection, a transaction pooler) it waits out the interval and tries again on the next
-call, so the worker never spins. ``QUEUE_LISTEN=false`` polls only.
+call, so the worker never spins. ``QueueConfig.listen`` is off (polling only) with
+``QUEUE_LISTEN=false``, and by default behind a transaction pooler
+(``DATABASE_POOLER=transaction``), where LISTEN cannot work: it would register on whichever
+server connection ran it, and the notifications would never reach this worker.
 """
 
 from __future__ import annotations
@@ -75,6 +78,8 @@ class ListeningWaiter:
 
 
 def make_waiter(config: QueueConfig, engine: Engine) -> Waiter:
+    """A listening waiter when ``config.listen`` and the database is PostgreSQL, else polling
+    (no listener connection is opened then)."""
     if config.listen and engine.dialect.name == "postgresql":
         return ListeningWaiter(PgListener(engine, config.pools))
     return PollingWaiter()

@@ -92,16 +92,20 @@ limits as the API does.
 - **No host control.** No process of the service needs rights over its host. The compose
   examples run every container as a non-root user with no capabilities and
   `no-new-privileges`.
-- **Settings and secrets.** Every setting is read in one module. Secrets (`POSTGRES_PASSWORD`,
-  `HF_TOKEN`, the S3 keys, `SPEECH_SECRET_KEY`) are never shown by a settings `repr()`. A model hub token is used
+- **Settings and secrets.** Every setting is read in one module. Secrets (`DATABASE_PASSWORD`,
+  `HF_TOKEN`, the S3 keys, `SPEECH_SECRET_KEY`) are never shown by a settings `repr()`.
+  `DATABASE_URL` may not hold credentials, and no settings `repr()` shows it either; a
+  `DATABASE_PASSWORD_FILE` that others can read is refused. A model hub token is used
   only by `models install` and never enters an image.
 
 ## What the operator must provide
 
 The service does not do these itself; a deployment needs them:
 
-- **TLS** in front of the API and the realtime worker, and on the links to PostgreSQL and object
-  storage when they are not on the same private network.
+- **TLS** in front of the API and the realtime worker, and on the links to PostgreSQL (and
+  PgBouncer's link to it) and object storage when they are not on the same private network,
+  with `sslmode=verify-full` ([The database](../operators/database.md#tls)). `doctor` fails a
+  connection to a remote database host without TLS.
 - **Encryption at rest** for the blob store (server-side encryption of the object store, or an
   encrypted volume) and the database.
 - **A reverse proxy that overwrites `X-Forwarded-For`** when keys are restricted to networks,

@@ -192,8 +192,10 @@ retry request, a failure without delay) runs `pg_notify('speech_jobs_<pool>', ''
 transaction. Each daemon listens on a dedicated connection outside its connection pool and
 claims after every notification and after every reconnect. It also polls every
 `QUEUE_POLL_SECS` (5 s), which finds delayed retries and covers any missed notification. Behind
-a transaction pooler such as PgBouncer in transaction mode, set `QUEUE_LISTEN=false`: the
-daemons then only poll.
+a transaction pooler such as PgBouncer in transaction mode (`DATABASE_POOLER=transaction`) a
+LISTEN would land on whichever server connection ran it, so the daemons do not listen and only
+poll; `QUEUE_LISTEN` follows `DATABASE_POOLER` unless set, and `QUEUE_LISTEN=true` is refused
+there ([Poolers](../operators/database.md#poolers)).
 
 ## Events
 
@@ -270,11 +272,16 @@ job. It loads no model and claims no job. Its threads:
 | `webhooks` | `WEBHOOK_POLL_SECS` (2 s) | The dispatcher above |
 | heartbeat | 15 s | Keeps its `workers` row (`kind: housekeeper`) alive and, since 0.3.0, refreshes the deployment-wide queue gauges (`speech_jobs_queued`, `speech_queue_oldest_wait_seconds`, ...): only the housekeeper exports them, so a dashboard never sums the same queue from several processes ([Monitoring](../operators/monitoring.md)) |
 
-Each sweep takes a PostgreSQL advisory lock for its run (`RETENTION_LOCK`, `BLOB_SWEEP_LOCK`), so
-only one housekeeper sweeps per interval; a second one skips. The retention sweep finds due
-rows across tenants through partial indexes on `expires_at`, then deletes each tenant's rows in
-a transaction bound to that tenant and checks the expiry again under the row lock, so two
-sweeps that overlap (behind a transaction pooler) still delete each row once. Every deletion
+Each sweep takes a run lease for its run (`store/leases.py`: rows `retention_sweep` and
+`blob_sweep` of `service_leases`), so only one housekeeper sweeps per interval; a second one
+skips. A lease is taken in one statement on the database's clock when it is free, expired or
+already the taker's, and needs no session, so it holds through a pooler in either mode. It lasts
+the run's time limit plus 60 s and is given back at the end (`expires_at` set to `acquired_at`);
+a housekeeper that dies keeps it until it expires ([Run leases](../operators/database.md#run-leases)).
+The retention sweep finds due rows across tenants through partial indexes on `expires_at`, then
+deletes each tenant's rows in a transaction bound to that tenant and checks the expiry again
+under the row lock, so two sweeps that overlap (a run that outlasted its lease) still delete
+each row once. Every deletion
 goes through `store.repos.deletions` and writes a receipt.
 
 Since 0.3.0 every time decision that compares with a stored time uses the database's clock

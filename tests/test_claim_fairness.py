@@ -18,6 +18,9 @@ from specivo_speech.store.repos import claiming, jobs, tenants
 from tests import helpers
 from tests.conftest import Tenant, make_tenant
 
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
+
 HOUR = 3600.0
 
 

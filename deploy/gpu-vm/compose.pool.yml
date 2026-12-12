@@ -9,11 +9,15 @@
 #   docker compose -f compose.pool.yml run --rm models install MODEL_ID... --device cuda
 #
 # What the always-on deployment must provide
-# - PostgreSQL reachable from this machine over a private link (VPN, private network or a
-#   tunnel), as POSTGRES_HOST / POSTGRES_PORT / POSTGRES_DB below. Never the public
-#   internet without TLS: libpq reads PGSSLMODE and PGSSLROOTCERT from the environment
-#   (verify-full against the system's certificate authorities by default below), so TLS
-#   needs no setting of the service itself.
+# - PostgreSQL (or its PgBouncer) reachable from this machine over a private link (VPN,
+#   private network or a tunnel), as DATABASE_URL in .env, without credentials. Never the
+#   public internet without TLS: put it in the URL, verified against the system's
+#   certificate authorities by default (PGSSLMODE=verify-full, PGSSLROOTCERT=system below:
+#   libpq applies them where the URL sets nothing). For a private authority mount its file
+#   and set PGSSLROOTCERT (or sslrootcert= in the URL) to its path in the container; on a
+#   link that is private and already encrypted, PGSSLMODE=disable. Through PgBouncer set
+#   DATABASE_POOLER to its pool mode (transaction: the daemon polls every QUEUE_POLL_SECS
+#   instead of LISTEN); `specivo-speech doctor` checks both.
 # - The role `speech_worker` (DB_ROLE_PREFIX) with its password in SPEECH_DB_PASSWORD_WORKER,
 #   made by `specivo-speech roles grant --create` on the always-on side. This file never
 #   holds the schema owner's password or any other role's.
@@ -30,11 +34,10 @@
 # (MODELS_HOST_DIR overrides it); no blobs and no database live here.
 x-daemon-env: &daemon-env
   DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
-  POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
-  POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
-  POSTGRES_DB: ${POSTGRES_DB:-transcribe}
-  POSTGRES_HOST: ${POSTGRES_HOST:?set POSTGRES_HOST to the database of the always-on deployment}
-  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
+  DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
+  DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL to the database of the always-on deployment}
+  DATABASE_POOLER: ${DATABASE_POOLER:-none}
   MIGRATE_ON_START: "false"
   # The probe port (/metrics, /healthz, /readyz; no key) is not published: only containers
   # on this Docker network reach it (the health check). To scrape it from another host,
@@ -74,9 +77,8 @@ services:
       # Exit with code 0 after this many seconds without a job (0: never); what the exit
       # means for the machine is the host unit's decision (systemd/).
       IDLE_EXIT_AFTER_SECS: ${IDLE_EXIT_AFTER_SECS:-0}
-      # TLS to the database (libpq): verified against the system's certificate authorities
-      # by default. For a private authority mount its file and set PGSSLROOTCERT to its
-      # path; for a link that is private and already encrypted, PGSSLMODE=disable.
+      # TLS to the database (libpq's defaults; a parameter in DATABASE_URL wins): verified
+      # against the system's certificate authorities unless .env says otherwise.
       PGSSLMODE: ${PGSSLMODE:-verify-full}
       PGSSLROOTCERT: ${PGSSLROOTCERT:-system}
     volumes:

@@ -34,12 +34,12 @@ docker build --target cpu -t specivo/specivo-speech:0.3.0-cpu .
 
 ## Configuration
 
-- Set a real `POSTGRES_PASSWORD`. Keep `ENVIRONMENT=production` (the default): it refuses the
-  development password.
+- Set a real `DATABASE_PASSWORD` (or `DATABASE_PASSWORD_FILE`). Keep `ENVIRONMENT=production`
+  (the default): it refuses the development password.
 - Never put `HF_TOKEN` in a `.env` file the services share. Only `models install` of a gated model
   needs it: `docker compose run --rm -e HF_TOKEN models install ...`.
 - Set `SPEECH_SECRET_KEY` (`openssl rand -base64 48`) on the API and the housekeeper, as a secret
-  like `POSTGRES_PASSWORD`. Keep a copy: without it the stored webhook secrets cannot be opened,
+  like `DATABASE_PASSWORD`. Keep a copy: without it the stored webhook secrets cannot be opened,
   and every endpoint's secret has to be rotated. Rotate it with `SPEECH_PREVIOUS_SECRET_KEYS`.
 - Decide the retention periods (`RETENTION_*`) before clients store data: the defaults delete
   uploads 24 hours after their last job and transcripts after 30 days
@@ -53,6 +53,9 @@ docker build --target cpu -t specivo/specivo-speech:0.3.0-cpu .
 
 ## Database
 
+- **Choose the topology**: your own PostgreSQL server or the bundled one, directly or behind
+  PgBouncer ([The database](database.md)). `DATABASE_URL` holds no credentials; the password
+  goes in `DATABASE_PASSWORD` or `DATABASE_PASSWORD_FILE`.
 - **Migrations as a release step**, for a deployment shared by several tenants: run
   `specivo-speech migrate` with the schema owner's role, and run the services with
   `MIGRATE_ON_START=false` and a role that has only `SELECT`, `INSERT`, `UPDATE` and `DELETE`.
@@ -61,10 +64,18 @@ docker build --target cpu -t specivo/specivo-speech:0.3.0-cpu .
   locks or block vacuum:
 
     ```sql
-    ALTER ROLE speech_service SET idle_in_transaction_session_timeout = '60s';
+    ALTER ROLE speech_api SET idle_in_transaction_session_timeout = '60s';
     ```
 
-- **Behind PgBouncer in transaction mode**, set `QUEUE_LISTEN=false` on the daemons.
+    and the same for `speech_worker`, `speech_media`, `speech_realtime` and
+    `speech_housekeeper`. Behind a pooler this is the only way to set it: never `options=` in
+    `DATABASE_URL`.
+- **Behind a pooler**, set `DATABASE_POOLER` to its mode (`session` or `transaction`) and give
+  migrations a direct route in `MIGRATION_DATABASE_URL`. In transaction mode the daemons poll
+  for new jobs every `QUEUE_POLL_SECS`; `QUEUE_LISTEN=true` there stops them at start.
+- **Fit the connection budget**: the pools of every process, plus one listener per daemon when
+  LISTEN is on, must stay below `max_connections` (or the pooler's limits)
+  ([Connection budget](database.md#connection-budget)).
 - The services connect with a 10 s connect timeout and TCP keepalives. They set no statement
   timeout.
 - Back up the database and the blob store together: the rows point at the blobs. With
@@ -73,7 +84,10 @@ docker build --target cpu -t specivo/specivo-speech:0.3.0-cpu .
 ## Network and TLS
 
 - Put TLS in front of the API and the realtime worker, and use TLS to PostgreSQL and the object
-  store when they are not on the same private network.
+  store when they are not on the same private network: `sslmode=verify-full` in
+  `DATABASE_URL`, and `PGBOUNCER_SERVER_TLS_SSLMODE=verify-full` for PgBouncer's link to a
+  database on another host ([TLS](database.md#tls)). `doctor` fails a connection to a remote
+  host without TLS.
 - Publish no port for the workers or the database.
 - Set `FORWARDED_ALLOW_IPS` to the proxy's address, and make the proxy overwrite
   `X-Forwarded-For`, not append to it. Keys restricted to networks rely on that header.

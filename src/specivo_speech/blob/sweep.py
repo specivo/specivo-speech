@@ -38,9 +38,9 @@ then likely down for every item. The stop event is checked between items.
 
 ``SweepLoop`` runs it in the housekeeper, in a thread of its own, every
 ``BLOB_SWEEP_SECS``. Only one housekeeper of a deployment sweeps per interval: the run
-holds a PostgreSQL session advisory lock (``store.locks``), and a housekeeper that does
-not get it skips that interval. Two runs at
-once (a transaction pooler that breaks session locks) only repeat each other's work.
+holds a lease (``store.leases``, the row ``blob_sweep`` of ``service_leases``), and a
+housekeeper that does not get it skips that interval. Two runs at once (a store call that
+hung past the lease's TTL) only repeat each other's work.
 """
 
 from __future__ import annotations
@@ -60,8 +60,8 @@ from sqlalchemy import Connection
 from specivo_speech.blob import keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.engine import begin, sync_engine
-from specivo_speech.store.locks import BLOB_SWEEP_LOCK, SessionLock
+from specivo_speech.store.engine import begin
+from specivo_speech.store.leases import BLOB_SWEEP, RunLease
 from specivo_speech.store.repos import files, jobs, transcripts
 from specivo_speech.store.rows import BlobRef
 
@@ -305,22 +305,23 @@ class Sweeper(Protocol):
 
 class SweepLoop:
     """Run ``sweeper`` every ``every_secs`` (the first time ``first_after_secs`` after
-    the start) in a daemon thread of its own, while this process holds the sweep lock.
-    ``stop()`` ends the current run between items and joins the thread. The
-    housekeeper's retention sweep runs in one too, with a lock of its own."""
+    the start) in a daemon thread of its own, each run under ``lease`` (default: the blob
+    sweep's, for the sweeper's ``max_secs``). ``stop()`` ends the current run between items
+    and joins the thread. The housekeeper's retention sweep runs in one too, with a lease of
+    its own."""
 
     def __init__(
         self,
         sweeper: Sweeper,
         every_secs: float,
         first_after_secs: float = 0.0,
-        lock: SessionLock | None = None,
+        lease: RunLease | None = None,
         name: str = "blob-sweep",
     ) -> None:
         self.sweeper = sweeper
         self.every_secs = every_secs
         self.first_after_secs = first_after_secs
-        self.lock = lock or SessionLock(BLOB_SWEEP_LOCK, sync_engine)
+        self.lease = lease or RunLease.for_run(BLOB_SWEEP, float(getattr(sweeper, "max_secs", 300.0)))
         self.name = name
         self.runs = 0
         self.skipped = 0
@@ -343,20 +344,20 @@ class SweepLoop:
         return True
 
     def run_now(self) -> Any:
-        """One run under the lock; None when another process holds it."""
+        """One run under the lease; None when another process holds it."""
         try:
-            if not self.lock.try_hold():
+            if not self.lease.try_take():
                 self.skipped += 1
-                log.debug("%s: another process holds the lock; skipping this interval", self.name)
+                log.debug("%s: another process holds the lease; skipping this interval", self.name)
                 return None
         except Exception as exc:
-            log.warning("%s: could not take the lock: %s", self.name, _short(exc))
+            log.warning("%s: could not take the lease: %s", self.name, _short(exc))
             return None
         try:
             self.runs += 1
             return self.sweeper.run_once(self._stop)
         finally:
-            self.lock.release()
+            self.lease.release()
 
     def _run(self) -> None:
         if self._stop.wait(self.first_after_secs):

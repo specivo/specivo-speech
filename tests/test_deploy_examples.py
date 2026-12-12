@@ -10,7 +10,11 @@ target list names exactly those services on their probe port.
 from __future__ import annotations
 
 import itertools
+import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -46,11 +50,11 @@ MAY_SHARE = {
         ("speech-realtime", "speech-housekeeper"): {"db_net"},
         ("speech-daemon", "speech-media"): {"media_db_net"},
     },
-    "gpu-vm": {("api", "housekeeper"): {"default"}},
+    "gpu-vm": {("api", "housekeeper"): {"default", "db_net"}},
     "local": {
-        ("api", "realtime"): {"default"},
-        ("api", "housekeeper"): {"default"},
-        ("realtime", "housekeeper"): {"default"},
+        ("api", "realtime"): {"default", "db_net"},
+        ("api", "housekeeper"): {"default", "db_net"},
+        ("realtime", "housekeeper"): {"default", "db_net"},
     },
 }
 HEALTHCHECKS = (
@@ -194,3 +198,189 @@ def test_the_env_example_lists_the_role_passwords() -> None:
     lines = (DEPLOY.parent / ".env.example").read_text().splitlines()
     for role in ("API", "REALTIME", "WORKER", "MEDIA", "HOUSEKEEPER"):
         assert f"#SPEECH_DB_PASSWORD_{role}=" in lines
+
+
+# --- the database overlays: every combination, rendered by `docker compose config` -------------
+
+OWNER_PASSWORD = "owner-password-for-the-render"
+OVERLAYS = {
+    "external": [],
+    "postgres": ["compose.postgres.yml"],
+    "pgbouncer": ["compose.pgbouncer.yml"],
+    "postgres+pgbouncer": ["compose.postgres.yml", "compose.pgbouncer.yml"],
+}
+MIGRATE = {"cpu-server": "speech-migrate", "gpu-vm": "migrate", "local": "migrate"}
+# The networks between the database (or its pooler) and the daemon and the media worker.
+DAEMON_DB = {"cpu-server": "media_db_net", "gpu-vm": "daemon_db", "local": "daemon_db"}
+MEDIA_DB = {"cpu-server": "media_db_net", "gpu-vm": "media_db", "local": "media_db"}
+DAEMON = {"cpu-server": "speech-daemon", "gpu-vm": "daemon", "local": "daemon"}
+_compose = pytest.mark.skipif(
+    shutil.which("docker") is None
+    or subprocess.run(["docker", "compose", "version"], capture_output=True, check=False).returncode != 0,
+    reason="needs docker compose",
+)
+
+
+def _render(profile: str, overlays: list[str], tmp_path: Path) -> dict:
+    """The merged configuration, rendered without starting anything. The files are copied next
+    to an empty .env (cpu-server reads one through env_file)."""
+    for path in (DEPLOY / profile).glob("compose*.yml"):
+        shutil.copy(path, tmp_path / path.name)
+    (tmp_path / ".env").write_text("")
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "DATABASE_", "PGBOUNCER_", "SPEECH_"))},
+        "IMAGE_TAG": "test",
+        "DATABASE_URL": "postgresql://db.example.test:5432/speech",
+        "DATABASE_PASSWORD": OWNER_PASSWORD,
+        **{
+            f"SPEECH_DB_PASSWORD_{r}": f"{r.lower()}-password"
+            for r in ("API", "REALTIME", "WORKER", "MEDIA", "HOUSEKEEPER")
+        },
+        "PGBOUNCER_SERVER_TLS_SSLMODE": "disable" if "compose.postgres.yml" in overlays else "verify-full",
+        "S3_BUCKET": "b",
+        "S3_ACCESS_KEY_ID": "k",
+        "S3_SECRET_ACCESS_KEY": "s",
+    }
+    files = [arg for name in ["compose.yml", *overlays] for arg in ("-f", name)]
+    profiles = ["--profile", "realtime", "--profile", "daemon"]
+    result = subprocess.run(
+        ["docker", "compose", "-p", "render", *files, *profiles, "config", "--format", "json"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _ini(content: str) -> dict[str, dict[str, str]]:
+    """pgbouncer.ini's sections: ``{section: {key: value}}`` (comments skipped)."""
+    sections: dict[str, dict[str, str]] = {}
+    current: dict[str, str] = {}
+    for line in content.splitlines():
+        line = line.strip()
+        if not line or line.startswith(";"):
+            continue
+        if line.startswith("["):
+            current = sections.setdefault(line.strip("[]"), {})
+            continue
+        key, _, value = line.partition("=")
+        current[key.strip()] = value.strip()
+    return sections
+
+
+def _members(compose: dict, network: str) -> set[str]:
+    return {name for name, service in compose["services"].items() if network in (service.get("networks") or {})}
+
+
+@_compose
+@pytest.mark.parametrize("overlay", sorted(OVERLAYS))
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_the_database_overlays(profile: str, overlay: str, tmp_path: Path) -> None:
+    compose = _render(profile, OVERLAYS[overlay], tmp_path)
+    services = compose["services"]
+    networks = compose["networks"]
+    migrate = MIGRATE[profile]
+    bundled = "postgres" in overlay
+    pooled = "pgbouncer" in overlay
+    assert ("postgres" in services) is bundled
+    assert ("pgbouncer" in services) is pooled
+    speech = {name for name in services if name not in {"postgres", "pgbouncer", "models"}}
+    for name in speech:
+        env = services[name].get("environment") or {}
+        url = env.get("DATABASE_URL", "")
+        assert "@" not in url, name
+        # Only migrate holds the owner's password (and the bundled server, which sets it).
+        if name != migrate:
+            assert OWNER_PASSWORD not in json.dumps(env), name
+            assert not any(env.get(f"SPEECH_DB_PASSWORD_{r}") for r in ("API", "WORKER", "MEDIA", "HOUSEKEEPER")), name
+        if name == migrate:
+            assert "pgbouncer" not in url and env.get("DATABASE_POOLER", "none") == "none"
+        elif pooled:
+            assert url.startswith("postgresql://pgbouncer:6432/"), name
+            assert env["DATABASE_POOLER"] == "transaction", name
+        elif bundled:
+            assert url.startswith("postgresql://postgres:5432/"), name
+    if pooled:
+        assert "--pgbouncer-userlist" in " ".join(services[migrate]["command"])
+        pgbouncer = services["pgbouncer"]
+        assert pgbouncer["user"] == "10005:10005" and pgbouncer["read_only"] is True
+        assert not pgbouncer.get("environment")  # its own pgbouncer.ini, not the image's entry point
+        assert pgbouncer["image"].startswith("edoburu/pgbouncer:v") and "@sha256:" in pgbouncer["image"]
+        script = pgbouncer["entrypoint"][-1]
+        ini = _ini(script.split("<<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0])
+        assert ini["databases"] == {"speech": "host=postgres port=5432 dbname=speech"}  # one database, no *
+        settings = ini["pgbouncer"]
+        assert "auth_user" not in settings and "auth_query" not in settings
+        assert settings["admin_users"] == settings["stats_users"] == settings["unix_socket_dir"] == ""
+        assert settings["auth_type"] == "scram-sha-256"
+        assert settings["auth_file"] == "/data/pgbouncer/userlist.txt"
+        assert settings["max_prepared_statements"] == "0"
+        assert settings["server_tls_sslmode"] == ("disable" if bundled else "verify-full")
+        assert settings["server_tls_ca_file"] == "/etc/ssl/certs/ca-certificates.crt"
+        assert settings["client_tls_sslmode"] == "disable"
+        assert "kill -HUP" in script  # reloads a rewritten auth_file
+        assert pgbouncer["healthcheck"]["test"][-4:] == ["-U", "healthcheck", "-d", "speech"]
+        assert pgbouncer["tmpfs"] == ["/etc/pgbouncer:size=1m,mode=0700,uid=10005,gid=10005"]
+    # The daemon and the media worker reach only the database (or PgBouncer) on their own
+    # internal network; with PgBouncer, that network holds no external database.
+    for worker, network in ((MEDIA[profile], MEDIA_DB[profile]), (DAEMON[profile], DAEMON_DB[profile])):
+        mine = set(services[worker]["networks"])
+        assert mine == {network, f"metrics_{worker.removeprefix('speech-')}"}, worker
+        members = _members(compose, network) - {MEDIA[profile], DAEMON[profile]}
+        assert members <= {"postgres", "pgbouncer"}, (worker, members)
+        assert (networks[network].get("internal") is True) is (bundled or pooled), network
+        if pooled:
+            assert "pgbouncer" in members
+    # An external database is reached over external networks; an overlay makes them internal.
+    db_net = networks["db_net"]
+    assert (db_net.get("external") is True) is not bundled
+    if not bundled:
+        assert db_net["name"] == "speech_db"
+
+
+def test_the_gpu_pool_verifies_the_databases_certificate_by_default() -> None:
+    """The pool reaches a database on another host: TLS with verify-full unless .env says
+    otherwise (libpq's PGSSLMODE; a parameter in DATABASE_URL wins)."""
+    daemon = _load(DEPLOY / "gpu-vm" / "compose.pool.yml")["services"]["daemon"]
+    env = daemon["environment"]
+    assert env["PGSSLMODE"] == "${PGSSLMODE:-verify-full}"
+    assert env["PGSSLROOTCERT"] == "${PGSSLROOTCERT:-system}"
+    assert env["DATABASE_URL"].startswith("${DATABASE_URL:?")
+
+
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_no_compose_file_turns_tls_verification_off(profile: str) -> None:
+    for path in (DEPLOY / profile).glob("compose*.yml"):
+        # Client TLS to PgBouncer stays off by default: its clients are on the project's internal
+        # networks (a remote client is the operator's opt-in, documented in the overlay).
+        lines = [
+            line
+            for line in path.read_text().splitlines()
+            if not line.lstrip().startswith("#") and "client_tls_sslmode" not in line
+        ]
+        settings = "\n".join(lines).lower()
+        for weak in ("sslmode=disable", "sslmode:-disable", "sslmode=allow", "sslmode=prefer", "sslmode:-prefer"):
+            assert weak not in settings, (path.name, weak)
+
+
+@_compose
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+def test_pgbouncer_needs_an_explicit_tls_mode_to_the_server(profile: str, tmp_path: Path) -> None:
+    for path in (DEPLOY / profile).glob("compose*.yml"):
+        shutil.copy(path, tmp_path / path.name)
+    (tmp_path / ".env").write_text("")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "DATABASE_", "PGBOUNCER_"))}
+    env.update({"IMAGE_TAG": "test", "DATABASE_PASSWORD": "x", "S3_BUCKET": "b"})
+    env.update({f"SPEECH_DB_PASSWORD_{r}": "x" for r in ("API", "REALTIME", "WORKER", "MEDIA", "HOUSEKEEPER")})
+    result = subprocess.run(
+        ["docker", "compose", "-f", "compose.yml", "-f", "compose.pgbouncer.yml", "config", "--quiet"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0 and "PGBOUNCER_SERVER_TLS_SSLMODE" in result.stderr

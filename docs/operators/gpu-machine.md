@@ -6,9 +6,9 @@ on the host and the `cuda` image (`docker compose build`).
 
 | | Standalone | Remote pool |
 |---|---|---|
-| Compose file | `deploy/gpu-vm/compose.yml` | `deploy/gpu-vm/compose.pool.yml` |
+| Compose file | `deploy/gpu-vm/compose.yml`, usually with `compose.postgres.yml` | `deploy/gpu-vm/compose.pool.yml` |
 | Runs | PostgreSQL, API, GPU daemon, media worker, housekeeper | the GPU daemon only |
-| Database | its own container | the always-on deployment's, over a private link |
+| Database | the bundled container, or your own server | the always-on deployment's, over a private link |
 | Blobs | a folder or S3 | S3-compatible storage, required |
 | When the machine is off | the queue is unreachable too | the queue stays up; jobs wait |
 
@@ -20,10 +20,15 @@ that needs the GPU waits in the queue, and the GPU machine joins when it is star
 The always-on deployment (for example `deploy/cpu-server`) keeps the API, the database, the media
 worker, the housekeeper and the blob store. It must provide:
 
-- **PostgreSQL reachable from the GPU machine** over a private link: a VPN, a private network or
-  a tunnel. The compose file asks for TLS by default (`PGSSLMODE=verify-full`, certificate
-  authorities of the system); set `PGSSLROOTCERT` to the path of a mounted file for a private
-  authority, or `PGSSLMODE=disable` on a link that is private and already encrypted.
+- **PostgreSQL, or its PgBouncer, reachable from the GPU machine** over a private link: a VPN,
+  a private network or a tunnel. The compose file asks for TLS by default
+  (`PGSSLMODE=verify-full`, `PGSSLROOTCERT=system`: the system's certificate authorities; a
+  parameter in `DATABASE_URL` wins); set `PGSSLROOTCERT` to the path of a mounted file for a
+  private authority, or `PGSSLMODE=disable` on a link that is private and already encrypted.
+  Through the always-on side's PgBouncer, turn on its client TLS
+  (`PGBOUNCER_CLIENT_TLS_SSLMODE=require` with a key and certificate), publish its port on a
+  private address only, and set `DATABASE_POOLER` here to its pool mode
+  ([A remote GPU pool](database.md#a-remote-gpu-pool)).
 - **The `speech_worker` role** (`DB_ROLE_PREFIX`) with its password. The always-on side's
   `migrate` service makes it ([Database roles](../security/database-roles.md)). The GPU machine
   gets that one password, `SPEECH_DB_PASSWORD_WORKER`, and never the schema owner's or another
@@ -37,7 +42,8 @@ worker, the housekeeper and the blob store. It must provide:
 On the GPU machine, in `deploy/gpu-vm/`, create `.env` with at least:
 
 ```
-POSTGRES_HOST=db.example.test        # the always-on database, over the private link
+DATABASE_URL=postgresql://db.example.test:5432/speech   # the always-on database, over the private link
+#DATABASE_POOLER=transaction         # through PgBouncer: its pool mode
 SPEECH_DB_PASSWORD_WORKER=...
 S3_BUCKET=speech-blobs
 S3_ENDPOINT_URL=https://s3.example.test
@@ -66,8 +72,9 @@ pools are planned.
 
 ## Standalone
 
-`deploy/gpu-vm/compose.yml` runs everything on the one machine, including PostgreSQL. It is the
-simplest setup, and the right one when the machine is on all the time. When it is switched off the
+`deploy/gpu-vm/compose.yml` runs everything on the one machine; with
+`COMPOSE_FILE=compose.yml:compose.postgres.yml` in `.env` it runs PostgreSQL there too
+([The database](database.md)). It is the simplest setup, and the right one when the machine is on all the time. When it is switched off the
 API is gone with it, so clients must be able to start it.
 
 ## Idle exit

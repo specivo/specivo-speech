@@ -14,7 +14,7 @@ on [Security model](../security/index.md#what-the-operator-must-provide).
 | Inference worker | `specivo-speech daemon` with `WORKER_POOLS=inference` | One per GPU, or per few CPU cores |
 | Realtime worker | `specivo-speech realtime` | Optional, for synchronous recognition |
 | Housekeeper | `specivo-speech housekeeper` (added in 0.2.0): webhook delivery, retention and blob sweeps, tenant purges ([Retention and deletion](retention.md)) | One (a second one is safe) |
-| PostgreSQL | Version 19 | One server, shared by all processes |
+| PostgreSQL | Version 19: your own server, or the bundled one of the compose examples, optionally behind PgBouncer ([The database](database.md)) | One server, shared by all processes |
 | Blob store | A directory every process mounts (one host), or an S3-compatible bucket | |
 
 One daemon with the default `WORKER_POOLS=inference,media` runs both pools; the examples split
@@ -27,14 +27,14 @@ to install natively, is on [Installation](installation.md).
 Every setting comes from the process environment. `.env.example` in the repository lists them
 with comments, and [Settings](settings.md) lists every one with its default. Whether a `.env` file reaches the containers depends
 on the compose example (see [Deployment profiles](deployment-profiles.md#every-profile)); set at
-least `POSTGRES_PASSWORD`. The processes refuse to start without a database password, and the
+least `DATABASE_URL` and `DATABASE_PASSWORD`. The processes refuse to start without them, and the
 development password is accepted only with `ENVIRONMENT=development`.
 
 | Group | Main settings |
 |---|---|
-| Database | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `MIGRATE_ON_START` |
+| Database | `DATABASE_URL`, `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_PASSWORD_FILE`, `MIGRATION_DATABASE_URL`, `DATABASE_POOLER`, `MIGRATE_ON_START` ([The database](database.md)) |
 | Uploads | `MAX_UPLOAD_BYTES` (2 GB), `MAX_CONCURRENT_UPLOADS` (8), `MAX_CONCURRENT_UPLOADS_PER_TENANT`, `UPLOAD_MIN_BYTES_PER_SEC`, `UPLOAD_RATE_GRACE_SECS` |
-| Connection pools | `API_DB_POOL_SIZE`, `API_DB_POOL_MAX_OVERFLOW`, `API_DB_POOL_TIMEOUT_SECS`, `REALTIME_DB_POOL_SIZE`, `REALTIME_DB_POOL_MAX_OVERFLOW`, `REALTIME_DB_POOL_TIMEOUT_SECS` (added in 0.3.0) |
+| Connection pools | `API_DB_POOL_SIZE`, `API_DB_POOL_MAX_OVERFLOW`, `API_DB_POOL_TIMEOUT_SECS`, `REALTIME_DB_POOL_SIZE`, `REALTIME_DB_POOL_MAX_OVERFLOW`, `REALTIME_DB_POOL_TIMEOUT_SECS` (added in 0.3.0), `WORKER_DB_POOL_SIZE`, `WORKER_DB_POOL_MAX_OVERFLOW`, `WORKER_DB_POOL_TIMEOUT_SECS` |
 | Database roles | `DB_ROLE_PREFIX`, `SPEECH_DB_PASSWORD_<ROLE>` (added in 0.3.0; [Database roles](../security/database-roles.md)) |
 | Quotas and limits | `TENANT_REQUESTS_PER_MINUTE`, `TENANT_MAX_QUEUED_JOBS` (1000), `TENANT_MAX_QUEUED_AUDIO_HOURS`, `TENANT_MAX_RUNNING_JOBS`, `TENANT_AUDIO_HOURS_PER_DAY`, `TENANT_AUDIO_HOURS_PER_MONTH`, `TENANT_RECOGNIZE_SECONDS_PER_DAY`, `TENANT_STORAGE_GB`, `POOL_MAX_QUEUED_HOURS`, `QUEUE_FULL_RETRY_AFTER_SECS`, `ADMISSION_AUDIO_KBPS`, `AUTH_FAILURES_PER_MINUTE`, `AUTH_FAILURE_BURST` (added in 0.3.0; [Quotas and limits](quotas.md)) |
 | Blob store | `BLOB_STORE` (`local` or `s3`), `BLOB_LOCAL_DIR`, `S3_BUCKET`, `S3_ENDPOINT_URL`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `SCRATCH_DIR` (one per media daemon, never shared) |
@@ -56,7 +56,7 @@ made with the key command ([Tenants and keys](tenants-and-keys.md)).
 ## Database and migrations
 
 With `MIGRATE_ON_START=true` (the default) every process migrates the schema when it starts,
-serialised by an advisory lock, so a single-host deployment needs no separate step. For a
+serialised by a transaction-level advisory lock, so a single-host deployment needs no separate step. For a
 deployment shared by several tenants, migrate as a release step and run the services without
 DDL rights:
 
@@ -78,14 +78,17 @@ file in use, a purge's leftover check, the queue's ageing) are taken from the da
 still compares the process's clock with the blob store's modification times; its grace period
 (`BLOB_ORPHAN_GRACE_SECS`) absorbs normal skew. Keep the hosts in NTP sync all the same.
 
-Set `idle_in_transaction_session_timeout` on the services' role (for example
+Set `idle_in_transaction_session_timeout` on the services' roles (for example
 `ALTER ROLE speech_api SET idle_in_transaction_session_timeout = '60s';`, and the same for the
-other roles), so a stuck client
-cannot hold row locks or block vacuum.
+other roles), so a stuck client cannot hold row locks or block vacuum. `doctor` warns when it is
+off (`db_role_timeouts`).
 
-A direct connection and a transaction pooler (PgBouncer in transaction mode) both work. Behind a
-transaction pooler set `QUEUE_LISTEN=false`, so the daemons poll for new jobs instead of waiting
-for a notification.
+The database can be your own PostgreSQL server or the bundled one of the compose examples, with
+or without PgBouncer in front; a direct connection, a session pooler and a transaction pooler
+all work. Behind a pooler set `DATABASE_POOLER` to its mode: in transaction mode the daemons poll
+for new jobs instead of waiting for a notification, and migrations should take a direct route
+(`MIGRATION_DATABASE_URL`). Topologies, TLS, PgBouncer's authentication and the connection
+budget are on [The database](database.md).
 
 ## Behind a reverse proxy
 
@@ -143,6 +146,7 @@ throttled key lookups, migrations, role grants) are kept apart from the logs, in
 ## What's next
 
 - [Installation](installation.md)
+- [The database](database.md)
 - [Deployment profiles](deployment-profiles.md)
 - [The data directory](data-directory.md)
 - [The GPU machine](gpu-machine.md)

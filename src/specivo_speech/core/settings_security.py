@@ -7,7 +7,7 @@
 - ``SPEECH_DB_PASSWORD_<ROLE>`` or ``SPEECH_DB_PASSWORD_<ROLE>_FILE`` (a file holding it):
   the password ``specivo-speech roles grant --create`` gives a role it creates, or a role
   that exists with ``--rotate``. Read only by that command (the schema owner's); each
-  service gets its own role's password as ``POSTGRES_PASSWORD``.
+  service gets its own role's password as ``DATABASE_PASSWORD``.
 """
 
 from __future__ import annotations

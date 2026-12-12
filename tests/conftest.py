@@ -13,6 +13,7 @@ import uuid
 from collections.abc import AsyncGenerator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -49,13 +50,15 @@ def _ignore_dotenv() -> None:
 
 _ignore_dotenv()
 
-# Set test env vars before importing app modules
+# Set test env vars before importing app modules. DATABASE_URL is the database the code
+# under test connects to: the tmpfs test database (make test-db-up), or PgBouncer in front of
+# it (make test-pgbouncer, which also sets SPEECH_TEST_POOLER and TEST_DIRECT_DATABASE_URL).
 os.environ.setdefault("ENVIRONMENT", "development")
-os.environ.setdefault("POSTGRES_HOST", "localhost")
-os.environ.setdefault("POSTGRES_PORT", "5455")
-os.environ.setdefault("POSTGRES_USER", "transcribe")
-os.environ.setdefault("POSTGRES_PASSWORD", "devpassword")
-os.environ.setdefault("POSTGRES_DB", "transcribe")
+os.environ.setdefault("DATABASE_URL", "postgresql://localhost:5455/transcribe")
+os.environ.setdefault("DATABASE_USER", "transcribe")
+os.environ.setdefault("DATABASE_PASSWORD", "devpassword")
+if os.environ.get("SPEECH_TEST_POOLER"):
+    os.environ.setdefault("DATABASE_POOLER", os.environ["SPEECH_TEST_POOLER"])
 
 
 from specivo_speech.api.main import app
@@ -112,9 +115,12 @@ def environ(monkeypatch) -> Iterator[pytest.MonkeyPatch]:
     os.environ.update(saved)
 
 
-# The one source of the test database's address: POSTGRES_HOST / POSTGRES_PORT.
-TEST_PG_HOST = os.environ.get("POSTGRES_HOST", "localhost")
-TEST_PG_PORT = int(os.environ.get("POSTGRES_PORT", "5455"))
+# The one source of the test database's address: DATABASE_URL (maybe through a pooler), and
+# the database itself, direct (MIGRATION_DATABASE_URL tests; the same without a pooler).
+TEST_DATABASE_URL = os.environ["DATABASE_URL"]
+TEST_DIRECT_DATABASE_URL = os.environ.get("TEST_DIRECT_DATABASE_URL") or TEST_DATABASE_URL
+# What sits in front of the test database: "" (nothing), "transaction" or "session".
+TEST_POOLER = os.environ.get("SPEECH_TEST_POOLER", "")
 
 # The admin key of tenant "north" that ``auth_headers()`` sends (stored by ``client``).
 TEST_API_KEY = keys.KEY_PREFIX + "north-admin-key-for-the-api-tests-0001"
@@ -127,15 +133,19 @@ OPERATOR_API_KEY = keys.KEY_PREFIX + "operator-key-for-the-api-tests-000003"
 TEST_SECRET_KEY = "test-secret-key-for-sealing-webhook-secrets-0001"
 
 
-def database_settings() -> DatabaseSettings:
-    return DatabaseSettings(
-        ENVIRONMENT="development",
-        POSTGRES_HOST=TEST_PG_HOST,
-        POSTGRES_PORT=TEST_PG_PORT,
-        POSTGRES_USER="transcribe",
-        POSTGRES_PASSWORD="devpassword",
-        POSTGRES_DB="transcribe",
-    )
+def database_env(user: str = "transcribe", password: str = "devpassword", **extra: str) -> dict[str, Any]:
+    """The ``DATABASE_*`` variables of the test database for ``user``."""
+    env = {
+        "DATABASE_URL": TEST_DATABASE_URL,
+        "DATABASE_USER": user,
+        "DATABASE_PASSWORD": password,
+        "DATABASE_POOLER": TEST_POOLER or "none",
+    }
+    return {**env, **extra}
+
+
+def database_settings(user: str = "transcribe", password: str = "devpassword", **extra: str) -> DatabaseSettings:
+    return DatabaseSettings(ENVIRONMENT="development", **database_env(user, password, **extra))
 
 
 def get_test_settings(data_dir: Path | None = None) -> Settings:
@@ -143,14 +153,15 @@ def get_test_settings(data_dir: Path | None = None) -> Settings:
     # Settings are found by their variable names only (no field names).
     return Settings(
         ENVIRONMENT="production",
-        POSTGRES_HOST=TEST_PG_HOST,
-        POSTGRES_PORT=TEST_PG_PORT,
-        POSTGRES_USER="transcribe",
-        POSTGRES_PASSWORD="devpassword",
-        POSTGRES_DB="transcribe",
+        **database_env(),
         BLOB_LOCAL_DIR=str(base / "blobs"),
         SPEECH_SECRET_KEY=TEST_SECRET_KEY,
     )
+
+
+def make_direct_engine() -> Engine:
+    """A sync engine without a pool on the test database itself (no pooler in between)."""
+    return store_engine.make_sync_engine(database_settings(DATABASE_URL=TEST_DIRECT_DATABASE_URL), poolclass=NullPool)
 
 
 def make_test_engine() -> Engine:
@@ -166,6 +177,17 @@ def reset_schema(eng: Engine) -> None:
         conn.execute(text("DROP SCHEMA public CASCADE"))
         conn.execute(text("CREATE SCHEMA public"))
     run_migrations(eng)
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Behind a transaction pooler LISTEN cannot work: the tests that need it are skipped
+    (``tests/test_pooler.py`` proves the polling that replaces it)."""
+    if TEST_POOLER != "transaction":
+        return
+    skip = pytest.mark.skip(reason="LISTEN does not work behind a transaction pooler")
+    for item in items:
+        if item.get_closest_marker("listen") is not None:
+            item.add_marker(skip)
 
 
 @pytest.fixture(autouse=True)

@@ -163,7 +163,7 @@ def test_the_audit_command_lists_rows_and_sets_the_retention(db: Engine, capsys)
 def test_a_migration_to_the_head_is_audited(store_engines: Engine, monkeypatch, capsys) -> None:
     from specivo_speech.cli.migrate import main
 
-    monkeypatch.setattr(migrate, "_engine", lambda engine: (store_engines, False))
+    monkeypatch.setattr(migrate, "_engine", lambda engine, migration=True: (store_engines, False))
     try:
         assert main(["--to", "0007_audit_log"]) == 0
         with begin() as conn:

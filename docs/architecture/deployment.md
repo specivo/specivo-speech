@@ -19,9 +19,37 @@ no container images: you build them from a release tag. How to run each profile 
 [Deployment profiles](../operators/deployment-profiles.md) of the operator guide; this page
 shows how the processes are placed.
 
+In each of `local`, `cpu-server` and `gpu-vm`, `compose.yml` holds the services and no
+database; overlays add one. `compose.postgres.yml` runs a bundled PostgreSQL on internal
+networks of the project, and `compose.pgbouncer.yml` puts PgBouncer in front of the bundled
+server or your own. Without an overlay, `DATABASE_URL` names your own server, reached over
+external networks. `COMPOSE_FILE` in `.env` picks the files
+([The database](../operators/database.md)).
+
+```mermaid
+flowchart LR
+  subgraph svc["compose.yml"]
+    S["api, realtime, housekeeper, migrate"]
+    D["daemon, media"]
+  end
+  subgraph bouncer["compose.pgbouncer.yml (optional)"]
+    B["pgbouncer :6432"]
+  end
+  subgraph bundled["compose.postgres.yml, or your own server"]
+    PG[("PostgreSQL")]
+  end
+  S -->|"db_net"| B
+  D -->|"daemon_db, media_db"| B
+  B -->|"db_net, TLS to another host"| PG
+  S -.->|"migrate: direct"| PG
+```
+
+Without PgBouncer the services connect to PostgreSQL directly over the same networks.
+
 ## Local development
 
-`deploy/local/compose.yml`, started by `make dev-up`: PostgreSQL, the API and the housekeeper,
+`deploy/local/compose.yml` with `compose.postgres.yml`, started by `make dev-up`: PostgreSQL,
+the API and the housekeeper,
 and on request the realtime worker (`--profile realtime`) and an inference daemon and a media
 worker (`--profile daemon`). Every port is bound to `127.0.0.1` only.
 
@@ -84,8 +112,10 @@ flowchart LR
   without an outside route if the other services should stay offline.
 - **Blobs** are a named volume shared by the API, both daemons and the housekeeper, or
   S3-compatible storage.
-- **PostgreSQL** is an existing server. A direct connection and a transaction pooler both work;
-  behind a transaction pooler set `QUEUE_LISTEN=false`.
+- **PostgreSQL** is an existing server by default; `compose.postgres.yml` bundles one, and
+  `compose.pgbouncer.yml` adds PgBouncer. A direct connection, a session pooler and a
+  transaction pooler all work; behind a pooler `DATABASE_POOLER` names its mode, and in
+  transaction mode the daemons poll for new jobs instead of LISTEN.
 - **Database roles** (added in 0.3.0). The one-off `speech-migrate` service runs `migrate` and
   `roles grant --create` as the schema owner before the others start; every other service
   connects as its own role with `MIGRATE_ON_START=false`. The services share one `env_file`, so
@@ -101,8 +131,8 @@ flowchart LR
 
 ## GPU machine
 
-`deploy/gpu-vm/compose.yml`: one rented GPU machine that runs the whole stack, its own
-PostgreSQL included. It needs the NVIDIA container toolkit.
+`deploy/gpu-vm/compose.yml` with `compose.postgres.yml`: one rented GPU machine that runs the
+whole stack, its own PostgreSQL included. It needs the NVIDIA container toolkit.
 
 ```mermaid
 flowchart LR
@@ -163,14 +193,15 @@ flowchart LR
   A --- S3
   M --- S3
   H --- S3
-  G -->|"private link, TLS<br/>(PGSSLMODE=verify-full)"| DB
+  G -->|"private link, TLS<br/>(verify-full)"| DB
   G --- S3
   G --- GM
   U -->|"starts, watches the exit"| G
 ```
 
-- **The database** is reached over a private link (a VPN, a private network, a tunnel), with TLS
-  by default. The GPU machine holds one secret for it: the `speech_worker` role's password,
+- **The database** (or its PgBouncer) is reached over a private link (a VPN, a private network,
+  a tunnel), with TLS by default: `PGSSLMODE=verify-full` and `PGSSLROOTCERT=system` unless
+  `DATABASE_URL` says otherwise. The GPU machine holds one secret for it: the `speech_worker` role's password,
   never the schema owner's.
 - **Blobs** must be S3-compatible storage (`BLOB_STORE=s3` is set by the file): two hosts cannot
   share a local directory.
@@ -243,7 +274,8 @@ and the blob store:
 - Several media daemons each need a scratch volume of their own (`SCRATCH_DIR`): the room
   check before a copy is per daemon, not a reservation.
 - Webhook delivery and the retention sweeps (added in 0.2.0) run in the housekeeper. One is
-  enough; more share deliveries through the database and take turns at the sweeps. Only the
+  enough; more share deliveries through the database and take turns at the sweeps (a run
+  lease per sweep). Only the
   housekeeper needs outbound internet access.
 
 Since 0.3.0 every example migrates as a separate step with the schema owner's role and runs the

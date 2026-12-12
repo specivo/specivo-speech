@@ -31,7 +31,10 @@ def main(argv: list[str] | None = None) -> int:
     from specivo_speech.core.settings import load_database_settings
 
     load_database_settings().require_database_password()
-    from specivo_speech.store import migrate
+    from specivo_speech.store import engine, migrate
+
+    # The schema owner's command: every statement (the audit row too) over the migration path.
+    engine.configure(sync=engine.make_migration_engine())
 
     try:
         if args.status:

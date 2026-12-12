@@ -16,7 +16,15 @@ Checks (each ``pass``, ``warn``, ``fail`` or ``skip``):
   ABI), ``seccomp_filter`` (the launcher's self-test), ``ffmpeg_version`` (7.1 or later);
 - the database: ``database`` (reachable), ``schema`` (at this version's head), ``db_role``
   (not a superuser or the schema owner; the process's role with exactly the rights of
-  ``store.roles``), ``schema_owner`` (not a superuser).
+  ``store.roles``), ``schema_owner`` (not a superuser);
+- the connection: ``db_url`` (PostgreSQL, no credentials, no ``options`` behind a pooler),
+  ``db_tls`` (``verify-full`` to anything but a local or bundled host), ``db_pooler``
+  (``DATABASE_POOLER`` against the transaction pooling a probe detects), ``queue_listen``
+  (daemon, media: a notification arrives, or the worker polls), ``db_connections`` (the
+  process's pool against the server's free connections and the role's limit),
+  ``db_migration_path`` (``MIGRATION_DATABASE_URL`` direct and the owner's),
+  ``service_leases`` (housekeeper: who holds each run lease), ``db_role_timeouts``
+  (``idle_in_transaction_session_timeout`` set for the role).
 
 Exit code 0 when nothing failed, 1 when a check failed (with ``--strict`` also a warning,
 or a skipped sandbox check), 2 for a usage or settings error. Nothing printed holds a
@@ -66,6 +74,8 @@ def config_checks(process: str, s: Any) -> list[Result]:
     from specivo_speech.doctor import config
 
     results = [config.environment(s.environment if hasattr(s, "environment") else "production")]
+    if hasattr(s, "database_url_value"):
+        results.append(config.db_url(s.database_url_value, s.migration_database_url_value, s.database_pooler))
     if process in ("api", "realtime"):
         results.append(config.forwarded_allow_ips(s.proxy_headers, s.forwarded_allow_ips))
     if process in ("api", "housekeeper"):
@@ -129,11 +139,100 @@ def _database_checks(process: str, s: Any) -> list[Result]:
         if me is None:  # no alembic_version: never migrated
             return [database.schema(None, migrate.head_revision())]
         role = database.role(conn, process, me, RoleSettings().db_role_prefix)
-    current = migrate.current_revision()
+    current = migrate.current_revision(migration=False)
     results = [database.schema(current, migrate.head_revision()), role, database.owner(me)]
     if hasattr(s, "migrate_on_start"):
         results.append(config.migrate_on_start(s.migrate_on_start, me.owns_schema or me.superuser))
+    return results + connection_checks(process, _database_settings(process, s))
+
+
+def _database_settings(process: str, s: Any) -> Any:
+    """The settings that hold the database's (the realtime worker connects with the API's)."""
+    if process == "realtime":
+        from specivo_speech.core.settings import get_settings
+
+        return get_settings()
+    return s
+
+
+# The pool settings of each process's engine: (size, overflow) attribute names.
+_POOLS = {
+    "api": ("api_db_pool_size", "api_db_pool_max_overflow"),
+    "realtime": ("realtime_db_pool_size", "realtime_db_pool_max_overflow"),
+}
+_WORKER_POOL = ("worker_db_pool_size", "worker_db_pool_max_overflow")
+
+
+def connection_checks(process: str, s: Any) -> list[Result]:
+    """TLS, the pooler, LISTEN, the connection budget, the migration path, the leases and
+    the role's timeouts (``doctor.database``)."""
+    from sqlalchemy.pool import NullPool
+
+    from specivo_speech.doctor import database
+    from specivo_speech.store.engine import begin, make_sync_engine
+
+    address = s.address()
+    probe = make_sync_engine(s, poolclass=NullPool)
+    try:
+        with probe.connect() as conn:
+            url_port, server_port = database.ports(conn)
+            in_use = database.ssl_in_use(conn)
+            server_ssl, server_address = database.server_link(conn)
+            server = database.server_connections(conn)
+            timeout_ms = database.idle_in_transaction_ms(conn)
+        first = database.backend_pids_within(probe)
+        results = [
+            database.tls(address, in_use, s.database_pooler, s.tls_defaults()),
+            database.pooler(s.database_pooler, first, address.port or 5432, server_port if url_port else None),
+        ]
+        results += [r for r in [database.server_tls(s.database_pooler, server_ssl, server_address)] if r]
+        listens = process in ("daemon", "media") and s.listens()
+        if process in ("daemon", "media"):
+            delivered = _delivered(probe) if listens else None
+            results.append(database.queue_listen(listens, delivered, s.queue_poll_secs))
+        size, overflow = _POOLS.get(process, _WORKER_POOL)
+        need = getattr(s, size) + getattr(s, overflow) + (1 if listens else 0)
+        results.append(database.connections(need, server, s.database_pooler))
+    finally:
+        probe.dispose()
+    results += _migration_path(s)
+    if process == "housekeeper":
+        from specivo_speech.store.repos import leases
+
+        with begin() as conn:
+            rows, now = leases.all_leases(conn), database.now(conn)
+        results.append(database.leases(rows, now))
+    results.append(database.role_timeouts(timeout_ms))
     return results
+
+
+def _delivered(engine: Any) -> bool:
+    from specivo_speech.store.notify import probe_delivery
+
+    return probe_delivery(engine)
+
+
+def _migration_path(s: Any) -> list[Result]:
+    """Where migrations run, and the TLS of that route (``MIGRATION_DATABASE_URL``)."""
+    from specivo_speech.doctor import database
+    from specivo_speech.store import migrate
+    from specivo_speech.store.engine import make_migration_engine
+
+    migrate_on_start = bool(getattr(s, "migrate_on_start", False))
+    if not s.has_migration_url:
+        return [database.migration_path(False, migrate_on_start, s.database_pooler, None, None)]
+    engine = make_migration_engine(s)
+    try:
+        first = database.backend_pids_within(engine)
+        with engine.connect() as conn:
+            owns = migrate.owns_schema(conn)
+            in_use = database.ssl_in_use(conn)
+    finally:
+        engine.dispose()
+    return [
+        database.migration_path(True, migrate_on_start, s.database_pooler, first, owns),
+        database.tls(s.migration_address(), in_use, "none", s.tls_defaults(), name="db_migration_tls"),
+    ]
 
 
 def exit_code(results: list[Result], strict: bool) -> int:

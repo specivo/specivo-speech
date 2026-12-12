@@ -9,7 +9,7 @@ the housekeeper's next sweep, so run ``--dry-run`` first and read it. Exit codes
 done, 1 the schema is not current or the database failed (what was done before stays
 done; run it again), 2 bad arguments or settings. Arguments are parsed
 before anything that needs the server extra is imported, so ``--help`` works on the
-base install. Connection settings: POSTGRES_*; periods: RETENTION_*.
+base install. Connection settings: DATABASE_*; periods: RETENTION_*.
 """
 
 from __future__ import annotations

@@ -10,6 +10,9 @@ import pytest
 from specivo_speech.cli import doctor as cli
 from specivo_speech.doctor import Result, Status, config, database, host, media
 
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
+
 PASS, WARN, FAIL, SKIP = Status.PASS, Status.WARN, Status.FAIL, Status.SKIP
 
 
@@ -171,7 +174,7 @@ def test_a_broken_database_check_is_named_and_the_rest_still_runs(monkeypatch) -
 
 
 def test_a_bad_setting_exits_2_without_a_traceback(environ, capsys) -> None:
-    environ.setenv("POSTGRES_PORT", "not-a-port")
+    environ.setenv("DATABASE_URL", "postgresql://db.example.test:not-a-port/speech")
     assert cli.main(["--process", "api", "--no-database"]) == 2
     assert "error:" in capsys.readouterr().err
 
@@ -200,10 +203,10 @@ def test_the_exit_codes() -> None:
 
 
 def test_the_command_prints_one_line_per_check_and_no_secret(db, environ, capsys, monkeypatch) -> None:
-    from tests.conftest import TEST_PG_PORT
+    from tests.conftest import database_env
 
-    environ.setenv("POSTGRES_PORT", str(TEST_PG_PORT))
-    environ.setenv("POSTGRES_PASSWORD", "devpassword")
+    for name, value in database_env().items():
+        environ.setenv(name, value)
     environ.setenv("ENVIRONMENT", "development")
     environ.setenv("FORWARDED_ALLOW_IPS", "*")
     code = cli.main(["--process", "api", "--json"])
@@ -215,3 +218,268 @@ def test_the_command_prints_one_line_per_check_and_no_secret(db, environ, capsys
     with pytest.raises(SystemExit) as exit_info:
         cli.parser().parse_args(["--process", "nope"])
     assert exit_info.value.code == 2
+
+
+# --- the connection: URL, TLS, pooler, LISTEN, budget, migration path, leases, timeouts ------
+
+
+@pytest.mark.parametrize(
+    ("url", "migration", "pooler", "status"),
+    [
+        ("postgresql://db.example.test/speech", None, "none", PASS),
+        ("postgresql://db.example.test/speech", "postgresql://direct.example.test/speech", "transaction", PASS),
+        (None, None, "none", FAIL),
+        ("postgresql://u:p@db.example.test/speech", None, "none", FAIL),
+        ("sqlite:///speech.db", None, "none", FAIL),
+        ("postgresql://db.example.test/speech", "mysql://x/y", "none", FAIL),
+        ("postgresql://db.example.test/speech?options=-c%20x%3D1", None, "none", PASS),
+        ("postgresql://db.example.test/speech?options=-c%20x%3D1", None, "transaction", WARN),
+    ],
+)
+def test_db_url(url, migration, pooler: str, status: Status) -> None:
+    result = config.db_url(url, migration, pooler)
+    assert result.status is status
+    assert "p@" not in result.detail and "example.test" not in result.detail
+
+
+def _address(url: str):
+    from specivo_speech.core.settings_database import parse_database_url
+
+    return parse_database_url(url)
+
+
+@pytest.mark.parametrize(
+    ("url", "status"),
+    [
+        ("postgresql://postgres:5432/speech", PASS),
+        ("postgresql://pgbouncer:6432/speech", PASS),
+        ("postgresql://127.0.0.1:5455/speech", PASS),
+        ("postgresql:///speech?host=/run/postgresql", PASS),
+        ("postgresql://db.example.test/speech?sslmode=verify-full", PASS),
+        ("postgresql://db.example.test/speech?sslmode=verify-ca", WARN),
+        ("postgresql://db.example.test/speech?sslmode=require", WARN),
+        ("postgresql://db.example.test/speech", WARN),
+        ("postgresql://192.0.2.10/speech?sslmode=disable", WARN),
+        # libpq connects to the query's host/hostaddr, not the URL's: every one must be local.
+        ("postgresql:///speech?host=db.remote.example", WARN),
+        ("postgresql://postgres/speech?host=db.remote.example", WARN),
+        ("postgresql://postgres/speech?hostaddr=192.0.2.10", WARN),
+        ("postgresql://postgres/speech?host=postgres,db.remote.example", WARN),
+        ("postgresql://db.remote.example/speech?host=/run/postgresql", PASS),
+        ("postgresql://db.remote.example/speech?host=127.0.0.1,::1", PASS),
+    ],
+)
+def test_db_tls(url: str, status: Status) -> None:
+    result = database.tls(_address(url), True, "none")
+    assert result.status is status
+    assert "example.test" not in result.detail
+
+
+@pytest.mark.parametrize(
+    ("url", "status"),
+    [
+        ("postgresql://db.example.test/speech?sslmode=require", FAIL),
+        ("postgresql://db.example.test/speech", FAIL),
+        ("postgresql:///speech?host=db.remote.example", FAIL),
+        ("postgresql://db.example.test/speech?sslmode=disable", WARN),  # said explicitly
+        ("postgresql://postgres/speech", PASS),
+    ],
+)
+def test_db_tls_fails_without_tls_to_a_remote_host(url: str, status: Status) -> None:
+    assert database.tls(_address(url), False, "none").status is status
+
+
+@pytest.mark.parametrize(
+    ("pooler", "ssl", "address", "status"),
+    [
+        ("none", False, "192.0.2.10", None),
+        ("transaction", True, "192.0.2.10", PASS),
+        ("transaction", False, None, PASS),
+        ("transaction", False, "127.0.0.1", PASS),
+        ("session", False, "192.0.2.10", WARN),
+    ],
+)
+def test_db_server_tls(pooler: str, ssl: bool, address, status) -> None:
+    result = database.server_tls(pooler, ssl, address)
+    assert (result.status if result else None) is status
+
+
+@pytest.mark.parametrize(
+    ("url", "defaults", "status"),
+    [
+        ("postgresql://db.example.test/speech", {"sslmode": "verify-full"}, PASS),
+        ("postgresql://db.example.test/speech?sslmode=require", {"sslmode": "verify-full"}, WARN),  # the URL wins
+        ("postgresql://db.example.test/speech", {"sslmode": "disable"}, WARN),
+        ("postgresql://db.example.test/speech", {}, WARN),
+    ],
+)
+def test_db_tls_sees_libpqs_environment(url: str, defaults: dict[str, str], status: Status) -> None:
+    assert database.tls(_address(url), True, "none", defaults).status is status
+
+
+def test_tls_defaults_come_from_libpqs_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    from specivo_speech.core.settings import DatabaseSettings
+
+    monkeypatch.setenv("PGSSLMODE", "verify-full")
+    monkeypatch.setenv("PGSSLROOTCERT", "system")
+    monkeypatch.setenv("PGSSLKEY", "")
+    assert DatabaseSettings().tls_defaults() == {"sslmode": "verify-full", "sslrootcert": "system"}
+
+
+def test_db_tls_checks_the_client_key(tmp_path: Path) -> None:
+    key = tmp_path / "client.key"
+    key.write_text("synthetic")
+    key.chmod(0o644)
+    url = f"postgresql://db.example.test/speech?sslmode=verify-full&sslkey={key}"
+    assert database.tls(_address(url), True, "none").status is WARN
+    key.chmod(0o600)
+    assert database.tls(_address(url), True, "none").status is PASS
+    missing = f"postgresql://db.example.test/speech?sslmode=verify-full&sslkey={tmp_path / 'missing'}"
+    assert database.tls(_address(missing), True, "none").status is FAIL
+
+
+@pytest.mark.parametrize(
+    ("declared", "pids", "url_port", "server_port", "status"),
+    [
+        ("none", [10, 10, 10], 5432, 5432, PASS),
+        ("none", [10, 11, 12], 5432, 5432, FAIL),
+        ("session", [10, 11], 6432, 5432, FAIL),
+        ("transaction", [10, 11], 6432, 5432, PASS),
+        ("transaction", [10, 10], 6432, 5432, WARN),
+        ("none", [10, 10], 6432, 5432, WARN),  # an intermediary on another port
+        ("session", [10, 10], 6432, 5432, PASS),
+        ("none", [10, 10], 5432, None, PASS),  # a Unix socket
+    ],
+)
+def test_db_pooler(declared: str, pids: list[int], url_port, server_port, status: Status) -> None:
+    assert database.pooler(declared, pids, url_port, server_port).status is status
+
+
+@pytest.mark.parametrize(
+    ("listens", "delivered", "status"), [(True, True, PASS), (True, False, FAIL), (False, None, PASS)]
+)
+def test_queue_listen(listens: bool, delivered, status: Status) -> None:
+    result = database.queue_listen(listens, delivered, 5)
+    assert result.status is status
+    if status is FAIL:
+        assert "DATABASE_POOLER=transaction" in result.detail
+
+
+@pytest.mark.parametrize(
+    ("need", "max_connections", "in_use", "role_limit", "status"),
+    [
+        (7, 100, 20, -1, PASS),
+        (7, 30, 20, -1, PASS),  # 30 - 3 reserved - 20 in use = 7 free: fits exactly
+        (8, 30, 20, -1, WARN),
+        (7, 100, 20, 5, WARN),
+        (5, 100, 20, 5, PASS),
+    ],
+)
+def test_db_connections(need: int, max_connections: int, in_use: int, role_limit: int, status: Status) -> None:
+    server = database.ServerConnections(max_connections, 3, in_use, role_limit)
+    assert database.connections(need, server, "none").status is status
+
+
+@pytest.mark.parametrize(
+    ("configured", "migrate_on_start", "pooler", "pids", "owns", "status"),
+    [
+        (False, False, "none", None, None, PASS),
+        (False, True, "transaction", None, None, WARN),
+        (False, False, "transaction", None, None, PASS),
+        (True, True, "transaction", [1, 1], True, PASS),
+        (True, True, "transaction", [1, 2], True, FAIL),
+        (True, True, "none", [1, 1], False, FAIL),
+        (True, False, "none", [1, 1], False, PASS),
+    ],
+)
+def test_db_migration_path(configured, migrate_on_start, pooler, pids, owns, status: Status) -> None:
+    assert database.migration_path(configured, migrate_on_start, pooler, pids, owns).status is status
+
+
+def test_service_leases_lists_the_holders() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from specivo_speech.store.repos.leases import Lease
+
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    rows = [
+        Lease("blob_sweep", "holder-a", now, now + timedelta(minutes=5)),
+        Lease("retention_sweep", "holder-b", now - timedelta(hours=1), now - timedelta(minutes=1)),
+    ]
+    rows[1] = Lease("retention_sweep", "holder-b", now - timedelta(hours=1), now - timedelta(hours=1))  # given back
+    result = database.leases(rows, now)
+    assert result.status is PASS
+    assert "blob_sweep: holder-a until 2026-01-02 03:09:05Z" in result.detail
+    assert "retention_sweep: free" in result.detail
+    assert database.leases([], now).status is PASS
+
+
+def test_service_leases_warns_on_a_lease_never_given_back() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from specivo_speech.store.repos.leases import Lease
+
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    stale = Lease("retention_sweep", "holder-b", now - timedelta(hours=1), now - timedelta(minutes=1))
+    result = database.leases([stale], now)
+    assert result.status is WARN and "without giving it back" in result.detail
+
+
+def test_the_pooler_probe_times_out() -> None:
+    assert database.pooler("transaction", None, 6432, 5432).status is WARN
+
+
+@pytest.mark.parametrize(("ms", "status"), [(0, WARN), (60_000, PASS)])
+def test_db_role_timeouts(ms: int, status: Status) -> None:
+    assert database.role_timeouts(ms).status is status
+
+
+def test_the_connection_probes_against_the_test_database(db, store_engines) -> None:
+    """The probes read the real server: no pooler on the direct test database."""
+    from sqlalchemy.pool import NullPool
+
+    from specivo_speech.store import guard
+    from specivo_speech.store.engine import make_sync_engine
+    from tests.conftest import TEST_POOLER, database_settings
+
+    engine = make_sync_engine(database_settings(), poolclass=NullPool)
+    try:
+        with guard.unguarded():
+            first, _ = database.backend_pids(engine)
+            with engine.connect() as conn:
+                server = database.server_connections(conn)
+                assert server.max_connections > server.reserved >= 0 and server.in_use >= 1
+                assert database.idle_in_transaction_ms(conn) >= 0
+                tcp, port = database.ports(conn)
+                assert port > 0 and tcp is not None
+        assert (len(set(first)) > 1) is (TEST_POOLER == "transaction")
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("process", ["daemon", "housekeeper", "api"])
+def test_the_connection_checks_of_each_process(db, environ, process: str) -> None:
+    from specivo_speech.store import guard
+    from tests.conftest import TEST_POOLER, database_env
+
+    for name, value in database_env().items():
+        environ.setenv(name, value)
+    environ.setenv("ENVIRONMENT", "development")
+    with guard.unguarded():
+        results = {r.name: r for r in cli.connection_checks(process, cli._settings(process))}
+    expected = {"db_tls", "db_pooler", "db_connections", "db_migration_path", "db_role_timeouts"}
+    if process == "daemon":
+        expected.add("queue_listen")
+    if process == "housekeeper":
+        expected.add("service_leases")
+    if TEST_POOLER:
+        expected.add("db_server_tls")  # PgBouncer's own link to the test database
+    assert set(results) == expected
+    assert results["db_pooler"].status is not FAIL
+    if TEST_POOLER:
+        # The test database runs with TLS on, and PgBouncer's server_tls_sslmode defaults to prefer.
+        assert results["db_server_tls"].status is PASS, results["db_server_tls"].detail
+    if process == "daemon":
+        assert results["queue_listen"].status is PASS, results["queue_listen"].detail
+    if TEST_POOLER != "transaction":
+        assert "transaction pooling detected" not in results["db_pooler"].detail

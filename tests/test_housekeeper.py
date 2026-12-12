@@ -19,9 +19,12 @@ from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import keys as key_repo
 from specivo_speech.store.tables import workers
 from tests import helpers, v1
-from tests.conftest import TEST_PG_HOST, TEST_PG_PORT, TEST_SECRET_KEY
+from tests.conftest import TEST_SECRET_KEY, database_env
 from tests.webhook_receiver import Receiver, running_receiver
 from tests.webhooks_kit import local_settings, register
+
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
 
 
 @pytest.fixture
@@ -38,11 +41,7 @@ def receiver() -> Iterator[Receiver]:
 def _settings(tmp_path: Any, **changes: Any) -> HousekeeperSettings:
     values: dict[str, Any] = {
         "ENVIRONMENT": "development",
-        "POSTGRES_HOST": TEST_PG_HOST,
-        "POSTGRES_PORT": TEST_PG_PORT,
-        "POSTGRES_USER": "transcribe",
-        "POSTGRES_PASSWORD": "devpassword",
-        "POSTGRES_DB": "transcribe",
+        **database_env(),
         "BLOB_LOCAL_DIR": str(tmp_path / "blobs"),
         "SPEECH_SECRET_KEY": TEST_SECRET_KEY,
         "EGRESS_ALLOW_CIDRS": "127.0.0.0/8",
@@ -171,19 +170,23 @@ def test_sigterm_sets_the_stop_flag() -> None:
         housekeeper.shutdown_flag.clear()
 
 
-def test_the_retention_sweep_holds_its_own_lock(tmp_path: Any) -> None:
+def test_the_retention_sweep_holds_its_own_lease(db: Any, tmp_path: Any) -> None:
     from specivo_speech.blob.local import LocalBlobStore
-    from specivo_speech.store.locks import BLOB_SWEEP_LOCK, RETENTION_LOCK
+    from specivo_speech.store.leases import BLOB_SWEEP, MARGIN_SECS, RETENTION_SWEEP
 
-    loop = housekeeper._retention_sweep(_settings(tmp_path, HOUSEKEEPER_SWEEP_SECS=300), LocalBlobStore(tmp_path))
+    settings = _settings(tmp_path, HOUSEKEEPER_SWEEP_SECS=300, HOUSEKEEPER_SWEEP_MAX_SECS=90)
+    loop = housekeeper._retention_sweep(settings, LocalBlobStore(tmp_path), holder="housekeeper-two")
     assert (loop.every_secs, loop.first_after_secs, loop.name) == (300, 60, "retention-sweep")
-    assert loop.lock.key == RETENTION_LOCK != BLOB_SWEEP_LOCK
-    first = housekeeper._retention_sweep(_settings(tmp_path), LocalBlobStore(tmp_path))
-    assert first.lock.try_hold()
+    assert loop.lease.name == RETENTION_SWEEP != BLOB_SWEEP
+    assert (loop.lease.ttl_secs, loop.lease.holder) == (90 + MARGIN_SECS, "housekeeper-two")
+    first = housekeeper._retention_sweep(_settings(tmp_path), LocalBlobStore(tmp_path), holder="housekeeper-one")
+    assert first.lease.try_take()
     try:
         assert loop.run_now() is None and loop.skipped == 1  # a second housekeeper skips the interval
     finally:
-        first.lock.release()
+        first.lease.release()
+    blob = housekeeper._blob_sweep(_settings(tmp_path, BLOB_SWEEP_MAX_SECS=30), LocalBlobStore(tmp_path), "h")
+    assert (blob.lease.name, blob.lease.ttl_secs, blob.lease.holder) == (BLOB_SWEEP, 30 + MARGIN_SECS, "h")
 
 
 def test_a_failing_sweep_marks_the_housekeeper_in_error(tmp_path: Any) -> None:

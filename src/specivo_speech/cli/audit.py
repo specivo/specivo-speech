@@ -35,7 +35,7 @@ def _aware(value: str) -> datetime:
 
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="specivo-speech audit", description="The audit log (run as the schema owner). Settings: POSTGRES_*."
+        prog="specivo-speech audit", description="The audit log (run as the schema owner). Settings: DATABASE_*."
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("list", help="rows, newest first")

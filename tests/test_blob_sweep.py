@@ -17,6 +17,9 @@ from specivo_speech.store.repos import files, jobs
 from tests import helpers
 from tests.conftest import Tenant
 
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
+
 GRACE = 3600.0
 
 
@@ -308,18 +311,18 @@ def test_lease_recovery_runs_while_a_sweep_is_stuck(north: Tenant, blob_store: B
 def test_a_second_daemon_skips_the_interval(north: Tenant, blob_store: BlobStore) -> None:
     orphan = _orphan(north, blob_store)
     first, second = SweepLoop(_sweeper(blob_store), 3600), SweepLoop(_sweeper(blob_store), 3600)
-    assert first.lock.try_hold()
+    assert first.lease.try_take()
     try:
         assert second.run_now() is None
         assert (second.runs, second.skipped) == (0, 1)
         assert blob_store.exists(orphan)
     finally:
-        first.lock.release()
+        first.lease.release()
     report = second.run_now()
     assert report is not None and report.orphans_deleted == 1
-    assert not second.lock.held  # released after the run
-    assert first.lock.try_hold()  # and free for the others
-    first.lock.release()
+    assert not second.lease.held  # released after the run
+    assert first.lease.try_take()  # and free for the others
+    first.lease.release()
 
 
 def test_stop_ends_the_thread_before_its_first_run(blob_store: BlobStore) -> None:

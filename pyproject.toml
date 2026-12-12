@@ -221,6 +221,8 @@ asyncio_mode = "auto"
 markers = [
     "s3: runs against the S3-compatible test server",
     "contract: Schemathesis requests generated from the OpenAPI document",
+    "pgbouncer: also run through PgBouncer in transaction and session mode (make test-pgbouncer)",
+    "listen: needs LISTEN/NOTIFY delivery (skipped behind a transaction pooler)",
 ]
 asyncio_default_fixture_loop_scope = "function"
 

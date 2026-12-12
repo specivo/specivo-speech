@@ -6,10 +6,16 @@ diagrams, is on the architecture page [Deployment profiles](../architecture/depl
 
 | Example | For | Database | Realtime |
 |---|---|---|---|
-| `deploy/local` | Development on your machine (`make dev-up`) | Its own PostgreSQL container | Optional profile |
-| `deploy/cpu-server` | One always-on server shared with other services | An existing PostgreSQL server | Yes |
-| `deploy/gpu-vm` | One GPU machine running the whole stack | Its own PostgreSQL container | No |
+| `deploy/local` | Development on your machine (`make dev-up`) | The bundled PostgreSQL (`make dev-up`), or your own | Optional profile |
+| `deploy/cpu-server` | One always-on server shared with other services | An existing PostgreSQL server by default, or the bundled one | Yes |
+| `deploy/gpu-vm` | One GPU machine running the whole stack | The bundled PostgreSQL, usually, or your own | No |
 | `deploy/gpu-vm/compose.pool.yml` | A GPU machine that joins an always-on deployment as an inference worker | The always-on deployment's, over a private link | No |
+
+In each of the three directories, `compose.yml` holds the services and no database.
+`compose.postgres.yml` adds a bundled PostgreSQL and `compose.pgbouncer.yml` puts PgBouncer in
+front of either; `COMPOSE_FILE` in `.env` picks them (default `compose.yml`: your own server,
+named by `DATABASE_URL`). The topologies, the networks and the PgBouncer settings are on
+[The database](database.md).
 
 Every example takes `SPEECH_DATA_DIR`, one host folder for the stored data
 ([The data directory](data-directory.md)). The GPU machine, its remote-pool variant and the idle
@@ -46,14 +52,16 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
 1. **Configuration.** How settings reach the processes differs by example:
     - `cpu-server` passes a `.env` file next to the compose file into every container
       (`env_file`). Copy `.env.example` from the repository root to it and set at least
-      `POSTGRES_PASSWORD` and `IMAGE_TAG`. The services that load models set `DEVICE: cpu` in
+      `COMPOSE_FILE`, `DATABASE_URL` (unless the bundled server serves it), `DATABASE_PASSWORD`,
+      the five `SPEECH_DB_PASSWORD_<ROLE>` and `IMAGE_TAG`. The services that load models set `DEVICE: cpu` in
       the compose file, so a `DEVICE` in `.env` does not move them to a GPU.
     - `gpu-vm` reads `.env` only to fill the `${...}` values in the compose file
-      (`POSTGRES_PASSWORD`, `HF_TOKEN`, `ROUTING_RULES`, `MAX_UPLOAD_BYTES`, `MODELS_HOST_DIR`,
+      (`COMPOSE_FILE`, `DATABASE_URL`, `DATABASE_PASSWORD`, `SPEECH_DB_PASSWORD_<ROLE>`,
+      `HF_TOKEN`, `ROUTING_RULES`, `MAX_UPLOAD_BYTES`, `MODELS_HOST_DIR`,
       `DEVICE`, `COMPUTE_TYPE`). Any other setting, such as `S3_*` or `MAX_FILE_RETRIES`, goes
       into the `environment:` of each service that needs it.
-    - `local` needs no `.env`: it runs with `ENVIRONMENT=development` and the development
-      password.
+    - `local` needs no `.env`: `make dev-up` runs it with the bundled PostgreSQL,
+      `ENVIRONMENT=development` and the development passwords.
 
     A setting with a value the process cannot accept stops it at start with
     `specivo-speech: invalid settings`, one line per variable, and exit code 2: check
@@ -76,7 +84,10 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
     In `cpu-server` also install the realtime worker's pinned models, `gigaam-v4-ctc` by default
     (`REALTIME_MODELS`); its health check (`/readyz`) fails until they are there.
 
-4. **Start** the stack: `docker compose up -d`. The API migrates the database at start.
+4. **Start** the stack: `docker compose up -d`. The one-off `migrate` service runs first, as
+   the schema owner: it migrates the database and grants each process its role
+   (`roles grant --create`; with `compose.pgbouncer.yml` it also writes PgBouncer's
+   `auth_file`). The other services run with `MIGRATE_ON_START=false`.
 5. **Make keys** (see [Tenants and keys](tenants-and-keys.md); the service is `speech-api` in the
    `cpu-server` example):
 
@@ -97,7 +108,8 @@ live inference worker has.
 (inference), `speech-media` (media) and `speech-housekeeper` (webhooks and retention, added in
 0.2.0) from the `cpu` image, next to the host's other services:
 
-- **Networks.** It uses three external networks you create once: `db_net` (reaches your
+- **Networks.** With your own PostgreSQL (the default) it uses three external networks you
+  create once: `db_net` (`SPEECH_DB_NETWORK`, `speech_db` by default; reaches your
   PostgreSQL), `speech_net` (where clients call `http://speech-api:8000` and
   `http://speech-realtime:8000`; no port is published), and the media worker's own internal
   network, `MEDIA_DB_NETWORK` (`speech_media_db` by default), that holds only the database:
@@ -107,7 +119,10 @@ live inference worker has.
     docker network connect speech_media_db <postgres or pooler container>
     ```
 
-  Set `POSTGRES_HOST` to a name the database has on that network. Since 0.2.0 the inference
+  Set `DATABASE_URL` to a host name the database has on those networks. With
+  `compose.postgres.yml` both database networks are internal networks of the project, and
+  nothing needs to be created for them; with `compose.pgbouncer.yml` alone the media network is,
+  and only PgBouncer reaches your server, over `db_net`. The inference
   daemon shares that internal network with the media worker (no way out), and only
   `speech-housekeeper` is on the project's `default` network, its way out to webhook
   receivers.
@@ -123,8 +138,10 @@ live inference worker has.
   [`SPEECH_DATA_DIR`](data-directory.md). For S3-compatible storage set `BLOB_STORE=s3` and the
   `S3_*` settings in `.env` and drop the `blobs` mounts; the media worker then also needs the S3
   endpoint on its network.
-- **Transaction pooler:** set `QUEUE_LISTEN=false` when PostgreSQL is reached through PgBouncer
-  in transaction mode.
+- **A pooler of your own:** set `DATABASE_POOLER` to its mode and `MIGRATION_DATABASE_URL` to a
+  direct route for `migrate`. In transaction mode the daemons poll for new jobs every
+  `QUEUE_POLL_SECS` instead of waiting for a notification
+  ([Poolers](database.md#poolers)).
 
 ### Memory sizing
 
@@ -178,8 +195,9 @@ together) instead of raising the limits. How to measure:
 
 ## GPU machine
 
-`deploy/gpu-vm/compose.yml` runs PostgreSQL, the API, a CUDA inference daemon, a media worker
-and the housekeeper on one machine. It needs the NVIDIA container toolkit.
+`deploy/gpu-vm/compose.yml` runs the API, a CUDA inference daemon, a media worker and the
+housekeeper on one machine, usually with the bundled PostgreSQL
+(`COMPOSE_FILE=compose.yml:compose.postgres.yml`). It needs the NVIDIA container toolkit.
 
 - The API publishes `HTTP_PORT` (8000 by default). Put TLS in front of it.
 - Install models with `--device cuda` so converted models get the GPU quantization.
@@ -194,7 +212,8 @@ and the housekeeper on one machine. It needs the NVIDIA container toolkit.
 
 ## Local development
 
-`make dev-up` starts `deploy/local/compose.yml` as the compose project `specivo-speech-dev`:
+`make dev-up` starts `deploy/local/compose.yml` with `compose.postgres.yml` as the compose
+project `specivo-speech-dev`:
 PostgreSQL on `127.0.0.1:5454`, the API on `127.0.0.1:8037` and the housekeeper (since 0.2.0 in
 every local stack, so data expires and webhooks are sent), and with
 `PROFILES="--profile realtime --profile daemon"` the realtime worker on `127.0.0.1:8038` (with

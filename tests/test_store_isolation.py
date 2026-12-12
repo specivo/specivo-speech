@@ -60,6 +60,9 @@ from specivo_speech.store.tables import transcripts as transcripts_table
 from tests import helpers
 from tests.conftest import Tenant
 
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
+
 REPOSITORIES: tuple[ModuleType, ...] = (
     claiming,
     clock,
