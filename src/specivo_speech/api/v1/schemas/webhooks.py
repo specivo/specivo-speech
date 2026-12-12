@@ -18,18 +18,19 @@ from specivo_speech.api.v1.schemas.common import (
     known_values,
     open_string,
 )
-from specivo_speech.webhooks.events import PING, SUBSCRIBABLE
+from specivo_speech.core import webhook_events
+from specivo_speech.core.webhook_events import PING, SUBSCRIBABLE
 
 
 class WebhookEvent(StrEnum):
     """An event type an endpoint can receive."""
 
-    JOB_SUCCEEDED = "job.succeeded"
-    JOB_FAILED = "job.failed"
-    JOB_CANCELLED = "job.cancelled"
-    JOB_DELETED = "job.deleted"
-    FILE_EXPIRING = "file.expiring"
-    FILE_DELETED = "file.deleted"
+    JOB_SUCCEEDED = webhook_events.JOB_SUCCEEDED
+    JOB_FAILED = webhook_events.JOB_FAILED
+    JOB_CANCELLED = webhook_events.JOB_CANCELLED
+    JOB_DELETED = webhook_events.JOB_DELETED
+    FILE_EXPIRING = webhook_events.FILE_EXPIRING
+    FILE_DELETED = webhook_events.FILE_DELETED
 
 
 EVENT_TYPES = (*SUBSCRIBABLE, PING)

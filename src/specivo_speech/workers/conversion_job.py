@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from specivo_speech.blob.base import BlobStore, TenantBlobs
-from specivo_speech.core import conversions, output_sizes, pools, timemap
+from specivo_speech.core import conversions, output_sizes, pools, timemap, webhook_events
 from specivo_speech.core.errors import InvalidJobRequest, MediaRefused, SourceMissing
 from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
@@ -146,9 +146,9 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> None:
         outbox.add(
             conn,
             tenant,
-            event_type="job.succeeded",
+            event_type=webhook_events.JOB_SUCCEEDED,
             subject_id=job.id,
-            payload={"job_id": str(job.id), "output_file_ids": ids},
+            payload=webhook_events.outputs_made(job.id, ids),
         )
         job_events.add(conn, tenant, job.id, "succeeded", {"output_file_ids": ids})
     used.count_processed(tenant)

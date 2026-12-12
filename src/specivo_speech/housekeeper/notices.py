@@ -14,11 +14,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
+from specivo_speech.core import webhook_events as events
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.core.timestamps import iso_millis
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, outbox, webhook_endpoints
-from specivo_speech.webhooks import events
 
 log = logging.getLogger("housekeeper.notices")
 
@@ -27,7 +26,7 @@ def _notify_tenant(tenant: TenantContext, within_secs: float, batch: int) -> int
     with begin(tenant) as conn:
         due = files.expiring(conn, tenant, within_secs, batch)
         for file in due:
-            data = {"file": {"id": str(file.id), "expires_at": iso_millis(file.expires_at)}}
+            data = events.expiring(file.id, file.expires_at)
             outbox.write(conn, tenant, outbox.NewEvent(events.FILE_EXPIRING, file.id, data))
             files.mark_expiry_noticed(conn, tenant, file.id, file.expires_at)
     return len(due)

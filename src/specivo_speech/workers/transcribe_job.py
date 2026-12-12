@@ -42,7 +42,7 @@ from sqlalchemy import Connection
 
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
-from specivo_speech.core import pools
+from specivo_speech.core import pools, webhook_events
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import id_time, new_id
 from specivo_speech.core.retention import stored_secs
@@ -178,9 +178,9 @@ def _finish(
     outbox.add(
         conn,
         tenant,
-        event_type="job.succeeded",
+        event_type=webhook_events.JOB_SUCCEEDED,
         subject_id=job.id,
-        payload={"job_id": str(job.id), "transcript_id": str(transcript.id)},
+        payload=webhook_events.transcribed(job.id, transcript.id),
     )
     job_events.add(conn, tenant, job.id, "succeeded", {"transcript_id": str(transcript.id)})
     return used

@@ -41,6 +41,7 @@ from typing import Any
 from sqlalchemy import Connection
 
 from specivo_speech.core import metrics, tracing
+from specivo_speech.core import webhook_events as events
 from specivo_speech.core.ids import id_time
 from specivo_speech.core.release import release_version
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
@@ -51,7 +52,7 @@ from specivo_speech.store.repos import audit, jobs, outbox, transcripts, webhook
 from specivo_speech.store.repos.outbox import PendingEvent
 from specivo_speech.store.repos.webhook_deliveries import Claimed, ClaimLimits, NewDelivery, Outcome
 from specivo_speech.store.rows import JobRow, OutboxEventRow, WebhookEndpointRow
-from specivo_speech.webhooks import events, signing
+from specivo_speech.webhooks import signing
 
 log = logging.getLogger("daemon.webhooks")
 
@@ -121,12 +122,18 @@ def _job_of(conn: Connection, tenant: TenantContext, event: OutboxEventRow) -> J
     return jobs.get(conn, tenant, event.subject_id)
 
 
+def _rendered(conn: Connection, tenant: TenantContext, job: JobRow) -> dict[str, Any]:
+    """The job as ``GET /v1/jobs/{id}`` answers it."""
+    from specivo_speech.api.v1.render import job_resource, transcript_ids
+
+    expiries = transcripts.expiries(conn, tenant, transcript_ids([job]))
+    return job_resource(job, expiries).model_dump(mode="json")
+
+
 def _body(conn: Connection, tenant: TenantContext, event: OutboxEventRow, job: JobRow | None) -> str:
     if event.type in events.JOB_STATUS_EVENTS and event.subject_id is not None:
-        from specivo_speech.api.v1.render import transcript_ids  # as events.job_body: rendered as the API does
-
-        expiries = transcripts.expiries(conn, tenant, transcript_ids([job])) if job is not None else {}
-        return events.job_body(event.type, event.id, event.subject_id, job, expiries)
+        rendered = _rendered(conn, tenant, job) if job is not None else None
+        return events.job_body(event.type, event.id, event.subject_id, rendered)
     return events.data_body(event.type, event.id, event.payload)
 
 

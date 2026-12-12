@@ -37,6 +37,7 @@ from specivo_speech.api.v1.schemas.webhooks import (
     WebhookEndpointWithSecret,
 )
 from specivo_speech.api.v1.services import audit_trail
+from specivo_speech.core import webhook_events as events
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.settings import Settings
@@ -48,7 +49,7 @@ from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.repos.webhook_deliveries import DeliveryFilter, NewDelivery
 from specivo_speech.store.repos.webhook_endpoints import NewEndpoint, Rotation
 from specivo_speech.store.rows import WebhookDeliveryRow, WebhookEndpointRow
-from specivo_speech.webhooks import events, signing
+from specivo_speech.webhooks import signing
 
 # A deployment without SPEECH_SECRET_KEY: try again once it is set.
 _UNAVAILABLE_RETRY_SECS = 300

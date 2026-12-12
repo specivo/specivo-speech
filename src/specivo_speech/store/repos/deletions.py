@@ -51,10 +51,10 @@ from typing import Any
 
 from sqlalchemy import Connection, delete, insert, select, update
 
+from specivo_speech.core import webhook_events
 from specivo_speech.core.errors import FileInUse
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.core.timestamps import iso_millis
 from specivo_speech.store.repos import clock, files, jobs, outbox, transcripts, url_fetches
 from specivo_speech.store.repos._rows import changed, identity, one_or_none
 from specivo_speech.store.repos.expiry import GoneJob
@@ -199,12 +199,7 @@ def announce_jobs(
     """The ``job.deleted`` events of deleted job records, each to the endpoint its job named."""
     gone = Gone(asked.cause, receipt_id, clock.now(conn))
     for job in gone_jobs:
-        _announce(conn, tenant, JOB_DELETED, ("job", job.id, job.webhook_endpoint_id), gone)
-
-
-# The webhook events of deletions (``webhooks.events``).
-FILE_DELETED = "file.deleted"
-JOB_DELETED = "job.deleted"
+        _announce(conn, tenant, webhook_events.JOB_DELETED, (job.id, job.webhook_endpoint_id), gone)
 
 
 @dataclass(frozen=True)
@@ -223,30 +218,21 @@ def _endpoint_of(conn: Connection, tenant: TenantContext, asked: Asked) -> uuid.
     return job.webhook_endpoint_id if job is not None else None
 
 
-# What an event is about: ``file`` or ``job``, its id, and the endpoint it goes to (or None).
-type _Subject = tuple[str, uuid.UUID, uuid.UUID | None]
+# What an event is about: its id, and the endpoint it goes to (or None).
+type _Subject = tuple[uuid.UUID, uuid.UUID | None]
 
 
 def _announce(conn: Connection, tenant: TenantContext, event_type: str, subject: _Subject, gone: Gone) -> None:
-    kind, subject_id, endpoint_id = subject
-    data = {
-        "id": str(subject_id),
-        "cause": gone.cause,
-        "deleted_at": iso_millis(gone.at),
-        "receipt_id": _str(gone.receipt_id),
-    }
-    outbox.write(conn, tenant, outbox.NewEvent(event_type, subject_id, {kind: data}, endpoint_id))
+    subject_id, endpoint_id = subject
+    data = webhook_events.deleted(event_type, subject_id, cause=gone.cause, at=gone.at, receipt_id=gone.receipt_id)
+    outbox.write(conn, tenant, outbox.NewEvent(event_type, subject_id, data, endpoint_id))
 
 
 def _announce_files(conn: Connection, tenant: TenantContext, going: Sequence[FileRow], gone: Gone) -> None:
     """``file.deleted`` for each file a client knows (recognition audio is internal)."""
     for file in going:
         if file.role != "recognition":
-            _announce(conn, tenant, FILE_DELETED, ("file", file.id, gone.endpoint_id), gone)
-
-
-def _str(value: uuid.UUID | None) -> str | None:
-    return None if value is None else str(value)
+            _announce(conn, tenant, webhook_events.FILE_DELETED, (file.id, gone.endpoint_id), gone)
 
 
 @tenant_scoped
