@@ -119,13 +119,14 @@ off (`WORKER_ROWS_KEEP_DAYS` does not delete it).
 
 A pool without the flag is never chosen while it has no live worker, for example while the CPU daemon
 restarts. What the other pool can run goes there meanwhile, so a `tier: fast` job may be planned for
-the GPU and wait for it (pin a model or add a routing rule where that must not happen; a pinned
-model that only the CPU pool has is never sent to the GPU). What only the missing pool could run is
+the GPU and wait for it (a routing rule does not prevent that, since a rule whose model is away is
+passed over; a request that pins a model only the CPU pool has is never sent to the GPU). What only the missing pool could run is
 answered `503 not_ready`, and the client retries. Remove a pool that is gone for good from
 `INFERENCE_POOLS`: as long as it is named, requests for its models get that 503 for ever, not a 422
 that says they cannot run.
 
-`GET /v1/capabilities` shows such a pool as `available: on_demand` with `workers: 0`, and
+`GET /v1/capabilities` shows an on-demand pool without a worker as `available: on_demand` with
+`workers: 0`, and leaves a missing pool without the flag out;
 `specivo-speech doctor` in the API's container checks the two sides against each other
 ([`inference_pools`](doctor.md#checks)).
 

@@ -16,7 +16,7 @@ class InferencePoolSettings(SettingsBase):
 
     # Comma-separated, in order of preference. `name:on_demand`: a pool whose machine is
     # started when work waits: while none of its workers lives, jobs are planned on the models
-    # its last worker had, and wait. Without the flag such a pool is passed over.
+    # its last worker had, and wait. Without the flag such a pool is never chosen.
     inference_pools: str = Field(default=pools.INFERENCE, alias="INFERENCE_POOLS")
 
     @field_validator("inference_pools")
