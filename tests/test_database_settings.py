@@ -219,7 +219,7 @@ def test_an_empty_password_file_is_refused_outside_development(env, tmp_path: Pa
     env.setenv("DATABASE_URL", "postgresql://db.example.test/speech")
     env.setenv("ENVIRONMENT", "production")
     env.setenv("DATABASE_PASSWORD_FILE", str(_password_file(tmp_path, "\n", 0o400)))
-    with pytest.raises(ConfigurationError, match="DATABASE_PASSWORD_FILE: the database password is unset"):
+    with pytest.raises(ConfigurationError, match="DATABASE_PASSWORD_FILE is empty"):
         DatabaseSettings().require_database_password()
 
 

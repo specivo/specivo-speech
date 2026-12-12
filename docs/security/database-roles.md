@@ -48,7 +48,9 @@ specivo-speech roles sql --pgbouncer-auth-query                 # SQL for PgBoun
 The schema owner's commands connect over `MIGRATION_DATABASE_URL` (else `DATABASE_URL`), never
 through a pooler's user list: the owner is never a PgBouncer user.
 
-A password comes from `SPEECH_DB_PASSWORD_<ROLE>_FILE` ([secrets from files](../operators/settings.md#secrets-from-files)) or else `SPEECH_DB_PASSWORD_<ROLE>`. A role
+A password comes from the file `SPEECH_DB_PASSWORD_<ROLE>_FILE` names
+([secrets from files](../operators/settings.md#secrets-from-files)) or from
+`SPEECH_DB_PASSWORD_<ROLE>`. When both are set, the file wins. A role
 being created without one gets a random password, printed once, but only when the command runs
 on a terminal; an existing role's password is never replaced by one nobody asked for. The command turns a password
 into a SCRAM-SHA-256 verifier itself: the server, its statement log and `pg_stat_statements`

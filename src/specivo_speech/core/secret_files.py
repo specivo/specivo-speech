@@ -19,7 +19,7 @@ from specivo_speech.core.settings_base import ConfigurationError
 
 
 def read_secret_file(path: Path, variable: str) -> str:
-    """The content of ``path`` (the value of ``variable``) without its trailing line break."""
+    """The content of ``path`` (the value of ``variable``) without its trailing line break; never empty."""
     try:
         mode = path.stat().st_mode
         if mode & (stat.S_IROTH | stat.S_IWGRP | stat.S_IWOTH):
@@ -27,11 +27,14 @@ def read_secret_file(path: Path, variable: str) -> str:
                 f"{variable} must not be readable by others or writable by anyone but its owner "
                 f"(mode {stat.S_IMODE(mode):04o}; e.g. chmod 0400, or 0440 for a group)"
             )
-        return path.read_text().rstrip("\r\n")
+        content = path.read_text().rstrip("\r\n")
     except OSError as exc:
         raise ConfigurationError(f"{variable} cannot be read: {exc.strerror}") from None
     except UnicodeDecodeError:  # its text would quote the content
         raise ConfigurationError(f"{variable} is not UTF-8 text") from None
+    if not content.strip():
+        raise ConfigurationError(f"{variable} is empty")
+    return content
 
 
 def secret_value(name: str, value: SecretStr | None, path: Path | None) -> SecretStr | None:
@@ -39,7 +42,4 @@ def secret_value(name: str, value: SecretStr | None, path: Path | None) -> Secre
     else ``value``; None when neither is."""
     if path is None:
         return value
-    content = read_secret_file(path, f"{name}_FILE")
-    if not content.strip():
-        raise ConfigurationError(f"{name}_FILE is empty")
-    return SecretStr(content)
+    return SecretStr(read_secret_file(path, f"{name}_FILE"))

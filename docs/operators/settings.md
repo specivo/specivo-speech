@@ -67,6 +67,20 @@ secrets:
     file: ./secrets/secret-key
 ```
 
+Other ways to hand the file over, and what each needs:
+
+- **Kubernetes:** a secret volume's files are `0644` by default, which is refused. Set
+  `defaultMode: 0400` on the volume and `fsGroup: 10005` in the pod's `securityContext`: the files
+  then belong to root and that group with mode `0440`.
+- **Swarm:** `docker secret` files are `0444` by default, which is refused. Use the long form with
+  `uid: "10005"`, `gid: "10005"` and `mode: 0400`.
+- **Compose secrets made from `environment:`** are `0444` too and take the same long form. Compose
+  refuses them for a service with a read-only root, as the ones in the examples are: use `file:`
+  there.
+- **Docker Desktop on Windows:** a file on a Windows drive shows up as `0777` in the container,
+  whatever you set, and is refused. Keep the secret files (and the compose directory) in the
+  WSL 2 file system.
+
 The other roles work the same way. The services are named `speech-migrate`, `speech-api` and so
 on in `cpu-server`. Where a compose file insists on a variable (`SPEECH_DB_PASSWORD_API`), keep any
 text in `.env`, for example `in-a-file`: the file wins. The bundled PostgreSQL takes the schema
