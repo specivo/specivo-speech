@@ -48,6 +48,15 @@ server = [
 ]
 
 # --------------------------------------------------------------------------
+# The single-user local profile (`specivo-speech local`): the async driver of its SQLite
+# file. The sync driver is Python's own sqlite3. Installed next to `server` and an engine
+# extra. 0.21: SQLAlchemy 2.0.36 relies on the connection being a thread, which 0.22 is not.
+# --------------------------------------------------------------------------
+local = [
+    "aiosqlite==0.21.0",
+]
+
+# --------------------------------------------------------------------------
 # The media pool (ffmpeg jobs; no model): the edit jobs decode audio into arrays. The `api`
 # image target installs it next to `server`, so it also runs the media worker.
 # --------------------------------------------------------------------------
@@ -222,6 +231,8 @@ markers = [
     "s3: runs against the S3-compatible test server",
     "contract: Schemathesis requests generated from the OpenAPI document",
     "pgbouncer: also run through PgBouncer in transaction and session mode (make test-pgbouncer)",
+    "both_dialects: also runs on SQLite (SPEECH_TEST_DB=sqlite, the CI job test-sqlite)",
+    "pg_only: a PostgreSQL feature; skipped on SQLite",
     "listen: needs LISTEN/NOTIFY delivery (skipped behind a transaction pooler)",
 ]
 asyncio_default_fixture_loop_scope = "function"

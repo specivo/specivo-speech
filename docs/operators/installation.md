@@ -81,6 +81,7 @@ uv run specivo-speech --help
 | Extra | Adds |
 |---|---|
 | `server` | The API, the database driver, migrations and the key commands |
+| `local` | The SQLite driver of the API, needed besides `server` by the single-user local profile |
 | `s3` | The S3 client, needed with `BLOB_STORE=s3` |
 | `daemon-cpu` | The engines on CPU torch |
 | `daemon` | The engines on CUDA torch (instead of `daemon-cpu`) |

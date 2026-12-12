@@ -5,7 +5,9 @@ Where: ``DATABASE_URL``, ``postgresql://host[:port]/dbname[?libpq parameters]``
 (``postgres://`` and ``postgresql+psycopg://`` are accepted too). The query parameters go to
 libpq unchanged (``sslmode``, ``sslrootcert``, ``sslcert``, ``sslkey``,
 ``target_session_attrs``, ``options``, ...). A URL never holds credentials: user and
-password in it are refused, so a URL that ends up in a log line gives nothing away.
+password in it are refused, so a URL that ends up in a log line gives nothing away. The
+single-user local profile sets a ``sqlite:////path`` URL for itself (``accept_sqlite``);
+every other process refuses one.
 ``MIGRATION_DATABASE_URL`` (optional, same rules) is where schema changes and grants run:
 ``migrate``, ``MIGRATE_ON_START``, ``roles`` and the grants after a migration. Normally a
 direct connection that bypasses a pooler; unset, ``DATABASE_URL``.
@@ -40,7 +42,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 
@@ -65,6 +67,10 @@ SCHEMES = {
     "postgres": "postgresql+psycopg",
     "postgresql+psycopg": "postgresql+psycopg",
 }
+# The scheme of the single-user local profile's database file: accepted only in the process
+# that runs that profile (``accept_sqlite``). The server processes need PostgreSQL.
+SQLITE_SCHEME = "sqlite"
+_sqlite_accepted = False
 # Query parameters that would put a credential (or a file or service entry that holds one)
 # into the URL.
 _CREDENTIAL_PARAMS = frozenset({"user", "password", "sslpassword", "passfile", "service"})
@@ -80,6 +86,14 @@ def pool_options(size: int, max_overflow: int, timeout_secs: float) -> dict[str,
     return {"pool_size": size, "max_overflow": max_overflow, "pool_timeout": timeout_secs}
 
 
+def accept_sqlite(accepted: bool = True) -> None:
+    """Let this process use ``sqlite:///`` URLs: the local profile calls it before any
+    settings are read. Not a setting on purpose, so no server process can be pointed at a
+    SQLite file."""
+    global _sqlite_accepted
+    _sqlite_accepted = accepted
+
+
 @dataclass(frozen=True)
 class DatabaseAddress:
     """Where a database is: what ``DATABASE_URL`` (or ``MIGRATION_DATABASE_URL``) says."""
@@ -89,6 +103,10 @@ class DatabaseAddress:
     port: int | None
     database: str
     query: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def is_sqlite(self) -> bool:
+        return self.driver.startswith(SQLITE_SCHEME)
 
     def param(self, name: str) -> str | None:
         """The last value of query parameter ``name`` (libpq's rule), or None."""
@@ -112,6 +130,8 @@ class DatabaseAddress:
         """The SQLAlchemy URL (``str()`` and ``repr()`` mask the password)."""
         from sqlalchemy import URL  # every extra that connects installs SQLAlchemy
 
+        if self.is_sqlite:
+            return URL.create(self.driver, database=self.database)
         query: dict[str, str | tuple[str, ...]] = {}
         for key, value in self.query:
             query[key] = value  # the last one wins, as in libpq
@@ -131,6 +151,8 @@ def parse_database_url(value: str, variable: str = "DATABASE_URL") -> DatabaseAd
     server processes accept."""
     parts = urlsplit(value.strip())
     scheme = parts.scheme.lower()
+    if scheme == SQLITE_SCHEME and _sqlite_accepted:
+        return _sqlite_address(parts, variable)
     driver = SCHEMES.get(scheme)
     if driver is None:
         shown = scheme or "none"
@@ -163,6 +185,14 @@ def parse_database_url(value: str, variable: str = "DATABASE_URL") -> DatabaseAd
         raise ValueError(f"{variable}: name one database after the host, e.g. postgresql://db.example.test/speech")
     host = unquote(parts.hostname) if parts.hostname else None
     return DatabaseAddress(driver, host, port, unquote(path), query)
+
+
+def _sqlite_address(parts: SplitResult, variable: str) -> DatabaseAddress:
+    """``sqlite:////absolute/path``: a file on this machine, nothing else in the URL."""
+    file = unquote(parts.path.removeprefix("/"))
+    if parts.netloc or parts.query or parts.fragment or not file.startswith("/"):
+        raise ValueError(f"{variable}: a SQLite database is sqlite:////absolute/path/to/file")
+    return DatabaseAddress("sqlite+pysqlite", None, None, file)
 
 
 # Hosts that are a service of the bundled compose stack: TLS is not needed there (the
@@ -322,8 +352,10 @@ class DatabaseSettings(WorkerPoolSettings, PoolerSettings):
 
         Every server process and command that connects calls this first.
         """
-        self.address()
+        address = self.address()
         self.migration_address()
+        if address.is_sqlite:
+            return  # a file of this user: its permissions are the protection
         password = self.password()
         if self.environment == "development":
             return

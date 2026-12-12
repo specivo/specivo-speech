@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import Connection, or_, select, update
 
+from specivo_speech.store.repos._rows import upsert_insert
 from specivo_speech.store.scope import cross_tenant
 from specivo_speech.store.tables import service_leases
 from specivo_speech.store.types import utc_after, utcnow
@@ -21,15 +21,6 @@ class Lease:
     expires_at: datetime
 
 
-def _insert(conn: Connection) -> Any:
-    """The dialect's INSERT, which has ``on_conflict_do_update`` (PostgreSQL; SQLite 3.24+)."""
-    if conn.dialect.name == "sqlite":
-        from sqlalchemy.dialects.sqlite import insert
-    else:
-        from sqlalchemy.dialects.postgresql import insert
-    return insert
-
-
 @cross_tenant
 def take(conn: Connection, name: str, holder: str, ttl_secs: float) -> bool:
     """Take lease ``name`` for ``ttl_secs`` when it is free, expired or already ``holder``'s
@@ -37,7 +28,7 @@ def take(conn: Connection, name: str, holder: str, ttl_secs: float) -> bool:
     t = service_leases
     values = {"holder": holder, "acquired_at": utcnow(), "expires_at": utc_after(ttl_secs)}
     stmt = (
-        _insert(conn)(t)
+        upsert_insert(conn)(t)
         .values(name=name, **values)
         .on_conflict_do_update(
             index_elements=[t.c.name],

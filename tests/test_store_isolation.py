@@ -59,9 +59,10 @@ from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.store.tables import transcripts as transcripts_table
 from tests import helpers
 from tests.conftest import Tenant
+from tests.databases import ON_SQLITE
 
-# Also run through PgBouncer (make test-pgbouncer).
-pytestmark = pytest.mark.pgbouncer
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 REPOSITORIES: tuple[ModuleType, ...] = (
     claiming,
@@ -188,6 +189,7 @@ def test_update_and_delete_need_the_filter(north: Tenant, south: Tenant) -> None
     _refused(north.context, delete(jobs_table).where(jobs_table.c.tenant_id == south.id), "Delete")
 
 
+@pytest.mark.pg_only  # DELETE .. USING
 def test_update_from_and_delete_using_another_table_need_its_filter(north: Tenant) -> None:
     """The extra FROM tables of UPDATE .. FROM and DELETE .. USING are checked too."""
     joined = (jobs_table.c.tenant_id == north.id, jobs_table.c.input_file_id == files_table.c.id)
@@ -348,6 +350,10 @@ def _job(conn: Connection, tenant: Tenant, input_file_id: uuid.UUID | None = Non
     )
 
 
+# SQLite does not name the foreign key that failed.
+_FOREIGN_KEY = "FOREIGN KEY constraint failed" if ON_SQLITE else "fk_jobs_tenant_id"
+
+
 @pytest.mark.parametrize("column", ["input_file_id", "key_id"])
 def test_a_job_cannot_point_at_another_tenants_row(north: Tenant, south: Tenant, column: str) -> None:
     with begin() as conn:
@@ -356,7 +362,7 @@ def test_a_job_cannot_point_at_another_tenants_row(north: Tenant, south: Tenant,
             if column == "input_file_id"
             else keys.create(conn, south.context, name="k", scopes=["read"])[0].id
         )
-    with guard.unguarded(), pytest.raises(IntegrityError, match="fk_jobs_tenant_id"), begin() as conn:
+    with guard.unguarded(), pytest.raises(IntegrityError, match=_FOREIGN_KEY), begin() as conn:
         conn.execute(
             insert(jobs_table).values(
                 **identity(new_id()), tenant_id=north.id, type="transcription", request={}, **{column: target}

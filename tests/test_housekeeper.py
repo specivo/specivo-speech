@@ -23,8 +23,8 @@ from tests.conftest import TEST_SECRET_KEY, database_env
 from tests.webhook_receiver import Receiver, running_receiver
 from tests.webhooks_kit import local_settings, register
 
-# Also run through PgBouncer (make test-pgbouncer).
-pytestmark = pytest.mark.pgbouncer
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 
 @pytest.fixture

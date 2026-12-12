@@ -28,8 +28,8 @@ from specivo_speech.store.types import utc_after
 from tests import helpers
 from tests.conftest import Tenant
 
-# Also run through PgBouncer (make test-pgbouncer).
-pytestmark = pytest.mark.pgbouncer
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 OTHER_WORKER = uuid.UUID("01900000-0000-7000-8000-000000000002")
 
@@ -449,6 +449,7 @@ class TestFailure:
         assert _get(north, job.id).status == "running"
 
 
+@pytest.mark.pg_only
 @pytest.mark.listen
 class TestWakeUps:
     """NOTIFY per pool when a job becomes claimable; LISTEN wakes a waiting worker."""
@@ -578,8 +579,8 @@ class TestConstraints:
             {"finished_at": datetime.now(UTC)},
             {"priority": 10},
             {"status": "paused"},
-            {"pool": "Media"},
-            {"pool": "media-1"},
+            pytest.param({"pool": "Media"}, marks=pytest.mark.pg_only),  # a regular expression
+            pytest.param({"pool": "media-1"}, marks=pytest.mark.pg_only),
             {"pool": ""},
             {"handbacks": -1},
         ],
@@ -614,6 +615,7 @@ class TestTenants:
 
 
 class TestSweep:
+    @pytest.mark.pg_only  # SKIP LOCKED
     def test_a_job_locked_by_another_transaction_is_skipped(self, north: Tenant, db: Engine) -> None:
         _job(north)
         job = helpers.claim()

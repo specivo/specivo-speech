@@ -16,11 +16,15 @@ from specivo_speech.api import throttle_audit
 from specivo_speech.core import keys as keygen
 from specivo_speech.store import guard, migrate
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import audit
+from specivo_speech.store.repos import audit, clock
 from specivo_speech.store.tables import audit_log, audit_settings
 from tests import v1
 from tests.conftest import Tenant, auth_headers, operator_headers
+from tests.databases import ON_SQLITE
 from tests.webhooks_kit import local_settings, register
+
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
 
 URL = "/v1/admin/audit-log"
 RECEIVER = "http://127.0.0.1:9/hooks"
@@ -82,11 +86,12 @@ def test_the_database_sets_id_time_and_role(db: Engine) -> None:
         audit.record(conn, audit.AuditEntry(audit.Action.SCHEMA_MIGRATED, "cli", details={"to_revision": "x"}))
     [row] = audit_rows()
     with guard.unguarded(), begin() as conn:
-        user = conn.execute(text("SELECT current_user")).scalar_one()
+        user = "local" if ON_SQLITE else conn.execute(text("SELECT current_user")).scalar_one()
         assert row.db_role == user and row.id >= 1
-        assert abs((conn.execute(text("SELECT now()")).scalar_one() - row.at).total_seconds()) < 60
-        with pytest.raises(IntegrityError):
-            conn.execute(insert(audit_log).values(actor_kind="cli", action="Not An Action"))
+        assert abs((clock.now(conn) - row.at).total_seconds()) < 60
+        if not ON_SQLITE:  # the form of an action is a regular expression
+            with pytest.raises(IntegrityError):
+                conn.execute(insert(audit_log).values(actor_kind="cli", action="Not An Action"))
 
 
 # -- the CLI --------------------------------------------------------------------------------------
@@ -160,6 +165,7 @@ def test_the_audit_command_lists_rows_and_sets_the_retention(db: Engine, capsys)
         conn.execute(update(audit_settings).values(retention_days=365))
 
 
+@pytest.mark.pg_only  # revisions before the first SQLite schema
 def test_a_migration_to_the_head_is_audited(store_engines: Engine, monkeypatch, capsys) -> None:
     from specivo_speech.cli.migrate import main
 
@@ -300,12 +306,8 @@ def test_the_throttle_audit_caps_rows_per_address_and_per_minute() -> None:
 
 def _old_row(days: int) -> None:
     with guard.unguarded(), begin() as conn:
-        conn.execute(
-            text(
-                "INSERT INTO audit_log (at, actor_kind, action) VALUES (now() - make_interval(days => :d), 'cli', :a)"
-            ),
-            {"d": days, "a": "schema.migrated"},
-        )
+        at = clock.now(conn) - timedelta(days=days)
+        conn.execute(insert(audit_log).values(at=at, actor_kind="cli", action="schema.migrated"))
 
 
 def test_expiry_keeps_the_retention_never_less_than_30_days_and_audits_itself(db: Engine) -> None:
@@ -361,6 +363,7 @@ def test_a_purge_is_audited_without_the_tenant_name(db: Engine, tmp_path) -> Non
 # -- the migration --------------------------------------------------------------------------------
 
 
+@pytest.mark.pg_only
 def test_the_audit_revision_upgrades_and_downgrades(store_engines: Engine) -> None:
     try:
         migrate.downgrade(store_engines, "0006_job_trace")

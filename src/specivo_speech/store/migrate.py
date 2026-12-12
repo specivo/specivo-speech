@@ -17,6 +17,9 @@ revision (migration is then a release step). That check only reads ``alembic_ver
 so processes that do not migrate need no DDL rights: a multi-tenant deployment runs
 ``specivo-speech migrate`` with an owner role and the services with
 ``MIGRATE_ON_START=false`` and a role that has only data rights.
+
+A SQLite database (the single-user local profile) starts at ``store.sqlite.FIRST_REVISION``
+from a frozen schema, then takes every later revision like PostgreSQL does.
 """
 
 from __future__ import annotations
@@ -33,6 +36,8 @@ from alembic.script import ScriptDirectory
 from alembic.util.exc import CommandError
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.pool import NullPool
+
+from specivo_speech.store import sqlite
 
 log = logging.getLogger("migrate")
 
@@ -71,11 +76,35 @@ def _run(engine: Engine | None, fn, *args: str) -> None:
         with eng.connect() as conn:
             cfg = alembic_config()
             cfg.attributes["connection"] = conn
-            fn(cfg, *args)
-            conn.commit()
+            if conn.dialect.name == sqlite.DIALECT:
+                _run_on_sqlite(conn, cfg, fn, *args)
+            else:
+                fn(cfg, *args)
+                conn.commit()
     finally:
         if own:
             eng.dispose()
+
+
+def _run_on_sqlite(conn: Connection, cfg: Config, fn, revision: str) -> None:
+    """The same in one transaction that checks the references; an empty database first gets
+    the frozen schema. Refuses a target below it."""
+    script = ScriptDirectory.from_config(cfg)
+    if revision == "base" or _is_before(script, revision, sqlite.FIRST_REVISION):
+        raise MigrationError(
+            f"a SQLite database starts at {sqlite.FIRST_REVISION}: it cannot be at an earlier revision"
+        )
+    with sqlite.migration(conn):
+        context = MigrationContext.configure(conn)
+        if context.get_current_revision() is None:
+            sqlite.create_first_schema(conn)
+            context.stamp(script, sqlite.FIRST_REVISION)
+        fn(cfg, revision)
+
+
+def _is_before(script: ScriptDirectory, revision: str, other: str) -> bool:
+    """Whether ``revision`` is an ancestor of ``other``."""
+    return revision != other and revision in {r.revision for r in script.iterate_revisions(other, "base")}
 
 
 def run_migrations(engine: Engine | None = None, revision: str = "head") -> None:
@@ -187,8 +216,7 @@ def move_to(revision: str, engine: Engine | None = None) -> None:
         except CommandError as exc:
             raise MigrationError(f"unknown revision {revision!r}") from exc
     # Downgrade when the target is the current revision or one of its ancestors.
-    ancestors = {r.revision for r in script.iterate_revisions(current, "base")} if current else set()
-    if revision == "base" or revision in ancestors:
+    if revision == "base" or (current and (revision == current or _is_before(script, revision, current))):
         downgrade(engine, revision)
     else:
         run_migrations(engine, revision)

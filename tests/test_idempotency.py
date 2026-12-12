@@ -18,8 +18,8 @@ from specivo_speech.store.types import utc_after
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.v1 import CONTENT, error, upload
 
-# Also run through PgBouncer (make test-pgbouncer).
-pytestmark = pytest.mark.pgbouncer
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 
 def _h(key: str, headers: dict[str, str] | None = None) -> dict[str, str]:
@@ -119,6 +119,7 @@ class TestFiles:
         monkeypatch.setattr(test_settings, "max_upload_bytes", 1024)
         assert (await _upload(client, "retry-me", b"too long")).status_code == 201
 
+    @pytest.mark.pg_only  # a second transaction inside the first
     async def test_a_key_taken_over_while_the_request_ran_answers_as_a_second_request(
         self, client: AsyncClient, north: Tenant, monkeypatch
     ) -> None:

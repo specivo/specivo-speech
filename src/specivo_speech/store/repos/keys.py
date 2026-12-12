@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from specivo_speech.core import keys as keygen
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.errors import unique_violation
 from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none
 from specivo_speech.store.rows import KeyAuth, KeyListing, KeyRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
@@ -83,7 +84,7 @@ def create(
             with conn.begin_nested():
                 row = one(conn, stmt, KeyRow)
         except IntegrityError as exc:
-            if "uq_api_keys_prefix" not in str(exc.orig):
+            if not unique_violation(exc, "uq_api_keys_prefix", "api_keys.prefix"):
                 raise
             continue
         return row, key

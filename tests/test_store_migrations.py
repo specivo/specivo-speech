@@ -103,6 +103,7 @@ def test_create_all_and_the_migrations_build_the_same_catalog(two_schemas: tuple
     assert ("jobs", storage) in actual["storage"]
 
 
+@pytest.mark.both_dialects
 def test_alembic_finds_no_difference(store_engines: Engine) -> None:
     with guard.unguarded(), store_engines.connect() as conn:
         diff = compare_metadata(MigrationContext.configure(conn, opts={"compare_type": True}), metadata)
@@ -210,6 +211,7 @@ def test_a_role_without_ddl_rights_starts_when_migrations_are_off(store_engines:
             conn.execute(text(f"DROP ROLE {role}"))
 
 
+@pytest.mark.both_dialects
 def test_the_migration_command(store_engines: Engine, capsys, monkeypatch) -> None:
     from specivo_speech.cli.migrate import main
     from specivo_speech.store import engine as store_engine

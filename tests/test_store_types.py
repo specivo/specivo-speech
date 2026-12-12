@@ -13,6 +13,9 @@ from specivo_speech.store import guard
 from specivo_speech.store.rows import JobRow, from_row
 from specivo_speech.store.types import JSONType, UTCDateTime, utc_after, utcnow
 
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
+
 BANGKOK = timezone(timedelta(hours=7))
 
 
@@ -26,7 +29,7 @@ def _table() -> Table:
     )
 
 
-@pytest.fixture(params=["sqlite", "postgresql"])
+@pytest.fixture(params=["sqlite", "store"])
 def engine(request, store_engines: Engine) -> Engine:
     return create_engine("sqlite://") if request.param == "sqlite" else store_engines
 

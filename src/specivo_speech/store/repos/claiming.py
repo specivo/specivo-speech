@@ -52,7 +52,7 @@ from specivo_speech.store.repos.jobs import COLUMNS
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.scope import cross_tenant
 from specivo_speech.store.tables import jobs, tenants
-from specivo_speech.store.types import utc_after, utcnow
+from specivo_speech.store.types import json_is_number, utc_after, utcnow
 
 _QUEUED = literal_column("'queued'")
 _RUNNING = literal_column("'running'")
@@ -85,7 +85,7 @@ def _at_limit(conn: Connection, pool: str, policy: ClaimPolicy) -> tuple[uuid.UU
     """The tenants running at least their limit of jobs in ``pool`` (through
     ``ix_jobs_running``: only running jobs are read, never the queue)."""
     own = tenants.c.quotas[MAX_RUNNING_JOBS]
-    limit = func.coalesce(case((func.jsonb_typeof(own) == "number", own.as_float()), else_=None), policy.max_running)
+    limit = func.coalesce(case((json_is_number(own), own.as_float()), else_=None), policy.max_running)
     stmt = (
         select(jobs.c.tenant_id)
         .join(tenants, tenants.c.id == jobs.c.tenant_id)

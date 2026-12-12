@@ -62,6 +62,7 @@ from sqlalchemy.sql.elements import (
 from sqlalchemy.sql.selectable import Alias, Join
 
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store import sqlite
 from specivo_speech.store.scope import CROSS_TENANT, current_scope
 
 
@@ -99,6 +100,8 @@ def uninstall(engine: Engine) -> None:
 
 
 def _before_cursor_execute(conn: Any, cursor: Any, statement: Any, *rest: Any) -> None:
+    if statement == sqlite.BEGIN:
+        return  # ``store.sqlite`` begins every transaction, a repository's first statement too
     # ``exec_driver_sql`` skips ``before_execute``: catch it here (no compiled statement).
     context = rest[1] if len(rest) > 1 else None  # (parameters, context, executemany)
     if current_scope() is not None and getattr(context, "compiled", None) is None:
