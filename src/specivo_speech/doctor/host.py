@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import stat
 import sys
@@ -66,27 +67,79 @@ def read_only_root(root: str = "/") -> Result:
     return warned("read_only_root", "the root file system is writable (read_only: true)")
 
 
+# Mounts of the container runtime itself: nothing of the host's is in them.
+_RUNTIME_MOUNTS = ("/proc", "/sys", "/dev")
+# How far into a mounted directory to look, and at how many entries of one at most.
+_SOCKET_DEPTH = 3
+_SOCKET_ENTRIES = 20_000
+
+
 def mounted_sockets(proc: Path = PROC) -> Result:
-    """A Unix socket bind-mounted into the container (a Docker socket, a database's) gives
-    whoever takes the process over what that socket offers."""
+    """A Unix socket mounted into the container (a Docker socket, a database's) gives whoever
+    takes the process over what that socket offers: the socket itself as a mount, or one inside
+    a mounted directory (``/var/run``, the host's root), up to ``_SOCKET_DEPTH`` levels down. In
+    a directory, sockets of the process's own user are its own."""
     try:
         lines = (proc / "self" / "mountinfo").read_text().splitlines()
     except OSError:
         return skipped("mounted_sockets", "no mountinfo")
-    found = []
-    for line in lines:
-        parts = line.split()
-        if len(parts) < 5:
-            continue
-        point = parts[4].replace("\\040", " ")
-        try:
-            if stat.S_ISSOCK(os.stat(point).st_mode):
-                found.append(point)
-        except OSError:
-            continue
-    if found:
-        return failed("mounted_sockets", f"{len(found)} Unix sockets are mounted in (e.g. a Docker socket)")
+    points = [parts[4].replace("\\040", " ") for parts in (line.split() for line in lines) if len(parts) > 4]
+    direct = [point for point in points if _is_socket(point)]
+    if direct:
+        return failed("mounted_sockets", f"{len(direct)} Unix sockets are mounted in (e.g. a Docker socket)")
+    inside = [point for point in points if _is_outside_directory(point) and _holds_socket(point)]
+    if inside:
+        return failed(
+            "mounted_sockets",
+            f"{len(inside)} mounted directories hold a Unix socket (e.g. /var/run with the Docker socket)",
+        )
     return passed("mounted_sockets", "no Unix socket is mounted in")
+
+
+def _is_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _is_outside_directory(point: str) -> bool:
+    runtime = any(point == mount or point.startswith(f"{mount}/") for mount in _RUNTIME_MOUNTS)
+    return point != "/" and not runtime and os.path.isdir(point)
+
+
+def _holds_socket(directory: str) -> bool:
+    """Whether a socket of another user is in ``directory``, looked at breadth first (links are
+    not followed, what cannot be read is passed over)."""
+    level, left = [directory], _SOCKET_ENTRIES
+    for _ in range(_SOCKET_DEPTH):
+        below: list[str] = []
+        for entry in itertools.chain.from_iterable(map(_entries, level)):
+            left -= 1
+            if left < 0:
+                return False
+            if _is_foreign_socket(entry):
+                return True
+            if entry.is_dir(follow_symlinks=False):
+                below.append(entry.path)
+        level = below
+    return False
+
+
+def _entries(directory: str) -> list[os.DirEntry[str]]:
+    try:
+        with os.scandir(directory) as found:
+            return list(found)
+    except OSError:
+        return []
+
+
+def _is_foreign_socket(entry: os.DirEntry[str]) -> bool:
+    try:
+        info = entry.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(info.st_mode) and info.st_uid != os.geteuid()
 
 
 def _default_routes(proc: Path) -> list[str] | None:

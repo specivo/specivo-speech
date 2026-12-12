@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import ipaddress
 import stat
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,14 +16,21 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import Connection, Engine, text
 
 from specivo_speech.core.error_text import safe_error
+from specivo_speech.core.pools import MEDIA
 from specivo_speech.doctor import Result, failed, passed, warned
 
 if TYPE_CHECKING:
     from specivo_speech.core.settings_database import DatabaseAddress
     from specivo_speech.store.roles import Drift
 
-# The database role each process should connect as (``store.roles``).
-ROLE_OF = {"api": "api", "daemon": "worker", "media": "media", "realtime": "realtime", "housekeeper": "housekeeper"}
+
+def role_of(process: str, pools: Sequence[str] = ()) -> str:
+    """The database role ``process`` should connect as (``store.roles``): its own name, and for
+    a daemon (``daemon``, ``media``) what its ``WORKER_POOLS`` need: ``media`` for the media
+    pool alone, else ``worker``."""
+    if process not in ("daemon", "media"):
+        return process
+    return "media" if tuple(pools) == (MEDIA,) else "worker"
 
 
 @dataclass(frozen=True)
@@ -58,18 +65,19 @@ def schema(current: str | None, head: str | None) -> Result:
     return passed("schema", f"the schema is at {head}")
 
 
-def role(conn: Connection, process: str, me: Connected, prefix: str) -> Result:
+def role(conn: Connection, wanted: str, me: Connected, prefix: str) -> Result:
+    """Whether the process connects as the role ``wanted`` (``role_of``) with exactly its rights."""
     from specivo_speech.store import roles
 
     name = "db_role"
+    expected = roles.role_name(prefix, wanted)
     if me.superuser:
-        return failed(name, f"connects as a superuser ({me.user}): use {roles.role_name(prefix, ROLE_OF[process])}")
-    expected = roles.role_name(prefix, ROLE_OF[process])
+        return failed(name, f"connects as a superuser ({me.user}): use {expected}")
     if me.owns_schema:
         return warned(name, f"connects as the schema owner ({me.user}): use {expected} (`specivo-speech roles`)")
     if me.user != expected:
         return warned(name, f"connects as {me.user}, not {expected}: the rights were not checked")
-    return _judge_drift(name, me.user, roles.drift(conn, ROLE_OF[process], me.user))
+    return _judge_drift(name, me.user, roles.drift(conn, wanted, me.user))
 
 
 def _judge_drift(name: str, user: str, drift: Drift) -> Result:

@@ -88,12 +88,14 @@ def test_network_reach(tmp_path: Path) -> None:
     assert host.network_reach("media", tmp_path / "none").status is SKIP
 
 
-def test_mounted_sockets(tmp_path: Path) -> None:
+def test_mounted_sockets(tmp_path: Path, monkeypatch) -> None:
+    import os
     import shutil
     import socket
     import tempfile
 
-    short = Path(tempfile.mkdtemp(prefix="sp", dir="/tmp"))  # AF_UNIX paths are short
+    short = Path(tempfile.mkdtemp(prefix="sp", dir="/tmp")) / "run"  # AF_UNIX paths are short
+    short.mkdir()
     sock_path = short / "s.sock"
     server = socket.socket(socket.AF_UNIX)
     try:
@@ -104,9 +106,19 @@ def test_mounted_sockets(tmp_path: Path) -> None:
         assert host.mounted_sockets(tmp_path).status is FAIL
         (tmp_path / "self" / "mountinfo").write_text(line.format("/"))
         assert host.mounted_sockets(tmp_path).status is PASS
+        # Inside a mounted directory (/var/run, the host's root), not itself a mount.
+        (tmp_path / "self" / "mountinfo").write_text(line.format("/") + line.format(short.parent))
+        (short.parent / "link").symlink_to(short)
+        assert host.mounted_sockets(tmp_path).status is PASS  # the process's own socket
+        uid = os.geteuid()
+        monkeypatch.setattr(host.os, "geteuid", lambda: uid + 1)
+        result = host.mounted_sockets(tmp_path)
+        assert result.status is FAIL and "1 mounted directories" in result.detail
+        monkeypatch.setattr(host, "_RUNTIME_MOUNTS", (str(short.parent),))
+        assert host.mounted_sockets(tmp_path).status is PASS
     finally:
         server.close()
-        shutil.rmtree(short)
+        shutil.rmtree(short.parent)
     assert host.mounted_sockets(tmp_path / "none").status is SKIP
 
 
@@ -190,6 +202,21 @@ def test_the_database_role_checks(db, store_engines) -> None:
         assert database.role(conn, "api", owner, "speech_").status is WARN
         other = database.Connected("someone", False, False, False)
         assert database.role(conn, "api", other, "speech_").status is WARN
+
+
+@pytest.mark.parametrize(
+    ("process", "pools", "role"),
+    [
+        ("api", (), "api"),
+        ("daemon", ("inference",), "worker"),
+        ("daemon", ("inference", "media"), "worker"),
+        ("daemon", ("media",), "media"),
+        ("media", ("media",), "media"),
+        ("media", ("inference", "media"), "worker"),
+    ],
+)
+def test_a_daemons_role_follows_its_pools(process: str, pools: tuple[str, ...], role: str) -> None:
+    assert database.role_of(process, pools) == role
 
 
 def test_the_exit_codes() -> None:
