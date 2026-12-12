@@ -101,11 +101,13 @@ How a job gets its pool:
 
 - One worker runs every stage of a job, so each pool is judged on its own: the models that every
   live worker **of that pool** has. The two sides may have different models installed.
-- Among the pools that can run the request a pinned model or a
-  [routing rule](models.md#choosing-models-routing-rules) decides first, then the nearest tier,
-  then the order in `INFERENCE_POOLS`. With large models on the GPU and small ones on the CPU,
+- Among the pools that can run the request these decide, in this order: a pinned model or a
+  [routing rule](models.md#choosing-models-routing-rules), the nearest tier, a local recogniser before
+  a remote one, the pool where fewer `preferred` stages (word timings, diarization) are missing, and
+  the order in `INFERENCE_POOLS`. With large models on the GPU and small ones on the CPU,
   `tier: accurate` goes to the GPU and `tier: fast` to the CPU; what both could run equally well
-  goes to the first pool.
+  goes to the first pool. A CPU pool without a diarizer still takes `tier: fast` jobs that only
+  prefer speakers: install the aligners and the diarizer in both pools, or let clients require them.
 - The job keeps its pool (`plan.pool` in `GET /v1/jobs/{id}`). It is not moved when the other pool
   is idle, and a retry runs in the same pool.
 
@@ -113,8 +115,15 @@ How a job gets its pool:
 alive, the API plans with the models its last worker had; the job is accepted and waits in the
 queue. Start the machine once after you set this up, and again after you change its models, so that
 the API knows them. The record of each pool's last worker is kept however long the machine stays
-off (`WORKER_ROWS_KEEP_DAYS` does not delete it). A pool without the flag is passed over while it
-has no live worker: no new job is planned for it.
+off (`WORKER_ROWS_KEEP_DAYS` does not delete it).
+
+A pool without the flag is never chosen while it has no live worker, for example while the CPU daemon
+restarts. What the other pool can run goes there meanwhile, so a `tier: fast` job may be planned for
+the GPU and wait for it (pin a model or add a routing rule where that must not happen; a pinned
+model that only the CPU pool has is never sent to the GPU). What only the missing pool could run is
+answered `503 not_ready`, and the client retries. Remove a pool that is gone for good from
+`INFERENCE_POOLS`: as long as it is named, requests for its models get that 503 for ever, not a 422
+that says they cannot run.
 
 `GET /v1/capabilities` shows such a pool as `available: on_demand` with `workers: 0`, and
 `specivo-speech doctor` in the API's container checks the two sides against each other
@@ -124,7 +133,10 @@ has no live worker: no new job is planned for it.
 When the GPU machine is gone for good, let another worker serve its pool too, for example
 `DAEMON_WORKER_POOLS=cpu,gpu` on the CPU server (that worker needs the models those jobs were
 planned with; a job whose model is missing fails), and take `gpu` out of `INFERENCE_POOLS` so that no
-new job is planned for it. The same holds for jobs still queued in `inference` when you rename the
+new job is planned for it. While that worker serves both pools, a `gpu` job is planned on the models
+every live worker of `gpu` has, its own too. Helping out does not change what the API knows of a GPU
+machine that is off: the last worker that served `gpu` alone counts before one that served it next
+to another pool. The same holds for jobs still queued in `inference` when you rename the
 pools: keep `inference` among the pools of one daemon (`DAEMON_WORKER_POOLS=cpu,inference`) until
 they are done.
 

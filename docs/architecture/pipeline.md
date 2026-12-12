@@ -186,8 +186,8 @@ The inference worker reads the prepared FLAC with soundfile after checking its h
 ## What is not built yet
 
 Not part of the current release: a language identification model of its own (kind
-`language_id`; Whisper's language head serves today), a separate punctuation model, partial transcripts of a
-running job, and remote engines.
+`language_id`; Whisper's language head serves today), a separate punctuation model, and partial
+transcripts of a running job.
 
 ## What's next
 

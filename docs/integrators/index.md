@@ -80,7 +80,10 @@ main options:
 
 Everything that cannot run on this deployment is refused here with `422` (for example
 `unsupported_language`, `language_detection_unavailable`, `model_unavailable`), so a queued job never fails later for a reason
-known now. Unknown fields are refused too. Since 0.3.0 a submit can also be refused for the
+known now. A stage that is `preferred` is done when the worker pool that runs the job has a model for
+it; on a deployment with several pools that depends on the pool the job is planned for (`plan.pool`,
+added in 0.4.0), and the tier counts more than a preferred stage. Ask for `required` when you need
+it. Unknown fields are refused too. Since 0.3.0 a submit can also be refused for the
 tenant's limits: `429 queue_full`, `429 quota_exceeded` or `413 too_large` (see
 [Rate limits and quotas](limits.md)).
 

@@ -127,22 +127,32 @@ on that pool's models alone. Among the pools that can run it, the best match win
 
 1. a pinned recogniser, or the first deployment rule that applies (a lower rule number wins);
 2. the nearest tier of the recogniser (the more accurate one on a tie);
-3. the order of `INFERENCE_POOLS`.
+3. a local recogniser before a remote one;
+4. the pool where fewer `preferred` stages (word timings, diarization) are unavailable;
+5. the order of `INFERENCE_POOLS`.
 
-The recogniser decides, and what the request **requires**: a pool without the aligner for
-`word_timings=required`, or without a diarizer for `diarization=required`, cannot run it. A stage
-that is only `preferred` does not change the pool; where it is missing the stage is `unavailable`,
+A pool without what the request **requires** (the aligner for `word_timings=required`, a diarizer
+for `diarization=required`) cannot run it. A stage that is only `preferred` decides between pools
+that are equal up to there, never against the tier; where it is missing the stage is `unavailable`,
 as in one pool. With detection, the recogniser that detects the language counts, not those
 of the single languages. A pool that has one language and no detector takes a plain `auto` only when
-no other pool has another language.
+no other pool, running or away, has another language.
 
 The models of a pool:
 
 | Live workers | Pool | Models |
 |---|---|---|
 | At least one | any | Those every live worker of the pool has |
-| None | `name` | None: the pool is passed over |
+| None | `name` | None: the pool is away. It is never chosen, and `GET /v1/capabilities` does not show it |
 | None | `name:on_demand` | Those its last worker registered, however long ago; the job waits for the machine. A pool that never had a worker is passed over |
+
+The last worker of a pool is the newest one that served this inference pool alone; only when there is
+none, the newest that served it among others. So a worker that helps out with another pool's jobs does
+not stand for that pool.
+
+A pool that is away is expected back. A request that another pool can run goes there. One that no
+running pool can run, but the away pool could with the models of its last worker, gets 503
+`not_ready` (retry later), not a 422. Remove a pool that is gone for good from `INFERENCE_POOLS`.
 
 The chosen pool is stored as the plan's `pool` (`plan.pool` of `GET /v1/jobs/{id}`). The media worker
 hands the job over to it, admission counts the job's audio against its ceiling, and retries stay in
@@ -152,7 +162,8 @@ pool whose workers do not come back waits until another worker claims from that 
 
 When no pool can run a request, the refusal is the one that the models of all pools together would give.
 If together they would do (the recogniser is in one pool, the required aligner in another), it is
-the first pool's, with `details.reason: no_single_pool`.
+that of the pool that lacks the least (an aligner or a diarizer rather than the recogniser or the
+language), with `details.reason: no_single_pool`.
 
 ### Refusals at submit
 
@@ -160,10 +171,10 @@ the first pool's, with `details.reason: no_single_pool`.
 |---|---|---|
 | 422 | `unsupported_language` | No available recogniser covers the language or a candidate, or a pinned one does not |
 | 422 | `language_detection_unavailable` | `language_candidates` or `code_switching: segments` and no available recogniser detects the language (among the candidates). Added in 0.2.0 |
-| 422 | `model_unavailable` | A pinned model is unknown or not available in any pool, or pinned models share no pool (`details.reason: no_single_pool`) |
+| 422 | `model_unavailable` | A pinned model is unknown or not available in any pool, or the models are in different pools (`details.reason: no_single_pool`, also with the other codes) |
 | 422 | `alignment_unavailable` | `word_timings=required` and no aligner covers the language |
 | 422 | `diarization_unavailable` | `diarization=required` and no diarizer is available |
-| 503 | `not_ready` | No inference worker is live, and no pool on demand had one |
+| 503 | `not_ready` | No inference worker is live, and no pool on demand had one; or only a pool that is away could run the request |
 
 ## Capabilities
 
@@ -178,9 +189,8 @@ available models with their full entries, licences included, and the `pools` tha
 
 ## What is not built yet
 
-Not part of the current release: remote engines and the processing policy that would allow
-them, fallbacks to another model after a stage fails, and per-language pins
-(`models.recognition` as a map).
+Not part of the current release: fallbacks to another model after a stage fails, and per-language
+pins (`models.recognition` as a map).
 
 ## What's next
 

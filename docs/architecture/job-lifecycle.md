@@ -65,7 +65,7 @@ tenant's default language is filled in, and the planner picks the model of every
 the models that every live worker of an inference pool has installed, and with several pools
 (`INFERENCE_POOLS`, added in 0.4.0) the pool that fits best. Whatever cannot run is refused here
 with 422 (`unsupported_language`, `model_unavailable`, `alignment_unavailable`,
-`diarization_unavailable`), or 503 `not_ready` when no inference worker is running. A job is
+`diarization_unavailable`), or 503 `not_ready` when no inference worker that could run it is running. A job is
 never queued only to fail later for a reason known at submit. The plan is stored on the job and
 the worker runs it as it is. See [Model routing](model-routing.md).
 
@@ -109,10 +109,10 @@ flowchart TD
   every tenant's queued audio, refuses only a tenant that has its
   [fair share](../operators/quotas.md#the-pool-ceiling-and-fair-shares) queued already, and is
   soft across tenants. A tenant found suspended under the lock gets `401`.
-- The ceiling of an inference pool is checked for the pool the job is planned for, so the plan is made
-  then, and only then: a request that the tenant's own queue limits refuse is never planned. A
-  request that cannot run is still told so last. With several pools it has no pool whose ceiling
-  could be checked, so it gets its 422 where a single full pool would answer 429. An upload that
+- A request that a queue limit refuses is never planned, and one that cannot run is told so last. With
+  several inference pools the ceiling (`POOL_MAX_QUEUED_HOURS`) is checked for the pool the job is
+  planned for, so the plan is made then. A request that cannot run has no such pool: it gets its 422
+  where a single full pool would answer 429. An upload that
   submits in one call is checked against the limits before its body is read; with several pools the
   inference pool's ceiling only after it.
 - A job's audio is its input's probed duration. An input not yet probed counts as its size at
