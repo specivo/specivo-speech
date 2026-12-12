@@ -21,10 +21,11 @@ router = APIRouter(prefix="/files", tags=["files"])
 UPLOAD_BODY = {
     "required": True,
     "content": {
+        "application/json": {"schema": {"$ref": "#/components/schemas/FileFetchRequest"}},
         "multipart/form-data": {
             "schema": {"$ref": "#/components/schemas/FileUploadForm"},
             "encoding": {"metadata": {"contentType": "application/json"}},
-        }
+        },
     },
 }
 
@@ -44,10 +45,16 @@ LOCATION = {"Location": {"description": "The file: `/v1/files/{id}`.", "schema":
             409: ("idempotency_key_reused", "idempotency_key_in_progress"),
             413: ("too_large",),
             415: (),
-            422: (),
+            422: ("invalid_params", "url_not_allowed"),
+            503: ("url_fetch_unavailable",),
         },
         create_body=UPLOAD_BODY,
-        extra_responses={201: {"description": "The file, `status: ready`.", "headers": LOCATION}},
+        extra_responses={
+            201: {
+                "description": "The file: `status: ready` after an upload, `status: pending` with `fetch` for a URL.",
+                "headers": LOCATION,
+            }
+        },
     ),
 )
 async def create_file(
@@ -55,7 +62,14 @@ async def create_file(
 ) -> JSONResponse:
     """Store media for later jobs. `multipart/form-data` with a `file` part; the size limit applies
     while the body arrives (413 `too_large`). Answers 201 with the file, `status: ready`, and its
-    `Location`. An idempotent replay compares the fields and the content's size and SHA-256."""
+    `Location`. An idempotent replay compares the fields and the content's size and SHA-256.
+
+    Or JSON with a `url` (added in 0.4.0, off unless the deployment turns it on): the URL must be
+    `https` and on the allow-list of the deployment and of the tenant (422 `url_not_allowed` with
+    `details.reason`: `disabled`, `invalid_url`, `scheme_not_allowed`, `not_on_allow_list`). Answers
+    201 with the file `status: pending`; the service fetches it (redirects only within the
+    allow-list, private and loopback addresses refused) and the file turns `ready` or `failed`, with
+    the reason in `fetch.error`. Poll `GET /v1/files/{id}`."""
     answer = await files.create(request, principal.tenant, settings, store, idempotency_key)
     return answer.response()
 

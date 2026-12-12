@@ -1,4 +1,4 @@
-"""Files: media the service holds (uploads and job outputs; later also fetched URLs)."""
+"""Files: media the service holds (uploads, fetched URLs and job outputs)."""
 
 from __future__ import annotations
 
@@ -71,6 +71,71 @@ class FileUploadForm(RequestModel):
     )
 
 
+class FileFetchRequest(RequestModel):
+    """The JSON body of `POST /v1/files`: a file fetched from a URL (added in 0.4.0)."""
+
+    url: str = Field(
+        min_length=1,
+        max_length=2048,
+        description="An `https` URL that answers a plain `GET` with the media bytes (a presigned object-storage "
+        "URL, for example). It must start with one of the deployment's prefixes (`URL_FETCH_PREFIXES`) and one "
+        "of the tenant's; off unless the deployment sets `URL_FETCH_ENABLED` (422 `url_not_allowed`). Never "
+        "returned, logged or kept after the fetch: it is stored encrypted until then.",
+    )
+    filename: FileName | None = None
+    client_ref: ClientRef | None = None
+    metadata: Metadata | None = None
+    ttl_seconds: int | None = Field(
+        default=None, ge=60, description="As for an upload: counted from the create, not from the fetch."
+    )
+
+
+class FetchStatus(StrEnum):
+    PENDING = "pending"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+class FetchErrorCode(StrEnum):
+    URL_NOT_ALLOWED = "url_not_allowed"
+    ADDRESS_NOT_ALLOWED = "address_not_allowed"
+    UNRESOLVABLE = "unresolvable"
+    TOO_MANY_REDIRECTS = "too_many_redirects"
+    HTTP_STATUS = "http_status"
+    BAD_RESPONSE = "bad_response"
+    TOO_LARGE = "too_large"
+    QUOTA_EXCEEDED = "quota_exceeded"
+    TIMEOUT = "timeout"
+    CONNECTION_FAILED = "connection_failed"
+    TLS_FAILED = "tls_failed"
+    INVALID_URL = "invalid_url"
+    SCHEME_NOT_ALLOWED = "scheme_not_allowed"
+    SECRET_UNAVAILABLE = "secret_unavailable"
+    FILE_GONE = "file_gone"
+    EXPIRED = "expired"
+    INTERNAL_ERROR = "internal_error"
+
+
+class FetchError(ResponseModel):
+    code: str = open_string(FetchErrorCode, "Why the last attempt failed.")
+    message: str = Field(description="For people; may change. Never contains the URL.")
+    http_status: int | None = Field(default=None, description="The server's status, for `http_status`.")
+
+
+class FileFetch(ResponseModel):
+    """How the content of a file created from a URL is being fetched (added in 0.4.0)."""
+
+    status: FetchStatus = Field(
+        description="`pending` while the housekeeper fetches it (also between attempts); `succeeded`: the file is "
+        "`ready`; `failed`: the file is `failed`."
+    )
+    host: str = Field(description="The URL's host (the rest of the URL is never shown).")
+    attempts: int = Field(description="Attempts made so far.")
+    error: FetchError | None = Field(
+        default=None, description="The last attempt's failure; while `pending` it is being tried again."
+    )
+
+
 class AudioStreamInfo(ResponseModel):
     index: int = Field(description="Position among the file's audio streams, from 0.")
     codec: str | None
@@ -92,7 +157,8 @@ class MediaInfo(ResponseModel):
 class FileResource(ResponseModel):
     id: uuid.UUID
     status: FileStatus = Field(
-        description="`ready` after an upload. `deleted`: the content is gone (deleted by the client, with a "
+        description="`ready` after an upload. `pending` while a file created from a URL is fetched, then `ready` "
+        "or `failed` (see `fetch`). `deleted`: the content is gone (deleted by the client, with a "
         "file it was made from, by `retention.source = delete_on_success` of a job, by an edit's `delete_source`, "
         "or by expiry); the row stays while jobs refer to it, without `filename`, `client_ref`, `metadata` and "
         "`sha256` (cleared in 0.2.0)."
@@ -125,6 +191,9 @@ class FileResource(ResponseModel):
         "none: it goes with the file it was made from. Null: kept until deleted. Set since 0.2.0."
     )
     deleted_at: datetime | None
+    fetch: FileFetch | None = Field(
+        default=None, description="Set for a file created from a URL (added in 0.4.0); null for uploads and outputs."
+    )
 
 
 class FileList(Page[FileResource]):

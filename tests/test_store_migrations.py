@@ -22,7 +22,7 @@ from specivo_speech.store.tables import metadata
 from tests.conftest import database_settings, reset_schema
 
 # The newest revision.
-HEAD = "0009_worker_encoders"
+HEAD = "0010_url_fetches"
 
 CATALOG = {
     "constraints": """

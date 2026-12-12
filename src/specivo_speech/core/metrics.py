@@ -259,6 +259,12 @@ WEBHOOK_DELIVERIES = Counter(
     ("result",),
     registry=REGISTRY,
 )
+URL_FETCHES = Counter(
+    "speech_url_fetches_total",
+    "Fetch-by-URL attempts; result: fetched, retry (failed, tried again later), failed (for good).",
+    ("result",),
+    registry=REGISTRY,
+)
 RETENTION_DELETED = Counter(
     "speech_retention_deleted_total", "Rows the retention sweep deleted, by kind.", ("kind",), registry=REGISTRY
 )

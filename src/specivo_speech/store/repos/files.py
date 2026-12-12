@@ -137,6 +137,70 @@ def create(conn: Connection, tenant: TenantContext, new: NewFile) -> FileRow:
     return one(conn, stmt, FileRow)
 
 
+@dataclass(frozen=True)
+class NewPendingFile:
+    """A file whose content comes later (fetch by URL, added in 0.4.0): no blob yet."""
+
+    id: uuid.UUID
+    filename: str | None = None
+    client_ref: str | None = None
+    metadata: dict[str, Any] | None = None
+    keep_secs: int | None = None
+    after_use: bool = False
+
+
+@tenant_scoped
+def create_pending(conn: Connection, tenant: TenantContext, new: NewPendingFile) -> FileRow:
+    """Record a ``pending`` source whose content is fetched later (``mark_fetched``)."""
+    stmt = (
+        insert(files)
+        .values(
+            **identity(new.id),
+            tenant_id=tenant.tenant_id,
+            status="pending",
+            role="source",
+            filename=new.filename,
+            client_ref=new.client_ref,
+            metadata=new.metadata,
+            expires_at=_expiry(new.keep_secs),
+            keep_after_use_secs=_after_use(new.keep_secs, new.after_use),
+        )
+        .returning(*_COLUMNS)
+    )
+    return one(conn, stmt, FileRow)
+
+
+@dataclass(frozen=True)
+class StoredContent:
+    blob_key: str
+    size: int
+    sha256: str
+
+
+@tenant_scoped
+def mark_fetched(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, content: StoredContent) -> bool:
+    """A ``pending`` file's content is stored: ``ready``. False when it is no longer pending."""
+    stmt = (
+        update(files)
+        .where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id, files.c.status == "pending")
+        .values(
+            status="ready", blob_key=content.blob_key, bytes=content.size, sha256=content.sha256, updated_at=utcnow()
+        )
+    )
+    return changed(conn.execute(stmt))
+
+
+@tenant_scoped
+def mark_failed(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> bool:
+    """A ``pending`` file's content could not be had: ``failed``. False when it is no longer pending."""
+    stmt = (
+        update(files)
+        .where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id, files.c.status == "pending")
+        .values(status="failed", updated_at=utcnow())
+    )
+    return changed(conn.execute(stmt))
+
+
 @tenant_scoped
 def create_derived(conn: Connection, tenant: TenantContext, new: NewDerivedFile) -> FileRow:
     """Record a stored derived file (``ready``): call after its content is written."""

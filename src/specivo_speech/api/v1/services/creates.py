@@ -26,7 +26,7 @@ from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin, commit_outcome_unknown
-from specivo_speech.store.repos import files, jobs, transcripts
+from specivo_speech.store.repos import files, jobs, transcripts, url_fetches
 from specivo_speech.store.repos.idempotency import IdempotencyRow
 
 log = logging.getLogger("api.creates")
@@ -99,7 +99,8 @@ async def replay(tenant: TenantContext, row: IdempotencyRow) -> Answer:
             file = await conn.run_sync(files.get, tenant, row.resource_id)
             if file is None:
                 raise not_found("file")
-            return Answer(row.response_status, file_resource(file), file_location(file.id), replayed=True)
+            fetch = (await conn.run_sync(url_fetches.states, tenant, [file.id])).get(file.id)
+            return Answer(row.response_status, file_resource(file, fetch), file_location(file.id), replayed=True)
         job = await conn.run_sync(jobs.get, tenant, row.resource_id)
         if job is None:
             raise not_found("job")

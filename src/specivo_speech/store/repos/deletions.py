@@ -55,7 +55,7 @@ from specivo_speech.core.errors import FileInUse
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.core.timestamps import iso_millis
-from specivo_speech.store.repos import clock, files, jobs, outbox, transcripts
+from specivo_speech.store.repos import clock, files, jobs, outbox, transcripts, url_fetches
 from specivo_speech.store.repos._rows import changed, identity, one_or_none
 from specivo_speech.store.repos.expiry import GoneJob
 from specivo_speech.store.rows import DeletionReceiptRow, FileRow
@@ -149,6 +149,12 @@ def delete_files(
         return _NOTHING
     for file in going:
         files.mark_deleted(conn, tenant, file.id)
+    # A file being fetched: its sealed URL goes now, not at the fetch loop's next claim. Only
+    # a pending file has an open fetch (a job's input never is: a worker deleting its source
+    # touches no fetch).
+    pending = [f.id for f in going if f.status == "pending"]
+    if pending:
+        url_fetches.close_for_files(conn, tenant, pending)
     keys = [f.blob_key for f in going if f.blob_key]
     receipt_id = _receipt(conn, tenant, asked, file_ids=[str(f.id) for f in going], blobs=len(keys))
     _announce_files(

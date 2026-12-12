@@ -12,6 +12,10 @@ waits for the next run). A row that fails is logged and skipped; the others go o
    expiry instead. A file a queued or running job reads stays (its expiry moves on by
    ``IN_USE_DELAY_SECS``). The others are deleted through ``store.repos.deletions``
    (cause ``expiry``), with their recognition audio; then their blobs go.
+   Then **fetches by URL** (added in 0.4.0) still pending ``URL_FETCH_MAX_AGE_SECS`` after
+   their file was created (at least the longest the configured attempts can take; also
+   when the fetch loop is off) end ``failed`` with ``expired``, their URL cleared and their
+   file ``failed``.
 2. **Transcripts** whose ``expires_at`` has passed become tombstones (cause ``expiry``:
    410 ``transcript_expired``); their blobs go.
 3. **Job records** whose ``expires_at`` has passed and whose transcript is gone (a job
@@ -53,7 +57,7 @@ from specivo_speech.core.retention import DAY, Limits
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.housekeeper import notices, purge
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import audit, clock, deletions, expiry, files, idempotency, transcripts
+from specivo_speech.store.repos import audit, clock, deletions, expiry, files, idempotency, transcripts, url_fetches
 from specivo_speech.webhooks import dispatch
 
 log = logging.getLogger("housekeeper.retention")
@@ -76,6 +80,7 @@ class RetentionReport:
     receipts: int = 0
     idempotency_keys: int = 0
     webhook_deliveries: int = 0
+    url_fetches_expired: int = 0  # fetches by URL pending too long: failed, URL cleared
     expiry_notices: int = 0  # file.expiring events written
     tenants_purged: int = 0
     leftovers: int = 0  # purged tenants with rows or blobs of requests that were in flight
@@ -94,6 +99,7 @@ _AUDITED = (
     "receipts",
     "idempotency_keys",
     "webhook_deliveries",
+    "url_fetches_expired",
     "tenants_purged",
     "blobs_removed",
     "errors",
@@ -185,6 +191,8 @@ class RetentionSweeper:
         webhooks: WebhookRetention | None = None,
     ) -> None:
         self.store = store
+        # Fetches by URL pending longer than this are failed (None: not swept).
+        self.fetch_max_age_secs: float | None = None
         self.limits = limits
         self.batch = batch
         self.max_secs = max_secs
@@ -203,6 +211,7 @@ class RetentionSweeper:
         return [
             ("purges", self._purges),
             ("files", self._files),
+            ("url_fetches", self._url_fetches),
             ("transcripts", self._transcripts),
             ("jobs", self._jobs),
             ("tombstones", self._tombstones),
@@ -408,6 +417,16 @@ class RetentionSweeper:
                 gone = deletions.expire(conn, before, self.batch)
             report.receipts += gone
             if gone < self.batch:
+                return
+
+    def _url_fetches(self, report: RetentionReport, budget: _Budget) -> None:
+        if self.fetch_max_age_secs is None:
+            return
+        while not budget.spent():
+            with begin() as conn:
+                closed = url_fetches.close_stale(conn, self.fetch_max_age_secs, self.batch)
+            report.url_fetches_expired += closed
+            if closed < self.batch:
                 return
 
     def _idempotency_keys(self, report: RetentionReport, budget: _Budget) -> None:

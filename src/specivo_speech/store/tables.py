@@ -31,6 +31,10 @@ Rules:
   index writes); ``jobs`` keeps free space on each page for them (fillfactor 85). The
   lease sweep reads the small partial index ``ix_jobs_running`` and filters.
 - Constraint and index names follow ``NAMING_CONVENTION``; long ones are named by hand.
+
+The shared ``MetaData`` and column helpers are in ``store.tables_base``; the outbound tables
+(webhooks, fetch by URL) in ``store.tables_outbound``. Both are re-exported here: import
+every table from this module.
 """
 
 from __future__ import annotations
@@ -41,12 +45,10 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
-    ForeignKey,
     ForeignKeyConstraint,
     Identity,
     Index,
     Integer,
-    MetaData,
     PrimaryKeyConstraint,
     SmallInteger,
     Table,
@@ -57,45 +59,25 @@ from sqlalchemy import (
     text,
 )
 
+from specivo_speech.store.tables_base import NAMING_CONVENTION as NAMING_CONVENTION
+from specivo_speech.store.tables_base import TENANT
+from specivo_speech.store.tables_base import check_in as _in
+from specivo_speech.store.tables_base import created_at_column as _created_at
+from specivo_speech.store.tables_base import metadata as metadata
+from specivo_speech.store.tables_base import tenant_fk as _tenant_fk
+from specivo_speech.store.tables_base import updated_at_column as _updated_at
+from specivo_speech.store.tables_base import uuid_column as _uuid
+
+# The outbound tables live in their own module (this one stays readable); re-exported here.
+from specivo_speech.store.tables_outbound import DELIVERY_STATUSES as DELIVERY_STATUSES
+from specivo_speech.store.tables_outbound import FETCH_STATUSES as FETCH_STATUSES
+from specivo_speech.store.tables_outbound import url_fetches as url_fetches
+from specivo_speech.store.tables_outbound import webhook_deliveries as webhook_deliveries
+from specivo_speech.store.tables_outbound import webhook_endpoints as webhook_endpoints
 from specivo_speech.store.types import BigInt, JSONType, UTCDateTime, utcnow
-
-NAMING_CONVENTION = {
-    "ix": "ix_%(table_name)s_%(column_0_N_name)s",
-    "uq": "uq_%(table_name)s_%(column_0_N_name)s",
-    "ck": "ck_%(table_name)s_%(constraint_name)s",
-    "fk": "fk_%(table_name)s_%(column_0_N_name)s_%(referred_table_name)s",
-    "pk": "pk_%(table_name)s",
-}
-
-metadata = MetaData(naming_convention=NAMING_CONVENTION)
-
-TENANT = {"tenant_scoped": True}
 
 JOB_STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
 FINISHED_STATUSES = ("succeeded", "failed", "cancelled")
-
-
-def _in(column: str, values: tuple[str, ...]) -> str:
-    listed = ", ".join(f"'{v}'" for v in values)
-    return f"{column} IN ({listed})"
-
-
-def _uuid(name: str, *, nullable: bool = True, primary_key: bool = False) -> Column:
-    return Column(name, Uuid(as_uuid=True), nullable=nullable and not primary_key, primary_key=primary_key)
-
-
-def _created_at() -> Column:
-    # No default: the repositories set it (the id's time; see the "Time" rule above), so
-    # an insert that forgets it fails instead of taking the database clock.
-    return Column("created_at", UTCDateTime(), nullable=False)
-
-
-def _updated_at() -> Column:
-    return Column("updated_at", UTCDateTime(), nullable=False, server_default=utcnow())
-
-
-def _tenant_fk() -> Column:
-    return Column("tenant_id", Uuid(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False)
 
 
 tenants = Table(
@@ -526,125 +508,6 @@ outbox_events = Table(
         "id",
         postgresql_where=text("dispatched_at IS NULL"),
         sqlite_where=text("dispatched_at IS NULL"),
-    ),
-    info=TENANT,
-)
-
-webhook_endpoints = Table(
-    "webhook_endpoints",
-    metadata,
-    _uuid("id", primary_key=True),
-    _tenant_fk(),
-    Column("url", Text, nullable=False),
-    Column("description", Text, nullable=True),
-    # The event types it receives: a JSON list of strings.
-    Column("events", JSONType, nullable=False),
-    Column("enabled", Boolean, nullable=False, server_default=text("true")),
-    # Why it is off: ``api`` (a client turned it off) or ``failing`` (only failures for
-    # WEBHOOK_DISABLE_AFTER_DAYS).
-    Column("disabled_reason", Text, nullable=True),
-    # The signing secret, sealed with SPEECH_SECRET_KEY (core.secrets); never in clear.
-    Column("secret", Text, nullable=False),
-    # After a rotation the old secret signs too, until previous_secret_expires_at.
-    Column("previous_secret", Text, nullable=True),
-    Column("previous_secret_expires_at", UTCDateTime(), nullable=True),
-    # The first failure of an unbroken run of failures; cleared by a success.
-    Column("failing_since", UTCDateTime(), nullable=True),
-    _created_at(),
-    _updated_at(),
-    # The tenant's default endpoint (added in 0.3.0): the events of jobs that name no
-    # endpoint, and of files, go to it alone. At most one per tenant.
-    Column("is_default", Boolean, nullable=False, server_default=text("false")),
-    UniqueConstraint("tenant_id", "id"),
-    CheckConstraint("length(url) BETWEEN 1 AND 2048", name="url_length"),
-    CheckConstraint("description IS NULL OR length(description) <= 200", name="description_length"),
-    CheckConstraint("disabled_reason IS NULL OR disabled_reason IN ('api', 'failing')", name="disabled_reason"),
-    CheckConstraint("enabled = (disabled_reason IS NULL)", name="enabled_reason"),
-    CheckConstraint("(previous_secret IS NULL) = (previous_secret_expires_at IS NULL)", name="previous_secret"),
-    Index(
-        "uq_webhook_endpoints_default",
-        "tenant_id",
-        unique=True,
-        postgresql_where=text("is_default"),
-        sqlite_where=text("is_default"),
-    ),
-    info=TENANT,
-)
-
-DELIVERY_STATUSES = ("pending", "succeeded", "failed")
-
-webhook_deliveries = Table(
-    "webhook_deliveries",
-    metadata,
-    _uuid("id", primary_key=True),
-    # Must belong to an endpoint of the same tenant (composite key below).
-    Column("tenant_id", Uuid(as_uuid=True), nullable=False),
-    _uuid("endpoint_id", nullable=False),
-    # The event (the outbox row's id, or a new one for a ping): the webhook-id header,
-    # the same on every attempt and on a redelivery.
-    _uuid("event_id", nullable=False),
-    Column("event_type", Text, nullable=False),
-    # The job the event is about. No foreign key: the delivery may outlive it.
-    _uuid("subject_id"),
-    # The exact request body, rendered once at fan-out: every attempt signs the same bytes.
-    Column("body", Text, nullable=False),
-    Column("status", Text, nullable=False, server_default=text("'pending'")),
-    Column("attempts", Integer, nullable=False, server_default=text("0")),
-    # When the next attempt is due; while an attempt runs, when its lease runs out.
-    Column("next_attempt_at", UTCDateTime(), nullable=False, server_default=utcnow()),
-    # The housekeeper running an attempt now. No index (see the module rules).
-    _uuid("lease_token"),
-    Column("lease_expires_at", UTCDateTime(), nullable=True),
-    Column("last_attempt_at", UTCDateTime(), nullable=True),
-    Column("last_status_code", SmallInteger, nullable=True),
-    Column("last_error", Text, nullable=True),
-    Column("last_response", Text, nullable=True),
-    Column("delivered_at", UTCDateTime(), nullable=True),
-    # The delivery this one sends again (POST /v1/webhook-deliveries/{id}/redeliver).
-    _uuid("redelivery_of"),
-    _created_at(),
-    _updated_at(),
-    UniqueConstraint("tenant_id", "id"),
-    ForeignKeyConstraint(
-        ["tenant_id", "endpoint_id"],
-        ["webhook_endpoints.tenant_id", "webhook_endpoints.id"],
-        ondelete="CASCADE",
-        name="fk_webhook_deliveries_tenant_id_endpoint_id_webhook_endpoints",
-    ),
-    CheckConstraint(_in("status", DELIVERY_STATUSES), name="status"),
-    CheckConstraint("attempts >= 0", name="attempts"),
-    CheckConstraint("(status = 'succeeded') = (delivered_at IS NOT NULL)", name="delivered_at"),
-    CheckConstraint("(lease_token IS NULL) = (lease_expires_at IS NULL)", name="lease"),
-    CheckConstraint("last_response IS NULL OR length(last_response) <= 200", name="last_response_length"),
-    CheckConstraint("length(event_type) BETWEEN 1 AND 64", name="event_type_length"),
-    # The claim: pending deliveries by due time.
-    Index(
-        "ix_webhook_deliveries_due",
-        "next_attempt_at",
-        postgresql_where=text("status = 'pending'"),
-        sqlite_where=text("status = 'pending'"),
-    ),
-    # An endpoint's deliveries, newest first (the list filter, the cascade, the
-    # in-flight count of the claim).
-    Index("ix_webhook_deliveries_tenant_id_endpoint_id_id", "tenant_id", "endpoint_id", "id"),
-    # The list filter ?job_id=, newest first.
-    Index(
-        "ix_webhook_deliveries_tenant_id_subject_id_id",
-        "tenant_id",
-        "subject_id",
-        "id",
-        postgresql_where=text("subject_id IS NOT NULL"),
-        sqlite_where=text("subject_id IS NOT NULL"),
-    ),
-    # One first delivery of an event per endpoint: a repeated fan-out cannot double it.
-    Index(
-        "uq_webhook_deliveries_event",
-        "tenant_id",
-        "endpoint_id",
-        "event_id",
-        unique=True,
-        postgresql_where=text("redelivery_of IS NULL"),
-        sqlite_where=text("redelivery_of IS NULL"),
     ),
     info=TENANT,
 )

@@ -10,6 +10,7 @@
     specivo-speech tenants usage NAME [--from 2026-12-01] [--to 2027-01-01] [--group-by day,kind]
     specivo-speech tenants set NAME --transcript-days 90 --source-hours 72   # retention
     specivo-speech tenants set NAME --egress-allow 10.20.0.0/24   # webhooks: "none", "default"
+    specivo-speech tenants set NAME --url-fetch-prefixes https://media.example.com/in/   # "none", "default"
     specivo-speech tenants purge NAME --yes  # delete every file, job, key of a tenant
 
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize [--create-tenant]
@@ -34,6 +35,12 @@ may call: a comma list of CIDRs, each inside the deployment's ``EGRESS_ALLOW_CID
 command's environment sets it); ``none``: public addresses only; ``default``: the
 deployment's ``EGRESS_TENANT_DEFAULT`` (all of ``EGRESS_ALLOW_CIDRS``, or none). The
 services narrow it to the deployment's allowance again at every check, so it never widens it.
+
+Fetch by URL (added in 0.4.0): ``--url-fetch-prefixes`` sets the URL prefixes the tenant may
+fetch from: a comma list, each inside one of the deployment's ``URL_FETCH_PREFIXES`` (as this
+command's environment sets it); ``none``: nothing; ``default``: the deployment's
+``URL_FETCH_TENANT_DEFAULT`` (all of ``URL_FETCH_PREFIXES``, or nothing). A URL must match
+both lists at every check, so the tenant's list never widens the deployment's.
 
 ``--operator`` makes a key of the deployment's operator (``GET /v1/admin/status``: every
 tenant's open jobs by pool, the live workers, database and blob store health). Give it to
@@ -97,6 +104,13 @@ def tenants_parser() -> argparse.ArgumentParser:
         metavar="CIDRS",
         help="private networks the tenant's webhooks may call: comma list of CIDRs inside EGRESS_ALLOW_CIDRS; "
         "'none': public addresses only; 'default': EGRESS_TENANT_DEFAULT",
+    )
+    p.add_argument(
+        "--url-fetch-prefixes",
+        default=None,
+        metavar="PREFIXES",
+        help="URL prefixes the tenant may fetch files from: comma list, each inside URL_FETCH_PREFIXES; "
+        "'none': nothing; 'default': URL_FETCH_TENANT_DEFAULT",
     )
     p = sub.add_parser(
         "quotas", help="show a tenant's own quotas and egress allowance (unset ones have the deployment's default)"
@@ -226,12 +240,18 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
     from specivo_speech.store.repos import tenants
 
     given = {kind: getattr(args, kind) for kind in KINDS if getattr(args, kind) is not None}
-    if args.max_priority is None and not given and not args.quota and args.egress_allow is None:
-        return _fail("give --quota, --max-priority, --egress-allow or a retention period (--transcript-days, ...)")
+    if not (given or args.quota) and all(
+        v is None for v in (args.max_priority, args.egress_allow, args.url_fetch_prefixes)
+    ):
+        return _fail(
+            "give --quota, --max-priority, --egress-allow, --url-fetch-prefixes or a retention period "
+            "(--transcript-days, ...)"
+        )
     try:
         retention = _retention_values(given)
         values = _quota_values(args)
         egress = _egress_value(args.egress_allow)
+        prefixes = _prefixes_value(args.url_fetch_prefixes)
     except ValueError as exc:
         return _fail(str(exc))
     row = tenants.get_by_name(conn, args.name)
@@ -243,6 +263,8 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
         tenants.set_retention(conn, row.id, kind, value)
     if egress is not _UNCHANGED:
         tenants.set_policy(conn, row.id, EGRESS_KEY, egress)
+    if prefixes is not _UNCHANGED:
+        tenants.set_policy(conn, row.id, URL_FETCH_KEY, prefixes)
     _audit(
         conn,
         "tenant.settings_changed",
@@ -251,6 +273,7 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
         quotas=values or None,
         retention=retention or None,
         egress_allow_cidrs=None if egress is _UNCHANGED else ("default" if egress is None else egress),
+        url_fetch_prefixes=_shown_change(prefixes),
     )
     return 0
 
@@ -287,6 +310,46 @@ def _egress_value(text: str | None) -> Any:
             + (f" (not: {', '.join(outside)})" if outside else " (give at least one, or 'none')")
         )
     return [str(n) for n in networks]
+
+
+# ``tenants.policy`` key of the fetch-by-URL prefixes (``core.url_prefixes.TENANT_POLICY_KEY``).
+URL_FETCH_KEY = "url_fetch_prefixes"
+
+
+def _shown_change(value: Any) -> Any:
+    """A prefix list change as the audit row records it: None unchanged, "default" removed,
+    else how many prefixes (not the prefixes: they name hosts)."""
+    if value is _UNCHANGED:
+        return None
+    return "default" if value is None else len(value)
+
+
+def _prefixes_value(text: str | None) -> Any:
+    """``--url-fetch-prefixes`` as the value to store: a list of prefixes (``none``: an empty
+    list), None for ``default``, ``_UNCHANGED`` when not given. ``ValueError`` for a prefix
+    that is not one or lies outside the deployment's ``URL_FETCH_PREFIXES``."""
+    if text is None:
+        return _UNCHANGED
+    word = text.strip().lower()
+    if word in ("default", "none"):
+        return None if word == "default" else []
+    from specivo_speech.core.settings_fetch import UrlFetchSettings
+    from specivo_speech.core.url_prefixes import parse_prefixes, within
+
+    settings = UrlFetchSettings()
+    http = settings.url_fetch_allow_http_loopback
+    try:
+        prefixes = parse_prefixes([part for part in text.split(",") if part.strip()], http_loopback=http)
+    except ValueError as exc:
+        raise ValueError(f"--url-fetch-prefixes: {exc}") from None
+    allowed = parse_prefixes(settings.url_fetch_prefixes, http_loopback=http)
+    outside = [p.text for p in prefixes if not within(p, allowed)]
+    if outside or not prefixes:
+        raise ValueError(
+            "--url-fetch-prefixes: each prefix must lie inside URL_FETCH_PREFIXES"
+            + (f" (not: {', '.join(outside)})" if outside else " (give at least one, or 'none')")
+        )
+    return [p.text for p in prefixes]
 
 
 def _quota_values(args: argparse.Namespace) -> dict[str, int | float | None]:
@@ -330,16 +393,18 @@ def _show(conn: Any, args: argparse.Namespace) -> int:
         for name in quotas.QUOTAS:
             own = quotas.own_value(row.quotas, name)
             print(f"{name:28} {'default' if own is None else own}")
-        egress = row.policy.get(EGRESS_KEY)
-        if egress is None:
-            shown = "default"
-        elif isinstance(egress, list):
-            shown = ",".join(map(str, egress)) or "none"
-        else:
-            shown = repr(egress)
-        print(f"{EGRESS_KEY:28} {shown}")
+        for key in (EGRESS_KEY, URL_FETCH_KEY):
+            print(f"{key:28} {_policy_shown(row.policy.get(key))}")
         return 0
     return _usage(conn, row.id, args)
+
+
+def _policy_shown(value: Any) -> str:
+    if value is None:
+        return "default"
+    if isinstance(value, list):
+        return ",".join(map(str, value)) or "none"
+    return repr(value)
 
 
 def _usage(conn: Any, tenant_id: Any, args: argparse.Namespace) -> int:

@@ -1,4 +1,5 @@
-"""A local webhook receiver for tests: records every request, answers from a script."""
+"""A local HTTP server for tests: records every request (a webhook POST or a fetch GET),
+answers from a script."""
 
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ class Reply:
     headers: dict[str, str] = field(default_factory=dict)
     delay_secs: float = 0.0  # before the status line
     drip_secs: float = 0.0  # between bytes of the body
+    length: bool = True  # send Content-Length (else the body ends when the connection closes)
 
 
 @dataclass
@@ -46,14 +48,21 @@ def _handler(receiver: Receiver) -> type[BaseHTTPRequestHandler]:
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length)
             receiver.received.append(Received(self.path, {k.lower(): v for k, v in self.headers.items()}, body))
-            reply = receiver.next_reply()
+            self._answer(receiver.next_reply())
+
+        def do_GET(self) -> None:  # noqa: N802 (the name http.server calls)
+            receiver.received.append(Received(self.path, {k.lower(): v for k, v in self.headers.items()}, b""))
+            self._answer(receiver.next_reply())
+
+        def _answer(self, reply: Reply) -> None:
             time.sleep(reply.delay_secs)
-            self.send_response(reply.status)
-            for name, value in reply.headers.items():
-                self.send_header(name, value)
-            self.send_header("Content-Length", str(len(reply.body)))
-            self.end_headers()
             try:
+                self.send_response(reply.status)
+                for name, value in reply.headers.items():
+                    self.send_header(name, value)
+                if reply.length:
+                    self.send_header("Content-Length", str(len(reply.body)))
+                self.end_headers()
                 self._write(reply)
             except OSError:  # the client hung up (a test of its deadline)
                 pass

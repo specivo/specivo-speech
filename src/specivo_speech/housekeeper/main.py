@@ -4,6 +4,8 @@ The one process of a deployment that makes outbound calls and deletes by time:
 
 - **webhook delivery** (``webhooks.dispatch``; off with ``WEBHOOK_DELIVERY_ENABLED=false``,
   or when ``SPEECH_SECRET_KEY`` is not set);
+- **fetch by URL** (``housekeeper.url_fetch``, added in 0.4.0; on with ``URL_FETCH_ENABLED``
+  and ``SPEECH_SECRET_KEY``);
 - the **retention sweep** (``housekeeper.retention``: expiry, receipts, idempotency keys,
   old deliveries, tenant purges) every ``HOUSEKEEPER_SWEEP_SECS``;
 - the **blob sweep** (``blob.sweep``: orphaned blobs) every ``BLOB_SWEEP_SECS``;
@@ -95,7 +97,8 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
     running: list[Any] = []
     try:
         delivery = delivery_config(settings)
-        prime_metrics(webhooks=delivery is not None)  # before any loop counts
+        fetching = url_fetch_config(settings)
+        prime_metrics(webhooks=delivery is not None, url_fetch=fetching is not None)  # before any loop counts
         loops = [
             loop
             for loop in (
@@ -108,6 +111,8 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
             running.append(loop.start())
         if delivery is not None:
             running.append(webhook_loop(delivery))
+        if fetching is not None:
+            running.append(url_fetch_loop(fetching, open_store(settings)))
         _set_state(worker_id, "idle")
         gauges.refresh()
         while not stop.wait(HEARTBEAT_SECS):
@@ -128,12 +133,17 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
 _HEALTH = {True: "idle", False: "error"}
 
 
-def prime_metrics(*, webhooks: bool) -> None:
+def prime_metrics(*, webhooks: bool, url_fetch: bool = False) -> None:
     """The series this process exports, at 0 before its first run (``core.metrics.prime``):
-    the retention sweep's deletions and, with delivery on, the webhook attempts."""
+    the retention sweep's deletions and, with delivery on, the webhook attempts; with fetch
+    by URL on, the fetch attempts."""
     from specivo_speech.housekeeper import retention
 
     retention.prime_metrics()
+    if url_fetch:
+        from specivo_speech.housekeeper import url_fetch as fetching
+
+        fetching.prime_metrics()
     if webhooks:
         from specivo_speech.webhooks import dispatch
 
@@ -207,6 +217,7 @@ def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Calla
             expiring_notice_secs=settings.webhook_file_expiring_hours * 3600,
         ),
     )
+    sweeper.fetch_max_age_secs = url_fetch_max_age(settings)
     sweeper.on_result = on_result
     every = settings.housekeeper_sweep_secs
     return SweepLoop(
@@ -256,3 +267,26 @@ def webhook_loop(config: Any) -> Any:
     from specivo_speech.webhooks.dispatch import Dispatcher
 
     return Dispatcher(config).start()
+
+
+def url_fetch_config(settings: HousekeeperSettings) -> Any:
+    """The fetch-by-URL loop's configuration, or None when it is off (``URL_FETCH_ENABLED``
+    false, or no ``SPEECH_SECRET_KEY``)."""
+    from specivo_speech.housekeeper.url_fetch import fetch_config
+
+    return fetch_config(settings)
+
+
+def url_fetch_loop(config: Any, store: Any) -> Any:
+    """The fetch-by-URL loop of ``config``, started (``housekeeper.url_fetch``)."""
+    from specivo_speech.housekeeper.url_fetch import Fetcher
+
+    return Fetcher(config, store).start()
+
+
+def url_fetch_max_age(settings: HousekeeperSettings) -> float:
+    """How long the retention sweep lets a fetch by URL stay pending (it runs whether or not
+    the fetch loop does)."""
+    from specivo_speech.housekeeper.url_fetch import max_age_secs
+
+    return max_age_secs(settings)
