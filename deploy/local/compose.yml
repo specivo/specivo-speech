@@ -1,3 +1,20 @@
+# Logs and tracing (.env.example, "Observability"), for every service. The OTEL_EXPORTER_OTLP_*
+# and the other variables without a value here are the OpenTelemetry SDK's own: passed on when
+# set, left out when not (it would take an empty value for a setting).
+x-observability-env: &observability-env
+  LOG_FORMAT: ${LOG_FORMAT:-text}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  OTEL_ENABLED: ${OTEL_ENABLED:-false}
+  OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-}
+  OTEL_RESOURCE_ATTRIBUTES:
+  OTEL_TRACES_SAMPLER:
+  OTEL_TRACES_SAMPLER_ARG:
+  OTEL_EXPORTER_OTLP_ENDPOINT:
+  OTEL_EXPORTER_OTLP_HEADERS:
+  OTEL_EXPORTER_OTLP_TIMEOUT:
+  OTEL_EXPORTER_OTLP_COMPRESSION:
+  OTEL_EXPORTER_OTLP_CERTIFICATE:
+
 # Local development stack: make dev-up / dev-down (compose project specivo-speech-dev).
 #
 #   PostgreSQL   localhost:5454          (compose.postgres.yml)
@@ -93,7 +110,7 @@ x-retention-env: &retention-env
   RETENTION_USAGE_MONTHS: ${RETENTION_USAGE_MONTHS:-13}
 
 x-owner-env: &owner-env
-  <<: [*db-env, *retention-env]
+  <<: [*db-env, *observability-env, *retention-env]
   # Straight to the database, also behind PgBouncer (empty: DATABASE_URL).
   MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
   DATABASE_USER: ${DATABASE_USER:-speech}
@@ -125,7 +142,7 @@ services:
       target: api
     command: ["specivo-speech", "api"]
     environment:
-      <<: [*db-env, *retention-env]
+      <<: [*db-env, *observability-env, *retention-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
@@ -153,7 +170,7 @@ services:
       target: cpu
     command: ["specivo-speech", "realtime"]
     environment:
-      <<: *db-env
+      <<: [*db-env, *observability-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}realtime
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
       REALTIME_PORT: "8000"
@@ -193,7 +210,7 @@ services:
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
     environment:
-      <<: *db-env
+      <<: [*db-env, *observability-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
       DEVICE: cpu
@@ -227,6 +244,7 @@ services:
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
     environment:
+      <<: *observability-env
       DEVICE: cpu
       HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
     volumes:
@@ -244,7 +262,7 @@ services:
     command: ["specivo-speech", "housekeeper"]
     stop_grace_period: 30s
     environment:
-      <<: [*db-env, *retention-env]
+      <<: [*db-env, *observability-env, *retention-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
     read_only: true
@@ -285,7 +303,7 @@ services:
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
     environment:
-      <<: *db-env
+      <<: [*db-env, *observability-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}media
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
       WORKER_POOLS: media

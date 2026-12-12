@@ -21,6 +21,7 @@ import pytest
 import yaml
 
 from specivo_speech.core.settings import HousekeeperSettings, RetentionSettings, Settings
+from specivo_speech.core.settings_observability import ObservabilitySettings
 
 DEPLOY = Path(__file__).resolve().parent.parent / "deploy"
 OBSERVABILITY = DEPLOY / "observability"
@@ -229,6 +230,38 @@ def test_every_retention_setting_reaches_the_services_that_read_it(profile: str,
             assert field.alias not in environment, "it would win over .env"
         else:
             assert environment.get(field.alias) == f"${{{field.alias}:-{field.default}}}", field.alias
+
+
+# --- the log and tracing settings -----------------------------------------------------------------
+
+LOG_AND_TRACING = ("log_format", "log_level", "otel_enabled", "otel_service_name")
+# The OpenTelemetry SDK's own variables: passed on as they are, or not at all (an empty value
+# would be a setting to the SDK).
+SDK_VARIABLES = {
+    "OTEL_RESOURCE_ATTRIBUTES",
+    "OTEL_TRACES_SAMPLER",
+    "OTEL_TRACES_SAMPLER_ARG",
+    *(f"OTEL_EXPORTER_OTLP_{name}" for name in ("ENDPOINT", "HEADERS", "TIMEOUT", "COMPRESSION", "CERTIFICATE")),
+}
+
+
+@pytest.mark.parametrize(
+    "file", ["cpu-server/compose.yml", "local/compose.yml", "gpu-vm/compose.yml", "gpu-vm/compose.pool.yml"]
+)
+def test_the_log_and_tracing_settings_reach_every_service(file: str) -> None:
+    """As for RETENTION_*: from the whole .env, or each with the settings class's default."""
+    for service, spec in _load(DEPLOY / file)["services"].items():
+        environment = spec.get("environment") or {}
+        given = {name: value for name, value in environment.items() if name.startswith(("LOG_", "OTEL_"))}
+        if spec.get("env_file") == ".env":
+            assert given == {}, f"{service}: it would win over .env"
+            continue
+        expected: dict[str, str | None] = dict.fromkeys(SDK_VARIABLES)
+        for name in LOG_AND_TRACING:
+            field = ObservabilitySettings.model_fields[name]
+            default = str(field.default).lower() if isinstance(field.default, bool) else field.default
+            expected[str(field.alias)] = f"${{{field.alias}:-{default}}}"
+        assert given == expected, service
 
 
 # --- the database overlays: every combination, rendered by `docker compose config` -------------

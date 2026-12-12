@@ -1,3 +1,20 @@
+# Logs and tracing (.env.example, "Observability"), for every service. The OTEL_EXPORTER_OTLP_*
+# and the other variables without a value here are the OpenTelemetry SDK's own: passed on when
+# set, left out when not (it would take an empty value for a setting).
+x-observability-env: &observability-env
+  LOG_FORMAT: ${LOG_FORMAT:-text}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}   # systemd/ recognises an idle exit by an INFO line
+  OTEL_ENABLED: ${OTEL_ENABLED:-false}
+  OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-}
+  OTEL_RESOURCE_ATTRIBUTES:
+  OTEL_TRACES_SAMPLER:
+  OTEL_TRACES_SAMPLER_ARG:
+  OTEL_EXPORTER_OTLP_ENDPOINT:
+  OTEL_EXPORTER_OTLP_HEADERS:
+  OTEL_EXPORTER_OTLP_TIMEOUT:
+  OTEL_EXPORTER_OTLP_COMPRESSION:
+  OTEL_EXPORTER_OTLP_CERTIFICATE:
+
 # GPU VM profile, standalone: PostgreSQL, the API, the CUDA batch daemon (inference
 # pool), the media worker (media pool) and the housekeeper on one GPU machine. Needs the
 # NVIDIA container toolkit. To run only the GPU daemon and join an always-on deployment
@@ -86,7 +103,7 @@ x-retention-env: &retention-env
   RETENTION_USAGE_MONTHS: ${RETENTION_USAGE_MONTHS:-13}
 
 x-owner-env: &owner-env
-  <<: [*db-env, *retention-env]
+  <<: [*db-env, *observability-env, *retention-env]
   # Straight to the database, also behind PgBouncer (empty: DATABASE_URL).
   MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
   DATABASE_USER: ${DATABASE_USER:-speech}
@@ -117,7 +134,7 @@ services:
       context: ../..
       target: api
     environment:
-      <<: [*db-env, *retention-env]
+      <<: [*db-env, *observability-env, *retention-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:?set SPEECH_DB_PASSWORD_API}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
@@ -150,7 +167,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      <<: *db-env
+      <<: [*db-env, *observability-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
       DEVICE: ${DEVICE:-cuda}
@@ -197,6 +214,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
+      <<: *observability-env
       DEVICE: ${DEVICE:-cuda}   # the quantization of a converted model follows it
       HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
     volumes:
@@ -213,7 +231,7 @@ services:
     command: ["specivo-speech", "housekeeper"]
     stop_grace_period: 30s
     environment:
-      <<: [*db-env, *retention-env]
+      <<: [*db-env, *observability-env, *retention-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:?set SPEECH_DB_PASSWORD_HOUSEKEEPER}
     read_only: true
@@ -253,7 +271,7 @@ services:
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
     environment:
-      <<: *db-env
+      <<: [*db-env, *observability-env]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}media
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:?set SPEECH_DB_PASSWORD_MEDIA}
       WORKER_POOLS: media
