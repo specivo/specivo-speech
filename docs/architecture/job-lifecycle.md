@@ -97,7 +97,9 @@ flowchart TD
 ```
 
 - The failed-key throttle and the rate limits are token buckets in each API (and realtime)
-  process's memory: with several replicas a client gets up to that many times the limit.
+  process's memory: with several replicas a client gets up to that many times the limit. A key
+  its own limit refused in the last 5 seconds is refused again without the lookup while its bucket
+  is empty (added in 0.4.0).
 - Admission runs in the transaction that inserts the job, with the tenant's row locked
   (`FOR NO KEY UPDATE`; locks are taken tenant, then file, then job), so one tenant's
   submissions are counted one after the other. The pool ceiling (`POOL_MAX_QUEUED_HOURS`) counts

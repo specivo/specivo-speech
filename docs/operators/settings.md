@@ -158,7 +158,8 @@ those the same values on the API and the daemons.
 A tenant's `max_priority` quota (default 5, set with `tenants set NAME --max-priority N`) caps the
 priority its jobs may ask for; it has no deployment setting. The rate limits and the throttle are
 token buckets in each process's memory: with several API replicas a client gets up to replicas ×
-the limit. Behind a reverse proxy, list the proxy in [`FORWARDED_ALLOW_IPS`](#behind-a-reverse-proxy),
+the limit ([what to do about it](quotas.md#request-rate-limits)). Behind a
+reverse proxy, list the proxy in [`FORWARDED_ALLOW_IPS`](#behind-a-reverse-proxy),
 or every client shares the proxy's address in the throttle.
 
 ## Blob store

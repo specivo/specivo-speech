@@ -141,8 +141,9 @@ deleted data from storage media.
 Not part of the current release: an audit log of data reads (the log records operator and
 security actions, and reads of the log itself; deletions have their receipts, see
 [Retention and deletion](retention-and-deletion.md)), a tenant's own view of its audit rows,
-row-level security, rate limits shared across API replicas (each process keeps its own
-buckets), a fallback or circuit breaker for remote engines, and a quota of remote audio.
+row-level security, rate limits shared across API replicas (by design each process keeps its own
+buckets, see [Quotas and limits](../operators/quotas.md#request-rate-limits)), a fallback or
+circuit breaker for remote engines, and a quota of remote audio.
 The outbound requests on a client's behalf are webhooks (added in 0.2.0) and fetches by URL
 (added in 0.4.0), both sent only by the housekeeper, and, only when the operator turns
 [remote engines](../operators/remote-engines.md) on (added in 0.4.0, off by default), the

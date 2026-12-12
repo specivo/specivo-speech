@@ -40,14 +40,43 @@ the key's and the tenant's limit.
 ## Request rate limits
 
 Each API and realtime process keeps a token bucket per limited key and per limited tenant: up to
-N requests at once, refilled at N per minute. The buckets live in the process's memory (at most
-the 10,000 most recently used), so with several replicas a client gets up to replicas × N. Every
-answer to a limited key or tenant carries `RateLimit-Policy` and `RateLimit`, and a refusal
-carries `Retry-After`. Rate limits are off by default.
+N requests at once, refilled at N per minute. Every answer to a limited key or tenant carries
+`RateLimit-Policy` and `RateLimit`, and a refusal carries `Retry-After`. Rate limits are off by
+default.
+
+**The limit is per process.** The buckets live in each process's memory (at most the 10,000 most
+recently used) and are never shared, so N API replicas behind a load balancer allow up to N times
+the limit, and each realtime worker counts its own requests on top. A restart empties the buckets.
+Rate limits protect a process from bursts; with several replicas, either
+
+- divide the limit by the number of replicas (`60` for a key on three replicas becomes `20`). This
+  fits a balancer that spreads requests evenly; a client that sticks to one replica gets only its
+  share; or
+- limit requests at the reverse proxy, which sees all of them, and leave these limits as a
+  backstop.
+
+Use the [quotas checked in the database](#which-limits-hold-across-processes) for what must hold
+whatever the number of processes.
+
+**A refused key costs no query.** *Added in 0.4.0.* Once a key was refused by its own limit, its
+next requests get the same `429` without a key lookup while its bucket is empty. The key is looked
+up again at least every 5 seconds, so a revoked or expired key, or one of a suspended tenant, may
+get `429` instead of `401` for that long, and a raised limit may take that long to count; a key
+that is not being refused sees any of these on its next request. A key refused only by its
+tenant's limit is looked up each time.
 
 `POST /v1/webhook-endpoints/{id}/test` and `POST /v1/webhook-deliveries/{id}/redeliver` have a
 tighter bucket of their own, because they make the deployment call out at once:
 `WEBHOOK_SENDS_PER_MINUTE` (default 10) per tenant and API process.
+
+### Which limits hold across processes
+
+| Limit | Across processes |
+|---|---|
+| A key's and a tenant's requests per minute, `WEBHOOK_SENDS_PER_MINUTE`, the [throttle of failed keys](#the-throttle-of-failed-keys) | Per process: up to the number of processes times the limit |
+| `max_queued_jobs`, `max_queued_audio_hours`, `audio_hours_per_day`, `audio_hours_per_month`, `storage_gb` | Exact when a request is admitted: checked in the database with the tenant's row locked. Audio and outputs not probed yet count with an [estimate](#admission-at-submit) |
+| `recognize_seconds_per_day` | Exact: reserved in the database before the model runs, [calls in flight](#recognize-calls-in-flight) of every realtime process included |
+| `max_running_jobs`, `POOL_MAX_QUEUED_HOURS` | Counted in the database over all processes, but soft: claims or submits at the same moment may pass them, and [fair shares](#the-pool-ceiling-and-fair-shares) may take a pool above its ceiling |
 
 ## The throttle of failed keys
 
@@ -213,11 +242,12 @@ A client reads its own tenant's figures with `GET /v1/usage` and `GET /v1/quotas
 
 ## Limits of the limits
 
-- Buckets are per process, not shared between replicas.
+- Request rate limits are per process, not shared between replicas: up to N times the limit on N
+  replicas ([Request rate limits](#request-rate-limits)).
 - The running limit and the pool ceiling are soft: tenants submitting at the same moment do not see
   each other's jobs, and fair shares may take the pool above its ceiling.
 - The storage reserved for outputs is an estimate: outputs larger than it are kept.
-- A rate-limited request still costs its key lookup.
+- A request refused by the tenant's rate limit alone still costs its key lookup.
 
 ## What's next
 
