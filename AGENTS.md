@@ -44,8 +44,10 @@ Rules:
 
 - **Settings:** every environment variable is read in `core/settings.py` (with its parts
   `core/settings_base.py`, `core/settings_limits.py`, `core/settings_observability.py`, `core/settings_security.py`, `core/settings_webhooks.py`, `core/settings_fetch.py`, `core/settings_remote.py` and `core/settings_database.py`) and nowhere else. Secrets are `SecretStr` fields, so no settings `repr()` shows them; database
-  connections use `database_url` (built with `URL.create`; one driver, psycopg 3, for the
-  sync and the async engine), never a hand-formatted connection string.
+  connections use `database_url` (built with `URL.create` from `DATABASE_URL`, which never
+  holds credentials, plus `DATABASE_USER` and the password; one driver, psycopg 3, for the
+  sync and the async engine), never a hand-formatted connection string. A
+  `DATABASE_PASSWORD_FILE` is read again for every new connection (`store/engine.py`).
 - **Keys:** a key belongs to one tenant; its scopes (`recognize`, `read`, `batch`,
   `webhooks`, `admin`) never reach beyond that tenant. Deployment-wide views (`/v1/admin/status`) need
   the `operator` scope, granted only by `keys create --operator` (never by `--scopes`,
@@ -127,7 +129,7 @@ Rules:
   `store.for_tenant(tenant)`, which refuses keys of another tenant; only the sweep
   lists across tenants. A blob is stored before its row is committed; the row is the
   truth, and the sweep (`blob/sweep.py`, a housekeeper thread; one housekeeper per
-  interval by an advisory lock; bounded in items and
+  interval by a run lease, `store/leases.py`; bounded in items and
   time) deletes blobs without a row after `BLOB_ORPHAN_GRACE_SECS`. A worker that needs
   a file for ffmpeg or an engine uses `materialise(key, stop.check)`: a copy for S3 in
   the daemon's own `<SCRATCH_DIR>/<worker id>/`, removed on every way out of the
@@ -140,8 +142,9 @@ Rules:
   optional extra `s3`, installed in every image). Both stores pass the same contract
   tests (`tests/test_blob_contract.py`).
 - **Migrations:** Alembic, revisions in `store/alembic/versions/`, run by `specivo-speech
-  migrate` (`--status`, `--to REV`) or at process start (`MIGRATE_ON_START`, advisory
-  lock; with it off, start-up refuses an old schema and needs no DDL rights). A
+  migrate` (`--status`, `--to REV`; over `MIGRATION_DATABASE_URL` when set) or at process
+  start (`MIGRATE_ON_START`, a transaction-level advisory lock; with it off, start-up refuses
+  an old schema and needs no DDL rights). A
   multi-tenant deployment migrates as a separate step with the owner role and runs the
   services with `MIGRATE_ON_START=false` and a role with data rights only. The baseline
   is self-contained: frozen column types and every constraint named in full (`op.f`),
@@ -336,9 +339,10 @@ make install                  # .venv with server, s3, daemon-cpu, otel and dev 
 make lint                     # ruff check, ruff format --check, ty check, lint-imports, OpenAPI and transcript schema current, openapi-compat
 make openapi-compat           # /v1 only grew since the last release tag (oasdiff; skips without it)
 make format                   # ruff --fix and ruff format
-make test-db-up               # test PostgreSQL :5455 and S3 server :9455 (tmpfs, project specivo-speech-test)
+make test-db-up               # test PostgreSQL :5455 (TLS on) and S3 server :9455 (tmpfs, project specivo-speech-test)
 make test                     # the whole suite (starts the S3 server); ARGS="tests/test_x.py" for a part
 make test-db-down
+make test-pgbouncer [PGBOUNCER_MODE=session]  # the tests marked pgbouncer through PgBouncer :5456 (starts and stops its stack)
 make dev-up / dev-down        # dev stack (project specivo-speech-dev); PROFILES="--profile realtime --profile daemon"
 make dev-key [NAME=..]        # a new admin + operator key of tenant "dev" (created when missing); keys only via `specivo-speech keys`
 make complexity               # cognitive complexity of the whole package (complexipy)
@@ -362,6 +366,13 @@ make sbom [TARGET=..] [IMAGE=..]  # CycloneDX SBOM of a local image
   listed in `per-file-ignores`. Remove an entry when its module is rewritten; never add
   one for new code.
 - One test run at a time on a machine; stop the test database when done.
+- **Session state:** nothing may depend on a session surviving a transaction, so every
+  process works behind PgBouncer in transaction mode: no session `SET`, `LISTEN` only in the
+  queue's listener (off behind a transaction pooler, `DATABASE_POOLER`), no session advisory
+  lock (a run that must not overlap takes a lease row, `store/leases.py`), no temporary
+  tables, no prepared statements. The test guard refuses such statements
+  (`store/guard.py`, `SessionStateError`). Tests that should also pass through PgBouncer are
+  marked `pgbouncer` (module `pytestmark`); those that need LISTEN are marked `listen`.
 - Tests marked `s3` run against the S3-compatible test server (Versity S3 Gateway in
   `deploy/test/compose.yml`). They fail, not skip, when it is down; deselect them on
   purpose with `-m "not s3"`.
@@ -375,7 +386,7 @@ make sbom [TARGET=..] [IMAGE=..]  # CycloneDX SBOM of a local image
   build time, no tokens as build arguments.
 
 Ports on a development machine: dev API 8037, dev realtime 8038, dev PostgreSQL 5454,
-test PostgreSQL 5455, test S3 server 9455. Containers listen on 8000.
+test PostgreSQL 5455, test S3 server 9455, test PgBouncer 5456. Containers listen on 8000.
 
 ## Contributing
 

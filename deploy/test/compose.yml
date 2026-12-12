@@ -1,13 +1,29 @@
-# PostgreSQL and an S3-compatible server for the test suite: data on tmpfs, nothing kept
-# between runs. make test-db-up / test-db-down (compose project specivo-speech-test).
+# PostgreSQL, an S3-compatible server and PgBouncer for the test suite: data on tmpfs, nothing
+# kept between runs. make test-db-up / test-db-down (compose project specivo-speech-test);
+# make test-pgbouncer starts test-db and test-pgbouncer only (profile pgbouncer).
 services:
+  # TLS on (the Debian image's snake-oil certificate), so the suite tests sslmode=require
+  # and a failing verify-full; clients that do not ask for TLS still connect without it.
   test-db:
     image: ${SPECIVO_SPEECH_PG_IMAGE:-postgres:19}
     environment:
       POSTGRES_USER: transcribe
       POSTGRES_PASSWORD: devpassword
       POSTGRES_DB: transcribe
-    command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+    command:
+      - postgres
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
+      - -c
+      - ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
     tmpfs:
       - /var/lib/postgresql:size=512m
     ports:
@@ -33,3 +49,42 @@ services:
       - /data:size=1g
     ports:
       - "127.0.0.1:${TEST_S3_PORT:-9455}:7070"
+
+  # PgBouncer in front of test-db for the tests marked `pgbouncer` (make test-pgbouncer,
+  # PGBOUNCER_MODE=transaction or session). Not started by test-db-up (profile pgbouncer).
+  # The image writes pgbouncer.ini from these variables into a tmpfs; no volume, no build.
+  # Test only: auth_query on pg_shadow as the test superuser (production uses an auth_file:
+  # `specivo-speech roles grant --pgbouncer-userlist`). max_prepared_statements=0 proves the
+  # service needs no prepared-statement support from the pooler.
+  test-pgbouncer:
+    profiles: [pgbouncer]
+    # edoburu/pgbouncer:v1.26.1-p0 (PgBouncer 1.26.1), pinned by the multi-platform index digest;
+    # to update: `docker buildx imagetools inspect edoburu/pgbouncer:<tag>`.
+    image: edoburu/pgbouncer:v1.26.1-p0@sha256:488422e38cff912895d0d65d8963fcd306e6ac589a724398b6eb8e294e94d624
+    environment:
+      DB_HOST: test-db
+      DB_PORT: "5432"
+      DB_USER: transcribe
+      DB_PASSWORD: devpassword
+      LISTEN_PORT: "6432"
+      POOL_MODE: ${PGBOUNCER_MODE:-transaction}
+      AUTH_TYPE: scram-sha-256
+      AUTH_USER: transcribe
+      AUTH_QUERY: SELECT usename, passwd FROM pg_shadow WHERE usename=$$1
+      DEFAULT_POOL_SIZE: "8"
+      RESERVE_POOL_SIZE: "2"
+      MAX_CLIENT_CONN: "400"
+      MAX_PREPARED_STATEMENTS: "0"
+      SERVER_RESET_QUERY: DISCARD ALL
+      ADMIN_USERS: transcribe
+    tmpfs:
+      - /etc/pgbouncer:size=1m,mode=0700,uid=70,gid=70   # the image runs as postgres (70)
+    ports:
+      - "127.0.0.1:${TEST_PGBOUNCER_PORT:-5456}:6432"
+    depends_on:
+      test-db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "6432"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

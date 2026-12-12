@@ -1,0 +1,114 @@
+# Overlay: PgBouncer in front of the database, the bundled one or your own:
+#
+#   docker compose -f compose.yml [-f compose.postgres.yml] -f compose.pgbouncer.yml up -d
+#
+# (or COMPOSE_FILE in .env; this file comes last). Every service but migrate connects
+# to PgBouncer (postgresql://pgbouncer:6432/DATABASE_NAME) with DATABASE_POOLER set to its
+# pool mode; migrate keeps its direct route (DATABASE_URL, or MIGRATION_DATABASE_URL when
+# set), migrates, grants the roles and writes PgBouncer's auth_file, a SCRAM verifier per role
+# (`roles grant --create --pgbouncer-userlist`), into the volume pgbouncer_auth. PgBouncer
+# starts after it and checks the roles' passwords against that file (auth_type
+# scram-sha-256), then logs in to the server with the same SCRAM secret: no password is
+# stored in clear and none is given to PgBouncer.
+#
+# Settings (.env):
+#   PGBOUNCER_POOL_MODE            transaction (default) or session. In transaction mode the
+#                                  daemons poll for new jobs every QUEUE_POLL_SECS (no LISTEN).
+#   PGBOUNCER_DB_HOST/_DB_PORT     the server (default postgres:5432, the bundled one); your own
+#                                  must be reachable from db_net.
+#   PGBOUNCER_POOL_SIZE            server connections per role (default 10);
+#   PGBOUNCER_MAX_CLIENT_CONN      client connections in all (default 500).
+#   PGBOUNCER_SERVER_TLS_SSLMODE   TLS to the server: prefer (default), require, verify-ca or
+#                                  verify-full; PGBOUNCER_SERVER_TLS_CA_FILE the CA's file,
+#                                  mounted into the container (an override of your own).
+# After a role's password changes (`roles grant --rotate`), migrate rewrites the file:
+# reload PgBouncer (`docker compose kill -s HUP pgbouncer`).
+#
+# The daemon and the media worker reach PgBouncer on internal networks of their own
+# (daemon_db, media_db), never the database's network: a database on another host then needs no
+# route from them. The image's entry point writes pgbouncer.ini from the variables below into
+# a tmpfs; it runs as the service's user, without the `user` line it would add.
+# edoburu/pgbouncer:v1.26.1-p0 (PgBouncer 1.26.1), pinned by the multi-platform index digest;
+# to update: `docker buildx imagetools inspect edoburu/pgbouncer:<tag>`.
+x-pooled: &pooled
+  DATABASE_URL: postgresql://pgbouncer:6432/${DATABASE_NAME:-speech}
+  DATABASE_POOLER: ${PGBOUNCER_POOL_MODE:-transaction}
+
+services:
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.26.1-p0@sha256:488422e38cff912895d0d65d8963fcd306e6ac589a724398b6eb8e294e94d624
+    user: "10005:10005"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - /entrypoint.sh true > /dev/null && sed -i '/^user = /d' /etc/pgbouncer/pgbouncer.ini && exec pgbouncer /etc/pgbouncer/pgbouncer.ini
+    environment:
+      DB_HOST: ${PGBOUNCER_DB_HOST:-postgres}
+      DB_PORT: ${PGBOUNCER_DB_PORT:-5432}
+      LISTEN_PORT: "6432"
+      POOL_MODE: ${PGBOUNCER_POOL_MODE:-transaction}
+      AUTH_TYPE: scram-sha-256
+      AUTH_FILE: /data/pgbouncer/userlist.txt
+      DEFAULT_POOL_SIZE: ${PGBOUNCER_POOL_SIZE:-10}
+      MAX_CLIENT_CONN: ${PGBOUNCER_MAX_CLIENT_CONN:-500}
+      # The service prepares no statements (psycopg's prepare_threshold is off).
+      MAX_PREPARED_STATEMENTS: "0"
+      SERVER_RESET_QUERY: DISCARD ALL
+      SERVER_TLS_SSLMODE: ${PGBOUNCER_SERVER_TLS_SSLMODE:-prefer}
+      SERVER_TLS_CA_FILE: ${PGBOUNCER_SERVER_TLS_CA_FILE:-}
+    read_only: true
+    tmpfs:
+      - /etc/pgbouncer:size=1m,mode=0700,uid=10005,gid=10005
+    volumes:
+      - pgbouncer_auth:/data/pgbouncer:ro
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    networks: [db_net, daemon_db, media_db]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "6432"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  migrate:
+    command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create --pgbouncer-userlist /data/pgbouncer/userlist.txt"]
+    volumes:
+      - pgbouncer_auth:/data/pgbouncer
+
+  api:
+    environment: *pooled
+    depends_on:
+      pgbouncer: {condition: service_healthy}
+
+  realtime:
+    environment: *pooled
+    depends_on:
+      pgbouncer: {condition: service_healthy}
+
+  daemon:
+    environment: *pooled
+    depends_on:
+      pgbouncer: {condition: service_healthy}
+
+  media:
+    environment: *pooled
+    depends_on:
+      pgbouncer: {condition: service_healthy}
+
+  housekeeper:
+    environment: *pooled
+    depends_on:
+      pgbouncer: {condition: service_healthy}
+
+volumes:
+  pgbouncer_auth:
+
+networks:
+  # PgBouncer's own internal networks towards the inference daemon and the media worker.
+  daemon_db: !override
+    internal: true
+  media_db: !override
+    internal: true
