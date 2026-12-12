@@ -20,9 +20,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from specivo_speech.core.settings import HousekeeperSettings, RetentionSettings, Settings
-from specivo_speech.core.settings_observability import ObservabilitySettings
-
 DEPLOY = Path(__file__).resolve().parent.parent / "deploy"
 OBSERVABILITY = DEPLOY / "observability"
 PROBE_PORT = "9400"
@@ -203,67 +200,6 @@ def test_the_env_example_lists_the_role_passwords() -> None:
         assert f"#SPEECH_DB_PASSWORD_{role}=" in lines
 
 
-# --- the retention settings ---------------------------------------------------------------------
-
-# The services that read RETENTION_*, with the settings class each one reads them through
-# (migrate also runs the operator's commands: ``tenants set``, ``tenants usage``, ``retention``).
-RETENTION_READERS: dict[str, type[RetentionSettings]] = {
-    "api": Settings,
-    "housekeeper": HousekeeperSettings,
-    "migrate": RetentionSettings,
-}
-
-
-@pytest.mark.parametrize("reader", sorted(RETENTION_READERS))
-@pytest.mark.parametrize("profile", sorted(PROFILES))
-def test_every_retention_setting_reaches_the_services_that_read_it(profile: str, reader: str) -> None:
-    """A setting that a compose file does not pass is ignored in silence, and the housekeeper
-    then deletes by its default. cpu-server hands over the whole .env; the others list each
-    setting, with the default of the settings class (also for an empty value)."""
-    services = _load(PROFILES[profile][0])["services"]
-    service = services.get(reader) or services[f"speech-{reader}"]
-    environment = service.get("environment") or {}
-    for name in RetentionSettings.model_fields:
-        field = RETENTION_READERS[reader].model_fields[name]
-        assert field.alias, name
-        if service.get("env_file") == ".env":
-            assert field.alias not in environment, "it would win over .env"
-        else:
-            assert environment.get(field.alias) == f"${{{field.alias}:-{field.default}}}", field.alias
-
-
-# --- the log and tracing settings -----------------------------------------------------------------
-
-LOG_AND_TRACING = ("log_format", "log_level", "otel_enabled", "otel_service_name")
-# The OpenTelemetry SDK's own variables: passed on as they are, or not at all (an empty value
-# would be a setting to the SDK).
-SDK_VARIABLES = {
-    "OTEL_RESOURCE_ATTRIBUTES",
-    "OTEL_TRACES_SAMPLER",
-    "OTEL_TRACES_SAMPLER_ARG",
-    *(f"OTEL_EXPORTER_OTLP_{name}" for name in ("ENDPOINT", "HEADERS", "TIMEOUT", "COMPRESSION", "CERTIFICATE")),
-}
-
-
-@pytest.mark.parametrize(
-    "file", ["cpu-server/compose.yml", "local/compose.yml", "gpu-vm/compose.yml", "gpu-vm/compose.pool.yml"]
-)
-def test_the_log_and_tracing_settings_reach_every_service(file: str) -> None:
-    """As for RETENTION_*: from the whole .env, or each with the settings class's default."""
-    for service, spec in _load(DEPLOY / file)["services"].items():
-        environment = spec.get("environment") or {}
-        given = {name: value for name, value in environment.items() if name.startswith(("LOG_", "OTEL_"))}
-        if spec.get("env_file") == ".env":
-            assert given == {}, f"{service}: it would win over .env"
-            continue
-        expected: dict[str, str | None] = dict.fromkeys(SDK_VARIABLES)
-        for name in LOG_AND_TRACING:
-            field = ObservabilitySettings.model_fields[name]
-            default = str(field.default).lower() if isinstance(field.default, bool) else field.default
-            expected[str(field.alias)] = f"${{{field.alias}:-{default}}}"
-        assert given == expected, service
-
-
 # --- the database overlays: every combination, rendered by `docker compose config` -------------
 
 OWNER_PASSWORD = "owner-password-for-the-render"
@@ -290,20 +226,24 @@ def _render(profile: str, overlays: list[str], tmp_path: Path) -> dict:
     to an empty .env (cpu-server reads one through env_file)."""
     for path in (DEPLOY / profile).glob("compose*.yml"):
         shutil.copy(path, tmp_path / path.name)
-    (tmp_path / ".env").write_text("")
-    env = {
-        **{k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "DATABASE_", "PGBOUNCER_", "SPEECH_"))},
-        "IMAGE_TAG": "test",
+    # The containers read the database settings from .env (env_file); the compose files read them
+    # for interpolation from the same file.
+    values = {
         "DATABASE_URL": "postgresql://db.example.test:5432/speech",
         "DATABASE_PASSWORD": OWNER_PASSWORD,
         **{
             f"SPEECH_DB_PASSWORD_{r}": f"{r.lower()}-password"
             for r in ("API", "REALTIME", "WORKER", "MEDIA", "HOUSEKEEPER")
         },
-        "PGBOUNCER_SERVER_TLS_SSLMODE": "disable" if "compose.postgres.yml" in overlays else "verify-full",
+        "IMAGE_TAG": "test",
         "S3_BUCKET": "b",
         "S3_ACCESS_KEY_ID": "k",
         "S3_SECRET_ACCESS_KEY": "s",
+    }
+    (tmp_path / ".env").write_text("".join(f"{name}={value}\n" for name, value in values.items()))
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "DATABASE_", "PGBOUNCER_", "SPEECH_"))},
+        "PGBOUNCER_SERVER_TLS_SSLMODE": "disable" if "compose.postgres.yml" in overlays else "verify-full",
     }
     files = [arg for name in ["compose.yml", *overlays] for arg in ("-f", name)]
     profiles = ["--profile", "realtime", "--profile", "daemon"]
@@ -425,6 +365,336 @@ def test_the_bundled_database_gets_an_owner_that_is_no_superuser(profile: str, t
     assert statements.strip().startswith("SET log_min_error_statement = panic;")
     assert "--single-transaction" in script and "VERBOSITY=terse" in script
     assert "-h 127.0.0.1" in postgres["healthcheck"]["test"][-1]
+
+
+# --- every setting of .env.example, through env_file ----------------------------------------------
+
+ENV_EXAMPLE = DEPLOY.parent / ".env.example"
+SRC = DEPLOY.parent / "src" / "specivo_speech"
+# The compose files of the profiles (the base file of each; the pool is its own file).
+SENTINEL_FILES = {
+    "cpu-server": DEPLOY / "cpu-server" / "compose.yml",
+    "local": DEPLOY / "local" / "compose.yml",
+    "gpu-vm": DEPLOY / "gpu-vm" / "compose.yml",
+    "gpu-vm-pool": DEPLOY / "gpu-vm" / "compose.pool.yml",
+}
+# Read by no container: compose's own (the file to use, images, bind-mount paths, networks, the
+# PgBouncer and bundled-PostgreSQL overlays). A name here must not be read by the app.
+COMPOSE_ONLY = {
+    "COMPOSE_FILE": "the compose CLI's list of files (the -f options given win)",
+    "IMAGE_TAG": "the image tag of the services (interpolation)",
+    "SPECIVO_SPEECH_IMAGE": "the image of the services (interpolation)",
+    "SPEECH_DATA_DIR": "the host directory of the bind mounts (interpolation)",
+    "MODELS_HOST_DIR": "the host directory of the models mount (interpolation)",
+    "SPEECH_DB_NETWORK": "the name of the database network (compose)",
+    "SPEECH_DAEMON_DB_NETWORK": "the name of the daemon's database network (compose)",
+    "SPEECH_MEDIA_DB_NETWORK": "the name of the media worker's database network (compose)",
+    "MEDIA_DB_NETWORK": "the name of the media worker's database network (cpu-server)",
+    "SPEECH_METRICS_NETWORKS": "the prefix of the metrics networks' names (compose)",
+    "DATABASE_NAME": "the database name of the bundled PostgreSQL and PgBouncer overlays",
+    "PGBOUNCER_POOL_MODE": "the PgBouncer overlay (compose)",
+    "PGBOUNCER_DB_HOST": "the PgBouncer overlay (compose)",
+    "PGBOUNCER_DB_PORT": "the PgBouncer overlay (compose)",
+    "PGBOUNCER_POOL_SIZE": "the PgBouncer overlay (compose)",
+    "PGBOUNCER_MAX_CLIENT_CONN": "the PgBouncer overlay (compose)",
+    "PGBOUNCER_SERVER_TLS_SSLMODE": "the PgBouncer overlay (compose)",
+    "PGBOUNCER_SERVER_TLS_CA_FILE": "the PgBouncer overlay: a host file (compose)",
+    "PGBOUNCER_CLIENT_TLS_SSLMODE": "the PgBouncer overlay (compose)",
+    "PGBOUNCER_CLIENT_TLS_CERT_FILE": "the PgBouncer overlay: a host file (compose)",
+    "PGBOUNCER_CLIENT_TLS_KEY_FILE": "the PgBouncer overlay: a host file (compose)",
+}
+# Read by a library, not by a setting of the app.
+LIBRARY_READ = {"HF_ENDPOINT"}
+# The database role prefix: the same in every profile, so the sentinel is replaced by it.
+PLAIN = {"DB_ROLE_PREFIX": "speech_"}
+
+ROLES = {"migrate", "api", "realtime", "daemon", "media", "housekeeper", "models"}
+ROLE_PASSWORD = {
+    "api": "SPEECH_DB_PASSWORD_API",
+    "realtime": "SPEECH_DB_PASSWORD_REALTIME",
+    "daemon": "SPEECH_DB_PASSWORD_WORKER",
+    "media": "SPEECH_DB_PASSWORD_MEDIA",
+    "housekeeper": "SPEECH_DB_PASSWORD_HOUSEKEEPER",
+}
+ROLE_USER = {"api": "api", "realtime": "realtime", "daemon": "worker", "media": "media", "housekeeper": "housekeeper"}
+ALL_ROLE_PASSWORDS = tuple(sorted(ROLE_PASSWORD.values()))
+WEBHOOK = ("SPEECH_SECRET_KEY", "SPEECH_PREVIOUS_SECRET_KEYS")
+S3 = ("S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY")
+# The secrets each role holds as its own values (any other it must not hold: blank in its container).
+# The owner's password is migrate's own; every other role gets only its own password, as its
+# DATABASE_PASSWORD (checked below). The webhook key: the API (webhooks, vendor credentials, URL
+# fetches) and the housekeeper (delivery, fetches); the inference daemon gets it from the
+# remote-engines overlay only. The blob store's keys: every role that reads or writes blobs.
+RAW_HOLDS: dict[str, set[str]] = {
+    "migrate": {"DATABASE_PASSWORD", *ALL_ROLE_PASSWORDS},
+    "api": {*WEBHOOK, *S3},
+    "realtime": set(),
+    "daemon": set(S3),
+    "media": set(S3),
+    "housekeeper": {*WEBHOOK, *S3},
+    "models": {"HF_TOKEN"},
+}
+SECRETS = {"DATABASE_PASSWORD", *ALL_ROLE_PASSWORDS, *WEBHOOK, *S3, "HF_TOKEN"}
+# Mounted into no container: every *_FILE setting and the S3 CA bundle (a host path).
+BLANK_EVERYWHERE = {
+    "DATABASE_PASSWORD_FILE",
+    "HF_TOKEN_FILE",
+    "S3_CA_BUNDLE",
+    "SPEECH_SECRET_KEY_FILE",
+    "SPEECH_PREVIOUS_SECRET_KEYS_FILE",
+    "S3_ACCESS_KEY_ID_FILE",
+    "S3_SECRET_ACCESS_KEY_FILE",
+    *(f"{name}_FILE" for name in ALL_ROLE_PASSWORDS),
+}
+# The values the compose files set for a container (a literal, not the .env's value), per profile
+# and role; each name needs its reason in REASONS.
+# (profile, role, name) -> the value the compose file gives the container (generated from the
+# rendered files, see REASONS for why).
+OVERRIDES: dict[tuple[str, str, str], str] = {
+    ("cpu-server", "models", "DEVICE"): "cpu",
+    ("cpu-server", "models", "MODELS_DIR"): "/models",
+    ("cpu-server", "api", "MIGRATE_ON_START"): "false",
+    ("cpu-server", "api", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("cpu-server", "api", "METRICS_PORT"): "9400",
+    ("cpu-server", "api", "METRICS_HOST"): "0.0.0.0",
+    ("cpu-server", "daemon", "MIGRATE_ON_START"): "false",
+    ("cpu-server", "daemon", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("cpu-server", "daemon", "SCRATCH_DIR"): "/data/scratch",
+    ("cpu-server", "daemon", "DEVICE"): "cpu",
+    ("cpu-server", "daemon", "COMPUTE_TYPE"): "int8",
+    ("cpu-server", "daemon", "WORKER_POOLS"): "inference",
+    ("cpu-server", "daemon", "MODELS_DIR"): "/models",
+    ("cpu-server", "daemon", "MODELS_READ_ONLY"): "true",
+    ("cpu-server", "daemon", "METRICS_PORT"): "9400",
+    ("cpu-server", "daemon", "METRICS_HOST"): "0.0.0.0",
+    ("cpu-server", "housekeeper", "MIGRATE_ON_START"): "false",
+    ("cpu-server", "housekeeper", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("cpu-server", "housekeeper", "METRICS_PORT"): "9400",
+    ("cpu-server", "housekeeper", "METRICS_HOST"): "0.0.0.0",
+    ("cpu-server", "media", "MIGRATE_ON_START"): "false",
+    ("cpu-server", "media", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("cpu-server", "media", "SCRATCH_DIR"): "/data/scratch",
+    ("cpu-server", "media", "WORKER_POOLS"): "media",
+    ("cpu-server", "media", "MEDIA_THREADS"): "1",
+    ("cpu-server", "media", "METRICS_PORT"): "9400",
+    ("cpu-server", "media", "METRICS_HOST"): "0.0.0.0",
+    ("cpu-server", "realtime", "MIGRATE_ON_START"): "false",
+    ("cpu-server", "realtime", "DEVICE"): "cpu",
+    ("cpu-server", "realtime", "MODELS_DIR"): "/models",
+    ("cpu-server", "realtime", "MODELS_READ_ONLY"): "true",
+    ("cpu-server", "realtime", "REALTIME_HOST"): "0.0.0.0",
+    ("cpu-server", "realtime", "REALTIME_PORT"): "8000",
+    ("cpu-server", "realtime", "METRICS_PORT"): "9400",
+    ("cpu-server", "realtime", "METRICS_HOST"): "0.0.0.0",
+    ("local", "api", "ENVIRONMENT"): "development",
+    ("local", "api", "MIGRATE_ON_START"): "false",
+    ("local", "api", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("local", "api", "METRICS_PORT"): "9400",
+    ("local", "api", "METRICS_HOST"): "0.0.0.0",
+    ("local", "daemon", "ENVIRONMENT"): "development",
+    ("local", "daemon", "MIGRATE_ON_START"): "false",
+    ("local", "daemon", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("local", "daemon", "SCRATCH_DIR"): "/data/scratch",
+    ("local", "daemon", "DEVICE"): "cpu",
+    ("local", "daemon", "COMPUTE_TYPE"): "int8",
+    ("local", "daemon", "WORKER_POOLS"): "inference",
+    ("local", "daemon", "MODELS_DIR"): "/models",
+    ("local", "daemon", "MODELS_READ_ONLY"): "true",
+    ("local", "daemon", "METRICS_PORT"): "9400",
+    ("local", "daemon", "METRICS_HOST"): "0.0.0.0",
+    ("local", "housekeeper", "ENVIRONMENT"): "development",
+    ("local", "housekeeper", "MIGRATE_ON_START"): "false",
+    ("local", "housekeeper", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("local", "housekeeper", "METRICS_PORT"): "9400",
+    ("local", "housekeeper", "METRICS_HOST"): "0.0.0.0",
+    ("local", "media", "ENVIRONMENT"): "development",
+    ("local", "media", "MIGRATE_ON_START"): "false",
+    ("local", "media", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("local", "media", "SCRATCH_DIR"): "/data/scratch",
+    ("local", "media", "WORKER_POOLS"): "media",
+    ("local", "media", "MEDIA_THREADS"): "1",
+    ("local", "media", "METRICS_PORT"): "9400",
+    ("local", "media", "METRICS_HOST"): "0.0.0.0",
+    ("local", "migrate", "ENVIRONMENT"): "development",
+    ("local", "migrate", "MIGRATE_ON_START"): "false",
+    ("local", "migrate", "METRICS_PORT"): "9400",
+    ("local", "migrate", "METRICS_HOST"): "0.0.0.0",
+    ("local", "models", "DEVICE"): "cpu",
+    ("local", "models", "MODELS_DIR"): "/models",
+    ("local", "realtime", "ENVIRONMENT"): "development",
+    ("local", "realtime", "MIGRATE_ON_START"): "false",
+    ("local", "realtime", "MODELS_DIR"): "/models",
+    ("local", "realtime", "MODELS_READ_ONLY"): "true",
+    ("local", "realtime", "REALTIME_HOST"): "0.0.0.0",
+    ("local", "realtime", "REALTIME_PORT"): "8000",
+    ("local", "realtime", "METRICS_PORT"): "9400",
+    ("local", "realtime", "METRICS_HOST"): "0.0.0.0",
+    ("gpu-vm", "api", "MIGRATE_ON_START"): "false",
+    ("gpu-vm", "api", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("gpu-vm", "api", "METRICS_PORT"): "9400",
+    ("gpu-vm", "api", "METRICS_HOST"): "0.0.0.0",
+    ("gpu-vm", "daemon", "MIGRATE_ON_START"): "false",
+    ("gpu-vm", "daemon", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("gpu-vm", "daemon", "WORKER_POOLS"): "inference",
+    ("gpu-vm", "daemon", "MODELS_DIR"): "/models",
+    ("gpu-vm", "daemon", "MODELS_READ_ONLY"): "true",
+    ("gpu-vm", "daemon", "METRICS_PORT"): "9400",
+    ("gpu-vm", "daemon", "METRICS_HOST"): "0.0.0.0",
+    ("gpu-vm", "housekeeper", "MIGRATE_ON_START"): "false",
+    ("gpu-vm", "housekeeper", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("gpu-vm", "housekeeper", "METRICS_PORT"): "9400",
+    ("gpu-vm", "housekeeper", "METRICS_HOST"): "0.0.0.0",
+    ("gpu-vm", "media", "MIGRATE_ON_START"): "false",
+    ("gpu-vm", "media", "BLOB_LOCAL_DIR"): "/data/blobs",
+    ("gpu-vm", "media", "SCRATCH_DIR"): "/data/scratch",
+    ("gpu-vm", "media", "WORKER_POOLS"): "media",
+    ("gpu-vm", "media", "MEDIA_THREADS"): "1",
+    ("gpu-vm", "media", "METRICS_PORT"): "9400",
+    ("gpu-vm", "media", "METRICS_HOST"): "0.0.0.0",
+    ("gpu-vm", "migrate", "MIGRATE_ON_START"): "false",
+    ("gpu-vm", "migrate", "METRICS_PORT"): "9400",
+    ("gpu-vm", "migrate", "METRICS_HOST"): "0.0.0.0",
+    ("gpu-vm", "models", "MODELS_DIR"): "/models",
+    ("gpu-vm-pool", "daemon", "MIGRATE_ON_START"): "false",
+    ("gpu-vm-pool", "daemon", "BLOB_STORE"): "s3",
+    ("gpu-vm-pool", "daemon", "WORKER_POOLS"): "inference",
+    ("gpu-vm-pool", "daemon", "MODELS_DIR"): "/models",
+    ("gpu-vm-pool", "daemon", "MODELS_READ_ONLY"): "true",
+    ("gpu-vm-pool", "daemon", "METRICS_PORT"): "9400",
+    ("gpu-vm-pool", "daemon", "METRICS_HOST"): "0.0.0.0",
+    ("gpu-vm-pool", "models", "MODELS_DIR"): "/models",
+}
+REASONS: dict[str, str] = {
+    "METRICS_PORT": "the probe port of every process: on its internal metrics network only",
+    "METRICS_HOST": "the probe port listens on every interface of its container",
+    "MIGRATE_ON_START": "the schema is migrated by the migrate service, never by a process",
+    "BLOB_LOCAL_DIR": "the blob volume inside the container (BLOB_STORE=local); the host path is compose's",
+    "SCRATCH_DIR": "the scratch volume inside the container",
+    "DEVICE": "the engines of this container: CPU in the CPU profiles and the local stack (GPU profiles keep .env's)",
+    "COMPUTE_TYPE": "int8 for the CPU daemon",
+    "WORKER_POOLS": "the pool the service serves (inference or media)",
+    "MODELS_DIR": "the models directory inside the container: /models, mounted there",
+    "MODELS_READ_ONLY": "the workers only read the models directory",
+    "REALTIME_HOST": "the realtime worker listens on every interface of its container (compose publishes the port)",
+    "REALTIME_PORT": "the container's port 8000, which compose publishes",
+    "MEDIA_THREADS": "one thread for the media tools in the container (its CPU quota)",
+    "ENVIRONMENT": "the local stack: its development passwords are accepted only there",
+    "BLOB_STORE": "the pool shares its blobs through S3: a local directory is not shared between hosts",
+}
+
+
+def _env_example_names() -> list[str]:
+    """Every setting of .env.example, commented-out ones too."""
+    names: list[str] = []
+    for line in ENV_EXAMPLE.read_text().splitlines():
+        match = re.match(r"^#?\s*([A-Z][A-Z0-9_]*)=", line)
+        if match and match.group(1) not in names:
+            names.append(match.group(1))
+    return names
+
+
+def _app_names() -> set[str]:
+    """Every environment name the app reads: an upper-case name in quotes in its source (the
+    aliases of the settings, and the names read in other ways, such as the tenant quotas)."""
+    names: set[str] = set()
+    for path in SRC.rglob("*.py"):
+        names.update(re.findall(r'["\']([A-Z][A-Z0-9_]{2,})["\']', path.read_text()))
+    return names
+
+
+def _sentinel(name: str) -> str:
+    """A value that no other setting has (a path where the name says one: compose mounts it)."""
+    if name.endswith("_DIR") or name == "S3_CA_BUNDLE":
+        return f"/sentinel/{name.lower()}"
+    return f"sentinel-{name.lower()}"
+
+
+def _render_with_sentinels(source: Path, tmp_path: Path) -> dict:
+    """The compose files of ``source`` with a .env in which every name of .env.example has its
+    sentinel, rendered by ``docker compose config`` with every profile on."""
+    for path in source.parent.glob("compose*.yml"):
+        shutil.copy(path, tmp_path / path.name)
+    # IMAGE_TAG and SPECIVO_SPEECH_IMAGE are set by the operator, not listed in .env.example.
+    values = {name: _sentinel(name) for name in [*_env_example_names(), "IMAGE_TAG", "SPECIVO_SPEECH_IMAGE"]}
+    values.update(PLAIN)
+    (tmp_path / ".env").write_text("".join(f"{name}={value}\n" for name, value in values.items()))
+    # Compose takes a value from the shell before the .env: the sentinels must be the only ones.
+    env = {k: v for k, v in os.environ.items() if k not in values and not k.startswith("COMPOSE_")}
+    result = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-p",
+            "sentinels",
+            "-f",
+            source.name,
+            "--profile",
+            "realtime",
+            "--profile",
+            "daemon",
+            "--profile",
+            "tools",
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _role(service: str) -> str:
+    return service.removeprefix("speech-")
+
+
+@_compose
+@pytest.mark.parametrize("profile", sorted(SENTINEL_FILES))
+def test_every_setting_of_the_env_example_reaches_the_containers_that_need_it(profile: str, tmp_path: Path) -> None:
+    """The .env next to a compose file reaches every container through env_file. Each name of
+    .env.example is given a sentinel: every container must see it, unless the file blanks it (a
+    secret the service does not hold, a *_FILE) or sets it for the container itself (OVERRIDES,
+    each with a reason). The secrets: each container holds exactly what RAW_HOLDS says."""
+    names = _env_example_names()
+    app = _app_names() | LIBRARY_READ
+    unknown = [n for n in names if n not in app and n not in COMPOSE_ONLY and not n.startswith("OTEL_")]
+    assert not unknown, f"classify these names (app setting or COMPOSE_ONLY): {unknown}"
+    assert not set(COMPOSE_ONLY) & app, "a COMPOSE_ONLY name is read by the app"
+    assert all(reason for reason in REASONS.values())
+    services = _render_with_sentinels(SENTINEL_FILES[profile], tmp_path)["services"]
+    assert services, profile
+    for service, spec in services.items():
+        role = _role(service)
+        env = spec.get("environment") or {}
+        assert role in ROLES, service
+        for name in sorted(SECRETS - {"DATABASE_PASSWORD"}):
+            if name in RAW_HOLDS[role]:
+                assert env.get(name) == _sentinel(name), f"{role} must hold {name}"
+            else:
+                assert not env.get(name), f"{role} must not hold {name}"
+        if role == "migrate":
+            owner = _sentinel("DATABASE_PASSWORD")
+        else:
+            owner = _sentinel(ROLE_PASSWORD[role]) if role in ROLE_PASSWORD else ""
+        assert env.get("DATABASE_PASSWORD", "") == owner, f"{role}: its own database password only"
+        if role in ROLE_USER:
+            assert env.get("DATABASE_USER") == f"speech_{ROLE_USER[role]}", role
+        elif role == "migrate":
+            assert env.get("DATABASE_USER") == _sentinel("DATABASE_USER"), "the schema owner"
+        for name in BLANK_EVERYWHERE:
+            assert not env.get(name), f"{role}: {name} is not mounted"
+        for name in names:
+            if name in SECRETS | BLANK_EVERYWHERE | set(COMPOSE_ONLY) | set(PLAIN) | {"DATABASE_USER"}:
+                continue
+            if (profile, role, name) in OVERRIDES:
+                assert env.get(name) == OVERRIDES[(profile, role, name)], (role, name)
+                assert name in REASONS, f"{name}: an override needs its reason"
+            else:
+                assert env.get(name) == _sentinel(name), f"{role} does not get {name} from .env"
 
 
 def _has_read_only_root(service: dict) -> bool:
