@@ -30,6 +30,7 @@ from specivo_speech.store.tables import (
     vendor_credentials,
     webhook_deliveries,
     webhook_endpoints,
+    webhook_send_buckets,
 )
 from specivo_speech.store.types import utc_after, utcnow
 
@@ -46,6 +47,7 @@ _ORDER: tuple[Table, ...] = (
     url_fetches,
     files,
     recognize_calls,
+    webhook_send_buckets,
     api_keys,
     vendor_credentials,
 )

@@ -32,7 +32,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from specivo_speech.api import rate_limit, throttle_audit
 from specivo_speech.api.auth import KEY_CHECKS, Principal, Restriction, authenticate, check_restrictions, record_use
-from specivo_speech.api.v1.errors import ApiError, ErrorCode
+from specivo_speech.api.v1.errors import ApiError, ErrorCode, rate_limited
 from specivo_speech.api.v1.settings import ApiSettings
 from specivo_speech.core import actor, keys, metrics
 from specivo_speech.core.settings import Settings
@@ -45,16 +45,6 @@ _bearer = HTTPBearer(auto_error=False, description="An API key, `ssk_...`.")
 
 def unauthorized() -> ApiError:
     return ApiError(401, ErrorCode.UNAUTHORIZED, "A valid API key is required.", headers={"WWW-Authenticate": "Bearer"})
-
-
-def _rate_limited(retry_after: int, headers: dict[str, str] | None = None) -> ApiError:
-    return ApiError(
-        429,
-        ErrorCode.RATE_LIMITED,
-        "Too many requests; retry after the time in Retry-After.",
-        retryable=True,
-        headers={**(headers or {}), "Retry-After": str(retry_after)},
-    )
 
 
 async def _authenticated(
@@ -72,7 +62,7 @@ async def _authenticated(
     if wait is not None:
         metrics.RATE_LIMIT_REFUSALS.labels(FAILED_KEYS).inc()
         await throttle_audit.throttled(host, wait)
-        raise _rate_limited(wait)
+        raise rate_limited(wait)
     _refuse_again(request, key_hash, host, settings)
     principal = await authenticate(token)
     if principal is None:
@@ -116,7 +106,7 @@ def _answer(request: Request, verdict: rate_limit.Verdict) -> None:
     if not verdict.allowed:
         for name in verdict.refused_by:
             metrics.RATE_LIMIT_REFUSALS.labels(metrics.label(name)).inc()
-        raise _rate_limited(verdict.retry_after, verdict.headers)
+        raise rate_limited(verdict.retry_after, verdict.headers)
 
 
 def require(scope: str) -> Callable[..., Awaitable[Principal]]:
@@ -160,37 +150,16 @@ require_admin = require("admin")
 
 WebhookAdmin = Annotated[Principal, Depends(require_webhooks)]
 
-# The bucket of `test` and `redeliver` (``WEBHOOK_SENDS_PER_MINUTE``), per tenant.
-WEBHOOK_SENDS = "webhook_sends"
-
-
-async def require_webhook_send(request: Request, principal: WebhookAdmin, settings: ApiSettings) -> Principal:
-    """A key with ``webhooks`` whose tenant has a token left for one more `test` or
-    `redeliver` (they make the deployment call a receiver now), or 429 ``rate_limited``
-    with ``Retry-After``; the bucket shows in the ``RateLimit`` headers as ``webhook_sends``."""
-    per_minute = settings.webhook_sends_per_minute
-    if per_minute <= 0:
-        return principal
-    verdict = rate_limit.BUCKETS.check([rate_limit.Limit(WEBHOOK_SENDS, principal.tenant.tenant_id, per_minute)])
-    shown = {k: v for k, v in verdict.headers.items() if k != "Retry-After"}
-    request.state.rate_limit_headers = rate_limit.merge_headers(
-        getattr(request.state, "rate_limit_headers", None), shown
-    )
-    if not verdict.allowed:
-        metrics.RATE_LIMIT_REFUSALS.labels(WEBHOOK_SENDS).inc()
-        raise _rate_limited(verdict.retry_after, {**request.state.rate_limit_headers})
-    return principal
-
-
 Reader = Annotated[Principal, Depends(require_read)]
 Writer = Annotated[Principal, Depends(require_batch)]
 Operator = Annotated[Principal, Depends(require_operator)]
-WebhookSender = Annotated[Principal, Depends(require_webhook_send)]
 Admin = Annotated[Principal, Depends(require_admin)]
 
 
 def prime_metrics(*, webhook_sends: bool) -> None:
     """``speech_rate_limit_refusals_total`` of every limit this process applies, at 0
     (``webhook_sends``: the API process, which serves `test` and `redeliver`)."""
-    limits = [FAILED_KEYS, rate_limit.KEY_LIMIT, rate_limit.TENANT_LIMIT] + ([WEBHOOK_SENDS] if webhook_sends else [])
+    limits = [FAILED_KEYS, rate_limit.KEY_LIMIT, rate_limit.TENANT_LIMIT] + (
+        [rate_limit.WEBHOOK_SENDS] if webhook_sends else []
+    )
     metrics.prime(metrics.RATE_LIMIT_REFUSALS, [(name,) for name in limits])

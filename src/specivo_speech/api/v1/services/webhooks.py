@@ -37,6 +37,7 @@ from specivo_speech.api.v1.schemas.webhooks import (
     WebhookEndpointWithSecret,
 )
 from specivo_speech.api.v1.services import audit_trail
+from specivo_speech.api.v1.services.webhook_sends import SendLimit
 from specivo_speech.core import webhook_events as events
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
@@ -305,9 +306,8 @@ def _ping(conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID) -> We
     return webhook_deliveries.add(conn, tenant, new)
 
 
-async def test(tenant: TenantContext, endpoint_id: uuid.UUID) -> WebhookDelivery:
-    async with abegin(tenant) as conn:
-        return webhook_delivery(await conn.run_sync(_ping, tenant, endpoint_id))
+async def test(tenant: TenantContext, endpoint_id: uuid.UUID, limit: SendLimit) -> WebhookDelivery:
+    return webhook_delivery(await limit.send(tenant, _ping, endpoint_id))
 
 
 # -- a job's endpoint ---------------------------------------------------------------
@@ -372,7 +372,6 @@ def _redeliver(conn: Connection, tenant: TenantContext, delivery_id: uuid.UUID) 
     return webhook_deliveries.add(conn, tenant, new)
 
 
-async def redeliver(tenant: TenantContext, delivery_id: uuid.UUID) -> WebhookDelivery:
+async def redeliver(tenant: TenantContext, delivery_id: uuid.UUID, limit: SendLimit) -> WebhookDelivery:
     """A new delivery of the same event (same ``webhook-id``, same body) to the same endpoint."""
-    async with abegin(tenant) as conn:
-        return webhook_delivery(await conn.run_sync(_redeliver, tenant, delivery_id))
+    return webhook_delivery(await limit.send(tenant, _redeliver, delivery_id))

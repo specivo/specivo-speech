@@ -7713,7 +7713,7 @@
           "webhooks"
         ],
         "summary": "Send a ping event",
-        "description": "Queue a `ping` event to this endpoint (signed like every event); follow the delivery to see\nthe receiver's answer. `test` and `redeliver` together are limited per tenant (the deployment's\n`WEBHOOK_SENDS_PER_MINUTE`, 10 by default; bucket `webhook_sends` in the `RateLimit` headers):\nbeyond it 429 `rate_limited` with `Retry-After`.",
+        "description": "Queue a `ping` event to this endpoint (signed like every event); follow the delivery to see\nthe receiver's answer. `test` and `redeliver` together are limited per tenant (the deployment's\n`WEBHOOK_SENDS_PER_MINUTE`, 10 by default; bucket `webhook_sends` in the `RateLimit` headers):\nbeyond it 429 `rate_limited` with `Retry-After`. A call that queues no delivery (404, 409) does not\ncount.",
         "operationId": "test_endpoint_v1_webhook_endpoints__endpoint_id__test_post",
         "security": [
           {
@@ -8453,7 +8453,7 @@
           "webhooks"
         ],
         "summary": "Send a delivery again",
-        "description": "A new delivery of the same event (the same `webhook-id` and body, a fresh signature) to the\nsame endpoint, with a fresh retry schedule. Only once the original has ended (`succeeded` or\n`failed`): else 409 `webhook_delivery_pending`. Limited with `test` (`WEBHOOK_SENDS_PER_MINUTE`):\n429 `rate_limited`.",
+        "description": "A new delivery of the same event (the same `webhook-id` and body, a fresh signature) to the\nsame endpoint, with a fresh retry schedule. Only once the original has ended (`succeeded` or\n`failed`): else 409 `webhook_delivery_pending`. Limited with `test` (`WEBHOOK_SENDS_PER_MINUTE`):\n429 `rate_limited`; a 404 or 409 does not count.",
         "operationId": "redeliver_v1_webhook_deliveries__delivery_id__redeliver_post",
         "security": [
           {

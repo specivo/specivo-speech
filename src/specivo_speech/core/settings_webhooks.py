@@ -92,8 +92,9 @@ class WebhookSettings(SecretKeySettings):
     # deployment's, never widens it. Added in 0.3.0.
     egress_tenant_default: Literal["inherit", "none"] = Field(default="inherit", alias="EGRESS_TENANT_DEFAULT")
     webhook_max_endpoints_per_tenant: int = Field(default=20, ge=1, le=1000, alias="WEBHOOK_MAX_ENDPOINTS_PER_TENANT")
-    # `POST .../test` and `POST .../redeliver` of one tenant together, per minute and API
-    # process (a token bucket besides the general request limits); 0: no own limit. Added in 0.3.0.
+    # `POST .../test` and `POST .../redeliver` of one tenant together, per minute over
+    # all API processes (a bucket in the database, besides the general request limits); 0: no own
+    # limit. Added in 0.3.0.
     webhook_sends_per_minute: int = Field(default=10, ge=0, le=100_000, alias="WEBHOOK_SENDS_PER_MINUTE")
     # Housekeeper: `file.expiring` this many hours before a file's `expires_at`, to tenants
     # with an endpoint subscribed to it; 0: never sent. Added in 0.3.0.

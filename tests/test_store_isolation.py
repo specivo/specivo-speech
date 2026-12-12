@@ -52,6 +52,7 @@ from specivo_speech.store.repos import (
     vendor_credentials,
     webhook_deliveries,
     webhook_endpoints,
+    webhook_sends,
     workers,
 )
 from specivo_speech.store.repos._rows import identity
@@ -90,6 +91,7 @@ REPOSITORIES: tuple[ModuleType, ...] = (
     vendor_credentials,
     webhook_deliveries,
     webhook_endpoints,
+    webhook_sends,
     workers,
 )
 
@@ -306,6 +308,7 @@ def test_every_tenant_table_is_marked() -> None:
         "idempotency_keys",
         "webhook_endpoints",
         "webhook_deliveries",
+        "webhook_send_buckets",
         "deletion_receipts",
         "recognize_calls",
         "url_fetches",
@@ -724,6 +727,7 @@ WRITERS = {
     "webhook_endpoints.create",
     "webhook_deliveries.add",
     "deletions.record_jobs",
+    "webhook_sends.take",
     "deletions.announce_jobs",
     "deletions.record_purge",
     "url_fetches.add",
