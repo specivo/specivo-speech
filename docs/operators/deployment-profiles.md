@@ -197,7 +197,25 @@ model_unavailable`. Size each worker for the models it runs:
 - **The allocator.** The `cpu` image sets `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072`
   (since 0.3.0): glibc keeps freed memory in per-thread arenas by default, which the container's
   limit counts, so an unloaded model gave little memory back. Override both in the service's
-  `environment:` to tune them.
+  `environment:` to tune them. The figures below keep them: the settings hold about 240 MB less
+  anonymous memory once the models are loaded and about 40 MB less after they are unloaded, and
+  the runs agree more closely with each other.
+
+  | Point (container cgroup, MB) | With the settings: anonymous / total | Without: anonymous / total |
+  |---|---|---|
+  | Before the first job (no model loaded) | 220 / 328 | 223 / 335 |
+  | Right after the last model loaded (the job still running) | 873 / 1337 | 1117 / 1516 |
+  | After the job (models still loaded) | 957 / 1288 | 997 / 1247 |
+  | After unload (30 s without use) | 598 / 938 | 635 / 895 |
+
+  Measured on arm64 Linux in Docker Desktop (a VM of 6 vCPUs and 3.9 GB), with `whisper-base`
+  (int8, CPU), `silero-vad-v6` and the English aligner `wav2vec2-base-960h-en`: one synthetic
+  recording of 105 s with word timings, three runs of each setting. The daemon ran from the `cpu`
+  image with `MODEL_IDLE_UNLOAD_SECS=30`, and its cgroup's `memory.current` (total, including the
+  page cache of the model files) and the `anon` line of `memory.stat` (anonymous memory) were read
+  at each point. "Without" starts the daemon with `env -u MALLOC_ARENA_MAX -u
+  MALLOC_TRIM_THRESHOLD_`, so the process has neither variable. The figures are means of three
+  runs; the total varies by a few hundred MB between runs, the anonymous memory by less.
 - **Threads.** Keep `WHISPER_THREADS` and `TORCH_NUM_THREADS` at most the container's `cpus` (the
   example sets `2` on both workers). `TORCH_NUM_THREADS` limits every torch model of the process
   (GigaAM, the aligners, pyannote); without it they follow the host's cores, not the
