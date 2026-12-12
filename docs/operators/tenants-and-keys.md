@@ -32,7 +32,7 @@ specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
   ([Retention and deletion](retention.md)).
 - `purge` (added in 0.2.0) deletes the tenant and everything it stored. Its keys stop at once;
   the housekeeper deletes the data on its next sweep and leaves one receipt with the counts.
-  Only `usage_records` are kept. It cannot be undone; `--yes` is required.
+  Only `usage_records` are kept, until their window ends (`RETENTION_USAGE_MONTHS`). It cannot be undone; `--yes` is required.
 - `--quota name=value` (added in 0.3.0, repeatable) sets one of the tenant's own quotas:
   `max_priority`, `requests_per_minute`, `max_queued_jobs`, `max_queued_audio_hours`,
   `max_running_jobs`, `audio_hours_per_day`, `audio_hours_per_month`,
@@ -43,7 +43,9 @@ specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
   the deployment's default.
 - `tenants usage` sums the tenant's usage records: `--from` (default: the start of this UTC
   month) and `--to` (exclusive, default: now) take an ISO date or time in UTC, `--group-by` a
-  comma list of `day`, `month`, `kind` and `model` (default `kind`).
+  comma list of `day`, `month`, `kind` and `model` (default `kind`). A period that starts before the
+  window of `RETENTION_USAGE_MONTHS` gets a note on stderr: its older records are deleted
+  ([Usage records](retention.md#usage-records)).
 - `--egress-allow` (added in 0.3.0) narrows the private networks the tenant's webhooks may call:
   a comma list of CIDRs inside `EGRESS_ALLOW_CIDRS`, `none` for public addresses only, or
   `default` to follow `EGRESS_TENANT_DEFAULT` ([Outbound requests](../security/egress.md)).

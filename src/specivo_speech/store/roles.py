@@ -167,8 +167,9 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "tenants": _READ,
         "usage_records": g("SI"),
     },
-    # The housekeeper: retention, purges (every tenant table but usage records), the blob
-    # sweep, webhook delivery, gauges, and the audit log's expiry (through the function).
+    # The housekeeper: retention (it alone deletes usage records, past their window), purges
+    # (every tenant table but usage records), the blob sweep, webhook delivery, gauges, and the
+    # audit log's expiry (through the function).
     "housekeeper": {
         "alembic_version": _READ,
         "api_keys": g("SD"),
@@ -185,7 +186,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "tenants": g("SU"),
         "transcripts": g("SUD"),
         "url_fetches": g("SUD"),
-        "usage_records": _READ,
+        "usage_records": g("SD"),
         "vendor_credentials": g("SD"),
         "webhook_deliveries": g("SIUD"),
         "webhook_endpoints": g("SUD"),

@@ -235,6 +235,10 @@ def _days(name: str, default: int) -> Any:
     return Field(default=default, ge=0, le=36500, alias=name)
 
 
+# The longest RETENTION_USAGE_MONTHS.
+_USAGE_MONTHS_MAX = 1200
+
+
 class RetentionSettings(SettingsBase):
     """Retention (``core.retention``): a default and a cap per kind; 0 = keep until
     deleted (a default of 0 needs a cap of 0; a cap of 0 is no cap). Added in 0.2.0."""
@@ -250,6 +254,20 @@ class RetentionSettings(SettingsBase):
     retention_job_days: int = _days("RETENTION_JOB_DAYS", 90)
     retention_job_max_days: int = _days("RETENTION_JOB_MAX_DAYS", 365)
     retention_receipt_days: int = _days("RETENTION_RECEIPT_DAYS", 365)
+    # Usage records: the current UTC month and this many before it (``core.retention.usage_kept_from``);
+    # 0: kept for ever. Added in 0.4.0.
+    retention_usage_months: int = Field(default=13, alias="RETENTION_USAGE_MONTHS")
+
+    @field_validator("retention_usage_months", mode="before")
+    @classmethod
+    def _whole_months(cls, value: Any) -> int:
+        text = str(value).strip()
+        if not (text.isascii() and text.isdigit() and int(text) <= _USAGE_MONTHS_MAX):
+            raise ValueError(
+                f"a whole number of months, 1 to {_USAGE_MONTHS_MAX} (the quotas need every usage record of the "
+                "current UTC month), or 0 to keep usage records for ever"
+            )
+        return int(text)
 
     @model_validator(mode="after")
     def _defaults_within_caps(self) -> RetentionSettings:
@@ -259,7 +277,7 @@ class RetentionSettings(SettingsBase):
     def retention_limits(self) -> Limits:
         caps = {k: "retention_{}_max_{}".format(*k.rsplit("_", 1)) for k in KINDS}
         pairs = {k: (getattr(self, f"retention_{k}"), getattr(self, caps[k])) for k in KINDS}
-        return Limits.configured(pairs, self.retention_receipt_days)
+        return Limits.configured(pairs, self.retention_receipt_days, self.retention_usage_months)
 
 
 class Settings(

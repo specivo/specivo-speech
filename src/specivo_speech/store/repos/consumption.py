@@ -4,7 +4,7 @@
   (a tenant's open jobs); the queue of a whole pool through ``ix_jobs_claim``, without the jobs
   of a suspended tenant (parked ones are not in that index).
 - **Usage in a period:** sums of ``usage_records`` since a UTC day or month started on
-  the database's clock, read through ``ix_usage_records_tenant_id_at``.
+  the database's clock, read from ``ix_usage_records_tenant_id_at_kind_audio_ms`` alone.
 - **Recognize audio of the day:** the usage records plus the calls in flight
   (``recognize_calls``).
 - **Storage:** the bytes of the tenant's files that are not deleted (recognition copies

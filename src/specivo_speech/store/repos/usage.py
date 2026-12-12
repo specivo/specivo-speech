@@ -8,11 +8,11 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, case, func, insert, null, select
+from sqlalchemy import Connection, case, delete, func, insert, null, select
 
 from specivo_speech.core import metrics, pools
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.scope import tenant_scoped
+from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import usage_records
 from specivo_speech.store.types import any_true, utc_trunc
 
@@ -113,6 +113,39 @@ def sums(
         UsageSum(row.period_start, row.kind, row.model_id, int(row.records), int(row.audio_ms), int(row.compute_ms))
         for row in conn.execute(stmt)
     ]
+
+
+@dataclass(frozen=True)
+class Expired:
+    """One page of ``expire``."""
+
+    deleted: int
+    last_id: int | None  # go on after this id; None: no old record in the page, stop
+
+
+@cross_tenant
+def expire(conn: Connection, before: datetime, after_id: int, limit: int) -> Expired:
+    """Delete the records from before ``before`` among the next ``limit`` after ``after_id``,
+    of every tenant, whatever its status.
+
+    Pages go by id, through the primary key: ids are given in the order the records are
+    written, so the oldest come first, no index on ``at`` is needed, and a page without an
+    old record means there are none left. (A few records out of order, after a clock step,
+    are deleted once they are old too.)"""
+    page = (
+        select(usage_records.c.id, usage_records.c.at)
+        .where(usage_records.c.id > after_id)
+        .order_by(usage_records.c.id)
+        .limit(limit)
+        .subquery()
+    )
+    last_id, old = conn.execute(select(func.max(page.c.id), func.count().filter(page.c.at < before))).one()
+    if not old:
+        return Expired(0, None)
+    stmt = delete(usage_records).where(
+        usage_records.c.id > after_id, usage_records.c.id <= last_id, usage_records.c.at < before
+    )
+    return Expired(conn.execute(stmt).rowcount, last_id)
 
 
 @tenant_scoped

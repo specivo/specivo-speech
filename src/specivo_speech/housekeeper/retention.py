@@ -31,6 +31,10 @@ waits for the next run). A row that fails is logged and skipped; the others go o
 7. **Webhook deliveries** and outbox events older than ``WEBHOOK_DELIVERIES_KEEP_DAYS``.
 8. **Expiry notices** (added in 0.3.0, ``housekeeper.notices``): ``file.expiring`` events
    for files that expire within ``WEBHOOK_FILE_EXPIRING_HOURS``.
+9. **Usage records** (added in 0.4.0) from before the window of ``RETENTION_USAGE_MONTHS``
+   (``core.retention.usage_kept_from``, on the database's clock), of every tenant, suspended
+   and purged ones too.
+10. **Audit rows** past the audit log's own retention.
 
 Every step finds its rows across tenants (``@cross_tenant``, through a partial index on
 the expiry) and deletes each tenant's rows in a transaction of that tenant, checking the
@@ -54,7 +58,7 @@ from typing import Any
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import metrics
 from specivo_speech.core.ids import time_bound
-from specivo_speech.core.retention import DAY, Limits
+from specivo_speech.core.retention import DAY, Limits, usage_kept_from
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.housekeeper import notices, purge
 from specivo_speech.store.engine import begin
@@ -68,6 +72,7 @@ from specivo_speech.store.repos import (
     recognize_calls,
     transcripts,
     url_fetches,
+    usage,
 )
 from specivo_speech.webhooks import dispatch
 
@@ -94,6 +99,7 @@ class RetentionReport:
     webhook_deliveries: int = 0
     url_fetches_expired: int = 0  # fetches by URL pending too long: failed, URL cleared
     expiry_notices: int = 0  # file.expiring events written
+    usage_records: int = 0
     tenants_purged: int = 0
     leftovers: int = 0  # purged tenants with rows or blobs of requests that were in flight
     blobs_removed: int = 0
@@ -112,6 +118,7 @@ _AUDITED = (
     "idempotency_keys",
     "webhook_deliveries",
     "url_fetches_expired",
+    "usage_records",
     "tenants_purged",
     "blobs_removed",
     "errors",
@@ -154,6 +161,7 @@ _DELETED_KINDS = (
     "receipts",
     "idempotency_keys",
     "webhook_deliveries",
+    "usage_records",
     "tenants_purged",
     "blobs_removed",
 )
@@ -232,6 +240,7 @@ class RetentionSweeper:
             ("recognize_calls", self._recognize_calls),
             ("webhook_deliveries", self._webhook_deliveries),
             ("expiry_notices", self._expiry_notices),
+            ("usage_records", self._usage_records),
             ("audit_log", self._audit_log),
         ]
 
@@ -464,3 +473,15 @@ class RetentionSweeper:
         written, failed = notices.notify_expiring(self.webhooks.expiring_notice_secs, self.batch, budget.spent)
         report.expiry_notices += written
         report.errors += failed
+
+    # -- 9. usage records ------------------------------------------------------------
+
+    def _usage_records(self, report: RetentionReport, budget: _Budget) -> None:
+        with begin() as conn:
+            before = usage_kept_from(clock.now(conn), self.limits.usage_months)
+        last_id: int | None = 0
+        while before is not None and last_id is not None and not budget.spent():
+            with begin() as conn:
+                page = usage.expire(conn, before, last_id, self.batch)
+            report.usage_records += page.deleted
+            last_id = page.last_id

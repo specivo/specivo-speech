@@ -416,6 +416,8 @@ def _policy_shown(value: Any) -> str:
 def _usage(conn: Any, tenant_id: Any, args: argparse.Namespace) -> int:
     from datetime import UTC, datetime
 
+    from specivo_speech.core.retention import usage_kept_from
+    from specivo_speech.core.settings import RetentionSettings
     from specivo_speech.core.tenant import TenantContext
     from specivo_speech.store.repos import clock, usage
 
@@ -440,6 +442,13 @@ def _usage(conn: Any, tenant_id: Any, args: argparse.Namespace) -> int:
         print(
             f"{period:12} {row.kind or '-':14} {row.model_id or '-':28} {row.records:>8} "
             f"{row.audio_ms / 1000:>12.1f} {row.compute_ms / 1000:>12.1f}"
+        )
+    kept_from = usage_kept_from(now, RetentionSettings().retention_limits().usage_months)
+    if kept_from is not None and start < kept_from:
+        print(
+            f"note: usage records from before {kept_from:%Y-%m-%d} UTC are deleted (RETENTION_USAGE_MONTHS): "
+            "these sums leave them out",
+            file=sys.stderr,
         )
     return 0
 

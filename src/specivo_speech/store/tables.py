@@ -506,7 +506,8 @@ usage_records = Table(
     CheckConstraint(_in("location", ("local", "remote")), name="location"),
     CheckConstraint("vendor_request_id IS NULL OR length(vendor_request_id) <= 128", name="vendor_request_id_length"),
     CheckConstraint("currency IS NULL OR length(currency) = 3", name="currency"),
-    Index("ix_usage_records_tenant_id_at", "tenant_id", "at"),
+    # All the audio quotas' sums read (``repos.consumption``): the table is not touched.
+    Index("ix_usage_records_tenant_id_at_kind_audio_ms", "tenant_id", "at", "kind", "audio_ms"),
     info=TENANT,
 )
 

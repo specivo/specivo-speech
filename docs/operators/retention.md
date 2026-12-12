@@ -14,6 +14,7 @@ and when.
 | A transcript | 30 days | 365 days | When it was stored | `RETENTION_TRANSCRIPT_DAYS`, `RETENTION_TRANSCRIPT_MAX_DAYS` |
 | A job's record (status, request, result, events; no content) | 90 days | 365 days | When the job ended | `RETENTION_JOB_DAYS`, `RETENTION_JOB_MAX_DAYS` |
 | A deletion receipt | 365 days | | When it was written | `RETENTION_RECEIPT_DAYS` |
+| A usage record (counts and durations, no content) | 13 months | | Whole UTC months before the current one ([below](#usage-records)) | `RETENTION_USAGE_MONTHS` |
 
 - A file's **recognition audio** (the copy the media worker prepares) has no period of its own:
   it goes with the file it was made from.
@@ -79,11 +80,28 @@ rest of the run, and the others go on.
    [calls in flight](quotas.md#recognize-calls-in-flight).
 8. **Webhook deliveries** and outbox events older than `WEBHOOK_DELIVERIES_KEEP_DAYS` are
    deleted.
+9. **Usage records** from before the window of `RETENTION_USAGE_MONTHS` are deleted.
 
 So nothing outlives its expiry by much more than one sweep interval, unless more is due than a
 run deletes in `HOUSEKEEPER_SWEEP_MAX_SECS`; then the next runs catch up. The blob sweep (`BLOB_SWEEP_SECS`) also runs in the
 housekeeper. It removes any blob that has no row, for example one whose removal failed during a
 deletion, once it is `BLOB_ORPHAN_GRACE_SECS` old.
+
+### Usage records
+
+*Added in 0.4.0.* The audio quotas, `GET /v1/usage` and `tenants usage` sum the usage records. The
+housekeeper keeps those of the current UTC month and of the `RETENTION_USAGE_MONTHS` (13) whole
+months before it, and deletes older ones: on any day of December 2026 the records from
+1 November 2025 on are kept. So a record is kept for at least that many months, each month goes as
+a whole, at the first sweep after a UTC month begins, and the month the quotas count is always
+complete. `0` keeps usage records for ever. A negative value, or one that is not a whole number,
+stops the API and the housekeeper at start.
+
+The window is one for the deployment: it applies to every tenant, suspended and purged ones too.
+The deletions leave no receipt. `speech_retention_deleted_total{kind="usage_records"}` and the
+`retention.run` row of the audit log count them. Sums of a period before the window leave the
+deleted records out: the API answers `records_from`, the start of the window, and the command
+prints a note. Export the sums first if you need them for longer.
 
 ### Running it
 
@@ -133,7 +151,8 @@ longer claimed. Then the housekeeper, at the start of its next sweep:
 6. deletes blobs once more, to catch anything stored while the rows were being deleted.
 
 Steps 3 to 5 happen in one transaction. The tenant's `usage_records` are kept: they hold counts
-and durations, no content, and you may need them for billing. The purge receipt is kept until
+and durations, no content, and you may need them for billing. They go like everyone's, after
+`RETENTION_USAGE_MONTHS` ([Usage records](#usage-records)). The purge receipt is kept until
 `RETENTION_RECEIPT_DAYS`.
 
 A request that had passed its key check before the purge began (a long upload, say) may still

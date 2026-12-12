@@ -11,7 +11,7 @@ from sqlalchemy import Connection
 from specivo_speech.api.v1.errors import FieldCode, FieldError, invalid_params
 from specivo_speech.api.v1.schemas.usage import USAGE_MAX_DAYS, QuotaLimits, Quotas, QuotaUse, UsageList, UsageQuery
 from specivo_speech.api.v1.services.admission import GB, HOUR_MS
-from specivo_speech.core import quotas
+from specivo_speech.core import quotas, retention
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
@@ -32,17 +32,24 @@ def _period(now: datetime, query: UsageQuery) -> tuple[datetime, datetime]:
     return start, end
 
 
-def _sums(conn: Connection, tenant: TenantContext, query: UsageQuery) -> UsageList:
-    start, end = _period(clock.now(conn), query)
+def _sums(conn: Connection, tenant: TenantContext, query: UsageQuery, settings: Settings) -> UsageList:
+    now = clock.now(conn)
+    start, end = _period(now, query)
     rows = usage.sums(conn, tenant, start, end, query.groups())
     return UsageList.model_validate(
-        {"from": start, "to": end, "group_by": query.groups(), "data": [row.__dict__ for row in rows]}
+        {
+            "from": start,
+            "to": end,
+            "group_by": query.groups(),
+            "records_from": retention.usage_kept_from(now, settings.retention_limits().usage_months),
+            "data": [row.__dict__ for row in rows],
+        }
     )
 
 
-async def usage_sums(tenant: TenantContext, query: UsageQuery) -> UsageList:
+async def usage_sums(tenant: TenantContext, query: UsageQuery, settings: Settings) -> UsageList:
     async with abegin(tenant) as conn:
-        return await conn.run_sync(_sums, tenant, query)
+        return await conn.run_sync(_sums, tenant, query, settings)
 
 
 def _none_when_zero(value: float, integer: bool) -> Any:

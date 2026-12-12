@@ -238,7 +238,9 @@ specivo-speech tenants usage acme --from 2026-11-01 --to 2026-12-01 --group-by d
 ```
 
 sums the tenant's usage records (audio and compute milliseconds per kind and model), in UTC.
-A client reads its own tenant's figures with `GET /v1/usage` and `GET /v1/quotas`.
+A client reads its own tenant's figures with `GET /v1/usage` and `GET /v1/quotas`. Records are kept
+for `RETENTION_USAGE_MONTHS` (13) whole months before the current one
+([Usage records](retention.md#usage-records)).
 
 ## Limits of the limits
 

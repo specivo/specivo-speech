@@ -207,6 +207,7 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" \
   "from": "2026-12-01T00:00:00Z",
   "to": "2026-12-05T10:00:00Z",
   "group_by": ["day", "kind"],
+  "records_from": "2025-11-01T00:00:00Z",
   "data": [
     {"period_start": "2026-12-01T00:00:00Z", "kind": "transcription", "model_id": null,
      "records": 12, "audio_ms": 5400000, "compute_ms": 610000}
@@ -217,6 +218,11 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" \
 A field is `null` when the rows are not grouped by it (`model_id` is also `null` for media
 jobs). `audio_ms` is the audio processed and `compute_ms` the processing time, both in
 milliseconds.
+
+`records_from` (added in 0.4.0) is the start of the UTC month from which usage records are kept, by
+default 13 months before the current one; older records are deleted. A period before it is not an
+error: its sums leave the deleted records out, so a period wholly before it answers an empty
+`data`. `null` means the records are kept for ever.
 
 Since 0.4.0 a job that ran on a remote engine also has `remote_call` records (one per call to
 the vendor). Their audio is the job's own audio again, so `audio_ms` leaves it out unless the

@@ -16,14 +16,16 @@ The kinds, by the name a tenant's setting and the stored job request use:
 
 ``None`` (0 in a setting) means "kept until deleted". A cap of 0 means no cap; a
 default of 0 needs a cap of 0 (keeping for ever is allowed only where the cap allows
-it). Deletion receipts are kept ``RETENTION_RECEIPT_DAYS`` (365), a deployment setting
-only. This module is pure: settings, tenant values and requests come in as arguments.
+it). Deployment settings only: deletion receipts are kept ``RETENTION_RECEIPT_DAYS`` (365),
+usage records ``RETENTION_USAGE_MONTHS`` (13, whole UTC months: ``usage_kept_from``). This
+module is pure: settings, tenant values and requests come in as arguments.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 HOUR = 3600
@@ -69,16 +71,17 @@ class Limits:
 
     by_kind: dict[str, Limit]
     receipt_days: int | None = 365
+    usage_months: int | None = 13
 
     @classmethod
-    def configured(cls, pairs: Mapping[str, tuple[int, int]], receipt_days: int) -> Limits:
+    def configured(cls, pairs: Mapping[str, tuple[int, int]], receipt_days: int, usage_months: int) -> Limits:
         """From the settings: (default, cap) per kind, 0 meaning "keep" and "no cap".
         A default beyond its cap (or 0 under a cap) raises ``ValueError``."""
         by_kind = {kind: Limit(default or None, cap or None) for kind, (default, cap) in pairs.items()}
         for kind, limit in by_kind.items():
             if not limit.allows(limit.default):
                 raise ValueError(f"RETENTION_{kind.upper()}: at most its MAX (0 only when the MAX is 0)")
-        return cls(by_kind, receipt_days or None)
+        return cls(by_kind, receipt_days or None, usage_months or None)
 
     def check(self, kind: str, value: int | None) -> None:
         """Refuse a value a tenant or request may not set (``RetentionTooLong``)."""
@@ -89,6 +92,17 @@ class Limits:
     def cap_secs(self, kind: str) -> int | None:
         cap = self.by_kind[kind].cap
         return None if cap is None else cap * UNITS[kind]
+
+
+def usage_kept_from(now: datetime, months: int | None) -> datetime | None:
+    """Usage records from before this time are deleted (None: kept for ever): the start of
+    the UTC month ``months`` before the one ``now`` is in. So the current month, which the
+    quotas sum, and the ``months`` before it are always whole."""
+    if months is None:
+        return None
+    this_month = now.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    years, month = divmod(this_month.year * 12 + this_month.month - 1 - months, 12)
+    return this_month.replace(year=years, month=month + 1)
 
 
 @dataclass(frozen=True, slots=True)

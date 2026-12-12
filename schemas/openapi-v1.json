@@ -8895,7 +8895,7 @@
           "usage"
         ],
         "summary": "Usage sums",
-        "description": "Sums of the tenant's usage records in `[from, to)` (at most 400 days), grouped by `kind` (default),\n`model`, and a UTC `day` or `month`. A record is written for every finished job (`transcription`,\n`conversion`, `edit`: the audio of its result) and every answered `POST /v1/recognize` (`recognize`).\nFailed and cancelled jobs write none. No content, no file names.",
+        "description": "Sums of the tenant's usage records in `[from, to)` (at most 400 days), grouped by `kind` (default),\n`model`, and a UTC `day` or `month`. A record is written for every finished job (`transcription`,\n`conversion`, `edit`: the audio of its result) and every answered `POST /v1/recognize` (`recognize`).\nFailed and cancelled jobs write none. No content, no file names. Records are kept for a number of\nmonths (`RETENTION_USAGE_MONTHS`); a period before `records_from` has none left and answers without rows.",
         "operationId": "get_usage_v1_usage_get",
         "security": [
           {
@@ -15237,6 +15237,19 @@
             "type": "array",
             "title": "Group By"
           },
+          "records_from": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Records From",
+            "description": "Usage records from before this time (the start of a UTC month) are deleted: sums of an earlier period leave them out. Null: kept for ever. Added in 0.4.0."
+          },
           "data": {
             "items": {
               "$ref": "#/components/schemas/UsageRow"
@@ -15250,6 +15263,7 @@
           "from",
           "to",
           "group_by",
+          "records_from",
           "data"
         ],
         "title": "UsageList",
