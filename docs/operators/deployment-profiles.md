@@ -55,8 +55,10 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
 1. **Configuration.** How settings reach the processes differs by example:
     - Every profile passes a `.env` file next to the compose file into every container
       (`env_file`; optional, the settings' defaults apply without it). Each service is blanked
-      of the secrets it does not hold, and the container's own values (ports, paths, its role)
-      are set in the compose file. Copy `.env.example` from the repository root to it and set at least
+      of the secrets it does not hold, and a `*_FILE` setting goes with its secret (a service
+      that holds the secret gets the file setting too; a file it names must be mounted into the
+      container, see the override example in [Settings](settings.md)). The container's own values
+      (ports, paths, its role) are set in the compose file. Copy `.env.example` from the repository root to it and set at least
       `COMPOSE_FILE`, `DATABASE_URL` (unless the bundled server serves it), `DATABASE_PASSWORD`,
       the five `SPEECH_DB_PASSWORD_<ROLE>` and `IMAGE_TAG`. The services that load models set `DEVICE: cpu` in
       the compose file, so a `DEVICE` in `.env` does not move them to a GPU.

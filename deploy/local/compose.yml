@@ -66,8 +66,8 @@
 # with `roles grant --rotate`).
 
 # Settings: every service reads the .env next to this file (env_file, optional). Values there
-# reach every container, except the ones blanked below (secrets the service does not hold, and
-# the *_FILE settings: no secret file is mounted) and the ones set here, which are the container's
+# reach every container, except the ones blanked below (a secret the service does not hold, and
+# the *_FILE setting of a secret it does not hold) and the ones set here, which are the container's
 # own (ports, paths, the process's role). A tuned value keeps its default when .env leaves it out.
 x-env-file: &env-file
   - path: .env
@@ -89,20 +89,31 @@ x-no-s3-keys: &no-s3-keys
   S3_SECRET_ACCESS_KEY: ""
 x-no-hf-token: &no-hf-token
   HF_TOKEN: ""
-# Every *_FILE setting, and S3_CA_BUNDLE (a host path): no file is mounted into a container.
-x-no-secret-files: &no-secret-files
+# A *_FILE setting follows its secret: a service gets it from the .env only when it holds that
+# secret (the anchors below mirror the ones above, one per secret). S3_CA_BUNDLE is not a secret:
+# it goes wherever the S3 keys go. The schema owner's file and the role files belong to migrate
+# alone: a long-running service takes its own password from the compose file (the role's
+# variable), and DATABASE_PASSWORD_FILE would win over it. A file a service needs must be mounted
+# into it (see the compose.override.yml example in the settings guide).
+x-no-db-files: &no-db-files
   DATABASE_PASSWORD_FILE: ""
   SPEECH_DB_PASSWORD_API_FILE: ""
   SPEECH_DB_PASSWORD_WORKER_FILE: ""
   SPEECH_DB_PASSWORD_MEDIA_FILE: ""
   SPEECH_DB_PASSWORD_REALTIME_FILE: ""
   SPEECH_DB_PASSWORD_HOUSEKEEPER_FILE: ""
+
+x-no-webhook-files: &no-webhook-files
   SPEECH_SECRET_KEY_FILE: ""
   SPEECH_PREVIOUS_SECRET_KEYS_FILE: ""
-  HF_TOKEN_FILE: ""
+
+x-no-s3-files: &no-s3-files
   S3_ACCESS_KEY_ID_FILE: ""
   S3_SECRET_ACCESS_KEY_FILE: ""
   S3_CA_BUNDLE: ""
+
+x-no-hf-file: &no-hf-file
+  HF_TOKEN_FILE: ""
 
 # Every process serves /metrics, /healthz and /readyz on METRICS_PORT with no key, never
 # published: the health checks reach it inside the container, Prometheus over the service's own
@@ -128,7 +139,7 @@ services:
     command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
     env_file: *env-file
     environment:
-      <<: [*role-env, *dev-env, *no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-secret-files]
+      <<: [*role-env, *dev-env, *no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-webhook-files, *no-s3-files, *no-hf-file]
       # The schema owner, with its password; the roles' passwords are given to roles grant.
       DATABASE_USER: ${DATABASE_USER:-speech}
       DATABASE_PASSWORD: ${DATABASE_PASSWORD:-devpassword}
@@ -149,7 +160,7 @@ services:
     command: ["specivo-speech", "api"]
     env_file: *env-file
     environment:
-      <<: [*role-env, *dev-env, *no-db-secrets, *no-hf-token, *no-secret-files]
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-hf-token, *no-db-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
       TMPDIR: /data/scratch
@@ -186,7 +197,7 @@ services:
     command: ["specivo-speech", "realtime"]
     env_file: *env-file
     environment:
-      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-secret-files]
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-db-files, *no-webhook-files, *no-s3-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}realtime
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
       REALTIME_HOST: 0.0.0.0
@@ -229,7 +240,7 @@ services:
     stop_grace_period: 50s
     env_file: *env-file
     environment:
-      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-secret-files]
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
       SCRATCH_DIR: /data/scratch
@@ -272,7 +283,7 @@ services:
     entrypoint: ["specivo-speech", "models"]
     env_file: *env-file
     environment:
-      <<: [*no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-secret-files]
+      <<: [*no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-db-files, *no-webhook-files, *no-s3-files]
       MODELS_DIR: /models
       DEVICE: cpu
     volumes:
@@ -291,7 +302,7 @@ services:
     stop_grace_period: 30s
     env_file: *env-file
     environment:
-      <<: [*role-env, *dev-env, *no-db-secrets, *no-hf-token, *no-secret-files]
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-hf-token, *no-db-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
       BLOB_LOCAL_DIR: /data/blobs
@@ -334,7 +345,7 @@ services:
     stop_grace_period: 50s
     env_file: *env-file
     environment:
-      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-secret-files]
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}media
       DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
       WORKER_POOLS: media
