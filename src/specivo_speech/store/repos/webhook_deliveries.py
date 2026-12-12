@@ -21,7 +21,7 @@ from sqlalchemy import Connection, and_, case, delete, func, insert, select, tup
 
 from specivo_speech.core.ids import new_id, time_bound
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none
+from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none, tenant_active
 from specivo_speech.store.rows import WebhookDeliveryRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import jobs, tenants, webhook_deliveries, webhook_endpoints
@@ -131,9 +131,11 @@ _Endpoint = tuple[uuid.UUID, uuid.UUID]  # (tenant_id, endpoint_id)
 
 
 def _due(conn: Connection, scan: int, per_endpoint: int) -> list[tuple[uuid.UUID, uuid.UUID, uuid.UUID]]:
-    """Due pending deliveries of enabled endpoints, oldest due first, locked (skipping
-    those another housekeeper holds). At most ``per_endpoint`` of each endpoint are looked
-    at, so one endpoint's backlog never fills the window and hides the others."""
+    """Due pending deliveries of enabled endpoints of active tenants, oldest due first, locked
+    (skipping those another housekeeper holds). Those of a suspended tenant stay pending and
+    due, with the attempts they had; those of a tenant being deleted go with it. At most
+    ``per_endpoint`` of each endpoint are looked at, so one endpoint's backlog never fills the
+    window and hides the others."""
     rank = (
         func.row_number()
         .over(partition_by=(_D.c.tenant_id, _D.c.endpoint_id), order_by=(_D.c.next_attempt_at, _D.c.id))
@@ -142,7 +144,12 @@ def _due(conn: Connection, scan: int, per_endpoint: int) -> list[tuple[uuid.UUID
     candidates = (
         select(_D.c.id, rank)
         .join(_E, and_(_E.c.tenant_id == _D.c.tenant_id, _E.c.id == _D.c.endpoint_id))
-        .where(_D.c.status == _PENDING, _D.c.next_attempt_at <= utcnow(), _E.c.enabled.is_(True))
+        .where(
+            _D.c.status == _PENDING,
+            _D.c.next_attempt_at <= utcnow(),
+            _E.c.enabled.is_(True),
+            tenant_active(_E.c.tenant_id),
+        )
         .subquery()
     )
     firsts = select(candidates.c.id).where(candidates.c.rank <= per_endpoint)
@@ -304,7 +311,8 @@ def prune(conn: Connection, older_than: datetime, batch: int = 1000) -> int:
 
 @cross_tenant
 def count_pending(conn: Connection, cap: int = 100_000) -> int:
-    """Pending deliveries of every tenant, counted up to ``cap`` (through the partial index
-    of the due ones: a long backlog costs at most ``cap`` index entries)."""
-    pending = select(webhook_deliveries.c.id).where(webhook_deliveries.c.status == "pending").limit(cap).subquery()
+    """Pending deliveries of every active tenant (a suspended one's wait for its activation,
+    not for a sender), counted up to ``cap``."""
+    waiting = webhook_deliveries.c.status == "pending", tenant_active(webhook_deliveries.c.tenant_id)
+    pending = select(webhook_deliveries.c.id).where(*waiting).limit(cap).subquery()
     return int(conn.execute(select(func.count()).select_from(pending)).scalar_one())

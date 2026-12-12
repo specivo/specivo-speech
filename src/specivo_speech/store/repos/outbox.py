@@ -17,7 +17,7 @@ from sqlalchemy import Connection, delete, insert, select, update
 
 from specivo_speech.core.ids import new_id, time_bound
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, changed, identity, one_or_none
+from specivo_speech.store.repos._rows import all_rows, changed, identity, one_or_none, tenant_active
 from specivo_speech.store.rows import OutboxEventRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import jobs, outbox_events
@@ -78,10 +78,12 @@ class PendingEvent:
 
 @cross_tenant
 def pending(conn: Connection, limit: int = 100) -> list[PendingEvent]:
-    """Undispatched events of every tenant, oldest first (``ix_outbox_events_undispatched``)."""
+    """Undispatched events of every active tenant, oldest first
+    (``ix_outbox_events_undispatched``). Those of a suspended tenant wait, and take no place
+    of the batch meanwhile; those of a tenant being deleted go with it."""
     stmt = (
         select(outbox_events.c.id, outbox_events.c.tenant_id)
-        .where(outbox_events.c.dispatched_at.is_(None))
+        .where(outbox_events.c.dispatched_at.is_(None), tenant_active(outbox_events.c.tenant_id))
         .order_by(outbox_events.c.id)
         .limit(limit)
     )
