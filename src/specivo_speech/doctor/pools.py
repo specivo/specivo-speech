@@ -7,13 +7,14 @@ from collections.abc import Mapping, Sequence
 
 from sqlalchemy import Connection
 
-from specivo_speech.core.pools import MEDIA, InferencePool
-from specivo_speech.doctor import Result, passed, warned
+from specivo_speech.core.error_text import safe_error
+from specivo_speech.core.pools import INFERENCE, MEDIA, ON_DEMAND, InferencePool
+from specivo_speech.doctor import Result, failed, passed, warned
 
 NAME = "inference_pools"
 
 
-def probe(conn: Connection, configured: Sequence[InferencePool]) -> Result:
+def check(conn: Connection, configured: Sequence[InferencePool]) -> Result:
     from specivo_speech.store.repos import workers
     from specivo_speech.store.rows import pool_names
 
@@ -26,9 +27,19 @@ def probe(conn: Connection, configured: Sequence[InferencePool]) -> Result:
     return judge(configured, live, last)
 
 
+def unreadable(exc: Exception) -> Result:
+    """The worker rows could not be read: this check fails, the others still run."""
+    return failed(NAME, f"the workers could not be read: {safe_error(exc)}")
+
+
 def judge(configured: Sequence[InferencePool], live: Mapping[str, int], last: Mapping[str, Sequence[str]]) -> Result:
     """``live``: the live workers of each pool; ``last``: the models of the last worker of each
     pool on demand that has none."""
+    stray = sorted(set(live) - {pool.name for pool in configured} - {MEDIA})
+    if tuple(configured) == (InferencePool(INFERENCE),) and not live:
+        # Nothing was split, so nothing can disagree: a deployment that is being started, or
+        # whose only worker is started on demand.
+        return passed(NAME, f"one pool, {INFERENCE} (the default); no inference worker is running now")
     notes: list[str] = []
     problems: list[str] = []
     for pool in configured:
@@ -39,12 +50,13 @@ def judge(configured: Sequence[InferencePool], live: Mapping[str, int], last: Ma
         elif pool.on_demand:
             problems.append(f"{pool.name}: never had a worker; start one once, so that its models are known")
         else:
-            problems.append(f"{pool.name}: no live worker, so no job is planned for it")
-    stray = sorted(set(live) - {pool.name for pool in configured} - {MEDIA})
+            problems.append(
+                f"{pool.name}: no live worker, so no job is planned for it (mark it {pool.name}:{ON_DEMAND} in "
+                "INFERENCE_POOLS when its machine is started for waiting jobs, remove it when it is gone)"
+            )
     if stray:
-        problems.append(
-            f"workers claim from {', '.join(stray)}, which INFERENCE_POOLS does not name: no new job goes there"
-        )
+        names = ", ".join(stray)
+        problems.append(f"workers claim from {names}, which INFERENCE_POOLS does not name: no new job goes there")
     if problems:
         return warned(NAME, "; ".join([*problems, *notes]))
     return passed(NAME, "; ".join(notes))

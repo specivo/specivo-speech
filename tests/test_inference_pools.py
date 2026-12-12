@@ -394,7 +394,7 @@ class TestViews:
 class TestDoctor:
     def _check(self, settings: Any) -> Any:
         with begin() as conn:
-            return pools_check.probe(conn, settings.planned_pools())
+            return pools_check.check(conn, settings.planned_pools())
 
     def test_each_pool_has_a_worker(self, db: Any, two_pools: Any) -> None:
         helpers.register_inference_worker(GPU_MODELS, pool="gpu,media")
@@ -414,11 +414,23 @@ class TestDoctor:
         helpers.register_inference_worker(CPU_MODELS, pool="inference")
         found = self._check(two_pools)
         assert found.status is Status.WARN
-        assert "cpu: no live worker" in found.detail
+        assert "cpu: no live worker" in found.detail and "cpu:on_demand" in found.detail
         assert "workers claim from inference, which INFERENCE_POOLS does not name" in found.detail
 
-    @pytest.mark.parametrize(("pools", "status"), [((), Status.WARN), (("inference",), Status.PASS)])
-    def test_the_default(self, db: Any, test_settings: Any, pools: Sequence[str], status: Status) -> None:
+    @pytest.mark.parametrize(
+        ("pools", "status", "says"),
+        [
+            ((), Status.PASS, "no inference worker is running now"),
+            (("inference",), Status.PASS, "inference: 1 live"),
+            (("gpu",), Status.WARN, "workers claim from gpu"),
+        ],
+    )
+    def test_the_default(self, db: Any, test_settings: Any, pools: Sequence[str], status: Status, says: str) -> None:
         for pool in pools:
             helpers.register_inference_worker(pool=pool)
-        assert self._check(test_settings).status is status
+        found = self._check(test_settings)
+        assert found.status is status and says in found.detail
+
+    def test_one_pool_that_is_not_the_default_needs_a_worker(self, db: Any, test_settings: Any, monkeypatch) -> None:
+        monkeypatch.setattr(test_settings, "inference_pools", "gpu")
+        assert self._check(test_settings).status is Status.WARN

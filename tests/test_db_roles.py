@@ -16,7 +16,7 @@ from sqlalchemy.pool import NullPool
 from specivo_speech.store import guard, migrate, roles
 from specivo_speech.store.engine import make_sync_engine
 from tests import role_guard
-from tests.conftest import database_settings
+from tests.conftest import database_env, database_settings
 
 # Also run through PgBouncer (make test-pgbouncer).
 pytestmark = pytest.mark.pgbouncer
@@ -93,6 +93,36 @@ def test_a_process_role_starts_with_a_current_schema(granted: dict[str, str]) ->
         migrate.prepare_schema(False, eng)
     finally:
         eng.dispose()
+
+
+def test_the_doctor_survives_a_role_that_may_not_read_the_workers(
+    granted: dict[str, str], store_engines, environ, monkeypatch
+) -> None:
+    """``inference_pools`` fails alone: the role check names the missing right, the rest runs."""
+    from specivo_speech.cli import doctor
+    from specivo_speech.doctor import Status
+
+    role = granted["api"]
+    for name, value in database_env(role, PASSWORD).items():
+        environ.setenv(name, value)
+    environ.setenv("DB_ROLE_PREFIX", PREFIX)
+    settings = doctor._settings("api")
+    eng = _engine_as(role)
+    monkeypatch.setattr("specivo_speech.store.engine._sync", eng)
+    with guard.unguarded(), store_engines.begin() as conn:
+        conn.execute(text(f'REVOKE SELECT ON workers FROM "{role}"'))
+    try:
+        with guard.unguarded():
+            found = {r.name: r for r in doctor.database_checks("api", settings)}
+    finally:
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(text(f'GRANT SELECT ON workers TO "{role}"'))
+        eng.dispose()
+    assert found["inference_pools"].status is Status.FAIL
+    assert "InsufficientPrivilege" in found["inference_pools"].detail
+    assert found["db_role"].status is Status.FAIL and "workers" in found["db_role"].detail
+    assert found["schema"].status is Status.PASS
+    assert {"db_connections", "db_role_timeouts"} <= set(found)
 
 
 def test_a_process_role_migrating_on_start_leaves_the_grants_to_the_owner(granted: dict[str, str]) -> None:

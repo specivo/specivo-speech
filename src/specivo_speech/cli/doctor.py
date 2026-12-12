@@ -156,7 +156,7 @@ def database_checks(process: str, s: Any) -> list[Result]:
 
 def _database_checks(process: str, s: Any) -> list[Result]:
     from specivo_speech.core.settings_security import RoleSettings
-    from specivo_speech.doctor import config, database, pools
+    from specivo_speech.doctor import config, database
     from specivo_speech.store import migrate
     from specivo_speech.store.engine import begin, sync_engine
 
@@ -168,12 +168,26 @@ def _database_checks(process: str, s: Any) -> list[Result]:
             return [database.schema(None, migrate.head_revision())]
         wanted = database.role_of(process, _pools(process, s))
         role = database.role(conn, wanted, me, RoleSettings().db_role_prefix)
-        planned = [pools.probe(conn, s.planned_pools())] if process == "api" else []
     current = migrate.current_revision(migration=False)
-    results = [database.schema(current, migrate.head_revision()), role, database.owner(me), *planned]
+    results = [database.schema(current, migrate.head_revision()), role, database.owner(me)]
+    if process == "api":
+        results.append(_inference_pools(s))
     if hasattr(s, "migrate_on_start"):
         results.append(config.migrate_on_start(s.migrate_on_start, me.owns_schema or me.superuser))
     return results + connection_checks(process, _database_settings(process, s), pool=s)
+
+
+def _inference_pools(s: Any) -> Result:
+    """In a transaction of its own: a role that may not read the workers fails this check only
+    (the role check names the missing right)."""
+    from specivo_speech.doctor import pools
+    from specivo_speech.store.engine import begin
+
+    try:
+        with begin() as conn:
+            return pools.check(conn, s.planned_pools())
+    except Exception as exc:
+        return pools.unreadable(exc)
 
 
 def _sqlite_checks() -> list[Result]:
