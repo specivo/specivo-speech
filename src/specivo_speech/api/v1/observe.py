@@ -68,7 +68,7 @@ def observed(scope: Scope, request_id: str) -> Generator[Exchange]:
     parent = tracing.valid_traceparent(header(scope, b"traceparent"))
     trace_token = tracing.with_incoming(parent)
     try:
-        with tracing.span(f"HTTP {method}", parent=parent, server=True) as span:
+        with tracing.span(f"HTTP {method}", parent=parent, kind="server") as span:
             span.set("http.request.method", method)
             span.set("request.id", request_id)
             try:

@@ -21,7 +21,9 @@ the housekeeper's retention sweep (``prune``). Only the housekeeper runs this lo
 safe: the fan-out and the claim lock their rows, and
 every outcome is written only by the holder of the delivery's lease.
 
-Logs carry ids, attempt numbers, status and error codes; never a URL, body or secret.
+Logs carry ids, attempt numbers, status and error codes; never a URL, body or secret. With
+tracing on, each attempt is a ``webhook.delivery`` span in the trace of the event's job, under
+the same rule; the receiver, a third party, gets no trace context.
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ from typing import Any
 
 from sqlalchemy import Connection
 
-from specivo_speech.core import metrics
+from specivo_speech.core import metrics, tracing
 from specivo_speech.core.ids import id_time
 from specivo_speech.core.release import release_version
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
@@ -219,12 +221,28 @@ def prime_metrics() -> None:
 
 
 def attempt(claimed: Claimed, config: DeliveryConfig) -> Outcome:
-    status, error, excerpt = _send(claimed, config)
-    ok = error is None
-    retry_in = None if ok else config.retry_in(claimed.attempts)
-    result = DELIVERED if ok else (FAILED if retry_in is None else RETRY)
+    with tracing.span("webhook.delivery", parent=claimed.trace_parent, kind="client") as span:
+        status, error, excerpt = _send(claimed, config)
+        ok = error is None
+        retry_in = None if ok else config.retry_in(claimed.attempts)
+        result = DELIVERED if ok else (FAILED if retry_in is None else RETRY)
+        _describe(span, claimed, status, error, result)
     metrics.WEBHOOK_DELIVERIES.labels(result).inc()
     return Outcome(ok, status, error, excerpt, retry_in=retry_in)
+
+
+def _describe(span: tracing.Span, claimed: Claimed, status: int | None, error: str | None, result: str) -> None:
+    """The attempt on its span: ids, codes and numbers. Nothing of the receiver's URL (its host
+    neither: the endpoint's id names it), the headers, the body or the answer."""
+    span.set("webhook.delivery.id", str(claimed.id))
+    span.set("webhook.endpoint.id", str(claimed.endpoint_id))
+    span.set("webhook.event.type", claimed.event_type)
+    span.set("webhook.attempt", claimed.attempts + 1)
+    span.set("tenant.id", str(claimed.tenant_id))
+    span.set("http.response.status_code", status)
+    span.set("outcome", result)
+    if error is not None:
+        span.refused(error)
 
 
 def record(claimed: Claimed, outcome: Outcome, config: DeliveryConfig) -> bool:

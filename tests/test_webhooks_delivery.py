@@ -18,7 +18,12 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode
 
+from specivo_speech.core import tracing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.net.egress import EgressPolicy
 from specivo_speech.store.engine import begin
@@ -125,6 +130,65 @@ async def test_and_gets_it_again_after_answering_500_once(client, receiver, test
         _verified(endpoint, request)
     [delivery] = await _deliveries(client, job_id=job_id)
     assert (delivery["status"], delivery["attempts"], delivery["last_error"]) == ("succeeded", 2, None)
+
+
+async def test_each_attempt_is_a_span_in_the_jobs_trace_and_the_receiver_gets_no_trace(
+    client, receiver, test_settings, north: Tenant
+):
+    exporter, provider = InMemorySpanExporter(), TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    endpoint = await register(client, f"{receiver.url}?token=marker")
+    receiver.script.append(Reply(500, b"marker"))
+    file = await v1.upload(client)
+    trace = f"00-{'a1' * 16}-{'b2' * 8}-01"
+    created = await client.post(
+        "/v1/transcriptions", json={"file_id": file["id"]}, headers={**auth_headers(), "traceparent": trace}
+    )
+    assert created.status_code == 202, created.text
+    helpers.succeed(helpers.claim(), helpers.store_of(test_settings))
+    dispatch.fan_out()
+    tracing.use_provider(provider)
+    try:
+        for _ in range(2):
+            assert len(dispatch.deliver_due(config(schedule=(0.0,)))) == 1
+        ping = await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
+        assert ping.status_code == 202, ping.text
+        dispatch.deliver_due(config())
+        spans = exporter.get_finished_spans()
+    finally:
+        tracing.shutdown()
+
+    [delivery] = await _deliveries(client, job_id=created.json()["id"])
+    shared = {
+        "webhook.delivery.id": delivery["id"],
+        "webhook.endpoint.id": endpoint["id"],
+        "webhook.event.type": "job.succeeded",
+        "tenant.id": str(north.context.tenant_id),
+    }
+    first, second, pinged = [s for s in spans if s.name == "webhook.delivery"]
+    assert dict(first.attributes) == {
+        **shared,
+        "webhook.attempt": 1,
+        "http.response.status_code": 500,
+        "outcome": "retry",
+        "error.code": "http_status",
+    }
+    assert dict(second.attributes) == {
+        **shared,
+        "webhook.attempt": 2,
+        "http.response.status_code": 200,
+        "outcome": "delivered",
+    }
+    for span in (first, second):
+        assert span.kind is SpanKind.CLIENT
+        assert format(span.context.trace_id, "032x") == "a1" * 16
+        assert span.parent is not None and format(span.parent.span_id, "016x") == "b2" * 8
+    assert (first.status.status_code, first.status.description) == (StatusCode.ERROR, "http_status")
+    assert pinged.parent is None  # a ping is about no job
+    assert not any("marker" in span.to_json() for span in spans)
+    assert receiver.received and not any(
+        name in request.headers for request in receiver.received for name in ("traceparent", "tracestate")
+    )
 
 
 # -- events -----------------------------------------------------------------------------

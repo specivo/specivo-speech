@@ -24,7 +24,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none
 from specivo_speech.store.rows import WebhookDeliveryRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
-from specivo_speech.store.tables import tenants, webhook_deliveries, webhook_endpoints
+from specivo_speech.store.tables import jobs, tenants, webhook_deliveries, webhook_endpoints
 from specivo_speech.store.types import utc_after, utcnow
 
 _D = webhook_deliveries
@@ -112,6 +112,8 @@ class Claimed:
     previous_secret: str | None  # sealed; only while it is still valid
     # The tenant's ``tenants.policy`` (its own egress allowance, ``net.egress``).
     tenant_policy: dict[str, Any] | None = None
+    # The trace of the job the event is about (``jobs.trace_parent``); None: no trace, no job.
+    trace_parent: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,9 +236,11 @@ def claim_due(conn: Connection, limits: ClaimLimits) -> list[Claimed]:
             _E.c.secret,
             case((previous_valid, _E.c.previous_secret), else_=None).label("previous_secret"),
             tenants.c.policy.label("tenant_policy"),
+            jobs.c.trace_parent,
         )
         .join(_E, and_(_E.c.tenant_id == _D.c.tenant_id, _E.c.id == _D.c.endpoint_id))
         .join(tenants, tenants.c.id == _D.c.tenant_id)
+        .outerjoin(jobs, and_(jobs.c.tenant_id == _D.c.tenant_id, jobs.c.id == _D.c.subject_id))
         .where(_D.c.id.in_(chosen))
         .order_by(_D.c.id)
     )
