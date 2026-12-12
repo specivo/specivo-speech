@@ -135,8 +135,10 @@ not add up copies from several processes. With two housekeepers, aggregate with 
 | `speech_retention_deleted_total` | counter | `kind` (`files`, `transcripts`, `jobs`, `tombstones`, `receipts`, `idempotency_keys`, `webhook_deliveries`, `usage_records`, `tenants_purged`, `blobs_removed`) |
 | `speech_build_info` | gauge | `version`, `process` |
 
-`speech_jobs_submitted_total` is counted inside the create transaction, so a create that is
-rolled back is still counted.
+Jobs and processed audio are counted once their transaction is committed: a create or a finish
+that is rolled back counts nothing. When the connection breaks during the commit itself, nobody
+knows its outcome and nothing is counted, so after such a failure a counter can be one short of
+the database.
 
 ### Series that exist from the start
 
@@ -291,7 +293,32 @@ The processes log to standard output.
 Every line of a request carries its `X-Request-Id`, which the client also sees in the answer and
 in an error body's `request_id`; every line of a job carries the job's id. When a job fails, the
 daemon logs the stack and the type of each exception in the chain, never their messages, since
-an engine's message can quote the transcript. uvicorn's own loggers keep uvicorn's format.
+an engine's message can quote the transcript.
+
+The lines of the HTTP server (uvicorn: start and stop, unexpected errors, the access log of
+`--access-log`) have the same fields with `LOG_FORMAT=json`, the access log's `request_id`
+included, under the loggers `uvicorn.error` and `uvicorn.access`. With `LOG_FORMAT=text` they
+keep uvicorn's own format. Neither holds a query string. `LOG_LEVEL` does not apply to them, and
+`api --reload` (development) always logs them as text.
+
+### Errors in log lines
+
+A line about a failure names the exception's type and a code, never its message: the message can
+quote a row, an object's key or a file's tags.
+
+| What failed | What the line says |
+|---|---|
+| A database statement | `IntegrityError (UniqueViolation, SQLSTATE 23505)`; on SQLite the error's name, such as `SQLITE_FULL` |
+| A database connection | `OperationalError (OperationalError, connection_refused)`, or `auth_failed`, `refused_by_pg_hba`, `timeout`, `name_resolution`, `too_many_connections`, `starting_up`, `shutting_down`, `network_unreachable`, `connection_lost`, `no_such_database_or_role`, `tls` |
+| S3 storage | `ClientError (SlowDown, HTTP 503)` |
+| A file or the network | `OSError (ENOSPC)`, the operating system's error name |
+| A media tool | `ToolFailed: exit (exit 1)`: the reason and the exit code |
+| Memory of a device | `RuntimeError (out_of_memory)` |
+| The service's own checks (settings, models, sandbox, scratch space, refused media) | The whole message |
+
+An error raised from another one names both: `BlobError from ClientError (AccessDenied, HTTP 403)`.
+For a database error's details, such as the constraint, look in the database's own log at the
+line's time. What ffmpeg printed is in no log: run it on the file by hand.
 
 ### Shipping the logs
 
@@ -315,9 +342,9 @@ apply instead of `max-size` and `max-file`; `docker compose logs` keeps working.
 
 ## Tracing
 
-Off by default. It needs the `otel` extra (`pip install 'specivo-speech[otel]'`, or an image
-built with it; the shipped images do not include it yet) and `OTEL_ENABLED=true`. With
-`OTEL_ENABLED=true` and no extra, the process stops at start with a message.
+Off by default; `OTEL_ENABLED=true` turns it on. The images have what it needs. An installation
+from the package needs the `otel` extra (`pip install 'specivo-speech[otel]'`): without it the
+process stops at start with a message.
 
 Spans go out over OTLP/HTTP; the exporter reads the standard `OTEL_EXPORTER_OTLP_ENDPOINT`,
 `OTEL_EXPORTER_OTLP_HEADERS` and the other `OTEL_EXPORTER_OTLP_*` variables.
@@ -328,13 +355,20 @@ Spans go out over OTLP/HTTP; the exporter reads the standard `OTEL_EXPORTER_OTLP
 | `HTTP <method>` | The API and the realtime worker; continues the client's `traceparent` |
 | `job` | One per claim, a child of the request that created the job, even hours later |
 | `stage`, `model.load`, `media.tool` | Inside a job |
+| `webhook.delivery` | The housekeeper; one per attempt, a child of the request that created the job, next to its `job` spans. The test delivery of an endpoint has a trace of its own |
 
 A request that creates a job (`POST /v1/transcriptions`, `/v1/conversions`, `/v1/edits`) may send
 a W3C `traceparent` (version `00`, non-zero ids; an invalid one is ignored). The job keeps the
 trace context, so the workers' spans join the request's trace. The column also keeps a client's
 valid `traceparent` when tracing is off on the API. Span attributes are ids, codes, numbers and
 durations only; an error is recorded as `error.type` and an ERROR status whose description is the
-exception's type, never its message. Webhook deliveries have no spans.
+exception's type, never its message.
+
+A `webhook.delivery` span has `webhook.delivery.id`, `webhook.endpoint.id`, `webhook.event.type`,
+`webhook.attempt` (from 1), `tenant.id`, `http.response.status_code` (when the receiver answered),
+`outcome` (`delivered`, `retry` or `failed`) and, after a failure, `error.code`, the delivery's
+`last_error`. It holds nothing of the receiver's URL, the headers, the payload or the answer. The
+receiver gets no `traceparent`: it belongs to someone else.
 
 ## What's next
 

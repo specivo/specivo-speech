@@ -143,9 +143,10 @@ flowchart LR
   W -.->|"job span joins the request's trace<br/>through jobs.trace_parent"| O
 ```
 
-With the `otel` extra and `OTEL_ENABLED=true`, the processes send OpenTelemetry spans: the HTTP
+With `OTEL_ENABLED=true`, the processes send OpenTelemetry spans: the HTTP
 request, one `job` span per claim (the child of the request that created the job, through the
-`traceparent` stored on it), and `stage`, `model.load` and `media.tool`. Log lines carry the
+`traceparent` stored on it), `stage`, `model.load` and `media.tool`, and one
+`webhook.delivery` span per attempt, in the trace of the event's job. Log lines carry the
 request and job ids, as text or JSON (`LOG_FORMAT`). Logs, metrics and spans never carry
 transcript text, file names, client references, metadata or audio. See
 [Monitoring](../operators/monitoring.md).

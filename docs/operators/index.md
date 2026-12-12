@@ -136,7 +136,8 @@ The processes log to standard output. Lines carry ids, tenant ids, key prefixes,
 sizes, durations and error codes, never audio, transcript text, file names or client metadata.
 The API writes no access log unless started with `--access-log`, and that log drops query
 strings. When a client reports a problem, ask for the `request_id` of the answer: since 0.3.0
-every log line of that request carries it, and `LOG_FORMAT=json` writes one JSON object per line
+every log line of that request carries it, and `LOG_FORMAT=json` writes one JSON object per line.
+A failure is logged as the error's type and a code, not its message
 ([Monitoring](monitoring.md#logs)).
 
 Operator and security actions (keys, tenants, webhook endpoints, deletions through the API,
