@@ -8,6 +8,7 @@ import asyncio
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from datetime import timedelta
 from typing import Any
@@ -330,9 +331,20 @@ def test_a_bucket_ahead_of_the_clock_has_nothing_and_says_when():
     assert Bucket(1, WINDOW + 5_000_000).wait_secs == 65
 
 
+def test_a_transaction_that_began_before_the_last_send_counts_it_once(north: Tenant, db):
+    """On PostgreSQL its "now" is its start, before the send it waited for: measured from
+    there, the bucket would look emptier than it is and the last send would be refused."""
+    if db.dialect.name == "sqlite":
+        pytest.skip("one writer at a time: the second transaction starts after the first")
+    with begin(north.context) as waiting:
+        clock.now(waiting)  # the transaction has begun
+        time.sleep(0.05)
+        with begin(north.context) as first:
+            assert webhook_sends.take(first, north.context, 2).left == 2
+        assert webhook_sends.take(waiting, north.context, 2).left == 1
+
+
 def test_a_send_moves_the_bucket_on_from_where_it_stands(north: Tenant):
-    """Not from now: a transaction that waited for the lock has an earlier "now" (PostgreSQL's
-    is the transaction's start) than the send before it."""
     with guard.unguarded(), begin() as conn:
         ahead = clock.now(conn) + timedelta(seconds=3)
         conn.execute(webhook_send_buckets.insert().values(tenant_id=north.id, full_at=ahead))

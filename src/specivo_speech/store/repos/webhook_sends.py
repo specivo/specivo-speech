@@ -84,10 +84,9 @@ def take(conn: Connection, tenant: TenantContext, per_minute: int) -> Bucket:
     conn.execute(new.on_conflict_do_nothing(index_elements=["tenant_id"]))
     mine = _B.c.tenant_id == tenant.tenant_id
     full_at = conn.execute(select(_B.c.full_at).where(mine).with_for_update()).scalar_one()
-    now = clock.now(conn)
+    now = clock.wall(conn)  # after the wait for the lock, so never before the last send's
     bucket = Bucket(per_minute, _behind(full_at, now))
     if bucket.left:
-        # From now when it was full, else from where it stood (never back: a transaction that
-        # waited for the lock has an earlier "now" than the send before it).
+        # From now when it was full, else from where it stood.
         conn.execute(update(_B).where(mine).values(full_at=max(full_at, now) + bucket.one * _MICROSECOND))
     return bucket
