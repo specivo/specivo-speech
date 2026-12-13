@@ -338,7 +338,9 @@ Rules:
   memory, output and stderr, a scrubbed environment, the process group killed on
   every way out; on Linux under Landlock and the launcher's seccomp filter: no socket, no new
   process). Only `-version`, `-encoders` and `-muxers` run without an input (`runner.INFO_QUERIES`); a
-  media daemon lists the presets' encoders and missing muxers at start (`media/encoders.py`, `workers.encoders`).
+  media daemon lists the presets' and custom formats' encoders and missing muxers at start (`media/encoders.py`,
+  `workers.encoders`). What may be written is `core/output_formats.py` (a new codec, rate or bit rate needs its guard
+  measured) and `media/outputs.py`; nothing of a request reaches a command but values from those tables.
   No other module starts a process (`tests/test_media_runner.py` checks the source).
 - **A recording's times** are the same in a transcript, a conversion and an edit: one rule
   for gaps, jitter and clocks that go back (`media/timeline.py`, the only place for such filters;

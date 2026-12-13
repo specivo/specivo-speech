@@ -156,6 +156,7 @@ not subtracted) times what its format takes per second:
 | `playback-aac` (64 kbit/s) | 36 MB: the bit rate plus a quarter |
 | `recognition` (FLAC, 16 kHz, mono) | 115 MB: the uncompressed samples |
 | `archive` (FLAC at the source's rate) | 346 MB at 48 kHz from a 16-bit source, 518 MB from any other: the uncompressed samples |
+| A [format of your own](../integrators/conversions.md#a-format-of-your-own) (added in 0.4.0) | Its bit rate plus a quarter; FLAC as `archive`; WAV 346 MB at 48 kHz: the uncompressed samples |
 
 Real FLAC of speech is about half of that. An archive of a lossless source (PCM, FLAC, ALAC) is never
 counted much larger than the source: the uncompressed samples or the source's size plus 15 percent,
@@ -166,7 +167,7 @@ file, the API reads them from its first 64 KB when it is WAV, AIFF or FLAC, reco
 whatever the client called it. What such a header declares about the length is not trusted beyond what
 the file's size allows. Any other file nobody probed counts as 48 kHz stereo of 16 bits, as long as
 its size says at `ADMISSION_AUDIO_KBPS`; an edit that keeps the format of such a file counts as large
-as the file. That is only a guess, so it refuses nothing while the tenant has room left: the job
+as the file (twice that with `channels: split`). That is only a guess, so it refuses nothing while the tenant has room left: the job
 reserves what there is, at most.
 
 The media worker then replaces the reservation with the estimate of its own probe, before it writes

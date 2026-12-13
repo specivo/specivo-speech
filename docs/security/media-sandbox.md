@@ -24,7 +24,7 @@ process, and a test checks the source for it. Every run uses:
 - argument templates with slots, never a shell, with exactly one input (`-i`). The only runs
   without an input are the queries `ffmpeg -version`, `ffmpeg -encoders` (since 0.3.0) and
   `ffmpeg -muxers`, which read no file: a media worker runs the last two once at start, in a
-  directory of its own under `SCRATCH_DIR`, to record which conversion presets its ffmpeg can
+  directory of its own under `SCRATCH_DIR`, to record which conversion presets and formats its ffmpeg can
   write, and `doctor` reads the version. They go through the same runner, launcher and sandbox;
 - whitelists of protocols (`file` for jobs, `pipe` for the realtime worker; no network
   protocols, no playlists or concat scripts), of containers and of codecs;
@@ -49,7 +49,7 @@ On Linux each tool run is started by a small launcher that, before running the t
     - the tool may execute and read the system directories;
     - a probe may read its input file;
     - a conversion may read its input and write one output file that the worker created
-      beforehand; the M4A output of the `playback-aac` preset may also be read back by the tool
+      beforehand; an M4A output may also be read back by the tool
       (the muxer moves its index to the front of the file it wrote: added in 0.2.0), and
       nothing else;
     - an edit's decode (added in 0.2.0) may read its input and write one raw PCM file; its
@@ -100,15 +100,16 @@ claims more than it holds, or that does not hold what the request asked for fail
 `media_check_failed` ([Conversions](../integrators/conversions.md#verification)).
 
 What a conversion request can change in a command is closed: the preset picks one of four fixed
-formats, and the options enter only as validated integers (the stream index, the channel of a
+formats, or (since 0.4.0) a `format` one combination of a table in code: its codec, container, sample rate
+and bit rate are looked up there, and a request with any other value is refused. The options enter only as validated integers (the stream index, the channel of a
 `split` in the `pan` filter, the clip as `-ss` and `-t` with three decimals) or as one of two
 fixed filter strings (`loudness`). No request string reaches a codec, a muxer, a filter graph or
 an option name.
 
 An edit job (added in 0.2.0, [Edits](../integrators/edits.md)) builds no filter graph from the
 request. Its ranges never reach ffmpeg: one run decodes the chosen stream to raw PCM (`-map
-0:a:N`, a fixed sample format, rate and channel count from the output preset, a length from the
-time budget), the worker applies the ranges to the samples itself (silence, the tone, the
+0:a:N`, a fixed sample format, rate and channel count from the output's format, for one output per
+channel the channel's number in the `pan` filter, a length from the time budget), the worker applies the ranges to the samples itself (silence, the tone, the
 fades and the cuts, in Python on a memory map of that file), and a second run encodes the
 output from raw PCM. That encode allows only the raw `s16le` and `s32le` demuxers and the
 matching PCM decoders, and the file protocol: whatever the client's file holds never reaches

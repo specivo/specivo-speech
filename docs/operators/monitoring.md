@@ -188,8 +188,8 @@ The metrics show trends; two routes with the operator's key show the moment:
   length in a WAV, AIFF or FLAC header, or the input's size at `ADMISSION_AUDIO_KBPS`; jobs queued before 0.3.0 count 0) and
   `oldest_wait_secs` (how long the oldest claimable job has waited, on the database's clock).
   Each worker shows its `encoders` (the encoders of the conversion presets its ffmpeg has:
-  `libopus`, `aac`, `flac`; `null` when
-  not checked). When ffmpeg lacks an encoder or a container format of a preset, or could not be
+  `libopus`, `aac`, `flac`, and since 0.4.0 `libmp3lame` and `pcm_s16le` of the custom formats; `null`
+  when not checked). When ffmpeg lacks an encoder or a container format of a preset or a format, or could not be
   asked, the worker's log says so at its start, with the reason. Realtime workers are not listed.
 - `GET /v1/recognize/status` on each realtime worker: per pinned model `ready`, `waiting`,
   `busy`, `idle_secs` and `load_error`, and the decode and body slots in use
