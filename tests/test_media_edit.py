@@ -520,11 +520,9 @@ def test_encoder_priming_is_trimmed_so_ranges_land_where_the_sound_is(work: Path
     assert _peak_dbfs(kept.output.path, media_samples.CLICK_MS - 50, 1100) > -6  # the burst was there
 
 
-def test_an_edit_and_the_recognition_audio_share_the_audio_streams_timeline(work: Path) -> None:
-    """A video whose audio starts 500 ms after its picture: the edit, like the recognition
-    audio a transcript is timed on, starts at the audio stream's first sample (no shift),
-    so ranges taken from a transcript land on the words they came from. A player shows that
-    moment 500 ms later (a follow-up moves both to the player's timeline)."""
+def test_an_edit_and_the_recognition_audio_share_the_players_timeline(work: Path) -> None:
+    """A video whose audio starts 500 ms after its picture: the edit and the recognition audio a
+    transcript is timed on both have the moment where a player shows it."""
     from specivo_speech.media.prepare import prepare_recognition
 
     source = _input(work, media_samples.click(work.parent / "delayed.mp4", "delayed"))
@@ -532,4 +530,4 @@ def test_an_edit_and_the_recognition_audio_share_the_audio_streams_timeline(work
     edited_at = _onset_ms(kept.output.path)
     recognition_at = _onset_ms(prepare_recognition(source, work, POLICY).path)
     assert abs(edited_at - recognition_at) <= 2
-    assert abs(edited_at - media_samples.CLICK_MS) <= 30  # the AAC priming without an edit list: about 21 ms
+    assert abs(edited_at - media_samples.CLICK_MS - 500) <= 2

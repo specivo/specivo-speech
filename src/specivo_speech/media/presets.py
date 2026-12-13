@@ -134,6 +134,7 @@ def _template(preset: AudioPreset, stream: int, how: _Pass, threads: int, readin
         preset.sample_fmt,
         "-c:a",
         preset.codec,
+        *(reading.packet_filter() if how.fill else ()),
         "-f",
         preset.container,
         OUTPUT,
@@ -179,6 +180,9 @@ def convert(
     made = _write(job, filled)
     cut = filled.max_secs < longest and _fills(made.info, filled)
     if not cut and not _grown(source.info, made.info, timeline):
+        if packets.lost_start(made.info.duration_ms or 0, source.info, timeline, (0, None)):
+            shutil.rmtree(made.path.parent, ignore_errors=True)
+            raise MediaRefused("media_check_failed", "the start of late audio is not where it was")
         _tell_lost_gap(made.info, timeline)
         return made
     dense = _write(job, _Pass(longest, fill=False))
@@ -224,7 +228,10 @@ def _fills(out: MediaInfo, how: _Pass) -> bool:
 
 
 def _times_kept(source: MediaInfo, out: MediaInfo) -> bool:
-    """An output written without filling gaps has the source's times: there are none."""
+    """An output written without filling gaps has the source's times: there are none, and the
+    audio does not start late."""
+    if source.offset_ms:
+        return False
     made, stated = out.duration_ms or 0, source.duration_ms or 0
     if source.container in _NO_TIMESTAMPS:
         return source.duration_estimated or made * 2 >= stated

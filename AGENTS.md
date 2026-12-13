@@ -344,7 +344,9 @@ Rules:
   No other module starts a process (`tests/test_media_runner.py` checks the source).
 - **A recording's times** are the same in a transcript, a conversion and an edit: one rule
   for gaps, jitter and clocks that go back (`media/timeline.py`, the only place for such filters;
-  `media/packets.py` follows it over the packets: change both together). Bound a run with its `at_most`, not
+  `media/packets.py` follows it over the packets: change both together). Time 0 is the moment a player
+  shows as 0: `media/start.py` measures how much later the chosen audio starts (`MediaInfo.start`,
+  `offset_ms`), and the filter writes that as silence. Bound a run with its `at_most`, not
   `-t` (which counts from time 0), and check that nothing was cut (`media.convert.check_whole`).
 - **Deleting files:** every deletion of a file's content goes through
   `store.repos.deletions.delete_files` (the file and what holds its audio, refused while a
@@ -356,9 +358,8 @@ Rules:
   (`formats.PCM_INPUT`); a check of an output decodes it under `formats.output_guard` (its own
   demuxer and decoder only). One time-map format (`core/timemap.py`, schema
   `schemas/speech-time-map-1.json`, `make time-map-schema`; `timemap.composed` for a chain)
-  serves conversions and edits. Edit ranges and transcripts share one timeline: the first
-  decoded sample of the audio stream (no shift for an audio stream that starts after the
-  picture). Segment operations are resolved to ranges by the API at submit
+  serves conversions and edits. Edit ranges and transcripts share one timeline: the moment a
+  player shows as 0. Segment operations are resolved to ranges by the API at submit
   (`api/v1/services/edit_segments.py`); the worker sees only ranges. An edit's
   `retime_transcript_id` makes the output's transcript (`transcript/retime.py`, run by
   `workers/edit_transcript.py`): the document is built field by field from what is safe, so

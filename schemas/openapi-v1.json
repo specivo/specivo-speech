@@ -16713,7 +16713,7 @@
               }
             ],
             "default": null,
-            "description": "A clip of the stream, in milliseconds of the source. `start_ms` from 0, `end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies.",
+            "description": "A clip of the stream, in milliseconds of the source as a player counts them. `start_ms` from 0, `end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies.",
             "title": "Start Ms"
           },
           "end_ms": {
@@ -16728,7 +16728,7 @@
               }
             ],
             "default": null,
-            "description": "A clip of the stream, in milliseconds of the source. `start_ms` from 0, `end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies.",
+            "description": "A clip of the stream, in milliseconds of the source as a player counts them. `start_ms` from 0, `end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies.",
             "title": "End Ms"
           },
           "priority": {

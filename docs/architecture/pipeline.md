@@ -36,7 +36,8 @@ flowchart LR
   AS -. "transcript .json.zst" .-> BS
 ```
 
-The recognition copy has the recording's own timeline: gaps in its timestamps are silence, so the
+The recognition copy has the recording's own timeline: gaps in its timestamps are silence, and so is
+the time before audio that starts after the picture, so the
 transcript's times are those of a player and of an [edit](../integrators/edits.md#the-files-timeline).
 
 The `prepare` output, the recognition copy, is itself the checkpoint of that stage: it is a

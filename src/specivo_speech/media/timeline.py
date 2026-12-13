@@ -26,8 +26,10 @@ ffmpeg holds the whole silence of one gap in memory. One that does not fit in th
 (``MEDIA_TOOL_MEMORY_MB``) is written short, with exit status 0: the runner fails such a run
 (``media_limit_exceeded``), so an output never has wrong times.
 
-A recording without gaps comes out byte for byte as without the filter. Audio that starts after
-the picture starts at 0 in every whole output: only what lies between samples is filled.
+- **Audio that starts late is silent until then.** Time 0 is the moment a player shows as 0
+  (``media.start``); what lies between it and the first sample is written like a gap.
+
+A recording without gaps whose audio starts first comes out byte for byte as without the filter.
 
 How much silence a file may have written into it is bounded by the caller
 (``media.policy.MediaPolicy.budget_secs``). Added in 0.4.0.
@@ -59,6 +61,7 @@ END_TO_END = "setts=ts='if(N,PREV_OUTPTS+PREV_OUTDURATION,PTS)'"
 # closed, every packet more than 100 ms late moves the rest on): read them as they are.
 _CORRECTED = ("ogg", "mpegts")
 _AS_THEY_ARE = ("-copyts", "-start_at_zero")
+SEEK_EARLY_MS = 1000
 
 
 def longest_gap(container: str) -> float | None:
@@ -108,6 +111,13 @@ class Reading:
     # How much later than the file the audio starts. With ``-start_at_zero`` ffmpeg counts from
     # the streams it reads, a clip counts from the file's start.
     late_ms: int = 0
+    # The file's timestamp, in seconds, that a player shows as 0, where ffmpeg would count from
+    # another (``media.start``): the run then takes the timestamps as they are and counts from it.
+    zero: float | None = None
+    # The audio starts later than that or than the clip, and its first frame is decoded by this
+    # timestamp: what lies before it is written as silence.
+    first_by: float | None = None
+    plain: bool = True  # with ``first_by``: the timestamps are the output's times everywhere
 
     @property
     def _absolute(self) -> bool:
@@ -115,6 +125,10 @@ class Reading:
 
     def options(self) -> tuple[str, ...]:
         """ffmpeg's options before the input."""
+        if self.zero is not None:
+            # ffmpeg seeks from the lowest timestamp it knows of, which may be a few frames later.
+            early = max(0, self.seek_ms - SEEK_EARLY_MS)
+            return ("-copyts", *(("-ss", _secs(early)) if early else ()))
         at = max(0, self.seek_ms - self.late_ms) if self._absolute else self.seek_ms
         seek = ("-ss", _secs(at)) if at else ()
         return (*(_AS_THEY_ARE if self._absolute else ()), *seek)
@@ -134,17 +148,48 @@ class Reading:
         ``-t`` does not: it counts from time 0, so audio that starts later is cut earlier, and
         the cut does not show."""
         length = self.length_ms(longest_ms)
+        if self.first_by is not None:
+            return self._from_silence(length)
         clock = _clock(longest_gap(self.container), flat=self.flat)
         if self.start_ms is None:
             until = f"asetpts='min(PTS,STARTPTS+{length // 1000 + 2}/TB)'"
             return f"{clock},{until},{GAP_FILL},{at_most(length)}"
         shift = self.late_ms if self._absolute else self.seek_ms  # ``-ss`` counts from itself
+        count = ""
+        if self.zero is not None:
+            shift, count = 0, f"asetpts='round(PTS-{self.zero:.6f}/TB)',"
         start = self.start_ms - shift
         hold = f"asetpts='max(PTS,{_secs(self.hold_ms - shift)}/TB)'," if self.hold_ms is not None else ""
         until = f"asetpts='min(PTS,{(start + length) // 1000 + 2}/TB)'"
         # By time, with room for a container's rounding, and then by samples.
         cut = f"atrim=start={_secs(start)}:end={_secs(start + length + 20)},{at_most(length)}"
-        return f"{hold}{clock},{until},{GAP_FILL},{cut},asetpts='PTS-{_secs(start)}/TB'"
+        return f"{count}{hold}{clock},{until},{GAP_FILL},{cut},asetpts='PTS-{_secs(start)}/TB'"
+
+    def _from_silence(self, length: int) -> str:
+        """The chain of a run that starts before the audio does: the output's time 0 becomes the
+        timestamp 0, and ``aresample`` fills from there (``first_pts``).
+
+        It does so again whenever ffmpeg rebuilds the filter graph, on a change of the sample rate.
+        So only a graph whose first frame is the stream's first counts from ``zero``; a later one
+        counts from its own first frame, and nothing is before that. It cannot tell where a clip ends,
+        so what the file's timestamps put after that is left out of it. The first graph keeps such
+        frames: they mark the end of a gap."""
+        assert self.zero is not None and self.first_by is not None
+        zero = self.zero + (self.start_ms or 0) / 1000
+        ends = ""
+        if self.end_ms is not None and self.plain:
+            end = self.zero + self.end_ms / 1000 + 0.02
+            ends = f"aselect='if(n,0,st(0,lt(t,{self.first_by:.6f})));ld(0)+lt(t,{end:.6f})',"
+        begins = f"if(N,0,st(0,if(lt(PTS*TB,{self.first_by:.6f}),{zero:.6f},PTS*TB)))"
+        count = f"asetpts='{begins};round(PTS-ld(0)/TB)'"
+        clock = _clock(longest_gap(self.container), flat=self.flat)
+        until = f"asetpts='min(PTS,{length // 1000 + 2}/TB)'"
+        return f"{ends}{count},{clock},{until},{GAP_FILL}:first_pts=0,{at_most(length)}"
+
+    def packet_filter(self) -> tuple[str, ...]:
+        """For an output without timestamps of its own: a rebuilt graph that counts from 0 again
+        must not send those of the packets back."""
+        return ("-bsf:a", END_TO_END) if self.first_by is not None else ()
 
 
 def at_most(longest_ms: int) -> str:

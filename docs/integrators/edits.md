@@ -57,27 +57,27 @@ after `start_ms`.
 
 ### The file's timeline
 
-A range's milliseconds count from the first sample of the edited audio stream, the same
-timeline as the service's transcripts of the file. Encoder priming is not counted: ffmpeg drops
-it where the container marks it (an MP4 edit list, Opus pre-skip, MP3's gapless header), so
-`start_ms` is where you hear the sound. A gap in the recording (a recorder that paused, a sender
+A range's milliseconds count from the moment a player shows as 0, the same timeline as the
+service's transcripts and conversions of the file. So a time read off a player meets the sound you
+hear there, also in a video whose audio starts after its picture (some screen and camera
+recordings): the edited file has the time before the audio as silence (added in 0.4.0). A range may
+start or lie in that silence: a cut shortens it, a beep sounds in it.
+[Where time 0 is](conversions.md#where-time-0-is) has the exact rule. Encoder priming is not
+counted: ffmpeg drops it where the container marks it (an MP4 edit list, Opus pre-skip, MP3's
+gapless header), so `start_ms` is where you hear the sound. A gap in the recording (a recorder that paused, a sender
 that leaves out packets in silence) counts with its full length and is silence in the output, so a
 time read off a player or a transcript after a gap meets the same audio. An edit never works on a
 part of the recording: one that cannot be read to its end fails, with `media_check_failed` or
 `media_limit_exceeded` (a single gap of more than about 10 minutes, in stereo, at the operator's
-default memory limit). Three cases differ from what a player shows:
+default memory limit). One case differs from what a player shows:
 
-- **A video whose audio starts after its picture** (some screen and camera recordings): a player
-  shows a moment that much later than the edit and the transcript count it. Ranges taken from
-  the service's transcript land on the right words; ranges read off a video player are early by
-  that offset.
 - **A recording whose clock jumps back** (files joined end to end): nothing is dropped, and what
   follows the jump counts on from there. The same holds for MPEG-TS with a gap of more than 10
   seconds, which is closed. [The source's timeline](conversions.md#the-sources-timeline) has the
   whole rule, also for packets that arrive late.
-- **AAC in MPEG-TS** carries no edit list: its priming (about 21 ms) stays at the start.
 
-`pad_ms` 100 to 200 covers the first and the last for ranges taken from word times.
+In MPEG-TS and AVI nothing marks an encoder's priming: the first 21 to 50 ms of the audio are
+silence that a player plays too, so it moves no time.
 
 ### Operations by transcript segment
 

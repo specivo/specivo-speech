@@ -24,6 +24,7 @@ from specivo_speech.media.packets import Timeline
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.presets import RECOGNITION
 from specivo_speech.media.probe import MediaInfo
+from specivo_speech.media.start import measured
 
 log = logging.getLogger("media.prepare")
 
@@ -55,6 +56,7 @@ def prepare_recognition(
         raise MediaRefused("file_too_large")
     info = media_probe.probe(source, workdir, policy, stop)
     media_probe.check(info, policy)
+    info = measured(source, info, 0, policy, stop)
     timeline = _timeline(source, info, policy, stop)
     info = packets.corrected(info, timeline)
     converted = presets.convert(RECOGNITION, presets.Probed(source, info, timeline), policy, stream=0, stop=stop)
