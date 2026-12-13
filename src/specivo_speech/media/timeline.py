@@ -196,8 +196,8 @@ class Reading:
         nothing is before that. It cannot tell where a clip ends, so what the file's timestamps put
         after that is left out of it. The first graph keeps such frames: they mark the end of a gap.
 
-        It looks at the decoder's frames, before ``written``: a resampler keeps a few samples back, and
-        of a short first frame all of them."""
+        It looks at the decoder's frames, before ``written``, as ``media.start`` does: a resampler keeps
+        a few samples back, and of a short first frame all of them."""
         assert self.zero is not None and self.first is not None
         first_by = f"{self.first + _WITHIN:.6f}"
         zero = self.zero + (self.start_ms or 0) / 1000
@@ -211,7 +211,7 @@ class Reading:
         count = f"asetpts='{stamp};{begins};round(ld(1)-ld(0)/TB)'"
         clock = _clock(longest_gap(self.container), flat=self.flat)
         until = f"asetpts='min(PTS,{length // 1000 + 2}/TB)'"
-        return f"{ends}{count},{written}{clock},{until},{GAP_FILL}:first_pts=0,{at_most(length)}"
+        return f"{ends}{count},{clock},{written}{until},{GAP_FILL}:first_pts=0,{at_most(length)}"
 
     def packet_filter(self) -> tuple[str, ...]:
         """For an output without timestamps of its own: a rebuilt graph that counts from 0 again

@@ -110,15 +110,18 @@ def test_clips_of_a_damaged_start(work: Path, start_ms: int) -> None:
 @pytest.mark.parametrize("start_ms", [0, 100, 150, 200, 1000])
 def test_clips_that_start_between_damaged_packets(work: Path, start_ms: int) -> None:
     """Opened at its start, the clip would begin with the first packet that decodes."""
-    source = _input(work, media_samples.filmed(work / "in.mp4", 0.05, codec="mp3", damaged=(12, None), whole=3))
+    source = _input(work, media_samples.filmed(work / "in.mp4", 0.05, codec="mp3", holes=(1, 2, 4, 5, 7, 8, 10, 11)))
     done = _convert(source, start_ms=start_ms, end_ms=7000)
     assert _onset(done.outputs[0].path, 4000) == pytest.approx(6000 - start_ms, abs=CLOSE_MS)
 
 
 @EVERY
-def test_a_short_first_frame_before_damaged_packets(work: Path, make: Callable[[Path], Path]) -> None:
+@pytest.mark.parametrize("holes", [(1, 2, 4, 5), (1, 4)])
+def test_a_short_first_frame_before_damaged_packets(
+    work: Path, holes: tuple[int, ...], make: Callable[[Path], Path]
+) -> None:
     """The resampler of the recognition copy gives nothing of 47 samples, and starts with the next frame."""
-    made = media_samples.filmed(work.parent / "v.mkv", 0.25, codec="mp3", damaged=(6, None), whole=3)
+    made = media_samples.filmed(work.parent / "v.mkv", 0.25, codec="mp3", holes=holes)
     source = _input(work, made)
     assert _onset(make(source)) == pytest.approx(6000, abs=CLOSE_MS)
 

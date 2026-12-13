@@ -387,17 +387,17 @@ def filmed(
     codec: str | None = None,
     b_frames: int = 2,
     damaged: tuple[int, int | None] = (0, None),
-    whole: int = 0,
+    holes: tuple[int, ...] = (),
 ) -> Path:
     """A video that turns from black to white at ``flash_secs`` of the picture, with a tone from
     that moment on, over a faint noise. The audio starts ``late_secs`` after the picture, or before
     it when negative. 25 pictures a second. ``damaged``: the first packets of the audio, and those
-    from this number on, hold random bytes; every ``whole``-th of the first ones does not."""
+    from this number on, hold random bytes, and so do the packets ``holes``."""
     suffix = target.suffix[1:]
     picture, usual = _FILMED[suffix]
     first, last = damaged
-    some = f"*mod(n,{whole})" if whole else ""
-    noise = f"noise=amount='if(lt(n,{first}){some}+gte(n,{last if last is not None else 1_000_000_000}),1,0)'"
+    single = "".join(f"+eq(n,{at})" for at in holes)
+    noise = f"noise=amount='if(lt(n,{first}){single}+gte(n,{last if last is not None else 1_000_000_000}),1,0)'"
     frames = ("-bf", str(b_frames), "-g", "25") if picture == "libx264" else ("-b:v", "100k")
     begins = max(0.0, -late_secs)
     starts = late_secs if suffix != "avi" else 0.0  # ffmpeg's AVI muxer writes no offset
@@ -407,7 +407,7 @@ def filmed(
         f"color=black:size=64x64:rate=25:duration={secs},drawbox=c=white:t=fill:enable='gte(t,{flash_secs})'",
         "-itsoffset", str(starts + begins), "-f", "lavfi", "-i", f"aevalsrc='{sounds}':s=48000:d={secs - late_secs}",
         "-map", "0:v", "-map", "1:a", "-c:v", picture, *frames, "-c:a", codec or usual,
-        *(("-bsf:a", noise) if first or last is not None else ()), str(target),
+        *(("-bsf:a", noise) if first or holes or last is not None else ()), str(target),
     )  # fmt: skip
     return start_avi_audio(target, late_secs) if suffix == "avi" else target
 
