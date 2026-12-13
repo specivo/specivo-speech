@@ -20,6 +20,8 @@ from specivo_speech.media.timeline import Reading
 
 _FRAME_BYTES = 4096
 _CLOSE = 0.005  # seconds that a clip may be off
+# The first packet of WMA gives no sound wherever the file is opened: it is not missing.
+_CLOSE_WMA = 0.1
 
 
 def checked(reading: Reading, file: SourceFile, stream: int, timeline: Timeline | None, policy: MediaPolicy) -> Reading:
@@ -31,6 +33,7 @@ def checked(reading: Reading, file: SourceFile, stream: int, timeline: Timeline 
     needed = reading.stamp(start) if gap is None else reading.stamp(0) + gap[0]
     limits = policy.convert_limits(policy.budget_secs(file.info, file.path.stat().st_size, stream), _FRAME_BYTES)
     frames, _ = file.first_frames(stream, limits, reading.options(), 1)
-    if frames and frames[0].at <= needed + _CLOSE:
+    close = _CLOSE_WMA if (file.info.audio[stream].codec or "").startswith("wma") else _CLOSE
+    if frames and frames[0].at <= needed + close:
         return reading
     return replace(reading, seek_ms=0, hold_ms=None)
