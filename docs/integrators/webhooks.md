@@ -290,7 +290,9 @@ Rust and others) verify the same headers: `Webhook(secret).verify(raw_body, head
 - **Redirects are not followed**: a `3xx` is a failed attempt. Register the final URL.
 - **Retries** after a failed attempt (any other status, a timeout, a refused connection, a TLS
   error): after 10 s, 1 min, 5 min, 30 min, 2 h, 6 h and 12 h, then the delivery is `failed`.
-  That is 8 attempts over about 21 hours. A deployment may set another schedule.
+  That is 8 attempts over about 21 hours. A deployment may set another schedule. An attempt that
+  the service itself cut off counts too, though not against your endpoint; the next one follows
+  within a minute, or the delivery is `failed` (`internal_error`) when it was the last.
 - **At least once, not ordered.** A retry or a redelivery can arrive after a later event.
   Deduplicate by `webhook-id`; the payload carries the job's `status`, so an event that arrives
   late is harmless.
@@ -309,7 +311,7 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" "$SPEECH_URL/v1/webhook-deliverie
 | Field | Meaning |
 |---|---|
 | `status` | `pending` (an attempt is due or running), `succeeded`, `failed` |
-| `attempts` | Attempts so far |
+| `attempts` | Attempts started so far, a running one included |
 | `next_attempt_at` | While pending: when the next attempt is due |
 | `last_status_code` | The HTTP status of the last attempt, if it got one |
 | `last_error` | Why the last attempt failed: `http_status`, `timeout`, `connection_failed`, `tls_failed`, `address_not_allowed`, `scheme_not_allowed`, `unresolvable`, `invalid_url`, `secret_unavailable` and `internal_error` (the deployment's fault: not counted against the endpoint) |

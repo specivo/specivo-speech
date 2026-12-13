@@ -10,7 +10,9 @@ Every ``WEBHOOK_POLL_SECS`` (and as soon as an attempt finishes):
    once, with a claim and a look at the stop signal in between.
 2. **Claim.** Due deliveries of enabled endpoints are claimed with a lease, at most
    ``WEBHOOK_CONCURRENCY`` in flight in this housekeeper and
-   ``WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT`` per endpoint over every housekeeper.
+   ``WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT`` per endpoint over every housekeeper. The claim
+   counts the attempt; a delivery whose last attempt never reported (a housekeeper that died)
+   is closed as ``failed`` (``internal_error``) when its lease runs out.
 3. **Attempt.** In a thread pool: sign, POST through ``egress.post`` (checked address,
    no redirects, ``WEBHOOK_TIMEOUT_SECS``), then record the outcome: a 2xx is
    ``succeeded``; anything else waits the next delay of ``WEBHOOK_RETRY_SCHEDULE``, and
@@ -95,6 +97,7 @@ class DeliveryConfig:
             batch=batch,
             per_endpoint=self.per_endpoint,
             lease_secs=self.timeout_secs + _LEASE_MARGIN_SECS,
+            max_attempts=self.max_attempts,
             per_tenant=self.per_tenant,
             busy_tenants=busy_tenants or Counter(),
         )
@@ -105,13 +108,17 @@ class DeliveryConfig:
         one), so one tenant's slow receivers never hold them all."""
         return max(1, self.concurrency // 2)
 
-    def retry_in(self, attempts_before: int) -> float | None:
-        """The wait after failed attempt number ``attempts_before + 1``; None: give up."""
-        return self.schedule[attempts_before] if attempts_before < len(self.schedule) else None
+    @property
+    def max_attempts(self) -> int:
+        return len(self.schedule) + 1
+
+    def retry_in(self, attempt: int) -> float | None:
+        """The wait after failed attempt number ``attempt`` (from 1); None: give up."""
+        return self.schedule[attempt - 1] if attempt < self.max_attempts else None
 
 
 # Failed attempts that say nothing about the receiver.
-_DEPLOYMENT_FAULTS = frozenset({"secret_unavailable", "internal_error"})
+_DEPLOYMENT_FAULTS = frozenset({"secret_unavailable", webhook_deliveries.INTERNAL_ERROR})
 
 
 # -- 1. fan-out ---------------------------------------------------------------------
@@ -193,8 +200,18 @@ def fan_out(batch: int = _FAN_OUT_BATCH) -> int:
 
 
 def claim(config: DeliveryConfig, batch: int, busy_tenants: Counter[uuid.UUID] | None = None) -> list[Claimed]:
+    """Claim due deliveries; those with no attempt left are closed first."""
     with begin() as conn:
-        return webhook_deliveries.claim_due(conn, config.limits(batch, busy_tenants))
+        spent = webhook_deliveries.close_spent(conn, config.max_attempts, batch)
+        claimed = webhook_deliveries.claim_due(conn, config.limits(batch, busy_tenants))
+    for delivery in spent:
+        metrics.WEBHOOK_DELIVERIES.labels(FAILED).inc()
+        _log_final_failure(delivery.id, delivery.attempts, delivery.last_error)
+    return claimed
+
+
+def _log_final_failure(delivery_id: uuid.UUID, attempts: int, error: str | None) -> None:
+    log.warning("Webhook delivery %s failed for good after %d attempts (%s)", delivery_id, attempts, error)
 
 
 def _secrets(claimed: Claimed, box: SecretBox | None) -> list[bytes]:
@@ -225,7 +242,7 @@ def _send(claimed: Claimed, config: DeliveryConfig) -> tuple[int | None, str | N
         return None, exc.code, None
     except Exception as exc:  # anything else is a failed attempt too, so the schedule applies
         log.warning("Webhook delivery %s failed unexpectedly: %s", claimed.id, type(exc).__name__)
-        return None, "internal_error", None
+        return None, webhook_deliveries.INTERNAL_ERROR, None
     ok = 200 <= answer.status < 300
     return answer.status, None if ok else "http_status", answer.excerpt or None
 
@@ -245,7 +262,7 @@ def attempt(claimed: Claimed, config: DeliveryConfig) -> Outcome:
     with tracing.span("webhook.delivery", parent=claimed.trace_parent, kind="client") as span:
         status, error, excerpt = _send(claimed, config)
         ok = error is None
-        retry_in = None if ok else config.retry_in(claimed.attempts)
+        retry_in = None if ok else config.retry_in(claimed.attempt)
         result = DELIVERED if ok else (FAILED if retry_in is None else RETRY)
         _describe(span, claimed, status, error, result)
     metrics.WEBHOOK_DELIVERIES.labels(result).inc()
@@ -258,7 +275,7 @@ def _describe(span: tracing.Span, claimed: Claimed, status: int | None, error: s
     span.set("webhook.delivery.id", str(claimed.id))
     span.set("webhook.endpoint.id", str(claimed.endpoint_id))
     span.set("webhook.event.type", claimed.event_type)
-    span.set("webhook.attempt", claimed.attempts + 1)
+    span.set("webhook.attempt", claimed.attempt)
     span.set("tenant.id", str(claimed.tenant_id))
     span.set("http.response.status_code", status)
     span.set("outcome", result)
@@ -287,16 +304,17 @@ def record(claimed: Claimed, outcome: Outcome, config: DeliveryConfig) -> bool:
                 details={"failing_days": round(config.disable_after_secs / 86400, 1)},
             )
             audit.record(conn, entry)
-    number = claimed.attempts + 1
     if outcome.ok:
-        log.info("Webhook delivery %s succeeded (attempt %d, status %s)", claimed.id, number, outcome.status_code)
+        log.info(
+            "Webhook delivery %s succeeded (attempt %d, status %s)", claimed.id, claimed.attempt, outcome.status_code
+        )
     elif outcome.retry_in is None:
-        log.warning("Webhook delivery %s failed for good after %d attempts (%s)", claimed.id, number, outcome.error)
+        _log_final_failure(claimed.id, claimed.attempt, outcome.error)
     else:
         log.info(
             "Webhook delivery %s attempt %d failed (%s, status %s); next in %.0fs",
             claimed.id,
-            number,
+            claimed.attempt,
             outcome.error,
             outcome.status_code,
             outcome.retry_in,
@@ -316,7 +334,7 @@ def deliver(claimed: Claimed, config: DeliveryConfig) -> Outcome:
 def _deliver_logged(claimed: Claimed, config: DeliveryConfig) -> Outcome | None:
     try:
         return deliver(claimed, config)
-    except Exception as exc:  # the lease runs out and the attempt is made again
+    except Exception as exc:  # the lease runs out and the next attempt follows
         log.warning("Webhook delivery %s could not be recorded: %s", claimed.id, type(exc).__name__)
         return None
 
@@ -365,7 +383,7 @@ class Dispatcher:
 
     def stop(self, timeout: float = 30.0) -> None:
         """Stop claiming; attempts in flight finish (each is bounded by its timeout). One
-        cut off here keeps its lease and is attempted again when the lease runs out."""
+        cut off here counts, keeps its lease and is attempted again when the lease runs out."""
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout)

@@ -1,7 +1,7 @@
 """The housekeeper's fetch-by-URL loop: claim due fetches, fetch, store, record. Added in 0.4.0.
 
 Every ``URL_FETCH_POLL_SECS`` (and as soon as a fetch ends), due fetches are claimed with a
-lease (``store.repos.url_fetches``), at most ``URL_FETCH_CONCURRENCY`` in flight in this
+lease (``store.repos.url_fetches``), which counts the attempt, at most ``URL_FETCH_CONCURRENCY`` in flight in this
 housekeeper, and each runs in a thread:
 
 1. the sealed URL is opened (``SPEECH_SECRET_KEY``);
@@ -18,6 +18,10 @@ housekeeper, and each runs in a thread:
    ``connection_failed``, ``unresolvable``, a 5xx or 429 answer) is tried again after
    ``RETRY_DELAYS`` until ``URL_FETCH_MAX_ATTEMPTS`` attempts were made.
 
+An attempt that never reports (the housekeeper died, or was stopped) keeps its lease; when it
+runs out the next attempt follows, or, with all of them used, the fetch and its file fail
+(``interrupted``).
+
 Stored content that no file took (a failure after the body was stored, a file deleted or
 purged meanwhile) is removed at once. The loop runs only when ``URL_FETCH_ENABLED`` and
 ``SPEECH_SECRET_KEY`` are set. Logs carry file and tenant ids, attempt numbers and error
@@ -28,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import uuid
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from typing import Any
@@ -54,7 +59,7 @@ RETRY_DELAYS = (60.0, 300.0, 900.0, 1800.0)
 _LEASE_MARGIN_SECS = 60.0
 GB = 1_000_000_000
 
-INTERRUPTED = "interrupted"
+INTERRUPTED = url_fetches.INTERRUPTED
 QUOTA_EXCEEDED = "quota_exceeded"
 # ``speech_url_fetches_total{result}``.
 FETCHED = "fetched"
@@ -105,11 +110,11 @@ class FetchConfig:
     def lease_secs(self) -> float:
         return self.limits.timeout_secs + _LEASE_MARGIN_SECS
 
-    def retry_in(self, attempts_before: int) -> float | None:
-        """The wait after failed attempt number ``attempts_before + 1``; None: give up."""
-        if attempts_before + 1 >= self.max_attempts:
+    def retry_in(self, attempt: int) -> float | None:
+        """The wait after failed attempt number ``attempt`` (from 1); None: give up."""
+        if attempt >= self.max_attempts:
             return None
-        return RETRY_DELAYS[min(attempts_before, len(RETRY_DELAYS) - 1)]
+        return RETRY_DELAYS[min(attempt, len(RETRY_DELAYS)) - 1]
 
 
 def fetch_policy(settings: Any) -> egress.EgressPolicy:
@@ -132,8 +137,20 @@ def max_age_secs(settings: Any) -> float:
 
 
 def claim(config: FetchConfig, batch: int) -> list[Claimed]:
+    """Claim due fetches; those with no attempt left are closed first."""
+    if batch <= 0:
+        return []
     with begin() as conn:
-        return url_fetches.claim_due(conn, batch, config.lease_secs)
+        spent = url_fetches.close_spent(conn, config.max_attempts, batch)
+        claimed = url_fetches.claim_due(conn, batch, config.lease_secs, config.max_attempts)
+    for fetch in spent:
+        metrics.URL_FETCHES.labels(FAILED).inc()
+        _log_final_failure(fetch.id, fetch.attempts, fetch.last_error)
+    return claimed
+
+
+def _log_final_failure(file_id: uuid.UUID, attempts: int, error: str | None) -> None:
+    log.warning("Fetch of file %s failed for good after %d attempts (%s)", file_id, attempts, error)
 
 
 # -- one attempt ----------------------------------------------------------------------
@@ -150,7 +167,7 @@ def _quota_left(conn: Connection, tenant: TenantContext, held: Any, config: Fetc
 def _failure(
     config: FetchConfig, claimed: Claimed, code: str, *, transient: bool, status: int | None = None
 ) -> Outcome:
-    retry_in = config.retry_in(claimed.attempts) if transient else None
+    retry_in = config.retry_in(claimed.attempt) if transient else None
     return Outcome(error=code, status_code=status, retry_in=retry_in)
 
 
@@ -275,16 +292,15 @@ def _discard(claimed: Claimed, store: BlobStore) -> None:
 
 
 def _log(claimed: Claimed, outcome: Outcome) -> None:
-    number = claimed.attempts + 1
     if outcome.ok:
-        log.info("Fetched file %s (attempt %d)", claimed.id, number)
+        log.info("Fetched file %s (attempt %d)", claimed.id, claimed.attempt)
     elif outcome.retry_in is None:
-        log.warning("Fetch of file %s failed for good after %d attempts (%s)", claimed.id, number, outcome.error)
+        _log_final_failure(claimed.id, claimed.attempt, outcome.error)
     else:
         log.info(
             "Fetch of file %s attempt %d failed (%s); next in %.0fs",
             claimed.id,
-            number,
+            claimed.attempt,
             outcome.error,
             outcome.retry_in,
         )
@@ -296,7 +312,7 @@ def _not_recorded(claimed: Claimed, done: Recorded, stored: StoredBlob | None, s
     if done.state in (url_fetches.CLOSED, url_fetches.GONE):
         if stored is not None:
             _discard(claimed, store)
-        why = "was deleted" if done.state == url_fetches.GONE else "was closed (file deleted or fetch expired)"
+        why = "was deleted" if done.state == url_fetches.GONE else "was closed (file deleted, fetch expired or out of attempts)"
         log.info("Fetch of file %s: the fetch %s meanwhile; nothing kept", claimed.id, why)
         return Outcome(error=url_fetches.FILE_GONE)
     log.warning("Fetch of file %s: the lease ran out before the outcome was recorded", claimed.id)
@@ -322,11 +338,11 @@ def record(
 
 
 def run_one(claimed: Claimed, config: FetchConfig, store: BlobStore, stop: download.Stop = _never) -> Outcome | None:
-    """One attempt, recorded; None when it was interrupted by a stop (not recorded: the
-    lease runs out and the fetch is attempted again, not counted as an attempt)."""
+    """One attempt, recorded; None when it was interrupted by a stop (nothing to record: the
+    claim counted it, the lease runs out, and the next attempt follows if one is left)."""
     outcome, stored = attempt(claimed, config, store, stop)
     if outcome.error == INTERRUPTED:
-        log.info("Fetch of file %s stopped; it is attempted again later", claimed.id)
+        log.info("Fetch of file %s stopped in attempt %d", claimed.id, claimed.attempt)
         return None
     return record(claimed, outcome, stored, config, store)
 
@@ -334,7 +350,7 @@ def run_one(claimed: Claimed, config: FetchConfig, store: BlobStore, stop: downl
 def _run_logged(claimed: Claimed, config: FetchConfig, store: BlobStore, stop: download.Stop) -> Outcome | None:
     try:
         return run_one(claimed, config, store, stop)
-    except Exception as exc:  # the lease runs out and the fetch is attempted again
+    except Exception as exc:  # the lease runs out and the next attempt follows
         log.warning("Fetch of file %s could not be recorded: %s", claimed.id, type(exc).__name__)
         return None
 
@@ -364,7 +380,8 @@ class Fetcher:
 
     def stop(self, timeout: float = 30.0) -> None:
         """Stop claiming; fetches in flight stop at their next read (each read waits at most
-        ``URL_FETCH_READ_TIMEOUT_SECS``) and are attempted again when their lease runs out."""
+        ``URL_FETCH_READ_TIMEOUT_SECS``). Each counts as an attempt; the next one, if any is
+        left, follows when the lease runs out."""
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout)

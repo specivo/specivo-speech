@@ -4,7 +4,9 @@ A delivery is ``pending`` until an attempt gets a 2xx (``succeeded``) or the ret
 schedule runs out (``failed``). Like a job, an attempt holds a lease: the claim sets
 ``lease_token`` and ``lease_expires_at`` and moves ``next_attempt_at`` to the end of the
 lease, so a delivery whose housekeeper died is due again when the lease runs out; every
-write of an attempt's outcome is conditional on the token. ``lease_expires_at`` has no
+write of an attempt's outcome is conditional on the token. The claim counts the attempt
+(``attempts``), so one whose housekeeper died counts too; a delivery due again with all its
+attempts used is closed (``close_spent``), never claimed. ``lease_expires_at`` has no
 index (the store's rule for lease columns): the claim reads ``ix_webhook_deliveries_due``
 and counts an endpoint's attempts in flight through its endpoint index.
 """
@@ -17,7 +19,19 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import ColumnElement, Connection, and_, case, delete, func, insert, select, tuple_, update
+from sqlalchemy import (
+    ColumnElement,
+    Connection,
+    Select,
+    and_,
+    case,
+    delete,
+    func,
+    insert,
+    select,
+    tuple_,
+    update,
+)
 
 from specivo_speech.core.ids import new_id, time_bound
 from specivo_speech.core.tenant import TenantContext
@@ -38,6 +52,8 @@ from specivo_speech.store.types import utc_after, utcnow
 _D = webhook_deliveries
 _E = webhook_endpoints
 _PENDING = "pending"
+# What a delivery ends with whose last attempt never reported: the deployment's fault.
+INTERNAL_ERROR = "internal_error"
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +129,7 @@ class Claimed:
     event_id: uuid.UUID
     event_type: str
     body: str
-    attempts: int  # before this attempt
+    attempt: int  # this attempt's number, from 1
     lease_token: uuid.UUID
     url: str
     secret: str  # sealed
@@ -129,6 +145,7 @@ class ClaimLimits:
     batch: int
     per_endpoint: int
     lease_secs: float
+    max_attempts: int  # a delivery that had as many is closed, not claimed
     # Fairness inside one housekeeper: attempts a tenant may have running there, and those
     # it has running now.
     per_tenant: int = 1_000_000
@@ -138,29 +155,73 @@ class ClaimLimits:
 _Endpoint = tuple[uuid.UUID, uuid.UUID]  # (tenant_id, endpoint_id)
 
 
-def _due(conn: Connection, scan: int, per_endpoint: int) -> list[tuple[uuid.UUID, uuid.UUID, uuid.UUID]]:
+def _served(stmt: Select) -> Select:
+    """``stmt`` over the due pending deliveries of enabled endpoints of active tenants."""
+    return stmt.join(_E, and_(_E.c.tenant_id == _D.c.tenant_id, _E.c.id == _D.c.endpoint_id)).where(
+        _D.c.status == _PENDING,
+        _D.c.next_attempt_at <= utcnow(),
+        _E.c.enabled.is_(True),
+        tenant_active(_E.c.tenant_id),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Spent:
+    """A delivery closed because it was due with all its attempts used."""
+
+    id: uuid.UUID
+    attempts: int
+    last_error: str
+
+
+@cross_tenant
+def close_spent(conn: Connection, max_attempts: int, batch: int) -> list[Spent]:
+    """Fail up to ``batch`` due deliveries that have had ``max_attempts`` attempts: the last
+    one never reported (``internal_error``: not the receiver's doing, so its endpoint's health
+    is not touched), or the schedule was shortened meanwhile (its last error stays). Those of
+    a disabled endpoint or a suspended tenant wait, as for the claim; rows another housekeeper
+    holds are skipped."""
+    due = (
+        _served(select(_D.c.id))
+        .where(_D.c.attempts >= max_attempts)
+        .order_by(_D.c.next_attempt_at)
+        .limit(batch)
+        .with_for_update(of=_D, skip_locked=True)
+    )
+    ids = list(conn.execute(due).scalars())
+    if not ids:
+        return []
+    reported = _D.c.lease_token.is_(None)
+    stmt = (
+        update(_D)
+        .where(_D.c.id.in_(ids))
+        .values(
+            status="failed",
+            last_error=case((reported, func.coalesce(_D.c.last_error, INTERNAL_ERROR)), else_=INTERNAL_ERROR),
+            last_status_code=case((reported, _D.c.last_status_code), else_=None),
+            last_response=case((reported, _D.c.last_response), else_=None),
+            lease_token=None,
+            lease_expires_at=None,
+            updated_at=utcnow(),
+        )
+        .returning(_D.c.id, _D.c.attempts, _D.c.last_error)
+    )
+    return all_rows(conn, stmt, Spent)
+
+
+def _due(conn: Connection, scan: int, limits: ClaimLimits) -> list[tuple[uuid.UUID, uuid.UUID, uuid.UUID]]:
     """Due pending deliveries of enabled endpoints of active tenants, oldest due first, locked
     (skipping those another housekeeper holds). Those of a suspended tenant stay pending and
-    due, with the attempts they had; those of a tenant being deleted go with it. At most
-    ``per_endpoint`` of each endpoint are looked at, so one endpoint's backlog never fills the
-    window and hides the others."""
+    due, with the attempts they had; those of a tenant being deleted go with it; those with no
+    attempt left are ``close_spent``'s. At most ``per_endpoint`` of each endpoint are looked
+    at, so one endpoint's backlog never fills the window and hides the others."""
     rank = (
         func.row_number()
         .over(partition_by=(_D.c.tenant_id, _D.c.endpoint_id), order_by=(_D.c.next_attempt_at, _D.c.id))
         .label("rank")
     )
-    candidates = (
-        select(_D.c.id, rank)
-        .join(_E, and_(_E.c.tenant_id == _D.c.tenant_id, _E.c.id == _D.c.endpoint_id))
-        .where(
-            _D.c.status == _PENDING,
-            _D.c.next_attempt_at <= utcnow(),
-            _E.c.enabled.is_(True),
-            tenant_active(_E.c.tenant_id),
-        )
-        .subquery()
-    )
-    firsts = select(candidates.c.id).where(candidates.c.rank <= per_endpoint)
+    candidates = _served(select(_D.c.id, rank)).where(_D.c.attempts < limits.max_attempts).subquery()
+    firsts = select(candidates.c.id).where(candidates.c.rank <= limits.per_endpoint)
     stmt = (
         select(_D.c.id, _D.c.tenant_id, _D.c.endpoint_id)
         .where(_D.c.id.in_(firsts), _D.c.status == _PENDING, _D.c.next_attempt_at <= utcnow())
@@ -218,8 +279,9 @@ def _choose(
 @cross_tenant
 def claim_due(conn: Connection, limits: ClaimLimits) -> list[Claimed]:
     """Claim up to ``limits.batch`` due deliveries of every tenant, at most
-    ``limits.per_endpoint`` in flight per endpoint (counting those other housekeepers run)."""
-    due = _due(conn, scan=limits.batch * 4, per_endpoint=limits.per_endpoint)
+    ``limits.per_endpoint`` in flight per endpoint (counting those other housekeepers run),
+    and count the attempt."""
+    due = _due(conn, scan=limits.batch * 4, limits=limits)
     if not due:
         return []
     keys = {(t, e) for _, t, e in due}
@@ -232,6 +294,8 @@ def claim_due(conn: Connection, limits: ClaimLimits) -> list[Claimed]:
         update(_D)
         .where(_D.c.id.in_(chosen))
         .values(
+            attempts=_D.c.attempts + 1,
+            last_attempt_at=utcnow(),
             lease_token=token,
             lease_expires_at=utc_after(limits.lease_secs),
             next_attempt_at=utc_after(limits.lease_secs),
@@ -246,7 +310,7 @@ def claim_due(conn: Connection, limits: ClaimLimits) -> list[Claimed]:
             _D.c.event_id,
             _D.c.event_type,
             _D.c.body,
-            _D.c.attempts,
+            _D.c.attempts.label("attempt"),
             _E.c.url,
             _E.c.secret,
             case((previous_valid, _E.c.previous_secret), else_=None).label("previous_secret"),
@@ -279,9 +343,9 @@ class Outcome:
 def finish(
     conn: Connection, tenant: TenantContext, delivery_id: uuid.UUID, *, lease_token: uuid.UUID, outcome: Outcome
 ) -> bool:
-    """Record an attempt; False when the lease was lost (another housekeeper took it)."""
+    """Record an attempt's outcome (the claim counted it); False when the lease was lost
+    (another housekeeper took it)."""
     values: dict[str, object] = {
-        "attempts": _D.c.attempts + 1,
         "lease_token": None,
         "lease_expires_at": None,
         "last_attempt_at": utcnow(),

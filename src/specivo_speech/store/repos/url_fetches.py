@@ -4,7 +4,9 @@ A fetch is ``pending`` until an attempt stores the body (``succeeded``) or fails
 (``failed``); either way its sealed URL is cleared. Like a webhook delivery an attempt holds
 a lease: the claim sets ``lease_token`` and ``lease_expires_at`` and moves
 ``next_attempt_at`` to the end of the lease, so a fetch whose housekeeper died is due again
-when the lease runs out; every outcome is written only by the lease's holder.
+when the lease runs out; every outcome is written only by the lease's holder. The claim
+counts the attempt (``attempts``), so one whose housekeeper died or was stopped counts too;
+a fetch due again with all its attempts used is closed (``close_spent``), never claimed.
 ``lease_expires_at`` has no index (the store's rule for lease columns).
 
 The file is ``pending`` while its fetch is; the fetch's end sets the file ``ready`` or
@@ -19,7 +21,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import Connection, and_, insert, or_, select, update
+from sqlalchemy import Connection, and_, case, func, insert, or_, select, update
 
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
@@ -34,6 +36,8 @@ _PENDING = "pending"
 FILE_GONE = "file_gone"
 # What the retention sweep ends a fetch pending too long with.
 EXPIRED = "expired"
+# What a fetch ends with whose last attempt never reported (its housekeeper died or was stopped).
+INTERRUPTED = "interrupted"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +81,7 @@ class Claimed:
     tenant_id: uuid.UUID
     sealed_url: str
     host: str
-    attempts: int  # made before this one
+    attempt: int  # this attempt's number, from 1
     tenant_policy: dict[str, Any]
     tenant_quotas: dict[str, Any]
     lease_token: uuid.UUID
@@ -140,17 +144,69 @@ def close_stale(conn: Connection, max_age_secs: float, batch: int) -> int:
     return len(ids)
 
 
+@dataclass(frozen=True, slots=True)
+class Spent:
+    """A fetch closed because it was due with all its attempts used."""
+
+    id: uuid.UUID
+    attempts: int
+    last_error: str
+
+
 @cross_tenant
-def claim_due(conn: Connection, batch: int, lease_secs: float) -> list[Claimed]:
+def close_spent(conn: Connection, max_attempts: int, batch: int) -> list[Spent]:
+    """Fail up to ``batch`` due fetches that have had ``max_attempts`` attempts, with their
+    files, and clear their URLs: the last attempt never reported (``interrupted``), or the
+    limit was lowered meanwhile (its last error stays). Rows another transaction holds (file
+    or fetch) are skipped."""
+    due = (
+        select(_F.c.id)
+        .join(files, and_(files.c.tenant_id == _F.c.tenant_id, files.c.id == _F.c.id))
+        .where(
+            _F.c.status == _PENDING,
+            _F.c.next_attempt_at <= utcnow(),
+            _F.c.attempts >= max_attempts,
+            files.c.status == _PENDING,
+        )
+        .order_by(_F.c.next_attempt_at, _F.c.id)
+        .limit(batch)
+        .with_for_update(of=(files.c.id, _F.c.id), skip_locked=True)
+    )
+    ids = list(conn.execute(due).scalars())
+    if not ids:
+        return []
+    reported = _F.c.lease_token.is_(None)
+    values = {
+        **_closed(INTERRUPTED),
+        "last_error": case((reported, func.coalesce(_F.c.last_error, INTERRUPTED)), else_=INTERRUPTED),
+        "last_status_code": case((reported, _F.c.last_status_code), else_=None),
+    }
+    stmt = update(_F).where(_F.c.id.in_(ids)).values(**values).returning(_F.c.id, _F.c.attempts, _F.c.last_error)
+    closed = all_rows(conn, stmt, Spent)
+    conn.execute(
+        update(files)
+        .where(files.c.id.in_(ids), files.c.status == _PENDING)
+        .values(status="failed", updated_at=utcnow())
+    )
+    return closed
+
+
+@cross_tenant
+def claim_due(conn: Connection, batch: int, lease_secs: float, max_attempts: int) -> list[Claimed]:
     """Claim up to ``batch`` due fetches of every tenant (oldest due first, skipping rows
-    another housekeeper holds). Due fetches whose file is no longer ``pending`` are closed
-    (``failed``, ``file_gone``, the URL cleared) instead. ``batch`` 0 claims nothing."""
+    another housekeeper holds) and count the attempt. Due fetches whose file is no longer
+    ``pending`` are closed (``failed``, ``file_gone``, the URL cleared) instead; those with
+    ``max_attempts`` attempts are left to ``close_spent``. ``batch`` 0 claims nothing."""
     if batch <= 0:
         return []
     due = (
         select(_F.c.id, files.c.status.label("file_status"))
         .join(files, and_(files.c.tenant_id == _F.c.tenant_id, files.c.id == _F.c.id))
-        .where(_F.c.status == _PENDING, _F.c.next_attempt_at <= utcnow())
+        .where(
+            _F.c.status == _PENDING,
+            _F.c.next_attempt_at <= utcnow(),
+            or_(_F.c.attempts < max_attempts, files.c.status != _PENDING),
+        )
         .order_by(_F.c.next_attempt_at, _F.c.id)
         .limit(batch)
         .with_for_update(of=_F, skip_locked=True)
@@ -167,6 +223,7 @@ def claim_due(conn: Connection, batch: int, lease_secs: float) -> list[Claimed]:
         update(_F)
         .where(_F.c.id.in_(chosen))
         .values(
+            attempts=_F.c.attempts + 1,
             lease_token=token,
             lease_expires_at=utc_after(lease_secs),
             next_attempt_at=utc_after(lease_secs),
@@ -179,7 +236,7 @@ def claim_due(conn: Connection, batch: int, lease_secs: float) -> list[Claimed]:
             _F.c.tenant_id,
             _F.c.sealed_url,
             _F.c.host,
-            _F.c.attempts,
+            _F.c.attempts.label("attempt"),
             tenants.c.policy.label("tenant_policy"),
             tenants.c.quotas.label("tenant_quotas"),
         )
@@ -239,9 +296,9 @@ def lease_state(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, lea
 def finish(
     conn: Connection, tenant: TenantContext, file_id: uuid.UUID, *, lease_token: uuid.UUID, outcome: Outcome
 ) -> bool:
-    """Record an attempt; False when the lease was lost (another housekeeper took it)."""
+    """Record an attempt's outcome (the claim counted it); False when the lease was lost
+    (another housekeeper took it)."""
     values: dict[str, object] = {
-        "attempts": _F.c.attempts + 1,
         "lease_token": None,
         "lease_expires_at": None,
         "last_error": outcome.error,

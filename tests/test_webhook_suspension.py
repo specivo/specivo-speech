@@ -385,6 +385,6 @@ def test_the_repositories_name_the_tenants_they_serve(north: Tenant, south: Tena
         _status(north, status)
         with begin() as conn:
             assert {e.tenant_id for e in outbox.pending(conn)} == served
-            claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60))
+            claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60, 8))
             assert {c.tenant_id for c in claimed} == served
             conn.rollback()

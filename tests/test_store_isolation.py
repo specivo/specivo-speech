@@ -449,10 +449,10 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
             north.context,
             webhook_deliveries.NewDelivery(endpoint.id, event.id, "job.succeeded", job.id, "{}"),
         )
-        claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60))
+        claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60, 8))
         pending = files.create_pending(conn, north.context, files.NewPendingFile(id=new_id()))
         url_fetches.add(conn, north.context, pending.id, "sealed", "media.example.com")
-        fetching = url_fetches.claim_due(conn, 10, 60)
+        fetching = url_fetches.claim_due(conn, 10, 60, 3)
         credential = vendor_credentials.put(
             conn,
             north.context,
@@ -782,7 +782,7 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
         assert endpoint is not None and endpoint.url == "https://example.com/hook" and endpoint.secret == "v1.k.s"
         assert endpoint.enabled and endpoint.failing_since is None and endpoint.previous_secret is None
         delivery = webhook_deliveries.get(conn, north.context, north_data["delivery"])
-        assert delivery is not None and (delivery.status, delivery.attempts) == ("pending", 0)
+        assert delivery is not None and (delivery.status, delivery.attempts) == ("pending", 1)
         assert outbox.take(conn, north.context, north_data["event"]) is not None
         credential = vendor_credentials.get_for_vendor(conn, north.context, "example-cloud")
         assert credential is not None and credential.id == north_data["credential"]

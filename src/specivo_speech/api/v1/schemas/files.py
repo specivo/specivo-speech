@@ -120,6 +120,7 @@ class FetchErrorCode(StrEnum):
     SECRET_UNAVAILABLE = "secret_unavailable"
     FILE_GONE = "file_gone"
     EXPIRED = "expired"
+    INTERRUPTED = "interrupted"
     INTERNAL_ERROR = "internal_error"
 
 
@@ -137,7 +138,7 @@ class FileFetch(ResponseModel):
         "`ready`; `failed`: the file is `failed`."
     )
     host: str = Field(description="The URL's host (the rest of the URL is never shown).")
-    attempts: int = Field(description="Attempts made so far.")
+    attempts: int = Field(description="Attempts started so far, one that is running or was cut off included.")
     error: FetchError | None = Field(
         default=None, description="The last attempt's failure; while `pending` it is being tried again."
     )
