@@ -459,20 +459,19 @@ def test_one_whose_header_states_the_length_and_not_the_end(
 
 @pytest.mark.parametrize("suffix", ["mkv", "ts"])
 def test_a_clip_of_a_video_whose_audio_starts_later(work: Path, suffix: str) -> None:
-    """A clip counts from the start of the file, not from its first sample."""
+    """A clip is that part of the whole: the time before the audio is silent."""
     made = media_samples.with_picture(_talks(work), work.parent / f"v.{suffix}", 4, 28)
     source = _input(work, made)
-    for start, end, heard in ((2, 8, [(4, 300)]), (11, 18, [(5, 800), (2, 1200)])):
+    for start, end, heard in ((2, 8, [(2, 0), (4, 300)]), (11, 18, [(5, 800), (2, 1200)])):
         done = _convert(source, start_ms=start * 1000, end_ms=end * 1000)
         assert _heard(done.outputs[0].path) == heard
 
 
-def test_a_clip_in_a_gap_of_a_video_whose_audio_starts_later_is_refused(work: Path) -> None:
+def test_a_clip_in_a_gap_of_a_video_whose_audio_starts_later(work: Path) -> None:
     talks = _talks(work, (5, 300), (10, 0), (5, 800))
     source = _input(work, media_samples.with_picture(talks, work.parent / "v.mkv", 4, 24))
-    with pytest.raises(MediaRefused) as caught:
-        _convert(source, start_ms=12_000, end_ms=22_000)
-    assert caught.value.code == "media_check_failed"
+    done = _convert(source, start_ms=12_000, end_ms=22_000)
+    assert _heard(done.outputs[0].path) == [(7, 0), (3, 800)]
 
 
 # -- a list of packets past its limits -----------------------------------------------------------

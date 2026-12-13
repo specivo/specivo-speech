@@ -242,7 +242,7 @@ therefore never leaves a live file without its content.
 its segment ids instead of a range. The API reads those segments' times at submit (the
 transcript must be on the edited file's timeline) and stores the resulting ranges on the job,
 with the segment ids as given and never their text; the media worker sees only ranges. Ranges
-count from the first decoded sample of the audio stream, the timeline the transcripts use.
+count from the moment a player shows as 0, the timeline the transcripts use (`media/start.py`).
 
 **The output's transcript** (added in 0.4.0). With `retime_transcript_id` the media worker carries a
 transcript of the input onto the output's timeline (`workers/edit_transcript.py`,

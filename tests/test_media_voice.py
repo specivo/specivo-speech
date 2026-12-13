@@ -244,23 +244,20 @@ def test_a_recording_without_gaps_is_copied_byte_for_byte_as_before(
     assert prepare_recognition(source, work, POLICY).path.read_bytes() == filled
 
 
-def test_audio_that_starts_after_the_picture_still_starts_at_0(work: Path) -> None:
-    """Only what lies between samples is filled."""
+def test_audio_that_starts_after_the_picture_is_silent_until_then(work: Path) -> None:
     made = work.parent / "late.mkv"
     media_samples.late_audio(made, secs=4, late_secs=1.5)
     prepared = prepare_recognition(_input(work, made), work, POLICY)
-    assert abs((prepared.output.duration_ms or 0) - 4000) < 100
-    assert _heard(prepared.path, 0) > 0
+    assert abs((prepared.output.duration_ms or 0) - 5500) < 100
+    assert _heard(prepared.path, 0) == 0 < _heard(prepared.path, 1600)
 
 
-def test_a_cut_shows_when_the_audio_starts_late(work: Path) -> None:
-    """The header says 10 s; the audio goes from 3 s to 63 s."""
+def test_late_audio_that_goes_on_after_the_stated_length(work: Path) -> None:
+    """The header says 10 s; the audio goes from 3 s to 63 s, as the packets tell."""
     made = media_samples.late_audio(work.parent / "late.mkv", secs=60, late_secs=3)
     source = _input(work, media_samples.claim(made, 10))
-    with pytest.raises(MediaRefused) as caught:
-        _edited_ms(source)
-    assert caught.value.code == "media_check_failed" and "cut at the time budget" in caught.value.detail
-    assert abs((prepare_recognition(source, work, POLICY).output.duration_ms or 0) - 60_000) < 100
+    assert abs(_edited_ms(source) - 62_000) < 100  # less the second that is cut
+    assert abs((prepare_recognition(source, work, POLICY).output.duration_ms or 0) - 63_000) < 100
 
 
 @pytest.mark.parametrize("fill", [Reading().filters(5000), f"{converted(16_000, 1, 's16')},{Reading().filters(5000)}"])

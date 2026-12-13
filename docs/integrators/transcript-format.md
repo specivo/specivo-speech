@@ -121,7 +121,7 @@ A short English meeting with two speakers, recognised by `whisper-small`, aligne
 | Field | Meaning |
 |---|---|
 | `id` | The segment's position from 0 |
-| `start_ms`, `end_ms` | Integer milliseconds from the start of the timeline's file; `end_ms > start_ms` |
+| `start_ms`, `end_ms` | Integer milliseconds from the start of the timeline's file, the moment a player shows as 0 ([where time 0 is](conversions.md#where-time-0-is)); `end_ms > start_ms` |
 | `speaker` | An id from `speakers`, or `null` without diarization |
 | `language` | The language the segment was routed to and recognised as. With `code_switching: segments` it is detected per chunk, so segments of one transcript may differ ([Languages](languages.md)) |
 | `text` | Display text: punctuated where the recogniser punctuates, Unicode NFC, single spaces |

@@ -45,6 +45,9 @@ FILE_DEMUXERS = (
     "mpegts",
 )
 
+# Containers whose timestamps are the samples: no gap, no clock, no second stream to wait for.
+WITHOUT_TIMESTAMPS = frozenset({"wav", "aiff", "mp3", "flac", "aac", "amr"})
+
 # The realtime path takes short phrases in common audio formats only.
 PIPE_DEMUXERS = ("wav", "mp3", "ogg", "flac")
 

@@ -247,10 +247,8 @@ by one rule, so a time means the same audio in all three:
   transcription goes on: no word is lost, but the times after the gap are too early by its length.
 - **A part that an edit list leaves out** (an MP4 or M4A trimmed without writing it anew) is not in
   the output.
-- **Only what lies between samples is filled.** An audio-only file whose first timestamp is late
-  starts at its first sample, and its length is what it holds. In a video the audio may start after
-  the picture: a clip counts from the start of the file, holds no silence before the first sample,
-  and fails with `media_check_failed` when it starts in a later gap.
+- **Audio that starts after the picture is silent until then** (added in 0.4.0), so every output
+  starts where a player does.
 
 ffmpeg holds the silence of one gap in memory: a single gap of more than about 10 minutes
 (stereo, sooner with more channels) may fail with `media_limit_exceeded` at the default
@@ -258,6 +256,39 @@ ffmpeg holds the silence of one gap in memory: a single gap of more than about 1
 
 A failed check fails the job with `media_check_failed` and keeps nothing: no output file, no
 blob.
+
+#### Where time 0 is
+
+*Added in 0.4.0.*
+
+Every transcript, conversion, clip and edit of a file counts from the moment a player shows as 0:
+
+- **Time 0** is when the first picture or the first sound of the file is presented, whichever comes
+  first. All audio streams and all real video streams count. A cover picture, thumbnails,
+  subtitles, data and timecode tracks do not.
+- **When the chosen audio stream starts later than that**, the time until its first sample is
+  silence at the start of the output. It counts in the output's `duration_ms`, in usage and in the
+  time map, whose `identity` stays `true`. A difference of up to 2 ms is a container's rounding and adds
+  nothing.
+- **Damaged audio at the start of a video is silent**: what follows it is where a player has it. A clip
+  of Opus that starts between damaged packets can be up to 20 ms late.
+- **WMV and AVI are less exact.** The first packet of WMA gives no sound, so audio that starts with
+  the picture can be up to 65 ms off. A clip of an AVI can be off by half an audio frame (12 ms for
+  MP3).
+- **A file with one audio stream and no video** starts at its first sample, whatever its first
+  timestamp says.
+- **The audio streams of one file share a clock.** Without a video, a second stream that starts 2
+  seconds after the first has 2 seconds of silence at the start of its output.
+- **A clip is that part of the whole output.** One that starts before the audio has the silence in
+  between; one that lies wholly before it is silent, like a clip in a gap. `clip_out_of_range` is
+  only for a clip that starts after the end.
+- **A very long wait for the audio** is bounded like a gap: by the file's
+  [size](#recordings-of-very-low-bit-rate) (`media_check_failed`), the memory of the tool
+  (`media_limit_exceeded`) and the longest duration (`duration_too_long`).
+- **When the start cannot be told**, because the packets of a stream carry no times, the job fails with
+  `media_check_failed`, a transcription too.
+
+An output has one audio stream, so converting or editing it again adds nothing.
 
 ### Recordings of very low bit rate
 

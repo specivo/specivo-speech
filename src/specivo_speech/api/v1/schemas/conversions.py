@@ -51,9 +51,9 @@ LOUDNESS_TEXT = (
     "the playback presets and, since 0.4.0, the lossy formats (`opus`, `aac`, `mp3`) only."
 )
 CLIP_TEXT = (
-    "A clip of the stream, in milliseconds of the source. `start_ms` from 0, `end_ms` at least 100 ms "
-    "after it; a clip past the end of the recording ends with it, one that starts after it fails the job "
-    "(`clip_out_of_range`). The job's `result.time_map` says where the clip lies."
+    "A clip of the stream, in milliseconds of the source as a player counts them. `start_ms` from 0, "
+    "`end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that "
+    "starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies."
 )
 
 

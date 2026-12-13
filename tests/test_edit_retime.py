@@ -31,7 +31,7 @@ from specivo_speech.store.tables import (
 from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.webhooks import dispatch
 from specivo_speech.workers import edit_job
-from tests import helpers
+from tests import audio_content, helpers, media_samples
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.test_edits import _edit, _get, _rows, _run, _tone, _worker
 from tests.test_no_content_in_logs import _Records, captured  # noqa: F401 (a fixture)
@@ -111,6 +111,37 @@ def _live_transcripts() -> set[str]:
 
 
 # -- the new transcript ------------------------------------------------------------------------
+
+
+async def test_a_video_whose_audio_starts_later_is_edited_where_a_player_shows_it(
+    client: AsyncClient, test_settings, tmp_path
+) -> None:
+    """The tone is at 3 to 5 s of a player; the audio starts at 2 s. Usage, lengths and the new
+    transcript count the silence before the audio once, also when the output is edited again."""
+    store = helpers.store_of(test_settings)
+    video = media_samples.filmed(tmp_path / "late.mp4", 2.0, secs=5, flash_secs=3)
+    source = await upload(client, video.read_bytes(), part_name="late.mp4")
+    assert (await transcribe(client, source["id"])).status_code == 202
+    said = (_said(3000, "Hidden.", end=4000), _said(4200, "Kept.", end=4900))
+    old_id = str(helpers.succeed(helpers.claim(), store, said))
+    file_id, start = source["id"], 4000
+    for times in (1, 2):
+        ranges = [{"transcript_id": old_id, "segment_ids": [0]}] if times == 1 else [{"start_ms": 0, "end_ms": 100}]
+        options = {"retime_transcript_id": old_id} if times == 1 else {}
+        done = await _done(client, store, await _edit(client, file_id, *ranges, output="archive", **options))
+        (output,) = done["result"]["outputs"]
+        assert abs(output["duration_ms"] - 5000) < 50
+        used = [r["audio_ms"] for r in _rows(usage_records) if r["kind"] == "edit"]
+        assert used == [output["duration_ms"]] * times
+        (file_id,) = done["result"]["output_file_ids"]
+        assert (await _get(client, f"/v1/files/{file_id}"))["media"]["duration_ms"] == output["duration_ms"]
+        content = await client.get(f"/v1/files/{file_id}/content", headers=auth_headers())
+        (tmp_path / "out.flac").write_bytes(content.content)
+        assert abs(audio_content.onset_ms(audio_content.decode(tmp_path / "out.flac"), 0) - start) < 10
+        if times == 1:
+            new = await _get(client, f"/v1/transcripts/{done['result']['retimed_transcript_id']}")
+            assert new["source"]["duration_ms"] == output["duration_ms"]
+            assert [(s["text"], s["start_ms"]) for s in new["segments"]][-1] == ("Kept.", 4200)
 
 
 async def test_the_edit_makes_the_transcript_of_its_output(client: AsyncClient, test_settings, tmp_path) -> None:

@@ -71,6 +71,7 @@ from specivo_speech.media.convert import (
     check_clear,
     check_fits,
     check_gaps,
+    check_late,
     check_output,
     check_whole,
     written_secs,
@@ -102,6 +103,7 @@ from specivo_speech.media.runner import (
     run_media_tool,
     take_output,
 )
+from specivo_speech.media.start import measured
 from specivo_speech.media.timeline import Reading, converted
 
 log = logging.getLogger("media.edit")
@@ -129,9 +131,15 @@ def decode_template(
     # One thread: another takes from the memory that the silence of a gap needs.
     head: list[Arg] = ["-threads", "1", "-filter_threads", "1", *reading.options()]
     pcm = converted(layout.sample_rate, layout.channels, "s16" if layout.width == 2 else "s32")
-    if channel is not None:
-        pcm = f"pan=mono|c0=c{int(channel)},{pcm}"
-    return [*head, *stream_args(stream), "-af", f"{pcm},{reading.filters(longest_ms)}", *_pcm_out(layout)]
+    picked = f"pan=mono|c0=c{int(channel)}," if channel is not None else ""
+    return [
+        *head,
+        *stream_args(stream),
+        "-af",
+        f"{picked}{reading.filters(longest_ms, pcm)}",
+        *reading.packet_filter(),
+        *_pcm_out(layout),
+    ]
 
 
 def encode_template(fmt: OutputFormat, layout: Layout, threads: int) -> list[Arg]:
@@ -204,6 +212,7 @@ class _Run:
     workdir: Path
     policy: MediaPolicy
     stop: Callable[[], bool] | None
+    info: MediaInfo  # the source's probe
     secs: float  # the source's time budget (``MediaPolicy.budget_secs``)
     expect: Expectation  # what the decoded source is checked against
     timeline: Timeline | None
@@ -427,6 +436,7 @@ def _render(run: _Run, fd: int, plan: Plan, ranges: _Ranges | None) -> _Ranges:
     source_ms = layout.ms(frames)
     check_whole(source_ms, run.expect)
     check_gaps(source_ms, run.timeline)
+    check_late(source_ms, run.info, run.expect)
     if ranges is None:
         ranges = _apply(plan, source_ms)
     elif source_ms != ranges.source_ms:
@@ -488,15 +498,16 @@ def edit(source: Path, workdir: Path, options: EditOptions, policy: MediaPolicy,
     info = media_probe.probe(source, workdir, policy, hooks.stop)
     media_probe.check(info, policy)
     media_convert.choose_stream(info, options.stream)
+    info = measured(source, info, options.stream, policy, hooks.stop)
     timeline = packets.read(source, info, options.stream, policy, hooks.stop)
-    check_clear(info, timeline)
+    check_clear(timeline)
     info = packets.corrected(info, timeline)
     secs = policy.budget_secs(info, source.stat().st_size, options.stream)
     expect = Expectation.of(info, policy.max_duration_secs).within(info, options.stream, policy, source.stat().st_size)
     check_fits(expect)
     # Every output together: the bytes the deployment allows, and twice the three runs of one.
     allowance = Allowance(policy.max_output_bytes, _RUNS * 2 * policy.convert_limits(secs, 0).wall_secs)
-    run = _Run(workdir, policy, hooks.stop, secs, expect, timeline, packets.reading(info, timeline), allowance)
+    run = _Run(workdir, policy, hooks.stop, info, secs, expect, timeline, packets.reading(info, timeline), allowance)
     hooks.probed(info)
     try:
         return _run_edit(run, source, info, plan(options, info))

@@ -16,22 +16,15 @@ and no memory to speak of. When the list is past a limit a conversion or an edit
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from specivo_speech.core.error_text import safe_error
-from specivo_speech.media.formats import FILE_PROBE, FILE_STREAMS
+from specivo_speech.media.formats import WITHOUT_TIMESTAMPS
 from specivo_speech.media.policy import MediaPolicy
-from specivo_speech.media.probe import MediaInfo, refusal
-from specivo_speech.media.runner import INPUT, Tool, ToolCall, ToolFailed, ToolIO, ToolLimits, run_media_tool
+from specivo_speech.media.probe import MediaInfo, show
+from specivo_speech.media.runner import ToolIO
 from specivo_speech.media.timeline import RESTART, SLACK, Reading, longest_gap
-
-log = logging.getLogger("media.packets")
-
-# Containers whose timestamps are the samples: no gap, no clock.
-WITHOUT_TIMESTAMPS = frozenset({"wav", "aiff", "mp3", "flac", "aac", "amr"})
 
 # Containers whose audio may change its sample rate within the file (parts joined end to end).
 CHANGING = frozenset({"mpegts", "ogg"})
@@ -41,8 +34,6 @@ _LIST_BYTES = 512 * 1024 * 1024
 # The gaps kept; a file with more is read from its beginning.
 MOST_GAPS = 10_000
 _ROUNDING = 0.0015
-# Enough to see every stream that starts with the file.
-_FIRST_PACKETS = 500
 _STATE_THE_END = frozenset({"matroska,webm", "ogg"})
 
 # A clock that went back this often and whose samples add up to the timestamps' range went to
@@ -55,9 +46,11 @@ _HELD_MS = 1000
 
 @dataclass(frozen=True)
 class Timeline:
-    """Seconds from the start of the file."""
+    """Seconds from the start of the file, where a player shows 0 (``media.start``)."""
 
-    start: float  # the first sample
+    # The first sample of an output: 0 for audio that starts late, whose offset is silence, also in
+    # ``samples``.
+    start: float
     end: float  # the last one, on the output's clock
     stated_end: float  # the highest timestamp: what a header counts to
     samples: float
@@ -98,8 +91,7 @@ class Timeline:
         return max(0, self.length_ms - self.spread_ms)
 
     def part_ms(self, start_ms: int, end_ms: int | None) -> int:
-        """How much an output of this part holds. Audio that starts late is not preceded by
-        silence."""
+        """How much an output of this part holds."""
         first = round(self.start * 1000)
         last = first + self.length_ms
         return max(0, min(last, last if end_ms is None else end_ms) - max(first, start_ms))
@@ -120,8 +112,9 @@ class Follower:
     """Takes a stream's packets one by one and follows the rule of ``media.timeline``; keeps
     sums, not the packets."""
 
-    def __init__(self, longest: float | None = None) -> None:
-        self._longest = longest
+    def __init__(self, longest: float | None = None, *, late: bool = False) -> None:
+        """``late``: what comes before the first packet is silence of the output."""
+        self._longest, self._late = longest, late
         self._moved = self._steps = self._samples = 0.0
         self._first: float | None = None
         self._clock = self._before = self._expected = self._highest = 0.0
@@ -133,6 +126,8 @@ class Follower:
     def add(self, at: float, secs: float) -> None:
         if self._first is None:
             self._first = self._clock = self._before = self._expected = self._highest = at
+            if self._late:
+                self._first, self._samples = 0.0, at
         ahead = at - self._expected
         if self._before - at > SLACK:
             self._steps -= ahead
@@ -252,34 +247,21 @@ def read(
     if info.container in WITHOUT_TIMESTAMPS:
         return None
     limits = policy.convert_limits(policy.budget_secs(info, path.stat().st_size, stream), _LIST_BYTES)
-    zero = info.start_ms / 1000 if info.start_ms is not None else _zero(path, info, policy, stop)
-    listed = PacketList(zero, Follower(longest_gap(info.container)))
+    listed = PacketList(_zero(info), Follower(longest_gap(info.container), late=info.offset_ms > 0))
     args = ["-select_streams", f"a:{int(stream)}", "-show_entries", "packet=pts_time,duration_time,flags"]
-    _list(args, info.has_video, limits, ToolIO(workdir=path.parent, input_path=path, stdout=listed.feed), stop)
+    io = ToolIO(workdir=path.parent, input_path=path, stdout=listed.feed)
+    show(info, [*args, "-of", "csv=p=0"], limits, io, stop)
     listed.close()
     return listed.follower.timeline(changes=info.container in CHANGING)
 
 
-def _zero(path: Path, info: MediaInfo, policy: MediaPolicy, stop: Callable[[], bool] | None) -> float:
-    """What ffmpeg counts a file's times from, where the headers alone do not tell (a video): the
-    lowest timestamp of any stream, among the first packets."""
-    args = ["-read_intervals", f"%+#{_FIRST_PACKETS}", "-show_entries", "packet=pts_time,flags"]
-    rows = _list(args, info.has_video, policy.probe_limits(), ToolIO(workdir=path.parent, input_path=path), stop)
-    found = [_secs(row.split(b",")[0]) for row in rows.splitlines() if b"D" not in row]
-    return min((at for at in found if at is not None), default=0.0)
-
-
-def _list(args: list[str], video: bool, limits: ToolLimits, io: ToolIO, stop: Callable[[], bool] | None) -> bytes:
-    # The decoder list would stop ffprobe at a video stream (``media.probe``).
-    guard, first = (FILE_STREAMS, ["-nofind_stream_info"]) if video else (FILE_PROBE, [])
-    call = ToolCall(Tool.FFPROBE, [*first, *args, "-of", "csv=p=0", "-i", INPUT], guard, limits)
-    try:
-        return run_media_tool(call, io, stop).stdout
-    except ToolFailed as exc:
-        if exc.reason == "signal":
-            raise
-        log.debug("ffprobe did not list a file's packets: %s", safe_error(exc))
-        raise refusal(exc) from exc
+def _zero(info: MediaInfo) -> float:
+    """What the times of a file count from: where a player does, else as ffmpeg counts them."""
+    if info.start is not None and info.start.counts:
+        return info.start.zero
+    if info.start_ms is not None:
+        return info.start_ms / 1000
+    return info.start.lowest if info.start is not None else 0.0
 
 
 def corrected(info: MediaInfo, timeline: Timeline | None) -> MediaInfo:
@@ -288,11 +270,18 @@ def corrected(info: MediaInfo, timeline: Timeline | None) -> MediaInfo:
     - Matroska and Ogg mostly state where a recording ends, some writers how long it is. That is
       not the same when the first timestamp is late: the one that is nearer to the packets counts.
     - A header does not count what a clock that went back recorded twice, nor the last packets of
-      a sender that fell behind."""
+      a sender that fell behind.
+    - An MP4 or AVI video states how long the audio is, without the silence before it."""
     stated = info.duration_ms
+    if info.offset_ms and stated is not None and not info.duration_estimated and info.has_video:
+        length = timeline.length_ms if timeline is not None else stated + info.offset_ms
+        return replace(info, duration_ms=max(stated, length))
     if timeline is None or stated is None or info.duration_estimated or info.has_video:
         return info
-    length, till_start = stated, stated - (info.start_ms or 0)
+    first_ms = info.start_ms
+    if first_ms is None and info.start is not None:
+        first_ms = round((info.start.zero - info.start.lowest) * 1000)
+    length, till_start = stated, stated - (first_ms or 0)
     if info.container in _STATE_THE_END and 0 < till_start < stated:
         length = min((stated, till_start), key=lambda ms: abs(ms - timeline.spread_ms))
     if timeline.longer_ms > SLACK * 1000:
@@ -307,14 +296,35 @@ def reading(
 
     Opened at the clip's start, ffmpeg does not see what lies before it. So that is done only
     when the file's timestamps are the output's times; else the input is decoded from its
-    beginning, up to the clip's end. A clip that starts in a gap is opened before the gap. An
-    ``unclear`` timeline is read without its gaps; only a transcription does that."""
+    beginning, up to the clip's end. A clip that starts in a gap is opened before the gap, one that
+    starts before late audio at the beginning. An ``unclear`` timeline is read without its gaps;
+    only a transcription does that."""
     whole = Reading(info.container, flat=timeline is not None and (timeline.flat or timeline.unclear))
+    begins = info.start
+    by_frames = begins is not None and (begins.offset_ms > 0 or begins.damaged)
+    if begins is not None and by_frames and (not start_ms or (begins.sounds - begins.zero) * 1000 > start_ms):
+        plain = timeline is not None and timeline.plain
+        return replace(
+            whole,
+            zero=begins.zero,
+            first=begins.first,
+            behind=begins.behind,
+            settled=begins.settled,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            plain=plain,
+        )
     if start_ms is None and end_ms is None:
         return whole
-    start = start_ms or 0
     late = max(0, round(timeline.start * 1000)) if timeline is not None else 0
-    clip = replace(whole, start_ms=start, end_ms=end_ms, late_ms=late)
+    clip = replace(whole, start_ms=start_ms or 0, end_ms=end_ms, late_ms=late)
+    if begins is not None and begins.counts:
+        clip = replace(clip, zero=begins.zero, late_ms=0)
+    return _opened(clip, timeline, start_ms or 0)
+
+
+def _opened(clip: Reading, timeline: Timeline | None, start: int) -> Reading:
+    """The clip with where the input is opened."""
     if timeline is None:
         return replace(clip, seek_ms=start)
     if start == 0 or not timeline.plain or not timeline.every_gap:

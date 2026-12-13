@@ -249,15 +249,16 @@ def _elements(data: bytes) -> Iterator[tuple[bytes, int, int]]:
             at += size
 
 
-def restamp(source: Path, clock: Callable[[int], int]) -> Path:
-    """Change the timestamp of every packet of a Matroska file (milliseconds), and nothing
-    else: its header states what it did. Within 32 seconds of where it was."""
+def restamp(source: Path, clock: Callable[[int], int], track: int | None = None) -> Path:
+    """Change the timestamp of every packet (of one ``track``, counted from 1) of a Matroska file
+    (milliseconds), and nothing else: its header states what it did. Within 32 seconds of where it
+    was."""
     data = bytearray(source.read_bytes())
     cluster = 0
     for name, at, size in list(_elements(bytes(data))):
         if name == b"\xe7":
             cluster = int.from_bytes(data[at : at + size])
-        elif name in _BLOCKS:
+        elif name in _BLOCKS and track in (None, data[at] & 0x7F):
             was = cluster + int.from_bytes(data[at + 1 : at + 3], signed=True)
             data[at + 1 : at + 3] = (clock(was) - cluster).to_bytes(2, signed=True)
     source.write_bytes(bytes(data))
@@ -362,5 +363,153 @@ def late_audio(target: Path, secs: float, late_secs: float) -> Path:
         "-f", "lavfi", "-i", f"testsrc=size=160x120:rate=10:duration={secs + late_secs}",
         "-itsoffset", str(late_secs), "-f", "lavfi", "-i", f"sine=frequency=500:duration={secs}",
         "-c:v", "mpeg4", "-c:a", "aac", str(target),
+    )  # fmt: skip
+    return target
+
+
+# What each container holds in the samples below: the picture with B-frames where it can be.
+_FILMED = {
+    "mp4": ("libx264", "aac"),
+    "mov": ("libx264", "pcm_s16le"),
+    "mkv": ("libx264", "aac"),
+    "webm": ("libvpx", "libopus"),
+    "ts": ("libx264", "aac"),
+    "avi": ("mpeg4", "libmp3lame"),
+}
+
+
+def filmed(
+    target: Path,
+    late_secs: float,
+    secs: float = 8.0,
+    flash_secs: float = 6.0,
+    *,
+    codec: str | None = None,
+    b_frames: int = 2,
+    damaged: tuple[int, int | None] = (0, None),
+    holes: tuple[int, ...] = (),
+) -> Path:
+    """A video that turns from black to white at ``flash_secs`` of the picture, with a tone from
+    that moment on, over a faint noise. The audio starts ``late_secs`` after the picture, or before
+    it when negative. 25 pictures a second. ``damaged``: the first packets of the audio, and those
+    from this number on, hold random bytes, and so do the packets ``holes``."""
+    suffix = target.suffix[1:]
+    picture, usual = _FILMED[suffix]
+    first, last = damaged
+    single = "".join(f"+eq(n,{at})" for at in holes)
+    noise = f"noise=amount='if(lt(n,{first}){single}+gte(n,{last if last is not None else 1_000_000_000}),1,0)'"
+    frames = ("-bf", str(b_frames), "-g", "25") if picture == "libx264" else ("-b:v", "100k")
+    begins = max(0.0, -late_secs)
+    starts = late_secs if suffix != "avi" else 0.0  # ffmpeg's AVI muxer writes no offset
+    sounds = f"if(gte(t,{flash_secs - late_secs}),0.5*sin(2*PI*500*t),0.001*(2*random(0)-1))"
+    _ffmpeg(
+        "-itsoffset", str(begins), "-f", "lavfi", "-i",
+        f"color=black:size=64x64:rate=25:duration={secs},drawbox=c=white:t=fill:enable='gte(t,{flash_secs})'",
+        "-itsoffset", str(starts + begins), "-f", "lavfi", "-i", f"aevalsrc='{sounds}':s=48000:d={secs - late_secs}",
+        "-map", "0:v", "-map", "1:a", "-c:v", picture, *frames, "-c:a", codec or usual,
+        *(("-bsf:a", noise) if first or holes or last is not None else ()), str(target),
+    )  # fmt: skip
+    return start_avi_audio(target, late_secs) if suffix == "avi" else target
+
+
+def late_keyframe(target: Path, early_secs: float, cut_secs: float = 0.6) -> Path:
+    """A ``filmed`` whose audio starts ``early_secs`` first, without the first ``cut_secs`` of the
+    picture: it begins with pictures that are no keyframes, and the first one comes a second in."""
+    whole = filmed(target.with_name(f"whole{target.suffix}"), -early_secs)
+    _ffmpeg("-i", str(whole), "-map", "0", "-c", "copy", "-bsf:v", f"noise=drop='lt(n,{round(cut_secs * 25)})'",
+            str(target))  # fmt: skip
+    return target
+
+
+def second_audio(target: Path, first_secs: float, second_secs: float) -> Path:
+    """Two audio streams without a picture, that start at these moments: in each a tone from second 6."""
+    made = [f"aevalsrc='if(gte(t,{6 - at}),0.5*sin(2*PI*500*t),0.001*(2*random(0)-1))':s=48000:d={8 - at}"
+            for at in (first_secs, second_secs)]  # fmt: skip
+    _ffmpeg("-itsoffset", str(first_secs), "-f", "lavfi", "-i", made[0], "-itsoffset", str(second_secs), "-f", "lavfi",
+            "-i", made[1], "-map", "0", "-map", "1", str(target))  # fmt: skip
+    return target
+
+
+def start_avi_audio(source: Path, late_secs: float) -> Path:
+    """State in the header of an AVI how much later its audio starts (``dwStart``)."""
+    data = bytearray(source.read_bytes())
+    at = data.index(b"strh" + (56).to_bytes(4, "little") + b"auds") + 8
+    scale, rate = (int.from_bytes(data[at + i : at + i + 4], "little") for i in (20, 24))
+    data[at + 28 : at + 32] = round(late_secs * rate / scale).to_bytes(4, "little")
+    source.write_bytes(bytes(data))
+    return source
+
+
+def flash_ms(source: Path, rate: int = 25) -> float:
+    """When the picture of a ``filmed`` turns white, counted from the start of the file."""
+    seen = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(source), "-map", "0:v",
+         "-vf", "scale=2:2,format=gray", "-f", "rawvideo", "-"],
+        capture_output=True, check=True,
+    ).stdout  # fmt: skip
+    return next(at for at in range(len(seen) // 4) if seen[at * 4] > 128) * 1000 / rate
+
+
+def film(audio: Path, target: Path, late_secs: float, secs: float) -> Path:
+    """The packets of ``audio`` as they are (in MPEG-TS Opus becomes MP2) under a still picture of
+    ``secs``, from ``late_secs`` on."""
+    again = target.suffix == ".ts" and audio.suffix == ".webm"
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"testsrc=size=64x64:rate=10:duration={secs}",
+        "-itsoffset", "0" if target.suffix == ".avi" else str(late_secs), "-i", str(audio),
+        "-map", "0:v", "-map", "1:a", "-c:v", "libvpx" if target.suffix == ".webm" else "mpeg4",
+        "-c:a", "mp2" if again else "copy", str(target),
+    )  # fmt: skip
+    return start_avi_audio(target, late_secs) if target.suffix == ".avi" else target
+
+
+def with_cover(audio: Path, target: Path) -> Path:
+    """The audio with a cover picture, which probes as a video stream."""
+    cover = target.with_suffix(".jpg")
+    _ffmpeg("-f", "lavfi", "-i", "color=red:size=64x64", "-frames:v", "1", str(cover))
+    _ffmpeg("-i", str(audio), "-i", str(cover), "-map", "0", "-map", "1", "-c", "copy", "-copyts",
+            "-disposition:v", "attached_pic", str(target))  # fmt: skip
+    return target
+
+
+def with_subtitles(audio: Path, target: Path) -> Path:
+    """The audio, two seconds late, with a subtitle from the start."""
+    lines = target.with_suffix(".srt")
+    lines.write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n")
+    _ffmpeg("-itsoffset", "2", "-i", str(audio), "-i", str(lines), "-map", "0:a", "-map", "1", "-c:a", "copy",
+            "-c:s", "srt", str(target))  # fmt: skip
+    return target
+
+
+def with_early_subtitles(target: Path, early_secs: float) -> Path:
+    """A ``filmed`` without an offset and a subtitle that starts before both, all in Matroska."""
+    film, lines = filmed(target.with_name("film.mkv"), 0.0), target.with_suffix(".srt")
+    lines.write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n")
+    _ffmpeg("-itsoffset", str(early_secs), "-i", str(film), "-i", str(lines), "-map", "0", "-map", "1", "-c", "copy",
+            "-c:s", "srt", str(target))  # fmt: skip
+    return target
+
+
+def joined(target: Path, late_secs: float, rates: tuple[int, ...], secs: float = 8.0) -> Path:
+    """Recordings in MPEG-TS joined end to end, each ``secs`` long with audio of another sample rate
+    that starts ``late_secs`` after the picture: a tone in its last two seconds."""
+    parts = []
+    for at, rate in enumerate(rates):
+        part = target.with_name(f"part-{at}.ts")
+        sound = f"aevalsrc='if(gte(t,{secs - 2 - late_secs}),0.5*sin(2*PI*500*t),0)':s={rate}:d={secs - late_secs}"
+        _ffmpeg(
+            "-f", "lavfi", "-i", f"testsrc=size=64x64:rate=25:duration={secs}", "-itsoffset", str(late_secs),
+            "-f", "lavfi", "-i", sound, "-map", "0:v", "-map", "1:a", "-c:v", "mpeg2video", "-c:a", "aac", str(part),
+        )  # fmt: skip
+        parts.append(part.read_bytes())
+    target.write_bytes(b"".join(parts))
+    return target
+
+
+def two_audio_streams(target: Path, late_secs: float) -> Path:
+    """Two tones of 5 and 3 seconds, the second ``late_secs`` after the first."""
+    _ffmpeg(
+        "-f", "lavfi", "-i", "sine=frequency=300:duration=5", "-itsoffset", str(late_secs),
+        "-f", "lavfi", "-i", "sine=frequency=800:duration=3", "-map", "0", "-map", "1", "-c:a", "flac", str(target),
     )  # fmt: skip
     return target

@@ -27,7 +27,17 @@ from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media.formats import FILE_PROBE, FILE_STREAMS, looks_like_playlist
 from specivo_speech.media.policy import MediaPolicy
-from specivo_speech.media.runner import INPUT, LIMIT_REASONS, Arg, Tool, ToolCall, ToolFailed, ToolIO, run_media_tool
+from specivo_speech.media.runner import (
+    INPUT,
+    LIMIT_REASONS,
+    Arg,
+    Tool,
+    ToolCall,
+    ToolFailed,
+    ToolIO,
+    ToolLimits,
+    run_media_tool,
+)
 
 log = logging.getLogger("media.probe")
 
@@ -57,6 +67,30 @@ class AudioStream:
 
 
 @dataclass(frozen=True)
+class Start:
+    """Where a player starts to count, in seconds of the file's own timestamps (``media.start``).
+    Added in 0.4.0."""
+
+    zero: float  # what a player shows as 0
+    lowest: float  # the first timestamp of any stream: what ffmpeg counts from
+    # How much later the chosen audio stream starts: the silence at the start of every output.
+    offset_ms: int = 0
+    # With an offset or damage: the first sample that decodes, later than the stream's when packets are damaged.
+    first: float = 0.0
+    # How much later than their timestamps the samples before ``settled`` are written (or earlier):
+    # damaged packets among them leave holes, and what follows them is then at its own time.
+    behind: float = 0.0
+    settled: float = 0.0
+    damaged: bool = False  # packets at the start are: a run goes by the frames that decode, also without an offset
+    counts: bool = False  # ffmpeg's count is not a player's: a run has to count from ``zero`` itself
+
+    @property
+    def sounds(self) -> float:
+        """A run that starts before this writes the silence before the audio."""
+        return max(self.first + self.behind, self.settled)
+
+
+@dataclass(frozen=True)
 class MediaInfo:
     """A probe's result, as stored in a file's ``media`` column."""
 
@@ -70,6 +104,14 @@ class MediaInfo:
     # The file's first timestamp, from which ffmpeg counts (often a few ms below 0). Not stored.
     # None: the headers do not tell (a video).
     start_ms: int | None = None
+    # Where a player's time 0 is and how late the audio starts (``media.start``). Not stored.
+    # None: not measured, as in a file with one stream, where both are its first sample.
+    start: Start | None = None
+
+    @property
+    def offset_ms(self) -> int:
+        """How much later than a player's time 0 the chosen audio stream starts."""
+        return self.start.offset_ms if self.start is not None else 0
 
     def with_duration(self, duration_ms: int | None) -> MediaInfo:
         return replace(self, duration_ms=duration_ms, duration_estimated=False)
@@ -188,6 +230,20 @@ def _run(path: Path, workdir: Path, policy: MediaPolicy, stop: Callable[[], bool
         log.debug("ffprobe refused a file: %s", safe_error(exc))
         raise refusal(exc) from exc
     return result.stdout
+
+
+def show(info: MediaInfo, args: list[str], limits: ToolLimits, io: ToolIO, stop: Callable[[], bool] | None) -> bytes:
+    """What ffprobe shows of a file probed as ``info`` (its packets). The decoder list would stop it
+    at a stream that is not audio: such a file is read by its headers, and nothing is decoded."""
+    others = info.stream_count > len(info.audio)
+    guard, first = (FILE_STREAMS, ["-nofind_stream_info"]) if others else (FILE_PROBE, [])
+    try:
+        return run_media_tool(ToolCall(Tool.FFPROBE, [*first, *args, "-i", INPUT], guard, limits), io, stop).stdout
+    except ToolFailed as exc:
+        if exc.reason == "signal":
+            raise
+        log.debug("ffprobe did not list a file's packets: %s", safe_error(exc))
+        raise refusal(exc) from exc
 
 
 def probe(path: Path, workdir: Path, policy: MediaPolicy, stop: Callable[[], bool] | None = None) -> MediaInfo:
