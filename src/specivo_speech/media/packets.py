@@ -283,7 +283,6 @@ def corrected(info: MediaInfo, timeline: Timeline | None) -> MediaInfo:
     - Matroska and Ogg mostly state where a recording ends, some writers how long it is. That is
       not the same when the first timestamp is late: the one that is nearer to the packets counts.
     - A header does not count what a clock that went back recorded twice, nor the last packets of
-    - A header does not count what a clock that went back recorded twice, nor the last packets of
       a sender that fell behind.
     - An MP4 or AVI video states how long the audio is, without the silence before it."""
     stated = info.duration_ms
