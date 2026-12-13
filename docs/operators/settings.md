@@ -487,7 +487,7 @@ metrics, the probes, the example dashboard and the alert rules.
 | `METRICS_HOST` | `127.0.0.1` | Address of the probe server. Set `0.0.0.0` in a container so Prometheus can reach it, and never publish the port |
 | `METRICS_TENANT_LABEL` | `false` | Add the tenant id (never its name) as the `tenant` label of `speech_audio_seconds_processed_total` and `speech_media_seconds_total` |
 | `OTEL_ENABLED` | `false` | Export OpenTelemetry spans over OTLP/HTTP. The images have what it needs; an installation from the package needs the `otel` extra, and without it the process stops at start. The exporter reads the standard `OTEL_EXPORTER_OTLP_*` variables |
-| `OTEL_SERVICE_NAME` | empty | Empty means `specivo-speech-<process>` (`api`, `realtime`, `daemon`, `housekeeper`) |
+| `OTEL_SERVICE_NAME` | empty | Empty means `specivo-speech-<process>`, with the [process name](monitoring.md#process-names) |
 
 ## Removed settings
 

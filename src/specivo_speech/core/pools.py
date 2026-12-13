@@ -47,6 +47,15 @@ def kind_of(pool: str) -> str:
     return MEDIA if pool == MEDIA else INFERENCE
 
 
+def process_name(worker_pools: Sequence[str]) -> str:
+    """What a worker of ``worker_pools`` calls itself in its metrics, log lines and spans:
+    ``media`` (the media pool alone), ``daemon`` (inference pools alone) or ``daemon+media``."""
+    kinds = {kind_of(pool) for pool in worker_pools}
+    if kinds == {MEDIA}:
+        return "media"
+    return "daemon+media" if MEDIA in kinds else "daemon"
+
+
 def job_types_in(worker_pools: Sequence[str]) -> list[tuple[str, str]]:
     """The (job type, pool) pairs a worker of ``worker_pools`` can run."""
     return [

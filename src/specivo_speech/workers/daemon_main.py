@@ -5,8 +5,9 @@ catalogue models it can load (installed in ``MODELS_DIR``, adapter importable, d
 listed); the heartbeat keeps that list current. Models load with the first job that
 needs them (``WARM_MODELS`` at start) and stay loaded within the memory budget
 (``engines.pool``); nothing is downloaded. A daemon whose pools are only ``media``
-(``WORKER_POOLS=media``) is a media worker: it never loads a model, and its row says
-``kind = media``. Besides the worker loop the
+(``WORKER_POOLS=media``) is a media worker: it never loads a model, its row says
+``kind = media``, and its metrics, log lines and spans name the process ``media``
+(``core.pools.process_name``). Besides the worker loop the
 daemon runs the lease recovery loop that returns jobs with an expired lease to the queue
 (``queue.recovery``). It makes no outbound calls: webhook delivery, the blob sweep and
 the retention sweeps run in the housekeeper process (``specivo_speech.housekeeper``,
@@ -103,7 +104,8 @@ def wait_for_schema(settings: DaemonSettings, max_wait_secs: float = 60) -> None
 
 def main() -> None:
     """Run the daemon until SIGTERM or SIGINT."""
-    logs.configure("daemon", load_daemon_settings())  # the rest (metrics, tracing) once registered
+    settings = load_daemon_settings()
+    logs.configure(pools.process_name(settings.pools()), settings)  # the rest (metrics, tracing) once registered
     with _shutdown_on_signals():
         _run()
 
@@ -397,7 +399,7 @@ def _serve(settings: DaemonSettings, me: Registered) -> None:
     from specivo_speech.store.engine import dispose_sync
 
     observability.HEARTBEATS.max_age_secs = me.config.lease_secs
-    observed = observability.start("daemon", settings, observability.HEARTBEATS.ready)
+    observed = observability.start(pools.process_name(me.config.pools), settings, observability.HEARTBEATS.ready)
     metrics.track_memory(",".join(me.config.pools))
     prime_metrics(me.config.pools, me.manager)
     try:
