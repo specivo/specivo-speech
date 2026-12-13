@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
+import sys
+import time
 import uuid
 from pathlib import Path
 
 import pytest
 
-from specivo_speech.blob import scratch
 from specivo_speech.core.conversions import ENCODERS, MUXERS, no_muxer
 from specivo_speech.core.settings import DaemonSettings
 from specivo_speech.media import encoders, runner
@@ -87,11 +91,34 @@ def test_the_tool_runs_in_the_scratch_directory_and_leaves_nothing(base: Path, m
     assert list(base.iterdir()) == []
 
 
-def test_a_directory_left_by_a_killed_start_goes_with_the_next(base: Path) -> None:
-    """It is named like a worker's, of a worker nobody knows."""
-    left = scratch.worker_dir(base, uuid.uuid4())
-    assert scratch.remove_stale(base, live=()) == 1
-    assert not left.exists()
+_KILLED_START = """
+import os, signal
+from specivo_speech.core.settings import DaemonSettings
+from specivo_speech.media import encoders
+from specivo_speech.queue.config import QueueConfig
+from specivo_speech.workers import daemon_main
+encoders.available = lambda workdir: os.kill(os.getpid(), signal.SIGKILL)
+daemon_main._encoders(DaemonSettings(), QueueConfig(pools=("media",)))
+"""
+
+
+def test_a_directory_left_by_a_killed_start_goes_with_a_later_one(
+    north: Tenant, base: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start is killed while it asks ffmpeg. The next one leaves the directory alone (it
+    may be of a daemon that starts beside it); one after the lease removes it."""
+    env = {**os.environ, "DATABASE_URL": "postgresql://localhost/unused"}  # no connection is made
+    killed = subprocess.run([sys.executable, "-c", _KILLED_START], env=env, timeout=120, check=False)
+    assert killed.returncode == -signal.SIGKILL
+    (left,) = base.iterdir()
+    settings = DaemonSettings()
+    me = _start(monkeypatch)
+    own = Path(daemon_main._scratch_dir(settings, MEDIA, me.worker_id))
+    assert left.exists() and own.exists()
+    before = time.time() - MEDIA.lease_secs - 1
+    os.utime(left, (before, before))
+    daemon_main._scratch_dir(settings, MEDIA, me.worker_id)
+    assert sorted(base.iterdir()) == [own]
 
 
 @pytest.mark.parametrize(

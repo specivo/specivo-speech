@@ -132,7 +132,7 @@ def _encoders(settings: DaemonSettings, config: QueueConfig) -> frozenset[str] |
     media pool only). None when the check failed: every preset is then tried, as before.
 
     It runs before the worker has its id, so in a scratch directory with an id of its own:
-    a start killed meanwhile leaves one that the next start removes (``scratch.remove_stale``)."""
+    a start killed meanwhile leaves one that a start after a lease removes (``_scratch_dir``)."""
     if pools.MEDIA not in config.pools:
         return None
     from specivo_speech.blob import scratch
