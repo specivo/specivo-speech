@@ -53,7 +53,16 @@ DELETE_SOURCE_TEXT = (
     "job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own "
     "output stays. Only for an uploaded file (`role: source`), else 422 `invalid_params`. "
     "`result.deletion_receipt` says what went. When another queued or running job reads one of those files, "
-    "nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`."
+    "nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`. With "
+    "`retime_transcript_id` that transcript is deleted too, or kept with the file; other transcripts of the file stay."
+)
+RETIME_TEXT = (
+    "A transcript of this file (its `source.timeline.file_id`). The job then also makes a new transcript, on the "
+    "output's timeline and without what was said in the edited ranges (`result.retimed_transcript_id`); the given one "
+    "does not change. A word that overlaps an applied range at all is removed. A segment whose words have no usable "
+    "times is kept whole: it gets the flag `edited_range_overlap` and the job the warning `text_not_trimmed`. An "
+    "unknown or deleted transcript, or one of another file, or a `stream` other than 0: 422 `invalid_params`; "
+    "larger than the deployment reads: 413 `too_large`. Added in 0.4.0."
 )
 
 
@@ -116,6 +125,7 @@ class EditOptions(RequestModel):
         default=0, ge=0, le=MAX_STREAM_INDEX, description="Which audio stream, counting audio streams only, from 0."
     )
     delete_source: bool = Field(default=False, description=DELETE_SOURCE_TEXT)
+    retime_transcript_id: uuid.UUID | None = Field(default=None, description=RETIME_TEXT)
     priority: int = Field(
         default=5,
         ge=0,
@@ -177,6 +187,9 @@ class EditSettings(ResponseModel):
     output: EditOutputSettings
     stream: int
     delete_source: bool
+    retime_transcript_id: uuid.UUID | None = Field(
+        default=None, description="The transcript to carry onto the output's timeline, as submitted. Added in 0.4.0."
+    )
 
 
 class EditVerification(ResponseModel):

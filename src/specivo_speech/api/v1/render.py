@@ -99,15 +99,19 @@ def _stages(stored: list[dict[str, Any]] | None) -> list[JobStage]:
     return shown
 
 
+def _transcript_id(row: JobRow) -> uuid.UUID | None:
+    """The transcript a succeeded job made: a transcription's, or the one an edit re-timed
+    (added in 0.4.0)."""
+    result = row.result if row.status == "succeeded" else None
+    stored = (result or {}).get("retimed_transcript_id" if row.type == "edit" else "transcript_id")
+    return uuid.UUID(str(stored)) if stored else None
+
+
 def transcript_ids(rows: Iterable[JobRow]) -> list[uuid.UUID]:
-    """The transcripts of these jobs' results (succeeded transcriptions), for the lookup of
-    their expiry (``store.repos.transcripts.expiries``) that ``job_resource`` shows."""
-    found = []
-    for row in rows:
-        stored = (row.result or {}).get("transcript_id") if row.status == "succeeded" else None
-        if stored:
-            found.append(uuid.UUID(str(stored)))
-    return found
+    """The transcripts these jobs made (``_transcript_id``), for the lookup of their expiry
+    (``store.repos.transcripts.expiries``) that ``job_resource`` shows, and for deleting a
+    job with its transcript."""
+    return [found for found in map(_transcript_id, rows) if found is not None]
 
 
 def job_resource(row: JobRow, transcript_expiries: Mapping[uuid.UUID, datetime] | None = None) -> JobResource:
@@ -144,18 +148,18 @@ def _result(row: JobRow, transcript_expiries: Mapping[uuid.UUID, datetime]) -> J
     if row.status != "succeeded" or not row.result:
         return None
     result = row.result
+    made = _transcript_id(row)
+    expires = transcript_expiries.get(made) if made else None
     keys = _RESULT_KEYS.get(row.type)
     if keys is None:
-        stored = result.get("transcript_id")
-        expires = transcript_expiries.get(uuid.UUID(str(stored))) if stored else None
-        return JobResult(transcript_id=stored, transcript_expires_at=expires, remote_usage=result.get("remote_usage"))
-    return JobResult.model_validate({k: result.get(k) for k in keys})
+        return JobResult(transcript_id=made, transcript_expires_at=expires, remote_usage=result.get("remote_usage"))
+    return JobResult.model_validate({**{k: result.get(k) for k in keys}, "transcript_expires_at": expires})
 
 
 _MEDIA_RESULT = ("output_file_ids", "outputs", "time_map")
 _RESULT_KEYS = {
     "conversion": _MEDIA_RESULT,
-    "edit": (*_MEDIA_RESULT, "applied", "verification", "source_deleted", "deletion_receipt"),
+    "edit": (*_MEDIA_RESULT, "applied", "verification", "source_deleted", "deletion_receipt", "retimed_transcript_id"),
 }
 
 

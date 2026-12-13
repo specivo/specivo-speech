@@ -1,0 +1,88 @@
+"""An edit's ``retime_transcript_id``: the input's transcript carried onto the output's
+timeline, as a new transcript of the edit job. Added in 0.4.0.
+
+``find`` checks the transcript's row before the tools run, ``carry`` reads and
+parses the document once, after them (``transcript.retime`` does the work), and
+``still_there`` checks and locks the row in the finishing transaction, which stores the new
+one: a transcript deleted at any moment in between fails the job (``transcript_missing``)
+and nothing is stored or deleted. Document text is in no message, log line or exception.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+import zstandard
+from sqlalchemy import Connection
+
+from specivo_speech.blob.base import BlobNotFound, TenantBlobs
+from specivo_speech.core.errors import RetimeFailed, TranscriptMissing
+from specivo_speech.core.ids import id_time, new_id
+from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store.repos import transcripts
+from specivo_speech.store.rows import JobRow, TranscriptRow
+from specivo_speech.transcript import storage, v1
+from specivo_speech.transcript.retime import NOT_TRIMMED_MESSAGE, Edit, Retimed, read, retime
+
+
+def still_there(
+    conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID, *, lock: bool = False
+) -> TranscriptRow:
+    row = transcripts.get(conn, tenant, transcript_id, lock="update" if lock else None)
+    if row is None or row.deleted_at is not None:
+        raise TranscriptMissing(str(transcript_id))
+    return row
+
+
+def find(conn: Connection, tenant: TenantContext, transcript_id: str | None, max_bytes: int) -> TranscriptRow | None:
+    """The transcript to re-time (None: the edit asks for none), small enough to parse."""
+    if transcript_id is None:
+        return None
+    row = still_there(conn, tenant, uuid.UUID(transcript_id))
+    if row.json_bytes > max_bytes:
+        raise RetimeFailed(f"the transcript is larger than {max_bytes} bytes")
+    return row
+
+
+def carry(blobs: TenantBlobs, old: TranscriptRow, job: JobRow, time_map: dict[str, Any], max_bytes: int) -> Retimed:
+    """The new document, of the edit ``time_map`` (its ids name the input and the output)."""
+    transcript_id = new_id()
+    edit = Edit(
+        transcript_id=transcript_id,
+        job_id=job.id,
+        created_at=id_time(transcript_id),
+        source_file_id=uuid.UUID(time_map["source_file_id"]),
+        output_file_id=uuid.UUID(time_map["output_file_id"]),
+        time_map=time_map,
+        client_ref=job.client_ref,
+        metadata=job.metadata,
+    )
+    try:
+        return retime(read(storage.decompress(blobs.read_bytes(old.blob_key), max_bytes)), edit)
+    except BlobNotFound:
+        raise TranscriptMissing(str(old.id)) from None
+    except (ValueError, zstandard.ZstdError) as exc:  # unreadable, too large, another file's
+        raise RetimeFailed(f"the transcript cannot be re-timed ({type(exc).__name__})") from None
+
+
+@dataclass(frozen=True)
+class Carried:
+    """What the finishing transaction stores and tells."""
+
+    old_id: uuid.UUID
+    new: transcripts.NewTranscript
+    not_trimmed: list[int]
+
+    def warnings(self) -> list[dict[str, Any]]:
+        if not self.not_trimmed:
+            return []
+        return [
+            {
+                "code": v1.TEXT_NOT_TRIMMED,
+                "message": NOT_TRIMMED_MESSAGE,
+                "segments": len(self.not_trimmed),
+                "segment_ids": self.not_trimmed,
+            }
+        ]

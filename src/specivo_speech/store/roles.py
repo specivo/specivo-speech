@@ -124,6 +124,23 @@ _REMOTE_USAGE_INSERT = (
     "vendor_request_id",
     "call_failed",
 )
+# A transcript an edit re-timed: its row, and with ``delete_source`` the old one's tombstone.
+_TRANSCRIPT_INSERT = (
+    "id",
+    "created_at",
+    "tenant_id",
+    "job_id",
+    "blob_key",
+    "bytes",
+    "sha256",
+    "json_bytes",
+    "format_version",
+    "languages",
+    "duration_ms",
+    "segment_count",
+    "expires_at",
+)
+_TRANSCRIPT_TOMBSTONE = ("deleted_at", "deleted_by", "sha256")
 _JOB_WORK = {
     "alembic_version": _READ,
     "deletion_receipts": g("SIU"),
@@ -132,6 +149,7 @@ _JOB_WORK = {
     "jobs": g("SU"),
     "outbox_events": g("", insert=_EVENT_INSERT),
     "tenants": g("S", update=_LOCK_ONLY),
+    "transcripts": g("S", insert=_TRANSCRIPT_INSERT, update=_TRANSCRIPT_TOMBSTONE),
     "usage_records": g("S", insert=_USAGE_INSERT),
     "workers": g("SIUD"),
 }
@@ -168,15 +186,14 @@ MATRIX: dict[str, dict[str, Grant]] = {
     "worker": {
         **_JOB_WORK,
         "api_keys": g("", select=_KEY_REMOTE),
-        "transcripts": g("SI"),
         "vendor_credentials": _READ,
         "deployment_vendor_credentials": _READ,
         "audit_log": _AUDIT,
         "usage_records": g("S", insert=(*_USAGE_INSERT, *_REMOTE_USAGE_INSERT)),
     },
-    # A daemon with the media pool only (it runs ffmpeg on clients' files): jobs and files.
-    # No keys, transcripts, webhook endpoints or costs of remote calls, and of the audit log only
-    # the function that records a killed tool.
+    # A daemon with the media pool only (it runs ffmpeg on clients' files): jobs, files, and since
+    # 0.4.0 transcripts, which an edit carries onto its output. No keys, webhook endpoints or
+    # costs of remote calls, and of the audit log only the function that records a killed tool.
     "media": dict(_JOB_WORK),
     # The realtime worker: checks keys, records usage, and audits throttled key lookups.
     "realtime": {

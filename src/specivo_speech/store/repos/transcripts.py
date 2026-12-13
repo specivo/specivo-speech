@@ -16,7 +16,7 @@ from datetime import datetime
 from sqlalchemy import Connection, insert, select, update
 
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, identity, one, one_or_none
+from specivo_speech.store.repos._rows import RowLock, all_rows, identity, locked, one, one_or_none
 from specivo_speech.store.rows import BlobRef, TranscriptRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import transcripts
@@ -65,9 +65,13 @@ def create(conn: Connection, tenant: TenantContext, new: NewTranscript) -> Trans
 
 
 @tenant_scoped
-def get(conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID) -> TranscriptRow | None:
+def get(
+    conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID, lock: RowLock = None
+) -> TranscriptRow | None:
+    """The transcript; ``lock="update"`` keeps it as it is until the transaction ends (an edit
+    that carries it onto its output stores the result)."""
     stmt = select(*_COLUMNS).where(transcripts.c.tenant_id == tenant.tenant_id, transcripts.c.id == transcript_id)
-    return one_or_none(conn, stmt, TranscriptRow)
+    return one_or_none(conn, locked(stmt, lock), TranscriptRow)
 
 
 @tenant_scoped

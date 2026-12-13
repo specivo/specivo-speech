@@ -25,6 +25,9 @@ own). ``delete_files`` (in the caller's transaction):
 4. writes a receipt: the cause, who asked (key, job), the file ids (the ones asked for
    first), the number of blobs to remove, and the time.
 
+A file's transcripts stay when it is deleted, but for the one an edit with ``delete_source``
+re-timed (added in 0.4.0): it goes with the file, on its receipt.
+
 Transcripts (``delete_transcripts``: ``DELETE /v1/transcripts/{id}``, ``DELETE /v1/jobs/{id}``
 of their job, and expiry) become tombstones the same way (the job's deletion then removes the
 row too); expired job records are deleted by ``expiry.delete_expired_jobs`` and
@@ -70,11 +73,14 @@ from specivo_speech.store.types import utcnow
 @dataclass(frozen=True)
 class Asked:
     """Why and for whom: ``cause`` (``api``, ``delete_source``, ``retention``,
-    ``job_delete``, ``expiry``, ``purge``), the key that asked, the job that did it."""
+    ``job_delete``, ``expiry``, ``purge``), the key that asked, the job that did it, and for
+    ``delete_files`` the transcripts that go with the files (an edit's ``delete_source``
+    with the transcript it re-timed; added in 0.4.0)."""
 
     cause: str
     key_id: uuid.UUID | None = None
     job_id: uuid.UUID | None = None
+    transcript_ids: tuple[uuid.UUID, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -123,6 +129,17 @@ def _live(conn: Connection, tenant: TenantContext, file_ids: Sequence[uuid.UUID]
     return [f for f in found if f is not None and f.status != "deleted"]
 
 
+def _mark_files(conn: Connection, tenant: TenantContext, going: Sequence[FileRow]) -> None:
+    for file in going:
+        files.mark_deleted(conn, tenant, file.id)
+    # A file being fetched: its sealed URL goes now, not at the fetch loop's next claim. Only
+    # a pending file has an open fetch (a job's input never is: a worker deleting its source
+    # touches no fetch).
+    pending = [f.id for f in going if f.status == "pending"]
+    if pending:
+        url_fetches.close_for_files(conn, tenant, pending)
+
+
 @tenant_scoped
 def delete_files(
     conn: Connection,
@@ -135,7 +152,8 @@ def delete_files(
     """Delete these files and what goes with them, as the module docstring says. Files
     that are missing or deleted already are skipped; nothing live: no receipt. A file
     a job reads raises ``FileInUse``, or with ``skip_in_use`` stays (with what goes
-    with it) while the others go."""
+    with it) while the others go. ``asked.transcript_ids`` go with the files, on the same
+    receipt, and stay when no file goes."""
     going: list[FileRow] = []
     seen: set[uuid.UUID] = set()
     for root in _live(conn, tenant, file_ids):
@@ -150,20 +168,16 @@ def delete_files(
                 going.append(file)
     if not going:
         return _NOTHING
-    for file in going:
-        files.mark_deleted(conn, tenant, file.id)
-    # A file being fetched: its sealed URL goes now, not at the fetch loop's next claim. Only
-    # a pending file has an open fetch (a job's input never is: a worker deleting its source
-    # touches no fetch).
-    pending = [f.id for f in going if f.status == "pending"]
-    if pending:
-        url_fetches.close_for_files(conn, tenant, pending)
-    keys = [f.blob_key for f in going if f.blob_key]
-    receipt_id = _receipt(conn, tenant, asked, file_ids=[str(f.id) for f in going], blobs=len(keys))
-    _announce_files(
-        conn, tenant, going, Gone(asked.cause, receipt_id, clock.now(conn), _endpoint_of(conn, tenant, asked))
-    )
-    return Deletion(receipt_id, [f.id for f in going], keys)
+    _mark_files(conn, tenant, going)
+    told = transcripts.mark_deleted(conn, tenant, asked.transcript_ids, by="api")
+    keys = [f.blob_key for f in going if f.blob_key] + [t.blob_key for t in told]
+    named: dict[str, Any] = {"transcript_ids": [str(t.id) for t in told]} if told else {}
+    receipt_id = _receipt(conn, tenant, asked, file_ids=[str(f.id) for f in going], blobs=len(keys), **named)
+    gone = Gone(asked.cause, receipt_id, clock.now(conn), _endpoint_of(conn, tenant, asked))
+    _announce_files(conn, tenant, going, gone)
+    if told:
+        _announce_transcripts(conn, tenant, told, gone)
+    return Deletion(receipt_id, [f.id for f in going], keys, transcript_ids=[t.id for t in told])
 
 
 @tenant_scoped

@@ -2297,7 +2297,7 @@
           "edits"
         ],
         "summary": "Create an edit job",
-        "description": "Remove parts of an uploaded file (`file_id`) by time range: `silence` (default), `beep` or `cut`,\nwith `pad_ms` and `fade_ms`, into one audio output (`output`: `same` or a conversion preset). An\noperation may name segments of a transcript of the file instead of a range (`segment_ids` with\n`transcript_id`, added in 0.3.0). A media\nworker decodes the stream once, edits the samples, encodes, and checks the output before the job\nsucceeds: every silenced range measures silent (no sample above -80 dBFS, less a guard at each edge\nfor lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.\n`result.output_file_ids` names the output (`role: edited`), `result.time_map` maps the source's\ntimeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input\nis deleted when the job succeeds (`result.deletion_receipt`). `DELETE /v1/jobs/{id}` deletes the\noutput, never the input. `GET /v1/edits/{id}/time-map` returns the time map again, also from an\nearlier file of a chain of edits. Answers 202 with the job and its `Location`.",
+        "description": "Remove parts of an uploaded file (`file_id`) by time range: `silence` (default), `beep` or `cut`,\nwith `pad_ms` and `fade_ms`, into one audio output (`output`: `same` or a conversion preset). An\noperation may name segments of a transcript of the file instead of a range (`segment_ids` with\n`transcript_id`, added in 0.3.0). A media\nworker decodes the stream once, edits the samples, encodes, and checks the output before the job\nsucceeds: every silenced range measures silent (no sample above -80 dBFS, less a guard at each edge\nfor lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.\n`result.output_file_ids` names the output (`role: edited`), `result.time_map` maps the source's\ntimeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input\nis deleted when the job succeeds (`result.deletion_receipt`). With `retime_transcript_id` (added in\n0.4.0) the job also makes the transcript of the output from a transcript of the file, without what was\nsaid in the edited ranges (`result.retimed_transcript_id`). `DELETE /v1/jobs/{id}` deletes the\noutput and that new transcript, never the input. `GET /v1/edits/{id}/time-map` returns the\ntime map again, also from an earlier file of a chain of edits. Answers 202 with the job and its `Location`.",
         "operationId": "create_edit_v1_edits_post",
         "security": [
           {
@@ -4423,7 +4423,7 @@
           "jobs"
         ],
         "summary": "The transcript of a job",
-        "description": "The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the\njob is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it\nfailed or was cancelled; 410 `transcript_expired` or `transcript_deleted` once the transcript was\ndeleted (added in 0.2.0).",
+        "description": "The same as `GET /v1/transcripts/{result.transcript_id}`; of an edit (added in 0.4.0), the\ntranscript it re-timed (`result.retimed_transcript_id`). 409 `transcript_not_ready` while the\njob is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it\nfailed or was cancelled; 410 `transcript_expired` or `transcript_deleted` once the transcript was\ndeleted (added in 0.2.0).",
         "operationId": "get_job_transcript_v1_jobs__job_id__transcript_get",
         "security": [
           {
@@ -11378,6 +11378,19 @@
           "delete_source": {
             "type": "boolean",
             "title": "Delete Source"
+          },
+          "retime_transcript_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retime Transcript Id",
+            "description": "The transcript to carry onto the output's timeline, as submitted. Added in 0.4.0."
           }
         },
         "type": "object",
@@ -11990,6 +12003,8 @@
             ],
             "x-known-values": [
               "source_missing",
+              "transcript_missing",
+              "retime_failed",
               "unsupported_input",
               "format_not_allowed",
               "no_audio_stream",
@@ -12630,7 +12645,7 @@
               }
             ],
             "title": "Transcript Expires At",
-            "description": "Transcriptions: when retention deletes the transcript (`request.expiry.transcript_days` after it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript is kept until deleted, or is already gone. Added in 0.3.0."
+            "description": "Transcriptions, and since 0.4.0 edits with `retime_transcript_id`: when retention deletes the transcript (`request.expiry.transcript_days` after it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript is kept until deleted, or is already gone. Added in 0.3.0."
           },
           "remote_usage": {
             "anyOf": [
@@ -12737,6 +12752,19 @@
               }
             ],
             "description": "Edits with `delete_source`: what was deleted. Added in 0.2.0."
+          },
+          "retimed_transcript_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retimed Transcript Id",
+            "description": "Edits with `retime_transcript_id`: the new transcript, on the output's timeline; null without the option. Added in 0.4.0."
           }
         },
         "type": "object",
@@ -12885,7 +12913,8 @@
               "mixed_language_suspected",
               "languages_merged",
               "range_clamped",
-              "source_in_use"
+              "source_in_use",
+              "text_not_trimmed"
             ]
           },
           "stage": {
@@ -12941,6 +12970,21 @@
             ],
             "title": "Segments",
             "description": "How many segments it concerns. Added in 0.2.0."
+          },
+          "segment_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segment Ids",
+            "description": "The segments it concerns, by id in the job's transcript (`text_not_trimmed`). Added in 0.4.0."
           }
         },
         "type": "object",
@@ -14307,12 +14351,14 @@
               "x-known-values": [
                 "forced_cut",
                 "overlap",
-                "low_confidence"
+                "low_confidence",
+                "edited",
+                "edited_range_overlap"
               ]
             },
             "type": "array",
             "title": "Flags",
-            "description": "`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), `low_confidence`."
+            "description": "`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), `low_confidence`. Added in 0.4.0, in a re-timed transcript: `edited` (an edited range touches the segment; the words in it are gone), `edited_range_overlap` (an edited range touches the segment, whose words could not be placed: its text is kept whole and may hold what the range removed)."
           }
         },
         "additionalProperties": true,
@@ -15070,7 +15116,8 @@
               "language_id_failed",
               "language_uncertain",
               "mixed_language_suspected",
-              "languages_merged"
+              "languages_merged",
+              "text_not_trimmed"
             ]
           },
           "stage": {
@@ -15126,6 +15173,21 @@
             ],
             "title": "Segments",
             "description": "How many segments it concerns."
+          },
+          "segment_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segment Ids",
+            "description": "The segments it concerns, by id (`text_not_trimmed`). Added in 0.4.0."
           },
           "ranges": {
             "anyOf": [
@@ -16703,9 +16765,23 @@
           },
           "delete_source": {
             "default": false,
-            "description": "Default false. True: once the output passed its checks, the input file is deleted in the same step as the job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own output stays. Only for an uploaded file (`role: source`), else 422 `invalid_params`. `result.deletion_receipt` says what went. When another queued or running job reads one of those files, nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`.",
+            "description": "Default false. True: once the output passed its checks, the input file is deleted in the same step as the job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own output stays. Only for an uploaded file (`role: source`), else 422 `invalid_params`. `result.deletion_receipt` says what went. When another queued or running job reads one of those files, nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`. With `retime_transcript_id` that transcript is deleted too, or kept with the file; other transcripts of the file stay.",
             "title": "Delete Source",
             "type": "boolean"
+          },
+          "retime_transcript_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A transcript of this file (its `source.timeline.file_id`). The job then also makes a new transcript, on the output's timeline and without what was said in the edited ranges (`result.retimed_transcript_id`); the given one does not change. A word that overlaps an applied range at all is removed. A segment whose words have no usable times is kept whole: it gets the flag `edited_range_overlap` and the job the warning `text_not_trimmed`. An unknown or deleted transcript, or one of another file, or a `stream` other than 0: 422 `invalid_params`; larger than the deployment reads: 413 `too_large`. Added in 0.4.0.",
+            "title": "Retime Transcript Id"
           },
           "priority": {
             "default": 5,

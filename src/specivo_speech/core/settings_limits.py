@@ -91,3 +91,13 @@ class QuotaSettings(RunningLimitSettings, AudioQuotaSettings):
     # minute; beyond it 429 `rate_limited` before the database is asked. 0 turns it off.
     auth_failures_per_minute: int = Field(default=30, ge=0, le=100_000, alias="AUTH_FAILURES_PER_MINUTE")
     auth_failure_burst: int = Field(default=10, ge=1, le=100_000, alias="AUTH_FAILURE_BURST")
+
+
+class TranscriptSizeSettings(SettingsBase):
+    """The largest transcript (its JSON size) that is parsed: by the API for a view or an
+    export (a larger one answers 413 `too_large`; the whole JSON document is still served,
+    streamed), by the media worker for an edit's `retime_transcript_id` (added in 0.4.0)."""
+
+    model_config = _COMMON
+
+    transcript_render_max_mb: int = Field(default=64, ge=1, le=512, alias="TRANSCRIPT_RENDER_MAX_MB")

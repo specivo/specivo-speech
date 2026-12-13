@@ -131,7 +131,8 @@ def test_a_job_on_the_wire() -> None:
         '"created_at":"2026-05-01T08:30:00Z","started_at":"2026-05-01T08:30:00Z","finished_at":"2026-05-01T08:30:00Z",'
         f'"expires_at":null,"result":{{"transcript_id":"{RECEIPT}","transcript_expires_at":"2026-05-01T08:30:00Z",'
         '"remote_usage":null,"output_file_ids":null,"outputs":null,"time_map":null,"applied":null,'
-        '"verification":null,"source_deleted":null,"deletion_receipt":null},"error":null,"warnings":[],'
+        '"verification":null,"source_deleted":null,"deletion_receipt":null,"retimed_transcript_id":null},'
+        '"error":null,"warnings":[],'
         '"client_ref":"ref-1","metadata":{"note":"café"},"webhook_endpoint_id":null}}'
     )
     assert events.job_body(events.JOB_SUCCEEDED, EVENT, SUBJECT, rendered) == _body("job.succeeded", wire)

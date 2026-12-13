@@ -149,7 +149,8 @@ async def list_job_events(
 async def get_job_transcript(
     principal: Reader, store: Blobs, settings: ApiSettings, job_id: uuid.UUID, options: TranscriptOptions
 ) -> Response:
-    """The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the
+    """The same as `GET /v1/transcripts/{result.transcript_id}`; of an edit (added in 0.4.0), the
+    transcript it re-timed (`result.retimed_transcript_id`). 409 `transcript_not_ready` while the
     job is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it
     failed or was cancelled; 410 `transcript_expired` or `transcript_deleted` once the transcript was
     deleted (added in 0.2.0)."""

@@ -75,6 +75,8 @@ class MediaPolicy:
     # (``media.encoders``, found at the daemon's start; added in 0.3.0). None: not checked,
     # every preset is tried.
     encoders: frozenset[str] | None = None
+    # The largest transcript (JSON bytes) an edit re-times (added in 0.4.0).
+    max_transcript_bytes: int = 64 * 1024 * 1024
 
     @classmethod
     def from_settings(cls, s: MediaSettings) -> MediaPolicy:
@@ -88,6 +90,7 @@ class MediaPolicy:
             memory_bytes=s.media_tool_memory_mb * 1024 * 1024,
             threads=s.media_threads,
             min_bitrate_kbps=s.media_min_bitrate_kbps,
+            max_transcript_bytes=s.transcript_render_max_mb * 1024 * 1024,
             max_output_bytes=s.media_max_output_bytes,
             tenant_max_queued_audio_hours=s.tenant_max_queued_audio_hours,
             tenant_audio_hours_per_day=s.tenant_audio_hours_per_day,

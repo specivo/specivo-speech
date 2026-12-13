@@ -38,6 +38,7 @@ from specivo_speech.api.v1.errors import (
     not_found,
     retry_later,
 )
+from specivo_speech.api.v1.render import transcript_ids
 from specivo_speech.api.v1.schemas.jobs import JobStatus
 from specivo_speech.api.v1.schemas.transcripts import TranscriptFormat, TranscriptQuery
 from specivo_speech.api.v1.services import audit_trail
@@ -89,8 +90,8 @@ def _for_job(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> Tran
         raise not_found("job")
     if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
         raise retry_later(409, ErrorCode.TRANSCRIPT_NOT_READY, "The job has not finished yet.", _POLL_SECS)
-    transcript_id = (job.result or {}).get("transcript_id") if job.status == JobStatus.SUCCEEDED else None
-    row = transcripts.get(conn, tenant, uuid.UUID(transcript_id)) if transcript_id else None
+    made = transcript_ids([job])
+    row = transcripts.get(conn, tenant, made[0]) if made else None
     if row is None:
         raise ApiError(409, ErrorCode.TRANSCRIPT_UNAVAILABLE, f"The job {job.status} without a transcript.")
     return _live(row)

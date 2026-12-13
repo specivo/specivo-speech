@@ -69,9 +69,12 @@ def transcribed(job_id: uuid.UUID, transcript_id: uuid.UUID) -> dict[str, Any]:
     return {"job_id": str(job_id), "transcript_id": str(transcript_id)}
 
 
-def outputs_made(job_id: uuid.UUID, output_file_ids: Sequence[str]) -> dict[str, Any]:
-    """``job.succeeded`` of a conversion or an edit."""
-    return {"job_id": str(job_id), "output_file_ids": list(output_file_ids)}
+def outputs_made(
+    job_id: uuid.UUID, output_file_ids: Sequence[str], retimed_transcript_id: uuid.UUID | None = None
+) -> dict[str, Any]:
+    """``job.succeeded`` of a conversion or an edit; an edit's re-timed transcript too."""
+    retimed = {} if retimed_transcript_id is None else {"retimed_transcript_id": str(retimed_transcript_id)}
+    return {"job_id": str(job_id), "output_file_ids": list(output_file_ids), **retimed}
 
 
 def failed(job_id: uuid.UUID, error: Mapping[str, Any]) -> dict[str, Any]:

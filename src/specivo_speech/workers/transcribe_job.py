@@ -40,12 +40,10 @@ from typing import Any, NoReturn
 
 from sqlalchemy import Connection
 
-from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
 from specivo_speech.core import pools, webhook_events
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import id_time, new_id
-from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.settings import load_engine_settings, load_remote_settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import recognition_audio
@@ -59,14 +57,14 @@ from specivo_speech.store.repos import files, job_events, jobs, outbox, transcri
 from specivo_speech.store.repos.transcripts import NewTranscript
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
-from specivo_speech.transcript import build, storage, v1
+from specivo_speech.transcript import build
 from specivo_speech.workers import inference, remote_job
 from specivo_speech.workers.steps import LostClaim, hand_over, input_file, release_source, remove_quietly
+from specivo_speech.workers.steps import write_transcript as _write_transcript
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.job")
 
-TRANSCRIPT_FORMAT_VERSION = v1.VERSION
 
 __all__ = ["LostClaim", "Settings", "process"]
 
@@ -126,27 +124,6 @@ def _source(blobs: TenantBlobs, file: FileRow, stop: StopSignal, *, copy: bool) 
                 raise _CopyLost(str(file.id)) from exc
             raise SourceMissing(f"source content is missing for file {file.id}") from exc
         yield path
-
-
-def _write_transcript(job: JobRow, blobs: TenantBlobs, document: dict[str, Any]) -> NewTranscript:
-    """Store the document as a blob (atomically); the row is written later."""
-    transcript_id = uuid.UUID(document["id"])
-    key = blob_keys.transcript(blobs.tenant, transcript_id)
-    encoded = storage.encode(document)
-    stored = blobs.put_bytes(key, encoded.content)
-    return NewTranscript(
-        id=transcript_id,
-        job_id=job.id,
-        blob_key=key,
-        size=stored.size,
-        sha256=stored.sha256,
-        json_bytes=encoded.json_bytes,
-        format_version=TRANSCRIPT_FORMAT_VERSION,
-        languages=[lang["code"] for lang in document["languages"]],
-        duration_ms=document["source"]["duration_ms"],
-        segment_count=document["stats"]["segment_count"],
-        keep_secs=stored_secs(job.request, "transcript_days"),
-    )
 
 
 def _finish(

@@ -22,7 +22,7 @@ MAX_JSON_BYTES = 512 * 1024 * 1024
 
 
 class DocumentTooLarge(ValueError):
-    """The stored document decompresses to more than ``MAX_JSON_BYTES``."""
+    """The stored document decompresses to more than the reader accepts."""
 
 
 @dataclass(frozen=True)
@@ -45,12 +45,15 @@ def decode(content: bytes) -> dict[str, Any]:
     return json.loads(decompress(content))
 
 
-def decompress(content: bytes) -> bytes:
+def decompress(content: bytes, max_bytes: int | None = None) -> bytes:
+    """The JSON of stored bytes; ``DocumentTooLarge`` before more than ``max_bytes``
+    (``MAX_JSON_BYTES``) are held."""
+    max_bytes = MAX_JSON_BYTES if max_bytes is None else max_bytes
     reader = zstandard.ZstdDecompressor().stream_reader(content)
     with reader:
-        raw = reader.read(MAX_JSON_BYTES + 1)
-    if len(raw) > MAX_JSON_BYTES:
-        raise DocumentTooLarge(f"the stored transcript is larger than {MAX_JSON_BYTES} bytes")
+        raw = reader.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise DocumentTooLarge(f"the stored transcript is larger than {max_bytes} bytes")
     return raw
 
 
