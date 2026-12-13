@@ -153,17 +153,22 @@ class Reading:
             return longest_ms
         return min(longest_ms, self.end_ms - self.start_ms)
 
-    def filters(self, longest_ms: int) -> str:
+    def filters(self, longest_ms: int, written: str = "") -> str:
         """The filter chain that writes every sample at its own time, ``length_ms`` at most.
 
         Audio from after that is moved up to two seconds past it: a gap is then filled up to
         there and no further, so a jump in the timestamps of a file takes no more memory than
         the run may write, and a run that was cut still shows it. The bound counts samples.
         ``-t`` does not: it counts from time 0, so audio that starts later is cut earlier, and
-        the cut does not show."""
+        the cut does not show. ``written``: the conversion (``converted``) that comes first."""
         length = self.length_ms(longest_ms)
+        before = f"{written}," if written else ""
         if self.first is not None:
-            return self._from_silence(length)
+            return self._from_silence(length, before)
+        return f"{before}{self._from_audio(length)}"
+
+    def _from_audio(self, length: int) -> str:
+        """The chain of a run that starts with audio, or with a clip of it."""
         clock = _clock(longest_gap(self.container), flat=self.flat)
         if self.start_ms is None:
             until = f"asetpts='min(PTS,STARTPTS+{length // 1000 + 2}/TB)'"
@@ -181,7 +186,7 @@ class Reading:
         cut = f"atrim=start={_secs(start)}:end={_secs(start + length + 20)},{at_most(length)}"
         return f"{count}{hold}{clock},{until},{GAP_FILL},{cut},asetpts='PTS-{_secs(start)}/TB'"
 
-    def _from_silence(self, length: int) -> str:
+    def _from_silence(self, length: int, written: str) -> str:
         """The chain of a run that starts before the audio does: the output's time 0 becomes the
         timestamp 0, and ``aresample`` fills from there (``first_pts``).
 
@@ -189,7 +194,10 @@ class Reading:
         So only the graph that gets the first frame that decodes counts from ``zero``. A later one,
         which may begin at the same timestamp (``_told_apart``), counts from its own first frame, and
         nothing is before that. It cannot tell where a clip ends, so what the file's timestamps put
-        after that is left out of it. The first graph keeps such frames: they mark the end of a gap."""
+        after that is left out of it. The first graph keeps such frames: they mark the end of a gap.
+
+        It looks at the decoder's frames, before ``written``: a resampler keeps a few samples back, and
+        of a short first frame all of them."""
         assert self.zero is not None and self.first is not None
         first_by = f"{self.first + _WITHIN:.6f}"
         zero = self.zero + (self.start_ms or 0) / 1000
@@ -203,7 +211,7 @@ class Reading:
         count = f"asetpts='{stamp};{begins};round(ld(1)-ld(0)/TB)'"
         clock = _clock(longest_gap(self.container), flat=self.flat)
         until = f"asetpts='min(PTS,{length // 1000 + 2}/TB)'"
-        return f"{ends}{count},{clock},{until},{GAP_FILL}:first_pts=0,{at_most(length)}"
+        return f"{ends}{count},{written}{clock},{until},{GAP_FILL}:first_pts=0,{at_most(length)}"
 
     def packet_filter(self) -> tuple[str, ...]:
         """For an output without timestamps of its own: a rebuilt graph that counts from 0 again

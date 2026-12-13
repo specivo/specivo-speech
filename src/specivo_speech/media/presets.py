@@ -125,7 +125,7 @@ def _template(preset: AudioPreset, stream: int, how: _Pass, threads: int, readin
         "-map_chapters",
         "-1",
         "-af",
-        f"{written},{reading.filters(longest_ms)}" if how.fill else at_most(longest_ms),
+        reading.filters(longest_ms, written) if how.fill else at_most(longest_ms),
         "-ac",
         str(preset.channels),
         "-ar",

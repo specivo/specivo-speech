@@ -166,18 +166,20 @@ def _behind(frames: list[_Frame]) -> tuple[float, float]:
     """How far the audio is behind its timestamps once they keep step, and from when they do. A
     damaged packet leaves a hole that is too short to be a gap (``media.timeline``), gives more sound
     than it stands for, or changes the format just before a hole: what follows would be at a wrong
-    time for good."""
+    time for good. A clip that starts between them is read from the beginning as well: opened there,
+    it would not know of the hole it starts in."""
     clock = since = frames[0].at
     behind = moved = 0.0
     for frame in frames:
         if frame.graph:
             moved = clock - frame.at  # it counts on from the audio before it
-        clock = frame.at + moved if frame.at + moved > clock + SLACK else clock
+        if frame.at + moved > clock + SLACK:
+            clock, since = frame.at + moved, frame.at
         if abs(frame.at - clock - behind) > _STEP_OFF:
             behind, since = frame.at - clock, frame.at
         clock += frame.secs
         if frame.at + frame.secs - since >= _IN_STEP:
-            return (behind, since) if abs(behind) > _STEP_OFF else (0.0, 0.0)
+            return behind if abs(behind) > _STEP_OFF else 0.0, since
     return 0.0, 0.0
 
 
@@ -236,18 +238,24 @@ def measured(
     offset = round((chosen.first - zero) * 1000)
     late = offset > ROUNDING_MS
     counts = late or (zero - others) * 1000 > ROUNDING_MS
-    plain = replace(info, start=Start(zero, lowest, offset if late else 0, first=chosen.first, counts=counts))
-    # Damaged packets give no sound, and a codec's first one may give none: the silence lasts until
-    # there is some. The runs know their first frame by its timestamp.
+    plain = Start(zero, lowest, offset if late else 0, first=chosen.first, counts=counts)
     limits = policy.convert_limits(policy.budget_secs(info, path.stat().st_size, stream), _FRAMES_BYTES)
     frames, damaged = file.first_frames(stream, limits)
-    if not frames or not (late or damaged):
+    return replace(info, start=_with_sound(plain, offset, frames, damaged))
+
+
+def _with_sound(plain: Start, offset: int, frames: list[_Frame], damaged: bool) -> Start:
+    """``plain``, the start by the packets, with the first frame that decodes. Damaged packets give
+    no sound, and a codec's first one may give none: the silence lasts until there is some. The
+    runs know their first frame by its timestamp."""
+    if not frames or not (plain.offset_ms or damaged):
         return plain  # without a frame the run says so
     first, (behind, settled) = frames[0].at, _behind(frames)
-    if not damaged:
-        behind = max(behind, min(0.0, zero - first))  # no sound is cut off
+    if damaged:
+        offset = max(offset, round((first + behind - plain.zero) * 1000))
     else:
-        offset = max(offset, round((first + behind - zero) * 1000))
+        behind = max(behind, min(0.0, plain.zero - first))  # no sound is cut off
+        settled = settled if behind else 0.0
     if offset <= ROUNDING_MS:
         return plain
-    return replace(info, start=Start(zero, lowest, offset, first, behind, settled, counts=True))
+    return replace(plain, offset_ms=offset, first=first, behind=behind, settled=settled, counts=True)

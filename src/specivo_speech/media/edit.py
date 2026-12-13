@@ -131,13 +131,12 @@ def decode_template(
     # One thread: another takes from the memory that the silence of a gap needs.
     head: list[Arg] = ["-threads", "1", "-filter_threads", "1", *reading.options()]
     pcm = converted(layout.sample_rate, layout.channels, "s16" if layout.width == 2 else "s32")
-    if channel is not None:
-        pcm = f"pan=mono|c0=c{int(channel)},{pcm}"
+    picked = f"pan=mono|c0=c{int(channel)}," if channel is not None else ""
     return [
         *head,
         *stream_args(stream),
         "-af",
-        f"{pcm},{reading.filters(longest_ms)}",
+        f"{picked}{reading.filters(longest_ms, pcm)}",
         *reading.packet_filter(),
         *_pcm_out(layout),
     ]

@@ -273,6 +273,9 @@ Every transcript, conversion, clip and edit of a file counts from the moment a p
 - **Damaged audio at the start of a video is silent**: what follows it is where a player has it. Opus
   can be late by the few milliseconds that damaged packets play too long (20 ms in our tests), when
   the audio starts with the picture.
+- **WMV and AVI are less exact.** The first packet of WMA gives no sound, so audio that starts with
+  the picture can be up to 65 ms off. A clip of an AVI can be off by half an audio frame (12 ms for
+  MP3).
 - **A file with one audio stream and no video** starts at its first sample, whatever its first
   timestamp says.
 - **The audio streams of one file share a clock.** Without a video, a second stream that starts 2

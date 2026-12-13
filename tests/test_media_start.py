@@ -399,7 +399,7 @@ def test_audio_without_damage_is_not_taken_for_damaged(work: Path) -> None:
         file = start._File(source, media_probe.probe(source, work, POLICY), None)
         frames, damaged = file.first_frames(0, POLICY.probe_limits())
         assert len(frames) > 50 and not damaged
-        assert [frame.graph for frame in frames].count(True) == 1 and start._behind(frames) == (0.0, 0.0)
+        assert [frame.graph for frame in frames].count(True) == 1 and start._behind(frames)[0] == 0.0
 
 
 def test_no_offset_leaves_the_command_as_it_is(work: Path) -> None:
