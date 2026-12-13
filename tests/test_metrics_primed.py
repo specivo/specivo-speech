@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from prometheus_client.metrics import MetricWrapperBase
 
 from specivo_speech.api.v1 import http, observe
 from specivo_speech.api.v1.schemas.jobs import JobType
@@ -26,6 +27,15 @@ from specivo_speech.registry.catalogue import Catalogue, Kind, ModelEntry
 from tests.test_realtime import FakeRecognizer
 
 Series = tuple[str, tuple[tuple[str, str], ...]]
+
+
+@pytest.fixture(autouse=True)
+def _as_at_process_start() -> None:
+    """No labelled series yet: the registry is the process's, so the tests that ran before have
+    created (and counted in) some of the series these tests expect priming to create."""
+    for collector in set(metrics.REGISTRY._names_to_collectors.values()):
+        if isinstance(collector, MetricWrapperBase):
+            collector.clear()
 
 
 def _samples() -> dict[Series, float]:

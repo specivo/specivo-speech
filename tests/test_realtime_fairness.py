@@ -8,7 +8,6 @@ recogniser.
 from __future__ import annotations
 
 import asyncio
-import threading
 from typing import Any
 
 import numpy as np
@@ -22,21 +21,24 @@ from specivo_speech.realtime.pinned import PinnedModels
 from specivo_speech.realtime.service import RecognizeService, model_entry
 from specivo_speech.store import engine as store_engine
 from tests.conftest import Tenant, operator_headers
-from tests.test_realtime import URL, FakeRecognizer, _assert_error, _client, _h, _make, _wav, create_key
+from tests.test_realtime import (
+    URL,
+    FakeRecognizer,
+    HeldRecognizer,
+    _assert_error,
+    _client,
+    _h,
+    _make,
+    _until,
+    _wav,
+    create_key,
+)
 
 STATUS_URL = "/v1/recognize/status"
 
 
-def _later(secs: float = 5.0) -> float:
+def _later(secs: float = 30.0) -> float:
     return asyncio.get_running_loop().time() + secs
-
-
-async def _until(predicate, secs: float = 5.0) -> None:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + secs
-    while not predicate():
-        assert loop.time() < deadline, "timed out"
-        await asyncio.sleep(0.01)
 
 
 async def _settle() -> None:
@@ -241,14 +243,19 @@ async def test_a_cancelled_hand_off_keeps_the_tenants_turn():
 # --- the shared gate of the pinned models -------------------------------------------------
 
 
-def _two_models(shared_gate: bool, delay: float = 0.0, max_waiting: int = 2) -> PinnedModels:
-    first, second = FakeRecognizer(delay), FakeRecognizer(delay)
+def _two_models(shared_gate: bool, kind: type[FakeRecognizer] = FakeRecognizer, max_waiting: int = 2) -> PinnedModels:
+    first, second = kind(), kind()
     second.model_id = "whisper-base"
     services = [RecognizeService(first, max_waiting), RecognizeService(second, max_waiting)]
     for service in services:
         service.mark_ready()
     entries = [model_entry("gigaam-v4-ctc"), model_entry("whisper-base")]
     return PinnedModels(services, entries, shared_gate=shared_gate)
+
+
+def _held(service: RecognizeService) -> HeldRecognizer:
+    assert isinstance(service.recognizer, HeldRecognizer)
+    return service.recognizer
 
 
 def test_the_shared_gate_is_off_by_default_and_one_gate_when_on():
@@ -262,34 +269,39 @@ def test_the_shared_gate_is_off_by_default_and_one_gate_when_on():
 
 
 async def test_with_a_shared_gate_one_recognition_runs_at_a_time_on_the_worker():
-    models = _two_models(True, delay=0.3)
+    models = _two_models(True, HeldRecognizer)
     gigaam, whisper = models.services["gigaam-v4-ctc"], models.services["whisper-base"]
     pcm = np.zeros(16000, np.float32)
     first = asyncio.ensure_future(gigaam.recognize(pcm, False, _later(), tenant="a"))
-    await _settle()
+    await asyncio.to_thread(_held(gigaam).started.wait, 10)
     second = asyncio.ensure_future(whisper.recognize(pcm, False, _later(), tenant="b"))
     await _settle()
     assert gigaam.busy and not whisper.busy
     assert (gigaam.waiting, whisper.waiting, models.waiting) == (0, 1, 1)
     assert await whisper.keep_warm_once() is False  # the shared gate is taken
+    assert not _held(whisper).started.is_set()  # the second model waits for the first
+    _held(gigaam).release.set()
     await first
-    _, wait_ms, _ = await second
-    assert wait_ms >= 200  # the second model waited for the first
+    _held(whisper).release.set()
+    await second
     assert not gigaam.busy and not whisper.busy and models.waiting == 0
 
 
 async def test_without_a_shared_gate_two_models_recognise_at_once():
-    models = _two_models(False, delay=0.3)
-    gigaam, whisper = models.services["gigaam-v4-ctc"], models.services["whisper-base"]
+    models = _two_models(False, HeldRecognizer)
+    both = list(models.services.values())
     pcm = np.zeros(16000, np.float32)
-    results = await asyncio.gather(
-        gigaam.recognize(pcm, False, _later(), tenant="a"), whisper.recognize(pcm, False, _later(), tenant="b")
-    )
-    assert all(wait_ms < 200 for _, wait_ms, _ in results)
+    calls = [
+        asyncio.ensure_future(s.recognize(pcm, False, _later(), tenant=t)) for s, t in zip(both, "ab", strict=True)
+    ]
+    await _until(lambda: all(_held(s).started.is_set() for s in both))  # neither is released yet
+    for service in both:
+        _held(service).release.set()
+    await asyncio.gather(*calls)
 
 
 async def test_the_shared_waiting_room_is_one_room_for_every_model():
-    models = _two_models(True, delay=0.3, max_waiting=1)
+    models = _two_models(True, HeldRecognizer, max_waiting=1)
     gigaam, whisper = models.services["gigaam-v4-ctc"], models.services["whisper-base"]
     pcm = np.zeros(16000, np.float32)
     running = asyncio.ensure_future(gigaam.recognize(pcm, False, _later(), tenant="a"))
@@ -298,28 +310,18 @@ async def test_the_shared_waiting_room_is_one_room_for_every_model():
     await _settle()
     with pytest.raises(Busy):  # the one place is taken (by a request for the other model)
         await gigaam.recognize(pcm, False, _later(), tenant="b")
+    _held(gigaam).release.set()
+    _held(whisper).release.set()
     await asyncio.gather(running, waiting)
 
 
 # --- fairness over HTTP -------------------------------------------------------------------
 
 
-class BlockingRecognizer(FakeRecognizer):
-    """Recognises only once the test lets it: no timing in the test."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.go = threading.Event()
-
-    def recognize(self, pcm, word_timestamps, language=None):
-        assert self.go.wait(10), "the test never let the model run"
-        return super().recognize(pcm, word_timestamps, language)
-
-
 async def test_another_tenant_gets_in_while_one_tenant_keeps_the_model_busy(db, north: Tenant, south: Tenant):
     hog = create_key(north, "phone", ["recognize"])
     other = create_key(south, "phone", ["recognize"])
-    recognizer = BlockingRecognizer()
+    recognizer = HeldRecognizer()
     app, service = _make(db, recognizer, max_waiting=2, wait_secs=8.0)
     async with _client(app) as c:
         flood = []
@@ -329,7 +331,7 @@ async def test_another_tenant_gets_in_while_one_tenant_keeps_the_model_busy(db, 
         polite = asyncio.ensure_future(c.post(URL, content=_wav(), headers=_h(other)))
         await _until(lambda: any(f.done() for f in flood))  # the hog's newest request was displaced
         assert service.waiting == 2 and not polite.done()
-        recognizer.go.set()
+        recognizer.release.set()
         answers = await asyncio.gather(*flood)
         polite_answer = await polite
     assert polite_answer.status_code == 200
@@ -348,12 +350,14 @@ def operator_key(north: Tenant) -> str:
 
 
 async def test_status_shows_the_models_gates_and_slots_to_the_operator(db, south: Tenant, operator_key):
-    app, service = _make(db, FakeRecognizer(delay=0.3), max_waiting=2)
+    recognizer = HeldRecognizer()
+    app, service = _make(db, recognizer, max_waiting=2)
     recognize_key = create_key(south, "phone", ["recognize"])
     async with _client(app) as c:
         running = asyncio.ensure_future(c.post(URL, content=_wav(), headers=_h(recognize_key)))
         await _until(lambda: service.busy)
         resp = await c.get(STATUS_URL, headers={"Authorization": f"Bearer {operator_key}"})
+        recognizer.release.set()
         assert (await running).status_code == 200
     assert resp.status_code == 200, resp.text
     assert resp.headers["Cache-Control"] == "no-store"

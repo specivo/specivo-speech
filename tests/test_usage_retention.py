@@ -229,9 +229,9 @@ class TestSweep:
 def test_the_quota_sums_read_the_index_only(north: Tenant, read: str) -> None:
     """The index holds all they read. (Whether PostgreSQL prefers it to a bitmap scan also
     depends on what was vacuumed, which a test cannot decide: that plan is switched off.)"""
-    now = helpers.db_now()
+    now, start = helpers.db_now(), _kept_from(6)
     for kind in ("transcription", "recognize"):
-        _records(north, *(_kept_from(6) + timedelta(minutes=n) for n in range(5000)), kind=kind)
+        _records(north, *(start + timedelta(minutes=n) for n in range(5000)), kind=kind)
         _records(north, *[now] * 100, kind=kind)
     if read == "used_audio_ms":
         [plan] = _plans_of(lambda conn: consumption.used_audio_ms(conn, north.context, "month"), north)

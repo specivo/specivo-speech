@@ -15,13 +15,13 @@ from specivo_speech.engines import pool
 from tests.fake_host import FakeHost
 
 
-def _waiting_pool(**_: Any) -> FakeHost:
+def _waiting_pool(*_: Any) -> FakeHost:
     secs = float(os.environ.get("FAKE_TRANSCRIBE_SECS", "1"))
     return FakeHost(expect_bytes=None, transcribe_secs=secs)
 
 
 def main() -> None:
-    pool.ModelPool = _waiting_pool  # ty: ignore[invalid-assignment]
+    pool.ModelPool.from_settings = _waiting_pool  # ty: ignore[invalid-assignment]
     from specivo_speech.workers import daemon_main
 
     daemon_main.main()

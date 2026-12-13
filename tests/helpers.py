@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Self
 
-from sqlalchemy import insert
+from sqlalchemy import Connection, func, insert, select
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.blob.factory import open_store
@@ -17,10 +18,11 @@ from specivo_speech.pipeline.records import StageRecord
 from specivo_speech.stages.types import RecSegment, Word
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import claiming, jobs
+from specivo_speech.store.repos import claiming, clock, jobs
 from specivo_speech.store.repos._rows import identity
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.tables import jobs as jobs_table
+from specivo_speech.store.types import utcnow
 from specivo_speech.transcript import build
 from specivo_speech.workers.transcribe_job import _finish, _write_transcript
 
@@ -42,10 +44,40 @@ FACTS = {
 def claim(
     worker_id: uuid.UUID = WORKER, lease_secs: float = 300, pools: tuple[str, ...] = ("inference", "media")
 ) -> JobRow:
-    with begin() as conn:
-        job = claiming.claim_next(conn, pools, claiming.Claimant(worker_id, lease_secs))
+    job = claim_or_none(worker_id, pools, lease_secs)
     assert job is not None, "nothing to claim"
     return job
+
+
+def claim_or_none(
+    worker_id: uuid.UUID = WORKER, pools: tuple[str, ...] = ("inference", "media"), lease_secs: float = 300
+) -> JobRow | None:
+    """What a worker's next claim takes. A job queued "now" a moment ago is claimable, but the
+    clock of a database in a VM is set back by some milliseconds now and then: the job's
+    ``run_after`` is then still ahead. A worker takes it at its next poll; here the claim waits
+    for exactly that moment."""
+    while True:
+        with begin() as conn:
+            job = claiming.claim_next(conn, pools, claiming.Claimant(worker_id, lease_secs))
+            ahead = 0.0 if job is not None else _secs_until_claimable(conn, pools)
+        if not 0 < ahead < CLOCK_STEP_SECS:
+            return job
+        time.sleep(ahead)
+
+
+# The most a queued job's ``run_after`` is ahead because the database's clock was set back; the
+# tests that make a job wait on purpose give it minutes.
+CLOCK_STEP_SECS = 0.5
+
+
+def _secs_until_claimable(conn: Connection, pools: Sequence[str]) -> float:
+    """Until the first queued job of ``pools`` that is not claimable yet is (0: there is none)."""
+    waiting = select(func.min(jobs_table.c.run_after)).where(
+        jobs_table.c.status == "queued", jobs_table.c.pool.in_(pools), jobs_table.c.run_after > utcnow()
+    )
+    with guard.unguarded():
+        first = conn.execute(waiting).scalar_one()
+    return 0.0 if first is None else (first - clock.now(conn)).total_seconds()
 
 
 def running_conversion(tenant: Tenant) -> uuid.UUID:
