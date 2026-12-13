@@ -157,7 +157,8 @@ flowchart LR
   MO -->|"writes"| MD
 ```
 
-- The API publishes one port (`HTTP_PORT`, 8000 by default); put TLS in front of it.
+- The API publishes one port (`HTTP_PORT`, 8000 by default) on `127.0.0.1` (`HTTP_BIND`); put TLS
+  in front of it.
 - The media worker and the inference daemon reach only PostgreSQL, each over an `internal`
   network. The housekeeper is the only service that reaches out (webhooks).
 - No realtime worker in this profile.
