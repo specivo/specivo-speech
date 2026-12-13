@@ -6,9 +6,11 @@ Runs the real ffmpeg and ffprobe on synthetic files (no database).
 from __future__ import annotations
 
 import ast
+import io
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -163,6 +165,7 @@ def test_a_file_in_the_working_directory_is_probed(work: Path) -> None:
         ["-i", INPUT, "-i", INPUT],
         ["-encoders", "-version"],  # only one build query alone runs without an input
         ["-encoders", "-f", "null", "-"],
+        ["-muxers", "-encoders"],
     ],
 )
 def test_templates_with_paths_urls_or_without_one_input_are_refused(work: Path, args: list) -> None:
@@ -313,6 +316,37 @@ def test_standard_error_is_kept_only_up_to_its_limit(work: Path) -> None:
     assert 0 < len(info.value.result.stderr.encode()) <= 100
 
 
+def test_a_gap_that_did_not_fit_in_memory_is_not_a_success() -> None:
+    """ffmpeg says so once and exits with 0. The line is found past what is kept of standard
+    error and across two reads."""
+    limits = ToolLimits(wall_secs=20, cpu_secs=20, memory_bytes=0, output_bytes=1024, stderr_bytes=100)
+    said = b"[SWR @ 0x1] Failed to compensate for timestamp delta of 1800.000000\n"
+    for before in (0, 1000, runner._STREAM_CHUNK - 30):
+        run = runner._Run(
+            runner._Command(["/bin/true"], Path("/"), []), limits, runner.ToolIO(Path("/")), lambda: False
+        )
+        run._read_stderr(io.BytesIO(b"x" * before + said + b"y" * 1000))
+        with pytest.raises(ToolFailed) as info:
+            run._judge(None, runner.ToolResult(0, b"", "", 0.1))
+        assert info.value.reason == "memory"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="macOS ignores the address space limit")
+def test_a_gap_longer_than_the_memory_holds_is_refused(work: Path) -> None:
+    from specivo_speech.media.timeline import GAP_FILL
+
+    media_samples.gapped(work / "input", 2, 3600)
+    args = ["-threads", "1", "-filter_threads", "1", "-i", INPUT, "-af", GAP_FILL, "-f", "flac", OUTPUT]
+    (work / "out.flac").touch()
+    with pytest.raises(ToolFailed) as info:
+        run_media_tool(
+            ToolCall(Tool.FFMPEG, args, formats.FILE_DECODE, LIMITS),
+            ToolIO(work, input_path=work / "input", output_path=work / "out.flac"),
+        )
+    assert info.value.reason == "memory", info.value.result.stderr
+    assert info.value.result.returncode == 0
+
+
 def test_pipe_mode_reads_stdin_and_writes_stdout(work: Path) -> None:
     data = media_samples.tone(work / "input", secs=1).read_bytes()
     call = ToolCall(
@@ -334,7 +368,7 @@ def test_standard_input_is_given_exactly_for_pipe_templates(work: Path) -> None:
 
 def _judged(code: int, stderr: str = "", cpu: float = 0.0, cpu_limit: int = 10) -> str:
     limits = ToolLimits(wall_secs=10, cpu_secs=cpu_limit, memory_bytes=0, output_bytes=1024)
-    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
+    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, runner.ToolIO(Path("/")), lambda: False)
     result = runner.ToolResult(returncode=code, stdout=b"", stderr=stderr, seconds=1.0, cpu_secs=cpu)
     with pytest.raises(ToolFailed) as info:
         run._judge(None, result)
@@ -371,7 +405,7 @@ def test_a_launcher_that_could_not_set_up_is_a_sandbox_failure() -> None:
     from specivo_speech.media import launcher
 
     limits = ToolLimits(wall_secs=10, cpu_secs=10, memory_bytes=0, output_bytes=1024)
-    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
+    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, runner.ToolIO(Path("/")), lambda: False)
     result = runner.ToolResult(125, b"", f"{launcher.MARKER}{run.token} Landlock is not available\n", 0.1)
     with pytest.raises(runner.SandboxFailed, match="Landlock is not available"):
         run._judge(None, result)
@@ -382,8 +416,8 @@ def test_a_tool_cannot_fake_the_launchers_failure_line() -> None:
     from specivo_speech.media import launcher
 
     limits = ToolLimits(wall_secs=10, cpu_secs=10, memory_bytes=0, output_bytes=1024)
-    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
-    other = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
+    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, runner.ToolIO(Path("/")), lambda: False)
+    other = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, runner.ToolIO(Path("/")), lambda: False)
     assert run.token != other.token and len(run.token) >= 16
     for line in (f"{launcher.MARKER} Landlock is not available\n", f"{launcher.MARKER}{other.token} x\n"):
         with pytest.raises(ToolFailed) as info:

@@ -106,7 +106,7 @@ marks those "checked".
 | [Connection pools](#connection-pools) | `API_DB_POOL_*` | `WORKER_DB_POOL_*` | `WORKER_DB_POOL_*` | `REALTIME_DB_POOL_*` (checks `API_DB_POOL_*`) | `WORKER_DB_POOL_*` |
 | [API](#api) | yes | `MODELS_OVERLAY_DIR` | `INFERENCE_POOLS` | checked; uses `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
 | [Behind a reverse proxy](#behind-a-reverse-proxy) | yes | | | yes | |
-| [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_AUDIO_HOURS_*`, `TENANT_STORAGE_GB` | | yes | |
+| [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_MAX_QUEUED_AUDIO_HOURS`, `TENANT_AUDIO_HOURS_*`, `TENANT_STORAGE_GB` | | yes | |
 | [Blob store](#blob-store) | yes | yes | yes | checked | |
 | [Blob sweep](#blob-sweep) | | | yes | | |
 | [Job queue](#job-queue) | | yes | | | |
@@ -209,7 +209,7 @@ limit is 0 to 10^9. [Quotas and limits](quotas.md) explains how they work togeth
 them as described in [Rate limits and quotas](../integrators/limits.md).
 
 Read by the API and the realtime worker. The daemons read `TENANT_MAX_RUNNING_JOBS` (the claim),
-`TENANT_AUDIO_HOURS_PER_DAY` / `_PER_MONTH` and `TENANT_STORAGE_GB` (the media worker checks them
+`TENANT_MAX_QUEUED_AUDIO_HOURS`, `TENANT_AUDIO_HOURS_PER_DAY` / `_PER_MONTH` and `TENANT_STORAGE_GB` (the media worker checks them
 again once its probe knows a transcription's length, or the size of a conversion's outputs): give
 those the same values on the API and the daemons.
 
@@ -225,7 +225,7 @@ those the same values on the API and the daemons.
 | `TENANT_STORAGE_GB` | `0` | Stored files of one tenant in GB (10^9 bytes): uploads, conversion and edit outputs, and the expected outputs of open conversions and edits, not the internal recognition copies. Quota `storage_gb` |
 | `POOL_MAX_QUEUED_HOURS` | `0` | Queued audio of every tenant together in one pool (a transcription counts against `media` and the inference pool it is planned for). A job that would pass it gets 429 `queue_full` when its tenant already has its [fair share](quotas.md#the-pool-ceiling-and-fair-shares) queued. Soft across tenants |
 | `QUEUE_FULL_RETRY_AFTER_SECS` | `60` | `Retry-After` of a 429 `queue_full` for a tenant that finished fewer than two jobs in the last hour (1 to 3600); otherwise it follows [the tenant's own pace](quotas.md#retry-after-of-queue_full) |
-| `ADMISSION_AUDIO_KBPS` | `128` | Bit rate an input counts at for the audio limits until the media worker has probed it (8 to 10000). A conversion or an edit of a WAV, AIFF or FLAC file uses its header instead |
+| `ADMISSION_AUDIO_KBPS` | `128` | Bit rate an input counts at for the audio limits until the media worker has probed it (8 to 10000). A WAV, AIFF or FLAC file counts with the length in its header instead |
 | `AUTH_FAILURES_PER_MINUTE` | `30` | Failed lookups of `ssk_` keys per client address and key prefix, per minute and process, before 429 `rate_limited`. Counted before the database is asked. `0` turns the throttle off |
 | `AUTH_FAILURE_BURST` | `10` | Failed lookups allowed at once before the per-minute rate applies (1 to 100000) |
 
@@ -315,9 +315,9 @@ share `MEDIA_MAX_OUTPUT_BYTES` and twice one output's time.
 | `MEDIA_PROBE_TIMEOUT_SECS` | `30` | Wall-clock limit of a probe |
 | `MEDIA_TOOL_TIMEOUT_SECS` | `60` | Base wall-clock limit of a conversion, and its floor |
 | `MEDIA_TOOL_TIMEOUT_FACTOR` | `0.5` | Extra seconds per second of media |
-| `MEDIA_TOOL_MEMORY_MB` | `1024` | Address space of one tool run (Linux). `0` leaves only the container's limit |
+| `MEDIA_TOOL_MEMORY_MB` | `1024` | Address space of one tool run (Linux). `0` leaves only the container's limit. The silence of one gap in a recording is held in it: at 1024 a single gap of one hour fits in a transcription and one of 10 minutes in a stereo edit or conversion. A longer one may fail with `media_limit_exceeded`, depending on the file's format |
 | `MEDIA_THREADS` | `2` | ffmpeg threads per conversion |
-| `MEDIA_MIN_BITRATE_KBPS` | `16` | Lowest bit rate of a real recording. A conversion never gets more time than the file's size could hold at this rate |
+| `MEDIA_MIN_BITRATE_KBPS` | `16` | Lowest bit rate of a real recording. A conversion or an edit never gets more time, or writes more audio, than the file's size could hold at this rate, and fails with `media_check_failed` when the recording goes on; a transcription never gets more silence written into its gaps. MP3 has a lower bound of its own, 8 kbit/s; so have Opus, AMR and GSM, 0.2 kbit/s when the file states its length and 2 kbit/s when it does not (per channel above two channels). A setting below those holds for them too |
 | `MEDIA_MAX_OUTPUT_BYTES` | `4294967296` (4 GiB) | Added in 0.2.0. All outputs of one conversion job together; more fails the job with `media_limit_exceeded`. A 6-hour stereo archive copy needs about 3 GB; raise it for long multi-channel archives. For an [edit job](../integrators/edits.md), the raw PCM the edit works on: 16-bit at the output's rate and channels (32-bit for `archive`), sized from the time budget. A 6-hour stereo edit to `playback` needs about 4.2 GB, to `archive` at 48 kHz about 8.3 GB; the scratch disk needs that much free too |
 
 ## Models and engines

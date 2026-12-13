@@ -26,6 +26,7 @@ from specivo_speech.api.v1.schemas.admin import (
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import pools
+from specivo_speech.core.conversions import encoders_only
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
@@ -141,7 +142,7 @@ def _worker(row: WorkerRow) -> WorkerStatus:
         current_job_id=row.current_job_id,
         started_at=row.started_at,
         heartbeat_at=row.heartbeat_at,
-        encoders=list(row.encoders) if row.encoders is not None else None,
+        encoders=encoders_only(row.encoders) if row.encoders is not None else None,
     )
 
 

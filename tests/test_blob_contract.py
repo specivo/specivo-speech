@@ -23,7 +23,7 @@ from specivo_speech.blob.base import CHUNK, BlobNotFound, BlobStore, TooLarge
 from specivo_speech.blob.local import LocalBlobStore
 from specivo_speech.blob.s3 import S3BlobStore
 from specivo_speech.core.tenant import TenantContext
-from tests.conftest import TEST_S3_PART_SIZE
+from tests.conftest import TEST_S3_PART_SIZE, make_s3_store
 
 NORTH = TenantContext(uuid.UUID("01900000-0000-7000-8000-00000000000a"))
 SOUTH = TenantContext(uuid.UUID("01900000-0000-7000-8000-00000000000b"))
@@ -103,6 +103,37 @@ def test_open_streams_without_reading_everything(blob_store: BlobStore) -> None:
     with blob_store.open(key) as stream:
         assert stream.read(5) == b"01234"
         assert stream.read(3) == b"567"
+
+
+def test_the_head_of_a_blob(blob_store: BlobStore) -> None:
+    content = bytes(range(256)) * 1024
+    key, empty = _key(), _key()
+    blob_store.put_bytes(key, content)
+    blob_store.put_bytes(empty, b"")
+    assert blob_store.read_head(key, 1000) == content[:1000]
+    assert blob_store.read_head(key, 10**9) == content
+    assert blob_store.read_head(empty, 1000) == b""
+    assert blob_store.for_tenant(NORTH).read_head(key, 5) == content[:5]
+    with pytest.raises(BlobNotFound):
+        blob_store.read_head(_key(), 10)
+
+
+@pytest.mark.s3
+def test_s3_sends_no_more_than_the_head(s3_client, tmp_path: Path) -> None:
+    store = make_s3_store(s3_client)
+    key = _key()
+    store.put_bytes(key, bytes(1_000_000))
+    sent: list[int] = []
+
+    def seen(http_response, parsed, model, **_kwargs) -> None:
+        sent.append(parsed["ContentLength"])
+
+    s3_client.meta.events.register("after-call.s3.GetObject", seen)
+    try:
+        assert len(store.read_head(key, 65_536)) == 65_536
+    finally:
+        s3_client.meta.events.unregister("after-call.s3.GetObject", seen)
+    assert sent == [65_536]
 
 
 def test_a_missing_blob(blob_store: BlobStore) -> None:

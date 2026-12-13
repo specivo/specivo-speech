@@ -77,7 +77,7 @@ class ErrorCode(StrEnum):
     FORMAT_UNAVAILABLE = "format_unavailable"
     PRIORITY_NOT_ALLOWED = "priority_not_allowed"
     INVALID_RANGES = "invalid_ranges"  # edits: ranges that conflict, or with the recording (added in 0.2.0)
-    PRESET_UNAVAILABLE = "preset_unavailable"  # the media workers' ffmpeg lacks the encoder (added in 0.3.0)
+    PRESET_UNAVAILABLE = "preset_unavailable"  # the media workers' ffmpeg lacks the encoder or muxer (added in 0.3.0)
     URL_NOT_ALLOWED = "url_not_allowed"  # fetch by URL: off, or the URL is not on the allow-list (added in 0.4.0)
     POLICY_FORBIDS_REMOTE = "policy_forbids_remote"  # a pinned remote model the policy does not allow (0.4.0)
     # 429 (added in 0.3.0: rate limits, quotas, admission control)

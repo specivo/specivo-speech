@@ -61,12 +61,40 @@ def test_the_length_comes_from_the_size_never_from_what_is_declared(head: bytes,
 
 
 def test_compressed_audio_in_a_wav_is_kept_within_bounds() -> None:
-    """``adpcm``: the header's bytes per second, but no slower than a thirty-second of PCM."""
-    head = bytearray(wav(0x11, channels=1, rate=8000, bits=4))
-    for declared, secs in ((4000, 400), (0, 3200), (4_000_000_000, 100)):
+    """The header's bytes per second, within what the codec has: ADPCM 4 bits a sample and
+    its block headers, GSM 13 kbit/s at 8 kHz, MP3 8 to 320 kbit/s."""
+    for tag, declared, secs in (
+        (0x11, 4055, 1_600_000 / 4055),
+        (0x11, 0, 400),
+        (0x02, 4_000_000_000, 320),
+        (0x31, 4_000_000_000, 1_600_000 / 1625),
+        (0x55, 3000, 1_600_000 / 3000),
+        (0x55, 4_000_000_000, 40),
+        (0x55, 0, 1600),
+    ):
+        head = bytearray(wav(tag, channels=1, rate=8000, bits=4))
         head[28:32] = struct.pack("<I", declared)
         found = parse(bytes(head), 1_600_000)
-        assert found is not None and found.duration_ms == secs * 1000
+        assert found is not None and found.duration_ms == int(secs * 1000), (tag, declared)
+
+
+@pytest.mark.parametrize("tag", [0x02, 0x11, 0x31, 0x55])
+def test_a_rate_the_codec_does_not_have_is_not_believed(tag: int) -> None:
+    """It would make a file count as milliseconds: its size says more."""
+    for channels, rate in ((1, 768_000), (1, 4000), (3, 8000)):
+        assert parse(wav(tag, channels=channels, rate=rate, bits=4), 60_000) is None
+    assert parse(wav(0x31, channels=2, rate=8000, bits=4), 60_000) is None
+
+
+def test_no_packed_wav_counts_far_less_than_its_size_at_the_admission_rate() -> None:
+    size = 1_600_000
+    for tag in (0x02, 0x11, 0x31, 0x55):
+        for channels in (1, 2):
+            for rate in (8000, 16_000, 44_100, 48_000):
+                head = bytearray(wav(tag, channels=channels, rate=rate, bits=4))
+                head[28:32] = b"\xff" * 4
+                found = parse(bytes(head), size)
+                assert found is None or found.duration_ms >= size / 16 / 4
 
 
 def test_flac() -> None:

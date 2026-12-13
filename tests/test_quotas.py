@@ -203,7 +203,11 @@ class TestAudioQuotas:
         [
             (None, 16_000 * 60, 60_000),  # 128 kbit/s: 16000 bytes a second
             ({"duration_ms": 1234}, 16_000 * 60, 1234),
-            ({"duration_ms": 1234, "duration_estimated": True}, 16_000 * 60, 60_000),
+            # A container whose header only estimates: what is stored was measured.
+            ({"duration_ms": 1234, "container": "mp3"}, 16_000 * 60, 1234),
+            ({"duration_ms": 1234, "has_video": True}, 16_000 * 60, 1234),
+            ({"duration_ms": None, "container": "mp3"}, 16_000 * 60, 60_000),
+            ({"duration_ms": True}, 16_000 * 60, 60_000),
             (None, None, None),
         ],
     )

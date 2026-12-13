@@ -107,10 +107,10 @@ def client_error(exc: BaseException, pool: str | None = None) -> dict[str, objec
 
 def _classify(exc: BaseException, pool: str | None) -> dict[str, object]:
     from specivo_speech.core import pools
-    from specivo_speech.core.errors import MEDIA_FAILED, MEDIA_REFUSALS, MediaRefused
+    from specivo_speech.core.errors import MEDIA_FAILED, MediaRefused
 
     if isinstance(exc, MediaRefused):
-        return {"code": exc.code, "message": MEDIA_REFUSALS[exc.code], "retryable": False}
+        return {"code": exc.code, "message": exc.message, "retryable": False}
     if isinstance(exc, PermanentStageError):
         return {"code": exc.code, "message": STAGE_FAILURES[exc.code], "retryable": False}
     found = [(code, message) for cls, code, message in _known_failures() if isinstance(exc, cls)]

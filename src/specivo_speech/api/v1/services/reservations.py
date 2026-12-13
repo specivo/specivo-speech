@@ -1,22 +1,26 @@
-"""What a conversion or an edit reserves: its input's length and the size of its outputs.
+"""What is known of a job's input at submit: its length, which the audio limits count (every
+job), and the size of the outputs a conversion or an edit reserves.
 
 From the file's probe when a media worker had it before. Until then from the header of a
 WAV, AIFF or FLAC file, recognised by content (``core.audio_header``): ``peek`` reads the
-first bytes of the stored file, before the transaction that queues the job (a file's content
-never changes). Anything else counts as its size at ``ADMISSION_AUDIO_KBPS``, which is a guess
-(``core.output_sizes``). The media worker estimates again with its own probe.
+first bytes of the stored file, ``peek_upload`` those of an upload still at hand, before the
+transaction that queues the job (a file's content never changes). Anything else counts as its
+size at ``ADMISSION_AUDIO_KBPS``, which is a guess (``core.output_sizes``). The media worker
+estimates again with its own probe.
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import BinaryIO
 
 from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.v1.services import admission
-from specivo_speech.blob.base import BlobStore, TenantBlobs
+from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import audio_header, conversions, edits, output_sizes, pools
 from specivo_speech.core.audio_header import Header
 from specivo_speech.core.output_sizes import Estimate, Source
@@ -29,14 +33,6 @@ from specivo_speech.store.rows import FileRow, JobRow
 log = logging.getLogger("api.reservations")
 
 
-def _read_head(blobs: TenantBlobs, key: str) -> bytes:
-    head = b""
-    with blobs.open(key) as stream:
-        while len(head) < audio_header.HEAD_BYTES and (data := stream.read(audio_header.HEAD_BYTES - len(head))):
-            head += data
-    return head
-
-
 async def peek(store: BlobStore, tenant: TenantContext, file_id: uuid.UUID) -> Header | None:
     """The header of a file nobody probed yet; None when it was probed, has none, is not the
     tenant's or cannot be read (the submit itself then says what is wrong with it)."""
@@ -45,11 +41,22 @@ async def peek(store: BlobStore, tenant: TenantContext, file_id: uuid.UUID) -> H
     if file is None or file.media or file.status != "ready" or not file.blob_key:
         return None
     try:
-        head = await blob_io(_read_head, store.for_tenant(tenant), file.blob_key)
+        head = await blob_io(store.for_tenant(tenant).read_head, file.blob_key, audio_header.HEAD_BYTES)
     except Exception as exc:
         log.warning("The header of file %s was not read: %s", file.id, type(exc).__name__)
         return None
     return audio_header.parse(head, file.bytes or 0)
+
+
+def _spooled_header(upload: BinaryIO) -> Header | None:
+    size = upload.seek(0, io.SEEK_END)
+    upload.seek(0)
+    return audio_header.parse(upload.read(audio_header.HEAD_BYTES), size)
+
+
+async def peek_upload(upload: BinaryIO) -> Header | None:
+    """The header of an upload, from its spooled copy."""
+    return await blob_io(_spooled_header, upload)
 
 
 @dataclass(frozen=True)

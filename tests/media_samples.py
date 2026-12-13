@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import struct
 import subprocess
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -114,6 +115,11 @@ def claiming_duration(target: Path, claimed_secs: float, real_secs: float = 1.0)
     """Matroska with ``real_secs`` of FLAC whose header claims ``claimed_secs``."""
     _ffmpeg("-f", "lavfi", "-i", f"sine=frequency=300:sample_rate=16000:duration={real_secs}", "-c:a", "flac",
             str(target))  # fmt: skip
+    return claim(target, claimed_secs)
+
+
+def claim(target: Path, claimed_secs: float) -> Path:
+    """Make the header of a Matroska file claim ``claimed_secs``."""
     data = bytearray(target.read_bytes())
     at = data.find(b"\x44\x89\x88")  # Segment Info, Duration: an 8-byte float in milliseconds
     if at < 0:
@@ -168,4 +174,193 @@ def click(target: Path, fmt: str) -> Path:
         return target
     codec, muxer = {"m4a": ("aac", "mp4"), "mp3": ("libmp3lame", "mp3"), "ogg": ("libopus", "ogg")}[fmt]
     _ffmpeg("-f", "lavfi", "-i", burst, "-c:a", codec, "-f", muxer, str(target))
+    return target
+
+
+def voice(target: Path, kbps: int = 8, talk_secs: float = 20.0, silence_secs: float = 0.0) -> Path:
+    """A voice message in Opus (the suffix names the container, ``.ogg`` or ``.webm``):
+    a buzzing tone that comes and goes like speech, then digital silence."""
+    buzz = "(0.3*sin(2*PI*150*t)+0.2*sin(2*PI*450*t)+0.05*(2*random(0)-1))*(0.5+0.5*sin(2*PI*3*t))"
+    total = talk_secs + silence_secs
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"aevalsrc='if(lt(t,{talk_secs}),{buzz},0)':s=16000:d={total}",
+        "-c:a", "libopus", "-application", "voip", "-b:a", f"{kbps}k", str(target),
+    )  # fmt: skip
+    return target
+
+
+def discontinuous(source: Path, target: Path, talk_secs: float) -> Path:
+    """``voice`` as a sender with discontinuous transmission writes it: after ``talk_secs``
+    one packet in 400 ms (20 of 20 ms), the others left out."""
+    kept = f"noise=drop='gt(n,{round(talk_secs * 50)})*gt(mod(n,20),0)'"
+    _ffmpeg("-i", str(source), "-c", "copy", "-bsf:a", kept, str(target))
+    return target
+
+
+def talks(target: Path, *parts: tuple[float, int]) -> Path:
+    """Opus of tones one after another, each of ``(seconds, frequency)``; a frequency of 0 is
+    a stretch whose packets were never sent: a gap in the timestamps."""
+    total, expression, dropped, at = sum(secs for secs, _ in parts), "0", [], 0.0
+    for secs, hertz in parts:
+        if hertz:
+            expression = f"if(between(t,{at},{at + secs}),0.4*sin(2*PI*{hertz}*t),{expression})"
+        else:
+            dropped.append(f"between(n,{round(at * 50)},{round((at + secs) * 50)})")
+        at += secs
+    full = target.with_name(f"full-{target.name}")
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"aevalsrc='{expression}':s=48000:d={total}", "-c:a", "libopus", "-b:a", "12k", str(full)
+    )
+    _ffmpeg("-i", str(full), "-c", "copy", "-bsf:a", f"noise=drop='{'+'.join(dropped) or '0'}'", str(target))
+    return target
+
+
+def clock_set_back(source: Path, at_secs: float, back_secs: float) -> Path:
+    """Make the clock of a WebM go back ``back_secs`` in the cluster at ``at_secs``."""
+    data = bytearray(source.read_bytes())
+    at = moved = 0
+    while (at := data.find(b"\x1f\x43\xb6\x75", at + 1)) >= 0:
+        stamp = data.index(b"\xe7", at + 4, at + 16)  # its Timestamp: milliseconds
+        size = data[stamp + 1] & 0x7F
+        ms = int.from_bytes(data[stamp + 2 : stamp + 2 + size])
+        if ms >= at_secs * 1000:
+            data[stamp + 2 : stamp + 2 + size] = (ms - round(back_secs * 1000)).to_bytes(size)
+            moved += 1
+    assert moved
+    source.write_bytes(bytes(data))
+    return source
+
+
+_CONTAINERS = (b"\x18\x53\x80\x67", b"\x1f\x43\xb6\x75", b"\xa0")  # Segment, Cluster, BlockGroup
+_BLOCKS = (b"\xa3", b"\xa1")
+
+
+def _elements(data: bytes) -> Iterator[tuple[bytes, int, int]]:
+    """The id, content offset and size of a Matroska file's elements, also of nested ones."""
+    at = 0
+    while at < len(data):
+        id_size = 9 - data[at].bit_length()
+        name, at = data[at : at + id_size], at + id_size
+        width = 9 - data[at].bit_length()
+        size = int.from_bytes(data[at : at + width]) & ((1 << 7 * width) - 1)
+        at += width
+        yield name, at, size
+        if name not in _CONTAINERS:
+            at += size
+
+
+def restamp(source: Path, clock: Callable[[int], int]) -> Path:
+    """Change the timestamp of every packet of a Matroska file (milliseconds), and nothing
+    else: its header states what it did. Within 32 seconds of where it was."""
+    data = bytearray(source.read_bytes())
+    cluster = 0
+    for name, at, size in list(_elements(bytes(data))):
+        if name == b"\xe7":
+            cluster = int.from_bytes(data[at : at + size])
+        elif name in _BLOCKS:
+            was = cluster + int.from_bytes(data[at + 1 : at + 3], signed=True)
+            data[at + 1 : at + 3] = (clock(was) - cluster).to_bytes(2, signed=True)
+    source.write_bytes(bytes(data))
+    return source
+
+
+def recode(source: Path, target: Path, codec: str, *options: str) -> Path:
+    """The audio of ``source`` in another codec, in the container of the suffix."""
+    _ffmpeg("-i", str(source), "-c:a", codec, *options, str(target))
+    return target
+
+
+def _boxes(data: bytes | bytearray, *names: bytes) -> list[int]:
+    """Where each of these nested MP4 boxes starts."""
+    at, end, found = 0, len(data), []
+    for name in names:
+        while data[at + 4 : at + 8] != name:
+            at += int.from_bytes(data[at : at + 4])
+            assert at < end, name
+        found.append(at)
+        at, end = at + 8, at + int.from_bytes(data[at : at + 4])
+    return found
+
+
+def edit_list(source: Path, *kept: tuple[float, float]) -> Path:
+    """Keep only these parts (seconds) of a 48 kHz AAC in MP4, as a trimming app does: the
+    packets stay in the file, an edit list says what plays."""
+    data = bytearray(source.read_bytes())
+    *around, at = _boxes(data, b"moov", b"trak", b"edts")
+    header = _boxes(data, b"moov", b"mvhd")[-1]
+    scale = int.from_bytes(data[header + 20 : header + 24])
+    rows = b"".join(
+        round((end - start) * scale).to_bytes(4) + round(start * 48_000 + 1024).to_bytes(4) + b"\0\1\0\0"
+        for start, end in kept
+    )
+    edits = (16 + len(rows)).to_bytes(4) + b"elst" + bytes(4) + len(kept).to_bytes(4) + rows
+    new = (8 + len(edits)).to_bytes(4) + b"edts" + edits
+    old = int.from_bytes(data[at : at + 4])
+    data[at : at + old] = new
+    for box in around:
+        data[box : box + 4] = (int.from_bytes(data[box : box + 4]) + len(new) - old).to_bytes(4)
+    total = round(sum(end - start for start, end in kept) * scale).to_bytes(4)
+    data[header + 24 : header + 28] = total
+    track = _boxes(data, b"moov", b"trak", b"tkhd")[-1]
+    data[track + 28 : track + 32] = total
+    source.write_bytes(bytes(data))
+    return source
+
+
+def with_picture(audio: Path, target: Path, late_secs: float, secs: float) -> Path:
+    """A video of ``secs`` whose audio starts ``late_secs`` after the picture, gaps kept."""
+    codec = ("-c:a", "mp2") if target.suffix == ".ts" else ("-c:a", "copy")
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"color=size=64x64:rate=5:duration={secs}", "-itsoffset", str(late_secs), "-i", str(audio),
+        "-map", "0:v", "-map", "1:a", "-c:v", "mpeg2video", *codec, str(target),
+    )  # fmt: skip
+    return target
+
+
+def unstated_length(source: Path, target: Path) -> Path:
+    """The same packets in a WebM written to a pipe, as a browser records: no duration."""
+    made = subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-i", str(source), "-c", "copy", "-f", "webm", "-live", "1", "pipe:1"],
+        check=True,
+        capture_output=True,
+    )
+    target.write_bytes(made.stdout)
+    return target
+
+
+def jump(target: Path, gap_secs: int) -> Path:
+    """Two seconds of Opus whose timestamps jump ``gap_secs`` in the middle: a few
+    kilobytes that claim hours."""
+    _ffmpeg(
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+        "-af", f"asetpts='if(gte(N,48000),PTS+{gap_secs}/TB,PTS)'", "-c:a", "libopus", str(target),
+    )  # fmt: skip
+    return target
+
+
+def amr(target: Path, secs: int, wide: bool = False) -> Path:
+    """AMR at its lowest rate (4.75 kbit/s; ``wide``: AMR-WB at 6.6), frame by frame: no
+    encoder needed. The frames' bits are random, so it sounds like nothing."""
+    import random
+
+    bits = random.Random(7)
+    magic, size = (b"#!AMR-WB\n", 17) if wide else (b"#!AMR\n", 12)
+    target.write_bytes(magic + b"".join(b"\x04" + bits.randbytes(size) for _ in range(secs * 50)))
+    return target
+
+
+def encoded_tone(target: Path, codec: str, secs: float = 3.0, *options: str, hertz: int = 300) -> Path:
+    """A 16 kHz tone in ``codec``, in the container of the suffix."""
+    tone = f"sine=frequency={hertz}:sample_rate=16000:duration={secs}"
+    _ffmpeg("-f", "lavfi", "-i", tone, "-c:a", codec, *options, str(target))
+    return target
+
+
+def late_audio(target: Path, secs: float, late_secs: float) -> Path:
+    """A video whose audio starts ``late_secs`` after the picture."""
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"testsrc=size=160x120:rate=10:duration={secs + late_secs}",
+        "-itsoffset", str(late_secs), "-f", "lavfi", "-i", f"sine=frequency=500:duration={secs}",
+        "-c:v", "mpeg4", "-c:a", "aac", str(target),
+    )  # fmt: skip
     return target

@@ -121,13 +121,23 @@ replay is answered before admission and never refused.
   other open jobs, and says so; when stored files are in the way, only deleting some helps.
 - **A tenant suspended meanwhile** gets `401`, as its keys do.
 
-Before the media worker has probed a file, its audio counts as its size at
-`ADMISSION_AUDIO_KBPS` (128 kbit/s), capped at `MEDIA_MAX_DURATION_SECS`. When the media
-worker prepares a transcription's input, its probe gives the real length, which replaces the
-estimate, and the day and month quotas are checked again; a transcription that no longer fits
-fails with the job error `quota_exceeded`, and can be retried later. For a conversion or an edit
-it checks the [storage](#storage-reserved-for-outputs) again the same way, not the audio quotas.
-A conversion or an edit of a WAV, AIFF or FLAC file counts with the length its header tells.
+Before the media worker has probed a file, its audio counts with the length that the header of a
+WAV, AIFF or FLAC file tells, and any other file as its size at `ADMISSION_AUDIO_KBPS` (128 kbit/s);
+both are capped at `MEDIA_MAX_DURATION_SECS`. A header of compressed audio in a WAV (MP3, ADPCM, GSM)
+counts only with a sample rate, channels and a bit rate that the codec has, else the size does.
+
+When the media worker takes a job, its probe gives the real length, which replaces the estimate in
+every limit from then on, whatever the header said. For a transcription the day and month quotas are
+checked again, also when the file's recognition audio exists already and nothing is probed: several
+jobs on one file are counted one by one. `max_queued_audio_hours` is checked again for a transcription
+that is longer than its submit counted (by more than 200 ms and 0.5 %, which an encoder may add):
+otherwise a file of low bit rate or with an untrue header could put any number of hours in the queue.
+A job whose length did not grow is never refused there, also when others filled the queue while it was
+prepared. One that no longer fits fails with the job error `quota_exceeded`. It keeps its real length,
+so a retry is refused right away, with no work done, until there is room. For a conversion or an edit it checks the
+[storage](#storage-reserved-for-outputs) again the same way, not the audio quotas.
+`max_queued_jobs` and the pool ceiling (`POOL_MAX_QUEUED_HOURS`) are checked at submit only: the
+ceiling is shared, and the job of one tenant must not fail for what others queued.
 
 ### Storage reserved for outputs
 
@@ -242,6 +252,8 @@ specivo-speech tenants usage acme --from 2026-11-01 --to 2026-12-01 --group-by d
 ```
 
 sums the tenant's usage records (audio and compute milliseconds per kind and model), in UTC.
+Silence written into a gap of the recording counts as audio, for transcriptions, conversions and
+edits alike: the output, or the audio that is recognised, holds it.
 A client reads its own tenant's figures with `GET /v1/usage` and `GET /v1/quotas`. Records are kept
 for `RETENTION_USAGE_MONTHS` (13) whole months before the current one
 ([Usage records](retention.md#usage-records)).

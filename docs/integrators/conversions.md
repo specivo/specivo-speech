@@ -51,9 +51,17 @@ never copied into an output.
 
 ### Which presets this deployment can write
 
-Added in 0.3.0. A preset needs an encoder in the media workers' ffmpeg (`playback`: `libopus`,
-`playback-aac`: `aac`, `recognition` and `archive`: `flac`). Each media worker lists its
-encoders when it starts, and `GET /v1/capabilities` shows the result in `conversion_presets`:
+Added in 0.3.0. A preset needs an encoder and a container format (a muxer) in the media workers'
+ffmpeg:
+
+| Preset | Encoder | Muxer |
+|---|---|---|
+| `playback` | `libopus` | `webm`, or `ogg` with `container: ogg` |
+| `playback-aac` | `aac` | `mp4` |
+| `recognition`, `archive` | `flac` | `flac` |
+
+Each media worker looks for them when it starts, and `GET /v1/capabilities` shows the result in
+`conversion_presets` (for `playback`, in its default container):
 
 ```json
 "conversion_presets": [
@@ -66,8 +74,8 @@ encoders when it starts, and `GET /v1/capabilities` shows the result in `convers
 
 | `status` | Meaning |
 |---|---|
-| `available` | Every running media worker that checked has the encoder |
-| `unavailable` | At least one running media worker lacks it (any of them may take the job). A request for the preset answers `422 preset_unavailable` with `details.preset` |
+| `available` | Every running media worker that checked has the encoder and the muxer |
+| `unavailable` | At least one running media worker lacks one of them (any worker may take the job). A request for the preset answers `422 preset_unavailable` with `details.preset`. `playback` is judged by the container the request names, so `container: ogg` may be accepted where WebM is not, and the other way round |
 | `unknown` | No running media worker has checked (none runs, all run an older release, or the check failed). Requests are accepted and the job waits, as before |
 
 Both fields are open strings: treat an unknown value as unknown.
@@ -96,7 +104,8 @@ Both fields are open strings: treat an unknown value as unknown.
   -1.5 dBTP), so quiet and loud recordings play at a similar level. It is not offered for
   `recognition` (models are trained on unprocessed speech) or `archive` (lossless means
   unchanged).
-- **A clip** past the end of the recording ends with it. A clip that starts at or after the end
+- **A clip** holds the source from `start_ms` to `end_ms`, with the silence of a gap that it starts or
+  ends in. Past the end of the recording it ends with it. A clip that starts at or after the end
   fails the job with `clip_out_of_range`. The whole file must still be within the deployment's
   limits: a clip of a recording longer than `MEDIA_MAX_DURATION_SECS` fails with
   `duration_too_long`.
@@ -126,20 +135,71 @@ Before the job succeeds, every output is checked:
    or a source whose duration is only an estimate (raw AAC, MP3 without an index, MPEG-TS),
    the output must hold at least half of what the source's header claims, and a clip no more
    than its length. Never longer than the deployment's `MEDIA_MAX_DURATION_SECS`.
+5. **It is whole.** A file is given time for as much audio as its size can hold (see
+   [below](#recordings-of-very-low-bit-rate)). An output that fills that time was cut there, and
+   fails instead of losing the rest. A file whose exact length is more than that fails before
+   anything is encoded.
 
 The tolerance is 200 ms plus 0.5 % of the duration: encoders add or drop a few milliseconds at
-the edges, and the loudness filter adds up to about 100 ms. The decode counts the samples the
+the edges, and the loudness filter adds up to about 100 ms. An Ogg voice message (Opus) may end up
+to 1.5 s before its stated length: when the sender leaves out packets in silence, the file does not
+tell where its last second starts. The decode counts the samples the
 output holds, not its timestamps.
 
-**Gaps in the source become silence** (since 0.3.0). When the source's timestamps jump (a
-recorder that paused, a damaged stream), the output holds silence for the gap, and an overlap is
-trimmed, so every output's declared length equals the audio it holds. A sample rate that changes
-mid-stream keeps every sample. Before 0.3.0 an audio-only source of exact length with a gap
-failed the FLAC presets with `media_check_failed`, and the WebM and M4A outputs declared the gap
-without holding audio for it; such a source now converts on every preset.
+### The source's timeline
+
+A conversion, an [edit](edits.md#the-files-timeline) and a transcript read the timestamps of a file
+by one rule, so a time means the same audio in all three:
+
+- **No audio is dropped.** Every sample of the source is in the output, in order.
+- **A gap becomes silence** of the same length: a recorder that paused, a sender that leaves out
+  packets in silence, a damaged stream. So an output's declared length equals the audio it holds.
+- **Jitter adds nothing.** Packets that arrive late, in bursts or after a stall, follow the audio
+  before them. The silence written for the longest delay (more than 0.1 s) stays, once.
+- **A clock that goes back by a second or more starts again**, and what follows counts on: files
+  joined end to end, an encoder that restarted. The output is then longer than the header states,
+  and the source's duration in the time map is the real one. Steps back of less than a second lose
+  nothing either, but the next gap is that much shorter; several of them count together. When a
+  clock only goes to and fro, the length of the audio itself counts, without silence. With a real
+  gap as well, the gap cannot be told from the clock's jumps: a conversion or an edit fails with
+  `media_check_failed`, a transcription has all the words and no gap.
+- **In MPEG-TS a gap of more than 10 seconds is closed**: it is taken for a clock that started again.
+- **A gap just where the audio changes its format is not seen** (parts joined in MPEG-TS or Ogg,
+  with another sample rate or number of channels). A conversion or an edit fails with
+  `media_check_failed`, and so does a clip that comes out shorter than the packets say. A
+  transcription goes on: no word is lost, but the times after the gap are too early by its length.
+- **A part that an edit list leaves out** (an MP4 or M4A trimmed without writing it anew) is not in
+  the output.
+- **Only what lies between samples is filled.** An audio-only file whose first timestamp is late
+  starts at its first sample, and its length is what it holds. In a video the audio may start after
+  the picture: a clip counts from the start of the file, holds no silence before the first sample,
+  and fails with `media_check_failed` when it starts in a later gap.
+
+ffmpeg holds the silence of one gap in memory: a single gap of more than about 10 minutes
+(stereo, sooner with more channels) may fail with `media_limit_exceeded` at the default
+`MEDIA_TOOL_MEMORY_MB`.
 
 A failed check fails the job with `media_check_failed` and keeps nothing: no output file, no
 blob.
+
+### Recordings of very low bit rate
+
+A few kilobytes can claim to last hours, so a file is believed to hold only as much audio as its
+size allows at the lowest bit rate of a real recording:
+
+| Audio | Lowest average bit rate |
+|---|---|
+| Opus, AMR, GSM, when the file states its length | 0.2 kbit/s |
+| Opus, AMR, GSM, when it does not (AMR files, a WebM a browser records) | 2 kbit/s |
+| MP3 | 8 kbit/s |
+| Everything else | 16 kbit/s (the operator's `MEDIA_MIN_BITRATE_KBPS`) |
+
+The rates for voice codecs are per channel when the stream has more than two. Voice messages of 5
+to 12 kbit/s convert, also when the sender leaves out most packets in long silence. Below its bound
+a file fails with `media_check_failed`, and the message names the bit rate; a file that states its
+length fails right away. An edit follows the same rule. A transcription does too for the silence it
+fills in, but a recording that really holds more audio than the bound lets expect is transcribed when
+it has no gaps.
 
 ## Results
 
@@ -200,19 +260,19 @@ A failed job's `error.code`:
 | `format_not_allowed` | A container that is never accepted (playlists, concat scripts, manifests) |
 | `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` | What the media worker never processes |
 | `stream_not_found` | The `stream` does not exist in the file |
-| `clip_out_of_range` | `start_ms` is after the end of the recording |
+| `clip_out_of_range` | `start_ms` is at or after the end of the recording |
 | `too_many_channels` | `split` of a stream with more than 8 channels |
-| `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder for the preset |
+| `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder or no muxer for the preset |
 | `media_limit_exceeded` | A time, CPU, memory or size limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for all outputs together |
 | `quota_exceeded` | Added in 0.4.0. Once the input was probed, the expected outputs did not fit in the tenant's [storage quota](limits.md#admission-at-submit). Delete files, then retry the job |
-| `media_check_failed` | An output did not pass its checks |
+| `media_check_failed` | An output did not pass its checks, or the file claims or holds more audio than its size lets expect ([bit rates](#recordings-of-very-low-bit-rate)) |
 | `media_failed` | A tool was killed twice, or no attempt was left |
 | `source_missing` | The input was deleted while the job ran |
 | `invalid_request` | The stored request cannot be run by this worker (an older worker during an upgrade) |
 
 None is retried automatically (`retryable: false`). The same request fails the same way again,
 except `quota_exceeded` (once there is room), `media_failed` and `media_limit_exceeded` (on a less busy deployment, or after the
-operator raised a limit). A deployment whose ffmpeg lacks a preset's encoder shows it in
+operator raised a limit). A deployment whose ffmpeg lacks a preset's encoder or muxer shows it in
 `conversion_presets` and refuses the request at submit; before 0.3.0 such a job failed with
 `unsupported_input`.
 

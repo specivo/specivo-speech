@@ -115,8 +115,8 @@ flowchart TD
   where a single full pool would answer 429. An upload that
   submits in one call is checked against the limits before its body is read; with several pools the
   inference pool's ceiling only after it.
-- A job's audio is its input's probed duration. An input not yet probed counts as its size at
-  `ADMISSION_AUDIO_KBPS` (128 kbit/s), at most `MEDIA_MAX_DURATION_SECS`; the estimate is stored
+- A job's audio is its input's probed duration. An input not yet probed counts with the
+  length in its header (WAV, AIFF, FLAC) or as its size at `ADMISSION_AUDIO_KBPS` (128 kbit/s), at most `MEDIA_MAX_DURATION_SECS`; the estimate is stored
   as `jobs.audio_ms` and replaced by the media worker's probe. Daily and monthly audio is the
   usage records since the UTC day or month began plus the `audio_ms` of every queued and running
   job.

@@ -14,16 +14,19 @@ from pathlib import Path
 import pytest
 import soundfile
 from httpx import AsyncClient
+from sqlalchemy import update
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core.errors import MEDIA_REFUSALS
 from specivo_speech.core.ids import new_id
+from specivo_speech.core.settings import MediaSettings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import audit, files, job_events, jobs, workers
+from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.workers.daemon import Worker
 from tests import helpers, media_samples
 from tests.conftest import Tenant, auth_headers
@@ -816,15 +819,26 @@ async def test_a_probe_past_the_audio_quota_fails_the_job(
         assert files.recognition_copy(conn, north.context, job.input_file_id) is None
 
 
+@pytest.mark.parametrize(
+    ("limit", "value"), [("TENANT_AUDIO_HOURS_PER_MONTH", "1"), ("TENANT_MAX_QUEUED_AUDIO_HOURS", "0.0003")]
+)
 async def test_the_deployment_default_applies_in_the_media_worker(
-    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+    client: AsyncClient,
+    north: Tenant,
+    test_settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+    value: str,
 ) -> None:
     from specivo_speech.store.repos import usage
 
     store = helpers.store_of(test_settings)
     _, job_id = await _submit(client, media_samples.video(tmp_path / "clip.mp4").read_bytes())
-    with begin(north.context) as conn:
+    with guard.unguarded(), begin(north.context) as conn:
         usage.add(conn, north.context, usage.Usage(kind="transcription", audio_ms=3_600_000))
-    policy = MediaPolicy(tenant_audio_hours_per_month=1)
+        conn.execute(update(jobs_table).where(jobs_table.c.id == uuid.UUID(job_id)).values(audio_ms=0))
+    monkeypatch.setenv(limit, value)
+    policy = MediaPolicy.from_settings(MediaSettings())
     assert _worker(store, ("media",), policy=policy).round(threading.Event())
     assert _job(north, job_id).error["code"] == "quota_exceeded"

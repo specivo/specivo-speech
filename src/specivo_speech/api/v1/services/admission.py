@@ -32,9 +32,11 @@ deployment's default (``core.quotas``); 0 is no limit.
 
 A tenant suspended (or being purged) since the key was checked is refused like its key: 401.
 
-A job's audio is known at submit only when its input was probed; otherwise it counts as
-the input's size at ``ADMISSION_AUDIO_KBPS`` (at most ``MEDIA_MAX_DURATION_SECS``), an
-estimate that the media worker's probe replaces with the real duration. 429s carry
+A job's audio is known at submit only when its input was probed; otherwise it counts with
+the length that the header of a WAV, AIFF or FLAC file gives (``services.reservations``), or as
+the input's size at ``ADMISSION_AUDIO_KBPS``, at most ``MEDIA_MAX_DURATION_SECS``. Both are a
+client's word: before a transcription reaches a model, the media worker replaces them with the
+real duration and checks the day's and the month's quota again (``workers.media_job``). 429s carry
 ``Retry-After``. For ``quota_exceeded`` it is the seconds until the next UTC day or month (for
 a recognize call that only calls in flight keep out: its deadline).
 For ``queue_full`` it is the time the tenant's own jobs need to drain enough of its queue at
@@ -59,6 +61,7 @@ from sqlalchemy import Connection
 from specivo_speech.api.v1.errors import ApiError, ErrorCode
 from specivo_speech.api.v1.security import unauthorized
 from specivo_speech.core import output_sizes, quotas
+from specivo_speech.core.conversions import KnownMedia
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos import clock, consumption, tenants
@@ -173,9 +176,8 @@ def estimated_audio_ms(file: FileRow, settings: Settings) -> int | None:
     """The input's probed duration, or its size at ``ADMISSION_AUDIO_KBPS`` (a typical
     compressed rate, at most ``MEDIA_MAX_DURATION_SECS``) until the media worker's probe
     replaces it; None without either."""
-    media = file.media or {}
-    duration = media.get("duration_ms")
-    if isinstance(duration, int) and not isinstance(duration, bool) and not media.get("duration_estimated"):
+    duration = KnownMedia.of_json(file.media).duration_ms
+    if duration is not None:
         return duration
     if not file.bytes:
         return None

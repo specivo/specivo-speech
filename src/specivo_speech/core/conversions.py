@@ -20,7 +20,7 @@ about -16 LUFS, playback presets only), ``start_ms`` and ``end_ms`` (a clip).
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -55,19 +55,22 @@ DEFAULT_CONTAINER = Container.WEBM
 MAX_STREAM_INDEX = 255
 # ``split`` writes one file per channel, at most this many.
 MAX_SPLIT_CHANNELS = 8
-# The shortest clip.
 # Containers whose duration ffprobe estimates from a bit rate when the file has no
 # index or header that states it (raw AAC, MP3 without a Xing or VBRI header, ...).
 ESTIMATED_DURATION_CONTAINERS = ("aac", "mp3", "mpegts", "amr")
 
+# The shortest clip.
 MIN_CLIP_MS = 100
 # The latest a clip may start or end: longer than any deployment accepts.
 MAX_CLIP_MS = 7 * 24 * 3600 * 1000
 
 
-# The ffmpeg encoder each preset writes with. A media worker looks for these at its
-# start (``ffmpeg -encoders``) and records the ones it has (``workers.encoders``); a
-# preset whose encoder a live media worker lacks is unavailable (``preset_unavailable``).
+# What each preset needs of ffmpeg: its encoder, and the muxer of its file (``playback``: of
+# the container asked for). A media worker looks for them at its start (``media.encoders``)
+# and records in ``workers.encoders`` the encoders it has and, as ``-<name>``, each of these
+# muxers it lacks; a preset a live media worker cannot write is unavailable
+# (``preset_unavailable``). Recording what is missing keeps the rows of workers that never
+# looked for muxers right as they are: nothing is known to be missing there.
 PRESET_ENCODERS: dict[Preset, str] = {
     Preset.PLAYBACK: "libopus",
     Preset.PLAYBACK_AAC: "aac",
@@ -75,11 +78,38 @@ PRESET_ENCODERS: dict[Preset, str] = {
     Preset.ARCHIVE: "flac",
 }
 ENCODERS = frozenset(PRESET_ENCODERS.values())
+_PRESET_MUXERS: dict[Preset, str] = {
+    Preset.PLAYBACK_AAC: "mp4",
+    Preset.RECOGNITION: "flac",
+    Preset.ARCHIVE: "flac",
+}
+MUXERS = frozenset({*_PRESET_MUXERS.values(), *(str(c) for c in Container)})
+_NO_MUXER = "-"
+
+
+def muxer_of(preset: Preset, container: Container | None = None) -> str:
+    """The ffmpeg muxer a preset writes with (``container``: of ``playback``)."""
+    return _PRESET_MUXERS.get(preset) or str(container or DEFAULT_CONTAINER)
+
+
+def no_muxer(muxer: str) -> str:
+    """How a worker's list says that its ffmpeg lacks ``muxer``."""
+    return f"{_NO_MUXER}{muxer}"
+
+
+def encoders_only(found: Iterable[str]) -> list[str]:
+    """A worker's list without what it says about muxers."""
+    return [name for name in found if not name.startswith(_NO_MUXER)]
+
+
+def can_write(found: Collection[str], preset: Preset, container: Container | None = None) -> bool:
+    """Whether the ffmpeg that a worker's list describes can write the preset."""
+    return PRESET_ENCODERS[preset] in found and no_muxer(muxer_of(preset, container)) not in found
 
 
 class Availability(StrEnum):
     """Whether the media workers can write a preset: ``available`` (every live media
-    worker that checked has its encoder), ``unavailable`` (one of them lacks it), or
+    worker that checked has its encoder and its muxer), ``unavailable`` (one lacks one), or
     ``unknown`` (no live media worker has checked: a job waits for one)."""
 
     AVAILABLE = "available"
@@ -87,18 +117,22 @@ class Availability(StrEnum):
     UNKNOWN = "unknown"
 
 
-def availability(reports: Iterable[Iterable[str] | None]) -> dict[Preset, Availability]:
-    """Each preset's availability from the live media workers' encoder lists (None: a
-    worker that did not check, which is left out). Any media worker may claim a job, so
-    a preset is available only when **every** worker that checked has its encoder."""
-    known = [frozenset(r) for r in reports if r is not None]
+def available(
+    reports: Iterable[Collection[str] | None], preset: Preset, container: Container | None = None
+) -> Availability:
+    """A preset's availability from the live media workers' lists (None: a worker that did
+    not check, which is left out). Any media worker may claim a job, so it is available
+    only when **every** worker that checked can write it."""
+    known = [r for r in reports if r is not None]
     if not known:
-        return dict.fromkeys(Preset, Availability.UNKNOWN)
-    common = frozenset.intersection(*known)
-    return {
-        preset: Availability.AVAILABLE if encoder in common else Availability.UNAVAILABLE
-        for preset, encoder in PRESET_ENCODERS.items()
-    }
+        return Availability.UNKNOWN
+    return Availability.AVAILABLE if all(can_write(r, preset, container) for r in known) else Availability.UNAVAILABLE
+
+
+def availability(reports: Iterable[Collection[str] | None]) -> dict[Preset, Availability]:
+    """``available`` of each preset, in its default container."""
+    known = list(reports)
+    return {preset: available(known, preset) for preset in Preset}
 
 
 # -- what a probe already tells -----------------------------------------------------
@@ -110,10 +144,14 @@ class KnownMedia:
     of audio streams, and the duration when it is exact (audio only, stated, not
     estimated from a bit rate). None: not known, so not checked. The API builds it from
     a file's stored ``media``, the media worker from its fresh probe; both check with
-    ``source_problems``."""
+    ``source_problems``.
+
+    ``duration_ms`` is what the file counts as, also when it is not exact by its container: a
+    worker stores the duration of such a file only once it measured it."""
 
     audio_streams: int | None = None
     exact_duration_ms: int | None = None
+    duration_ms: int | None = None
 
     @classmethod
     def of_json(cls, media: Mapping[str, Any] | None) -> KnownMedia:
@@ -121,15 +159,12 @@ class KnownMedia:
         media = media or {}
         streams = media.get("audio_streams")
         duration = media.get("duration_ms")
-        exact = (
-            isinstance(duration, int)
-            and not isinstance(duration, bool)
-            and not media.get("has_video")
-            and media.get("container") not in ESTIMATED_DURATION_CONTAINERS
-        )
+        known = duration if isinstance(duration, int) and not isinstance(duration, bool) else None
+        exact = not media.get("has_video") and media.get("container") not in ESTIMATED_DURATION_CONTAINERS
         return cls(
             audio_streams=len(streams) if isinstance(streams, list) else None,
-            exact_duration_ms=duration if exact else None,
+            exact_duration_ms=known if exact else None,
+            duration_ms=known,
         )
 
 

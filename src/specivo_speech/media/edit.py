@@ -7,8 +7,12 @@ The options and range rules are ``core.edits``; the sample work is
    processes; choose the stream; resolve the output format (``core.edits.resolve``:
    the preset asked for, or ``same``).
 2. **Decode** the stream once to raw PCM at the output's sample rate and channel count
-   (16-bit; 32-bit for the lossless ``archive``). Its length is the source's measured
-   duration, also for a video or a file whose header only estimates it.
+   (16-bit; 32-bit for the lossless ``archive``), with the gaps of the source's
+   timestamps filled with silence (``media.timeline``): a range read off a player or a
+   transcript meets the same audio. Its length is the source's measured duration, also
+   for a video or a file whose header only estimates it. It must be all of the source
+   (``convert.check_whole``): a decode that fills the time budget was cut there, and one
+   that holds less than an exact header says lost audio; both are ``media_check_failed``.
 3. **Apply** the ranges against that duration (``core.edits.apply``: merge, clamp,
    pad; a range that starts at or after the end is ``range_out_of_bounds``; one too
    short to verify in the output's codec ``range_too_short``) and change the PCM in
@@ -53,13 +57,17 @@ from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.output_sizes import sixteen_bit
 from specivo_speech.media import convert as media_convert
-from specivo_speech.media import edit_audio
+from specivo_speech.media import edit_audio, packets
 from specivo_speech.media import probe as media_probe
 from specivo_speech.media.convert import (
     BITEXACT,
     Expectation,
     OutputFormat,
+    check_clear,
+    check_fits,
+    check_gaps,
     check_output,
+    check_whole,
     encoder_args,
     stream_args,
     targets,
@@ -67,6 +75,7 @@ from specivo_speech.media.convert import (
 )
 from specivo_speech.media.edit_audio import Layout, Window
 from specivo_speech.media.formats import FILE_DECODE, PCM_INPUT
+from specivo_speech.media.packets import Timeline
 from specivo_speech.media.policy import NO_HOOKS, Hooks, MediaPolicy
 from specivo_speech.media.probe import MediaInfo
 from specivo_speech.media.room import require_room
@@ -82,6 +91,7 @@ from specivo_speech.media.runner import (
     run_media_tool,
     take_output,
 )
+from specivo_speech.media.timeline import Reading, converted
 
 log = logging.getLogger("media.edit")
 
@@ -99,11 +109,13 @@ def _pcm_out(layout: Layout) -> list[Arg]:
     ]  # fmt: skip
 
 
-def decode_template(stream: int, layout: Layout, longest_ms: int, threads: int) -> list[Arg]:
-    """One audio stream of the source to raw PCM of ``layout`` (the runner adds the input
-    guard and its flags)."""
-    head: list[Arg] = ["-threads", str(int(threads)), "-filter_threads", "1"]
-    return [*head, *stream_args(stream, longest_ms), *_pcm_out(layout)]
+def decode_template(stream: int, layout: Layout, longest_ms: int, reading: Reading) -> list[Arg]:
+    """One audio stream of a source to raw PCM of ``layout``, every sample at its own time, at
+    most ``longest_ms`` (the runner adds the input guard and its flags)."""
+    # One thread: another takes from the memory that the silence of a gap needs.
+    head: list[Arg] = ["-threads", "1", "-filter_threads", "1", *reading.options()]
+    pcm = converted(layout.sample_rate, layout.channels, "s16" if layout.width == 2 else "s32")
+    return [*head, *stream_args(stream), "-af", f"{pcm},{reading.filters(longest_ms)}", *_pcm_out(layout)]
 
 
 def encode_template(fmt: OutputFormat, layout: Layout, threads: int) -> list[Arg]:
@@ -154,6 +166,9 @@ class _Run:
     policy: MediaPolicy
     stop: Callable[[], bool] | None
     secs: float  # the source's time budget (``MediaPolicy.budget_secs``)
+    expect: Expectation  # what the decoded source is checked against
+    timeline: Timeline | None
+    reading: Reading
 
     def tool(self, call: ToolCall, io: tuple[Path, Path], what: str) -> float:
         """Run one ffmpeg call from ``io[0]`` into ``io[1]`` (created by the runner); its
@@ -245,13 +260,14 @@ class Edited:
 
 
 def _decode(run: _Run, source: Path, stream: int, layout: Layout) -> tuple[int, float]:
-    """The source as raw PCM; the open descriptor of it and the tool's seconds."""
+    """An audio stream of the source as raw PCM; the open descriptor of it and the tool's
+    seconds."""
     cap = pcm_cap(layout, run.secs)
     if cap > run.policy.max_output_bytes:
         raise MediaRefused("media_limit_exceeded", f"the decoded audio would take {cap} bytes")
     pcm = run.workdir / "edit-source.pcm"
     longest_ms = round(written_secs(run.secs) * 1000)
-    template = decode_template(stream, layout, longest_ms, run.policy.threads)
+    template = decode_template(stream, layout, longest_ms, run.reading)
     seconds = run.tool(ToolCall(Tool.FFMPEG, template, FILE_DECODE, run.pcm_limits(cap)), (source, pcm), "input")
     return edit_audio.adopt(pcm, cap, write=True), seconds
 
@@ -335,7 +351,7 @@ def _remove(workdir: Path) -> None:
 
 def _run_edit(run: _Run, source: Path, info: MediaInfo, options: EditOptions) -> Edited:
     fmt, layout, preset = output_of(options, info)
-    run.policy.require_encoder(fmt.encoder)
+    run.policy.require_writer(fmt.encoder, fmt.muxer)
     if any(r.action == Action.BEEP for r in options.ranges) and options.beep.frequency_hz > layout.sample_rate * 0.45:
         detail = f"{options.beep.frequency_hz} Hz in audio at {layout.sample_rate} Hz"
         raise MediaRefused("beep_too_high", detail)
@@ -346,6 +362,8 @@ def _run_edit(run: _Run, source: Path, info: MediaInfo, options: EditOptions) ->
         if frames == 0:
             raise MediaRefused("unsupported_input", "no audio decoded")
         source_ms = layout.ms(frames)
+        check_whole(source_ms, run.expect)
+        check_gaps(source_ms, run.timeline)
         applied = _apply(options, source_ms, fmt.codec)
         edit_audio.render(fd, layout, applied.ranges, (options.beep, options.fade_ms), run.stop)
     finally:
@@ -375,9 +393,15 @@ def edit(source: Path, workdir: Path, options: EditOptions, policy: MediaPolicy,
         raise MediaRefused("file_too_large")
     info = media_probe.probe(source, workdir, policy, hooks.stop)
     media_probe.check(info, policy)
-    if options.stream < len(info.audio):  # else the plan refuses it
-        hooks.probed(info)
-    run = _Run(workdir, policy, hooks.stop, policy.budget_secs(info, source.stat().st_size))
+    media_convert.choose_stream(info, options.stream)
+    timeline = packets.read(source, info, options.stream, policy, hooks.stop)
+    check_clear(info, timeline)
+    info = packets.corrected(info, timeline)
+    secs = policy.budget_secs(info, source.stat().st_size, options.stream)
+    expect = Expectation.of(info, policy.max_duration_secs).within(info, options.stream, policy, source.stat().st_size)
+    check_fits(expect)
+    run = _Run(workdir, policy, hooks.stop, secs, expect, timeline, packets.reading(info, timeline))
+    hooks.probed(info)
     try:
         return _run_edit(run, source, info, options)
     except BaseException:

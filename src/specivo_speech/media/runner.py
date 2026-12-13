@@ -13,7 +13,8 @@ process (``tests/test_media_runner.py``). Rules:
   ``PIPE_IN`` and ``PIPE_OUT`` read standard input and write standard output.
 - **Input guard:** the protocol, container and decoder lists (``formats.InputGuard``)
   go right before ``-i``; a template without exactly one ``-i`` is refused, except the
-  build queries ``-version`` and ``-encoders`` alone (``INFO_QUERIES``), which read no file.
+  build queries ``-version``, ``-encoders`` and ``-muxers`` alone (``INFO_QUERIES``), which
+  read no file.
 - **Flags:** ``-nostdin`` (files), ``-hide_banner``, ``-nostats``, ``-loglevel error``.
 - **Limits:** wall clock (the process group is killed), CPU time (``RLIMIT_CPU``),
   address space (``RLIMIT_AS``, Linux; macOS ignores it), output file size
@@ -155,6 +156,9 @@ CRASH_SIGNALS = frozenset({signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal
 # Reasons that mean a limit of the deployment stopped the tool (``media_limit_exceeded``).
 LIMIT_REASONS = frozenset({RunResult.TIMEOUT, RunResult.CPU, RunResult.OUTPUT, RunResult.MEMORY})
 _OUT_OF_MEMORY = ("cannot allocate memory", "out of memory", "enomem")
+# ffmpeg writes this when the silence of a gap did not fit in its memory (``media.timeline``).
+# It then goes on and exits with 0, and everything after the gap is too early.
+_SHORT_FILL = b"Failed to compensate for timestamp delta"
 
 
 class ToolFailed(OwnMessage):
@@ -174,9 +178,9 @@ class ToolStopped(Exception):
     """The run was stopped from outside (lease lost, cancel, shutdown)."""
 
 
-class SandboxFailed(RuntimeError):
+class SandboxFailed(OwnMessage, RuntimeError):
     """The launcher could not set up the limits or the sandbox: the tool did not run.
-    Not the input's fault."""
+    Not the input's fault. The message is the launcher's own (the tool cannot fake it)."""
 
 
 class UnsafeInvocation(ValueError):
@@ -368,9 +372,9 @@ class _Paths:
 
 
 # The templates that read no file: ffmpeg's own build information (the version for
-# ``doctor``, the encoders a media worker checks at its start). Nothing else runs without
-# an input.
-INFO_QUERIES: frozenset[tuple[str, ...]] = frozenset({("-version",), ("-encoders",)})
+# ``doctor``, the encoders and muxers a media worker checks at its start). Nothing else runs
+# without an input.
+INFO_QUERIES: frozenset[tuple[str, ...]] = frozenset({("-version",), ("-encoders",), ("-muxers",)})
 
 
 def _fill(args: Sequence[Arg], paths: _Paths, guard: InputGuard) -> list[str]:
@@ -445,6 +449,8 @@ class ToolIO:
     input_path: Path | None = None
     output_path: Path | None = None
     stdin: bytes | None = None
+    # Given what the tool writes to standard output, as it arrives; the result then holds none.
+    stdout: Callable[[bytes], None] | None = None
 
 
 def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None = None) -> ToolResult:
@@ -468,7 +474,7 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
     started, result = time.monotonic(), str(RunResult.OK)
     with tracing.span("media.tool", media_operation=operation) as span:
         try:
-            return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
+            return _Run(command, call.limits, io, stop or (lambda: False)).run()
         except ToolFailed as exc:
             result = str(exc.reason)
             raise
@@ -549,14 +555,15 @@ class _Command:
 class _Run:
     """One process: its pipes, its watch loop and its result."""
 
-    def __init__(self, command: _Command, limits: ToolLimits, stdin: bytes | None, stop: Callable[[], bool]) -> None:
+    def __init__(self, command: _Command, limits: ToolLimits, io: ToolIO, stop: Callable[[], bool]) -> None:
         self.argv, self.workdir, self.grants = command.argv, command.workdir, command.grants
-        self.limits, self.stdin, self.stop = limits, stdin, stop
+        self.limits, self.stdin, self.sink, self.stop = limits, io.stdin, io.stdout, stop
         # The launcher's failure line carries it: a tool cannot fake one.
         self.token = secrets.token_hex(8)
         self.stdout = bytearray()
         self.stderr = bytearray()
         self.output_exceeded = threading.Event()
+        self.short_fill = False
         self.cpu_secs = 0.0
 
     def _launcher(self) -> list[str]:
@@ -658,6 +665,8 @@ class _Run:
                 return RunResult.STOPPED
             if self.output_exceeded.is_set():
                 return RunResult.OUTPUT
+            if self.short_fill:
+                return RunResult.MEMORY
             if time.monotonic() > deadline:
                 return RunResult.TIMEOUT
             time.sleep(next(waits))
@@ -669,6 +678,8 @@ class _Run:
         if killed is not None:
             raise ToolFailed(killed, result)
         code = result.returncode
+        if code == 0 and self.short_fill:
+            raise ToolFailed(RunResult.MEMORY, result)
         if code == 0:
             return result
         marker = f"{launcher.MARKER}{self.token} "
@@ -714,16 +725,25 @@ class _Run:
         return threads
 
     def _read_stdout(self, stream: IO[bytes]) -> None:
+        read = 0
         with stream:
             while chunk := stream.read(_STREAM_CHUNK):
-                if len(self.stdout) + len(chunk) > self.limits.output_bytes:
+                read += len(chunk)
+                if read > self.limits.output_bytes:
                     self.output_exceeded.set()
                     return
-                self.stdout += chunk
+                if self.sink is None:
+                    self.stdout += chunk
+                else:
+                    self.sink(chunk)
 
     def _read_stderr(self, stream: IO[bytes]) -> None:
+        before = b""
         with stream:
             while chunk := stream.read(_STREAM_CHUNK):
+                # In all of it, also past what is kept.
+                self.short_fill = self.short_fill or _SHORT_FILL in before + chunk
+                before = chunk[-len(_SHORT_FILL) :]
                 room = self.limits.stderr_bytes - len(self.stderr)
                 if room > 0:
                     self.stderr += chunk[:room]  # the rest is read and dropped

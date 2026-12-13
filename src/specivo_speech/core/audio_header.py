@@ -10,6 +10,9 @@ The bytes are a client's, so a header is never trusted about how much follows:
 
 - WAV and AIFF: the length is the file's size over the bytes per second, whatever the
   declared size of the data is;
+- compressed audio in a WAV: the size over the bytes per second of its codec, as far as the
+  header names them; a rate or a channel count that the codec does not have is not believed.
+  So it never counts with less than a quarter of what its size says at 128 kbit/s;
 - FLAC: the declared sample count, but at least what the file's size holds uncompressed
   (FLAC is never larger than the samples).
 
@@ -35,8 +38,12 @@ _WAV_PCM = {8: "pcm_u8", 16: "pcm_s16le", 24: "pcm_s24le", 32: "pcm_s32le"}
 _WAV_FLOAT = {32: "pcm_f32le", 64: "pcm_f64le"}
 # Format tags whose bytes per second follow from the rate and the channels.
 _WAV_LAW = {6: "pcm_alaw", 7: "pcm_mulaw"}
-# Compressed audio in a WAV: its bytes per second are the header's, within bounds.
-_WAV_PACKED = {0x02: "adpcm_ms", 0x11: "adpcm_ima_wav", 0x31: "gsm_ms", 0x55: "mp3"}
+# Compressed audio in a WAV: its bytes per second are the header's, within what the codec has.
+_ADPCM = {0x02: "adpcm_ms", 0x11: "adpcm_ima_wav"}
+_GSM = 0x31
+_MP3 = 0x55
+_PACKED_RATES = range(8_000, 48_001)
+_MP3_PER_SEC = (1_000, 40_000)  # 8 to 320 kbit/s
 _WAV_EXTENSIBLE = 0xFFFE
 _AIFC = {b"fl32": ("pcm_f32be", 32), b"fl64": ("pcm_f64be", 64), b"alaw": ("pcm_alaw", 8), b"ulaw": ("pcm_mulaw", 8)}
 
@@ -93,14 +100,28 @@ def _wav(head: bytes, size: int) -> Header | None:
     )
     if tag == _WAV_EXTENSIBLE and len(body) >= 26:
         tag = int.from_bytes(body[24:26], "little")  # the first bytes of the sub-format
-    if tag in _WAV_PACKED:
-        raw = max(1, rate * channels * 2)
-        return _header("wav", _WAV_PACKED[tag], (rate, channels), size / min(raw, max(raw / 32, per_sec)))
+    if tag in _ADPCM or tag in (_GSM, _MP3):
+        return _packed(tag, (rate, channels), per_sec, size)
     if tag in _WAV_LAW:
         codec, bits = _WAV_LAW[tag], 8
     else:
         codec = {1: _WAV_PCM, 3: _WAV_FLOAT}.get(tag, {}).get(bits, "")
     return _uncompressed("wav", codec, (rate, channels, bits), size)
+
+
+def _packed(tag: int, shape: tuple[int, int], per_sec: int, size: int) -> Header | None:
+    """ADPCM holds 4 bits a sample and its block headers, GSM 65 bytes for 320 samples; both
+    decode at the header's rate. MP3 has a rate of its own."""
+    rate, channels = shape
+    if rate not in _PACKED_RATES or not 1 <= channels <= (1 if tag == _GSM else 2):
+        return None
+    if tag == _MP3:
+        codec, (least, most) = "mp3", _MP3_PER_SEC
+    elif tag == _GSM:
+        codec, least, most = "gsm_ms", rate * 65 / 320, rate * 65 / 320
+    else:
+        codec, least, most = _ADPCM[tag], rate * channels / 2, rate * channels * 5 / 8
+    return _header("wav", codec, shape, size / min(most, max(least, per_sec)))
 
 
 def _uncompressed(container: str, codec: str, shape: tuple[int, int, int], size: int) -> Header | None:

@@ -238,10 +238,15 @@ class TestRaces:
         real = service.store_upload
         held_during: list[bool] = []
 
+        def held() -> bool:
+            with begin() as conn:
+                return idempotency.is_held(conn, north.context, idempotency.KeyRef("files.create", "slow"))
+
         async def slow(*args, **kwargs):
             await asyncio.sleep(1.5)
-            with begin() as conn:
-                held_during.append(idempotency.is_held(conn, north.context, idempotency.KeyRef("files.create", "slow")))
+            # In a thread: on the loop's own it would wait for the write lock of a renewal that
+            # only the loop can finish.
+            held_during.append(await asyncio.to_thread(held))
             return await real(*args, **kwargs)
 
         monkeypatch.setattr(service, "store_upload", slow)

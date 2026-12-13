@@ -760,5 +760,6 @@ class TestBlobStore:
         app.dependency_overrides[get_blob_store] = lambda: store
         await create_job(client)
         transcript_id = helpers.succeed(helpers.claim(), store)
+        opened.clear()  # the submit read the head of the recording
         assert (await client.get(f"/v1/transcripts/{transcript_id}", headers=auth_headers())).status_code == 200
         assert len(opened) == 1 and opened[0].closed

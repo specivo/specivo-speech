@@ -109,8 +109,8 @@ deleted when its step ends, on errors too. When `SCRATCH_DIR` is empty, the base
 `specivo-speech-scratch` in the system's temporary directory.
 
 - Size it for the largest upload, per running job. The media worker also needs room for the
-  converted audio; it checks the free space before it copies a file in and retries later when
-  there is too little.
+  audio it writes; it checks the free space before it copies a file in, and again for what it will
+  write once the file is probed, and retries later when there is too little.
 - A daemon killed during a copy leaves its directory behind. At start, every daemon removes the
   directories of workers that are stopped, unknown or not seen for two job leases.
 - The media worker's own job directories are private (mode 0700) and removed after each job.

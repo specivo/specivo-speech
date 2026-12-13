@@ -185,11 +185,12 @@ The metrics show trends; two routes with the operator's key show the moment:
 
 - `GET /v1/admin/status` on the API: open jobs per pool, and since 0.3.0 per pool
   `queued_audio_secs` (seconds of audio queued: the probed duration, or before the probe the
-  input's size at `ADMISSION_AUDIO_KBPS`; jobs queued before 0.3.0 count 0) and
+  length in a WAV, AIFF or FLAC header, or the input's size at `ADMISSION_AUDIO_KBPS`; jobs queued before 0.3.0 count 0) and
   `oldest_wait_secs` (how long the oldest claimable job has waited, on the database's clock).
   Each worker shows its `encoders` (the encoders of the conversion presets its ffmpeg has:
   `libopus`, `aac`, `flac`; `null` when
-  not checked). Realtime workers are not listed.
+  not checked). When ffmpeg lacks an encoder or a container format of a preset, or could not be
+  asked, the worker's log says so at its start, with the reason. Realtime workers are not listed.
 - `GET /v1/recognize/status` on each realtime worker: per pinned model `ready`, `waiting`,
   `busy`, `idle_secs` and `load_error`, and the decode and body slots in use
   ([Realtime recognition](../integrators/realtime.md)).

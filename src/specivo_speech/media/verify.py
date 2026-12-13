@@ -13,7 +13,7 @@ gives every frame the time of the samples before it, so ``out_time_us`` is the n
 of samples over the sample rate. A gap in the file's timestamps adds nothing; the
 usage record of a conversion is this duration. It is used on the service's own outputs,
 whose sample rate is fixed (a rate change mid-stream restarts the count: see
-``media.convert.GAP_FILL``).
+``media.timeline``).
 """
 
 from __future__ import annotations
