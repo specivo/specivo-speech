@@ -15,6 +15,8 @@ Checks (each ``pass``, ``warn``, ``fail`` or ``skip``):
   ``scratch_dir`` (daemons: not world-writable), ``upload_spool`` (the API's ``TMPDIR``);
 - the media tools (daemon, media, realtime): ``sandbox_mode``, ``landlock`` (the kernel's
   ABI), ``seccomp_filter`` (the launcher's self-test), ``ffmpeg_version`` (7.1 or later);
+- the models (a daemon of an inference pool, local): ``model_budget`` (each installed model fits
+  the memory budget);
 - the database: ``database`` (reachable), ``schema`` (at this version's head), ``db_role``
   (not a superuser or the schema owner; the process's role, for a daemon the one its
   ``WORKER_POOLS`` need, with exactly the rights of ``store.roles``), ``schema_owner`` (not a superuser),
@@ -48,7 +50,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from specivo_speech.core.pools import MEDIA
+from specivo_speech.core.pools import MEDIA, kind_of
 from specivo_speech.doctor import PROCESSES, Result, Status
 
 _MEDIA_PROCESSES = ("daemon", "media", "realtime", "local")
@@ -91,12 +93,10 @@ def _pools(process: str, s: Any) -> tuple[str, ...]:
 def config_checks(process: str, s: Any) -> list[Result]:
     from specivo_speech.doctor import config
 
-    results = [config.environment(s.environment if hasattr(s, "environment") else "production")]
-    database = _database_settings(process, s)
-    if hasattr(database, "database_url_value"):
-        results.append(
-            config.db_url(database.database_url_value, database.migration_database_url_value, database.database_pooler)
-        )
+    results = [
+        config.environment(s.environment),
+        config.db_url(s.database_url_value, s.migration_database_url_value, s.database_pooler),
+    ]
     if process in ("api", "realtime"):
         results.append(config.forwarded_allow_ips(s.proxy_headers, s.forwarded_allow_ips))
     if process in ("api", "housekeeper"):
@@ -141,6 +141,14 @@ def media_checks(process: str, s: Any) -> list[Result]:
     return [sandbox_mode, media.landlock(mode), media.seccomp_filter(mode), media.ffmpeg_version()]
 
 
+def model_checks(process: str, s: Any) -> list[Result]:
+    from specivo_speech.doctor import models
+
+    if process != "local" and all(kind_of(pool) == MEDIA for pool in _pools(process, s)):
+        return []  # no worker of an inference pool
+    return [models.check(s)]
+
+
 def database_checks(process: str, s: Any) -> list[Result]:
     from sqlalchemy.exc import OperationalError
 
@@ -172,9 +180,8 @@ def _database_checks(process: str, s: Any) -> list[Result]:
     results = [database.schema(current, migrate.head_revision()), role, database.owner(me)]
     if process == "api":
         results.append(_inference_pools(s))
-    if hasattr(s, "migrate_on_start"):
-        results.append(config.migrate_on_start(s.migrate_on_start, me.owns_schema or me.superuser))
-    return results + connection_checks(process, _database_settings(process, s), pool=s)
+    results.append(config.migrate_on_start(s.migrate_on_start, me.owns_schema or me.superuser))
+    return results + connection_checks(process, s)
 
 
 def _inference_pools(s: Any) -> Result:
@@ -202,15 +209,6 @@ def _sqlite_checks() -> list[Result]:
     return [database.schema(migrate.current_revision(sync_engine()), migrate.head_revision()), *results]
 
 
-def _database_settings(process: str, s: Any) -> Any:
-    """The settings that hold the database's (the realtime worker connects with the API's)."""
-    if process == "realtime":
-        from specivo_speech.core.settings import get_settings
-
-        return get_settings()
-    return s
-
-
 # The pool settings of each process's engine: (size, overflow) attribute names.
 _POOLS = {
     "api": ("api_db_pool_size", "api_db_pool_max_overflow"),
@@ -219,10 +217,9 @@ _POOLS = {
 _WORKER_POOL = ("worker_db_pool_size", "worker_db_pool_max_overflow")
 
 
-def connection_checks(process: str, s: Any, pool: Any = None) -> list[Result]:
+def connection_checks(process: str, s: Any) -> list[Result]:
     """TLS, the pooler, LISTEN, the connection budget, the migration path, the leases and
-    the role's timeouts (``doctor.database``). ``pool`` holds the process's pool settings when
-    they are not on ``s`` (the realtime worker's own pool, next to the API's database settings)."""
+    the role's timeouts (``doctor.database``)."""
     from sqlalchemy.pool import NullPool
 
     from specivo_speech.doctor import database
@@ -248,8 +245,7 @@ def connection_checks(process: str, s: Any, pool: Any = None) -> list[Result]:
             delivered = _delivered(probe) if listens else None
             results.append(database.queue_listen(listens, delivered, s.queue_poll_secs))
         size, overflow = _POOLS.get(process, _WORKER_POOL)
-        sizes = s if pool is None else pool
-        need = getattr(sizes, size) + getattr(sizes, overflow) + (1 if listens else 0)
+        need = getattr(s, size) + getattr(s, overflow) + (1 if listens else 0)
         results.append(database.connections(need, server, s.database_pooler))
     finally:
         probe.dispose()
@@ -305,13 +301,13 @@ def _groups(args: argparse.Namespace) -> list[Callable[[str, Any], list[Result]]
     server's settings and container; it has no file to check before its first start."""
     if args.process != "local":
         database = [] if args.no_database else [database_checks]
-        return [config_checks, host_checks, media_checks, *database]
+        return [config_checks, host_checks, media_checks, model_checks, *database]
     from specivo_speech.doctor import host, local
     from specivo_speech.local.datadir import DataDir
 
     data = DataDir.at(args.data_dir)
     database = [database_checks] if data.database.exists() and not args.no_database else []
-    return [lambda *_: [host.user(), *local.checks(data)], media_checks, *database]
+    return [lambda *_: [host.user(), *local.checks(data)], media_checks, model_checks, *database]
 
 
 def exit_code(results: list[Result], strict: bool) -> int:

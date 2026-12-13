@@ -94,7 +94,7 @@ key prefix first, so a client sending a wrong key does not at once lock out othe
 the same address; ten times that across all prefixes is the backstop. IPv6 addresses count by
 their /64. A missing token, or one that is not key-shaped, gets `401` and is never counted.
 
-A key that authenticated in the last 10 minutes passes this throttle, so clients that share a
+A key that authenticated in the last 24 hours passes this throttle, so clients that share a
 proxy address with someone sending bad keys keep working. It loses that pass on its first failed
 lookup.
 

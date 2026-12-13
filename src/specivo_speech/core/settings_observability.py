@@ -42,7 +42,7 @@ class ObservabilitySettings(SettingsBase):
     metrics_tenant_label: bool = Field(default=False, alias="METRICS_TENANT_LABEL")
     # OpenTelemetry spans; needs the `otel` extra (a start without it is refused).
     otel_enabled: bool = Field(default=False, alias="OTEL_ENABLED")
-    # The spans' service.name; empty: specivo-speech-<process> (api, realtime, daemon, housekeeper).
+    # The spans' service.name; empty: specivo-speech-<process> (core.pools.process_name for a worker).
     otel_service_name: str = Field(default="", alias="OTEL_SERVICE_NAME")
 
     @field_validator("log_level", mode="before")

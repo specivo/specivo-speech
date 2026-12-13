@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import select
 
 from specivo_speech.core import keys
-from specivo_speech.core.settings import ConfigurationError, RealtimeSettings, get_settings
+from specivo_speech.core.settings import ConfigurationError, RealtimeSettings
 from specivo_speech.engines import pool as pool_mod
 from specivo_speech.engines.gigaam_asr import _W, GigaAMRecognizer
 from specivo_speech.engines.whisper import WhisperRecognizer
@@ -29,7 +29,7 @@ from specivo_speech.store import engine as store_engine
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin as begin_db
 from specivo_speech.store.tables import usage_records
-from tests.conftest import Tenant, get_test_settings
+from tests.conftest import Tenant
 from tests.test_realtime import (
     URL,
     FakeRecognizer,
@@ -262,7 +262,6 @@ def _pinned_app(**cfg: Any):
     )
     models = pinned_mod.build(settings)
     app = create_app(models=models, settings=settings)
-    app.dependency_overrides[get_settings] = get_test_settings
     return app, models
 
 

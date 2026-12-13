@@ -1,8 +1,8 @@
 """What every process starts with: its metrics, tracing and probe server.
 
 ``start(process, settings, ready)`` is called once at the start of the API, the realtime
-worker, the daemon and the housekeeper (``process``: ``api``, ``realtime``, ``daemon``,
-``housekeeper``); ``Observed.stop()`` at their end flushes spans and closes the server.
+worker, the daemon and the housekeeper (``process``: ``api``, ``realtime``, ``housekeeper``,
+or a worker's ``core.pools.process_name``); ``Observed.stop()`` at their end flushes spans and closes the server.
 The log lines are set up before, by each command's entry point (``core.logs.configure``),
 so the start's own lines already have their format.
 

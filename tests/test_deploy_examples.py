@@ -444,6 +444,30 @@ def _documented(profile: str) -> set[str]:
     return set(re.findall(r"`([A-Z][A-Z0-9_]*)`", match.group(1)))
 
 
+def test_every_published_port_is_on_the_loopback_address_by_default() -> None:
+    published = {
+        f"{path.parent.name}/{name}": str(port)
+        for path in sorted(DEPLOY.glob("*/compose.yml"))
+        for name, service in (_load(path).get("services") or {}).items()
+        for port in service.get("ports") or []
+    }
+    assert "gpu-vm/api" in published
+    exposed = {
+        name: port for name, port in published.items() if not re.match(r"(127\.0\.0\.1|\$\{\w+:-127\.0\.0\.1\}):", port)
+    }
+    assert exposed == {}
+
+
+@_compose
+@pytest.mark.parametrize(
+    ("values", "host_ip", "port"),
+    [({}, "127.0.0.1", "8000"), ({"HTTP_BIND": "0.0.0.0", "HTTP_PORT": "8443"}, "0.0.0.0", "8443")],
+)
+def test_the_gpu_machines_api_port(values: dict[str, str], host_ip: str, port: str, tmp_path: Path) -> None:
+    (published,) = _render("gpu-vm", [], tmp_path, values_extra=values)["services"]["api"]["ports"]
+    assert (published["host_ip"], published["published"], published["target"]) == (host_ip, port, 8000)
+
+
 @pytest.mark.parametrize("profile", ["local", "cpu-server", "gpu-vm", "gpu-vm-pool"])
 def test_the_interpolated_names_are_documented(profile: str) -> None:
     """The deployment guide lists exactly the names each profile interpolates; every other
@@ -476,6 +500,8 @@ COMPOSE_ONLY = {
     "SPEECH_MEDIA_DB_NETWORK": "the name of the media worker's database network (compose)",
     "MEDIA_DB_NETWORK": "the name of the media worker's database network (cpu-server)",
     "SPEECH_METRICS_NETWORKS": "the prefix of the metrics networks' names (compose)",
+    "HTTP_BIND": "the host address of the API's published port (gpu-vm)",
+    "HTTP_PORT": "the host port of the API's published port (gpu-vm)",
     "DAEMON_WORKER_POOLS": "the pools of the inference daemon, its WORKER_POOLS (interpolation)",
     "DATABASE_NAME": "the database name of the bundled PostgreSQL and PgBouncer overlays",
     "PGBOUNCER_POOL_MODE": "the PgBouncer overlay (compose)",
@@ -492,7 +518,8 @@ COMPOSE_ONLY = {
 # Read by a library, not by a setting of the app.
 LIBRARY_READ = {"HF_ENDPOINT"}
 # The database role prefix: the same in every profile, so the sentinel is replaced by it.
-PLAIN = {"DB_ROLE_PREFIX": "speech_"}
+# So are the address and port of a published port: compose refuses a word there.
+PLAIN = {"DB_ROLE_PREFIX": "speech_", "HTTP_BIND": "127.0.0.1", "HTTP_PORT": "8000"}
 
 ROLES = {"migrate", "api", "realtime", "daemon", "media", "housekeeper", "models"}
 ROLE_PASSWORD = {

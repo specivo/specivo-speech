@@ -49,6 +49,24 @@ flowchart LR
   G["Grafana"] --> P
 ```
 
+## Process names
+
+A process names itself the same way in the `process` label of `speech_build_info`, in the `process`
+field of a JSON log line and in the default OpenTelemetry service name (`specivo-speech-<process>`):
+
+| Name | Process |
+|---|---|
+| `api` | The API |
+| `realtime` | The realtime worker |
+| `daemon` | A worker whose `WORKER_POOLS` are inference pools only |
+| `media` | A worker with `WORKER_POOLS=media` |
+| `daemon+media` | A worker of both, such as one with the default `WORKER_POOLS`. In a regular expression write `daemon[+]media` |
+| `housekeeper` | The housekeeper |
+| `local` | The [local profile](local-profile.md), one process |
+
+Logger names (`daemon.worker`, `daemon.media`) name parts of the code, not processes: both workers
+write lines of `daemon.worker`.
+
 ## Metrics
 
 All are prefixed `speech_`; the client library adds the usual `process_*` metrics. There are no
@@ -140,7 +158,7 @@ until it is sent.
 |---|---|---|
 | `speech_webhook_deliveries_total` | counter | `result` (`delivered`, `retry`, `failed`) |
 | `speech_retention_deleted_total` | counter | `kind` (`files`, `transcripts`, `jobs`, `tombstones`, `receipts`, `idempotency_keys`, `webhook_deliveries`, `usage_records`, `tenants_purged`, `blobs_removed`) |
-| `speech_build_info` | gauge | `version`, `process` |
+| `speech_build_info` | gauge | `version`, `process` ([process names](#process-names)) |
 
 Jobs and processed audio are counted once their transaction is committed: a create or a finish
 that is rolled back counts nothing. When the connection breaks during the commit itself, nobody
@@ -367,7 +385,7 @@ process stops at start with a message.
 
 Spans go out over OTLP/HTTP; the exporter reads the standard `OTEL_EXPORTER_OTLP_ENDPOINT`,
 `OTEL_EXPORTER_OTLP_HEADERS` and the other `OTEL_EXPORTER_OTLP_*` variables.
-`OTEL_SERVICE_NAME` defaults to `specivo-speech-<process>`; one value for a whole deployment
+`OTEL_SERVICE_NAME` defaults to `specivo-speech-<process>` ([process names](#process-names)); one value for a whole deployment
 names every process the same.
 
 In the compose examples, set them in `.env`: every service reads the whole file (`env_file`),

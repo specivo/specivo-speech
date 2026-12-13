@@ -266,6 +266,14 @@ def test_doctor_checks_the_directory(stored: DataDir) -> None:
     assert (code, found["api_key_file"], "schema" in found) == (1, "fail", False)
 
 
+def test_doctor_refuses_a_setting_that_stops_the_start(stored: DataDir) -> None:
+    env_file = stored.path / ".env"
+    env_file.touch(mode=0o600)
+    for line in ("WEBHOOK_TIMEOUT_SECS=0", "IDEMPOTENCY_TTL_SECS=1"):  # the housekeeper's, the API's
+        env_file.write_text(line + "\n")
+        assert _doctor(stored.path)[0] == 2, line
+
+
 def test_doctor_before_the_first_start(tmp_path: Path) -> None:
     assert _doctor(tmp_path / "nowhere")[0] == 2
     assert not (tmp_path / "nowhere").exists()
@@ -492,6 +500,11 @@ def test_the_env_file_is_the_data_directorys(local: Local) -> None:
     (local.data / ".env").touch(mode=0o600)
     (local.data / ".env").write_text("REALTIME_MODELS=no-such-model\n")
     assert "no-such-model" in _refused(local)
+
+
+def test_a_bad_setting_of_the_housekeeper_ends_the_start(local: Local) -> None:
+    """Its thread runs in this process: refused before anything is served."""
+    assert "WEBHOOK_TIMEOUT_SECS" in _refused(local, WEBHOOK_TIMEOUT_SECS="0")
 
 
 def test_running_without_a_sandbox_is_said(local: Local) -> None:

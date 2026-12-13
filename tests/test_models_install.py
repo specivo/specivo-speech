@@ -85,6 +85,19 @@ def test_install_downloads_checks_and_writes_the_manifest(tmp_path: Path) -> Non
     assert install(entry, tmp_path, _options(hub)) == "present" and hub.asked == []
 
 
+def test_a_model_stays_installed_when_its_repository_is_renamed(tmp_path: Path) -> None:
+    """Only the pinned files decide: the same revision and hashes under another name."""
+    entry = _entry()
+    install(entry, tmp_path, _options(_hub()))
+    renamed = entry.model_copy(
+        update={"artifacts": [a.model_copy(update={"repo": "example/renamed"}) for a in entry.artifacts]}
+    )
+    assert installed.require(renamed, tmp_path) == tmp_path / "tiny-en"
+    assert verify(renamed, tmp_path) == []
+    nothing = Hub({})
+    assert install(renamed, tmp_path, _options(nothing)) == "present" and nothing.asked == []
+
+
 def test_a_download_that_does_not_match_leaves_nothing(tmp_path: Path) -> None:
     hub = _hub({**FILES, "model.bin": b"tiny weightZ"})
     with pytest.raises(InstallError, match="the catalogue pins"):

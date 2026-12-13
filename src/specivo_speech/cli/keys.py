@@ -301,12 +301,12 @@ def _egress_value(text: str | None) -> Any:
         return None
     if word == "none":
         return []
-    from specivo_speech.core.settings_webhooks import WebhookSettings
+    from specivo_speech.core.settings_webhooks import EgressSettings
     from specivo_speech.net.egress import parse_networks, within_any
 
     try:
         networks = parse_networks([part for part in text.split(",") if part.strip()])
-        allowed = parse_networks(WebhookSettings().egress_allow_cidrs)
+        allowed = parse_networks(EgressSettings().egress_allow_cidrs)
     except ValueError as exc:
         raise ValueError(f"--egress-allow: {exc}") from None
     outside = [str(n) for n in networks if not within_any(n, allowed)]

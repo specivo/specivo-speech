@@ -30,12 +30,12 @@ from typing import Annotated
 from fastapi import Depends, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from specivo_speech.api import rate_limit, throttle_audit
+from specivo_speech.api import proxy_hint, rate_limit, throttle_audit
 from specivo_speech.api.auth import KEY_CHECKS, Principal, Restriction, authenticate, check_restrictions, record_use
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, rate_limited
-from specivo_speech.api.v1.settings import ApiSettings
+from specivo_speech.api.v1.settings import RequestLimits
 from specivo_speech.core import actor, keys, metrics
-from specivo_speech.core.settings import Settings
+from specivo_speech.core.settings_limits import RequestLimitSettings
 
 # The throttle of failed key lookups (``speech_rate_limit_refusals_total{limit}``).
 FAILED_KEYS = "failed_keys"
@@ -48,7 +48,7 @@ def unauthorized() -> ApiError:
 
 
 async def _authenticated(
-    request: Request, token: str | None, host: str | None, settings: Settings
+    request: Request, token: str | None, host: str | None, settings: RequestLimitSettings
 ) -> tuple[Principal, str]:
     """The key's principal and the token's hash, behind the throttle of failed lookups by
     client address and the refusal of keys known to be out of their own limit. A missing
@@ -61,6 +61,7 @@ async def _authenticated(
     wait = rate_limit.AUTH_FAILURES.refused(attempt, budget)
     if wait is not None:
         metrics.RATE_LIMIT_REFUSALS.labels(FAILED_KEYS).inc()
+        proxy_hint.PROXY_HINT.throttled(host, request.headers.getlist("X-Forwarded-For"))
         await throttle_audit.throttled(host, wait)
         raise rate_limited(wait)
     _refuse_again(request, key_hash, host, settings)
@@ -73,13 +74,13 @@ async def _authenticated(
     return principal, key_hash
 
 
-def _limits(principal: Principal, settings: Settings) -> list[rate_limit.Limit]:
+def _limits(principal: Principal, settings: RequestLimitSettings) -> list[rate_limit.Limit]:
     return rate_limit.limits_of(
         principal.key_id, principal.rate_limits, principal.tenant.tenant_id, principal.tenant_quotas, settings
     )
 
 
-def _refuse_again(request: Request, key_hash: str, host: str | None, settings: Settings) -> None:
+def _refuse_again(request: Request, key_hash: str, host: str | None, settings: RequestLimitSettings) -> None:
     """429 without a lookup for a key its own limit refused lately and whose bucket is still
     empty. Elsewhere than where the key may be used the lookup decides, as without this."""
     principal = rate_limit.REFUSED_KEYS.get(key_hash)
@@ -90,7 +91,7 @@ def _refuse_again(request: Request, key_hash: str, host: str | None, settings: S
         _answer(request, verdict)
 
 
-def _within_rate(request: Request, principal: Principal, key_hash: str, settings: Settings) -> None:
+def _within_rate(request: Request, principal: Principal, key_hash: str, settings: RequestLimitSettings) -> None:
     """Take a token from the key's and the tenant's buckets, or answer 429."""
     verdict = rate_limit.BUCKETS.check(_limits(principal, settings))
     if rate_limit.KEY_LIMIT in verdict.refused_by:
@@ -115,7 +116,7 @@ def require(scope: str) -> Callable[..., Awaitable[Principal]]:
     async def check(
         request: Request,
         credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer)],
-        settings: ApiSettings,
+        settings: RequestLimits,
     ) -> Principal:
         host = request.client.host if request.client else None
         token = credentials.credentials if credentials else None

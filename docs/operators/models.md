@@ -209,7 +209,8 @@ deployment that alternates between models does not load and unload one on every 
   before the ones it does, then the one least recently used, weighted by how long it took to load
   (a slow model stays longer).
 - **Models that can never fit** (larger than the budget left beside the warm models) are not
-  registered as loadable, so the planner does not route to them on that worker. A load that
+  registered as loadable, so the planner does not route to them on that worker, and the worker
+  logs a warning ([below](#an-installed-model-is-not-offered)). A load that
   could not fit even with every other model unloaded unloads nothing.
 - **Aligners.** At most `ALIGNERS_KEPT` (2) aligners stay loaded, one per language. When a job's
   language is known, its aligner loads before the alignment stage is timed; if that load fails,
@@ -225,6 +226,31 @@ deployment that alternates between models does not load and unload one on every 
 
 A worker also prefers jobs whose models it has loaded: see
 [the queue](../architecture/queue.md#claim) (`CLAIM_AFFINITY_MAX_SKIP_SECS`).
+
+### An installed model is not offered
+
+A request answers `422 unsupported_language` ("No installed model covers this language") or
+`model_unavailable`, and `models list` shows the model as installed. The usual cause is its size: an
+inference worker leaves out a model that needs more than its memory budget, and to the API such a
+model is not installed. Look in two places:
+
+- the worker's log: one warning for each model it leaves out, at start or at the first heartbeat
+  after the model was installed, such as `whisper-base is installed but does not fit this worker's
+  memory budget`, with what the model needs, the budget and the settings that change them;
+- `specivo-speech doctor --process daemon`, the check `model_budget`, which says the same.
+
+Then change one of these:
+
+| Setting | When |
+|---|---|
+| `WHISPER_BATCH_SIZE` | A Whisper model. Its decode memory follows the batch (default 16): on a CPU set `4`, which costs no speed |
+| `GIGAAM_BATCH_SIZE` | A GigaAM model, with a batch above 4 |
+| `WORKER_MEMORY_BUDGET_MB` | The CPU or Apple MPS. `0` is 75 % of the container's memory limit or of the machine's memory: raise the limit, or set the budget yourself |
+| `WORKER_GPU_MEMORY_BUDGET_MB` | A CUDA card. `0` is 90 % of it |
+| `WARM_MODELS` | The warning says that warm models hold a part of the budget, or need memory kept free to decode |
+
+When neither place names the model, some live worker of the pool does not have it: install the same
+models on every worker ([Models the API routes to](../architecture/model-routing.md#installed-and-available)).
 
 ### The catalogue's memory figures
 

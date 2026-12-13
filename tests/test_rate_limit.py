@@ -11,7 +11,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import Engine, event, update
 
-from specivo_speech.api import rate_limit
+from specivo_speech.api import proxy_hint, rate_limit
 from specivo_speech.core import keys
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
@@ -143,7 +143,11 @@ class TestAuthThrottle:
             throttle.failed(_try("198.51.100.7", "bad-hash"), BUDGET)
         assert throttle.refused(_try("198.51.100.7", "good-hash"), BUDGET) is None
         assert throttle.refused(_try("198.51.100.7", "other-hash"), BUDGET) is not None
-        clock.now += rate_limit.KNOWN_GOOD_SECS + 1
+        clock.now += 23 * 3600  # a nightly client
+        for _ in range(3):
+            throttle.failed(_try("198.51.100.7", "bad-hash"), BUDGET)
+        assert throttle.refused(_try("198.51.100.7", "good-hash"), BUDGET) is None
+        clock.now += 3600 + 1
         for _ in range(3):
             throttle.failed(_try("198.51.100.7", "bad-hash"), BUDGET)
         assert throttle.refused(_try("198.51.100.7", "good-hash"), BUDGET) is not None  # no longer known
@@ -459,5 +463,50 @@ class TestFailedLookups:
         bad = {"Authorization": "Bearer ssk_not_a_key_at_all_000000000000000000"}
         assert error(await client.get("/v1/models", headers=bad), 401)["code"] == "unauthorized"
 
+    async def test_a_proxy_that_is_not_trusted_is_warned_of(
+        self, client: AsyncClient, tight: None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        bad = {"Authorization": "Bearer ssk_not_a_key_at_all_000000000000000000", "X-Forwarded-For": "203.0.113.77"}
+        warned = lambda: [r.getMessage() for r in caplog.records if r.name == "api.auth"]  # noqa: E731
+        for _ in range(2):
+            await client.get("/v1/models", headers=bad)
+        assert warned() == []  # not throttled yet
+        for _ in range(3):
+            assert (await client.get("/v1/models", headers=bad)).status_code == 429
+        (message,) = warned()
+        assert "FORWARDED_ALLOW_IPS" in message
+        assert "203.0.113.77" not in message and "ssk_" not in message
+
+    @pytest.mark.parametrize("trusted", [True, False])
+    async def test_the_warning_follows_uvicorns_decision(
+        self, client: AsyncClient, tight: None, caplog: pytest.LogCaptureFixture, trusted: bool
+    ) -> None:
+        from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+        from specivo_speech.api.main import app
+
+        proxied = ProxyHeadersMiddleware(app, "192.0.2.1" if trusted else "127.0.0.1")  # ty: ignore[invalid-argument-type]
+        transport = ASGITransport(app=proxied, client=("192.0.2.1", 40000))  # ty: ignore[invalid-argument-type]
+        bad = {"Authorization": "Bearer ssk_not_a_key_at_all_000000000000000000", "X-Forwarded-For": "203.0.113.77"}
+        async with AsyncClient(transport=transport, base_url="http://test") as relayed:
+            for _ in range(3):
+                resp = await relayed.get("/v1/models", headers=bad)
+        assert resp.status_code == 429
+        assert any(r.name == "api.auth" for r in caplog.records) is not trusted
+
     def test_the_test_key_constant(self) -> None:
         assert TEST_API_KEY.startswith("ssk_")
+
+
+def test_the_proxy_warning_comes_at_most_once_an_hour(caplog: pytest.LogCaptureFixture) -> None:
+    clock = FakeClock()
+    hint = proxy_hint.ProxyHint(clock)
+    hint.throttled("192.0.2.1", [])  # no header: no proxy
+    hint.throttled("203.0.113.7", ["203.0.113.7, 192.0.2.9"])  # taken from the header: the peer is trusted
+    assert caplog.records == []
+    for _ in range(3):
+        hint.throttled("192.0.2.1", ["203.0.113.7"])
+    assert len(caplog.records) == 1
+    clock.now += proxy_hint.INTERVAL_SECS
+    hint.throttled("192.0.2.1", ["203.0.113.7"])
+    assert len(caplog.records) == 2

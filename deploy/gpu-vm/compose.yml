@@ -179,8 +179,10 @@ services:
       - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # This machine only, for a reverse proxy on it; HTTP_BIND is the host address that
+    # publishes it elsewhere (a private one, or 0.0.0.0 for every interface).
     ports:
-      - "${HTTP_PORT:-8000}:8000"
+      - "${HTTP_BIND:-127.0.0.1}:${HTTP_PORT:-8000}:8000"
     networks: [default, db_net, metrics_api]
     depends_on:
       migrate: {condition: service_completed_successfully}

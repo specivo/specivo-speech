@@ -218,6 +218,57 @@ def test_a_bad_log_setting_stops_the_start() -> None:
         DaemonSettings(LOG_FORMAT="xml")  # ty: ignore[invalid-argument-type]
 
 
+# -- the process name ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("worker_pools", "name"),
+    [
+        ("media", "media"),
+        ("inference", "daemon"),
+        ("gpu", "daemon"),
+        ("gpu,cpu", "daemon"),
+        ("inference,media", "daemon+media"),
+        ("media,gpu", "daemon+media"),
+    ],
+)
+def test_a_worker_is_named_after_its_pools(monkeypatch: pytest.MonkeyPatch, worker_pools: str, name: str) -> None:
+    """The same name in the log lines, ``speech_build_info`` and the spans' service name."""
+    from specivo_speech.workers import daemon_main
+
+    monkeypatch.setenv("WORKER_POOLS", worker_pools)
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    services: list[str] = []
+    logged: list[str] = []
+
+    def run() -> None:
+        handler = next(h for h in root.handlers if h not in before)
+        logged.append(json.loads(handler.format(_record()))["process"])
+
+    monkeypatch.setattr(daemon_main, "_run", run)
+    monkeypatch.setattr(tracing, "setup", lambda process, settings: services.append(process))
+    monkeypatch.setattr(daemon_main, "serve", lambda *args: (False, 0))
+    monkeypatch.setattr(daemon_main, "mark_stopped", lambda worker_id: None)
+    monkeypatch.setattr(daemon_main, "prime_metrics", lambda pools, manager: None)
+    monkeypatch.setattr("specivo_speech.store.engine.dispose_sync", lambda: None)
+    root = logging.getLogger()
+    before, level = list(root.handlers), root.level
+    metrics.BUILD_INFO.clear()
+    try:
+        daemon_main.main()
+        settings = DaemonSettings()
+        config = QueueConfig.from_settings(settings)
+        daemon_main._serve(settings, daemon_main.Registered(uuid.uuid4(), config, None, None))
+        ((sample,),) = [family.samples for family in metrics.BUILD_INFO.collect()]
+    finally:
+        metrics.BUILD_INFO.clear()
+        for handler in [h for h in root.handlers if h not in before]:
+            root.removeHandler(handler)
+        root.setLevel(level)
+    assert (logged, services, sample.labels["process"]) == ([name], [name], name)
+    assert metrics.label(name) == name
+
+
 # -- tracing ---------------------------------------------------------------------------
 
 

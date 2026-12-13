@@ -69,8 +69,10 @@ the database. Only key-shaped tokens (`ssk_...`) are counted, since only those c
 Each client address and key prefix gets a burst of `AUTH_FAILURE_BURST` (10) failed lookups,
 refilled at `AUTH_FAILURES_PER_MINUTE` (30; 0 turns the throttle off), and each address ten
 times that across all prefixes. IPv6 addresses count by /64, and requests without an IP address
-share one bucket. A key that authenticated in the last 10 minutes passes the throttle until its
-first failed lookup, so clients behind a shared proxy keep working. Throttled addresses are
+share one bucket. A key that authenticated in the last 24 hours passes the throttle until its
+first failed lookup, so clients behind a shared proxy keep working; every request still looks the key
+up. A throttled request with `X-Forwarded-For` from a peer outside `FORWARDED_ALLOW_IPS` logs a
+warning, at most one an hour ([Quotas and limits](../operators/quotas.md#the-throttle-of-failed-keys)). Throttled addresses are
 written to the [audit log](audit-log.md) (`auth.throttled`), at most one row per address a
 minute and 30 rows a minute per process (the rest are counted in `auth.throttle_suppressed`). The buckets live in each process's memory.
 

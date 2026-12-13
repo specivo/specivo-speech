@@ -153,8 +153,8 @@ def claim(config: FetchConfig, batch: int) -> list[Claimed]:
     return claimed
 
 
-def _log_final_failure(file_id: uuid.UUID, attempts: int, error: str | None) -> None:
-    log.warning("Fetch of file %s failed for good after %d attempts (%s)", file_id, attempts, error)
+def _log_final_failure(file_id: uuid.UUID, attempts: int, code: str | None) -> None:
+    log.warning("Fetch of file %s failed for good after %d attempts (%s)", file_id, attempts, code)
 
 
 # -- one attempt ----------------------------------------------------------------------

@@ -1,8 +1,12 @@
-"""Settings of webhooks (part of ``core.settings``, which uses ``WebhookSettings`` as a base).
+"""Settings of webhooks (part of ``core.settings``, which uses two of them as bases).
 
-- ``WebhookSettings``: the secret key that seals signing secrets, the egress rules (the
-  deployment's allowance and what a tenant without its own gets), the per-tenant limits of
-  the API (endpoints, test and redeliver calls), and delivery (the housekeeper).
+- ``SecretKeySettings``: the secret key that seals signing secrets.
+- ``EgressSettings``: the egress rules (the deployment's allowance and what a tenant without
+  its own gets). The API checks a URL against them at registration, the housekeeper again
+  before it connects.
+- ``WebhookApiSettings``: both of these and the per-tenant limits of the API (endpoints,
+  test and redeliver calls).
+- ``WebhookDeliverySettings``: both of these and delivery (the housekeeper).
 """
 
 from __future__ import annotations
@@ -68,13 +72,8 @@ class SecretKeySettings(SettingsBase):
         return current, tuple(k.strip() for k in previous.split(",") if k.strip())
 
 
-class WebhookSettings(SecretKeySettings):
-    """Webhooks (``webhooks``): secrets at rest, the egress rules, and delivery.
-
-    The API reads the secret key (to seal a new endpoint's signing secret), the egress
-    rules (to check a URL at registration) and the per-tenant limit; the housekeeper reads
-    all of it (it delivers).
-    """
+class EgressSettings(SettingsBase):
+    """Where the service may send a request to (``net.egress``)."""
 
     model_config = _COMMON
 
@@ -91,19 +90,44 @@ class WebhookSettings(SecretKeySettings):
     # ``none`` (public addresses only). A tenant's own allowance only narrows the
     # deployment's, never widens it. Added in 0.3.0.
     egress_tenant_default: Literal["inherit", "none"] = Field(default="inherit", alias="EGRESS_TENANT_DEFAULT")
+
+    @field_validator("egress_allow_cidrs")
+    @classmethod
+    def _networks(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        import ipaddress
+
+        try:
+            return tuple(str(ipaddress.ip_network(cidr, strict=False)) for cidr in v)
+        except ValueError as exc:
+            raise ValueError(f"EGRESS_ALLOW_CIDRS: {exc}") from exc
+
+
+class WebhookApiSettings(SecretKeySettings, EgressSettings):
+    """What the API reads: whether it takes endpoints, and how many of them and of their
+    `test` and `redeliver` calls a tenant may have."""
+
+    model_config = _COMMON
+
+    # Take webhook endpoints. False answers 503 `webhooks_unavailable`; the local profile
+    # sets it (it delivers none). Added in 0.4.0.
+    webhooks_enabled: EnvFlag = Field(default=True, alias="WEBHOOKS_ENABLED")
     webhook_max_endpoints_per_tenant: int = Field(default=20, ge=1, le=1000, alias="WEBHOOK_MAX_ENDPOINTS_PER_TENANT")
     # `POST .../test` and `POST .../redeliver` of one tenant together, per minute over
     # all API processes (a bucket in the database, besides the general request limits); 0: no own
     # limit. Added in 0.3.0.
     webhook_sends_per_minute: int = Field(default=10, ge=0, le=100_000, alias="WEBHOOK_SENDS_PER_MINUTE")
-    # Housekeeper: `file.expiring` this many hours before a file's `expires_at`, to tenants
+
+
+class WebhookDeliverySettings(SecretKeySettings, EgressSettings):
+    """What the housekeeper reads: it is the only process that delivers."""
+
+    model_config = _COMMON
+
+    # False: this housekeeper delivers none.
+    webhook_delivery_enabled: EnvFlag = Field(default=True, alias="WEBHOOK_DELIVERY_ENABLED")
+    # `file.expiring` this many hours before a file's `expires_at`, to tenants
     # with an endpoint subscribed to it; 0: never sent. Added in 0.3.0.
     webhook_file_expiring_hours: float = Field(default=24.0, ge=0, le=24 * 30, alias="WEBHOOK_FILE_EXPIRING_HOURS")
-    # API: take webhook endpoints. False answers 503 `webhooks_unavailable`; the local profile
-    # sets it (it delivers none). Added in 0.4.0.
-    webhooks_enabled: EnvFlag = Field(default=True, alias="WEBHOOKS_ENABLED")
-    # Housekeeper: deliver webhooks (the only process that does since 0.2.0).
-    webhook_delivery_enabled: EnvFlag = Field(default=True, alias="WEBHOOK_DELIVERY_ENABLED")
     # One attempt: connect, send and the answer's status, all within this time.
     webhook_timeout_secs: float = Field(default=10.0, ge=1, le=60, alias="WEBHOOK_TIMEOUT_SECS")
     webhook_retry_schedule: Annotated[tuple[float, ...], BeforeValidator(_comma_list), NoDecode] = Field(
@@ -119,16 +143,6 @@ class WebhookSettings(SecretKeySettings):
     webhook_disable_after_days: float = Field(default=3.0, gt=0, alias="WEBHOOK_DISABLE_AFTER_DAYS")
     # Delivery rows are deleted this long after they were made.
     webhook_deliveries_keep_days: float = Field(default=30.0, gt=0, alias="WEBHOOK_DELIVERIES_KEEP_DAYS")
-
-    @field_validator("egress_allow_cidrs")
-    @classmethod
-    def _networks(cls, v: tuple[str, ...]) -> tuple[str, ...]:
-        import ipaddress
-
-        try:
-            return tuple(str(ipaddress.ip_network(cidr, strict=False)) for cidr in v)
-        except ValueError as exc:
-            raise ValueError(f"EGRESS_ALLOW_CIDRS: {exc}") from exc
 
     @field_validator("webhook_retry_schedule")
     @classmethod

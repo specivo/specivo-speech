@@ -33,7 +33,7 @@ from specivo_speech.api.auth import Principal
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, retry_later
 from specivo_speech.api.v1.services import admission
 from specivo_speech.core import quotas
-from specivo_speech.core.settings import get_settings
+from specivo_speech.core.settings_limits import RequestLimitSettings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin, lock_refused
 from specivo_speech.store.repos import consumption, recognize_calls
@@ -55,23 +55,25 @@ class Call:
     left_secs: float
 
 
-def _reserve(conn: Connection, tenant: TenantContext, held: object, call: Call) -> ApiError | None:
+def _reserve(
+    conn: Connection, tenant: TenantContext, held: object, call: Call, settings: RequestLimitSettings
+) -> ApiError | None:
     """Add the call's row, or say why not (nothing is written then)."""
     recognize_calls.lock(conn, tenant, min(MAX_WAIT_SECS, max(0.1, call.left_secs / 2)))
     used = consumption.recognized_audio(conn, tenant)
-    over = admission.recognize_over(held, get_settings(), used.total, call.audio_ms)
+    over = admission.recognize_over(held, settings, used.total, call.audio_ms)
     if over is None:
         recognize_calls.reserve(conn, tenant, call.id, call.audio_ms, call.deadline_secs + GRACE_SECS)
         return None
-    if admission.recognize_over(held, get_settings(), used.recorded, call.audio_ms) is not None:
+    if admission.recognize_over(held, settings, used.recorded, call.audio_ms) is not None:
         return admission.quota_exceeded(conn, over, "day")
     return admission.calls_in_flight(over, math.ceil(call.deadline_secs))
 
 
-async def reserve(principal: Principal, call: Call) -> bool:
+async def reserve(principal: Principal, call: Call, settings: RequestLimitSettings) -> bool:
     """Count this call from now on, or refuse it. False: the tenant has no such quota, so
     there is nothing to give back."""
-    held, settings = principal.tenant_quotas, get_settings()
+    held = principal.tenant_quotas
     if not quotas.limit(held, quotas.RECOGNIZE_SECONDS_PER_DAY, settings):
         return False
     alone = admission.recognize_over(held, settings, 0, call.audio_ms)
@@ -79,7 +81,7 @@ async def reserve(principal: Principal, call: Call) -> bool:
         raise admission.never_fits(alone)
     try:
         async with abegin(principal.tenant) as conn:
-            refused = await conn.run_sync(_reserve, principal.tenant, held, call)
+            refused = await conn.run_sync(_reserve, principal.tenant, held, call, settings)
     except DBAPIError as exc:
         if not lock_refused(exc):
             raise

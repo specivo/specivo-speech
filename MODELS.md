@@ -184,8 +184,7 @@ downloaded to check them):
     neither the card nor any file of the repository states a licence: unknown, `experimental`.
 - **Whisper:** OpenAI's repository states that the code and the model weights are released under
   the MIT licence (https://github.com/openai/whisper/blob/main/LICENSE); the CTranslate2
-  conversions the catalogue pins carry the hub tag `license: mit`. The repository of
-  `whisper-large-v3-turbo`'s conversion has moved on the hub (the old name redirects).
+  conversions the catalogue pins carry the hub tag `license: mit`.
 - **GigaAM v4:** the publisher's repository is MIT (https://github.com/salute-developers/GigaAM)
   and its README lists the `v4_ctc` checkpoint; the publisher's hub card for the same weights,
   `ai-sage/GigaAM-v4`, says `license: mit`.

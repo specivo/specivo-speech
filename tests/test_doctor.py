@@ -6,6 +6,7 @@ import json
 import os
 import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -214,6 +215,33 @@ def test_the_media_checks(monkeypatch) -> None:
     assert media.ffmpeg_version().status is FAIL
     monkeypatch.setattr(media, "_LINUX", False)
     assert media.landlock("required").status is SKIP and media.landlock("required").strict
+
+
+def test_an_inference_worker_is_warned_of_models_too_large_for_it(monkeypatch, environ, tmp_path: Path) -> None:
+    from specivo_speech.core.settings import DaemonSettings
+
+    monkeypatch.setattr(
+        "specivo_speech.registry.installed.loadable_ids", lambda cat, models_dir, devices: ["whisper-base"]
+    )
+
+    def checked(process: str = "daemon", **env: Any) -> list[Result]:
+        return cli.model_checks(process, DaemonSettings(DEVICE="cpu", WORKER_MEMORY_BUDGET_MB="2937", **env))
+
+    environ.setenv("MODELS_DIR", str(tmp_path))
+    (found,) = checked()
+    assert (found.name, found.status) == ("model_budget", WARN)
+    assert "whisper-base is installed but does not fit" in found.detail and "WHISPER_BATCH_SIZE" in found.detail
+    assert [r.status for r in checked(WHISPER_BATCH_SIZE="4")] == [PASS]
+    assert [r.status for r in checked(WARM_MODELS="no-such-model")] == [FAIL]
+    (warm,) = checked(WARM_MODELS="whisper-base")
+    assert warm.status is FAIL and "does not fit" in warm.detail
+    (absent,) = checked(WARM_MODELS="whisper-small")
+    assert absent.status is FAIL and "whisper-small cannot be loaded" in absent.detail
+    assert [r.status for r in checked("local")] == [WARN]
+    environ.setenv("MODELS_DIR", str(tmp_path / "missing"))
+    assert [r.status for r in checked()] == [FAIL]
+    assert checked("media", WORKER_POOLS="media") == [] == checked(WORKER_POOLS="media")
+    assert cli.model_checks("api", object()) == []
 
 
 def test_the_database_checks_without_a_connection() -> None:
@@ -553,11 +581,7 @@ def test_the_connection_checks_of_each_process(db, environ, process: str) -> Non
     environ.setenv("ENVIRONMENT", "development")
     with guard.unguarded():
         s = cli._settings(process)
-        # The production path: the pool settings are the process's own, the database settings
-        # come from _database_settings (the realtime worker's connect with the API's).
         results = {r.name: r for r in cli._database_checks(process, s)}
-        # The configuration checks read the database URL of the same settings (the realtime
-        # worker has none of its own: it connects with the API's).
         configured = {r.name for r in cli.config_checks(process, s)}
     expected = {"db_tls", "db_pooler", "db_connections", "db_migration_path", "db_role_timeouts"}
     if process == "daemon":

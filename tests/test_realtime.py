@@ -19,11 +19,11 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from specivo_speech.core import keys
-from specivo_speech.core.settings import ConfigurationError, RealtimeSettings, get_settings
+from specivo_speech.core.settings import ConfigurationError, RealtimeSettings
 from specivo_speech.realtime.main import create_app
 from specivo_speech.realtime.service import Recognition, RecognizeService, Word, model_entry
 from specivo_speech.store.engine import begin as begin_db
-from tests.conftest import Tenant, get_test_settings
+from tests.conftest import Tenant
 
 URL = "/v1/recognize"
 
@@ -100,7 +100,6 @@ def _make(db_session, recognizer=None, ready=True, **cfg):
     if ready:
         service.mark_ready()
     app = create_app(service=service, settings=settings)
-    app.dependency_overrides[get_settings] = get_test_settings
     return app, service
 
 
@@ -758,3 +757,40 @@ async def test_keep_warm_round_writes_no_file(monkeypatch):
         monkeypatch.setattr(tempfile, name, forbidden)
     assert await service.keep_warm_once(asyncio.Semaphore(2)) is True
     assert opened == []
+
+
+# --- settings --------------------------------------------------------------------
+
+
+async def test_the_worker_never_reads_the_apis_settings(db_session, recognize_key, monkeypatch) -> None:
+    """A value only the API or the housekeeper uses does not stop this process."""
+    from specivo_speech.core import settings as core_settings
+
+    for name, value in {"ROUTING_RULES": "[unclosed", "RETENTION_JOB_DAYS": "-1", "WEBHOOK_TIMEOUT_SECS": "0"}.items():
+        monkeypatch.setenv(name, value)
+    core_settings.get_settings.cache_clear()
+    with pytest.raises(ConfigurationError):
+        core_settings.get_settings()
+    app, _ = _make(db_session)
+    async with _client(app) as c:
+        resp = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+    assert resp.status_code == 200, resp.text
+
+
+async def test_the_failed_key_throttle_is_the_workers_own(db_session) -> None:
+    app, _ = _make(db_session, auth_failures_per_minute=6, auth_failure_burst=1)
+    bad = _h("ssk_not_a_key_at_all_000000000000000000")
+    async with _client(app) as c:
+        assert [(await c.post(URL, content=_wav(), headers=bad)).status_code for _ in range(2)] == [401, 429]
+
+
+def test_the_command_refuses_to_start_without_a_real_password(monkeypatch) -> None:
+    from specivo_speech.realtime import __main__ as command
+
+    monkeypatch.setattr(command.logs, "configure", lambda *a: None)
+    monkeypatch.setattr(command.uvicorn, "run", lambda *a, **kw: pytest.fail("started"))
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db.example.test/speech")
+    monkeypatch.setenv("DATABASE_PASSWORD", "devpassword")
+    with pytest.raises(ConfigurationError, match="DATABASE_PASSWORD"):
+        command.main()

@@ -37,6 +37,7 @@ Each is `pass`, `warn`, `fail` or `skip` (not applicable here, e.g. not Linux).
 | `landlock` | daemon, media, realtime | ABI below 4 with `required` | ABI below 6; below 4 with `best_effort` |
 | `seccomp_filter` | daemon, media, realtime | the launcher's self-test fails, with `required` | it fails, with `best_effort` |
 | `ffmpeg_version` | daemon, media, realtime | `ffmpeg -version` fails | older than 7.1, or no version. The version is read by running `ffmpeg -version` through the media runner and its sandbox, as every tool run |
+| `model_budget` | a worker of an inference pool, local | the catalogue or the models directory cannot be read, or a model of `WARM_MODELS` cannot be loaded | Added in 0.4.0. An installed model does not fit the worker's memory budget, so no job can use it ([An installed model is not offered](models.md#an-installed-model-is-not-offered)). It counts as the worker does at start and loads no model |
 | `database` | all | cannot connect | |
 | `schema` | all | not at this version's head | |
 | `db_role` | all | a superuser; the process's role lacks a right | the schema owner; another role than the process's (a daemon's follows `WORKER_POOLS`: `speech_media` for the media pool alone, else `speech_worker`); more rights than the matrix |
@@ -60,7 +61,7 @@ The connection checks are explained on [The database](database.md#what-doctor-ch
 
 Added in 0.4.0. `specivo-speech doctor --process local [--data-dir DIR]` checks
 [the local profile](local-profile.md) with checks of its own, besides `user`, `sandbox_mode`,
-`landlock`, `seccomp_filter`, `ffmpeg_version` and `schema` from the table. It changes nothing and
+`landlock`, `seccomp_filter`, `ffmpeg_version`, `model_budget` and `schema` from the table. It changes nothing and
 can run while the service does. On macOS, which has no sandbox for the media tools,
 `sandbox_mode` is a warning here and not a failure
 ([what that means](local-profile.md#transcribe-only-files-you-trust)).

@@ -5,10 +5,9 @@ This module (with its parts ``core.settings_limits``, ``core.settings_observabil
 place of the package that reads the environment. Variable names and
 defaults are the ones the processes used before they shared this module.
 
-- ``Settings``: the API (and the database and keys the realtime worker shares with it).
-  Cached by ``get_settings()``.
-- ``RealtimeSettings``: the realtime recognize worker. Cached by
-  ``get_realtime_settings()``.
+- ``Settings``: the API. Cached by ``get_settings()``.
+- ``RealtimeSettings``: the realtime recognize worker, with the database and the limits of
+  API keys it needs of its own. Cached by ``get_realtime_settings()``.
 - ``DaemonSettings``: the batch daemon. Not cached: ``load_daemon_settings()`` reads the
   environment on every call, as the daemon always did (an operator restarting with a new
   environment, or a test changing a variable, sees the current value).
@@ -26,16 +25,16 @@ defaults are the ones the processes used before they shared this module.
 - ``BlobSettings``: the blob store, a local directory or S3 (API, daemons, housekeeper).
 - ``BlobSweepSettings``: the orphan sweep of the blob store (housekeeper only).
 - ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
-- ``WebhookSettings`` (in ``core.settings_webhooks``): the secret key, the egress rules,
-  the per-tenant webhook limits and webhook delivery (API and housekeeper; never the
-  daemons or the realtime worker).
+- ``WebhookApiSettings`` and ``WebhookDeliverySettings`` (in ``core.settings_webhooks``):
+  what the API checks at registration, and what the housekeeper delivers with; both hold
+  the secret key and the egress rules (never the daemons or the realtime worker).
 - ``UrlFetchSettings`` (in ``core.settings_fetch``): fetch by URL, its allow-list and limits
   (API and housekeeper). Added in 0.4.0.
 - ``RetentionSettings``: retention defaults and caps (API, housekeeper, ``tenants set``).
 - ``HousekeeperSettings``: the housekeeper process (sweeps, purges, webhook delivery).
-- ``QuotaSettings`` and ``MediaBudgetSettings`` (in ``core.settings_limits``, part of this
-  module): the tenant quotas' defaults, the queue ceiling, the failed-key throttle, and
-  the time budget of a file judged by its size.
+- ``QuotaSettings``, ``RequestLimitSettings`` and ``MediaBudgetSettings`` (in
+  ``core.settings_limits``, part of this module): the tenant quotas' defaults, the queue
+  ceiling, the failed-key throttle, and the time budget of a file judged by its size.
 - ``ApiPoolSettings`` and ``RealtimePoolSettings`` (in ``core.settings_database``): the
   database connection pools of the API and the realtime worker.
 - ``ObservabilitySettings`` (in ``core.settings_observability``, part of every process's
@@ -87,12 +86,13 @@ from specivo_speech.core.settings_limits import (
     AudioQuotaSettings,
     MediaBudgetSettings,
     QuotaSettings,
+    RequestLimitSettings,
     RunningLimitSettings,
 )
 from specivo_speech.core.settings_observability import ObservabilitySettings
 from specivo_speech.core.settings_pools import InferencePoolSettings
 from specivo_speech.core.settings_remote import RemoteCallSettings, RemoteEngineSettings
-from specivo_speech.core.settings_webhooks import WebhookSettings
+from specivo_speech.core.settings_webhooks import WebhookApiSettings, WebhookDeliverySettings
 
 # GigaAM's short form takes up to about 25 s per call; one recognition window never goes
 # beyond it. Longer audio is cut at pauses into windows (pipeline.windowing).
@@ -299,7 +299,7 @@ class Settings(
     ProxySettings,
     BlobSettings,
     JobSettings,
-    WebhookSettings,
+    WebhookApiSettings,
     UrlFetchSettings,
     RemoteEngineSettings,
     RetentionSettings,
@@ -398,10 +398,20 @@ class SandboxSettings(SettingsBase):
     media_sandbox: SandboxMode = Field(default=_default_media_sandbox(), alias="MEDIA_SANDBOX")
 
 
-class RealtimeSettings(ProxySettings, SandboxSettings, RealtimePoolSettings, ObservabilitySettings):
-    """The realtime recognize worker (database and keys: ``Settings``)."""
+class RealtimeSettings(
+    ProxySettings,
+    SandboxSettings,
+    RequestLimitSettings,
+    RealtimePoolSettings,
+    ObservabilitySettings,
+    DatabaseSettings,
+):
+    """The realtime recognize worker. It reads API keys and writes usage records, so it has the
+    database and the limits of a key; nothing else of the API's settings."""
 
     model_config = _COMMON
+
+    migrate_on_start: bool = Field(default=True, alias="MIGRATE_ON_START")  # as for the API
 
     host: str = Field(default="0.0.0.0", alias="REALTIME_HOST")
     port: int = Field(default=8000, alias="REALTIME_PORT")
@@ -692,7 +702,7 @@ class DaemonSettings(
 ):
     """The batch daemon (inference and media workers).
 
-    No webhook, egress or blob sweep settings (``WebhookSettings``, ``BlobSweepSettings``):
+    No webhook, egress or blob sweep settings (``core.settings_webhooks``, ``BlobSweepSettings``):
     since 0.2.0 only the housekeeper delivers webhooks and sweeps blobs, and since 0.3.0 a
     daemon neither reads nor checks those variables, so an invalid value there does not stop
     it. A daemon writes job events to the outbox, which the housekeeper renders and signs.
@@ -750,7 +760,7 @@ class HousekeeperSettings(
     RetentionSettings,
     BlobSweepSettings,
     BlobSettings,
-    WebhookSettings,
+    WebhookDeliverySettings,
     UrlFetchSettings,
     InferencePoolSettings,
     QuotaSettings,

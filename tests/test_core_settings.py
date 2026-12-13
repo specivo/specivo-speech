@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -270,8 +271,14 @@ def test_invalid_routing_rules_are_refused(clean_env, raw: str) -> None:
 # --- database password rule --------------------------------------------------------
 
 
-@pytest.mark.parametrize("password", [None, "", "devpassword"])
-@pytest.mark.parametrize("cls", [DatabaseSettings, Settings, DaemonSettings])
+def _local_profile_passwords() -> list[str]:
+    """Every default password of deploy/local."""
+    text = (Path(__file__).parents[1] / "deploy" / "local" / "compose.yml").read_text()
+    return sorted(set(re.findall(r"PASSWORD\w*:-([^}]+)\}", text)))
+
+
+@pytest.mark.parametrize("password", [None, "", *_local_profile_passwords()])
+@pytest.mark.parametrize("cls", [DatabaseSettings, Settings, DaemonSettings, HousekeeperSettings, RealtimeSettings])
 def test_outside_development_a_real_password_is_required(clean_env, cls, password: str | None) -> None:
     clean_env.setenv("ENVIRONMENT", "production")
     if password is not None:
@@ -280,13 +287,14 @@ def test_outside_development_a_real_password_is_required(clean_env, cls, passwor
         cls().require_database_password()
 
 
-def test_a_real_password_is_accepted(clean_env: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("password", ["a-real-secret", "dev-api-password-7Qx", "my-dev-api-password"])
+def test_a_real_password_is_accepted(clean_env: pytest.MonkeyPatch, password: str) -> None:
     clean_env.setenv("ENVIRONMENT", "production")
-    clean_env.setenv("DATABASE_PASSWORD", "a-real-secret")
+    clean_env.setenv("DATABASE_PASSWORD", password)
     DatabaseSettings().require_database_password()
 
 
-@pytest.mark.parametrize("password", [None, "devpassword"])
+@pytest.mark.parametrize("password", [None, *_local_profile_passwords()])
 def test_development_accepts_the_development_password(clean_env, password: str | None) -> None:
     clean_env.setenv("ENVIRONMENT", "development")
     if password is not None:
@@ -614,14 +622,12 @@ def test_bad_blob_sweep_settings_are_refused(clean_env: pytest.MonkeyPatch, name
 # --- settings a process does not use: the daemons ignore the housekeeper's ---------------------
 
 # An invalid value of each setting the housekeeper (and partly the API) reads but no daemon
-# does: the webhook secret key, the egress rules, the webhook limits and delivery, the blob
-# sweep. (WEBHOOK_ALLOW_HTTP_LOOPBACK and WEBHOOK_DELIVERY_ENABLED are flags: every value is valid.)
+# does: the webhook secret key, the egress rules, webhook delivery, the blob sweep.
+# (WEBHOOK_ALLOW_HTTP_LOOPBACK and WEBHOOK_DELIVERY_ENABLED are flags: every value is valid.)
 _HOUSEKEEPER_ONLY_INVALID = {
     "SPEECH_SECRET_KEY": "too-short",
     "EGRESS_ALLOW_CIDRS": "not-a-network",
     "EGRESS_TENANT_DEFAULT": "everything",
-    "WEBHOOK_MAX_ENDPOINTS_PER_TENANT": "0",
-    "WEBHOOK_SENDS_PER_MINUTE": "-1",
     "WEBHOOK_FILE_EXPIRING_HOURS": "-1",
     "WEBHOOK_TIMEOUT_SECS": "0",
     "WEBHOOK_RETRY_SCHEDULE": "soon",
@@ -643,8 +649,16 @@ _HOUSEKEEPER_ONLY_INVALID = {
 }
 
 
-# The API's own job settings, which no daemon reads either (it plans and fixes the attempts).
-_API_ONLY_INVALID = {"ROUTING_RULES": "[unclosed", "MAX_FILE_RETRIES": "-1"}
+# The API's own: the job settings (it plans a job and fixes its attempts) and the limits of
+# webhook endpoints.
+_API_ONLY_INVALID = {
+    "ROUTING_RULES": "[unclosed",
+    "MAX_FILE_RETRIES": "-1",
+    "WEBHOOK_MAX_ENDPOINTS_PER_TENANT": "0",
+    "WEBHOOK_SENDS_PER_MINUTE": "-1",
+}
+# Delivery: the housekeeper's alone.
+_DELIVERY_INVALID = {k: v for k, v in _HOUSEKEEPER_ONLY_INVALID.items() if k.startswith("WEBHOOK_")}
 
 
 @pytest.mark.parametrize(("name", "value"), sorted({**_HOUSEKEEPER_ONLY_INVALID, **_API_ONLY_INVALID}.items()))
@@ -671,11 +685,72 @@ def test_the_housekeeper_refuses_an_invalid_value(clean_env: pytest.MonkeyPatch,
         HousekeeperSettings()
 
 
-@pytest.mark.parametrize(("name", "value"), sorted(_API_ONLY_INVALID.items()))
-def test_the_api_still_refuses_an_invalid_job_setting(clean_env: pytest.MonkeyPatch, name: str, value: str) -> None:
+@pytest.mark.parametrize(
+    ("name", "value"),
+    sorted({**_API_ONLY_INVALID, "SPEECH_SECRET_KEY": "too-short", "EGRESS_ALLOW_CIDRS": "not-a-network"}.items()),
+)
+def test_the_api_refuses_an_invalid_value(clean_env: pytest.MonkeyPatch, name: str, value: str) -> None:
     clean_env.setenv(name, value)
     with pytest.raises(ConfigurationError, match=name):
         Settings()
+
+
+def test_webhook_delivery_is_checked_by_the_housekeeper_alone(clean_env: pytest.MonkeyPatch) -> None:
+    assert len(_DELIVERY_INVALID) == 8
+    for name, value in _DELIVERY_INVALID.items():
+        clean_env.setenv(name, value)
+        assert not hasattr(Settings(), name.lower()), name
+
+
+def test_the_housekeeper_ignores_the_apis_webhook_limits(clean_env: pytest.MonkeyPatch) -> None:
+    for name, value in _API_ONLY_INVALID.items():
+        clean_env.setenv(name, value)
+        assert not hasattr(HousekeeperSettings(), name.lower()), name
+
+
+# --- the realtime worker: the database and the limits of a key, nothing else of the API's -----
+
+_NOT_REALTIME_INVALID = {
+    **_HOUSEKEEPER_ONLY_INVALID,
+    **_API_ONLY_INVALID,
+    "RETENTION_JOB_DAYS": "-1",
+    "BLOB_STORE": "tape",
+    "API_DB_POOL_SIZE": "0",
+    "INFERENCE_POOLS": "No Pool",
+    "TENANT_MAX_QUEUED_JOBS": "-1",
+    "IDEMPOTENCY_TTL_SECS": "1",
+}
+
+
+@pytest.mark.parametrize(("name", "value"), sorted(_NOT_REALTIME_INVALID.items()))
+def test_the_realtime_worker_starts_with_an_invalid_setting_it_does_not_read(
+    clean_env: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    from specivo_speech.cli import doctor
+
+    clean_env.setenv(name, value)
+    assert not hasattr(RealtimeSettings(), name.lower())
+    assert isinstance(doctor._settings("realtime"), RealtimeSettings)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("DATABASE_URL", "mysql://db.example.test/speech"),
+        ("DATABASE_POOLER", "sometimes"),
+        ("MIGRATE_ON_START", "perhaps"),
+        ("TENANT_REQUESTS_PER_MINUTE", "-1"),
+        ("TENANT_RECOGNIZE_SECONDS_PER_DAY", "-1"),
+        ("AUTH_FAILURES_PER_MINUTE", "-1"),
+        ("AUTH_FAILURE_BURST", "0"),
+        ("REALTIME_DB_POOL_SIZE", "0"),
+        ("MEDIA_SANDBOX", "maybe"),
+    ],
+)
+def test_the_realtime_worker_refuses_a_bad_value_it_uses(clean_env: pytest.MonkeyPatch, name: str, value: str) -> None:
+    clean_env.setenv(name, value)
+    with pytest.raises(ConfigurationError, match=name):
+        RealtimeSettings()
 
 
 def test_the_daemons_hold_no_webhook_secret(clean_env: pytest.MonkeyPatch) -> None:

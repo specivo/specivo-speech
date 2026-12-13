@@ -5,8 +5,9 @@ catalogue models it can load (installed in ``MODELS_DIR``, adapter importable, d
 listed); the heartbeat keeps that list current. Models load with the first job that
 needs them (``WARM_MODELS`` at start) and stay loaded within the memory budget
 (``engines.pool``); nothing is downloaded. A daemon whose pools are only ``media``
-(``WORKER_POOLS=media``) is a media worker: it never loads a model, and its row says
-``kind = media``. Besides the worker loop the
+(``WORKER_POOLS=media``) is a media worker: it never loads a model, its row says
+``kind = media``, and its metrics, log lines and spans name the process ``media``
+(``core.pools.process_name``). Besides the worker loop the
 daemon runs the lease recovery loop that returns jobs with an expired lease to the queue
 (``queue.recovery``). It makes no outbound calls: webhook delivery, the blob sweep and
 the retention sweeps run in the housekeeper process (``specivo_speech.housekeeper``,
@@ -103,7 +104,8 @@ def wait_for_schema(settings: DaemonSettings, max_wait_secs: float = 60) -> None
 
 def main() -> None:
     """Run the daemon until SIGTERM or SIGINT."""
-    logs.configure("daemon", load_daemon_settings())  # the rest (metrics, tracing) once registered
+    settings = load_daemon_settings()
+    logs.configure(pools.process_name(settings.pools()), settings)  # the rest (metrics, tracing) once registered
     with _shutdown_on_signals():
         _run()
 
@@ -195,6 +197,7 @@ def register(
         )
     if manager is not None:
         log.info("Models this worker can load: %s", ", ".join(installed) or "none (install them: models install)")
+        manager.warn_left_out()
     return worker_id
 
 
@@ -202,7 +205,7 @@ def _model_pool(settings: DaemonSettings) -> Any:
     """The model pool over the catalogue (with the deployment's overlay), within the
     memory budget. Models load with the first job that needs them (``WARM_MODELS`` at
     start, see ``_load_warm``); nothing is downloaded."""
-    from specivo_speech.engines.pool import GIGAAM_DECODE_BATCH_SIZE, Budget, ModelPool
+    from specivo_speech.engines.pool import Budget, ModelPool
     from specivo_speech.engines.threads import apply_torch_threads
     from specivo_speech.registry import catalogue
 
@@ -216,21 +219,7 @@ def _model_pool(settings: DaemonSettings) -> Any:
         settings.aligners_kept,
     )
     models = catalogue.load(settings.models_overlay_dir)
-    return ModelPool(
-        device=settings.device,
-        compute_type=settings.compute_type,
-        catalogue=models,
-        remote=_remote_models(settings, models),
-        models_dir=settings.models_dir,
-        diarize_device=settings.diarize_device,
-        budget=budget,
-        warm=settings.warm_model_ids(),
-        aligners_kept=settings.aligners_kept,
-        whisper_batch_size=settings.whisper_batch_size,
-        gigaam_batch_size=settings.gigaam_batch_size
-        if settings.gigaam_batch_size is not None
-        else GIGAAM_DECODE_BATCH_SIZE,
-    )
+    return ModelPool.from_settings(settings, models, budget, _remote_models(settings, models))
 
 
 def _remote_models(settings: DaemonSettings, models: Any) -> tuple[str, ...]:
@@ -397,7 +386,7 @@ def _serve(settings: DaemonSettings, me: Registered) -> None:
     from specivo_speech.store.engine import dispose_sync
 
     observability.HEARTBEATS.max_age_secs = me.config.lease_secs
-    observed = observability.start("daemon", settings, observability.HEARTBEATS.ready)
+    observed = observability.start(pools.process_name(me.config.pools), settings, observability.HEARTBEATS.ready)
     metrics.track_memory(",".join(me.config.pools))
     prime_metrics(me.config.pools, me.manager)
     try:

@@ -56,9 +56,11 @@ MAX_POOL_SIZE = 200
 MAX_POOL_OVERFLOW = 400
 MAX_POOL_TIMEOUT_SECS = 120.0
 
-# The development database password of the compose files and the tests. Refused, like
-# an empty password, outside ENVIRONMENT=development.
+# The development database passwords of the compose files and the tests: the schema owner's, and
+# those deploy/local gives the process roles (dev-api-password). Refused, like an empty
+# password, outside ENVIRONMENT=development.
 DEV_DATABASE_PASSWORD = "devpassword"
+DEV_ROLE_PASSWORD = re.compile(r"dev-[a-z]+-password")
 
 # The URL schemes the server processes accept, and the SQLAlchemy driver each one means.
 # One driver, psycopg 3, for the sync and the async engine.
@@ -344,11 +346,11 @@ class DatabaseSettings(WorkerPoolSettings, PoolerSettings):
         password = self.password()
         if self.environment == "development":
             return
-        if password in ("", DEV_DATABASE_PASSWORD):
+        if password in ("", DEV_DATABASE_PASSWORD) or DEV_ROLE_PASSWORD.fullmatch(password):
             source = "DATABASE_PASSWORD_FILE" if self.database_password_file is not None else "DATABASE_PASSWORD"
             raise ConfigurationError(
-                f"{source}: the database password is unset, empty or the development default "
-                f"'{DEV_DATABASE_PASSWORD}'. Set a real password, or ENVIRONMENT=development "
+                f"{source}: the database password is unset, empty or a development default "
+                f"('{DEV_DATABASE_PASSWORD}', 'dev-<role>-password'). Set a real password, or ENVIRONMENT=development "
                 "for a local development setup."
             )
 

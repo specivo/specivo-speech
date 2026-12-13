@@ -157,6 +157,9 @@ class FakeHost:
     def loadable(self) -> list[str]:
         return list(self.installed)
 
+    def warn_left_out(self) -> None:
+        """Every fake model fits."""
+
     def loadable_entries(self) -> list[Any]:
         from specivo_speech.registry import catalogue
 

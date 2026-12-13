@@ -128,7 +128,8 @@ The proxy flags are `--root-path`, `--proxy-headers` / `--no-proxy-headers` and
 starting anything or connecting to the database. A usage error exits with code 2, and so does a
 configuration error: a setting with an invalid value (since 0.2.0; 0.1.0 printed a traceback and
 exited with 1), or one the service checks itself (the database password, the models directory,
-the overlay or the catalogue). Other start-up failures, such as a missing media sandbox, exit
+the overlay or the catalogue). An administration command run as a role without the rights it needs exits with code 1
+and one line ([Where to run the commands](tenants-and-keys.md#where-to-run-the-commands)). Other start-up failures, such as a missing media sandbox, exit
 with code 1.
 
 ## What's next

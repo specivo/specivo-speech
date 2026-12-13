@@ -106,7 +106,7 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
     <!-- interpolated: gpu-vm -->
     `COMPUTE_TYPE`, `DAEMON_WORKER_POOLS`, `DATABASE_NAME`, `DATABASE_PASSWORD`,
     `DATABASE_POOLER`, `DATABASE_URL`, `DATABASE_USER`, `DB_ROLE_PREFIX`, `DEVICE`,
-    `HTTP_PORT`, `IDLE_EXIT_CODE`, `MIGRATION_DATABASE_URL`, `MODELS_HOST_DIR`,
+    `HTTP_BIND`, `HTTP_PORT`, `IDLE_EXIT_CODE`, `MIGRATION_DATABASE_URL`, `MODELS_HOST_DIR`,
     `PGBOUNCER_CLIENT_TLS_CERT_FILE`, `PGBOUNCER_CLIENT_TLS_KEY_FILE`,
     `PGBOUNCER_CLIENT_TLS_SSLMODE`, `PGBOUNCER_DB_HOST`, `PGBOUNCER_DB_PORT`,
     `PGBOUNCER_MAX_CLIENT_CONN`, `PGBOUNCER_POOL_MODE`, `PGBOUNCER_POOL_SIZE`,
@@ -149,13 +149,19 @@ The `local` and `gpu-vm` examples build the images themselves (`docker compose b
    the schema owner: it migrates the database and grants each process its role
    (`roles grant --create`; with `compose.pgbouncer.yml` it also writes PgBouncer's
    `auth_file`). The other services run with `MIGRATE_ON_START=false`.
-5. **Make keys** (see [Tenants and keys](tenants-and-keys.md)). A tenant is created by the schema
-   owner's service, `migrate` (`speech-migrate` in the `cpu-server` example), whose
-   `DATABASE_PASSWORD` must be set for the run (in `.env` or exported); the API's role cannot
-   insert a tenant:
+5. **Make keys** (see [Tenants and keys](tenants-and-keys.md#where-to-run-the-commands)) in the
+   schema owner's service, whose `DATABASE_PASSWORD` must be set for the run (in `.env` or
+   exported); the API's role may not write keys or tenants. In `local` and `gpu-vm`:
 
     ```sh
     docker compose run --rm --no-deps migrate specivo-speech keys create --tenant main \
+      --create-tenant --name uploader --scopes batch
+    ```
+
+    In `cpu-server`:
+
+    ```sh
+    docker compose run --rm --no-deps speech-migrate specivo-speech keys create --tenant main \
       --create-tenant --name uploader --scopes batch
     ```
 
@@ -289,7 +295,12 @@ together) instead of raising the limits. How to measure:
 housekeeper on one machine, usually with the bundled PostgreSQL
 (`COMPOSE_FILE=compose.yml:compose.postgres.yml`). It needs the NVIDIA container toolkit.
 
-- The API publishes `HTTP_PORT` (8000 by default). Put TLS in front of it.
+- The API is published on `127.0.0.1`, port `HTTP_PORT` (8000 by default): only this machine
+  reaches it, such as a reverse proxy with TLS that runs on the host. To reach it from elsewhere, set
+  `HTTP_BIND` in `.env` to the address of one interface (a private network or a VPN), or to
+  `0.0.0.0` for all of them. Docker publishes past the host's own firewall rules (`ufw`,
+  `firewalld`), and the API speaks plain HTTP, so do not open it to the internet without TLS in
+  front.
 - Install models with `--device cuda` so converted models get the GPU quantization.
 - Gated models such as `pyannote-community-1` need their terms accepted on the model hub and a
   token for the install command only:

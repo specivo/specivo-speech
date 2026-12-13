@@ -159,7 +159,7 @@ The connection settings are read by every process and command except `models`.
 |---|---|---|
 | `DATABASE_URL` | unset | Required. `postgresql://HOST[:PORT]/DATABASE[?libpq parameters]` (`postgres://` and `postgresql+psycopg://` too) |
 | `DATABASE_USER` | unset | The role to connect as. Unset: libpq's default (`PGUSER`, else the account's name) |
-| `DATABASE_PASSWORD` | empty | Required, unless `DATABASE_PASSWORD_FILE` is set. Unset, empty or `devpassword` stops the process unless `ENVIRONMENT=development` |
+| `DATABASE_PASSWORD` | empty | Required, unless `DATABASE_PASSWORD_FILE` is set. Unset, empty or a development password (`devpassword`, `dev-<role>-password`) stops the process unless `ENVIRONMENT=development` |
 | `DATABASE_PASSWORD_FILE` | unset | A file that holds the password. Wins over `DATABASE_PASSWORD` ([Secrets from files](settings.md#secrets-from-files)) |
 | `MIGRATION_DATABASE_URL` | unset: `DATABASE_URL` | Where schema changes and grants run: `migrate`, `MIGRATE_ON_START`, `roles`, and the grants after a migration. Same rules as `DATABASE_URL` |
 | `DATABASE_POOLER` | `none` | What sits in front of PostgreSQL: `none`, `session` or `transaction` |
