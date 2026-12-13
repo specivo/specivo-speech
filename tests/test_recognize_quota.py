@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 import time
 
 import pytest
@@ -23,7 +22,7 @@ from specivo_speech.store.tables import usage_records
 from specivo_speech.store.types import utc_after
 from tests import helpers
 from tests.conftest import Tenant
-from tests.test_realtime import URL, FakeRecognizer, _client, _h, _make, _wav, create_key
+from tests.test_realtime import URL, FakeRecognizer, HeldRecognizer, _client, _h, _make, _wav, create_key
 
 # Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
 pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
@@ -61,19 +60,6 @@ async def _until(condition, secs: float = 5.0) -> None:
             await asyncio.sleep(0.02)
 
 
-class _Held(FakeRecognizer):
-    """Runs until released."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.started, self.release = threading.Event(), threading.Event()
-
-    def recognize(self, pcm, word_timestamps, language=None):
-        self.started.set()
-        self.release.wait(10)
-        return super().recognize(pcm, word_timestamps, language)
-
-
 class _Broken(FakeRecognizer):
     def recognize(self, pcm, word_timestamps, language=None):
         raise RuntimeError("the model broke")
@@ -81,7 +67,7 @@ class _Broken(FakeRecognizer):
 
 async def test_a_call_in_flight_counts_in_another_process(db, north, recognize_key):
     _limit(north, 3)
-    held = _Held()
+    held = HeldRecognizer()
     one, _ = _make(db, held)
     two, _ = _make(db, FakeRecognizer())
     async with _client(one) as a, _client(two) as b:
@@ -189,9 +175,9 @@ async def test_a_cancelled_call_gives_its_audio_back(db, north, recognize_key, m
 
 
 @pytest.mark.parametrize("how", ["busy", "error", "deadline"])
-async def test_a_call_without_a_record_gives_its_audio_back(db, north, recognize_key, how):
+async def test_a_call_without_a_record_gives_its_audio_back(db, north, recognize_key, decoded_before, how):
     _limit(north, 60)
-    held = _Held()
+    held = HeldRecognizer()
     recognizer = {"busy": held, "error": _Broken(), "deadline": held}[how]
     cfg = {"max_waiting": 0} if how == "busy" else {"deadline_secs": 0.4} if how == "deadline" else {}
     app, _ = _make(db, recognizer, **cfg)

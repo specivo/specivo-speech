@@ -26,6 +26,7 @@ from sqlalchemy.pool import NullPool
 
 from specivo_speech.core import settings as _settings_module
 from tests import databases
+from tests.fake_clock import FakeClock
 
 
 def _ignore_dotenv() -> None:
@@ -370,6 +371,36 @@ def other_headers() -> dict[str, str]:
 
 def operator_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {OPERATOR_API_KEY}"}
+
+
+# --- the realtime worker --------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    """The keep-warm loops sleep on this clock, which only the test moves."""
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    return clock
+
+
+@pytest.fixture
+def no_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A keep-warm round is only its recognition (the decode has tests of its own)."""
+    from specivo_speech.realtime import audio
+
+    monkeypatch.setattr(audio, "decode", lambda *a, **k: None)
+
+
+@pytest.fixture
+def decoded_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requests with ``_wav()`` get its samples at once: the real decode ran before, so a slow
+    ffmpeg takes nothing from a short deadline."""
+    from specivo_speech.realtime import audio
+    from tests.test_realtime import _wav
+
+    ready = audio.decode(_wav())
+    monkeypatch.setattr(audio, "decode", lambda *a, **k: ready)
 
 
 # --- blob stores ----------------------------------------------------------------------------
