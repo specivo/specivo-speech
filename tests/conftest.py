@@ -235,6 +235,16 @@ def _own_exception_hooks() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _own_engines() -> Iterator[None]:
+    """A command run in a test may switch the process to engines of its own (``migrate`` takes
+    one without a pool). Left in place, every later transaction of the run would open a
+    connection: thousands a minute, more than a published Docker port takes."""
+    engines = store_engine._sync, store_engine._async
+    yield
+    store_engine._sync, store_engine._async = engines
+
+
+@pytest.fixture(autouse=True)
 def _fresh_rate_limits() -> None:
     """The in-process token buckets and the failed-key throttle start empty for every test."""
     from specivo_speech.api import proxy_hint, rate_limit, throttle_audit
