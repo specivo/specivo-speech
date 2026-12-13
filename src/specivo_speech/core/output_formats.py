@@ -21,7 +21,9 @@ How the table was chosen:
   measured on hundreds of ranges at unrelated positions per file (speech, noise, square waves and
   sines up to -1 dBFS, with and without fades, every rate, the lowest and the highest bit rate),
   with room on top; AAC's follows from its frame (``aac_guard_ms``). The presets have their own
-  (``edits.GUARD_MS``).
+  (``edits.GUARD_MS``). No guard covers everything Opus does in stereo at 32 kbit/s or less: a few
+  ranges in a hundred thousand hold a trace just above -80 dBFS after 100 ms and more, and such an
+  edit fails its check.
 
 An Opus file is always decoded at 48 kHz, whatever rate it was encoded from: its
 ``sample_rate`` is the one the encoder gets, which bounds the audio band.

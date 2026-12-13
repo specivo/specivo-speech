@@ -231,7 +231,9 @@ shortest `silence` range (added in 0.4.0):
 
 The guard is left out of the measurement, not of the edit: the range is silenced from its first
 sample to its last before it is encoded, and what a codec spreads into the guard is the kept sound next to
-it. At a `sample_rate` of 8000
+it. Stereo Opus at 24 or 32 kbit/s very rarely keeps a trace above -80 dBFS for longer than its
+guard; the edit then fails with `media_check_failed`, and a higher `bitrate_kbps` writes it. At a
+`sample_rate` of 8000
 a beep above 3600 Hz fails the job with `beep_too_high`.
 
 `result.verification` reports what was measured:
