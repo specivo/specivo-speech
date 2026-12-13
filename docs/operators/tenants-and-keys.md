@@ -26,8 +26,11 @@ specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
 - `suspend` stops every key of the tenant at once (`401`) and parks its queued jobs until
   `activate` returns them, in their earlier order
   ([The queue](../architecture/queue.md#suspended-tenants)). Jobs already running run on. The
-  tenant's webhooks wait too: queued deliveries and new events go out after `activate`
+  tenant's webhooks wait too: queued deliveries and new events are kept for the whole
+  suspension, without an age limit, and all go out after `activate`
   ([Webhook delivery](../architecture/queue.md#webhooks-of-a-suspended-tenant)).
+  [`speech_webhook_suspended`](monitoring.md#metrics) shows how many; sending them can raise the
+  `SpeechWebhooksBacklog` alert.
 - `--source-hours`, `--output-days`, `--transcript-days` and `--job-days` (added in 0.2.0) give
   the tenant its own retention periods, up to the deployment's caps; `default` goes back to the
   deployment's value. `--max-priority` and these flags may be given alone or together

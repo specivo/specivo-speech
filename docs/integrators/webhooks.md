@@ -235,6 +235,10 @@ The body:
   [conversion](conversions.md) or [edit](edits.md) (with an edit's `result.source_deleted` and
   `result.deletion_receipt`, added in 0.2.0), the job's `webhook_endpoint_id` (added in 0.3.0),
   your `client_ref` and `metadata`.
+- After a [suspension](#answer-retries-and-the-delivery-log) the event is handed over when the
+  tenant is active again, so the job is shown as it is then, not as it was when it ended: its
+  `result.transcript_id` can name a transcript that is gone meanwhile (`410`), and
+  `result.transcript_expires_at` is then `null` as well.
 - A job deleted before its event was queued is sent as `{"id": ..., "status": ...}` only.
 - A `ping` carries `"data": {"endpoint_id": "..."}`.
 - The [retention events](#retention-events) carry the `data` shown there.

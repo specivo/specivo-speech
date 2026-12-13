@@ -105,8 +105,9 @@ receivers use), and nothing on the private networks it does not need.
 ## Signed and content-free
 
 A webhook body carries the event and the job as `GET /v1/jobs/{id}` renders it: ids, statuses,
-error codes, `client_ref` and `metadata`. The retention events added in 0.3.0 carry only ids, a
-cause, times and a receipt id. It never carries transcript text, audio or links to
+error codes, `client_ref` and `metadata`. The events about deletions and expiry
+(`job.deleted`, `file.deleted`, `file.expiring` and, since 0.4.0, `transcript.deleted`) carry only
+ids, a cause, times and a receipt id. It never carries transcript text, audio or links to
 them. Each request is signed with the endpoint's own secret
 ([Verify the signature](../integrators/webhooks.md#verify-the-signature)); the secrets are
 stored encrypted with a key derived from `SPEECH_SECRET_KEY` (AES-256-GCM, bound to their tenant

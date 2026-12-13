@@ -69,7 +69,8 @@ tenant's limit is looked up each time.
 tighter bucket of their own, because they make the deployment call out at once:
 `WEBHOOK_SENDS_PER_MINUTE` (default 10) per tenant, for all API processes together. The bucket is a
 row of the tenant in the database, taken in the transaction that queues the delivery, so a call
-that ends without one (`404`, `409`) takes nothing. `0` turns it off, and nothing is written.
+that ends without one (`404`, `409`) takes nothing. If the database's clock goes back, a
+tenant waits a minute at most. `0` turns it off, and nothing is written.
 
 ### Which limits hold across processes
 
