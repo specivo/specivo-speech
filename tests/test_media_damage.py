@@ -84,9 +84,12 @@ def test_damaged_first_packets_keep_the_silence(
 @EVERY
 @pytest.mark.parametrize("suffix", ["mkv", "ts"])
 def test_damaged_first_packets_without_an_offset(work: Path, suffix: str, make: Callable[[Path], Path]) -> None:
-    """The picture still says when the audio that is left starts."""
+    """The picture still says when the audio that is left starts. The same file without damage is the
+    measure: in some containers the sound is behind the picture by the priming (1024 samples)."""
+    whole = _onset(_converted(_input(work, media_samples.filmed(work.parent / f"w.{suffix}", 0.0))), 1000)
     made = media_samples.filmed(work.parent / f"v.{suffix}", 0.0, damaged=(8, None))
-    assert abs(_onset(make(_input(work, made)), 1000) - (6021 if suffix == "ts" else 6000)) <= CLOSE_MS
+    assert min(abs(whole - at) for at in (6000, 6021)) <= CLOSE_MS
+    assert abs(_onset(make(_input(work, made)), 1000) - whole) <= CLOSE_MS
 
 
 @EVERY
@@ -167,11 +170,14 @@ def test_a_clip_that_starts_in_a_gap_after_a_late_start(work: Path) -> None:
 
 @pytest.mark.parametrize("early", [0.01, 0.08, 0.5])
 def test_a_subtitle_that_starts_first_moves_no_clip(work: Path, early: float) -> None:
+    # With the priming of the audio, as ffmpeg 7 writes Matroska, or without.
+    whole = _onset(_converted(_input(work, media_samples.filmed(work.parent / "w.mkv", 0.0))))
+    assert min(abs(whole - at) for at in (6000, 6021)) <= CLOSE_MS
     source = _input(work, media_samples.with_early_subtitles(work.parent / "s.mkv", early))
-    assert abs(_onset(_converted(source)) - 6000) <= CLOSE_MS
+    assert abs(_onset(_converted(source)) - whole) <= CLOSE_MS
     for start_ms in (0, 1000, 5500):
         done = _convert(source, start_ms=start_ms, end_ms=7000)
-        assert abs(_onset(done.outputs[0].path) + start_ms - 6000) <= CLOSE_MS
+        assert abs(_onset(done.outputs[0].path) + start_ms - whole) <= CLOSE_MS
 
 
 # -- joined recordings -------------------------------------------------------------------------------
