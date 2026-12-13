@@ -183,6 +183,8 @@ for call recordings with one side on each channel:
 - `result.verification` is the worst of them: the loudest silence, the least pure beep.
 - The usage record counts the audio of all of them, as for a split conversion.
 - A stream of more than 8 channels fails with `too_many_channels`. A mono stream gives one file.
+- While a media worker of a release before 0.4.0 runs, it is refused with `422 preset_unavailable`
+  and `details.channels: "split"`, whatever the preset: such a worker does not know it.
 - It works with every preset, with a `format`, with `same`, with `delete_source` and with
   `retime_transcript_id`, which makes [one transcript for all of them](#the-outputs-transcript).
 
@@ -196,7 +198,7 @@ output again and measures it. The job succeeds only when every check passes:
    [conversions](conversions.md#verification)).
 2. **Silence.** In every `silence` range, no sample of any channel peaks above **-80 dBFS**.
    Lossy codecs spread a little sound over the edge of a range, so the measure leaves out a
-   guard at each edge: **60 ms for Opus, 20 ms for AAC, none for FLAC** in the presets. A
+   guard at each edge: **60 ms for Opus, 47 ms for AAC, none for FLAC** in the presets. A
    [format of your own](conversions.md#a-format-of-your-own) has the guard of its codec and sample
    rate in the table below.
 3. **Beep.** In every `beep` range (inside its tone fades and the guard, at most one second at
@@ -205,7 +207,7 @@ output again and measures it. The job succeeds only when every check passes:
 4. **Length.** The output's decoded length is the source's decoded length less the cuts,
    within **50 ms**.
 
-A range has to be long enough to measure: twice the guard plus 10 ms (130 ms for Opus, 50 ms
+A range has to be long enough to measure: twice the guard plus 10 ms (130 ms for Opus, 104 ms
 for AAC, 1 ms for FLAC), plus twice the tone fade for a beep. A shorter range fails the job with
 `range_too_short` (or `422 invalid_ranges` at once, when the file was probed before). Pick
 `output: archive`, or a longer `pad_ms`, for very short ranges.
@@ -216,8 +218,11 @@ shortest `silence` range (added in 0.4.0):
 | Codec | Sample rate | Guard | Shortest range |
 |---|---|---|---|
 | `opus` | any | 80 ms | 170 ms |
-| `aac` | 22050 to 32000 | 30 ms | 70 ms |
-| `aac` | 44100, 48000 | 20 ms | 50 ms |
+| `aac` | 22050 | 93 ms | 196 ms |
+| `aac` | 24000 | 86 ms | 182 ms |
+| `aac` | 32000 | 64 ms | 138 ms |
+| `aac` | 44100 | 47 ms | 104 ms |
+| `aac` | 48000 | 43 ms | 96 ms |
 | `mp3` | 16000 | 80 ms | 170 ms |
 | `mp3` | 22050, 24000 | 60 ms | 130 ms |
 | `mp3` | 32000 | 45 ms | 100 ms |
@@ -551,7 +556,8 @@ too large to take segments from or to re-time, see [The output's transcript](#th
 short to verify), `priority_not_allowed`, `preset_unavailable` (added in 0.3.0: an explicit
 output preset whose encoder or muxer the media workers lack, see
 [Conversions](conversions.md#which-presets-this-deployment-can-write); with `output: same` it is
-checked only once the source's codec is known from a stored probe, otherwise by the worker),
+checked only once the source's codec is known from a stored probe, otherwise by the worker; since
+0.4.0 also `channels: split` while a media worker of an older release runs),
 `503 busy` (no free render slot to read a transcript's segments). Added in 0.3.0, the tenant's
 limits: `429 queue_full`, `429 quota_exceeded`, `413 too_large` ([Rate limits and
 quotas](limits.md)).

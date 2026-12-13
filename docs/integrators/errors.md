@@ -26,7 +26,8 @@ Every error of `/v1` has the same body:
   `{quota, limit, used, unit}` on the quota and queue answers ([Rate limits and
   quotas](limits.md)), `details.max_bytes` on a transcript too large to render and
   `details.preset` on `preset_unavailable` (since 0.4.0 `custom` for a format of your own, with
-  `details.codec` and `details.container`).
+  `details.codec` and `details.container`; and `details.channels` for an edit with `channels: split`
+  that a running media worker of an older release does not know).
 - `fields` lists invalid fields: where (`body`, `query`, `header`, `path`, `form`), which field,
   and a short `code`: `missing`, `unknown_field`, `invalid_type`, `invalid_value`, `too_short`,
   `too_long`, `out_of_range`, `invalid_json`.
