@@ -50,9 +50,9 @@ def test_the_muxers_are_the_formats_it_writes() -> None:
 def test_the_installed_ffmpeg_is_asked_through_the_runner(tmp_path: Path) -> None:
     found = encoders.available(tmp_path)
     assert "flac" in found and "-flac" not in found
-    assert conversions.TAKES_FORMATS in found
+    assert conversions.TAKES_OUTPUTS in found
     known = conversions.ENCODERS | {conversions.no_muxer(m) for m in conversions.MUXERS}
-    assert found - {conversions.TAKES_FORMATS} <= known
+    assert found - {conversions.TAKES_OUTPUTS} <= known
 
 
 def test_a_muxer_it_lacks_is_in_the_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -63,7 +63,7 @@ def test_a_muxer_it_lacks_is_in_the_answer(tmp_path: Path, monkeypatch: pytest.M
 
     monkeypatch.setattr(runner, "run_media_tool", build)
     assert encoders.available(tmp_path) == {
-        "aac", "flac", "-webm", "-ogg", "-wav", "-mp3", conversions.TAKES_FORMATS,
+        "aac", "flac", "-webm", "-ogg", "-wav", "-mp3", conversions.TAKES_OUTPUTS,
     }  # fmt: skip
 
 

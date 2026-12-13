@@ -43,6 +43,27 @@ def recording(
     return audio
 
 
+def unaligned(count: int, length_ms: int, gap_ms: int = 700) -> tuple[np.ndarray, list[tuple[int, int]]]:
+    """``count`` ranges that start and end all over the frame of every codec, and a loud mono
+    recording for them: like speech (a gliding pitch, syllables), a square wave and a sine in turn,
+    up to -1 dBFS. A codec spreads each of them differently."""
+    steps = np.random.default_rng(1).integers(0, 97, count)  # ms; a frame lasts 20 to 72
+    starts = 500 + np.cumsum(steps + length_ms + gap_ms) - length_ms
+    ranges = [(int(start), int(start) + length_ms) for start in starts]
+    length = (ranges[-1][1] + 500) * RATE // 1000
+    at = np.arange(length) / RATE
+    turns = 2 * np.pi * np.cumsum(130 + 35 * np.sin(2 * np.pi * 0.3 * at)) / RATE
+    voice = sum(np.sin(h * turns) / (1 + ((h * 130 - 600) / 350) ** 2) for h in range(1, 25))
+    voice = voice / np.abs(voice).max() * (0.25 + 0.75 * np.clip(np.sin(2 * np.pi * 3.7 * at), 0, 1))
+    sounds = (voice, np.sign(_tone(313, length)), _tone(440, length))
+    audio = np.zeros(length)
+    edges = [0, *(end + gap_ms // 2 for _, end in ranges[:-1]), length]
+    for i, (first, last) in enumerate(zip(edges, edges[1:], strict=False)):  # changes between two ranges
+        part = slice(first * RATE // 1000 if i else 0, length if last == length else last * RATE // 1000)
+        audio[part] = sounds[i % 3][part]
+    return 0.89 * audio[:, None], ranges
+
+
 def _stream(file: Path, entry: str) -> int:
     command = ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", f"stream={entry}", "-of", "csv=p=0"]
     found = subprocess.run([*command, str(file)], capture_output=True, text=True, check=True).stdout

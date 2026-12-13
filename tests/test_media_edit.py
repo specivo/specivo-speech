@@ -167,7 +167,7 @@ def test_a_range_that_starts_after_the_end_is_out_of_bounds() -> None:
 
 @pytest.mark.parametrize(
     ("codec", "length", "fails"),
-    [("opus", 129, True), ("opus", 130, False), ("aac", 49, True), ("aac", 50, False), ("flac", 1, False)],
+    [("opus", 129, True), ("opus", 130, False), ("aac", 103, True), ("aac", 104, False), ("flac", 1, False)],
 )
 def test_a_range_must_be_long_enough_to_verify_in_its_codec(codec: str, length: int, fails: bool) -> None:
     assert bool(edits.too_short([Range(1000, 1000 + length)], codec, 20)) is fails

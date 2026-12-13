@@ -16,9 +16,12 @@ How the table was chosen:
 - **The lossy codecs start at 16 kHz**, AAC at 22.05 kHz: it pads its last frame of 1024
   samples, which at a lower rate is longer than an edit's length may be off. A frame of MP3 at
   8 kHz spreads sound over 130 ms.
-- ``guard_ms``: how far a codec spreads the sound next to a silenced range into it, measured on
-  white noise and a square wave at -1 dBFS over every bit rate, with room on top
-  (``core.edits``). The presets keep their own (``edits.GUARD_MS``).
+- ``guard_ms``: how far a codec spreads the sound next to a silenced range into it above -80 dBFS
+  (``core.edits``). It depends on where in a codec's frame the range starts and ends, so it is
+  measured on hundreds of ranges at unrelated positions per file (speech, noise, square waves and
+  sines up to -1 dBFS, with and without fades, every rate, the lowest and the highest bit rate),
+  with room on top; AAC's follows from its frame (``aac_guard_ms``). The presets have their own
+  (``edits.GUARD_MS``).
 
 An Opus file is always decoded at 48 kHz, whatever rate it was encoded from: its
 ``sample_rate`` is the one the encoder gets, which bounds the audio band.
@@ -26,6 +29,7 @@ An Opus file is always decoded at 48 kHz, whatever rate it was encoded from: its
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -70,6 +74,18 @@ class CodecSpec:
     kbps_per_channel: int | None = None  # the default bit rate; None: lossless
 
 
+_AAC_FRAME = 1024  # samples
+
+
+def aac_guard_ms(rate: int) -> int:
+    """Two frames, rounded up. A frame of AAC is made of a window of two frames' length, so one that
+    holds a sample of the kept sound reaches at most that far into the range, whatever the encoder
+    does: 1.8 frames were measured (a sine before the range, at the lowest bit rate)."""
+    return math.ceil(2 * _AAC_FRAME * 1000 / rate)
+
+
+_AAC_LOW = (48, 64, 96, 128)
+_AAC_HIGH = (64, 96, 128, 160, 192, 256)
 _LOSSLESS = {rate: Rate() for rate in (8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000)}
 _MPEG1 = (48, 64, 96, 128, 160, 192, 256, 320)
 _MPEG2 = (48, 64, 96, 128, 160)
@@ -90,11 +106,11 @@ CODECS: Mapping[Codec, CodecSpec] = {
         encoder="aac",
         containers=(FormatContainer.M4A,),
         rates={
-            22_050: Rate((48, 64, 96, 128), 30),
-            24_000: Rate((48, 64, 96, 128), 30),
-            32_000: Rate((48, 64, 96, 128, 160, 192), 30),
-            44_100: Rate((64, 96, 128, 160, 192, 256), 20),
-            48_000: Rate((64, 96, 128, 160, 192, 256), 20),
+            22_050: Rate(_AAC_LOW, aac_guard_ms(22_050)),
+            24_000: Rate(_AAC_LOW, aac_guard_ms(24_000)),
+            32_000: Rate((48, 64, 96, 128, 160, 192), aac_guard_ms(32_000)),
+            44_100: Rate(_AAC_HIGH, aac_guard_ms(44_100)),
+            48_000: Rate(_AAC_HIGH, aac_guard_ms(48_000)),
         },
         default_rate=44_100,
         kbps_per_channel=64,

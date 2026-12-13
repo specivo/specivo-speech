@@ -11,7 +11,7 @@ import pytest
 from httpx import AsyncClient
 
 from specivo_speech.core import conversions, edits, output_formats
-from specivo_speech.core.conversions import TAKES_FORMATS, Availability
+from specivo_speech.core.conversions import TAKES_OUTPUTS, Availability
 from specivo_speech.core.output_formats import CODECS, Codec, CustomFormat, FormatContainer
 from specivo_speech.core.output_sizes import Source, conversion_bytes, edit_bytes
 from specivo_speech.media.formats import output_guard
@@ -177,7 +177,7 @@ def test_a_split_edit_counts_every_channel() -> None:
 
 
 def test_a_format_needs_its_encoder_its_muxer_and_a_worker_that_knows_formats() -> None:
-    everything = [*conversions.ENCODERS, TAKES_FORMATS]
+    everything = [*conversions.ENCODERS, TAKES_OUTPUTS]
     mp3, wav = (Codec.MP3, FormatContainer.MP3), (Codec.PCM, FormatContainer.WAV)
     assert set(conversions.format_availability([everything, None]).values()) == {Availability.AVAILABLE}
     assert set(conversions.format_availability([None]).values()) == {Availability.UNKNOWN}
@@ -190,7 +190,7 @@ def test_a_format_needs_its_encoder_its_muxer_and_a_worker_that_knows_formats() 
     old = ["aac", "flac", "libopus"]
     assert set(conversions.format_availability([everything, old]).values()) == {Availability.UNAVAILABLE}
     assert set(conversions.availability([everything, old]).values()) == {Availability.AVAILABLE}
-    assert conversions.encoders_only([*old, TAKES_FORMATS, "-wav"]) == old
+    assert conversions.encoders_only([*old, TAKES_OUTPUTS, "-wav"]) == old
 
 
 async def test_capabilities_list_the_formats_and_a_missing_one_is_refused(client: AsyncClient, test_settings) -> None:
@@ -209,7 +209,7 @@ async def test_capabilities_list_the_formats_and_a_missing_one_is_refused(client
     assert {f["status"] for f in shown.values()} == {"unknown"} and len(shown) == 6
     assert shown["opus", "ogg"]["sample_rates"][0] == {"sample_rate": 16000, "bitrates_kbps": [24, 32, 48, 64]}
     assert (shown["flac", "flac"]["default_sample_rate"], shown["mp3", "mp3"]["default_kbps_per_channel"]) == (None, 64)
-    _worker(store, encoders=[*(conversions.ENCODERS - {"libmp3lame"}), TAKES_FORMATS])
+    _worker(store, encoders=[*(conversions.ENCODERS - {"libmp3lame"}), TAKES_OUTPUTS])
     assert [key for key, f in (await formats()).items() if f["status"] != "available"] == [("mp3", "mp3")]
     found = error(await convert("mp3"), 422)
     assert (found["code"], found["details"]) == (
@@ -223,6 +223,30 @@ async def test_capabilities_list_the_formats_and_a_missing_one_is_refused(client
     assert (await convert("opus")).status_code == 202
     _worker(store, encoders=["aac", "flac", "libopus"])  # of an older release
     assert error(await convert("opus"), 422)["code"] == "preset_unavailable"
+
+
+@pytest.mark.parametrize("output", ["same", "playback", "archive"])
+async def test_a_split_edit_waits_for_the_last_worker_of_an_older_release(
+    client: AsyncClient, test_settings, output: str
+) -> None:
+    """Such a worker has the encoder, but its release refuses the option: the job would fail there."""
+    store = helpers.store_of(test_settings)
+    source = await upload(client)
+
+    async def edit(**more: Any):
+        body = {"file_id": source["id"], "operations": [RANGE], "output": {"preset": output, **more}}
+        return await client.post("/v1/edits", json=body, headers=auth_headers())
+
+    assert (await edit(channels="split")).status_code == 202  # nothing is known yet: it waits
+    _worker(store, encoders=[*conversions.ENCODERS, TAKES_OUTPUTS])
+    assert (await edit(channels="split")).status_code == 202
+    _worker(store, encoders=["aac", "flac", "libopus"])
+    found = error(await edit(channels="split"), 422)
+    assert (found["code"], found["details"]) == ("preset_unavailable", {"preset": output, "channels": "split"})
+    assert "`channels: split`" in found["message"] and "release before 0.4.0" in found["message"]
+    assert (await edit(channels="keep")).status_code == 202  # as before
+    split = {"file_id": source["id"], "preset": "playback", "channels": "split"}
+    assert (await client.post("/v1/conversions", json=split, headers=auth_headers())).status_code == 202
 
 
 # -- the routes --------------------------------------------------------------------------------------
@@ -248,6 +272,22 @@ async def test_a_bad_format_is_422_by_field(client: AsyncClient) -> None:
     for preset in ("same", "archive"):
         output = {"preset": preset, "format": {"codec": "opus"}}
         assert [f for f, _ in await refused("/v1/edits", operations=[RANGE], output=output)] == ["output.format"]
+    # ``custom`` is what an answer says, not what a request may.
+    for more in ({}, {"format": {"codec": "opus"}}):
+        output = {"preset": "custom", **more}
+        ((field, message),) = await refused("/v1/edits", operations=[RANGE], output=output)
+        assert field == "output.preset" and "custom" not in message
+        assert "preset" in [f for f, _ in await refused("/v1/conversions", **output)]
+
+
+async def test_a_conversion_to_nothing_says_that_the_preset_is_missing(client: AsyncClient) -> None:
+    source = await upload(client)
+    for more, code in (({}, "missing"), ({"preset": None}, "invalid_value"), ({"preset": "mp3"}, "invalid_value")):
+        resp = await client.post("/v1/conversions", json={"file_id": source["id"], **more}, headers=auth_headers())
+        (found,) = error(resp, 422)["fields"]
+        assert (found["field"], found["code"]) == ("preset", code)
+        if not more:
+            assert "`format`" in found["message"]
 
 
 async def test_a_conversion_to_a_custom_format_shows_it(client: AsyncClient, test_settings, tmp_path: Path) -> None:

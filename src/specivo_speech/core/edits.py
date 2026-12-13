@@ -70,12 +70,12 @@ BEEP_MIN_TONE_SHARE = 0.9
 BEEP_LEVEL_TOLERANCE_DB = 3.0
 # A cut output's length: the source's minus the cuts, within this.
 CUT_TOLERANCE_MS = 50
-# The edge of a range left out of the measurement, by output codec: how far a lossy
-# codec spreads the audio next to the range into it (measured on white noise at -1
-# dBFS next to the range: Opus in VoIP mode decays below -84 dBFS within 50 ms, AAC-LC
-# within 5 ms; FLAC is exact). These are the presets'; a custom format has its own
-# (``output_formats.CustomFormat.guard_ms``).
-GUARD_MS = {"opus": 60, "aac": 20, "flac": 0}
+# The edge of a range left out of the measurement, by output codec: how far a lossy codec spreads
+# the audio next to the range into it. Only the measurement leaves it out: the range itself is
+# silenced to its first and last sample. Opus in VoIP mode decays below -80 dBFS within 60 ms, AAC
+# reaches two frames far (``output_formats.aac_guard_ms``), FLAC is exact. These are the
+# presets'; a custom format has its own (``output_formats.CustomFormat.guard_ms``).
+GUARD_MS = {"opus": 60, "aac": output_formats.aac_guard_ms(44_100), "flac": 0}
 # The shortest window a lossy output is measured over.
 MIN_MEASURED_MS = 10
 
@@ -88,6 +88,7 @@ class Action(StrEnum):
 
 SAME = "same"
 OUTPUT_PRESETS = (SAME, *(p.value for p in Preset))
+PRESET_MESSAGE = f"One of {', '.join(OUTPUT_PRESETS)}; or a `format` instead of a preset."
 
 
 @dataclass(frozen=True, order=True)
@@ -310,7 +311,7 @@ def _preset_or_format(given: Mapping[str, Any], problems: Problems) -> tuple[str
         return CUSTOM, output_formats.parse(given["format"], "output.format", problems)
     preset = str(given.get("preset") or SAME)
     if preset not in OUTPUT_PRESETS:
-        problems.append(("output.preset", f"One of {', '.join(OUTPUT_PRESETS)}."))
+        problems.append(("output.preset", PRESET_MESSAGE))
         preset = SAME
     return preset, None
 

@@ -142,6 +142,11 @@ def writable(conn: Connection, chosen: conversions.Options) -> conversions.Avail
     return conversions.writable(workers.media_encoders(conn, LIVE_WORKER_SECS), chosen)
 
 
+def split_edits(conn: Connection) -> conversions.Availability:
+    """Whether the live media workers run an edit with one output per channel."""
+    return conversions.split_edits(workers.media_encoders(conn, LIVE_WORKER_SECS))
+
+
 def _formats(found: dict[conversions.FormatKey, conversions.Availability]) -> list[FormatInfo]:
     return [
         FormatInfo(

@@ -50,7 +50,10 @@ def options_of(body: ConversionRequest) -> conversions.Options:
     try:
         return conversions.parse(body.model_dump(mode="json", include=set(_OPTION_FIELDS)))
     except conversions.InvalidOptions as exc:
-        raise invalid_params(field_error(field, message) for field, message in exc.problems) from None
+        fields = [field_error(field, message) for field, message in exc.problems]
+        if not {"preset", "format"} & body.model_fields_set:
+            fields = [f.model_copy(update={"code": FieldCode.MISSING}) if f.field == "preset" else f for f in fields]
+        raise invalid_params(fields) from None
 
 
 def check_against_media(file: FileRow, stream: int, start_ms: int | None = None) -> None:

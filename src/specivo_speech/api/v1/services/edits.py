@@ -6,7 +6,8 @@ of different actions that overlap, and, when the file was probed before (its ``m
 is set), a stream it does not have, a range that starts at or after the end of an
 audio-only recording, or a range too short to verify in the output's codec
 (``invalid_ranges``), and an output preset or custom format whose encoder or muxer the media workers'
-ffmpeg lacks (``preset_unavailable``, added in 0.3.0). ``retime_transcript_id`` (added in
+ffmpeg lacks (``preset_unavailable``, added in 0.3.0; also ``channels: split`` while a worker
+that does not know it runs). ``retime_transcript_id`` (added in
 0.4.0) is checked by ``edit_retime``. The request is stored with every
 default filled in (``request.edit``).
 """
@@ -27,6 +28,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.schemas.edits import EditOutput, EditRequest
 from specivo_speech.api.v1.services import (
     admission,
+    capabilities,
     edit_retime,
     edit_segments,
     forms,
@@ -41,6 +43,7 @@ from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import conversions, edits, output_sizes, pools, tracing
 from specivo_speech.core.audio_header import Header
 from specivo_speech.core.ids import new_id
+from specivo_speech.core.output_formats import CUSTOM
 from specivo_speech.core.retention import new_job_expiry
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
@@ -83,6 +86,8 @@ def options_of(body: EditRequest) -> edits.EditOptions:
     """The edit with its defaults, or 422 naming every field that breaks a rule."""
     given = body.model_dump(mode="json", include=set(_OPTION_FIELDS))
     if isinstance(body.output, EditOutput):  # as sent: a preset named next to a ``format`` is refused
+        if body.output.preset == CUSTOM:  # only a stored request and an answer name it
+            raise invalid_params([field_error("output.preset", edits.PRESET_MESSAGE)])
         given["output"] = body.output.model_dump(mode="json", exclude_unset=True)
     with _refusing_bad_edits():
         return edits.parse(given)
@@ -112,6 +117,21 @@ def _check_source(file: FileRow, options: edits.EditOptions) -> None:
     if options.delete_source and file.role != "source":
         message = "Only an uploaded file can be deleted with its edit; this file was made from another one."
         raise invalid_params([field_error("delete_source", message)])
+
+
+def _check_split(conn: Connection, options: edits.EditOptions) -> None:
+    """422 ``preset_unavailable`` for ``channels: split`` while a live media worker of an older
+    release runs, which would fail the job, whatever the output's format."""
+    if options.output.channels != conversions.Channels.SPLIT:
+        return
+    if capabilities.split_edits(conn) != conversions.Availability.UNAVAILABLE:
+        return
+    message = (
+        "This deployment cannot run an edit with `channels: split` yet: a media worker of a release before 0.4.0 "
+        "is running, which does not write one output per channel."
+    )
+    details = {"preset": options.output.preset, "channels": str(conversions.Channels.SPLIT)}
+    raise ApiError(422, ErrorCode.PRESET_UNAVAILABLE, message, details=details)
 
 
 def _check_against_media(conn: Connection, file: FileRow, options: edits.EditOptions) -> None:
@@ -154,6 +174,7 @@ class _Submit:
         admission.lock_tenant(conn, tenant)  # tenant, then file: the order every submit locks in
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
         _check_source(file, self.options)
+        _check_split(conn, self.options)
         _check_against_media(conn, file, self.options)
         edit_retime.check(conn, tenant, self.options, file.id, self.idem.settings)
         webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)

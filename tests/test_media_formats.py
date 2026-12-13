@@ -193,8 +193,7 @@ def test_an_edit_to_each_format_removes_what_it_should(work: Path, fmt: dict, ch
     assert done.preset == "custom" and done.windows == 2
     assert done.verification["beep_min_tone_share"] >= edits.BEEP_MIN_TONE_SHARE
     audio = decode(done.output.path)
-    guard = edits.guard_ms(edits.resolve(edits.parse({"operations": [{"start_ms": 0, "end_ms": 999}],
-                                                      "output": {"format": fmt}}).output, None, None))  # fmt: skip
+    guard = _guard({"format": fmt})
     assert peak(done.output.path, 1000 + guard, 1600 - guard) <= -80
     edge = guard + fade_ms + 5
     assert abs(len(audio) / 48 - 5500) <= edits.CUT_TOLERANCE_MS
@@ -207,6 +206,65 @@ def test_an_edit_to_each_format_removes_what_it_should(work: Path, fmt: dict, ch
         assert level(one, own, 200, 800) > -20 and level(one, own, 2800, 3300) > -20
         for start in range(0, 5400, 100):  # the secret is nowhere
             assert level(one, SECRET_HZ, start, start + 100) < -40, (channel, start)
+
+
+GUARDED = [
+    {"preset": "playback-aac"},
+    {"preset": "playback"},
+    *(
+        {"format": {"codec": "aac", "sample_rate": rate}}
+        for rate in output_formats.CODECS[output_formats.Codec.AAC].rates
+    ),
+    {"format": {"codec": "mp3", "sample_rate": 16000, "bitrate_kbps": 48}},
+    {"format": {"codec": "mp3"}},
+    {"format": {"codec": "opus", "sample_rate": 16000, "bitrate_kbps": 24}},
+]
+
+
+def _guarded_name(output: dict) -> str:
+    return str(output.get("preset") or _name(output["format"]))
+
+
+def _guard(output: dict) -> int:
+    asked = edits.parse({"operations": [{"start_ms": 0, "end_ms": 999}], "output": output}).output
+    return edits.guard_ms(edits.resolve(asked, None, None))
+
+
+@pytest.mark.parametrize("output", GUARDED, ids=_guarded_name)
+@pytest.mark.parametrize("fade_ms", [0, 20])
+def test_a_range_anywhere_in_the_codecs_frame_passes_its_check(work: Path, output: dict, fade_ms: int) -> None:
+    """How far a codec spreads the kept sound into a range depends on where in a frame its edges
+    fall, which round positions do not show: a correct edit must pass at every one."""
+    audio, ranges = audio_content.unaligned(75, 400)
+    given = [{"start_ms": start, "end_ms": end} for start, end in ranges]
+    done = _edit(_input(work, audio), *given, output=output, fade_ms=fade_ms)
+    assert done.windows == 75
+
+
+@pytest.mark.parametrize("output", GUARDED, ids=_guarded_name)
+def test_the_check_finds_a_range_that_is_not_or_wrongly_silenced(work: Path, monkeypatch, output: dict) -> None:
+    """The guard leaves out what the codec spreads, not a mistake: sound left in a range of the
+    shortest length, or a range silenced off its place by more than the guard, fails the edit."""
+    guard, real = _guard(output), edit_audio.render
+    shortest = 2 * guard + edits.MIN_MEASURED_MS
+    source = _input(work, 2 * audio_content.recording(channels=(LEFT_HZ,)))
+    _edit(source, {"start_ms": 1013, "end_ms": 1013 + shortest}, output=output)  # done right, it passes
+    with pytest.raises(MediaRefused) as caught:
+        _edit(source, {"start_ms": 1013, "end_ms": 1012 + shortest}, output=output)
+    assert caught.value.code == "range_too_short"
+
+    def shifted(by_ms: int | None):
+        def render(fd, layout, ranges, effect, stop=None):
+            moved = [edits.Range(r.start_ms + by_ms, r.end_ms + by_ms, r.action) for r in ranges] if by_ms else []
+            return real(fd, layout, moved, effect, stop)
+
+        return render
+
+    for by_ms, length in ((None, shortest), (None, 600), (guard + 5, 600), (-guard - 5, 600), (guard + 5, shortest)):
+        monkeypatch.setattr(edit_audio, "render", shifted(by_ms))
+        with pytest.raises(MediaRefused) as caught:
+            _edit(source, {"start_ms": 1013, "end_ms": 1013 + length}, output=output, fade_ms=0)
+        assert caught.value.code == "media_check_failed" and "peaks at" in caught.value.detail, (by_ms, length)
 
 
 @pytest.mark.parametrize(

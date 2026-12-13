@@ -92,9 +92,10 @@ _PRESET_MUXERS: dict[Preset, str] = {
 }
 MUXERS = frozenset({*_PRESET_MUXERS.values(), *(str(c) for c in Container)}) | output_formats.MUXERS
 _NO_MUXER = "-"
-# A worker that can run a request with a custom ``format`` (added in 0.4.0) says so in its list.
-# One of an older release has the encoder of most formats, but would fail the job.
-TAKES_FORMATS = "+formats"
+# A worker that runs the outputs added in 0.4.0 says so in its list: a custom ``format``, and an
+# edit of one output per channel (``core.edits``). One of an older release may have every encoder
+# for them, but does not know the options and would fail the job.
+TAKES_OUTPUTS = "+outputs"
 _NOT_ENCODERS = (_NO_MUXER, "+")
 
 
@@ -109,7 +110,7 @@ def no_muxer(muxer: str) -> str:
 
 
 def encoders_only(found: Iterable[str]) -> list[str]:
-    """A worker's list without what it says about muxers and formats."""
+    """A worker's list without what it says about muxers and outputs."""
     return [name for name in found if not name.startswith(_NOT_ENCODERS)]
 
 
@@ -120,7 +121,7 @@ def can_write(found: Collection[str], preset: Preset, container: Container | Non
 
 def can_write_format(found: Collection[str], fmt: CustomFormat) -> bool:
     """The same of a custom format."""
-    return TAKES_FORMATS in found and fmt.encoder in found and no_muxer(fmt.muxer) not in found
+    return TAKES_OUTPUTS in found and fmt.encoder in found and no_muxer(fmt.muxer) not in found
 
 
 class Availability(StrEnum):
@@ -161,6 +162,12 @@ def writable(reports: Reports, options: Options) -> Availability:
     if options.format is not None:
         return format_available(reports, options.format)
     return available(reports, options.preset or Preset.ARCHIVE, options.container)
+
+
+def split_edits(reports: Reports) -> Availability:
+    """Whether the media workers run an edit with ``channels: split`` (added in 0.4.0), in any
+    format. A split conversion is older than that: every worker runs it."""
+    return _on_every_worker(reports, lambda found: TAKES_OUTPUTS in found)
 
 
 FormatKey = tuple[Codec, FormatContainer]
@@ -324,6 +331,9 @@ ONE_OF_THE_TWO = "Either a preset or a `format`, not both."
 
 def _preset_or_format(given: dict[str, Any], problems: list[tuple[str, str]]) -> tuple[Preset | None, Any]:
     preset = given.get("preset")
+    if given.get("format") is None and preset is None:
+        problems.append(("preset", "Required: a preset, or a `format` instead of one."))
+        return None, None
     if given.get("format") is None:
         return _enum(Preset, preset, "preset", problems), None
     if preset not in (None, CUSTOM):
