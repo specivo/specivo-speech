@@ -71,7 +71,7 @@ exception is written only to the server log.
 |---|---|---|
 | `source_missing` | The input file was deleted before the job ran | No |
 | `transcript_missing` | Added in 0.4.0. The transcript an [edit](edits.md#the-outputs-transcript) was to re-time (`retime_transcript_id`) was deleted or expired before the job ended | No |
-| `retime_failed` | Added in 0.4.0. That transcript could not be read, is too large for the media worker, or is on another file's timeline | No |
+| `retime_failed` | Added in 0.4.0. That transcript could not be read, is larger than 32 MB of JSON, or is on another file's timeline | No |
 | `unsupported_input` | The media cannot be decoded, or crashed the decoder | No |
 | `format_not_allowed` | A container or codec outside the whitelist | No |
 | `no_audio_stream` | No audio in the file | No |

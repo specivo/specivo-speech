@@ -337,20 +337,29 @@ What happens to a segment, for `silence`, `beep` and `cut` alike, with the range
 
 | The segment | Becomes |
 |---|---|
-| Touches no range | The same segment at its new time |
+| Touches no range | The same segment at its new time, with `text_raw: null` |
 | Lies wholly in a range | Removed |
 | Touches a range, and has word times | The words that overlap the range at all, even by a millisecond, are removed from `words` and `text`, with the punctuation that belongs to them. The rest of the text stays as it was written. Flag `edited`. Removed when no word is left |
-| Touches a range, and its words have no usable times | **Kept whole**: nobody can tell which words were in the range. Flag `edited_range_overlap` |
+| May touch a range, and its words, or some of them, have no times | **Kept whole**: nobody can tell which words were in the range. Flag `edited_range_overlap` |
 
 - **Check for `text_not_trimmed`.** When a segment was kept whole, the job and the transcript
   carry this warning with `segments` (how many) and `segment_ids` (which ones, in the new
   transcript). Their text may hold what the range removed. Review them, or widen the range to
   the whole segment and edit again. Word times need an aligner for the language, or a
   recogniser that gives them ([Transcript format](transcript-format.md#segments)).
+- A segment with an untimed word (an aligner often times no numbers) is as long as its *timed*
+  words, and the untimed one may have been said up to a whole recognition chunk away. So a range
+  up to 30.5 seconds before or after such a segment counts as touching it, and after a remote
+  recogniser, whose chunks can be long, any range does. Expect more `edited_range_overlap` than
+  strictly needed: a needless flag costs a look, a missing one would hide a leak. A segment with
+  no word times at all counts half a second longer on both sides.
+- A word whose start equals its end counts half a second longer on both sides, so it may go with a
+  range next to it.
 - Word times are not exact. `pad_ms` of 100 to 200 covers the difference in the audio and in the
   text.
-- On a segment with either flag, `text_raw` and `confidence` are `null`: the raw text has no times
-  to cut by.
+- `text_raw` is `null` on every segment, touched or not: the raw text has no times to cut by, and
+  it can hold a word of the segment next to it. `confidence` is `null` on a segment with either
+  flag.
 - Languages, speakers, sample ranges, counts and warnings are computed from the segments that
   are left. Speaker ids are numbered again (`S1` is the first to speak in the new transcript),
   segment ids too. Detected language shares (`stages[].detected`) are left out, and so is
@@ -362,7 +371,8 @@ the file's own transcription, or for an edit's output the transcript that edit m
 of edits carries its transcript along: pass each edit's output and its
 `retimed_transcript_id` to the next. Transcripts are of a file's first audio stream, so `stream`
 must be 0. Anything else is `422 invalid_params` on
-`retime_transcript_id`. If the transcript is deleted or expires before the job ends, the job
+`retime_transcript_id`. A transcript above 32 MB of JSON (a day of speech with word times is about
+18 MB), or above `TRANSCRIPT_RENDER_MAX_MB` when that is less, is `413 too_large`. If the transcript is deleted or expires before the job ends, the job
 fails with `transcript_missing` and stores nothing.
 
 ### A chain of edits
@@ -484,7 +494,7 @@ At submit: `404` (no such file of your tenant), `409` `file_not_ready`, `file_de
 `file_failed`, `idempotency_key_reused`, `idempotency_key_in_progress`, `415` (not JSON), `422`
 `invalid_params` (a field out of its rules, a `stream` the probed file lacks, a segment operation
 that cannot be resolved, a `retime_transcript_id` that is not a transcript of this file), `413 too_large` (a transcript
-too large to take segments from or to re-time), `invalid_ranges`
+too large to take segments from or to re-time, see [The output's transcript](#the-outputs-transcript)), `invalid_ranges`
 (overlapping ranges of different actions; once the file was probed, a range after its end or too
 short to verify), `priority_not_allowed`, `preset_unavailable` (added in 0.3.0: an explicit
 output preset whose encoder or muxer the media workers lack, see
@@ -506,7 +516,7 @@ A failed job's `error.code`:
 | `stream_not_found` | The `stream` does not exist in the file |
 | `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder or no muxer for the output's preset |
 | `transcript_missing` | Added in 0.4.0. The transcript of `retime_transcript_id` was deleted or expired before the job ended. Nothing was stored or deleted |
-| `retime_failed` | Added in 0.4.0. That transcript could not be read, is larger than the media worker reads (`TRANSCRIPT_RENDER_MAX_MB`), or is on another file's timeline. Nothing was stored or deleted |
+| `retime_failed` | Added in 0.4.0. That transcript could not be read, is larger than 32 MB of JSON, or is on another file's timeline. Nothing was stored or deleted |
 | `unsupported_input`, `format_not_allowed`, `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` | As for [conversions](conversions.md#errors) |
 | `media_limit_exceeded` | A limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for the decoded audio the edit works on |
 | `media_failed`, `source_missing`, `invalid_request` | As for conversions |

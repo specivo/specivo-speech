@@ -13,17 +13,20 @@ operator's commands (`keys`, `tenants`, `retention`, `audit`, `roles`). The serv
 |---|---|---|
 | `speech_api` | the API | read keys and record their use (`last_used_at` only); read tenants and lock a tenant's row (admission, webhook endpoint creates); files, jobs, job events, transcripts (read, mark deleted), deletion receipts, idempotency keys, webhook endpoints and deliveries, the bucket of webhook sends (`webhook_send_buckets`, no delete), outbox events (insert); read usage records (`GET /v1/usage`, `GET /v1/quotas`) and workers; read and append the audit log |
 | `speech_worker` | a daemon with the inference pool (or both pools) | jobs (read, update), files, job events, transcripts (read, insert, mark deleted), deletion receipts, usage records and outbox events (insert, only the columns it fills: not the time of a usage record, nor whether an event was sent), workers; read tenants and lock a tenant's row; append to the audit log; run `audit_media_tool_killed` |
-| `speech_media` | a daemon with the media pool only | the same as `speech_worker` (since 0.4.0 with transcripts, which an edit carries onto its output) without API keys, vendor credentials, the columns of a remote call in usage records (vendor, cost), and inserts into the audit log |
+| `speech_media` | a daemon with the media pool only | the same as `speech_worker` (since 0.4.0 with transcripts, which an edit carries onto its output, but not their checksums) without API keys, vendor credentials, the columns of a remote call in usage records (vendor, cost), and inserts into the audit log |
 | `speech_realtime` | the realtime worker | read keys and record their use; tenants read only; usage records; its calls in flight (`recognize_calls`); append to the audit log |
 | `speech_housekeeper` | the housekeeper | expiry and purges (delete on the tenant tables; it is the only role that may delete usage records, and does so only past their window), webhook delivery and the outbox (it inserts the `file.deleted`, `transcript.deleted`, `job.deleted` and `file.expiring` events it causes), the blob sweep, the sweeps' run leases (`service_leases`: take, renew, give back, never delete), the queue gauges, workers; append to the audit log; run `audit_log_expire` and `audit_log_clear_addresses` |
 
 Grants go by table and column, not by row: a daemon serves every tenant, so its role can write a
 job, a usage record or an event for any of them. What a taken-over media worker cannot do is read
-keys, backdate usage, invent costs, mark an event as sent, or change or delete what was written.
+keys, backdate usage, invent costs or mark an event as sent. It can add a transcript and mark any
+transcript deleted, and it can change the rows its jobs change (jobs, files).
 
 Since 0.4.0 a media worker reads and writes transcripts: an edit with `retime_transcript_id` makes the
-transcript of its output. It may insert a transcript and mark one deleted (with its checksum
-cleared), and nothing else of an existing row: not its expiry, not its place in the blob store. The
+transcript of its output. It reads a transcript's ids, size, place in the blob store and whether it
+was deleted, not its checksum (which could confirm a guessed text). It may insert a transcript and
+mark one deleted (with its checksum cleared), and change nothing else of an existing row: not its
+expiry, not its place in the blob store. The
 tools that open clients' files run in their own sandbox with a scrubbed environment
 ([The media sandbox](media-sandbox.md)); the rights are the worker process's.
 

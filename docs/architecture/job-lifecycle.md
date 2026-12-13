@@ -248,7 +248,7 @@ count from the first decoded sample of the audio stream, the timeline the transc
 transcript of the input onto the output's timeline (`workers/edit_transcript.py`,
 `transcript/retime.py`). The submit checks the transcript's row and its timeline, which it takes
 from the job that made it, so no document is parsed there. The worker checks the row before the
-tools start, parses the document once after them (up to `TRANSCRIPT_RENDER_MAX_MB`), and checks
+tools start, parses the document once after them (32 MB of JSON at most), and checks
 and locks the row again in the finishing transaction, which stores the output and the new
 transcript together: a transcript deleted in between fails the job, and neither row nor blob
 stays. The new document is built field by field, not copied and cleaned, so a field nobody
