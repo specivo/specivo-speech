@@ -8,13 +8,15 @@ key's ``remote_allowed`` and the request's ``processing``; and a vendor needs a 
 endpoint's region, the operator's (``core.remote_policy.target_of``), the tenant allows. A
 remote model any of them refuses is removed before the planner sees the models, so it is
 never chosen, and a pin of it is 422
-``policy_forbids_remote`` naming the level that refused.
+``policy_forbids_remote`` naming the level that refused. ``Allowance.grant`` is what the job
+keeps of it: the credential of each vendor its plan uses.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from sqlalchemy import Connection
 
@@ -22,7 +24,7 @@ from specivo_speech.api.v1.errors import ApiError, ErrorCode
 from specivo_speech.api.v1.services import capabilities
 from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.core import remote_policy
-from specivo_speech.core.remote_policy import RemotePolicy
+from specivo_speech.core.remote_policy import RecordedCredential, RemotePolicy
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.pipeline.planner import Available
@@ -55,6 +57,17 @@ class Allowance:
         if target is None:
             return CREDENTIAL
         return self.policy.refusal(vendor, target.region)
+
+    def grant(self, entries: Iterable[ModelEntry]) -> dict[str, Any]:
+        """The remote part of the request of a job that plans ``entries``: empty for a key or
+        a request that may not send audio out."""
+        if not self.policy.key_allowed or self.policy.processing != remote_policy.ANY:
+            return {}
+        vendors = dict.fromkeys(e.vendor for e in entries if e.location == "remote" and e.vendor)
+        rows = {v: row for v in vendors if (row := self.credentials.get(v)) is not None}
+        return remote_policy.grant(
+            {vendor: RecordedCredential(row.scope, str(row.id), row.endpoint) for vendor, row in rows.items()}
+        )
 
 
 @dataclass(frozen=True)
@@ -118,13 +131,17 @@ def _has_remote(snap: Snapshot) -> bool:
     return any(e.location == "remote" for e in found)
 
 
-def for_request(conn: Connection, asking: Asking, snap: Snapshot, pins: Mapping[str, str]) -> Snapshot:
-    """The snapshot this request is planned against (a refused pin is 422)."""
+def for_request(
+    conn: Connection, asking: Asking, snap: Snapshot, pins: Mapping[str, str]
+) -> tuple[Snapshot, Allowance]:
+    """The snapshot this request is planned against (a refused pin is 422), and the allowance
+    it was narrowed by."""
+    allowed = allowance(conn, asking)
     if not _has_remote(snap):
-        return snap
-    kept, refused = narrowed(snap, allowance(conn, asking))
+        return snap, allowed
+    kept, refused = narrowed(snap, allowed)
     check_pins(pins, refused, snap)
-    return kept
+    return kept, allowed
 
 
 def snapshot_for(conn: Connection, tenant: TenantContext, settings: Settings, *, key_allowed: bool) -> Snapshot:

@@ -254,12 +254,13 @@ flowchart LR
    registered. Two housekeepers never fan the same event out twice
    (a unique index on tenant, endpoint and event backs this up).
 3. **Claim.** Due deliveries (`next_attempt_at` passed) are claimed like jobs: the rows get a
-   lease token and a lease of `WEBHOOK_TIMEOUT_SECS` plus 30 s, and the endpoint rows are
+   lease token and a lease of `WEBHOOK_TIMEOUT_SECS` plus 30 s, the attempt is counted, and the endpoint rows are
    locked while counting what is in flight, so no endpoint gets more than
    `WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT` requests at once across all housekeepers. Only that many
    of each endpoint's due deliveries are looked at, so a backlog at one endpoint never hides
    the others, and one tenant gets at most half of a housekeeper's `WEBHOOK_CONCURRENCY`. A housekeeper that dies
-   mid-request leaves a lease that runs out; the delivery is then claimed again.
+   mid-request leaves a lease that runs out; the delivery is then claimed again, or closed as
+   `failed` (`internal_error`, not counted against the endpoint) when that was its last attempt.
 4. **Send.** The URL is checked again ([Outbound requests](../security/egress.md)), the body is
    signed with the endpoint's secret (two signatures during a rotation), and the request runs
    in a pool of `WEBHOOK_CONCURRENCY` threads.

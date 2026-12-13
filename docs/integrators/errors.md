@@ -89,8 +89,8 @@ exception is written only to the server log.
 | `handover_limit` | The job moved between worker pools too often | Report it |
 | `model_not_installed` | A worker lacks a model the plan needs | After the operator installs it |
 | `no_speech` | No speech was found | No |
-| `policy_forbids_remote` | Added in 0.4.0. The processing policy no longer allowed the remote engine while the job ran (the deployment, the tenant, its regions or the key changed after the submit, or the vendor credential was removed or replaced); nothing more was sent from then on | No |
-| `remote_unavailable` | Added in 0.4.0. The remote engine could not be used: the worker does not offer it, its credential does not open, or its endpoint's address was refused; nothing was sent | After the operator fixes it |
+| `policy_forbids_remote` | Added in 0.4.0. The processing policy no longer allowed the remote engine while the job ran (the deployment, the tenant, its regions or the key changed after the submit, or the vendor credential it was using was removed or replaced); nothing more was sent from then on | No |
+| `remote_unavailable` | Added in 0.4.0. The remote engine could not be used: the worker does not offer it, the vendor credential chosen at submit was removed or now has another endpoint, it does not open, or its endpoint's address was refused; nothing was sent | After the operator fixes it; with the credential gone, submit the file again |
 | `remote_refused` | Added in 0.4.0. The remote engine's vendor refused the request or answered something that is not a transcription | Per `retryable` |
 | `unsupported_language`, `alignment_unavailable`, `diarization_unavailable` | A required stage had no model when the job ran | After the operator installs one |
 | `stage_failed`, `transcription_failed` | A stage failed | Per `retryable` |

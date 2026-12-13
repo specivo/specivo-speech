@@ -84,7 +84,9 @@ ACCEPTED = (forms.JSON, forms.MULTIPART)
 
 @dataclass(frozen=True)
 class Plan:
-    request: dict[str, Any]  # the job's request: {"transcription": {...}}
+    # The job's request: {"transcription": {...}}, and the worker's part for remote engines
+    # (``core.remote_policy.grant``) when the key may use them.
+    request: dict[str, Any]
     plan: dict[str, Any]  # the planner's plan (jobs.plan)
     model_id: str
     pool: str  # the inference pool that runs it
@@ -174,24 +176,20 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
     return Plan({"transcription": settings_of_job}, stored, model_id=decided.recognizer, pool=pools.planned(stored))
 
 
-def _remote_grant(job_plan: Plan, remote_allowed: bool) -> dict[str, Any]:
-    """The key's permission for remote engines as it was at submit (``remote.key_allowed``),
-    for the worker's check at dispatch (it cannot read keys). Only on jobs the key may send
-    out; the tenant's policy and the deployment's switch are checked again when it runs."""
-    processing = job_plan.request["transcription"].get("processing")
-    return {"remote": {"key_allowed": True}} if remote_allowed and processing != "local" else {}
-
-
 def _plan_now(
     conn: Connection, tenant: TenantContext, options: TranscriptionOptions, settings: Settings, remote_allowed: bool
 ) -> Plan:
     """The plan against what runs now, narrowed by the processing policy of this request
-    (``remote``: the remote models the tenant, the key or the request do not allow are gone)."""
+    (``remote``: the remote models the tenant, the key or the request do not allow are gone).
+    The request keeps the key's permission and the credential of each vendor planned, read in
+    this transaction, for the worker's checks."""
     own = tenants.get_own(conn, tenant)
     snap = capabilities.snapshot(conn, settings)
     asking = remote.Asking(tenant, settings, own, remote_allowed, str(options.processing))
-    snap = remote.for_request(conn, asking, snap, _pins(options))
-    return plan(options, settings, own, snap)
+    snap, allowed = remote.for_request(conn, asking, snap, _pins(options))
+    made = plan(options, settings, own, snap)
+    planned = (snap.catalogue.entries.get(m) for m in planner.Plan.from_json(made.plan).recognizers())
+    return replace(made, request={**made.request, **allowed.grant(e for e in planned if e is not None)})
 
 
 def _only_pool(settings: Settings) -> tuple[str, ...]:
@@ -268,7 +266,7 @@ class _Submit:
             tenant,
             jobs.NewJob(
                 id=new_id(),
-                request={**job_plan.request, "expiry": expiry.request, **_remote_grant(job_plan, self.remote_allowed)},
+                request={**job_plan.request, "expiry": expiry.request},
                 plan=job_plan.plan,
                 input_file_id=file_id,
                 retain_secs=expiry.retain_secs,

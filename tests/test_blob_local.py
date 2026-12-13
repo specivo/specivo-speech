@@ -104,6 +104,8 @@ def test_a_put_survives_a_concurrent_delete_of_its_directory(
 def test_keys_are_built_from_ids_under_the_tenant() -> None:
     tid = TENANT.tenant_id
     assert keys.file_content(TENANT, FILE_ID) == f"t/{tid}/files/{FILE_ID}/content"
+    attempt = uuid.uuid4()
+    assert keys.file_content(TENANT, FILE_ID, attempt) == f"t/{tid}/files/{FILE_ID}/content-{attempt}"
     assert keys.transcript(TENANT, FILE_ID) == f"t/{tid}/transcripts/{FILE_ID}.json.zst"
     assert keys.check_tenant(TENANT, keys.file_content(TENANT, FILE_ID))
 
@@ -114,6 +116,8 @@ def test_keys_are_built_from_ids_under_the_tenant() -> None:
         (f"t/{TENANT.tenant_id}/files/{FILE_ID}/content", ("file", FILE_ID)),
         (f"t/{TENANT.tenant_id}/transcripts/{FILE_ID}.json.zst", ("transcript", FILE_ID)),
         (f"t/{TENANT.tenant_id}/work/{FILE_ID}/audio.flac", ("work", FILE_ID)),
+        (f"t/{TENANT.tenant_id}/files/{FILE_ID}/content-{FILE_ID}", ("file", FILE_ID)),
+        (f"t/{TENANT.tenant_id}/files/{FILE_ID}/content-1", None),
         (f"t/{TENANT.tenant_id}/files/{FILE_ID}/other", None),
         (f"t/{TENANT.tenant_id}/files/not-an-id/content", None),
         (f"t/{TENANT.tenant_id}/transcripts/{FILE_ID}.txt", None),

@@ -30,15 +30,18 @@ The API checks the levels when a transcription is submitted: a remote model that
 refuses is hidden from `GET /v1/capabilities` and `GET /v1/models` for that key, and the planner
 never chooses it. A request that pins it gets `422 policy_forbids_remote` with
 `error.details.level` (`deployment`, `request`, `key`, `tenant`, `credential` or `region`, in
-the order they are checked). The key's permission is fixed in the job at submit.
+the order they are checked). The key's permission is fixed in the job at submit, and so is the
+credential of each vendor its plan uses: whose it is (the tenant's or the deployment's) and its
+endpoint ([below](#which-credential-a-job-uses)).
 
 The inference worker checks again when the job first uses the remote model (a job whose chunks
 never reach it is not affected), before every stage run sends (every retry included), and every
 8 chunks or 60 seconds of a long run: the deployment switch, the tenant's lists, the key (not
 revoked or expired, `remote_allowed` still on, besides the permission fixed at submit), the
-credential (the same one still in force) and its region, in the API's order. A change stops the
-job with `policy_forbids_remote` before the next chunk leaves; a credential that cannot be
-opened fails it with `remote_unavailable`.
+credential (the one fixed at submit; once the job has opened it, the same one still in force) and
+its region, in the API's order. A change stops the job with `policy_forbids_remote` before the
+next chunk leaves; a fixed credential that is gone when the job first needs it, or one that
+cannot be opened, fails it with `remote_unavailable`.
 
 This applies to the job's key and tenant too. A key that expires or is revoked (or loses
 `remote_allowed`) while its job waits in the queue or runs, and a tenant suspended meanwhile,
@@ -129,6 +132,22 @@ Adding a credential for a vendor that already has one replaces it in one stateme
 never fail); the replacement has a new id, so a running job that used the old one stops at its
 next check.
 
+### Which credential a job uses
+
+The submit decides it: the tenant's own when it has one and may use it, else the deployment's.
+The job never moves to the other one, nor to another endpoint, since that would be another
+account, another bill or another place for the audio. What happens to the jobs still waiting
+when credentials change:
+
+| Change | Jobs waiting |
+|---|---|
+| Replaced, same endpoint (a rotated key) | Use the new one |
+| Replaced, another endpoint | Fail with `remote_unavailable` |
+| Removed, or own credentials switched off for the tenant (jobs that use its own) | Fail with `remote_unavailable` |
+| The tenant adds its own | Jobs submitted before it keep the deployment's |
+
+A retry of a failed job keeps the job's credential. To use another one, submit the file again.
+
 The endpoint must be `https`, and every address its host resolves to must be public. This is
 checked when the credential is stored and again before every call. A deployment credential
 may also reach the networks of `REMOTE_ENGINES_ALLOW_CIDRS` (a self-hosted server on your own
@@ -191,8 +210,8 @@ reference and metadata, and every tenant, key, job or file id stay on the deploy
 
 | Code | When |
 |---|---|
-| `policy_forbids_remote` | 422 at submit for a pinned remote model a level refuses (403 on `POST /v1/vendor-credentials`); a job fails with it when a level refuses at a check while it runs, or when its credential is gone or was replaced |
-| `remote_unavailable` | The job's worker runs no remote models, the credential does not open (no or another `SPEECH_SECRET_KEY`), or the endpoint's address is refused |
+| `policy_forbids_remote` | 422 at submit for a pinned remote model a level refuses (403 on `POST /v1/vendor-credentials`); a job fails with it when a level refuses at a check while it runs, or when the credential it had opened was removed or replaced |
+| `remote_unavailable` | The job's worker runs no remote models, the credential fixed at submit is gone or now has another endpoint, it does not open (no or another `SPEECH_SECRET_KEY`), or the endpoint's address is refused |
 | `remote_refused` | The vendor answered 4xx (other than 408, 425, 429), an answer that is not a transcription, or one too large (`REMOTE_MAX_RESPONSE_BYTES`) |
 
 A 408, 425, 429 or 5xx answer, a timeout or a broken connection is retried in place (with the
@@ -201,7 +220,6 @@ vendor's `Retry-After`), then by the job's own retries.
 ## Not yet
 
 There is no fallback to a local model when a vendor fails, no circuit breaker, no daily quota
-of remote audio, no remote engines on the realtime path and no remote language detection. The
-credential is not fixed at submit (a job uses the one in force when it runs), and a job's own
+of remote audio, no remote engines on the realtime path and no remote language detection. A job's own
 retry runs an unfinished recognition stage again from its first chunk (the stage's retry in
 place resends only the chunks still missing; a finished stage is restored from its checkpoint).

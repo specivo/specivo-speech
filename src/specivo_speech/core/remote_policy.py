@@ -13,8 +13,10 @@ what the one above allows (the models and routing design, section 5):
    the levels above allow).
 
 A vendor credential (the tenant's own, else the deployment's) is needed besides; that is
-the caller's check (``store.repos.vendor_credentials``). ``RemotePolicy.refusal`` names the
-first level that refuses, for the 422 ``policy_forbids_remote`` and the worker's re-check.
+the caller's check (``store.repos.vendor_credentials``). The submit records which one the job
+uses (``grant``), and its worker never uses another one instead (``recorded_credential``).
+``RemotePolicy.refusal`` names the first level that refuses, for the 422
+``policy_forbids_remote`` and the worker's re-check.
 
 **Where audio goes is the operator's data.** A remote catalogue entry lists the vendor's
 endpoints with their regions (``options.endpoints``: ``[{url, region}]``). A tenant's own
@@ -29,7 +31,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -167,6 +169,49 @@ def target_of(scope: str, endpoint: str, region: str | None, endpoints: Sequence
     if scope == "deployment":
         return Target(endpoint, region)
     return None
+
+
+# The member of a job's stored request that the worker checks before audio leaves
+# (``grant``). The API never shows it: the deployment's endpoint is not the tenant's to know.
+GRANT = "remote"
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedCredential:
+    """The credential a job was submitted to use for a vendor: whose it is (``scope``:
+    ``tenant`` or ``deployment``), its id then, and where it sends."""
+
+    scope: str
+    id: str
+    endpoint: str
+
+
+def grant(credentials: Mapping[str, RecordedCredential]) -> dict[str, Any]:
+    """The remote part of a job's request: the key's permission at submit and, per vendor of
+    its plan, the credential."""
+    given: dict[str, Any] = {"key_allowed": True}
+    if credentials:
+        given["credentials"] = {vendor: asdict(found) for vendor, found in credentials.items()}
+    return {GRANT: given}
+
+
+def _granted(request: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    given = (request or {}).get(GRANT)
+    return given if isinstance(given, Mapping) else {}
+
+
+def key_granted(request: Mapping[str, Any] | None) -> bool:
+    """The job's key could send audio out when the job was submitted."""
+    return _granted(request).get("key_allowed") is True
+
+
+def recorded_credential(request: Mapping[str, Any] | None, vendor: str) -> RecordedCredential | None:
+    """The credential the job was submitted to use for ``vendor`` (None: none recorded)."""
+    credentials = _granted(request).get("credentials")
+    found = credentials.get(vendor) if isinstance(credentials, Mapping) else None
+    if not isinstance(found, Mapping) or found.get("scope") not in ("tenant", "deployment"):
+        return None
+    return RecordedCredential(str(found["scope"]), str(found.get("id")), str(found.get("endpoint")))
 
 
 @dataclass(frozen=True, slots=True)

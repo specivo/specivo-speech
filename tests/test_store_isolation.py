@@ -449,10 +449,10 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
             north.context,
             webhook_deliveries.NewDelivery(endpoint.id, event.id, "job.succeeded", job.id, "{}"),
         )
-        claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60))
+        claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60, 8))
         pending = files.create_pending(conn, north.context, files.NewPendingFile(id=new_id()))
         url_fetches.add(conn, north.context, pending.id, "sealed", "media.example.com")
-        fetching = url_fetches.claim_due(conn, 10, 60)
+        fetching = url_fetches.claim_due(conn, 10, 60, 3)
         credential = vendor_credentials.put(
             conn,
             north.context,
@@ -560,6 +560,7 @@ MATRIX = {
     "jobs.scan": (lambda c, t, d: jobs.scan(c, t, jobs.ScanBounds(), 100), []),
     "jobs.reads_file": (lambda c, t, d: jobs.reads_file(c, t, d["file"]), False),
     "jobs.producer": (lambda c, t, d: jobs.producer(c, t, d["file"], d["file"]), None),
+    "jobs.timeline_files": (lambda c, t, d: jobs.timeline_files(c, t, d["transcript"], d["job"]), ()),
     "jobs.cancel": (lambda c, t, d: jobs.cancel(c, t, d["running"]), None),
     "jobs.end_cancelled": (lambda c, t, d: jobs.end_cancelled(c, t, d["running"], worker_id=helpers.WORKER), False),
     "jobs.set_warnings": (lambda c, t, d: jobs.set_warnings(c, t, d["job"], [{"code": "x", "message": "x"}]), None),
@@ -693,8 +694,8 @@ MATRIX = {
     ),
     "vendor_credentials.list_own": (lambda c, t, d: vendor_credentials.list_own(c, t), []),
     "vendor_credentials.delete_own": (lambda c, t, d: vendor_credentials.delete_own(c, t, d["credential"]), None),
-    "vendor_credentials.effective": (
-        lambda c, t, d: vendor_credentials.effective(c, t, "example-cloud", own=True, sealed=True),
+    "vendor_credentials.of_scope": (
+        lambda c, t, d: vendor_credentials.of_scope(c, t, "example-cloud", "tenant", sealed=True),
         None,
     ),
     "vendor_credentials.by_vendor": (lambda c, t, d: vendor_credentials.by_vendor(c, t, own=True), {}),
@@ -782,7 +783,7 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
         assert endpoint is not None and endpoint.url == "https://example.com/hook" and endpoint.secret == "v1.k.s"
         assert endpoint.enabled and endpoint.failing_since is None and endpoint.previous_secret is None
         delivery = webhook_deliveries.get(conn, north.context, north_data["delivery"])
-        assert delivery is not None and (delivery.status, delivery.attempts) == ("pending", 0)
+        assert delivery is not None and (delivery.status, delivery.attempts) == ("pending", 1)
         assert outbox.take(conn, north.context, north_data["event"]) is not None
         credential = vendor_credentials.get_for_vendor(conn, north.context, "example-cloud")
         assert credential is not None and credential.id == north_data["credential"]

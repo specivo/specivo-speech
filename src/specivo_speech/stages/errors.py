@@ -33,8 +33,8 @@ STAGE_FAILURES: dict[str, str] = {
     "stage_failed": "A required stage of the transcription failed.",
     # Remote engines (added in 0.4.0).
     "policy_forbids_remote": "The processing policy does not allow sending this audio to the remote engine.",
-    "remote_unavailable": "The remote engine cannot be used: it is not offered here, its credential does not open, "
-    "or its endpoint is not reachable under the deployment's egress rules.",
+    "remote_unavailable": "The remote engine cannot be used: it is not offered here, the credential the job was "
+    "submitted with is gone or does not open, or its endpoint is not reachable under the deployment's egress rules.",
     "remote_refused": "The remote engine refused the request.",
 }
 

@@ -192,7 +192,7 @@ class WebhookDelivery(ResponseModel):
         DeliveryStatus,
         "`pending` (an attempt is due or running), `succeeded` (a 2xx answer), `failed` (the retry schedule ran out).",
     )
-    attempts: int = Field(description="Attempts made so far.")
+    attempts: int = Field(description="Attempts started so far, one that is running or was cut off included.")
     next_attempt_at: datetime | None = Field(description="While `pending`: when the next attempt is due.")
     last_attempt_at: datetime | None
     last_status_code: int | None = Field(description="HTTP status of the last attempt, if it got one.")

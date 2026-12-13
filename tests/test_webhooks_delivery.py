@@ -301,6 +301,54 @@ async def test_backoff_follows_the_schedule_and_then_gives_up(client, receiver, 
     assert len(receiver.received) == 3
 
 
+async def test_attempts_that_never_report_count_and_end_the_delivery(client, receiver, test_settings, caplog):
+    """A housekeeper that dies in each attempt: the delivery ends, the receiver is not blamed."""
+    from specivo_speech.core.metrics import REGISTRY
+
+    endpoint = await register(client, receiver.url)
+    job_id = await _succeeded_job(client, test_settings)
+    dispatch.fan_out()
+    cfg = config(schedule=(10.0, 60.0), disable_after_secs=0.0)  # three attempts
+    for number in (1, 2, 3):
+        assert len(dispatch.claim(cfg, 10)) == 1
+        assert dispatch.claim(cfg, 10) == []  # leased
+        [delivery] = await _deliveries(client, job_id=job_id)
+        assert (delivery["status"], delivery["attempts"]) == ("pending", number)
+        set_delivery(delivery["id"], next_attempt_at=utcnow(), lease_expires_at=utcnow())
+
+    def failed() -> float:
+        return REGISTRY.get_sample_value("speech_webhook_deliveries_total", {"result": "failed"}) or 0.0
+
+    before = failed()
+    with caplog.at_level("INFO", logger="daemon.webhooks"):
+        assert dispatch.claim(cfg, 10) == []
+    [delivery] = await _deliveries(client, job_id=job_id)
+    assert (delivery["status"], delivery["attempts"], delivery["last_error"]) == ("failed", 3, "internal_error")
+    assert delivery["next_attempt_at"] is None and failed() == before + 1
+    assert f"Webhook delivery {delivery['id']} failed for good after 3 attempts (internal_error)" in caplog.text
+    make_all_due()
+    assert dispatch.claim(cfg, 10) == [] and failed() == before + 1  # closed once
+    shown = (await client.get(f"/v1/webhook-endpoints/{endpoint['id']}", headers=auth_headers())).json()
+    assert shown["enabled"] and shown["failing_since"] is None
+    assert receiver.received == []
+
+
+async def test_a_lost_attempt_moves_the_next_one_along_the_schedule(client, receiver, test_settings):
+    await register(client, receiver.url)
+    job_id = await _succeeded_job(client, test_settings)
+    dispatch.fan_out()
+    cfg = config(schedule=(10.0, 60.0))
+    [lost] = dispatch.claim(cfg, 10)
+    set_delivery(lost.id, next_attempt_at=utcnow(), lease_expires_at=utcnow())
+    receiver.script.append(Reply(500))
+    [second] = dispatch.deliver_due(cfg)
+    assert second.retry_in == 60.0
+    make_all_due()
+    assert [o.ok for o in dispatch.deliver_due(cfg)] == [True]
+    [delivery] = await _deliveries(client, job_id=job_id)
+    assert (delivery["status"], delivery["attempts"]) == ("succeeded", 3)
+
+
 async def test_an_endpoint_failing_for_three_days_is_turned_off(client, receiver, test_settings):
     endpoint = await register(client, receiver.url)
     receiver.script.extend([Reply(500), Reply(500)])

@@ -18,9 +18,9 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import select, update
 
+from specivo_speech.blob.base import TenantBlobs
 from specivo_speech.core import url_prefixes
 from specivo_speech.core.secrets import SecretBox
-from specivo_speech.core.tenant import TenantContext
 from specivo_speech.housekeeper import url_fetch
 from specivo_speech.net import egress
 from specivo_speech.net.egress import EgressPolicy
@@ -426,10 +426,7 @@ async def test_a_body_past_the_limit_fails_the_file(client: AsyncClient, test_se
     url_fetch.fetch_due(_config(settings, limits=limits), helpers.store_of(settings))
     file = await _file(client, file_id)
     assert file["status"] == "failed" and file["fetch"]["error"]["code"] == "too_large"
-    tenant = TenantContext(north.id)
-    from specivo_speech.blob import keys as blob_keys
-
-    assert not helpers.store_of(settings).for_tenant(tenant).exists(blob_keys.file_content(tenant, uuid.UUID(file_id)))
+    assert _contents(settings, north, file_id) == {}
 
 
 async def test_a_timeout_is_tried_again_then_fails(client: AsyncClient, test_settings, north, server):
@@ -453,6 +450,150 @@ async def test_a_timeout_is_tried_again_then_fails(client: AsyncClient, test_set
     assert file["status"] == "failed" and file["fetch"]["attempts"] == 2
 
 
+def _lease_ran_out(file_id: str) -> None:
+    """As if the claim's lease ended now: the housekeeper that held it never reported."""
+    with guard.unguarded(), begin() as conn:
+        conn.execute(
+            update(url_fetches)
+            .where(url_fetches.c.id == uuid.UUID(file_id))
+            .values(next_attempt_at=utcnow(), lease_expires_at=utcnow())
+        )
+
+
+def _failed_count() -> float:
+    from specivo_speech.core.metrics import REGISTRY
+
+    return REGISTRY.get_sample_value("speech_url_fetches_total", {"result": "failed"}) or 0.0
+
+
+async def test_attempts_that_never_report_count_and_end_the_fetch(
+    client: AsyncClient, test_settings, north, server, caplog
+):
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    config = _config(settings, max_attempts=3)
+    for number in (1, 2, 3):
+        assert len(url_fetch.claim(config, 1)) == 1
+        assert url_fetch.claim(config, 1) == []  # leased
+        shown = (await _file(client, file_id))["fetch"]
+        assert (shown["status"], shown["attempts"]) == ("pending", number)
+        _lease_ran_out(file_id)
+    before = _failed_count()
+    with caplog.at_level("INFO", logger="housekeeper.url_fetch"):
+        assert url_fetch.claim(config, 1) == []
+    row = _fetch_row(file_id)
+    assert (row["status"], row["last_error"], row["attempts"]) == ("failed", "interrupted", 3)
+    assert row["sealed_url"] is None and row["lease_token"] is None and row["finished_at"] is not None
+    file = await _file(client, file_id)
+    assert file["status"] == "failed" and file["fetch"]["error"]["code"] == "interrupted"
+    assert _failed_count() == before + 1
+    assert f"Fetch of file {file_id} failed for good after 3 attempts (interrupted)" in caplog.text
+    _make_due(file_id)
+    assert url_fetch.claim(config, 1) == [] and _failed_count() == before + 1  # closed once
+    assert server.received == []
+
+
+async def test_a_lost_attempt_moves_the_next_one_along_the_schedule(client: AsyncClient, test_settings, north, server):
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    config, store = _config(settings, max_attempts=3), helpers.store_of(settings)
+    assert len(url_fetch.claim(config, 1)) == 1
+    _lease_ran_out(file_id)
+    server.script = [Reply(503, b"busy"), Reply(503, b"busy")]
+    (second,) = url_fetch.fetch_due(config, store)
+    assert second is not None and second.retry_in == url_fetch.RETRY_DELAYS[1]
+    _make_due(file_id)
+    (third,) = url_fetch.fetch_due(config, store)
+    assert third is not None and third.final and third.error == "http_status"
+    assert _fetch_row(file_id)["attempts"] == 3
+
+
+async def test_a_lower_limit_ends_a_fetch_with_its_own_last_error(client: AsyncClient, test_settings, north, server):
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    server.script = [Reply(503, b"busy")]
+    url_fetch.fetch_due(_config(settings, max_attempts=3), helpers.store_of(settings))
+    _make_due(file_id)
+    assert url_fetch.claim(_config(settings, max_attempts=1), 1) == []
+    row = _fetch_row(file_id)
+    assert (row["status"], row["last_error"], row["last_status_code"]) == ("failed", "http_status", 503)
+
+
+async def test_content_stored_by_a_failed_attempt_is_removed(
+    client: AsyncClient, test_settings, north, server, monkeypatch
+):
+    """The blob store kept the content, but its answer was lost."""
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    server.script = [Reply(200, AUDIO)]
+    put = TenantBlobs.put
+
+    def lost(self: TenantBlobs, *args: Any, **kwargs: Any) -> None:
+        put(self, *args, **kwargs)
+        assert _contents(settings, north, file_id)
+        raise OSError("connection lost")
+
+    monkeypatch.setattr(TenantBlobs, "put", lost)
+    (outcome,) = url_fetch.fetch_due(_config(settings), helpers.store_of(settings))
+    assert outcome is not None and outcome.error == "internal_error" and outcome.retry_in is not None
+    assert _contents(settings, north, file_id) == {}
+
+
+async def test_a_fetch_stopped_on_shutdown_is_tried_again_and_counts(client: AsyncClient, test_settings, north, server):
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    config, store = _config(settings, max_attempts=2), helpers.store_of(settings)
+    (claimed,) = url_fetch.claim(config, 1)
+    server.script = [Reply(200, AUDIO)]
+    assert url_fetch.run_one(claimed, config, store, stop=lambda: True) is None
+    row = _fetch_row(file_id)
+    assert (row["status"], row["attempts"], row["last_error"]) == ("pending", 1, None)
+    assert _contents(settings, north, file_id) == {}
+    _lease_ran_out(file_id)
+    server.script = [Reply(200, AUDIO)]
+    (again,) = url_fetch.fetch_due(config, store)
+    assert again is not None and again.ok
+    assert (await _file(client, file_id))["fetch"]["attempts"] == 2
+
+
+@pytest.mark.parametrize("second_ended", [True, False], ids=["after the second ended", "while the second runs"])
+async def test_a_late_first_attempt_never_touches_the_seconds_content(
+    client: AsyncClient, test_settings, north, server, second_ended: bool
+):
+    """The first attempt's blob store stalls past its lease; a second attempt fetches other
+    bytes (the source changed), and then the first one's write lands."""
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    config, store = _config(settings), helpers.store_of(settings)
+    older, newer = AUDIO, AUDIO[::-1]
+
+    (first,) = url_fetch.claim(config, 1)
+    _lease_ran_out(file_id)
+    (second,) = url_fetch.claim(config, 1)
+    server.script = [Reply(200, newer), Reply(200, older)]
+    second_done = url_fetch.attempt(second, config, store)
+    if second_ended:
+        assert url_fetch.record(second, *second_done, config, store).ok
+    first_done = url_fetch.attempt(first, config, store)
+    url_fetch.record(first, *first_done, config, store)
+    if not second_ended:
+        assert url_fetch.record(second, *second_done, config, store).ok
+
+    file = await _file(client, file_id)
+    assert (file["status"], file["sha256"]) == ("ready", hashlib.sha256(newer).hexdigest())
+    content = await client.get(f"/v1/files/{file_id}/content", headers=auth_headers())
+    assert content.content == newer
+    assert list(_contents(settings, north, file_id).values()) == [newer]  # nothing left over
+    assert (await client.delete(f"/v1/files/{file_id}", headers=auth_headers())).status_code == 204
+    assert _contents(settings, north, file_id) == {}
+
+
 async def test_a_file_deleted_before_its_fetch_is_not_fetched(client: AsyncClient, test_settings, north, server):
     settings = test_settings
     _tenant_prefixes(north, [f"{_base(server)}/"])
@@ -466,11 +607,17 @@ async def test_a_file_deleted_before_its_fetch_is_not_fetched(client: AsyncClien
     assert server.received == []
 
 
-def _stored(settings: Any, tenant: Tenant, file_id: str) -> bool:
+def _contents(settings: Any, tenant: Tenant, file_id: str) -> dict[str, bytes]:
+    """Every blob stored for the file, by key, whichever attempt wrote it."""
     from specivo_speech.blob import keys as blob_keys
 
-    context = TenantContext(tenant.id)
-    return helpers.store_of(settings).for_tenant(context).exists(blob_keys.file_content(context, uuid.UUID(file_id)))
+    store = helpers.store_of(settings)
+    prefix = f"{blob_keys.tenant_prefix(tenant.context)}files/{file_id}/"
+    return {info.key: store.read_bytes(info.key) for info in store.list(prefix)}
+
+
+def _stored(settings: Any, tenant: Tenant, file_id: str) -> bool:
+    return bool(_contents(settings, tenant, file_id))
 
 
 async def _claimed_and_fetched(client: AsyncClient, settings: Any, tenant: Tenant, server: Receiver) -> Any:

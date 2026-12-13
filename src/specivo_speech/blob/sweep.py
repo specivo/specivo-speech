@@ -9,11 +9,13 @@ plus the clock skew between hosts and store) are orphans. They come from:
   purge, a retention sweep whose blob removal failed;
 - a delete whose blob removal failed after the row was gone (the API and the worker
   only log that);
-- an upload whose row was never written (a crash between blob and row).
+- an upload whose row was never written (a crash between blob and row);
+- an attempt of a fetch by URL that died after storing its content.
 
 What counts as wanted, per key kind (``blob.keys.parse``):
 
-- ``files/<id>/content``: the file row exists, names this key, and is not ``deleted``;
+- ``files/<id>/content`` and ``files/<id>/content-<attempt>``: the file row exists, names
+  this key, and is not ``deleted``;
 - ``transcripts/<id>.json.zst``: the transcript row exists, names this key and is not a
   tombstone (deleted);
 - ``work/<job_id>/...`` (stage checkpoints): the job is still queued or running. The

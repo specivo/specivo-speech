@@ -11742,6 +11742,7 @@
               "secret_unavailable",
               "file_gone",
               "expired",
+              "interrupted",
               "internal_error"
             ]
           },
@@ -11836,7 +11837,7 @@
           "attempts": {
             "type": "integer",
             "title": "Attempts",
-            "description": "Attempts made so far."
+            "description": "Attempts started so far, one that is running or was cut off included."
           },
           "error": {
             "anyOf": [
@@ -15867,7 +15868,7 @@
           "attempts": {
             "type": "integer",
             "title": "Attempts",
-            "description": "Attempts made so far."
+            "description": "Attempts started so far, one that is running or was cut off included."
           },
           "next_attempt_at": {
             "anyOf": [

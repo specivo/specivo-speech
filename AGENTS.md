@@ -286,7 +286,11 @@ Rules:
   secret). Only the housekeeper fetches (`housekeeper/url_fetch.py` through `urlfetch.download`,
   which uses `net.egress.connected`: the same address checks, with the fetch's own
   `URL_FETCH_ALLOW_CIDRS` and `URL_FETCH_ALLOW_HTTP_LOOPBACK`, never the webhooks' allowances);
-  redirects are re-checked against both lists and the egress rules. A deletion closes the
+  redirects are re-checked against both lists and the egress rules. The claim counts an attempt
+  (`url_fetches.claim_due`, as for webhook deliveries), so a crash or a stop uses one up; a row due
+  again with none left is closed by `close_spent`. Attempts can overlap when the blob store stalls:
+  each writes under its own key (`blob.keys.file_content` with the lease's token), the file's row
+  takes the winner's, and an attempt removes only its own. A deletion closes the
   file's fetch in its transaction (URL cleared); the retention sweep fails fetches pending
   longer than `URL_FETCH_MAX_AGE_SECS`. No page parsing, playlists or site extractors, ever.
 - **Remote engines** (added in 0.4.0): a remote model is a catalogue entry with `location:
@@ -301,14 +305,17 @@ Rules:
   with `remote_allowed`) picks a listed endpoint and the region checked is the listed one
   (`remote_policy.target_of`), never one a tenant declares. The API narrows the snapshot per
   request before the planner (`api/v1/services/remote.py`; a refused pin is 422
-  `policy_forbids_remote`) and freezes the key's permission in the job's request; the worker
-  (`workers/remote_job.py`) opens a remote route on first use and checks the policy again
+  `policy_forbids_remote`) and freezes the key's permission and, per vendor of the plan, the
+  credential (scope, id, endpoint) in the job's request (`remote_policy.grant`; the API never
+  shows it). The worker looks only in that scope and for that endpoint, never at the other
+  credential (`remote_unavailable` when it is gone; a rotated key of the same endpoint is fine for
+  a job that has not opened it). It (`workers/remote_job.py`) opens a remote route on first use and checks the policy again
   (`check_now`: the same levels in the API's order, the key's row, the credential, the region)
   then, before each stage run sends (`Dispatches.dispatching`) and every few chunks
   (`Dispatches.recheck`); a change, a replaced credential included, stops it. Credentials
   (`vendor_credentials` per tenant, `deployment_vendor_credentials`) are sealed with their own
   derived key (`core.secrets.VENDOR_CREDENTIALS`), bound to owner, vendor and endpoint,
-  write-only, never in a job row, log, error, audit detail or response; only the worker's
+  their secrets write-only, never in a job row, log, error, audit detail or response; only the worker's
   role reads the sealed column. A tenant's endpoint reaches public addresses only, a
   deployment's may use `REMOTE_ENGINES_ALLOW_CIDRS`. Every call goes through
   `net.egress.request`. Each dispatch writes an audit row (`remote.dispatched`) before the

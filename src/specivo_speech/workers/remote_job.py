@@ -8,10 +8,16 @@ remote model is not failed by a vendor withdrawn meanwhile. Opening checks the p
 policy as it is now (``check_now``): the deployment's ``REMOTE_ENGINES_ENABLED`` (this
 worker's), the tenant (still active) and its vendor and region lists, the key (its permission frozen at submit,
 ``request.remote.key_allowed``, and its row now: not revoked or expired, ``remote_allowed``
-still on), the request's ``processing``, then the credential (the tenant's own only when its
-policy allows own credentials; else the deployment's) and the region of its endpoint, from
-the operator's catalogue. A refusal fails the job with ``policy_forbids_remote`` naming the
+still on), the request's ``processing``, then the credential and the region of its endpoint,
+from the operator's catalogue. A refusal fails the job with ``policy_forbids_remote`` naming the
 level, in the API's order; a credential that does not open, with ``remote_unavailable``.
+
+Which credential is the submit's choice, recorded in the job's request (``core.remote_policy``,
+``recorded_credential``): the tenant's own or the deployment's, and where it sends. The job
+never uses the other one, nor another endpoint: that would be another account, another bill or
+another place for the audio. When the recorded one is gone (deleted, own credentials no longer
+allowed) or sends elsewhere, the job fails with ``remote_unavailable``. A new secret for the
+same endpoint (a rotated key) serves the jobs that have not opened the old one yet.
 
 The same check runs again before each stage run sends (``Dispatches.dispatching``, every
 attempt) and every few chunks or seconds of a long run (``Dispatches.recheck``); a change
@@ -34,9 +40,11 @@ from those records (``remote_usage``).
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from sqlalchemy import Connection
 
 from specivo_speech.core import remote_policy
 from specivo_speech.core.remote_policy import ANY, RemotePolicy, Target
@@ -68,11 +76,6 @@ def remote_models(job_plan: Plan, pool: Any) -> list[ModelEntry]:
     return [e for e in entries if e is not None and e.location == "remote"]
 
 
-def _key_allowed(job: JobRow) -> bool:
-    grant = (job.request or {}).get("remote")
-    return isinstance(grant, Mapping) and grant.get("key_allowed") is True
-
-
 def _processing(job: JobRow) -> str:
     transcription = (job.request or {}).get("transcription") or {}
     return str(transcription.get("processing") or ANY)
@@ -90,16 +93,41 @@ class Checked:
     target: Target
 
 
+class CredentialGone(PermanentStageError):
+    """The credential the job was submitted to use is not there any more."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__("remote_unavailable", f"credential {why}")
+
+
+def _credential_row(conn: Connection, job: JobRow, vendor: str, policy: RemotePolicy) -> VendorCredentialRow:
+    """The credential recorded at submit, as it is now: the same scope and endpoint (its
+    secret, and so its id, may be a newer one). ``CredentialGone`` otherwise."""
+    recorded = remote_policy.recorded_credential(job.request, vendor)
+    if recorded is None:
+        raise CredentialGone("not recorded at submit")
+    if recorded.scope == "tenant" and not policy.own_credentials:
+        raise CredentialGone("of the tenant no longer allowed")
+    tenant = TenantContext(job.tenant_id)
+    row = vendor_credentials.of_scope(conn, tenant, vendor, recorded.scope, sealed=True)
+    if row is None:
+        raise CredentialGone(f"of the {recorded.scope} removed")
+    if row.endpoint != recorded.endpoint:
+        raise CredentialGone(f"of the {recorded.scope} now for another endpoint")
+    return row
+
+
 def check_now(job: JobRow, entry: ModelEntry, settings: Any) -> Checked:
     """Whether the job may send audio to ``entry``'s vendor now (``PermanentStageError``
     ``policy_forbids_remote`` naming the level otherwise): the levels in the API's order,
-    then the credential, then its endpoint's region."""
+    then the credential recorded at submit (``CredentialGone``, ``remote_unavailable``), then
+    its endpoint's region."""
     tenant, vendor = TenantContext(job.tenant_id), entry.vendor or ""
     with begin(tenant) as conn:
         own = tenants.get_own(conn, tenant)
         if own is None or own.status != "active":  # suspended (or gone) since the submit
             raise _forbids(remote_policy.TENANT)
-        key_now = _key_allowed(job) and keys.remote_still_allowed(conn, tenant, job.key_id)
+        key_now = remote_policy.key_granted(job.request) and keys.remote_still_allowed(conn, tenant, job.key_id)
         policy = RemotePolicy.of(
             enabled=settings.remote_engines_enabled,
             tenant_policy=own.policy,
@@ -109,13 +137,9 @@ def check_now(job: JobRow, entry: ModelEntry, settings: Any) -> Checked:
         level = policy.vendor_refusal(vendor)
         if level is not None:
             raise _forbids(level)
-        row = vendor_credentials.effective(conn, tenant, vendor, own=policy.own_credentials, sealed=True)
-    target = (
-        remote_policy.target_of(row.scope, row.endpoint, row.region, remote_policy.endpoints_of(entry.options))
-        if row is not None
-        else None
-    )
-    if row is None or target is None:
+        row = _credential_row(conn, job, vendor, policy)
+    target = remote_policy.target_of(row.scope, row.endpoint, row.region, remote_policy.endpoints_of(entry.options))
+    if target is None:
         raise _forbids(remote_policy.CREDENTIAL)
     level = policy.refusal(vendor, target.region)
     if level is not None:
@@ -138,13 +162,18 @@ class Dispatches:
         return TenantContext(self.job.tenant_id)
 
     def recheck(self) -> None:
-        """The policy as it is now, and the same credential still in force."""
+        """The policy as it is now, and the same credential still in force: for a run that
+        opened it, one that is gone or replaced, also by a new secret, is withdrawn."""
         try:
             settings = self.load_settings()
         except ConfigurationError:
             raise PermanentStageError("remote_unavailable", "invalid remote engine settings") from None
-        if check_now(self.job, self.entry, settings).row.id != self.credential.id:
-            raise _forbids(remote_policy.CREDENTIAL)  # replaced or removed meanwhile
+        try:
+            same = check_now(self.job, self.entry, settings).row.id == self.credential.id
+        except CredentialGone:
+            same = False
+        if not same:
+            raise _forbids(remote_policy.CREDENTIAL)
 
     def dispatching(self, info: VendorInfo, model_id: str, chunks: int, audio_ms: int) -> None:
         self.recheck()

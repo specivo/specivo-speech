@@ -53,6 +53,7 @@ FETCH_MESSAGES = {
     "secret_unavailable": "The stored URL cannot be opened (SPEECH_SECRET_KEY changed).",
     "file_gone": "The file was deleted before it was fetched.",
     "expired": "The fetch did not end in time (URL_FETCH_MAX_AGE_SECS) and was given up.",
+    "interrupted": "The last attempt was cut off inside the service and none was left.",
     "internal_error": "The fetch failed inside the service.",
 }
 
