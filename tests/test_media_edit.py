@@ -205,7 +205,7 @@ def test_commands_carry_only_fixed_strings_and_numbers() -> None:
     decode = decode_template(1, layout, 60_500, 2)
     assert decode[decode.index("-i") + 1] is INPUT and decode[-1] is OUTPUT
     assert ["-map", "0:a:1"] == decode[decode.index("-map") : decode.index("-map") + 2]
-    assert ["-f", "s16le"] == decode[-3:-1] and "-60.500" not in decode and "60.500" in decode
+    assert ["-f", "s16le"] == decode[-3:-1] and "atrim=duration=60.500" in str(decode[decode.index("-af") + 1])
     fmt, _, _ = media_edit.output_of(_options({"start_ms": 0, "end_ms": 10}, output="playback"), _info("opus"))
     encode = encode_template(fmt, layout, 1)
     assert encode[:6] == ["-threads", "1", "-f", "s16le", "-ar", "48000"]

@@ -14,15 +14,20 @@ from specivo_speech.media.runner import ToolLimits
 if TYPE_CHECKING:
     from specivo_speech.media.probe import MediaInfo
 
-# Codecs made for voice: Opus at 6 kbit/s and AMR at 4.75 are ordinary voice messages.
+# The lowest bit rates (kbit/s) believed of codecs that real recordings take below
+# ``MEDIA_MIN_BITRATE_KBPS``. Codecs made for voice: Opus at 6 kbit/s and AMR at 4.75 are
+# ordinary voice messages. For one or two channels; a file with more has packets for each of
+# them (and a split writes an output for each), so there it is the rate of one channel.
 VOICE_CODECS = frozenset({"opus", "amr_nb", "amr_wb", "gsm", "gsm_ms"})
-# The lowest bit rate of such a file (kbit/s) when nothing states its length: above Opus
-# silence in long frames (2.1), below every AMR and GSM mode.
+# When nothing states the length: above Opus silence in long frames (2.1), below every AMR
+# and GSM mode.
 VOICE_KBPS = 2.0
-# And when its header states the length, which bounds an honest file by itself: an Opus
-# sender with discontinuous transmission leaves out all but one packet in 400 ms of silence,
-# about 25 bytes a second with the container's.
+# And when the header states it, which bounds an honest file by itself: an Opus sender with
+# discontinuous transmission leaves out all but one packet in 400 ms of silence, about 25
+# bytes a second with the container's.
 VOICE_STATED_KBPS = 0.2
+# The lowest rate MP3 has.
+MP3_KBPS = 8.0
 
 # A probe's JSON answer is small; anything bigger is refused.
 _PROBE_OUTPUT_BYTES = 1024 * 1024
@@ -55,7 +60,7 @@ class MediaPolicy:
     memory_bytes: int = 1024 * 1024 * 1024
     threads: int = 2
     # The lowest bit rate a real recording has: bounds how much media a file is believed
-    # to hold (bytes / this rate; ``lowest_kbps`` for voice codecs). See ``budget_secs``.
+    # to hold (bytes / this rate; ``lowest_kbps`` for voice codecs and MP3). See ``budget_secs``.
     min_bitrate_kbps: int = 16
     # All outputs of one conversion job together (added in 0.2.0).
     max_output_bytes: int = 4 * 1024 * 1024 * 1024
@@ -108,28 +113,38 @@ class MediaPolicy:
             output_bytes=_PROBE_OUTPUT_BYTES,
         )
 
-    def lowest_kbps(self, info: MediaInfo) -> float:
-        """The lowest bit rate believed of this file: ``min_bitrate_kbps``, or less for the
-        codecs of voice messages, which real recordings take far below it."""
-        if not any(stream.codec in VOICE_CODECS for stream in info.audio):
+    def lowest_kbps(self, info: MediaInfo, stream: int = 0) -> float:
+        """The lowest bit rate believed of a file whose audio stream ``stream`` is read:
+        ``min_bitrate_kbps``, or less for a codec that real recordings take below it."""
+        if stream >= len(info.audio):
+            return self.min_bitrate_kbps
+        read = info.audio[stream]
+        if read.codec == "mp3":
+            return min(self.min_bitrate_kbps, MP3_KBPS)
+        if read.codec not in VOICE_CODECS:
             return self.min_bitrate_kbps
         stated = info.duration_ms is not None and not info.duration_estimated
-        return min(self.min_bitrate_kbps, VOICE_STATED_KBPS if stated else VOICE_KBPS)
+        channels = read.channels if (read.channels or 0) > 2 else 1
+        return min(self.min_bitrate_kbps, (VOICE_STATED_KBPS if stated else VOICE_KBPS) * (channels or 1))
 
-    def budget_secs(self, info: MediaInfo, input_bytes: int) -> float:
-        """How many seconds of media a file is given time and room for: never more than
-        its size can hold at ``lowest_kbps``, nor than ``max_duration_secs``; the probed
-        duration when it is known, smaller, and not an estimate. The base time of
-        ``convert_limits`` is the floor.
+    def budget_secs(self, info: MediaInfo, input_bytes: int, stream: int = 0) -> float:
+        """How many seconds of media a file is given time and room for when its audio stream
+        ``stream`` is read: never more than its size can hold at ``lowest_kbps``, nor than
+        ``max_duration_secs``; the probed duration when it is known, smaller, and not an
+        estimate. The base time of ``convert_limits`` is the floor.
 
-        A header can claim any duration, and a jump in the timestamps becomes silence that
-        is encoded and stored. Without this bound a file of a few bytes would buy hours of
-        processor time, scratch space and output; with it, what a file costs stays in
-        proportion to its size."""
-        budget = input_bytes / (self.lowest_kbps(info) * 125)
+        A header can claim any duration, and every output (a conversion, an edit, the
+        recognition copy) holds silence where the timestamps jump (``media.timeline``).
+        Without this bound a file of a few bytes would buy hours of processor time, scratch
+        space and output; with it, what a file costs stays in proportion to its size."""
+        budget = self.size_secs(info, input_bytes, stream)
         if info.duration_ms is not None and not info.duration_estimated:
             budget = min(info.duration_ms / 1000, budget)
-        return min(self.max_duration_secs, budget)
+        return budget
+
+    def size_secs(self, info: MediaInfo, input_bytes: int, stream: int = 0) -> float:
+        """The part of ``budget_secs`` that the size gives, whatever length is stated."""
+        return min(self.max_duration_secs, input_bytes / (self.lowest_kbps(info, stream) * 125))
 
     def convert_limits(self, media_secs: float, output_bytes: int) -> ToolLimits:
         """A conversion of ``media_secs`` of media: a base time plus a share of the

@@ -177,7 +177,8 @@ class _Work:
 
     def convert(self, worker_id: uuid.UUID, policy: MediaPolicy, stop: StopSignal) -> Converted:
         options = self.request.options
-        room = OutputRoom(self.job, worker_id, self.source, policy, partial(output_sizes.conversion_bytes, options))
+        estimate = partial(output_sizes.conversion_bytes, options)
+        room = OutputRoom(self.job, worker_id, self.source, policy, estimate, options.stream)
 
         def run() -> Converted:
             return convert(self.directory / "input", self.directory, options, policy, Hooks(stop.is_set, room))

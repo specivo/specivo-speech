@@ -5,7 +5,8 @@ the file's header or only its size. The worker's probe knows the length, the cha
 codec, so before the tool runs, in one transaction with the tenant's row locked (tenant, then
 job, then file: the order every submit and retry locks in):
 
-- the job's reservation becomes the estimate of the probe;
+- the job's reservation becomes the estimate of the probe, and its audio length
+  (``jobs.audio_ms``, which the tenant's and the pool's limits count) the probe's;
 - when that is more than was reserved and no longer fits in ``storage_gb``, the job fails
   with ``quota_exceeded`` before anything is written, and the input keeps its probe, so the next
   submit or retry is refused at once. What was admitted is never refused here
@@ -45,14 +46,16 @@ class OutputRoom:
     file: FileRow
     policy: MediaPolicy
     estimate: Callable[[Source], int]
+    stream: int = 0
 
     def __call__(self, info: MediaInfo) -> None:
         if info.duration_ms is None:
             return  # no better than what the submit knew
         # No longer than the tools are given time for: a header can claim any length.
-        most_ms = int(self.policy.budget_secs(info, self.file.bytes or 0) * 1000)
+        most_ms = int(self.policy.budget_secs(info, self.file.bytes or 0, self.stream) * 1000)
         believed = info.duration_ms <= most_ms
-        needed = self.estimate(Source(min(info.duration_ms, most_ms), self.file.bytes, info.to_json()))
+        length_ms = min(info.duration_ms, most_ms)
+        needed = self.estimate(Source(length_ms, self.file.bytes, info.to_json()))
         tenant = TenantContext(self.job.tenant_id)
         with begin(tenant) as conn:
             fits = self._fits(conn, tenant, needed)
@@ -60,6 +63,8 @@ class OutputRoom:
                 conn, tenant, self.job.id, worker_id=self.worker_id, reserved_bytes=needed
             ):
                 raise LostClaim(str(self.job.id))
+            if fits:
+                jobs.set_audio_ms(conn, tenant, self.job.id, worker_id=self.worker_id, audio_ms=length_ms)
             if not fits and believed and self.file.media is None and exact_duration(info):
                 files.set_media(conn, tenant, self.file.id, info.to_json())
         if not fits:  # after the commit: the probe is kept

@@ -114,6 +114,11 @@ def claiming_duration(target: Path, claimed_secs: float, real_secs: float = 1.0)
     """Matroska with ``real_secs`` of FLAC whose header claims ``claimed_secs``."""
     _ffmpeg("-f", "lavfi", "-i", f"sine=frequency=300:sample_rate=16000:duration={real_secs}", "-c:a", "flac",
             str(target))  # fmt: skip
+    return claim(target, claimed_secs)
+
+
+def claim(target: Path, claimed_secs: float) -> Path:
+    """Make the header of a Matroska file claim ``claimed_secs``."""
     data = bytearray(target.read_bytes())
     at = data.find(b"\x44\x89\x88")  # Segment Info, Duration: an 8-byte float in milliseconds
     if at < 0:
@@ -191,6 +196,40 @@ def discontinuous(source: Path, target: Path, talk_secs: float) -> Path:
     return target
 
 
+def talks(target: Path, *parts: tuple[float, int]) -> Path:
+    """Opus of tones one after another, each of ``(seconds, frequency)``; a frequency of 0 is
+    a stretch whose packets were never sent: a gap in the timestamps."""
+    total, expression, dropped, at = sum(secs for secs, _ in parts), "0", [], 0.0
+    for secs, hertz in parts:
+        if hertz:
+            expression = f"if(between(t,{at},{at + secs}),0.4*sin(2*PI*{hertz}*t),{expression})"
+        else:
+            dropped.append(f"between(n,{round(at * 50)},{round((at + secs) * 50)})")
+        at += secs
+    full = target.with_name(f"full-{target.name}")
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"aevalsrc='{expression}':s=48000:d={total}", "-c:a", "libopus", "-b:a", "12k", str(full)
+    )
+    _ffmpeg("-i", str(full), "-c", "copy", "-bsf:a", f"noise=drop='{'+'.join(dropped) or '0'}'", str(target))
+    return target
+
+
+def clock_set_back(source: Path, at_secs: float, back_secs: float) -> Path:
+    """Make the clock of a WebM go back ``back_secs`` in the cluster at ``at_secs``."""
+    data = bytearray(source.read_bytes())
+    at = moved = 0
+    while (at := data.find(b"\x1f\x43\xb6\x75", at + 1)) >= 0:
+        stamp = data.index(b"\xe7", at + 4, at + 16)  # its Timestamp: milliseconds
+        size = data[stamp + 1] & 0x7F
+        ms = int.from_bytes(data[stamp + 2 : stamp + 2 + size])
+        if ms >= at_secs * 1000:
+            data[stamp + 2 : stamp + 2 + size] = (ms - round(back_secs * 1000)).to_bytes(size)
+            moved += 1
+    assert moved
+    source.write_bytes(bytes(data))
+    return source
+
+
 def unstated_length(source: Path, target: Path) -> Path:
     """The same packets in a WebM written to a pipe, as a browser records: no duration."""
     made = subprocess.run(
@@ -223,7 +262,18 @@ def amr(target: Path, secs: int, wide: bool = False) -> Path:
     return target
 
 
-def encoded_tone(target: Path, codec: str, secs: float = 3.0) -> Path:
+def encoded_tone(target: Path, codec: str, secs: float = 3.0, *options: str) -> Path:
     """A 16 kHz tone in ``codec``, in the container of the suffix."""
-    _ffmpeg("-f", "lavfi", "-i", f"sine=frequency=300:sample_rate=16000:duration={secs}", "-c:a", codec, str(target))
+    tone = f"sine=frequency=300:sample_rate=16000:duration={secs}"
+    _ffmpeg("-f", "lavfi", "-i", tone, "-c:a", codec, *options, str(target))
+    return target
+
+
+def late_audio(target: Path, secs: float, late_secs: float) -> Path:
+    """A video whose audio starts ``late_secs`` after the picture."""
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"testsrc=size=160x120:rate=10:duration={secs + late_secs}",
+        "-itsoffset", str(late_secs), "-f", "lavfi", "-i", f"sine=frequency=500:duration={secs}",
+        "-c:v", "mpeg4", "-c:a", "aac", str(target),
+    )  # fmt: skip
     return target

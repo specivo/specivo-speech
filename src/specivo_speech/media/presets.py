@@ -6,15 +6,21 @@ trained on unprocessed speech).
 
 Every conversion maps one audio stream (``-map 0:a:<n>``), drops video, subtitles,
 data, metadata and chapters (only audio decoders are allowed, so no video frame is
-decoded), stops one second after the deployment's longest duration (``-t``), and is
-probed again afterwards: one audio stream, the preset's codec, rate and channels, not
-longer than that duration (else ``duration_too_long``: the input was longer than it
-said), and at least half of a duration the input's header states. A duration that
-was unknown or only estimated is not held against the output. A conversion never
-hands back a file it did not check.
+decoded), fills the gaps of the input's timestamps with silence (``media.timeline``), so a
+transcript's times are the recording's own, and is probed again afterwards: one audio
+stream, the preset's codec, rate and channels, not longer than the deployment's longest
+duration (else ``duration_too_long``: the input was longer than it said), and at least half
+of a duration the input's header states. A duration that was unknown or only estimated is
+not held against the output. A conversion never hands back a file it did not check.
 
-Its time is budgeted from the input's duration (``MediaPolicy.budget_secs``); its
-output is capped at the preset's size for the longest duration accepted.
+Its time is budgeted from the input's duration (``MediaPolicy.budget_secs``), its length
+and its output's size from the input's size alone (``MediaPolicy.size_secs``: a header
+that understates the length cuts nothing), so a jump in the timestamps of a small file cannot
+write hours of silence. An output that goes on to that bound was cut there. When the input really
+holds that much audio (an MP3 of 8 kbit/s, a FLAC of silence), it is written again without
+filling gaps, at most the deployment's longest duration, and accepted only when that is sure
+to keep the recording's times: the container has no timestamps, or the length is the one the
+header states exactly. Anything else is ``media_check_failed``.
 """
 
 from __future__ import annotations
@@ -27,10 +33,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from specivo_speech.core.error_text import safe_error
-from specivo_speech.core.errors import MediaRefused
+from specivo_speech.core.errors import MediaRefused, more_than_its_size
+from specivo_speech.media.convert import exact_duration, tolerance_ms, written_secs
 from specivo_speech.media.formats import FILE_DECODE
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import MediaInfo, probe
+from specivo_speech.media.room import require_room
 from specivo_speech.media.runner import (
     INPUT,
     LIMIT_REASONS,
@@ -43,6 +51,7 @@ from specivo_speech.media.runner import (
     run_media_tool,
     take_output,
 )
+from specivo_speech.media.timeline import at_most, keep_all, reading
 
 log = logging.getLogger("media.presets")
 
@@ -78,12 +87,27 @@ RECOGNITION = AudioPreset(
 
 # Over the longest duration by this much, the input was longer than it said.
 _OVER_MAX_MS = 500
+# An output this close to the time budget's end was cut there.
+_CUT_SLACK_MS = 100
+# Containers without timestamps: they have no gaps to fill.
+_NO_TIMESTAMPS = ("aac", "mp3", "amr", "flac")
 
 
-def _template(preset: AudioPreset, stream: int, max_secs: float, threads: int) -> list[Arg]:
+@dataclass(frozen=True)
+class _Pass:
+    """One run of the conversion: how much it may write, and whether it fills gaps."""
+
+    max_secs: float
+    fill: bool
+
+
+def _template(preset: AudioPreset, stream: int, how: _Pass, threads: int, container: str) -> list[Arg]:
+    longest_ms = round(how.max_secs * 1000)
+    written = (preset.sample_rate, preset.channels, preset.sample_fmt)
     return [
         "-threads",
         str(threads),
+        *reading(container),
         "-i",
         INPUT,
         "-map",
@@ -95,8 +119,8 @@ def _template(preset: AudioPreset, stream: int, max_secs: float, threads: int) -
         "-1",
         "-map_chapters",
         "-1",
-        "-t",
-        f"{max_secs + 1:.3f}",
+        "-af",
+        keep_all(longest_ms, *written) if how.fill else at_most(longest_ms),
         "-ac",
         str(preset.channels),
         "-ar",
@@ -135,16 +159,59 @@ def convert(
     it and everything it started are gone, the output is copied (``take_output``) into
     a new directory that no call was granted; that copy is probed, checked and returned,
     so nothing can change it between the check and its upload."""
+    size = source.path.stat().st_size
+    budget = policy.budget_secs(source.info, size, stream)
+    longest = policy.max_duration_secs + 1
+    job = _Job(preset, source, policy, stream, stop, budget)
+    filled = _Pass(min(written_secs(policy.size_secs(source.info, size, stream)), longest), fill=True)
+    made = _write(job, filled)
+    if filled.max_secs >= longest or not _fills(made.info, filled):
+        return made
+    shutil.rmtree(made.path.parent, ignore_errors=True)
+    dense = _write(job, _Pass(longest, fill=False))
+    if _fills(dense.info, filled) and _times_kept(source.info, dense.info):
+        return dense
+    shutil.rmtree(dense.path.parent, ignore_errors=True)
+    message = more_than_its_size(policy.lowest_kbps(source.info, stream))
+    raise MediaRefused("media_check_failed", f"more than {made.info.duration_ms} ms with its gaps", message=message)
+
+
+def _fills(out: MediaInfo, how: _Pass) -> bool:
+    """The output goes on to where the run was told to stop."""
+    return (out.duration_ms or 0) >= how.max_secs * 1000 - _CUT_SLACK_MS
+
+
+def _times_kept(source: MediaInfo, out: MediaInfo) -> bool:
+    """An output written without filling gaps has the source's times: there are none."""
+    made, stated = out.duration_ms or 0, source.duration_ms or 0
+    if source.container in _NO_TIMESTAMPS:
+        return source.duration_estimated or made * 2 >= stated
+    return exact_duration(source) and abs(made - stated) <= tolerance_ms(stated)
+
+
+@dataclass(frozen=True)
+class _Job:
+    preset: AudioPreset
+    source: Probed
+    policy: MediaPolicy
+    stream: int
+    stop: Callable[[], bool] | None
+    budget_secs: float
+
+
+def _write(job: _Job, how: _Pass) -> Probed:
+    """One run, its output taken, probed and checked."""
+    preset, source, policy, stop = job.preset, job.source, job.policy, job.stop
     workdir = source.path.parent
     output = workdir / f"{preset.name}.{preset.container}"
-    max_secs = policy.max_duration_secs
-    secs = policy.budget_secs(source.info, source.path.stat().st_size)
-    max_bytes = preset.max_output_bytes(max_secs + 1)
-    limits = policy.convert_limits(secs, max_bytes)
+    max_bytes = preset.max_output_bytes(how.max_secs)
+    require_room(workdir, preset.max_output_bytes(written_secs(job.budget_secs)), "the recognition audio")
+    limits = policy.convert_limits(job.budget_secs, max_bytes)
+    template = _template(preset, job.stream, how, policy.threads, source.info.container)
     checked: Path | None = None
     try:
         run_media_tool(
-            ToolCall(Tool.FFMPEG, _template(preset, stream, max_secs, policy.threads), FILE_DECODE, limits),
+            ToolCall(Tool.FFMPEG, template, FILE_DECODE, limits),
             ToolIO(workdir=workdir, input_path=source.path, output_path=output),
             stop,
         )
@@ -152,7 +219,9 @@ def convert(
         copy = take_output(output, checked, max_bytes)
         output.unlink()
         info = probe(copy, checked, policy, stop)
-        verify(preset, info, source.info, max_secs)
+        # A cut output, and one without its gaps, are held against the header by the caller.
+        whole = how.fill and not _fills(info, how)
+        verify(preset, info, source.info if whole else source.info.with_duration(None), policy.max_duration_secs)
     except ToolFailed as exc:
         _discard(output, checked)
         if exc.reason == "signal":

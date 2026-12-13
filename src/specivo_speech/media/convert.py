@@ -10,7 +10,7 @@ checks every output before it is handed back:
   rate and channel count.
 - **Decoded duration.** The output is decoded once (``media.verify``) and its samples
   counted (not its timestamps); a file that does not decode fails. Every output is
-  written with a gap in the input's timestamps filled with silence (``GAP_FILL``). Its
+  written with a gap in the input's timestamps filled with silence (``media.timeline``). Its
   container's duration and the decoded one must agree within the tolerance: a
   truncated file whose header still claims the whole length fails here.
 - **Expected duration.** For an audio-only input whose duration is exact, the
@@ -20,6 +20,7 @@ checks every output before it is handed back:
   copy), and a clip no more than its length. Never longer than the deployment's maximum
   (``duration_too_long``). An output that fills the time budget was cut there and fails:
   the source holds more audio than its size and header let expect (``MediaPolicy.budget_secs``).
+  An exact length that cannot fit in the budget is refused before anything is encoded.
 
 The tolerance is 200 ms plus 0.5 % of the duration: encoders add or drop a few
 frames at the edges (Opus pre-skip, AAC priming, the loudness filter's look-ahead).
@@ -52,11 +53,11 @@ from specivo_speech.core.conversions import (
     source_problems,
 )
 from specivo_speech.core.error_text import safe_error
-from specivo_speech.core.errors import MediaRefused
+from specivo_speech.core.errors import MediaRefused, more_than_its_size
 from specivo_speech.core.output_sizes import ARCHIVE_DEFAULT_RATE, ARCHIVE_MAX_RATE, BITRATE_KBPS, RECOGNITION_RATE
 from specivo_speech.media import probe as media_probe
 from specivo_speech.media.formats import FILE_DECODE, InputGuard, output_guard
-from specivo_speech.media.policy import NO_HOOKS, Hooks, MediaPolicy
+from specivo_speech.media.policy import NO_HOOKS, VOICE_CODECS, Hooks, MediaPolicy
 from specivo_speech.media.probe import AudioStream, MediaInfo
 from specivo_speech.media.room import require_room
 from specivo_speech.media.runner import (
@@ -72,18 +73,11 @@ from specivo_speech.media.runner import (
     run_media_tool,
     take_output,
 )
+from specivo_speech.media.timeline import GAP_FILL, fill_gaps, reading
 from specivo_speech.media.verify import decoded_ms
 
 log = logging.getLogger("media.convert")
 
-# The last filter of every conversion (since 0.3.0): a gap in the input's timestamps
-# becomes silence (and an overlap is trimmed), so every output's samples cover its
-# timeline: a WebM or M4A output never declares more than it holds, FLAC outputs keep the
-# input's timeline as the others do, and the decode check (which counts samples) agrees
-# with the output's declared length. Not ``asetpts=N/SR/TB``: ffmpeg rebuilds the filter
-# graph when the input's sample rate changes, which restarts its sample count and sends
-# the timestamps back (the muxer then drops or overwrites audio).
-GAP_FILL = "aresample=async=1"
 # Single-pass EBU R128 loudness normalisation for speech (``loudness: speech``).
 LOUDNORM = "loudnorm=I=-16:TP=-1.5:LRA=11"
 # Leeway for container overhead on top of the encoded size.
@@ -94,6 +88,9 @@ _TOLERANCE_SHARE = 0.005
 _OVER_MAX_MS = 500
 # An output this close to the time budget's end was cut there (an encoder's frame or two).
 _CUT_SLACK_MS = 100
+# An Ogg file gives the time of each page, not of each packet. When packets were left out of
+# the last page (silence), the audio ends up to a page before the length the file states.
+_OGG_PAGE_MS = 1500
 
 
 @dataclass(frozen=True)
@@ -231,23 +228,25 @@ def _secs(ms: int) -> str:
     return f"{ms / 1000:.3f}"
 
 
-def _filters(options: Options, target: Target) -> list[str]:
-    """The filter chain; it always ends with ``GAP_FILL``."""
+def _filters(options: Options, target: Target, longest_ms: int) -> list[str]:
+    """The filter chain; the gaps are always filled. The loudness filter makes timestamps of
+    its own, so they are filled before it, and what it leaves uneven after it."""
     chain: list[str] = []
     if target.channel is not None:
         chain.append(f"pan=mono|c0=c{int(target.channel)}")
     if options.loudness == Loudness.SPEECH:
-        chain.append(LOUDNORM)
-    chain.append(GAP_FILL)
+        chain += [fill_gaps(longest_ms), LOUDNORM, GAP_FILL]
+    else:
+        chain.append(fill_gaps(longest_ms))
     return ["-af", ",".join(chain)]
 
 
-def stream_args(stream: int, longest_ms: int) -> list[Arg]:
+def stream_args(stream: int) -> list[Arg]:
     """Read one audio stream of the input and nothing else (no video, subtitles, data,
-    metadata or chapters), at most ``longest_ms`` of it. Shared by conversions and edits."""
+    metadata or chapters). Shared by conversions and edits."""
     return [
         "-i", INPUT, "-map", f"0:a:{int(stream)}", "-vn", "-sn", "-dn",
-        "-map_metadata", "-1", "-map_chapters", "-1", "-t", _secs(longest_ms),
+        "-map_metadata", "-1", "-map_chapters", "-1",
     ]  # fmt: skip
 
 
@@ -266,17 +265,20 @@ def encoder_args(fmt: OutputFormat) -> list[Arg]:
 BITEXACT: tuple[Arg, ...] = ("-fflags", "+bitexact", "-flags:a", "+bitexact")
 
 
-def template(options: Options, target: Target, max_secs: float, threads: int) -> list[Arg]:
+def template(options: Options, target: Target, max_secs: float, threads: int, container: str = "") -> list[Arg]:
     """The ffmpeg arguments of one output (the runner adds the input guard and flags).
-    ``max_secs``: the most media it writes (the job's time budget with its tolerance)."""
-    args: list[Arg] = ["-threads", str(int(threads)), "-filter_threads", "1"]
+    ``max_secs``: the most media it writes (the job's time budget with its tolerance);
+    ``container``: of the source."""
+    args: list[Arg] = ["-threads", str(int(threads)), "-filter_threads", "1", *reading(container)]
     if options.start_ms:
         args += ["-ss", _secs(options.start_ms)]
     longest_ms = round((max_secs + 1) * 1000)
+    args += stream_args(options.stream)
     if options.end_ms is not None:
         longest_ms = min(longest_ms, options.end_ms - (options.start_ms or 0))
-    args += [*stream_args(options.stream, longest_ms), *BITEXACT, "-threads", str(int(threads))]
-    return [*args, *_filters(options, target), *encoder_args(target.format)]
+        args += ["-t", _secs(longest_ms)]
+    args += [*BITEXACT, "-threads", str(int(threads))]
+    return [*args, *_filters(options, target, longest_ms), *encoder_args(target.format)]
 
 
 # -- what the output must hold --------------------------------------------------------
@@ -295,19 +297,36 @@ class Expectation:
     claimed_ms: int | None = None  # a header's claim: at least half of it
     clip_ms: int | None = None  # a clip: at most its length
     cut_ms: int | None = None  # where the tool was told to stop: the source holds more
+    # The bit rate that stop follows from (``MediaPolicy.lowest_kbps``); None: from the length
+    # the header states.
+    lowest_kbps: float | None = None
+    page_ms: int = 0  # how much earlier than stated the audio may end (``_OGG_PAGE_MS``)
 
     @classmethod
-    def of(cls, options: Options, source: MediaInfo, max_secs: float) -> Expectation:
+    def of(
+        cls, source: MediaInfo, max_secs: float, start_ms: int | None = None, end_ms: int | None = None
+    ) -> Expectation:
+        """Of the whole ``source``, or of the clip from ``start_ms`` to ``end_ms``."""
         max_ms = round(max_secs * 1000)
-        start = options.start_ms or 0
-        clip = options.end_ms - start if options.end_ms is not None else None
+        start = start_ms or 0
+        whole = cls(max_ms=max_ms, clip_ms=end_ms - start if end_ms is not None else None)
         if source.duration_ms is None or source.duration_estimated:
-            return cls(max_ms=max_ms, clip_ms=clip)
-        end = min(source.duration_ms, options.end_ms or source.duration_ms, max_ms)
-        length = max(0, end - start)
-        if source.has_video:
-            return cls(max_ms=max_ms, claimed_ms=length, clip_ms=clip)
-        return cls(max_ms=max_ms, exact_ms=length, clip_ms=clip)
+            return whole
+        length = max(0, min(source.duration_ms, end_ms or source.duration_ms, max_ms) - start)
+        return replace(whole, claimed_ms=length) if source.has_video else replace(whole, exact_ms=length)
+
+    def within(self, source: MediaInfo, stream: int, policy: MediaPolicy, size: int) -> Expectation:
+        """The same of a run that stops at the end of the time budget of a source of ``size``
+        bytes."""
+        budget = policy.budget_secs(source, size, stream)
+        by_size = budget == policy.size_secs(source, size, stream)
+        sparse = source.container == "ogg" and source.audio[stream].codec in VOICE_CODECS
+        return replace(
+            self,
+            cut_ms=round(written_secs(budget) * 1000),
+            lowest_kbps=policy.lowest_kbps(source, stream) if by_size else None,
+            page_ms=_OGG_PAGE_MS if sparse else 0,
+        )
 
 
 def check_format(fmt: OutputFormat, out: MediaInfo) -> None:
@@ -318,21 +337,43 @@ def check_format(fmt: OutputFormat, out: MediaInfo) -> None:
         raise MediaRefused("media_check_failed", "format")
 
 
-def _check_duration(out: MediaInfo, decoded: int, expect: Expectation) -> None:
-    if out.duration_ms is None or out.duration_ms <= 0 or decoded <= 0:
-        raise MediaRefused("media_check_failed", "no audio decoded")
+def _too_much(expect: Expectation, detail: str) -> MediaRefused:
+    message = more_than_its_size(expect.lowest_kbps) if expect.lowest_kbps is not None else None
+    return MediaRefused("media_check_failed", detail, message=message)
+
+
+def check_fits(expect: Expectation) -> None:
+    """Refuse, before anything is encoded, a source whose exact length cannot fit in the time
+    budget: its output would be cut and fail (``cut_short``)."""
+    if expect.exact_ms is None or expect.cut_ms is None:
+        return
+    if expect.exact_ms > expect.cut_ms + tolerance_ms(expect.exact_ms):
+        raise _too_much(expect, f"claims {expect.exact_ms} ms, its size allows {expect.cut_ms} ms")
+
+
+def check_whole(decoded: int, expect: Expectation) -> None:
+    """``decoded`` milliseconds are all of the source's audio (or of the clip): not cut at the
+    time budget, and as much as its header says."""
     if decoded > expect.max_ms + _OVER_MAX_MS:
-        raise MediaRefused("duration_too_long", f"output {decoded} ms")
+        raise MediaRefused("duration_too_long", f"decoded {decoded} ms")
     if cut_short(decoded, expect):
-        raise MediaRefused("media_check_failed", f"decoded {decoded} ms: cut at the time budget")
-    if abs(out.duration_ms - decoded) > tolerance_ms(decoded):
-        raise MediaRefused("media_check_failed", f"declared {out.duration_ms} ms, decoded {decoded} ms")
-    if expect.exact_ms is not None and abs(decoded - expect.exact_ms) > tolerance_ms(expect.exact_ms):
-        raise MediaRefused("media_check_failed", f"decoded {decoded} of {expect.exact_ms} ms")
+        raise _too_much(expect, f"decoded {decoded} ms: cut at the time budget")
+    if expect.exact_ms is not None:
+        tolerance = tolerance_ms(expect.exact_ms)
+        if not -tolerance - expect.page_ms <= decoded - expect.exact_ms <= tolerance:
+            raise MediaRefused("media_check_failed", f"decoded {decoded} of {expect.exact_ms} ms")
     if expect.claimed_ms is not None and decoded * 2 < expect.claimed_ms:
         raise MediaRefused("media_check_failed", f"decoded {decoded} of a claimed {expect.claimed_ms} ms")
     if expect.clip_ms is not None and decoded > expect.clip_ms + tolerance_ms(expect.clip_ms):
         raise MediaRefused("media_check_failed", f"decoded {decoded} ms of a {expect.clip_ms} ms clip")
+
+
+def _check_duration(out: MediaInfo, decoded: int, expect: Expectation) -> None:
+    if out.duration_ms is None or out.duration_ms <= 0 or decoded <= 0:
+        raise MediaRefused("media_check_failed", "no audio decoded")
+    check_whole(decoded, expect)
+    if abs(out.duration_ms - decoded) > tolerance_ms(decoded):
+        raise MediaRefused("media_check_failed", f"declared {out.duration_ms} ms, decoded {decoded} ms")
 
 
 def cut_short(decoded: int, expect: Expectation) -> bool:
@@ -467,7 +508,7 @@ def _one(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Ou
     max_bytes = limits.output_bytes
     call = ToolCall(
         Tool.FFMPEG,
-        template(run.options, target, longest - 1, run.policy.threads),
+        template(run.options, target, longest - 1, run.policy.threads, run.info.container),
         FILE_DECODE,
         limits,
         rereads_output=fmt.rereads_output,
@@ -528,14 +569,15 @@ def convert(source: Path, workdir: Path, options: Options, policy: MediaPolicy, 
     planned = targets(options, stream)
     for target in planned:
         policy.require_writer(target.format.encoder, target.format.muxer)
+    secs = policy.budget_secs(info, source.stat().st_size, options.stream)
+    expect = Expectation.of(info, policy.max_duration_secs, options.start_ms, options.end_ms)
+    expect = expect.within(info, options.stream, policy, source.stat().st_size)
+    check_fits(expect)
     hooks.probed(info)
-    secs = policy.budget_secs(info, source.stat().st_size)
     _check_room(workdir, planned, secs, policy.max_output_bytes)
     # Every output together: the bytes the deployment allows, and twice one output's time.
     allowance = _Allowance(policy.max_output_bytes, 2 * policy.convert_limits(secs, 0).wall_secs)
     run = _Run(source, info, options, policy, stop, secs, allowance)
-    cut_ms = round(written_secs(secs) * 1000)
-    expect = replace(Expectation.of(options, info, policy.max_duration_secs), cut_ms=cut_ms)
     outputs: list[Output] = []
     tool_secs = 0.0
     try:

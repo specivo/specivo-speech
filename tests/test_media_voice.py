@@ -3,20 +3,26 @@ still gets no more than its size allows. Real ffmpeg on synthetic audio; no data
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from specivo_speech.core import conversions, edits
-from specivo_speech.core.errors import MediaRefused
+from specivo_speech.core.errors import MEDIA_REFUSALS, MediaRefused
+from specivo_speech.media import convert as media_convert
+from specivo_speech.media import edit as media_edit
 from specivo_speech.media import policy as media_policy
+from specivo_speech.media import presets
 from specivo_speech.media import probe as media_probe
 from specivo_speech.media.convert import convert
 from specivo_speech.media.edit import edit
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import prepare_recognition
 from specivo_speech.media.probe import AudioStream, MediaInfo
+from specivo_speech.media.timeline import fill_gaps, keep_all
 from tests import media_samples
 
 POLICY = MediaPolicy(threads=2)
@@ -94,12 +100,170 @@ def test_amr_at_its_lowest_rate(work: Path, wide: bool) -> None:
     assert abs(_edited_ms(source) - 39_000) < 300
 
 
+@pytest.mark.parametrize("silence", [10, 30, 60, 120, 300])
+@pytest.mark.parametrize("container", ["ogg", "webm"])
+def test_a_short_message_that_ends_in_silence(work: Path, container: str, silence: int) -> None:
+    """An Ogg page has one time for all its packets: what was left out of the last one, about
+    a second, is not known. It is more than the tolerance of a short message."""
+    full = media_samples.voice(work.parent / f"full.{container}", silence_secs=silence)
+    source = _input(work, media_samples.discontinuous(full, work.parent / f"dtx.{container}", talk_secs=20))
+    stated = (20 + silence) * 1000
+    copied = prepare_recognition(source, work, POLICY).output.duration_ms or 0
+    for made in (_converted_ms(source), _edited_ms(source) + 1000, copied):
+        assert stated - 1600 < made < stated + 300
+
+
+def test_loudness_keeps_the_silence_that_was_left_out(work: Path) -> None:
+    source = _input(work, media_samples.talks(work.parent / "t.webm", (5, 300), (20, 0), (5, 1200)))
+    done = convert(source, work, conversions.parse({"preset": "playback", "loudness": "speech"}), POLICY)
+    assert abs((done.outputs[0].info.duration_ms or 0) - 30_000) < 400
+    assert [round(_heard(done.outputs[0].path, at), -2) for at in (2000, 15_000, 27_000)] == [300, 0, 1200]
+
+
+def test_an_ogg_that_lacks_more_than_a_page_still_fails(work: Path) -> None:
+    info = MediaInfo("ogg", 60_000, 1, (_stream("opus"),), False)
+    expect = media_convert.Expectation.of(info, 3600).within(info, 0, POLICY, 10**6)
+    media_convert.check_whole(58_100, expect)
+    with pytest.raises(MediaRefused):
+        media_convert.check_whole(57_900, expect)
+    vorbis = MediaInfo("ogg", 60_000, 1, (_stream("vorbis"),), False)
+    with pytest.raises(MediaRefused):
+        media_convert.check_whole(58_100, media_convert.Expectation.of(vorbis, 3600).within(vorbis, 0, POLICY, 10**6))
+
+
+# -- gaps: every output has the recording's own times -----------------------------------------
+
+# 5 s at 300 Hz, a gap of 70 s (longer than ffmpeg believes of an Ogg), 5 s at 1200 Hz.
+GAPPED = ((5, 300), (70, 0), (5, 1200))
+
+
+def _heard(path: Path, at_ms: int) -> int:
+    """The loudest frequency of half a second of ``path``; 0 for silence."""
+    command = ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+    pcm = np.frombuffer(subprocess.run(command, check=True, capture_output=True).stdout, dtype="<i2")
+    samples = pcm[at_ms * 8 :][:4000]
+    if len(samples) == 0 or np.abs(samples).max() < 300:
+        return 0
+    return int(np.abs(np.fft.rfft(samples)).argmax() * 8000 / len(samples))
+
+
+@pytest.fixture(params=["ogg", "webm", "unstated"])
+def gapped(request: pytest.FixtureRequest, work: Path) -> Path:
+    kind = request.param
+    made = media_samples.talks(work.parent / f"talk.{'ogg' if kind == 'ogg' else 'webm'}", *GAPPED)
+    return _input(work, media_samples.unstated_length(made, work.parent / "live.webm") if kind == "unstated" else made)
+
+
+def test_the_recognition_copy_keeps_the_times_after_a_gap(work: Path, gapped: Path) -> None:
+    prepared = prepare_recognition(gapped, work, POLICY)
+    assert abs((prepared.output.duration_ms or 0) - 80_000) < 100
+    assert [round(_heard(prepared.path, at), -2) for at in (2000, 40_000, 77_000)] == [300, 0, 1200]
+
+
+def test_an_edit_after_a_gap_hits_what_a_player_shows_there(work: Path, gapped: Path) -> None:
+    """The range was read off a player: 77 s is in the second talk. All of it is kept but
+    that second."""
+    options = edits.parse({"operations": [{"start_ms": 77_000, "end_ms": 78_000}], "output": {"preset": "archive"}})
+    done = edit(gapped, work, options, POLICY)
+    assert abs((done.source.duration_ms or 0) - 80_000) < 100
+    heard = [round(_heard(done.output.path, at), -2) for at in (2000, 40_000, 76_000, 77_200, 78_500)]
+    assert heard == [300, 0, 1200, 0, 1200]
+
+
+def test_an_edit_keeps_the_talk_after_a_long_pause(work: Path) -> None:
+    """The source states no length, and its samples alone are a tenth of its timeline."""
+    made = media_samples.talks(work.parent / "t.webm", (20, 300), (400, 0), (20, 1200))
+    live = media_samples.unstated_length(made, work.parent / "live.webm")
+    assert live.stat().st_size / 250 < 440  # 2 kbit/s: the bound of a length nobody states
+    with pytest.raises(MediaRefused) as caught:
+        _edited_ms(_input(work, live))
+    assert caught.value.code == "media_check_failed" and "2 kbit/s" in caught.value.message
+    assert abs(_edited_ms(_input(work, made)) - 439_000) < 300
+
+
+def test_a_clock_that_goes_back_drops_nothing(work: Path) -> None:
+    """Two recordings joined: the second starts at 0 again. Nothing is trimmed from a
+    transcript, and an edit, whose times would be ambiguous, is refused."""
+    joined = work.parent / "joined.ogg"
+    parts = [media_samples.talks(work.parent / f"{hz}.ogg", (5, hz)).read_bytes() for hz in (300, 1200)]
+    joined.write_bytes(b"".join(parts))
+    source = _input(work, joined)
+    prepared = prepare_recognition(source, work, POLICY)
+    assert [round(_heard(prepared.path, at), -2) for at in (2000, 8000)] == [300, 1200]
+    with pytest.raises(MediaRefused) as caught:
+        _edited_ms(source)
+    assert caught.value.code == "media_check_failed"
+
+
+def test_a_clock_that_goes_back_inside_a_file_drops_nothing(work: Path) -> None:
+    """ffmpeg alone trims what overlaps: here 8 of 20 seconds."""
+    made = media_samples.talks(work.parent / "back.webm", (10, 300), (10, 1200))
+    source = _input(work, media_samples.clock_set_back(made, 10, 8))
+    prepared = prepare_recognition(source, work, POLICY)
+    assert abs((prepared.output.duration_ms or 0) - 20_000) < 100
+    assert [round(_heard(prepared.path, at), -2) for at in (9000, 11_000, 19_000)] == [300, 1200, 1200]
+
+
+@pytest.mark.parametrize("fmt", ["wav", "flac", "ogg", "webm", "video"])
+def test_a_recording_without_gaps_is_copied_byte_for_byte_as_before(
+    work: Path, monkeypatch: pytest.MonkeyPatch, fmt: str
+) -> None:
+    made = work.parent / ("v.mp4" if fmt == "video" else f"v.{fmt}")
+    if fmt == "video":
+        media_samples.video(made)
+    elif fmt in ("ogg", "webm"):
+        media_samples.voice(made, kbps=24)
+    else:
+        media_samples.tone(made, secs=5, fmt=fmt)
+    source = _input(work, made)
+    filled = prepare_recognition(source, work, POLICY).path.read_bytes()
+    monkeypatch.setattr(presets, "keep_all", lambda *a: "anull")
+    assert prepare_recognition(source, work, POLICY).path.read_bytes() == filled
+
+
+def test_audio_that_starts_after_the_picture_still_starts_at_0(work: Path) -> None:
+    """Only what lies between samples is filled."""
+    made = work.parent / "late.mkv"
+    media_samples.late_audio(made, secs=4, late_secs=1.5)
+    prepared = prepare_recognition(_input(work, made), work, POLICY)
+    assert abs((prepared.output.duration_ms or 0) - 4000) < 100
+    assert _heard(prepared.path, 0) > 0
+
+
+def test_a_cut_shows_when_the_audio_starts_late(work: Path) -> None:
+    """The header says 10 s; the audio goes from 3 s to 63 s."""
+    made = media_samples.late_audio(work.parent / "late.mkv", secs=60, late_secs=3)
+    source = _input(work, media_samples.claim(made, 10))
+    with pytest.raises(MediaRefused) as caught:
+        _edited_ms(source)
+    assert caught.value.code == "media_check_failed" and "cut at the time budget" in caught.value.detail
+    assert abs((prepare_recognition(source, work, POLICY).output.duration_ms or 0) - 60_000) < 100
+
+
+@pytest.mark.parametrize("fill", [fill_gaps(5000), keep_all(5000, 16_000, 1, "s16")])
+def test_a_jump_is_filled_up_to_where_the_run_stops_and_no_further(work: Path, fill: str) -> None:
+    """ffmpeg holds a gap's silence in memory: an hour of it would not fit."""
+    made = media_samples.gapped(work.parent / "far.mka", 2, 20_000)
+    written = work.parent / "all.flac"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(made), "-af", fill, "-f", "flac", str(written)], check=True)
+    assert abs((media_probe.probe(written, work.parent, POLICY).duration_ms or 0) - 5000) < 50
+
+
+def test_a_sample_rate_change_keeps_every_sample(work: Path) -> None:
+    source = _input(work, media_samples.rate_change(work.parent / "r.mp3"))
+    assert abs((prepare_recognition(source, work, POLICY).output.duration_ms or 0) - 5000) < 250
+    assert abs(_edited_ms(source) - 4000) < 250
+
+
 # -- what the bound is for --------------------------------------------------------------------
 
 
+def _stream(codec: str) -> AudioStream:
+    return AudioStream(index=0, codec=codec, sample_rate=48_000, channels=1, duration_ms=None)
+
+
 def _info(codec: str, duration_ms: int | None, estimated: bool = False) -> MediaInfo:
-    stream = AudioStream(index=0, codec=codec, sample_rate=48_000, channels=1, duration_ms=None)
-    return MediaInfo("webm", duration_ms, 1, (stream,), False, duration_estimated=estimated)
+    return MediaInfo("webm", duration_ms, 1, (_stream(codec),), False, duration_estimated=estimated)
 
 
 def test_the_time_stays_in_proportion_to_the_size() -> None:
@@ -113,26 +277,101 @@ def test_the_time_stays_in_proportion_to_the_size() -> None:
     assert POLICY.budget_secs(_info("opus", None), 10**9) == POLICY.max_duration_secs
 
 
+def test_the_bound_is_of_the_stream_that_is_read() -> None:
+    """One Opus track does not lower the bound of the other."""
+    both = MediaInfo("webm", None, 2, (_stream("opus"), _stream("aac")), False)
+    assert [POLICY.lowest_kbps(both, index) for index in (0, 1)] == [media_policy.VOICE_KBPS, 16]
+    assert POLICY.lowest_kbps(both, 2) == 16  # refused later: there is no such stream
+
+
+@pytest.mark.parametrize(
+    ("channels", "stated", "kbps"), [(1, 60_000, 0.2), (2, 60_000, 0.2), (8, 60_000, 1.6), (8, None, 16)]
+)
+def test_the_bound_grows_with_the_channels_a_split_would_write(channels: int, stated: int | None, kbps: float) -> None:
+    info = MediaInfo("webm", stated, 1, (AudioStream(0, "opus", 48_000, channels, None),), False)
+    assert POLICY.lowest_kbps(info) == pytest.approx(kbps)
+
+
 def test_a_lower_setting_holds_for_voice_too() -> None:
+    assert MediaPolicy().lowest_kbps(_info("mp3", None)) == 8
+    assert MediaPolicy(min_bitrate_kbps=4).lowest_kbps(_info("mp3", None)) == 4
     policy = MediaPolicy(min_bitrate_kbps=1)
     assert policy.lowest_kbps(_info("opus", None)) == 1
     assert policy.lowest_kbps(_info("opus", 1000)) == media_policy.VOICE_STATED_KBPS
 
 
-def test_a_few_kilobytes_that_claim_hours_are_refused_before_hours_are_written(
+def _no_tool(call: Any, io: Any, stop: Any = None) -> Any:
+    raise AssertionError("nothing is encoded")
+
+
+def test_a_few_kilobytes_that_claim_hours_are_refused_before_anything_is_encoded(
     work: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The silence of a jump in the timestamps is written up to what the size allows, and the
-    output fails: nothing of it is kept."""
     source = _input(work, media_samples.jump(work.parent / "jump.webm", gap_secs=5 * 3600))
     size = source.stat().st_size
     assert size < 40_000
     assert (media_probe.probe(source, work, POLICY).duration_ms or 0) > 5 * 3_600_000
+    monkeypatch.setattr(media_convert, "run_media_tool", _no_tool)
+    monkeypatch.setattr(media_edit, "run_media_tool", _no_tool)
+    for what in (_converted_ms, _edited_ms):
+        with pytest.raises(MediaRefused) as caught:
+            what(source)
+        assert caught.value.code == "media_check_failed" and "0.2 kbit/s" in caught.value.message
+        assert [p.name for p in work.iterdir()] == ["input"]
+    # A clip of it is no more than its size allows.
+    monkeypatch.undo()
+    assert abs(_converted_ms(source, end_ms=60_000) - 60_000) < 500
+
+
+def test_a_jump_gets_a_transcription_no_more_silence_than_its_size_allows(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _input(work, media_samples.jump(work.parent / "jump.webm", gap_secs=5 * 3600))
+    wrote: list[int] = []
+    real = presets.probe
+
+    def seen(path: Path, *args: Any) -> MediaInfo:
+        found = real(path, *args)
+        wrote.append(found.duration_ms or 0)
+        return found
+
+    monkeypatch.setattr(presets, "probe", seen)
+    with pytest.raises(MediaRefused) as caught:
+        prepare_recognition(source, work, POLICY)
+    assert caught.value.code == "media_check_failed" and "0.2 kbit/s" in caught.value.message
+    assert max(wrote) < (source.stat().st_size / 25 * 1.01 + 3) * 1000
+    assert [p.name for p in work.iterdir()] == ["input"]
+
+
+@pytest.mark.parametrize("fmt", ["mp3", "flac", "m4a"])
+def test_a_dense_recording_below_the_bound_is_still_transcribed(
+    work: Path, monkeypatch: pytest.MonkeyPatch, fmt: str
+) -> None:
+    """It really holds more audio than the bound lets expect, and it has no gaps."""
+    monkeypatch.setattr(media_policy, "MP3_KBPS", 400.0)
+    policy = MediaPolicy(min_bitrate_kbps=400)
+    codec = {"mp3": "libmp3lame", "flac": "flac", "m4a": "aac"}[fmt]
+    source = _input(work, media_samples.encoded_tone(work.parent / f"d.{fmt}", codec, secs=30))
+    assert abs((prepare_recognition(source, work, policy).output.duration_ms or 0) - 30_000) < 200
+    with pytest.raises(MediaRefused) as caught:
+        _converted_ms(source, policy=policy)
+    assert caught.value.code == "media_check_failed"
+
+
+def test_an_mp3_of_its_lowest_rate_is_converted(work: Path) -> None:
+    made = work.parent / "low.mp3"
+    media_samples.encoded_tone(made, "libmp3lame", 60, "-ar", "8000", "-b:a", "8k")
+    assert _kbps(made, 60) < 9
+    assert abs(_converted_ms(_input(work, made)) - 60_000) < 500
+
+
+def test_the_message_names_the_bound_only_when_it_is_the_reason(work: Path) -> None:
+    source = _input(work, media_samples.claiming_duration(work.parent / "s.mkv", claimed_secs=2, real_secs=8))
     with pytest.raises(MediaRefused) as caught:
         _converted_ms(source)
-    assert caught.value.code == "media_check_failed"
-    assert int(caught.value.detail.split()[1]) < (size / 25 * 1.01 + 3) * 1000
-    assert [p.name for p in work.iterdir()] == ["input"]
+    assert caught.value.message == MEDIA_REFUSALS["media_check_failed"]
+    # The header cuts nothing from a transcription.
+    assert abs((prepare_recognition(source, work, POLICY).output.duration_ms or 0) - 8000) < 100
 
 
 @pytest.mark.parametrize("what", [_converted_ms, _edited_ms])

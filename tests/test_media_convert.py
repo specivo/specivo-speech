@@ -149,15 +149,20 @@ def test_the_command_is_built_from_fixed_strings_and_numbers_only() -> None:
     assert args[args.index("-ss") + 1] == "1.500" and args.index("-ss") < args.index("-i")
     assert args[args.index("-t") + 1] == "2.500"
     assert args[args.index("-map") + 1] == "0:a:1"
-    assert args[args.index("-af") + 1] == "pan=mono|c0=c1," + media_convert.LOUDNORM + ",aresample=async=1"
+    until = "asetpts='min(PTS,STARTPTS+4/TB)'"
+    assert args[args.index("-af") + 1] == (
+        f"pan=mono|c0=c1,{until},aresample=async=1,atrim=duration=2.500,{media_convert.LOUDNORM},aresample=async=1"
+    )
     assert args[-1] is OUTPUT and INPUT in args
     for flag in ("-vn", "-sn", "-dn", "-map_metadata", "-map_chapters"):
         assert flag in args
     plain = template(
         conversions.parse({"preset": "archive"}), targets(conversions.parse({"preset": "archive"}), STEREO)[0], 10.0, 1
     )
-    assert plain[plain.index("-af") + 1] == "aresample=async=1"  # the gap fill only
-    assert "-ss" not in plain and plain[plain.index("-t") + 1] == "11.000"
+    assert plain[plain.index("-af") + 1] == (
+        "asetpts='min(PTS,STARTPTS+13/TB)',aresample=async=1,atrim=duration=11.000"
+    )
+    assert "-ss" not in plain and "-t" not in plain
 
 
 # -- the checks --------------------------------------------------------------------------------

@@ -156,6 +156,9 @@ CRASH_SIGNALS = frozenset({signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal
 # Reasons that mean a limit of the deployment stopped the tool (``media_limit_exceeded``).
 LIMIT_REASONS = frozenset({RunResult.TIMEOUT, RunResult.CPU, RunResult.OUTPUT, RunResult.MEMORY})
 _OUT_OF_MEMORY = ("cannot allocate memory", "out of memory", "enomem")
+# ffmpeg writes this when the silence of a gap did not fit in its memory (``media.timeline``).
+# It then goes on and exits with 0, and everything after the gap is too early.
+_SHORT_FILL = b"Failed to compensate for timestamp delta"
 
 
 class ToolFailed(OwnMessage):
@@ -558,6 +561,7 @@ class _Run:
         self.stdout = bytearray()
         self.stderr = bytearray()
         self.output_exceeded = threading.Event()
+        self.short_fill = False
         self.cpu_secs = 0.0
 
     def _launcher(self) -> list[str]:
@@ -659,6 +663,8 @@ class _Run:
                 return RunResult.STOPPED
             if self.output_exceeded.is_set():
                 return RunResult.OUTPUT
+            if self.short_fill:
+                return RunResult.MEMORY
             if time.monotonic() > deadline:
                 return RunResult.TIMEOUT
             time.sleep(next(waits))
@@ -670,6 +676,8 @@ class _Run:
         if killed is not None:
             raise ToolFailed(killed, result)
         code = result.returncode
+        if code == 0 and self.short_fill:
+            raise ToolFailed(RunResult.MEMORY, result)
         if code == 0:
             return result
         marker = f"{launcher.MARKER}{self.token} "
@@ -723,8 +731,12 @@ class _Run:
                 self.stdout += chunk
 
     def _read_stderr(self, stream: IO[bytes]) -> None:
+        before = b""
         with stream:
             while chunk := stream.read(_STREAM_CHUNK):
+                # In all of it, also past what is kept.
+                self.short_fill = self.short_fill or _SHORT_FILL in before + chunk
+                before = chunk[-len(_SHORT_FILL) :]
                 room = self.limits.stderr_bytes - len(self.stderr)
                 if room > 0:
                     self.stderr += chunk[:room]  # the rest is read and dropped

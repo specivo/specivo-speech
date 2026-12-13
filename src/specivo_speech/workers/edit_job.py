@@ -237,7 +237,7 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     with job_scratch(store.scratch_dir, job.id) as work:
         require_room(work, source.bytes or 0)  # the PCM and the output: ``media.edit``, once probed
         copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
-        room = OutputRoom(job, worker_id, source, policy, partial(output_sizes.edit_bytes, asked))
+        room = OutputRoom(job, worker_id, source, policy, partial(output_sizes.edit_bytes, asked), asked.stream)
         options, edited = _run(job, source, work, room, stop)
         # Finishing: a lost lease or a cancel stops it here, before anything is stored.
         stop.finishing.set()
