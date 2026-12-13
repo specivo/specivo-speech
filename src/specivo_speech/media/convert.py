@@ -27,7 +27,7 @@ frames at the edges (Opus pre-skip, AAC priming, the loudness filter's look-ahea
 
 Every command maps one audio stream, drops video, subtitles, data, metadata and
 chapters, and is built from fixed strings and validated integers only: the channel
-of ``split`` enters the ``pan`` filter as an integer, the clip as ``-ss`` and ``-t``
+of ``split`` enters the ``pan`` filter as an integer, the clip as ``-ss`` and ``atrim``
 with three decimals. The tool writes into a file the runner created; the output is
 taken (``take_output``) into a directory no call was granted, and that copy is
 probed, decoded, checked and returned. A failure removes every output of the call.
@@ -55,8 +55,10 @@ from specivo_speech.core.conversions import (
 from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused, more_than_its_size
 from specivo_speech.core.output_sizes import ARCHIVE_DEFAULT_RATE, ARCHIVE_MAX_RATE, BITRATE_KBPS, RECOGNITION_RATE
+from specivo_speech.media import packets
 from specivo_speech.media import probe as media_probe
 from specivo_speech.media.formats import FILE_DECODE, InputGuard, output_guard
+from specivo_speech.media.packets import Timeline
 from specivo_speech.media.policy import NO_HOOKS, VOICE_CODECS, Hooks, MediaPolicy
 from specivo_speech.media.probe import AudioStream, MediaInfo
 from specivo_speech.media.room import require_room
@@ -73,7 +75,7 @@ from specivo_speech.media.runner import (
     run_media_tool,
     take_output,
 )
-from specivo_speech.media.timeline import GAP_FILL, fill_gaps, reading
+from specivo_speech.media.timeline import END_TO_END, GAP_FILL, Reading, at_most
 from specivo_speech.media.verify import decoded_ms
 
 log = logging.getLogger("media.convert")
@@ -224,20 +226,19 @@ def targets(options: Options, stream: AudioStream) -> list[Target]:
 # -- the command -------------------------------------------------------------------
 
 
-def _secs(ms: int) -> str:
-    return f"{ms / 1000:.3f}"
-
-
-def _filters(options: Options, target: Target, longest_ms: int) -> list[str]:
-    """The filter chain; the gaps are always filled. The loudness filter makes timestamps of
-    its own, so they are filled before it, and what it leaves uneven after it."""
+def _filters(options: Options, target: Target, longest_ms: int, reading: Reading) -> list[str]:
+    """The filter chain; every sample is always written at its own time. The loudness filter
+    makes timestamps of its own, so that comes before it, and what it leaves uneven or adds at
+    the end after it."""
     chain: list[str] = []
     if target.channel is not None:
         chain.append(f"pan=mono|c0=c{int(target.channel)}")
     if options.loudness == Loudness.SPEECH:
-        chain += [fill_gaps(longest_ms), LOUDNORM, GAP_FILL]
+        chain += [reading.filters(longest_ms), LOUDNORM, GAP_FILL]
+        if options.end_ms is not None:
+            chain.append(at_most(reading.length_ms(longest_ms)))
     else:
-        chain.append(fill_gaps(longest_ms))
+        chain.append(reading.filters(longest_ms))
     return ["-af", ",".join(chain)]
 
 
@@ -265,20 +266,14 @@ def encoder_args(fmt: OutputFormat) -> list[Arg]:
 BITEXACT: tuple[Arg, ...] = ("-fflags", "+bitexact", "-flags:a", "+bitexact")
 
 
-def template(options: Options, target: Target, max_secs: float, threads: int, container: str = "") -> list[Arg]:
+def template(options: Options, target: Target, max_secs: float, threads: int, reading: Reading) -> list[Arg]:
     """The ffmpeg arguments of one output (the runner adds the input guard and flags).
     ``max_secs``: the most media it writes (the job's time budget with its tolerance);
-    ``container``: of the source."""
-    args: list[Arg] = ["-threads", str(int(threads)), "-filter_threads", "1", *reading(container)]
-    if options.start_ms:
-        args += ["-ss", _secs(options.start_ms)]
+    ``reading``: how the source is read, with the clip the options name."""
+    args: list[Arg] = ["-threads", str(int(threads)), "-filter_threads", "1", *reading.options()]
+    args += [*stream_args(options.stream), *BITEXACT, "-threads", str(int(threads))]
     longest_ms = round((max_secs + 1) * 1000)
-    args += stream_args(options.stream)
-    if options.end_ms is not None:
-        longest_ms = min(longest_ms, options.end_ms - (options.start_ms or 0))
-        args += ["-t", _secs(longest_ms)]
-    args += [*BITEXACT, "-threads", str(int(threads))]
-    return [*args, *_filters(options, target, longest_ms), *encoder_args(target.format)]
+    return [*args, *_filters(options, target, longest_ms, reading), "-bsf:a", END_TO_END, *encoder_args(target.format)]
 
 
 # -- what the output must hold --------------------------------------------------------
@@ -366,6 +361,27 @@ def check_whole(decoded: int, expect: Expectation) -> None:
         raise MediaRefused("media_check_failed", f"decoded {decoded} of a claimed {expect.claimed_ms} ms")
     if expect.clip_ms is not None and decoded > expect.clip_ms + tolerance_ms(expect.clip_ms):
         raise MediaRefused("media_check_failed", f"decoded {decoded} ms of a {expect.clip_ms} ms clip")
+
+
+def check_gaps(decoded: int, timeline: Timeline | None, start_ms: int = 0, end_ms: int | None = None) -> None:
+    """ffmpeg starts its filters again where the sample rate of the source changes, and a gap
+    just there is not seen: the output lacks it, and all after it is too early."""
+    if timeline is None:
+        return
+    expected = min(timeline.length_ms, end_ms or timeline.length_ms) - start_ms
+    if timeline.lost_a_gap(expected - decoded):
+        raise MediaRefused("media_check_failed", f"decoded {decoded} of {expected} ms: a gap is missing")
+
+
+def check_start(start_ms: int | None, reading: Reading, timeline: Timeline | None, expect: Expectation) -> None:
+    """The clip starts before the recording's end (``clip_out_of_range``), and a source that has
+    to be read from its beginning is not read further than its size allows."""
+    if not start_ms:
+        return
+    if timeline is not None and start_ms >= round(timeline.start * 1000) + timeline.length_ms:
+        raise MediaRefused("clip_out_of_range", f"start {start_ms} ms: the audio ends before it")
+    if not reading.seek_ms and expect.cut_ms is not None and start_ms > expect.cut_ms:
+        raise _too_much(expect, f"a clip from {start_ms} ms, its size allows {expect.cut_ms} ms")
 
 
 def _check_duration(out: MediaInfo, decoded: int, expect: Expectation) -> None:
@@ -480,6 +496,8 @@ class _Run:
     stop: Callable[[], bool] | None
     secs: float  # the time budget of the source (``MediaPolicy.budget_secs``)
     allowance: _Allowance
+    timeline: Timeline | None = None
+    reading: Reading = Reading()
 
 
 def _past_end(run: _Run, exc: MediaRefused) -> MediaRefused:
@@ -508,7 +526,7 @@ def _one(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Ou
     max_bytes = limits.output_bytes
     call = ToolCall(
         Tool.FFMPEG,
-        template(run.options, target, longest - 1, run.policy.threads, run.info.container),
+        template(run.options, target, longest - 1, run.policy.threads, run.reading),
         FILE_DECODE,
         limits,
         rereads_output=fmt.rereads_output,
@@ -531,6 +549,7 @@ def _one(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Ou
     if decoded <= 0:
         raise _past_end(run, MediaRefused("media_check_failed", "no audio decoded"))
     check_output(fmt, info, decoded, expect)
+    check_gaps(decoded, run.timeline, run.options.start_ms or 0, run.options.end_ms)
     return Output(copy, info.with_duration(decoded), fmt, target.channel), result.seconds
 
 
@@ -565,7 +584,10 @@ def convert(source: Path, workdir: Path, options: Options, policy: MediaPolicy, 
     stop = hooks.stop
     info = media_probe.probe(source, workdir, policy, stop)
     media_probe.check(info, policy)
-    stream = choose_stream(info, options.stream, options.start_ms)
+    stream = choose_stream(info, options.stream)
+    timeline = packets.read(source, info, options.stream, policy, stop)
+    info = packets.corrected(info, timeline)
+    choose_stream(info, options.stream, options.start_ms)
     planned = targets(options, stream)
     for target in planned:
         policy.require_writer(target.format.encoder, target.format.muxer)
@@ -573,11 +595,13 @@ def convert(source: Path, workdir: Path, options: Options, policy: MediaPolicy, 
     expect = Expectation.of(info, policy.max_duration_secs, options.start_ms, options.end_ms)
     expect = expect.within(info, options.stream, policy, source.stat().st_size)
     check_fits(expect)
+    reading = packets.reading(info, timeline, options.start_ms, options.end_ms)
+    check_start(options.start_ms, reading, timeline, expect)
     hooks.probed(info)
     _check_room(workdir, planned, secs, policy.max_output_bytes)
     # Every output together: the bytes the deployment allows, and twice one output's time.
     allowance = _Allowance(policy.max_output_bytes, 2 * policy.convert_limits(secs, 0).wall_secs)
-    run = _Run(source, info, options, policy, stop, secs, allowance)
+    run = _Run(source, info, options, policy, stop, secs, allowance, timeline, reading)
     outputs: list[Output] = []
     tool_secs = 0.0
     try:

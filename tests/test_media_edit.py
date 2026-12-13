@@ -25,6 +25,7 @@ from specivo_speech.media.edit_audio import Layout, Window
 from specivo_speech.media.formats import PCM_INPUT
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.runner import INPUT, OUTPUT
+from specivo_speech.media.timeline import Reading
 from tests import media_samples
 
 POLICY = MediaPolicy(threads=1)
@@ -202,7 +203,7 @@ def test_same_keeps_the_sources_codec_where_it_can(output, codec, container, pre
 
 def test_commands_carry_only_fixed_strings_and_numbers() -> None:
     layout = Layout(48000, 2, 2)
-    decode = decode_template(1, layout, 60_500, 2)
+    decode = decode_template(1, layout, 60_500, Reading())
     assert decode[decode.index("-i") + 1] is INPUT and decode[-1] is OUTPUT
     assert ["-map", "0:a:1"] == decode[decode.index("-map") : decode.index("-map") + 2]
     assert ["-f", "s16le"] == decode[-3:-1] and "atrim=duration=60.500" in str(decode[decode.index("-af") + 1])

@@ -340,8 +340,9 @@ Rules:
   process). Only `-version`, `-encoders` and `-muxers` run without an input (`runner.INFO_QUERIES`); a
   media daemon lists the presets' encoders and missing muxers at start (`media/encoders.py`, `workers.encoders`).
   No other module starts a process (`tests/test_media_runner.py` checks the source).
-- **A recording's times** are the same in a transcript, a conversion and an edit: a gap in the timestamps
-  is silence (`media/timeline.py`, the only place for such filters). Bound a run with its `at_most`, not
+- **A recording's times** are the same in a transcript, a conversion and an edit: one rule
+  for gaps, jitter and clocks that go back (`media/timeline.py`, the only place for such filters;
+  `media/packets.py` follows it over the packets: change both together). Bound a run with its `at_most`, not
   `-t` (which counts from time 0), and check that nothing was cut (`media.convert.check_whole`).
 - **Deleting files:** every deletion of a file's content goes through
   `store.repos.deletions.delete_files` (the file and what holds its audio, refused while a

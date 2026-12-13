@@ -104,7 +104,8 @@ Both fields are open strings: treat an unknown value as unknown.
   -1.5 dBTP), so quiet and loud recordings play at a similar level. It is not offered for
   `recognition` (models are trained on unprocessed speech) or `archive` (lossless means
   unchanged).
-- **A clip** past the end of the recording ends with it. A clip that starts at or after the end
+- **A clip** holds the source from `start_ms` to `end_ms`, with the silence of a gap that it starts or
+  ends in. Past the end of the recording it ends with it. A clip that starts at or after the end
   fails the job with `clip_out_of_range`. The whole file must still be within the deployment's
   limits: a clip of a recording longer than `MEDIA_MAX_DURATION_SECS` fails with
   `duration_too_long`.
@@ -145,14 +146,28 @@ to 1.5 s before its stated length: when the sender leaves out packets in silence
 tell where its last second starts. The decode counts the samples the
 output holds, not its timestamps.
 
-**Gaps in the source become silence** (since 0.3.0). When the source's timestamps jump (a
-recorder that paused, a damaged stream), the output holds silence for the gap, and an overlap is
-trimmed, so every output's declared length equals the audio it holds. A sample rate that changes
-mid-stream keeps every sample. Before 0.3.0 an audio-only source of exact length with a gap
-failed the FLAC presets with `media_check_failed`, and the WebM and M4A outputs declared the gap
-without holding audio for it; such a source now converts on every preset. Transcripts and
-[edits](edits.md#the-files-timeline) count the same silence, so a time means the same moment in all
-three. ffmpeg holds the silence of one gap in memory: a single gap of more than about 10 minutes
+### The source's timeline
+
+A conversion, an [edit](edits.md#the-files-timeline) and a transcript read the timestamps of a file
+by one rule, so a time means the same audio in all three:
+
+- **No audio is dropped.** Every sample of the source is in the output, in order.
+- **A gap becomes silence** of the same length: a recorder that paused, a sender that leaves out
+  packets in silence, a damaged stream. So an output's declared length equals the audio it holds.
+- **Jitter adds nothing.** Packets that arrive late, in bursts or after a stall, follow the audio
+  before them. The silence written for the longest delay (more than 0.1 s) stays, once.
+- **A clock that goes back by a second or more starts again**, and what follows counts on: files
+  joined end to end, an encoder that restarted. The output is then longer than the header states,
+  and the source's duration in the time map is the real one. Steps back of less than a second lose
+  nothing either, but the next gap is that much shorter; several of them count together. When a
+  clock only goes to and fro, the length of the audio itself counts, without silence.
+- **In MPEG-TS a gap of more than 10 seconds is closed**: it is taken for a clock that started again.
+  When the sample rate changes just where a gap is, the file fails with `media_check_failed`: the gap
+  would be lost.
+- **Only what lies between samples is filled.** An audio-only file whose first timestamp is late
+  starts at its first sample, and its length is what it holds.
+
+ffmpeg holds the silence of one gap in memory: a single gap of more than about 10 minutes
 (stereo, sooner with more channels) may fail with `media_limit_exceeded` at the default
 `MEDIA_TOOL_MEMORY_MB`.
 
@@ -237,7 +252,7 @@ A failed job's `error.code`:
 | `format_not_allowed` | A container that is never accepted (playlists, concat scripts, manifests) |
 | `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` | What the media worker never processes |
 | `stream_not_found` | The `stream` does not exist in the file |
-| `clip_out_of_range` | `start_ms` is after the end of the recording |
+| `clip_out_of_range` | `start_ms` is at or after the end of the recording |
 | `too_many_channels` | `split` of a stream with more than 8 channels |
 | `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder or no muxer for the preset |
 | `media_limit_exceeded` | A time, CPU, memory or size limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for all outputs together |

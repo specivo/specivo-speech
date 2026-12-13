@@ -152,7 +152,10 @@ file states its length and 2 kbit/s when it does not, per channel above two chan
 costs still grows only with its size: 10 KB of Opus get at most 400 seconds of audio, and no file
 more than `MEDIA_MAX_DURATION_SECS`. A file whose exact length does not fit is refused right after
 the probe. The recognition copy of a transcription is bounded the same way; only a recording without
-gaps that really holds more audio is written past it.
+gaps that really holds more audio is written past it. Before a run, ffprobe lists the times of the
+audio's packets (nothing is decoded): when an exact header and that list do not explain why a
+recognition copy is longer, the copy without silence is used, or the job fails. The list is limited to
+64 MB and the probe's time; without it a clip is decoded from the start of the file.
 
 ffmpeg keeps the silence it writes into one gap in memory. It is never asked to fill further than the
 run may write, and when a gap does not fit in `MEDIA_TOOL_MEMORY_MB` the job fails with

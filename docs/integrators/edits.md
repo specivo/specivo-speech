@@ -72,7 +72,8 @@ default memory limit). Three cases differ from what a player shows:
   that offset.
 - **A recording whose clock jumps back** (files joined end to end): nothing is dropped, and what
   follows the jump counts on from there. The same holds for MPEG-TS with a gap of more than 10
-  seconds, which is closed.
+  seconds, which is closed. [The source's timeline](conversions.md#the-sources-timeline) has the
+  whole rule, also for packets that arrive late.
 - **AAC in MPEG-TS** carries no edit list: its priming (about 21 ms) stays at the start.
 
 `pad_ms` 100 to 200 covers the first and the last for ranges taken from word times.

@@ -32,6 +32,7 @@ from specivo_speech.media.runner import INPUT, LIMIT_REASONS, Arg, Tool, ToolCal
 log = logging.getLogger("media.probe")
 
 _HEAD_BYTES = 512
+_STATE_THE_END = ("matroska,webm", "ogg")
 _ESTIMATED_DURATION = conversions.ESTIMATED_DURATION_CONTAINERS
 
 
@@ -66,6 +67,8 @@ class MediaInfo:
     has_video: bool
     # The duration is a guess (from a bit rate): no output is held against it. Not stored.
     duration_estimated: bool = False
+    # The file's first timestamp, from which ffmpeg counts (often a few ms below 0). Not stored.
+    start_ms: int = 0
 
     def with_duration(self, duration_ms: int | None) -> MediaInfo:
         return replace(self, duration_ms=duration_ms, duration_estimated=False)
@@ -97,6 +100,22 @@ def _ms(value: object) -> int | None:
     return round(secs * 1000) if math.isfinite(secs) and secs >= 0 else None
 
 
+def _start_ms(value: object) -> int:
+    try:
+        secs = float(str(value))
+    except (TypeError, ValueError):
+        return 0
+    return round(secs * 1000) if math.isfinite(secs) else 0
+
+
+def _length(duration: int | None, start: int, container: str, *, only_audio: bool) -> int | None:
+    """These containers state where the recording ends, not how long it is: audio that starts
+    at 5 s of 35 is 30 s long. A video keeps what its header says (its audio may start later)."""
+    if duration is None or start <= 0 or not only_audio or container not in _STATE_THE_END:
+        return duration
+    return max(0, duration - start)
+
+
 def parse(document: bytes) -> MediaInfo:
     """ffprobe's JSON (``-show_format -show_streams``) as a ``MediaInfo``."""
     try:
@@ -121,6 +140,8 @@ def parse(document: bytes) -> MediaInfo:
         known = [s.duration_ms for s in found if s.duration_ms is not None]
         duration = max(known) if known else None
     container = str(fmt.get("format_name") or "unknown")
+    start = _start_ms(fmt.get("start_time"))
+    duration = _length(duration, start, container, only_audio=len(audio) == len(streams))
     return MediaInfo(
         container=container,
         duration_ms=duration,
@@ -128,6 +149,7 @@ def parse(document: bytes) -> MediaInfo:
         audio=found,
         has_video=any(isinstance(s, dict) and s.get("codec_type") == "video" for s in streams),
         duration_estimated=duration is not None and container in _ESTIMATED_DURATION,
+        start_ms=start,
     )
 
 

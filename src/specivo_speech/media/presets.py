@@ -34,8 +34,10 @@ from pathlib import Path
 
 from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused, more_than_its_size
-from specivo_speech.media.convert import exact_duration, tolerance_ms, written_secs
+from specivo_speech.media import packets
+from specivo_speech.media.convert import check_gaps, exact_duration, tolerance_ms, written_secs
 from specivo_speech.media.formats import FILE_DECODE
+from specivo_speech.media.packets import Timeline
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import MediaInfo, probe
 from specivo_speech.media.room import require_room
@@ -51,7 +53,7 @@ from specivo_speech.media.runner import (
     run_media_tool,
     take_output,
 )
-from specivo_speech.media.timeline import at_most, keep_all, reading
+from specivo_speech.media.timeline import Reading, at_most, converted
 
 log = logging.getLogger("media.presets")
 
@@ -101,16 +103,16 @@ class _Pass:
     fill: bool
 
 
-def _template(preset: AudioPreset, stream: int, how: _Pass, threads: int, container: str) -> list[Arg]:
+def _template(preset: AudioPreset, stream: int, how: _Pass, threads: int, reading: Reading) -> list[Arg]:
     longest_ms = round(how.max_secs * 1000)
-    written = (preset.sample_rate, preset.channels, preset.sample_fmt)
+    written = converted(preset.sample_rate, preset.channels, preset.sample_fmt)
     return [
         "-threads",
         str(threads),
         # More would take from the memory that the silence of a gap needs (``media.timeline``).
         "-filter_threads",
         "1",
-        *reading(container),
+        *reading.options(),
         "-i",
         INPUT,
         "-map",
@@ -123,7 +125,7 @@ def _template(preset: AudioPreset, stream: int, how: _Pass, threads: int, contai
         "-map_chapters",
         "-1",
         "-af",
-        keep_all(longest_ms, *written) if how.fill else at_most(longest_ms),
+        f"{written},{reading.filters(longest_ms)}" if how.fill else at_most(longest_ms),
         "-ac",
         str(preset.channels),
         "-ar",
@@ -161,22 +163,54 @@ def convert(
     The tool writes into a file the runner created for it (its only write right). Once
     it and everything it started are gone, the output is copied (``take_output``) into
     a new directory that no call was granted; that copy is probed, checked and returned,
-    so nothing can change it between the check and its upload."""
+    so nothing can change it between the check and its upload.
+
+    Silence written into gaps may not make the copy longer than an exact header and the file's
+    packets allow: then the copy without it is used when that has the stated length, or is
+    itself longer (the header is wrong), else the file is refused."""
     size = source.path.stat().st_size
-    budget = policy.budget_secs(source.info, size, stream)
     longest = policy.max_duration_secs + 1
-    job = _Job(preset, source, policy, stream, stop, budget)
+    timeline = packets.read(source.path, source.info, stream, policy, stop)
+    source = Probed(source.path, packets.corrected(source.info, timeline))
+    budget = policy.budget_secs(source.info, size, stream)
+    job = _Job(preset, source, policy, stream, stop, budget, packets.reading(source.info, timeline))
     filled = _Pass(min(written_secs(policy.size_secs(source.info, size, stream)), longest), fill=True)
     made = _write(job, filled)
-    if filled.max_secs >= longest or not _fills(made.info, filled):
+    cut = filled.max_secs < longest and _fills(made.info, filled)
+    if not cut and not _grown(source.info, made.info, timeline):
+        _check_gaps(made, timeline)
         return made
-    shutil.rmtree(made.path.parent, ignore_errors=True)
     dense = _write(job, _Pass(longest, fill=False))
-    if _fills(dense.info, filled) and _times_kept(source.info, dense.info):
+    if (_fills(dense.info, filled) or not cut) and _times_kept(source.info, dense.info):
+        shutil.rmtree(made.path.parent, ignore_errors=True)
         return dense
     shutil.rmtree(dense.path.parent, ignore_errors=True)
-    message = more_than_its_size(policy.lowest_kbps(source.info, stream))
+    if not cut and _longer(dense.info, source.info):
+        return made  # the header is wrong about the samples themselves: it says nothing of gaps
+    shutil.rmtree(made.path.parent, ignore_errors=True)
+    message = more_than_its_size(policy.lowest_kbps(source.info, stream)) if cut else None
     raise MediaRefused("media_check_failed", f"more than {made.info.duration_ms} ms with its gaps", message=message)
+
+
+def _longer(out: MediaInfo, source: MediaInfo) -> bool:
+    """``out`` is longer than the exact length the header states."""
+    stated = source.duration_ms or 0
+    return exact_duration(source) and (out.duration_ms or 0) > stated + tolerance_ms(stated)
+
+
+def _grown(source: MediaInfo, out: MediaInfo, timeline: Timeline | None) -> bool:
+    """The output is longer than the header states, and the packets do not explain it."""
+    if not _longer(out, source):
+        return False
+    return timeline is None or (out.duration_ms or 0) > timeline.length_ms + tolerance_ms(timeline.length_ms)
+
+
+def _check_gaps(made: Probed, timeline: Timeline | None) -> None:
+    try:
+        check_gaps(made.info.duration_ms or 0, timeline)
+    except MediaRefused:
+        shutil.rmtree(made.path.parent, ignore_errors=True)
+        raise
 
 
 def _fills(out: MediaInfo, how: _Pass) -> bool:
@@ -200,6 +234,7 @@ class _Job:
     stream: int
     stop: Callable[[], bool] | None
     budget_secs: float
+    reading: Reading
 
 
 def _write(job: _Job, how: _Pass) -> Probed:
@@ -210,7 +245,7 @@ def _write(job: _Job, how: _Pass) -> Probed:
     max_bytes = preset.max_output_bytes(how.max_secs)
     require_room(workdir, preset.max_output_bytes(written_secs(job.budget_secs)), "the recognition audio")
     limits = policy.convert_limits(job.budget_secs, max_bytes)
-    template = _template(preset, job.stream, how, policy.threads, source.info.container)
+    template = _template(preset, job.stream, how, policy.threads, job.reading)
     checked: Path | None = None
     try:
         run_media_tool(

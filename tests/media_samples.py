@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import struct
 import subprocess
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -230,6 +231,39 @@ def clock_set_back(source: Path, at_secs: float, back_secs: float) -> Path:
     return source
 
 
+_CONTAINERS = (b"\x18\x53\x80\x67", b"\x1f\x43\xb6\x75", b"\xa0")  # Segment, Cluster, BlockGroup
+_BLOCKS = (b"\xa3", b"\xa1")
+
+
+def _elements(data: bytes) -> Iterator[tuple[bytes, int, int]]:
+    """The id, content offset and size of a Matroska file's elements, also of nested ones."""
+    at = 0
+    while at < len(data):
+        id_size = 9 - data[at].bit_length()
+        name, at = data[at : at + id_size], at + id_size
+        width = 9 - data[at].bit_length()
+        size = int.from_bytes(data[at : at + width]) & ((1 << 7 * width) - 1)
+        at += width
+        yield name, at, size
+        if name not in _CONTAINERS:
+            at += size
+
+
+def restamp(source: Path, clock: Callable[[int], int]) -> Path:
+    """Change the timestamp of every packet of a Matroska file (milliseconds), and nothing
+    else: its header states what it did. Within 32 seconds of where it was."""
+    data = bytearray(source.read_bytes())
+    cluster = 0
+    for name, at, size in list(_elements(bytes(data))):
+        if name == b"\xe7":
+            cluster = int.from_bytes(data[at : at + size])
+        elif name in _BLOCKS:
+            was = cluster + int.from_bytes(data[at + 1 : at + 3], signed=True)
+            data[at + 1 : at + 3] = (clock(was) - cluster).to_bytes(2, signed=True)
+    source.write_bytes(bytes(data))
+    return source
+
+
 def unstated_length(source: Path, target: Path) -> Path:
     """The same packets in a WebM written to a pipe, as a browser records: no duration."""
     made = subprocess.run(
@@ -262,9 +296,9 @@ def amr(target: Path, secs: int, wide: bool = False) -> Path:
     return target
 
 
-def encoded_tone(target: Path, codec: str, secs: float = 3.0, *options: str) -> Path:
+def encoded_tone(target: Path, codec: str, secs: float = 3.0, *options: str, hertz: int = 300) -> Path:
     """A 16 kHz tone in ``codec``, in the container of the suffix."""
-    tone = f"sine=frequency=300:sample_rate=16000:duration={secs}"
+    tone = f"sine=frequency={hertz}:sample_rate=16000:duration={secs}"
     _ffmpeg("-f", "lavfi", "-i", tone, "-c:a", codec, *options, str(target))
     return target
 

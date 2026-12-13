@@ -20,6 +20,7 @@ from specivo_speech.media.convert import Expectation, Target, check_output, conv
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import AudioStream, MediaInfo
 from specivo_speech.media.runner import INPUT, OUTPUT, RunResult
+from specivo_speech.media.timeline import Reading
 from specivo_speech.media.verify import decoded_ms, parse_progress
 from tests import media_samples
 
@@ -145,22 +146,27 @@ def test_the_command_is_built_from_fixed_strings_and_numbers_only() -> None:
         {"preset": "playback", "channels": "split", "loudness": "speech", "stream": 1, "start_ms": 1500, "end_ms": 4000}
     )
     target = targets(options, STEREO)[1]
-    args = template(options, target, max_secs=3600.0, threads=2)
+    reading = Reading(start_ms=1500, end_ms=4000, seek_ms=1500)
+    args = template(options, target, max_secs=3600.0, threads=2, reading=reading)
     assert args[args.index("-ss") + 1] == "1.500" and args.index("-ss") < args.index("-i")
-    assert args[args.index("-t") + 1] == "2.500"
     assert args[args.index("-map") + 1] == "0:a:1"
-    until = "asetpts='min(PTS,STARTPTS+4/TB)'"
-    assert args[args.index("-af") + 1] == (
-        f"pan=mono|c0=c1,{until},aresample=async=1,atrim=duration=2.500,{media_convert.LOUDNORM},aresample=async=1"
+    chain = str(args[args.index("-af") + 1])
+    assert chain == (
+        f"pan=mono|c0=c1,{reading.filters(3_601_000)},{media_convert.LOUDNORM},aresample=async=1,atrim=duration=2.500"
     )
+    assert chain.count("atrim=duration=2.500") == 2 and "atrim=start=0.000:end=2.520" in chain
     assert args[-1] is OUTPUT and INPUT in args
     for flag in ("-vn", "-sn", "-dn", "-map_metadata", "-map_chapters"):
         assert flag in args
     plain = template(
-        conversions.parse({"preset": "archive"}), targets(conversions.parse({"preset": "archive"}), STEREO)[0], 10.0, 1
+        conversions.parse({"preset": "archive"}),
+        targets(conversions.parse({"preset": "archive"}), STEREO)[0],
+        10.0,
+        1,
+        Reading(),
     )
-    assert plain[plain.index("-af") + 1] == (
-        "asetpts='min(PTS,STARTPTS+13/TB)',aresample=async=1,atrim=duration=11.000"
+    assert str(plain[plain.index("-af") + 1]).endswith(
+        ",asetpts='min(PTS,STARTPTS+13/TB)',aresample=async=1,atrim=duration=11.000"
     )
     assert "-ss" not in plain and "-t" not in plain
 

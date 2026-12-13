@@ -23,7 +23,7 @@ from specivo_speech.media.edit import edit
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import prepare_recognition
 from specivo_speech.media.probe import AudioStream, MediaInfo
-from specivo_speech.media.timeline import fill_gaps, keep_all
+from specivo_speech.media.timeline import Reading, converted
 from tests import media_samples
 
 POLICY = MediaPolicy(threads=2)
@@ -183,17 +183,14 @@ def test_an_edit_keeps_the_talk_after_a_long_pause(work: Path) -> None:
 
 
 def test_a_clock_that_goes_back_drops_nothing(work: Path) -> None:
-    """Two recordings joined: the second starts at 0 again. Nothing is trimmed from a
-    transcript, and an edit, whose times would be ambiguous, is refused."""
+    """Two recordings joined: the second starts at 0 again."""
     joined = work.parent / "joined.ogg"
     parts = [media_samples.talks(work.parent / f"{hz}.ogg", (5, hz)).read_bytes() for hz in (300, 1200)]
     joined.write_bytes(b"".join(parts))
     source = _input(work, joined)
     prepared = prepare_recognition(source, work, POLICY)
     assert [round(_heard(prepared.path, at), -2) for at in (2000, 8000)] == [300, 1200]
-    with pytest.raises(MediaRefused) as caught:
-        _edited_ms(source)
-    assert caught.value.code == "media_check_failed"
+    assert abs(_edited_ms(source) - 9000) < 100 and abs(_converted_ms(source) - 10_000) < 100
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="macOS ignores the address space limit")
@@ -242,7 +239,8 @@ def test_a_recording_without_gaps_is_copied_byte_for_byte_as_before(
         media_samples.tone(made, secs=5, fmt=fmt)
     source = _input(work, made)
     filled = prepare_recognition(source, work, POLICY).path.read_bytes()
-    monkeypatch.setattr(presets, "keep_all", lambda *a: "anull")
+    monkeypatch.setattr(Reading, "filters", lambda *a: "anull")
+    monkeypatch.setattr(presets, "converted", lambda *a: "anull")
     assert prepare_recognition(source, work, POLICY).path.read_bytes() == filled
 
 
@@ -265,7 +263,7 @@ def test_a_cut_shows_when_the_audio_starts_late(work: Path) -> None:
     assert abs((prepare_recognition(source, work, POLICY).output.duration_ms or 0) - 60_000) < 100
 
 
-@pytest.mark.parametrize("fill", [fill_gaps(5000), keep_all(5000, 16_000, 1, "s16")])
+@pytest.mark.parametrize("fill", [Reading().filters(5000), f"{converted(16_000, 1, 's16')},{Reading().filters(5000)}"])
 def test_a_jump_is_filled_up_to_where_the_run_stops_and_no_further(work: Path, fill: str) -> None:
     """ffmpeg holds a gap's silence in memory: an hour of it would not fit."""
     made = media_samples.gapped(work.parent / "far.mka", 2, 20_000)
