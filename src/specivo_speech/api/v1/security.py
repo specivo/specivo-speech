@@ -30,7 +30,7 @@ from typing import Annotated
 from fastapi import Depends, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from specivo_speech.api import rate_limit, throttle_audit
+from specivo_speech.api import proxy_hint, rate_limit, throttle_audit
 from specivo_speech.api.auth import KEY_CHECKS, Principal, Restriction, authenticate, check_restrictions, record_use
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, rate_limited
 from specivo_speech.api.v1.settings import ApiSettings
@@ -61,6 +61,7 @@ async def _authenticated(
     wait = rate_limit.AUTH_FAILURES.refused(attempt, budget)
     if wait is not None:
         metrics.RATE_LIMIT_REFUSALS.labels(FAILED_KEYS).inc()
+        proxy_hint.PROXY_HINT.throttled(host, request.headers.getlist("X-Forwarded-For"))
         await throttle_audit.throttled(host, wait)
         raise rate_limited(wait)
     _refuse_again(request, key_hash, host, settings)

@@ -91,13 +91,20 @@ the database is asked, and the throttle is on by default:
   `AUTH_FAILURES_PER_MINUTE` (30); per address over all prefixes, ten times that;
 - IPv6 addresses count by /64; a missing or non-IP address shares one bucket;
 - a token that does not look like a key gets `401` and is never counted;
-- a key that authenticated in the last 10 minutes passes the throttle, so clients behind a
-  shared proxy keep working; it loses that pass on its first failed lookup.
+- a key that authenticated in the last 24 hours passes the throttle, so clients behind a
+  shared proxy keep working; it is still looked up every time, and loses that pass on its first
+  failed lookup. The pass lives in the process's memory: a new key, a key idle for longer, and
+  every key after a restart can be held back while someone at the same address sends wrong keys.
 
 Beyond it the answer is `429 rate_limited`. Refusals are written to the
 [audit log](../security/audit-log.md) as `auth.throttled`, at most one row per address and
-minute and 30 rows a minute per process (the rest are counted in `auth.throttle_suppressed`). Behind a reverse proxy, list the proxy in `FORWARDED_ALLOW_IPS`: otherwise every client
-has the proxy's address and shares one bucket.
+minute and 30 rows a minute per process (the rest are counted in `auth.throttle_suppressed`).
+
+Behind a reverse proxy, list the proxy in `FORWARDED_ALLOW_IPS`: otherwise every client has the
+proxy's address and shares one bucket, and anyone's wrong keys can hold back valid ones. When the
+throttle refuses a request that carries `X-Forwarded-For` from an address not listed there, the
+process logs a warning that says so, at most once an hour; the `auth.throttled` rows show the address. A
+client that reaches the service directly and sends the header itself causes the same warning.
 
 ## Admission at submit
 

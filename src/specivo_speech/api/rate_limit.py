@@ -58,8 +58,9 @@ from specivo_speech.core import quotas
 WINDOW_SECS = 60
 # Entries each table keeps at most (buckets, addresses, known-good keys).
 MAX_TRACKED = 10_000
-# How long a key that authenticated passes the failed-lookup throttle of its address.
-KNOWN_GOOD_SECS = 600.0
+# How long a key that authenticated passes the failed-lookup throttle of its address: a day,
+# so a client that runs once a night keeps its pass. It saves no lookup.
+KNOWN_GOOD_SECS = 24 * 3600.0
 # How long a key refused by its own limit may be refused again without a lookup: the most
 # a revocation, a suspended tenant or a raised limit waits for such a key.
 RECHECK_SECS = 5.0
