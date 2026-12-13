@@ -569,9 +569,12 @@ async def test_request_during_keep_warm_still_succeeds(db_session, recognize_key
         await asyncio.to_thread(rec.started.wait, 10)  # keep-warm holds the model
         request = asyncio.create_task(c.post(URL, content=_wav(), headers=_h(recognize_key)))
         await _until(lambda: service.gate.waiting == 1)
+        await asyncio.sleep(0.1)  # the request waits for at least this long
         rec.release.set()
         assert await warm is True
-        assert (await request).status_code == 200
+        resp = await request
+    assert resp.status_code == 200
+    assert resp.json()["timings_ms"]["wait"] >= 99
     assert rec.calls == 2
 
 
