@@ -222,18 +222,14 @@ def check_gaps(decoded: int, timeline: Timeline | None, start_ms: int = 0, end_m
         raise MediaRefused("media_check_failed", f"decoded {decoded} of {expected} ms: a gap is missing")
 
 
-def check_start_kept(
-    decoded: int, info: MediaInfo, timeline: Timeline | None, expect: Expectation, options: Options | None = None
-) -> None:
-    """An output of audio that starts late is as long as the packets say: the silence before it is
-    there once, and does not hide that audio is missing."""
-    if timeline is None or not info.offset_ms:
+def check_late(decoded: int, info: MediaInfo, expect: Expectation, start_ms: int = 0) -> None:
+    """The silence before audio that starts late does not stand in for audio that is missing: that
+    is held against the claimed length as without it."""
+    if expect.claimed_ms is None or info.offset_ms <= start_ms:
         return
-    clip = (options.start_ms or 0, options.end_ms) if options is not None else (0, None)
-    expected = timeline.part_ms(*clip)
-    off = abs(decoded - expected) > tolerance_ms(expected) + expect.page_ms
-    if off or packets.lost_start(decoded, info, timeline, clip):
-        raise MediaRefused("media_check_failed", f"decoded {decoded} of {expected} ms with audio that starts late")
+    silence = min(info.offset_ms - start_ms, expect.claimed_ms)
+    if (decoded - silence) * 2 < expect.claimed_ms - silence:
+        raise MediaRefused("media_check_failed", f"decoded {decoded} of a claimed {expect.claimed_ms} ms")
 
 
 def check_part(decoded: int, run: _Run, expect: Expectation) -> None:
@@ -408,7 +404,7 @@ def _one(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Ou
     check_output(fmt, info, decoded, expect)
     check_gaps(decoded, run.timeline, run.options.start_ms or 0, run.options.end_ms)
     check_part(decoded, run, expect)
-    check_start_kept(decoded, run.info, run.timeline, expect, run.options)
+    check_late(decoded, run.info, expect, run.options.start_ms or 0)
     return Output(copy, info.with_duration(decoded), fmt, target.channel), result.seconds
 
 

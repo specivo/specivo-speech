@@ -15,11 +15,12 @@ start. ``measured`` finds it, and leaves it in ``MediaInfo.start``, the one plac
   without a video, one that starts later than another has: the streams of a file share a clock.
 - Up to ``ROUNDING_MS`` is a container's rounding, and no offset.
 
-Nothing is decoded: the header does not tell for WebM, Matroska and MPEG-TS, so ffprobe lists the
-first ``_HEAD`` packets, and for a stream that is not among them its own first ones. Video packets
-come in decoding order, so the lowest time of the first ``_REORDERED`` counts. A stream whose
-packets have no time at all is refused (``media_check_failed``): its audio would be put at a wrong
-one. Added in 0.4.0.
+The header does not tell for WebM, Matroska and MPEG-TS, so ffprobe lists the first ``_HEAD``
+packets, and for a stream that is not among them its own first ones. Video packets come in decoding
+order, so the lowest time of the first ``_REORDERED`` counts. Nothing is decoded but the first
+``_FRAMES`` frames of the audio: damaged packets give no sound (``Start.first``), so audio whose
+first ones are starts late as well. A stream whose packets have no time at all is refused
+(``media_check_failed``): its audio would be put at a wrong one. Added in 0.4.0.
 """
 
 from __future__ import annotations
@@ -32,10 +33,11 @@ from pathlib import Path
 from typing import Any
 
 from specivo_speech.core.errors import MediaRefused
-from specivo_speech.media.formats import WITHOUT_TIMESTAMPS
+from specivo_speech.media.formats import FILE_DECODE, WITHOUT_TIMESTAMPS
 from specivo_speech.media.policy import MediaPolicy
-from specivo_speech.media.probe import MediaInfo, Start, show
-from specivo_speech.media.runner import ToolIO, ToolLimits
+from specivo_speech.media.probe import MediaInfo, Start, refusal, show
+from specivo_speech.media.runner import INPUT, Arg, Tool, ToolCall, ToolFailed, ToolIO, ToolLimits, run_media_tool
+from specivo_speech.media.timeline import SLACK
 
 ROUNDING_MS = 2
 
@@ -51,11 +53,15 @@ _SHOWN = (
     "packet=stream_index,pts_time,dts_time,size,flags:packet_side_data=skip_samples"
     ":stream=index,codec_type,sample_rate:stream_disposition=attached_pic,timed_thumbnails"
 )
-# Codecs that may change their sample rate within a stream, also right after the first packet.
-# Their first packet always gives sound. That of others (WMA, Vorbis) may give none, without a mark.
-_CHANGING = frozenset({"mp1", "mp2", "mp3", "aac", "aac_latm", "ac3", "eac3"})
-_SOUND_BY = 0.5
-_STEP = 0.02
+# The first frames that decode, however many packets before them are damaged.
+_FRAMES = 1000
+_FIRST_FRAMES = ("-vn", "-sn", "-dn", "-frames:a", str(_FRAMES), "-c:a", "pcm_s16le", "-f", "framecrc", "-")
+_FRAMES_BYTES = 256 * 1024
+# What ffmpeg says of a packet that its decoder refuses.
+_NO_SOUND = ("Error submitting packet to decoder", "Error processing packet in decoder")
+# The timestamps are right again after damaged packets when they keep step for so long, in seconds.
+_IN_STEP = 1.0
+_STEP_OFF = 0.005
 
 
 @dataclass
@@ -89,12 +95,6 @@ class _Stream:
     def first(self) -> float:
         return self.times[0] if self.audio else min(self.times[:_REORDERED])
 
-    @property
-    def step(self) -> float:
-        """The time from the first packet to the next one."""
-        following = self.times[1] - self.times[0] if len(self.times) > 1 else 0.0
-        return following if 0 < following < _STEP * 10 else _STEP
-
 
 def _seconds(value: object) -> float | None:
     try:
@@ -117,6 +117,13 @@ def _played(stream: dict[str, Any]) -> bool:
 
 
 @dataclass(frozen=True)
+class _Frame:
+    at: float
+    secs: float
+    graph: bool  # ffmpeg built its filter graph for it
+
+
+@dataclass(frozen=True)
 class _File:
     path: Path
     info: MediaInfo
@@ -132,10 +139,51 @@ class _File:
         except (ValueError, KeyError, TypeError) as exc:
             raise MediaRefused("unsupported_input", "packet list unreadable") from exc
 
+    def first_frames(self, stream: int, limits: ToolLimits) -> tuple[list[_Frame], bool]:
+        """The first frames of an audio stream that decode, and whether some of
+        its packets do not."""
+        args: list[Arg] = ["-threads", "1", "-max_error_rate", "1", "-copyts", "-i", INPUT, "-map", f"0:a:{stream}"]
+        # Timestamps are doubled, so that the last bit tells the first frame of every filter graph.
+        rate = self.info.audio[stream].sample_rate or 48_000
+        marks = ["-ar", str(rate), "-af", f"aresample=osr={rate}:osf=s16,asetpts='2*PTS+not(N)'"]
+        io = ToolIO(workdir=self.path.parent, input_path=self.path)
+        call = ToolCall(Tool.FFMPEG, [*args, *marks, *_FIRST_FRAMES], FILE_DECODE, limits)
+        try:
+            shown = run_media_tool(call, io, self.stop)
+        except ToolFailed as exc:
+            if exc.reason == "signal":
+                raise
+            raise refusal(exc) from exc
+        found = []
+        for line in shown.stdout.decode(errors="replace").splitlines():
+            if line and not line.startswith("#"):
+                _, _, at, length, *_ = line.split(",")  # stream, dts, pts, duration, size, checksum
+                found.append(_Frame((int(at) >> 1) / rate, int(length) / rate, int(at) & 1 == 1))
+        return found, any(told in shown.stderr for told in _NO_SOUND)
 
-def _find(file: _File, policy: MediaPolicy, stream: int) -> tuple[list[_Stream], float]:
-    """The streams a player plays with the times of their first packets, and the lowest timestamp
-    of any stream."""
+
+def _behind(frames: list[_Frame]) -> tuple[float, float]:
+    """How far the audio is behind its timestamps once they keep step, and from when they do. A
+    damaged packet leaves a hole that is too short to be a gap (``media.timeline``), gives more sound
+    than it stands for, or changes the format just before a hole: what follows would be at a wrong
+    time for good."""
+    clock = since = frames[0].at
+    behind = moved = 0.0
+    for frame in frames:
+        if frame.graph:
+            moved = clock - frame.at  # it counts on from the audio before it
+        clock = frame.at + moved if frame.at + moved > clock + SLACK else clock
+        if abs(frame.at - clock - behind) > _STEP_OFF:
+            behind, since = frame.at - clock, frame.at
+        clock += frame.secs
+        if frame.at + frame.secs - since >= _IN_STEP:
+            return (behind, since) if abs(behind) > _STEP_OFF else (0.0, 0.0)
+    return 0.0, 0.0
+
+
+def _find(file: _File, policy: MediaPolicy, stream: int) -> tuple[list[_Stream], float, float]:
+    """The streams a player plays with the times of their first packets, the lowest timestamp of
+    any stream, and that of the other streams."""
     head, shown = file.packets(["-read_intervals", f"%+#{_HEAD}"], policy.probe_limits())
     played = [
         _Stream(int(s["index"]), s.get("codec_type") == "audio", int(_seconds(s.get("sample_rate")) or 0))
@@ -146,10 +194,16 @@ def _find(file: _File, policy: MediaPolicy, stream: int) -> tuple[list[_Stream],
         for row in head:
             if row.get("stream_index") == one.index:
                 one.add(row)
-    stamps = [_seconds(row.get("pts_time")) for row in head if "D" not in str(row.get("flags"))]
-    lowest = min((at for at in stamps if at is not None), default=0.0)
+    indexes = {one.index for one in played}
+    stamps = [
+        (at, row.get("stream_index") in indexes)
+        for row in head
+        if "D" not in str(row.get("flags")) and (at := _seconds(row.get("pts_time"))) is not None
+    ]
+    lowest = min((at for at, _ in stamps), default=0.0)
+    others = min((at for at, plays in stamps if not plays), default=math.inf)
     if len(head) < _HEAD:
-        return played, lowest  # that was all of the file
+        return played, lowest, others  # that was all of the file
     # Further on in the file, which is read as far as that: the time for reading all of it.
     secs = policy.budget_secs(file.info, file.path.stat().st_size, stream)
     for at, one in enumerate(played):
@@ -159,7 +213,7 @@ def _find(file: _File, policy: MediaPolicy, stream: int) -> tuple[list[_Stream],
             for row in file.packets(args, policy.convert_limits(secs, _LIST_BYTES))[0]:
                 own.add(row)
             played[at] = own
-    return played, lowest
+    return played, lowest, others
 
 
 def measured(
@@ -170,7 +224,8 @@ def measured(
     alone = info.stream_count == 1 and info.start_ms is not None
     if alone or info.container in WITHOUT_TIMESTAMPS:
         return info
-    played, lowest = _find(_File(path, info, stop), policy, stream)
+    file = _File(path, info, stop)
+    played, lowest, others = _find(file, policy, stream)
     if any(one.packets and not one.times for one in played):
         raise MediaRefused("media_check_failed", "a stream's packets have no times")
     audio = [one for one in played if one.audio]
@@ -179,13 +234,20 @@ def measured(
     chosen = audio[stream]
     zero = min(one.first for one in played if one.times)
     offset = round((chosen.first - zero) * 1000)
-    late = chosen.step / 2 if info.audio[stream].codec in _CHANGING else _SOUND_BY
-    return replace(
-        info,
-        start=Start(
-            zero=zero,
-            lowest=lowest,
-            offset_ms=offset if offset > ROUNDING_MS else 0,
-            first_by=chosen.first + late,
-        ),
-    )
+    late = offset > ROUNDING_MS
+    counts = late or (zero - others) * 1000 > ROUNDING_MS
+    plain = replace(info, start=Start(zero, lowest, offset if late else 0, first=chosen.first, counts=counts))
+    # Damaged packets give no sound, and a codec's first one may give none: the silence lasts until
+    # there is some. The runs know their first frame by its timestamp.
+    limits = policy.convert_limits(policy.budget_secs(info, path.stat().st_size, stream), _FRAMES_BYTES)
+    frames, damaged = file.first_frames(stream, limits)
+    if not frames or not (late or damaged):
+        return plain  # without a frame the run says so
+    first, (behind, settled) = frames[0].at, _behind(frames)
+    if not damaged:
+        behind = max(behind, min(0.0, zero - first))  # no sound is cut off
+    else:
+        offset = max(offset, round((first + behind - zero) * 1000))
+    if offset <= ROUNDING_MS:
+        return plain
+    return replace(info, start=Start(zero, lowest, offset, first, behind, settled, counts=True))

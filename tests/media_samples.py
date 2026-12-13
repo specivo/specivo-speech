@@ -378,13 +378,25 @@ _FILMED = {
 }
 
 
-def filmed(target: Path, late_secs: float, secs: float = 8.0, flash_secs: float = 6.0) -> Path:
+def filmed(
+    target: Path,
+    late_secs: float,
+    secs: float = 8.0,
+    flash_secs: float = 6.0,
+    *,
+    codec: str | None = None,
+    b_frames: int = 2,
+    damaged: tuple[int, int | None] = (0, None),
+) -> Path:
     """A video that turns from black to white at ``flash_secs`` of the picture, with a tone from
     that moment on, over a faint noise. The audio starts ``late_secs`` after the picture, or before
-    it when negative. 25 pictures a second."""
+    it when negative. 25 pictures a second. ``damaged``: the first packets of the audio, and those
+    from this number on, hold random bytes."""
     suffix = target.suffix[1:]
-    picture, codec = _FILMED[suffix]
-    frames = ("-bf", "2", "-g", "25") if picture == "libx264" else ("-b:v", "100k")
+    picture, usual = _FILMED[suffix]
+    first, last = damaged
+    noise = f"noise=amount='if(lt(n,{first})+gte(n,{last if last is not None else 1_000_000_000}),1,0)'"
+    frames = ("-bf", str(b_frames), "-g", "25") if picture == "libx264" else ("-b:v", "100k")
     begins = max(0.0, -late_secs)
     starts = late_secs if suffix != "avi" else 0.0  # ffmpeg's AVI muxer writes no offset
     sounds = f"if(gte(t,{flash_secs - late_secs}),0.5*sin(2*PI*500*t),0.001*(2*random(0)-1))"
@@ -392,7 +404,8 @@ def filmed(target: Path, late_secs: float, secs: float = 8.0, flash_secs: float 
         "-itsoffset", str(begins), "-f", "lavfi", "-i",
         f"color=black:size=64x64:rate=25:duration={secs},drawbox=c=white:t=fill:enable='gte(t,{flash_secs})'",
         "-itsoffset", str(starts + begins), "-f", "lavfi", "-i", f"aevalsrc='{sounds}':s=48000:d={secs - late_secs}",
-        "-map", "0:v", "-map", "1:a", "-c:v", picture, *frames, "-c:a", codec, str(target),
+        "-map", "0:v", "-map", "1:a", "-c:v", picture, *frames, "-c:a", codec or usual,
+        *(("-bsf:a", noise) if first or last is not None else ()), str(target),
     )  # fmt: skip
     return start_avi_audio(target, late_secs) if suffix == "avi" else target
 
@@ -445,6 +458,31 @@ def with_subtitles(audio: Path, target: Path) -> Path:
     lines.write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n")
     _ffmpeg("-itsoffset", "2", "-i", str(audio), "-i", str(lines), "-map", "0:a", "-map", "1", "-c:a", "copy",
             "-c:s", "srt", str(target))  # fmt: skip
+    return target
+
+
+def with_early_subtitles(target: Path, early_secs: float) -> Path:
+    """A ``filmed`` without an offset and a subtitle that starts before both, all in Matroska."""
+    film, lines = filmed(target.with_name("film.mkv"), 0.0), target.with_suffix(".srt")
+    lines.write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n")
+    _ffmpeg("-itsoffset", str(early_secs), "-i", str(film), "-i", str(lines), "-map", "0", "-map", "1", "-c", "copy",
+            "-c:s", "srt", str(target))  # fmt: skip
+    return target
+
+
+def joined(target: Path, late_secs: float, rates: tuple[int, ...], secs: float = 8.0) -> Path:
+    """Recordings in MPEG-TS joined end to end, each ``secs`` long with audio of another sample rate
+    that starts ``late_secs`` after the picture: a tone in its last two seconds."""
+    parts = []
+    for at, rate in enumerate(rates):
+        part = target.with_name(f"part-{at}.ts")
+        sound = f"aevalsrc='if(gte(t,{secs - 2 - late_secs}),0.5*sin(2*PI*500*t),0)':s={rate}:d={secs - late_secs}"
+        _ffmpeg(
+            "-f", "lavfi", "-i", f"testsrc=size=64x64:rate=25:duration={secs}", "-itsoffset", str(late_secs),
+            "-f", "lavfi", "-i", sound, "-map", "0:v", "-map", "1:a", "-c:v", "mpeg2video", "-c:a", "aac", str(part),
+        )  # fmt: skip
+        parts.append(part.read_bytes())
+    target.write_bytes(b"".join(parts))
     return target
 
 

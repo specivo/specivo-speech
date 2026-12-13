@@ -75,12 +75,18 @@ class Start:
     lowest: float  # the first timestamp of any stream: what ffmpeg counts from
     # How much later the chosen audio stream starts: the silence at the start of every output.
     offset_ms: int = 0
-    first_by: float = 0.0  # the first frame of that stream is decoded by then, no later one is
+    # With an offset: the first sample that decodes, later than the stream's when packets are damaged.
+    first: float = 0.0
+    # How much later than their timestamps the samples before ``settled`` are written (or earlier):
+    # damaged packets among them leave holes, and what follows them is then at its own time.
+    behind: float = 0.0
+    settled: float = 0.0
+    counts: bool = False  # ffmpeg's count is not a player's: a run has to count from ``zero`` itself
 
     @property
-    def counts(self) -> bool:
-        """ffmpeg's count is not a player's: a run has to count from ``zero`` itself."""
-        return self.offset_ms > 0 or self.zero - self.lowest > 0.1
+    def sounds(self) -> float:
+        """A run that starts before this writes the silence before the audio."""
+        return max(self.first + self.behind, self.settled)
 
 
 @dataclass(frozen=True)

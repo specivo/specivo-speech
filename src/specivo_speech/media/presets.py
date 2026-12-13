@@ -180,9 +180,6 @@ def convert(
     made = _write(job, filled)
     cut = filled.max_secs < longest and _fills(made.info, filled)
     if not cut and not _grown(source.info, made.info, timeline):
-        if packets.lost_start(made.info.duration_ms or 0, source.info, timeline, (0, None)):
-            shutil.rmtree(made.path.parent, ignore_errors=True)
-            raise MediaRefused("media_check_failed", "the start of late audio is not where it was")
         _tell_lost_gap(made.info, timeline)
         return made
     dense = _write(job, _Pass(longest, fill=False))

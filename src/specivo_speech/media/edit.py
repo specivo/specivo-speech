@@ -71,8 +71,8 @@ from specivo_speech.media.convert import (
     check_clear,
     check_fits,
     check_gaps,
+    check_late,
     check_output,
-    check_start_kept,
     check_whole,
     written_secs,
 )
@@ -437,7 +437,7 @@ def _render(run: _Run, fd: int, plan: Plan, ranges: _Ranges | None) -> _Ranges:
     source_ms = layout.ms(frames)
     check_whole(source_ms, run.expect)
     check_gaps(source_ms, run.timeline)
-    check_start_kept(source_ms, run.info, run.timeline, run.expect)
+    check_late(source_ms, run.info, run.expect)
     if ranges is None:
         ranges = _apply(plan, source_ms)
     elif source_ms != ranges.source_ms:

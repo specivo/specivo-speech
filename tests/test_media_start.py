@@ -17,8 +17,10 @@ from specivo_speech.media import packets, start
 from specivo_speech.media import probe as media_probe
 from specivo_speech.media.convert import Converted, convert
 from specivo_speech.media.edit import Edited, edit
+from specivo_speech.media.formats import FILE_DECODE
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import prepare_recognition
+from specivo_speech.media.runner import Tool
 from tests import audio_content, media_samples
 
 POLICY = MediaPolicy(threads=2)
@@ -43,7 +45,7 @@ def _input(work: Path, made: Path) -> Path:
     return target
 
 
-def _filmed(work: Path, suffix: str, late: float, **options: float) -> Path:
+def _filmed(work: Path, suffix: str, late: float, **options: Any) -> Path:
     return _input(work, media_samples.filmed(work.parent / f"v.{suffix}", late, **options))
 
 
@@ -390,34 +392,38 @@ def test_silence_that_does_not_fit_in_the_tools_memory_is_refused(work: Path) ->
     assert caught.value.code == "media_limit_exceeded"
 
 
-@pytest.mark.parametrize("off", [2000, -2000])
-def test_a_start_that_is_missing_or_there_twice_is_seen(off: int) -> None:
-    info = media_probe.MediaInfo("mpegts", None, 2, (), True, start=media_probe.Start(0.0, 0.0, offset_ms=2000))
-    timeline = packets.Timeline(0.0, 10.0, 10.0, 10.0)
-    assert packets.lost_start(10_000 + off, info, timeline, (0, None))
-    assert not packets.lost_start(10_040, info, timeline, (0, None))
-    assert not packets.lost_start(3000 + 40, info, timeline, (2500, 5500))
+def test_audio_without_damage_is_not_taken_for_damaged(work: Path) -> None:
+    """ffmpeg says something of the picture, whose decoder is not allowed, in any video."""
+    for suffix in CONTAINERS:
+        source = _filmed(work, suffix, 0.5)
+        file = start._File(source, media_probe.probe(source, work, POLICY), None)
+        frames, damaged = file.first_frames(0, POLICY.probe_limits())
+        assert len(frames) > 50 and not damaged
+        assert [frame.graph for frame in frames].count(True) == 1 and start._behind(frames) == (0.0, 0.0)
 
 
 def test_no_offset_leaves_the_command_as_it_is(work: Path) -> None:
     source = _filmed(work, "webm", 0.0, secs=2, flash_secs=1)
     info = start.measured(source, media_probe.probe(source, work, POLICY), 0, POLICY)
     reading = packets.reading(info, packets.read(source, info, 0, POLICY))
-    assert (reading.zero, reading.first_by, reading.packet_filter(), reading.options()) == (None, None, (), ())
+    assert (reading.zero, reading.first, reading.packet_filter(), reading.options()) == (None, None, (), ())
 
 
-def test_nothing_is_decoded_to_measure_it(work: Path) -> None:
-    """The measurement reads headers and packets only, under the probe's own lists."""
-    source = _filmed(work, "mp4", 0.5)
+@pytest.mark.parametrize("late", [0.0, 0.5])
+def test_only_the_first_frames_of_the_audio_are_decoded(work: Path, late: float) -> None:
+    """The measurement reads packets under the probe's own lists, and decodes no picture."""
+    source = _filmed(work, "mp4", late)
     seen: list[tuple[Any, ...]] = []
     original = media_probe.run_media_tool
 
     def spy(call: Any, *args: Any) -> Any:
-        seen.append((call.guard, "-nofind_stream_info" in call.args))
+        seen.append((call.program, call.guard, "-nofind_stream_info" in call.args, "-vn" in call.args))
         return original(call, *args)
 
     info = media_probe.probe(source, work, POLICY)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(media_probe, "run_media_tool", spy)
+        patch.setattr(start, "run_media_tool", spy)
         start.measured(source, info, 0, POLICY)
-    assert seen == [(media_probe.FILE_STREAMS, True)]
+    packets_only = (Tool.FFPROBE, media_probe.FILE_STREAMS, True, False)
+    assert seen == [packets_only, (Tool.FFMPEG, FILE_DECODE, False, True)]

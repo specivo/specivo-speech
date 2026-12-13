@@ -61,7 +61,11 @@ END_TO_END = "setts=ts='if(N,PREV_OUTPTS+PREV_OUTDURATION,PTS)'"
 # closed, every packet more than 100 ms late moves the rest on): read them as they are.
 _CORRECTED = ("ogg", "mpegts")
 _AS_THEY_ARE = ("-copyts", "-start_at_zero")
-SEEK_EARLY_MS = 1000
+
+# What the timestamps of packets are moved on by, in seconds, once the clock has gone back to the
+# first sample: the start of a file is then told from a later part that has the same timestamps.
+_AGAIN = 1_000_000_000
+_WITHIN = 0.001  # no frame is as short
 
 
 def longest_gap(container: str) -> float | None:
@@ -114,10 +118,13 @@ class Reading:
     # The file's timestamp, in seconds, that a player shows as 0, where ffmpeg would count from
     # another (``media.start``): the run then takes the timestamps as they are and counts from it.
     zero: float | None = None
-    # The audio starts later than that or than the clip, and its first frame is decoded by this
-    # timestamp: what lies before it is written as silence.
-    first_by: float | None = None
-    plain: bool = True  # with ``first_by``: the timestamps are the output's times everywhere
+    # The timestamp of the first frame that decodes, when it is later than that or than the clip:
+    # what lies before it is written as silence.
+    first: float | None = None
+    # How many seconds later than their timestamps the frames before ``settled`` are written.
+    behind: float = 0.0
+    settled: float = 0.0
+    plain: bool = True  # with ``first``: the timestamps are the output's times everywhere
 
     @property
     def _absolute(self) -> bool:
@@ -126,12 +133,19 @@ class Reading:
     def options(self) -> tuple[str, ...]:
         """ffmpeg's options before the input."""
         if self.zero is not None:
-            # ffmpeg seeks from the lowest timestamp it knows of, which may be a few frames later.
-            early = max(0, self.seek_ms - SEEK_EARLY_MS)
-            return ("-copyts", *(("-ss", _secs(early)) if early else ()))
+            again = () if self.first is None else ("-bsf:a", _told_apart(self.first))
+            if not self.seek_ms:
+                return ("-copyts", *again)
+            # By the file's timestamps: what ffmpeg takes for its start may be the audio's. It
+            # would cut what it decodes by that start too, so the filters do it.
+            return ("-copyts", "-noaccurate_seek", "-seek_timestamp", "1", "-ss", f"{self._opened_at:.6f}", *again)
         at = max(0, self.seek_ms - self.late_ms) if self._absolute else self.seek_ms
         seek = ("-ss", _secs(at)) if at else ()
         return (*(_AS_THEY_ARE if self._absolute else ()), *seek)
+
+    @property
+    def _opened_at(self) -> float:
+        return (self.zero or 0.0) + self.seek_ms / 1000
 
     def length_ms(self, longest_ms: int) -> int:
         """What the run writes at most."""
@@ -148,7 +162,7 @@ class Reading:
         ``-t`` does not: it counts from time 0, so audio that starts later is cut earlier, and
         the cut does not show."""
         length = self.length_ms(longest_ms)
-        if self.first_by is not None:
+        if self.first is not None:
             return self._from_silence(length)
         clock = _clock(longest_gap(self.container), flat=self.flat)
         if self.start_ms is None:
@@ -158,6 +172,8 @@ class Reading:
         count = ""
         if self.zero is not None:
             shift, count = 0, f"asetpts='round(PTS-{self.zero:.6f}/TB)',"
+            if self.seek_ms:
+                count = f"atrim=start={self._opened_at:.6f},{count}"
         start = self.start_ms - shift
         hold = f"asetpts='max(PTS,{_secs(self.hold_ms - shift)}/TB)'," if self.hold_ms is not None else ""
         until = f"asetpts='min(PTS,{(start + length) // 1000 + 2}/TB)'"
@@ -170,18 +186,21 @@ class Reading:
         timestamp 0, and ``aresample`` fills from there (``first_pts``).
 
         It does so again whenever ffmpeg rebuilds the filter graph, on a change of the sample rate.
-        So only a graph whose first frame is the stream's first counts from ``zero``; a later one
-        counts from its own first frame, and nothing is before that. It cannot tell where a clip ends,
-        so what the file's timestamps put after that is left out of it. The first graph keeps such
-        frames: they mark the end of a gap."""
-        assert self.zero is not None and self.first_by is not None
+        So only the graph that gets the first frame that decodes counts from ``zero``. A later one,
+        which may begin at the same timestamp (``_told_apart``), counts from its own first frame, and
+        nothing is before that. It cannot tell where a clip ends, so what the file's timestamps put
+        after that is left out of it. The first graph keeps such frames: they mark the end of a gap."""
+        assert self.zero is not None and self.first is not None
+        first_by = f"{self.first + _WITHIN:.6f}"
         zero = self.zero + (self.start_ms or 0) / 1000
         ends = ""
         if self.end_ms is not None and self.plain:
             end = self.zero + self.end_ms / 1000 + 0.02
-            ends = f"aselect='if(n,0,st(0,lt(t,{self.first_by:.6f})));ld(0)+lt(t,{end:.6f})',"
-        begins = f"if(N,0,st(0,if(lt(PTS*TB,{self.first_by:.6f}),{zero:.6f},PTS*TB)))"
-        count = f"asetpts='{begins};round(PTS-ld(0)/TB)'"
+            ends = f"aselect='if(n,0,st(0,lt(t,{first_by})));ld(0)+lt(t,{end:.6f})',"
+        late = f"+if(lt(PTS*TB,{self.settled - _WITHIN:.6f}),{self.behind:.6f}/TB,0)" if self.behind else ""
+        stamp = f"st(1,PTS-if(gt(PTS*TB,{_AGAIN // 2}),{_AGAIN}/TB,0){late})"
+        begins = f"if(N,0,st(0,if(lt(PTS*TB,{first_by}),{zero:.6f},ld(1)*TB)))"
+        count = f"asetpts='{stamp};{begins};round(ld(1)-ld(0)/TB)'"
         clock = _clock(longest_gap(self.container), flat=self.flat)
         until = f"asetpts='min(PTS,{length // 1000 + 2}/TB)'"
         return f"{ends}{count},{clock},{until},{GAP_FILL}:first_pts=0,{at_most(length)}"
@@ -189,7 +208,15 @@ class Reading:
     def packet_filter(self) -> tuple[str, ...]:
         """For an output without timestamps of its own: a rebuilt graph that counts from 0 again
         must not send those of the packets back."""
-        return ("-bsf:a", END_TO_END) if self.first_by is not None else ()
+        return ("-bsf:a", END_TO_END) if self.first is not None else ()
+
+
+def _told_apart(first: float) -> str:
+    """The filter over the packets that moves on those after the clock went back to ``first``.
+    It is not started again when the format changes, as the filters after the decoder are."""
+    by = f"{first + _WITHIN:.6f}"
+    back = f"if(gt(PTS*TB,{by}),st(0,1),if(ld(0),st(1,{_AGAIN}/TB)))"
+    return f"setts=pts='if(eq(PTS,NOPTS),PTS,{back};PTS+ld(1))'"
 
 
 def at_most(longest_ms: int) -> str:

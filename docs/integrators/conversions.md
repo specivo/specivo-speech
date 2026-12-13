@@ -270,6 +270,9 @@ Every transcript, conversion, clip and edit of a file counts from the moment a p
   silence at the start of the output. It counts in the output's `duration_ms`, in usage and in the
   time map, whose `identity` stays `true`. A difference of up to 2 ms is a container's rounding and adds
   nothing.
+- **Damaged audio at the start of a video is silent**: what follows it is where a player has it. Opus
+  can be late by the few milliseconds that damaged packets play too long (20 ms in our tests), when
+  the audio starts with the picture.
 - **A file with one audio stream and no video** starts at its first sample, whatever its first
   timestamp says.
 - **The audio streams of one file share a clock.** Without a video, a second stream that starts 2

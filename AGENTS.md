@@ -346,8 +346,9 @@ Rules:
   for gaps, jitter and clocks that go back (`media/timeline.py`, the only place for such filters;
   `media/packets.py` follows it over the packets: change both together). Time 0 is the moment a player
   shows as 0: `media/start.py` measures how much later the chosen audio starts (`MediaInfo.start`,
-  `offset_ms`), and the filter writes that as silence. Bound a run with its `at_most`, not
-  `-t` (which counts from time 0), and check that nothing was cut (`media.convert.check_whole`).
+  `offset_ms`) and which frame decodes first, and the filter writes the time before as silence. Bound
+  a run with its `at_most`, not `-t` (which counts from time 0), and check that nothing was cut
+  (`media.convert.check_whole`).
 - **Deleting files:** every deletion of a file's content goes through
   `store.repos.deletions.delete_files` (the file and what holds its audio, refused while a
   job reads one, tombstones without name or checksum, a receipt); the caller removes the

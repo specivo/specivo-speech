@@ -24,7 +24,7 @@ from specivo_speech.media.formats import WITHOUT_TIMESTAMPS
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import MediaInfo, show
 from specivo_speech.media.runner import ToolIO
-from specivo_speech.media.timeline import RESTART, SEEK_EARLY_MS, SLACK, Reading, longest_gap
+from specivo_speech.media.timeline import RESTART, SLACK, Reading, longest_gap
 
 # Containers whose audio may change its sample rate within the file (parts joined end to end).
 CHANGING = frozenset({"mpegts", "ogg"})
@@ -42,8 +42,6 @@ _TO_AND_FRO = 3
 # A clip that starts in a gap is read from this long before the gap, and the gap is made this long.
 _BEFORE_GAP_MS = 500
 _HELD_MS = 1000
-# What a missing start is told from the rounding of lengths by.
-_SEEN_MS = 300
 
 
 @dataclass(frozen=True)
@@ -266,17 +264,6 @@ def _zero(info: MediaInfo) -> float:
     return info.start.lowest if info.start is not None else 0.0
 
 
-def lost_start(decoded_ms: int, info: MediaInfo, timeline: Timeline | None, clip: tuple[int, int | None]) -> bool:
-    """The output of this clip (``(0, None)``: the whole) lacks the silence before audio that
-    starts late, or has it twice: ffmpeg started its filters again where it could not be told from
-    the start."""
-    silence = info.offset_ms - clip[0]
-    if timeline is None or silence < _SEEN_MS:
-        return False
-    off = abs(timeline.part_ms(*clip) - decoded_ms)
-    return abs(off - silence) < _SEEN_MS / 2
-
-
 def corrected(info: MediaInfo, timeline: Timeline | None) -> MediaInfo:
     """``info`` with the length its output has.
 
@@ -314,9 +301,18 @@ def reading(
     only a transcription does that."""
     whole = Reading(info.container, flat=timeline is not None and (timeline.flat or timeline.unclear))
     begins = info.start
-    if begins is not None and begins.offset_ms > (start_ms or 0):
+    if begins is not None and begins.offset_ms and (begins.sounds - begins.zero) * 1000 > (start_ms or 0):
         plain = timeline is not None and timeline.plain
-        return replace(whole, zero=begins.zero, first_by=begins.first_by, start_ms=start_ms, end_ms=end_ms, plain=plain)
+        return replace(
+            whole,
+            zero=begins.zero,
+            first=begins.first,
+            behind=begins.behind,
+            settled=begins.settled,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            plain=plain,
+        )
     if start_ms is None and end_ms is None:
         return whole
     late = max(0, round(timeline.start * 1000)) if timeline is not None else 0
@@ -336,5 +332,5 @@ def _opened(clip: Reading, timeline: Timeline | None, start: int) -> Reading:
     if gap is None:
         return replace(clip, seek_ms=start)
     seek = max(0, int(gap[0] * 1000) - _BEFORE_GAP_MS)
-    hold = start - _HELD_MS - (SEEK_EARLY_MS if clip.zero is not None else 0)
+    hold = start - _HELD_MS
     return replace(clip, seek_ms=seek, hold_ms=hold if hold > seek else None)
