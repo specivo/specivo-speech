@@ -301,7 +301,8 @@ def reading(
     only a transcription does that."""
     whole = Reading(info.container, flat=timeline is not None and (timeline.flat or timeline.unclear))
     begins = info.start
-    if begins is not None and begins.offset_ms and (begins.sounds - begins.zero) * 1000 > (start_ms or 0):
+    by_frames = begins is not None and (begins.offset_ms > 0 or begins.damaged)
+    if begins is not None and by_frames and (not start_ms or (begins.sounds - begins.zero) * 1000 > start_ms):
         plain = timeline is not None and timeline.plain
         return replace(
             whole,

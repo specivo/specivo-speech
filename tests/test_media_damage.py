@@ -6,6 +6,7 @@ database."""
 from __future__ import annotations
 
 from collections.abc import Callable
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +128,40 @@ def test_a_short_first_frame_before_damaged_packets(
     made = media_samples.filmed(work.parent / "v.mkv", 0.25, codec="mp3", holes=holes)
     source = _input(work, made)
     assert _onset(make(source)) == pytest.approx(6000, abs=CLOSE_MS)
+
+
+HOLES = [(), (1, 4, 7), (0, 1, 2), (6, 10), (0, 3, 5, 6, 12)]
+
+
+@pytest.mark.parametrize("holes", HOLES)
+@pytest.mark.parametrize(
+    ("suffix", "codec"),
+    [*CODECS, ("ts", "ac3"), ("mkv", "flac"), ("mp4", "alac"), ("webm", "libopus"), ("ts", "libopus"), ("mkv", "wmav2"),
+     ("mkv", "adpcm_ms"), ("mkv", "pcm_s16le"), ("mkv", "pcm_alaw")],
+)  # fmt: skip
+def test_every_decoder_tells_of_damage(work: Path, suffix: str, codec: str, holes: tuple[int, ...]) -> None:
+    """Whatever this ffmpeg's decoder writes (or does not), audio that damage took off its timestamps
+    is seen to be damaged, and audio without damage is not."""
+    source = _input(work, media_samples.filmed(work.parent / f"v.{suffix}", 0.0, codec=codec, holes=holes))
+    file = start.SourceFile(source, media_probe.probe(source, work, POLICY), None)
+    frames, damaged = file.first_frames(0, POLICY.probe_limits())
+    off = [two.at for one, two in pairwise(frames) if abs(two.at - one.at - one.secs) > 0.005]
+    assert damaged if off else True
+    assert holes or not (damaged or off)
+
+
+@pytest.mark.parametrize("make", [_copied, _converted, _edited])
+@pytest.mark.parametrize(
+    ("suffix", "codec", "holes"),
+    [("mkv", "mp3", (1, 3, 5, 8, 10, 12)), ("webm", "libopus", (6, 10)), ("mkv", "libopus", (4, 7, 10, 11, 12, 14)),
+     ("mp4", "aac", (3, 5, 8)), ("mkv", "flac", (2, 4))],
+)  # fmt: skip
+def test_damaged_packets_after_the_first_without_an_offset(
+    work: Path, suffix: str, codec: str, holes: tuple[int, ...], make: Callable[[Path], Path]
+) -> None:
+    whole = _onset(_converted(_input(work, media_samples.filmed(work.parent / f"w.{suffix}", 0.0, codec=codec))), 1000)
+    made = media_samples.filmed(work.parent / f"v.{suffix}", 0.0, codec=codec, holes=holes)
+    assert abs(_onset(make(_input(work, made)), 1000) - whole) <= CLOSE_MS
 
 
 @EVERY

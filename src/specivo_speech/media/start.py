@@ -27,13 +27,16 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 from specivo_speech.core.errors import MediaRefused
-from specivo_speech.media.formats import FILE_DECODE, WITHOUT_TIMESTAMPS
+from specivo_speech.media.formats import AUDIO_DECODERS, FILE_DECODE, WITHOUT_TIMESTAMPS
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import MediaInfo, Start, refusal, show
 from specivo_speech.media.runner import INPUT, Arg, Tool, ToolCall, ToolFailed, ToolIO, ToolLimits, run_media_tool
@@ -57,8 +60,9 @@ _SHOWN = (
 _FRAMES = 1000
 _FIRST_FRAMES = ("-vn", "-sn", "-dn", "-c:a", "pcm_s16le", "-f", "framecrc", "-")
 _FRAMES_BYTES = 256 * 1024
-# What ffmpeg says of a packet that its decoder refuses.
-_NO_SOUND = ("Error submitting packet to decoder", "Error processing packet in decoder")
+# A line that an audio decoder wrote, or ffmpeg about one: they say nothing of a whole recording, and
+# what they say of a damaged one is in no list. The picture's decoder, which is not allowed, is another.
+_COMPLAINT = re.compile(rf"^\[(?:{'|'.join(AUDIO_DECODERS)}) @ |\[dec:(?:{'|'.join(AUDIO_DECODERS)}) @ ", re.MULTILINE)
 # The timestamps are right again after damaged packets when they keep step for so long, in seconds.
 _IN_STEP = 1.0
 _STEP_OFF = 0.005
@@ -161,7 +165,23 @@ class SourceFile:
             if line and not line.startswith("#"):
                 _, _, at, length, *_ = line.split(",")  # stream, dts, pts, duration, size, checksum
                 found.append(Frame((int(at) >> 1) / rate, int(length) / rate, int(at) & 1 == 1))
-        return found, any(told in shown.stderr for told in _NO_SOUND)
+        odd = self.info.audio[stream].codec == "opus" and _of_odd_length(found)
+        return found, odd or _COMPLAINT.search(shown.stderr) is not None
+
+
+def _of_odd_length(frames: list[Frame]) -> bool:
+    """An Opus packet states its own length, so most random bytes are a valid one, of another length
+    than the recording's, and the timestamps contradict it: the next one, or in MPEG-TS, which has one
+    for several packets, one soon after. A frame of the usual length that does not meet the next is
+    only late, and one of another length that does is how it was encoded."""
+    usual = Counter(round(frame.secs, 4) for frame in frames).most_common(1)
+    odd = -math.inf
+    for one, after in pairwise(frames):
+        if round(one.secs, 4) != usual[0][0]:
+            odd = one.at
+        if abs(after.at - one.at - one.secs) > _STEP_OFF and after.at - odd < _IN_STEP:
+            return True
+    return False
 
 
 def _behind(frames: list[Frame]) -> tuple[float, float]:
@@ -258,6 +278,5 @@ def _with_sound(plain: Start, offset: int, frames: list[Frame], damaged: bool) -
     else:
         behind = max(behind, min(0.0, plain.zero - first))  # no sound is cut off
         settled = settled if behind else 0.0
-    if offset <= ROUNDING_MS:
-        return plain
-    return replace(plain, offset_ms=offset, first=first, behind=behind, settled=settled, counts=True)
+    offset = offset if offset > ROUNDING_MS else 0
+    return replace(plain, offset_ms=offset, first=first, behind=behind, settled=settled, counts=True, damaged=damaged)

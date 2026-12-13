@@ -75,12 +75,13 @@ class Start:
     lowest: float  # the first timestamp of any stream: what ffmpeg counts from
     # How much later the chosen audio stream starts: the silence at the start of every output.
     offset_ms: int = 0
-    # With an offset: the first sample that decodes, later than the stream's when packets are damaged.
+    # With an offset or damage: the first sample that decodes, later than the stream's when packets are damaged.
     first: float = 0.0
     # How much later than their timestamps the samples before ``settled`` are written (or earlier):
     # damaged packets among them leave holes, and what follows them is then at its own time.
     behind: float = 0.0
     settled: float = 0.0
+    damaged: bool = False  # packets at the start are: a run goes by the frames that decode, also without an offset
     counts: bool = False  # ffmpeg's count is not a player's: a run has to count from ``zero`` itself
 
     @property
