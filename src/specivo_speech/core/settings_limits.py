@@ -27,8 +27,9 @@ class MediaBudgetSettings(SettingsBase):
     model_config = _COMMON
 
     media_max_duration_secs: float = Field(default=6 * 3600.0, gt=0, alias="MEDIA_MAX_DURATION_SECS")
-    # The lowest bit rate a real recording has (kbit/s): bounds the time given to a
-    # file whose duration is unknown or only estimated (its size at this rate).
+    # The lowest bit rate a real recording has (kbit/s): bounds how much audio a file is
+    # believed to hold, and so its time and its output (its size at this rate). Voice codecs
+    # (Opus, AMR, GSM) have lower bounds of their own (``media.policy``).
     media_min_bitrate_kbps: int = Field(default=16, ge=1, le=1024, alias="MEDIA_MIN_BITRATE_KBPS")
 
 

@@ -8,7 +8,8 @@ The options and range rules are ``core.edits``; the sample work is
    the preset asked for, or ``same``).
 2. **Decode** the stream once to raw PCM at the output's sample rate and channel count
    (16-bit; 32-bit for the lossless ``archive``). Its length is the source's measured
-   duration, also for a video or a file whose header only estimates it.
+   duration, also for a video or a file whose header only estimates it. A decode that
+   fills the time budget was cut there and is refused (``media_check_failed``).
 3. **Apply** the ranges against that duration (``core.edits.apply``: merge, clamp,
    pad; a range that starts at or after the end is ``range_out_of_bounds``; one too
    short to verify in the output's codec ``range_too_short``) and change the PCM in
@@ -60,6 +61,7 @@ from specivo_speech.media.convert import (
     Expectation,
     OutputFormat,
     check_output,
+    cut_short,
     encoder_args,
     stream_args,
     targets,
@@ -256,6 +258,15 @@ def _decode(run: _Run, source: Path, stream: int, layout: Layout) -> tuple[int, 
     return edit_audio.adopt(pcm, cap, write=True), seconds
 
 
+def _check_whole(run: _Run, source_ms: int) -> None:
+    """The decode ended with the source, not where it was told to stop (the time budget):
+    an edit never drops the rest of a recording."""
+    max_ms = round(run.policy.max_duration_secs * 1000)
+    if cut_short(source_ms, Expectation(max_ms=max_ms, cut_ms=round(written_secs(run.secs) * 1000))):
+        code = "duration_too_long" if source_ms > max_ms else "media_check_failed"
+        raise MediaRefused(code, f"the source decodes to more than {source_ms} ms")
+
+
 def _encode(run: _Run, fmt: OutputFormat, layout: Layout) -> tuple[Path, float]:
     """The edited PCM to the output format; the taken copy, and the tool's seconds."""
     pcm = run.workdir / "edit-source.pcm"
@@ -346,6 +357,7 @@ def _run_edit(run: _Run, source: Path, info: MediaInfo, options: EditOptions) ->
         if frames == 0:
             raise MediaRefused("unsupported_input", "no audio decoded")
         source_ms = layout.ms(frames)
+        _check_whole(run, source_ms)
         applied = _apply(options, source_ms, fmt.codec)
         edit_audio.render(fd, layout, applied.ranges, (options.beep, options.fade_ms), run.stop)
     finally:

@@ -18,7 +18,8 @@ checks every output before it is handed back:
   tolerance. For a video file, or a duration that is only estimated, the output
   must hold at least half of what the header claims (the rule of the recognition
   copy), and a clip no more than its length. Never longer than the deployment's maximum
-  (``duration_too_long``).
+  (``duration_too_long``). An output that fills the time budget was cut there and fails:
+  the source holds more audio than its size and header let expect (``MediaPolicy.budget_secs``).
 
 The tolerance is 200 ms plus 0.5 % of the duration: encoders add or drop a few
 frames at the edges (Opus pre-skip, AAC priming, the loudness filter's look-ahead).
@@ -91,6 +92,8 @@ _TOLERANCE_MS = 200
 _TOLERANCE_SHARE = 0.005
 # Over the longest duration by this much, the input was longer than it said.
 _OVER_MAX_MS = 500
+# An output this close to the time budget's end was cut there (an encoder's frame or two).
+_CUT_SLACK_MS = 100
 
 
 @dataclass(frozen=True)
@@ -291,6 +294,7 @@ class Expectation:
     exact_ms: int | None = None  # an audio-only input with an exact duration
     claimed_ms: int | None = None  # a header's claim: at least half of it
     clip_ms: int | None = None  # a clip: at most its length
+    cut_ms: int | None = None  # where the tool was told to stop: the source holds more
 
     @classmethod
     def of(cls, options: Options, source: MediaInfo, max_secs: float) -> Expectation:
@@ -319,6 +323,8 @@ def _check_duration(out: MediaInfo, decoded: int, expect: Expectation) -> None:
         raise MediaRefused("media_check_failed", "no audio decoded")
     if decoded > expect.max_ms + _OVER_MAX_MS:
         raise MediaRefused("duration_too_long", f"output {decoded} ms")
+    if cut_short(decoded, expect):
+        raise MediaRefused("media_check_failed", f"decoded {decoded} ms: cut at the time budget")
     if abs(out.duration_ms - decoded) > tolerance_ms(decoded):
         raise MediaRefused("media_check_failed", f"declared {out.duration_ms} ms, decoded {decoded} ms")
     if expect.exact_ms is not None and abs(decoded - expect.exact_ms) > tolerance_ms(expect.exact_ms):
@@ -327,6 +333,14 @@ def _check_duration(out: MediaInfo, decoded: int, expect: Expectation) -> None:
         raise MediaRefused("media_check_failed", f"decoded {decoded} of a claimed {expect.claimed_ms} ms")
     if expect.clip_ms is not None and decoded > expect.clip_ms + tolerance_ms(expect.clip_ms):
         raise MediaRefused("media_check_failed", f"decoded {decoded} ms of a {expect.clip_ms} ms clip")
+
+
+def cut_short(decoded: int, expect: Expectation) -> bool:
+    """The audio goes on to where the tool was told to stop (the time budget), and not
+    because a clip ends there: the output lacks the rest of the source."""
+    if expect.cut_ms is None or (expect.clip_ms is not None and expect.clip_ms <= expect.cut_ms):
+        return False
+    return decoded >= expect.cut_ms - _CUT_SLACK_MS
 
 
 def check_output(fmt: OutputFormat, out: MediaInfo, decoded: int, expect: Expectation) -> None:
@@ -520,7 +534,8 @@ def convert(source: Path, workdir: Path, options: Options, policy: MediaPolicy, 
     # Every output together: the bytes the deployment allows, and twice one output's time.
     allowance = _Allowance(policy.max_output_bytes, 2 * policy.convert_limits(secs, 0).wall_secs)
     run = _Run(source, info, options, policy, stop, secs, allowance)
-    expect = Expectation.of(options, info, policy.max_duration_secs)
+    cut_ms = round(written_secs(secs) * 1000)
+    expect = replace(Expectation.of(options, info, policy.max_duration_secs), cut_ms=cut_ms)
     outputs: list[Output] = []
     tool_secs = 0.0
     try:
