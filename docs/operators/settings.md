@@ -176,7 +176,7 @@ fails with an error. Every process's size plus overflow counts against the serve
 | `BLOB_IO_THREADS` | `16` | Threads for blob store calls (1 to 256). Keep it above `MAX_CONCURRENT_UPLOADS` |
 | `TRANSCRIPT_RENDERS_PER_TENANT` | `2` | Transcript views and exports one tenant may have rendering at once, per process. The process-wide limit is a quarter of `BLOB_IO_THREADS` |
 | `TRANSCRIPT_RENDER_CACHE_MB` | `64` | Memory cache of rendered views and exports. `0` turns it off |
-| `TRANSCRIPT_RENDER_MAX_MB` | `64` | Largest transcript (uncompressed JSON) a view or export is rendered from. Above it: 413 `too_large`. The whole JSON document is always served |
+| `TRANSCRIPT_RENDER_MAX_MB` | `64` | Largest transcript (uncompressed JSON) a view or export is rendered from. Above it: 413 `too_large`. The whole JSON document is always served. Since 0.4.0 also the largest an edit re-times (`retime_transcript_id`), read by the API and by daemons with the `media` pool: give both the same value. Re-timing takes about 25 times the transcript's size in memory for a moment (a 24-hour transcript with word times is about 18 MB of JSON) |
 | `IDEMPOTENCY_TTL_SECS` | `86400` | How long an `Idempotency-Key` is remembered |
 | `IDEMPOTENCY_LOCK_SECS` | `90` | How long a request in progress holds its key without a renewal |
 | `IDEMPOTENCY_LOCK_RENEW_SECS` | `30` | How often the hold is renewed while an upload streams (at most half the lock) |

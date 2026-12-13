@@ -357,7 +357,12 @@ Rules:
   serves conversions and edits. Edit ranges and transcripts share one timeline: the first
   decoded sample of the audio stream (no shift for an audio stream that starts after the
   picture). Segment operations are resolved to ranges by the API at submit
-  (`api/v1/services/edit_segments.py`); the worker never reads a transcript.
+  (`api/v1/services/edit_segments.py`); the worker sees only ranges. An edit's
+  `retime_transcript_id` makes the output's transcript (`transcript/retime.py`, run by
+  `workers/edit_transcript.py`): the document is built field by field from what is safe, so
+  what an edit removed is in no field. A field added to `transcript/v1.py` needs a rule there
+  (`tests/test_retime.py` fails until it has one); text is cut by the words found in it
+  (`transcript/word_cut.py`), never by word segmentation.
 - **Retention:** files, transcripts and jobs carry `expires_at`; periods are resolved at
   submit (`core/retention.py`, deployment defaults and caps, tenant values within the cap)
   and stored on the job (`request.expiry`). The housekeeper's retention sweep

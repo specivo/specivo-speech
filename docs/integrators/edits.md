@@ -47,6 +47,7 @@ runs, the job's stage is `editing`.
 | `output` | `same`, a preset name, or `{preset, container, channels}` | `same` |
 | `stream` | Which audio stream, from 0, counting audio streams only | 0 |
 | `delete_source` | Delete the input when the job succeeds | `false` |
+| `retime_transcript_id` | A transcript of this file: the job also makes the output's transcript from it (added in 0.4.0, see [The output's transcript](#the-outputs-transcript)) | None |
 | `priority` | 0 to 9, up to the tenant's maximum | 5 |
 | `webhook_endpoint_id` | The webhook endpoint that receives this job's events (added in 0.3.0, see [Webhooks](webhooks.md#which-endpoint-gets-an-event)) | The tenant's default, else every subscribed endpoint |
 | `client_ref`, `metadata` | Your own reference and JSON, returned unchanged | None |
@@ -222,6 +223,8 @@ A succeeded job's `result`:
 - **`source_deleted`** and **`deletion_receipt`**: see [Deleting the source](#deleting-the-source).
   `deletion_receipt` is the receipt as the job succeeded (`completed_at` null: the contents are
   being removed); `GET /v1/deletion-receipts/{id}` shows how many went, and when.
+- **`retimed_transcript_id`** (added in 0.4.0): the output's transcript, with
+  `retime_transcript_id`; else `null`. `transcript_expires_at` is when retention deletes it.
 
 Usage records of kind `edit` count the output's audio.
 
@@ -299,6 +302,69 @@ def map_range(spans: list[dict], start: int, end: int) -> tuple[int, int] | None
     return out if out[0] < out[1] else None
 ```
 
+A redacted recording needs a redacted transcript, not a moved one: for the service's own
+transcripts, let the edit make it, as the next section says.
+
+### The output's transcript
+
+*Added in 0.4.0.*
+
+With `retime_transcript_id`, the edit also makes the transcript of its output: a new transcript
+with the times of the edited file and without what was said in the edited ranges. Send the id of
+a transcript of the file you edit:
+
+```sh
+curl -s -H "Authorization: Bearer $SPEECH_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "file_id": "FILE_ID",
+        "operations": [{"action": "beep", "start_ms": 61250, "end_ms": 64900}],
+        "pad_ms": 150,
+        "retime_transcript_id": "TRANSCRIPT_ID",
+        "delete_source": true
+      }' \
+  "$SPEECH_URL/v1/edits"
+```
+
+The new transcript is `result.retimed_transcript_id`. Read it with `GET /v1/transcripts/{id}` or
+`GET /v1/jobs/{id}/transcript`, as any other. It belongs to the edit job: it has that job's
+`client_ref` and `metadata`, its own expiry (the transcript period), and goes with
+`DELETE /v1/jobs/{id}`. Its `source.timeline` names the output (`file_id`), the edit (`edit_id`)
+and the transcript it came from (`derived_from`). The old transcript never changes.
+
+What happens to a segment, for `silence`, `beep` and `cut` alike, with the ranges as they ran
+(`result.applied`: padded, merged, clamped):
+
+| The segment | Becomes |
+|---|---|
+| Touches no range | The same segment at its new time |
+| Lies wholly in a range | Removed |
+| Touches a range, and has word times | The words that overlap the range at all, even by a millisecond, are removed from `words` and `text`, with the punctuation that belongs to them. The rest of the text stays as it was written. Flag `edited`. Removed when no word is left |
+| Touches a range, and its words have no usable times | **Kept whole**: nobody can tell which words were in the range. Flag `edited_range_overlap` |
+
+- **Check for `text_not_trimmed`.** When a segment was kept whole, the job and the transcript
+  carry this warning with `segments` (how many) and `segment_ids` (which ones, in the new
+  transcript). Their text may hold what the range removed. Review them, or widen the range to
+  the whole segment and edit again. Word times need an aligner for the language, or a
+  recogniser that gives them ([Transcript format](transcript-format.md#segments)).
+- Word times are not exact. `pad_ms` of 100 to 200 covers the difference in the audio and in the
+  text.
+- On a segment with either flag, `text_raw` and `confidence` are `null`: the raw text has no times
+  to cut by.
+- Languages, speakers, sample ranges, counts and warnings are computed from the segments that
+  are left. Speaker ids are numbered again (`S1` is the first to speak in the new transcript),
+  segment ids too. Detected language shares (`stages[].detected`) are left out, and so is
+  every field the service does not know.
+- When everything was removed, the transcript has no segments.
+
+The transcript must be your tenant's, not deleted, and on the timeline of the file you edit:
+the file's own transcription, or for an edit's output the transcript that edit made. So a chain
+of edits carries its transcript along: pass each edit's output and its
+`retimed_transcript_id` to the next. Transcripts are of a file's first audio stream, so `stream`
+must be 0. Anything else is `422 invalid_params` on
+`retime_transcript_id`. If the transcript is deleted or expires before the job ends, the job
+fails with `transcript_missing` and stores nothing.
+
 ### A chain of edits
 
 *Added in 0.3.0.*
@@ -351,19 +417,25 @@ store right after the job's success is committed. A content that cannot be remov
 to no live file, and the blob sweep removes it within `BLOB_ORPHAN_GRACE_SECS`. A job that fails
 deletes nothing.
 
+Transcripts of the input stay, but for one: with `retime_transcript_id` (added in 0.4.0) that
+transcript is deleted too, in the same transaction and on the same receipt
+(`transcript_ids`), and a `transcript.deleted` webhook event with cause `delete_source` is sent.
+Delete any other transcript of the input yourself (`DELETE /v1/transcripts/{id}`).
+
 `delete_source` is accepted only for an uploaded file (`role: source`). A file made from another
 one (a conversion, an edit's output) shares its audio with that upload, which would stay: such a
 request is refused with `422 invalid_params` on `delete_source`. Edit the upload instead, or
 delete it yourself.
 
 When another queued or running job reads one of those files, nothing is deleted: the job still
-succeeds, with `result.source_deleted: false` and the warning `source_in_use`. Delete the input
-yourself when that job is done.
+succeeds, with `result.source_deleted: false` and the warning `source_in_use`. The transcript of
+`retime_transcript_id` stays too. Delete the input (and the transcript) yourself when that job is
+done.
 
 ### Deletion receipts
 
 Every deletion of files writes a receipt: `DELETE /v1/files/{id}`, `DELETE /v1/jobs/{id}` (for
-its outputs; a transcription's transcript has a receipt of its own since 0.4.0), `delete_source`, and a job's `retention.source: delete_on_success`. Read it with
+its outputs; the job's transcript has a receipt of its own since 0.4.0), `delete_source`, and a job's `retention.source: delete_on_success`. Read it with
 `GET /v1/deletion-receipts/{id}` (scope `read`):
 
 ```json
@@ -381,6 +453,8 @@ its outputs; a transcription's transcript has a receipt of its own since 0.4.0),
 
 - **`cause`**: `api`, `delete_source`, `retention` or `job_delete`.
 - **`file_ids`**: the file asked for first, then those that held the same audio.
+- **`transcript_ids`**: the transcripts that went; for `delete_source`, the one that was re-timed
+  (added in 0.4.0).
 - **`blobs`** stored contents were to be removed, **`blobs_removed`** were. Fewer removed means a
   storage call failed; the rest belongs to no live file and the blob sweep removes it within
   `BLOB_ORPHAN_GRACE_SECS`.
@@ -398,7 +472,8 @@ its outputs; a transcription's transcript has a receipt of its own since 0.4.0),
 
 ## Deleting
 
-- **`DELETE /v1/jobs/{id}`** deletes the job and its output, never its input. Since 0.3.0 its
+- **`DELETE /v1/jobs/{id}`** deletes the job, its output and (added in 0.4.0) the transcript it
+  made, never its input. Since 0.3.0 its
   `204` always carries a `Deletion-Receipt` header.
 - **`DELETE /v1/files/{output}`** deletes the output and keeps the job.
 - **Deleting the input** (`DELETE /v1/files/{input}`) keeps a finished edit's output.
@@ -408,7 +483,8 @@ its outputs; a transcription's transcript has a receipt of its own since 0.4.0),
 At submit: `404` (no such file of your tenant), `409` `file_not_ready`, `file_deleted`,
 `file_failed`, `idempotency_key_reused`, `idempotency_key_in_progress`, `415` (not JSON), `422`
 `invalid_params` (a field out of its rules, a `stream` the probed file lacks, a segment operation
-that cannot be resolved), `413 too_large` (a transcript too large to take segments from), `invalid_ranges`
+that cannot be resolved, a `retime_transcript_id` that is not a transcript of this file), `413 too_large` (a transcript
+too large to take segments from or to re-time), `invalid_ranges`
 (overlapping ranges of different actions; once the file was probed, a range after its end or too
 short to verify), `priority_not_allowed`, `preset_unavailable` (added in 0.3.0: an explicit
 output preset whose encoder or muxer the media workers lack, see
@@ -429,6 +505,8 @@ A failed job's `error.code`:
 | `media_check_failed` | The output did not pass its checks (format, silence, beep, length), or the recording holds more audio than its size lets expect ([bit rates](conversions.md#recordings-of-very-low-bit-rate)): an edit never drops the rest |
 | `stream_not_found` | The `stream` does not exist in the file |
 | `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder or no muxer for the output's preset |
+| `transcript_missing` | Added in 0.4.0. The transcript of `retime_transcript_id` was deleted or expired before the job ended. Nothing was stored or deleted |
+| `retime_failed` | Added in 0.4.0. That transcript could not be read, is larger than the media worker reads (`TRANSCRIPT_RENDER_MAX_MB`), or is on another file's timeline. Nothing was stored or deleted |
 | `unsupported_input`, `format_not_allowed`, `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` | As for [conversions](conversions.md#errors) |
 | `media_limit_exceeded` | A limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for the decoded audio the edit works on |
 | `media_failed`, `source_missing`, `invalid_request` | As for conversions |

@@ -226,7 +226,7 @@ sequenceDiagram
     M->>M: ffmpeg decodes the stream to raw PCM and the worker edits the samples
     M->>M: ffmpeg encodes from raw PCM, then probe, decode and measure the output
     M->>B: store the output
-    M->>DB: one transaction: job succeeded with result, output file row (role edited), probe on the input, usage, outbox job.succeeded, and with delete_source the tombstones and their receipt
+    M->>DB: one transaction: job succeeded with result, output file row (role edited), probe on the input, usage, outbox job.succeeded, with retime_transcript_id the new transcript, and with delete_source the tombstones and their receipt
     M->>B: with delete_source: remove the deleted files' blobs
     M->>DB: complete the receipt (how many went, when)
 ```
@@ -243,6 +243,17 @@ its segment ids instead of a range. The API reads those segments' times at submi
 transcript must be on the edited file's timeline) and stores the resulting ranges on the job,
 with the segment ids as given and never their text; the media worker sees only ranges. Ranges
 count from the first decoded sample of the audio stream, the timeline the transcripts use.
+
+**The output's transcript** (added in 0.4.0). With `retime_transcript_id` the media worker carries a
+transcript of the input onto the output's timeline (`workers/edit_transcript.py`,
+`transcript/retime.py`). The submit checks the transcript's row and its timeline, which it takes
+from the job that made it, so no document is parsed there. The worker checks the row before the
+tools start, parses the document once after them (up to `TRANSCRIPT_RENDER_MAX_MB`), and checks
+and locks the row again in the finishing transaction, which stores the output and the new
+transcript together: a transcript deleted in between fails the job, and neither row nor blob
+stays. The new document is built field by field, not copied and cleaned, so a field nobody
+decided on is dropped. The old transcript is never changed; with `delete_source` it becomes a
+tombstone in the same transaction as the source.
 
 **Time maps across a chain** (added in 0.3.0). Every conversion and edit stores the map of its
 output's time to its input's time on its job record (`result.time_map`).
