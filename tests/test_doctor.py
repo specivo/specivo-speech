@@ -574,11 +574,7 @@ def test_the_connection_checks_of_each_process(db, environ, process: str) -> Non
     environ.setenv("ENVIRONMENT", "development")
     with guard.unguarded():
         s = cli._settings(process)
-        # The production path: the pool settings are the process's own, the database settings
-        # come from _database_settings (the realtime worker's connect with the API's).
         results = {r.name: r for r in cli._database_checks(process, s)}
-        # The configuration checks read the database URL of the same settings (the realtime
-        # worker has none of its own: it connects with the API's).
         configured = {r.name for r in cli.config_checks(process, s)}
     expected = {"db_tls", "db_pooler", "db_connections", "db_migration_path", "db_role_timeouts"}
     if process == "daemon":

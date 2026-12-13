@@ -5,8 +5,10 @@
 - ``RunningLimitSettings``: running jobs per tenant and pool (the claim; part of both).
 - ``AudioQuotaSettings``: the audio quotas of the queue, the day and the month (part of both: the
   media worker checks them again with the probed duration).
-- ``QuotaSettings``: the deployment's defaults of the tenant quotas (``core.quotas``),
-  the deployment-wide queue ceiling and the throttle of failed key lookups.
+- ``RequestLimitSettings``: what every server that takes API keys limits (API and realtime
+  worker): failed key lookups, a tenant's requests per minute, its ``/v1/recognize`` audio.
+- ``QuotaSettings``: all of the deployment's defaults of the tenant quotas (``core.quotas``)
+  and the deployment-wide queue ceiling (API, housekeeper).
 """
 
 from __future__ import annotations
@@ -66,19 +68,30 @@ class AudioQuotaSettings(SettingsBase):
     tenant_storage_gb: float = _limit("TENANT_STORAGE_GB")
 
 
-class QuotaSettings(RunningLimitSettings, AudioQuotaSettings):
-    """The deployment's defaults of the tenant quotas (``core.quotas``): a tenant's own
-    value (``tenants set NAME --quota``) wins, 0 is no limit. Also the deployment-wide
-    queue ceiling and the throttle of failed key lookups. Added in 0.3.0."""
+class RequestLimitSettings(SettingsBase):
+    """The limits of the two servers that take API keys (the API and the realtime worker)."""
 
     model_config = _COMMON
 
-    # Requests per minute of one tenant (all its keys together), per API process.
+    # Requests per minute of one tenant (all its keys together), per process.
     tenant_requests_per_minute: int = _limit("TENANT_REQUESTS_PER_MINUTE", integer=True)
+    # Audio of POST /v1/recognize per UTC day: the realtime worker keeps it, the API shows it.
+    tenant_recognize_seconds_per_day: int = _limit("TENANT_RECOGNIZE_SECONDS_PER_DAY", integer=True)
+    # Failed key lookups per client address (per process): a burst, then this many per
+    # minute; beyond it 429 `rate_limited` before the database is asked. 0 turns it off.
+    auth_failures_per_minute: int = Field(default=30, ge=0, le=100_000, alias="AUTH_FAILURES_PER_MINUTE")
+    auth_failure_burst: int = Field(default=10, ge=1, le=100_000, alias="AUTH_FAILURE_BURST")
+
+
+class QuotaSettings(RequestLimitSettings, RunningLimitSettings, AudioQuotaSettings):
+    """The deployment's defaults of the tenant quotas (``core.quotas``): a tenant's own
+    value (``tenants set NAME --quota``) wins, 0 is no limit. Also the deployment-wide
+    queue ceiling. Added in 0.3.0."""
+
+    model_config = _COMMON
+
     # Admission at submit: the tenant's queued jobs.
     tenant_max_queued_jobs: int = _limit("TENANT_MAX_QUEUED_JOBS", 1000, integer=True)
-    # Audio of POST /v1/recognize per UTC day (the realtime worker).
-    tenant_recognize_seconds_per_day: int = _limit("TENANT_RECOGNIZE_SECONDS_PER_DAY", integer=True)
     # The bit rate an unprobed input counts at for the audio quotas, until the media
     # worker's probe replaces the estimate with the real duration (a typical compressed
     # rate: a file of lower bit rate counts less than it holds, never refused for more).
@@ -87,7 +100,3 @@ class QuotaSettings(RunningLimitSettings, AudioQuotaSettings):
     pool_max_queued_hours: float = _limit("POOL_MAX_QUEUED_HOURS")
     # Retry-After of 429 `queue_full`.
     queue_full_retry_after_secs: int = Field(default=60, ge=1, le=3600, alias="QUEUE_FULL_RETRY_AFTER_SECS")
-    # Failed key lookups per client address (per process): a burst, then this many per
-    # minute; beyond it 429 `rate_limited` before the database is asked. 0 turns it off.
-    auth_failures_per_minute: int = Field(default=30, ge=0, le=100_000, alias="AUTH_FAILURES_PER_MINUTE")
-    auth_failure_burst: int = Field(default=10, ge=1, le=100_000, alias="AUTH_FAILURE_BURST")

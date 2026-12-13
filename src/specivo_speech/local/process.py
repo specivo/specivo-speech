@@ -26,6 +26,7 @@ from specivo_speech.core.server_logs import uvicorn_log_config
 from specivo_speech.core.settings import (
     ConfigurationError,
     DaemonSettings,
+    HousekeeperSettings,
     RealtimeSettings,
     get_settings,
     load_daemon_settings,
@@ -214,11 +215,12 @@ def _workers(settings: DaemonSettings, stop: Stop) -> Workers:
 
     if settings.media_sandbox == "off":
         log.warning(sandbox.OFF_WARNING)
+    housekeeper = HousekeeperSettings()  # a bad value ends the start here, not a thread later
     config = replace(QueueConfig.from_settings(settings), pools=(pools.INFERENCE, pools.MEDIA), only_process=True)
     if recovered := recovery.take_over(config.max_lease_losses):
         log.info("Queued %d jobs again that the last process left running", recovered)
     manager, encoders = daemon_main.prepare(settings, config)
-    return Workers(settings, config, manager, encoders, stop.requested, stop.hurry, lambda: None)
+    return Workers(settings, housekeeper, config, manager, encoders, stop.requested, stop.hurry, lambda: None)
 
 
 def _server_config(manager: Any) -> uvicorn.Config:

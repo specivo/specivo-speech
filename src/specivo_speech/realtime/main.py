@@ -42,8 +42,9 @@ from specivo_speech.api.v1.readiness import ReadyCache
 from specivo_speech.api.v1.routers._contract import route
 from specivo_speech.api.v1.routers.service import METRICS_ROUTE, get_metrics
 from specivo_speech.api.v1.schemas.health import Liveness, Readiness
+from specivo_speech.api.v1.settings import request_limits
 from specivo_speech.core import metrics, observability
-from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
+from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings
 from specivo_speech.realtime import http, routes
 from specivo_speech.realtime.pinned import PinnedModels, build
 from specivo_speech.realtime.service import RecognizeService
@@ -106,6 +107,8 @@ def create_app(
     )
     app.state.models = models if models is not None else (PinnedModels.of(service) if service else None)
     routes.prepare(app, settings or get_realtime_settings())
+    # The key check of the shared routes reads this worker's settings, never the API's.
+    app.dependency_overrides[request_limits] = lambda: app.state.settings
     http.install(app)
 
     app.add_api_route("/healthz", healthz, methods=["GET"], response_model=Liveness, **route(scope=None))
@@ -123,19 +126,18 @@ async def _start(app: FastAPI) -> bool:
     whether this app configured the engine (and disposes of it)."""
     if app.state.models is not None:
         return False
-    models = build(app.state.settings)  # a bad REALTIME_MODELS stops the start before any database work
-    api_settings = get_settings()
-    api_settings.require_database_password()
+    settings: RealtimeSettings = app.state.settings
+    models = build(settings)  # a bad REALTIME_MODELS stops the start before any database work
+    settings.require_database_password()
     from specivo_speech.store.migrate import prepare_schema
 
-    await asyncio.to_thread(prepare_schema, api_settings.migrate_on_start)
+    await asyncio.to_thread(prepare_schema, settings.migrate_on_start)
     # Key lookups and usage records only: a small pool (the API's default is sized for
     # uploads), and a short wait for a connection, well inside a request's deadline
     # (REALTIME_DB_POOL_*, core.settings_database).
-    pool = app.state.settings.realtime_pool_options()
-    store_engine.configure(async_=store_engine.make_async_engine(**pool))
+    store_engine.configure(async_=store_engine.make_async_engine(settings, **settings.realtime_pool_options()))
     app.state.models = models
-    app.state.observed = observability.start("realtime", app.state.settings, _ready_from_thread(app))
+    app.state.observed = observability.start("realtime", settings, _ready_from_thread(app))
     app.state.loader = asyncio.create_task(asyncio.to_thread(app.state.models.load_and_warm_up))
     return True
 

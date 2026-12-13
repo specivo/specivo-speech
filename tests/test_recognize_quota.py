@@ -12,7 +12,7 @@ from sqlalchemy import func, select, update
 from specivo_speech.api.auth import authenticate
 from specivo_speech.api.v1.errors import ApiError
 from specivo_speech.core.ids import new_id
-from specivo_speech.core.settings import RetentionSettings
+from specivo_speech.core.settings import RealtimeSettings, RetentionSettings
 from specivo_speech.housekeeper.retention import RetentionSweeper
 from specivo_speech.realtime import quota
 from specivo_speech.store import guard
@@ -32,6 +32,10 @@ pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 @pytest.fixture
 def recognize_key(north: Tenant) -> str:
     return create_key(north, "phone", ["recognize"])
+
+
+# The deployment's settings: no default quota.
+NO_DEFAULT = RealtimeSettings()
 
 
 def _limit(tenant: Tenant, seconds: int) -> None:
@@ -102,12 +106,22 @@ def _call(audio_ms: int = 1000) -> quota.Call:
     return quota.Call(new_id(), audio_ms, 8, 8)
 
 
+async def test_the_deployments_default_is_the_workers_own_setting(db, recognize_key):
+    app, _ = _make(db, tenant_recognize_seconds_per_day=3)
+    async with _client(app) as client:
+        assert (await client.post(URL, content=_wav(), headers=_h(recognize_key))).status_code == 200  # 2 s
+        refused = await client.post(URL, content=_wav(), headers=_h(recognize_key))
+    assert refused.status_code == 429 and refused.json()["error"]["details"]["limit"] == 3
+
+
 @pytest.mark.parametrize("round_", range(3))
 async def test_a_burst_admits_exactly_as_many_calls_as_fit(db, north, recognize_key, round_):
     _limit(north, 5)
     principal = await authenticate(recognize_key)
     assert principal is not None
-    answers = await asyncio.gather(*(quota.reserve(principal, _call()) for _ in range(12)), return_exceptions=True)
+    answers = await asyncio.gather(
+        *(quota.reserve(principal, _call(), NO_DEFAULT) for _ in range(12)), return_exceptions=True
+    )
     refused = [a for a in answers if isinstance(a, ApiError)]
     assert answers.count(True) == 5 and len(refused) == 7, answers
     assert _used(north) == 5000
@@ -121,13 +135,13 @@ async def test_only_recorded_audio_blocks_until_midnight(db, north, recognize_ke
     assert principal is not None
     with begin(north.context) as conn:
         usage.add(conn, north.context, usage.Usage(kind="recognize", audio_ms=3000))
-    assert await quota.reserve(principal, _call(1000))
+    assert await quota.reserve(principal, _call(1000), NO_DEFAULT)
     with pytest.raises(ApiError) as waits:  # 3 recorded, 1 in flight: it fits when that one is gone
-        await quota.reserve(principal, _call(2000))
+        await quota.reserve(principal, _call(2000), NO_DEFAULT)
     assert waits.value.status == 429 and waits.value.headers == {"Retry-After": "8"}
     assert "in progress" in waits.value.message
     with pytest.raises(ApiError) as full:
-        await quota.reserve(principal, _call(3000))
+        await quota.reserve(principal, _call(3000), NO_DEFAULT)
     assert full.value.headers is not None and "UTC day" in full.value.message
     with begin() as conn:
         left = (clock.next_period(conn, "day") - clock.now(conn)).total_seconds()
@@ -145,10 +159,10 @@ async def test_a_reservation_waits_for_the_others_for_a_bounded_time(db, north, 
         recognize_calls.lock(conn, north.context, 1)
         started = time.monotonic()
         with pytest.raises(ApiError) as busy:
-            await quota.reserve(principal, quota.Call(new_id(), 1000, 8, 0.6))
+            await quota.reserve(principal, quota.Call(new_id(), 1000, 8, 0.6), NO_DEFAULT)
         assert time.monotonic() - started < 1.5  # half of what the call had left, and the answer
     assert (busy.value.status, busy.value.code) == (503, "busy")
-    assert await quota.reserve(principal, _call())
+    assert await quota.reserve(principal, _call(), NO_DEFAULT)
 
 
 async def test_a_cancelled_call_gives_its_audio_back(db, north, recognize_key, monkeypatch):
@@ -207,7 +221,7 @@ async def test_a_killed_process_leaves_nothing_for_good(db, north, recognize_key
     _limit(north, 3)
     principal = await authenticate(recognize_key)
     assert principal is not None
-    await quota.reserve(principal, _call(3000))
+    await quota.reserve(principal, _call(3000), NO_DEFAULT)
     with guard.unguarded(), begin() as conn:
         left = conn.execute(select(calls_table.c.expires_at)).scalar_one()
     app, _ = _make(db, FakeRecognizer())

@@ -91,38 +91,34 @@ hold a placeholder too, with `DATABASE_PASSWORD_FILE` on the migrate service.
 
 ## Which process reads what
 
-A process checks the settings of the groups it reads, and a value it does not read, valid or
-not, never stops it. So one `.env` can serve every service. Since 0.3.0 the daemons no longer
-check the webhook, egress, blob sweep and job routing settings (`ROUTING_RULES`,
-`MAX_FILE_RETRIES`); before, an invalid value there stopped a daemon with exit code 2 although
-it never used it. The API checks the whole webhook group, the delivery settings too, although
-only the housekeeper delivers. The realtime worker loads the API's settings (for the database,
-the keys and the quotas), so it checks every group the API checks, besides its own; the table
-marks those "checked".
+A process checks the settings it reads, and stops with exit code 2 when one of them is invalid. A
+value it does not read, valid or not, never stops it. So one `.env` can serve every service.
 
 | Group | API | Daemons | Housekeeper | Realtime worker | Commands |
 |---|---|---|---|---|---|
 | [Database](#database) | yes | yes | yes | yes | all but `models` |
-| [Connection pools](#connection-pools) | `API_DB_POOL_*` | `WORKER_DB_POOL_*` | `WORKER_DB_POOL_*` | `REALTIME_DB_POOL_*` (checks `API_DB_POOL_*`) | `WORKER_DB_POOL_*` |
-| [API](#api) | yes | `MODELS_OVERLAY_DIR` | `INFERENCE_POOLS` | checked; uses `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
+| [Connection pools](#connection-pools) | `API_DB_POOL_*` | `WORKER_DB_POOL_*` | `WORKER_DB_POOL_*` | `REALTIME_DB_POOL_*` | `WORKER_DB_POOL_*` |
+| [API](#api) | yes | `MODELS_OVERLAY_DIR` | `INFERENCE_POOLS` | `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
 | [Behind a reverse proxy](#behind-a-reverse-proxy) | yes | | | yes | |
-| [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_MAX_QUEUED_AUDIO_HOURS`, `TENANT_AUDIO_HOURS_*`, `TENANT_STORAGE_GB` | | yes | |
-| [Blob store](#blob-store) | yes | yes | yes | checked | |
+| [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_MAX_QUEUED_AUDIO_HOURS`, `TENANT_AUDIO_HOURS_*`, `TENANT_STORAGE_GB` | yes | `TENANT_REQUESTS_PER_MINUTE`, `TENANT_RECOGNIZE_SECONDS_PER_DAY`, `AUTH_FAILURE*` | |
+| [Blob store](#blob-store) | yes | yes | yes | | |
 | [Blob sweep](#blob-sweep) | | | yes | | |
 | [Job queue](#job-queue) | | yes | | | |
 | [Media](#media) | | media pool | | `MEDIA_SANDBOX` | |
 | [Models and engines](#models-and-engines) | | inference pool | | yes | `models` |
-| [Webhooks](#webhooks) | yes (uses the key, egress rules and per-tenant limits) | | yes | checked | `tenants set --egress-allow`: `EGRESS_ALLOW_CIDRS` |
-| [Remote engines](#remote-engines) | yes | inference pool | | checked | `remote` |
-| [Retention](#retention) | yes | | yes | checked | `tenants set` |
+| [Webhooks](#webhooks) | the secret key, the egress rules, `WEBHOOKS_ENABLED` and the per-tenant limits | | the secret key, the egress rules and delivery | | `tenants set --egress-allow`: `EGRESS_ALLOW_CIDRS` |
+| [Remote engines](#remote-engines) | yes | inference pool | | | `remote` |
+| [Retention](#retention) | yes | | yes | | `tenants set` |
 | [Housekeeper](#housekeeper) | | | yes | | |
 | [Realtime worker](#realtime-worker) | | | | yes | |
 | [Logs, metrics and tracing](#logs-metrics-and-tracing) | yes | yes | yes | yes | |
 
 The log, metrics and tracing settings (`LOG_FORMAT`, `LOG_LEVEL`, `METRICS_*`, `OTEL_*`) are
-read by every process. The tenant quotas' defaults are read by the API and the realtime worker;
-the daemons read the running limit and the batch audio and storage quotas among them (the media
-worker checks a file's audio and the room for its outputs once it is probed).
+read by every process. `WORKER_DB_POOL_*` belongs to the database settings, so the API and the
+realtime worker check it as well. The tenant quotas' defaults are read by the API, and those for
+API keys and `/v1/recognize` by the realtime worker too; the daemons read the running limit and the
+batch audio and storage quotas among them (the media worker checks a file's audio and the room for
+its outputs once it is probed).
 
 ## Database
 
@@ -208,7 +204,9 @@ the throttle of failed key lookups. A tenant's own quota (`specivo-speech tenant
 limit is 0 to 10^9. [Quotas and limits](quotas.md) explains how they work together; clients see
 them as described in [Rate limits and quotas](../integrators/limits.md).
 
-Read by the API and the realtime worker. The daemons read `TENANT_MAX_RUNNING_JOBS` (the claim),
+Read by the API. The realtime worker reads `TENANT_REQUESTS_PER_MINUTE`,
+`TENANT_RECOGNIZE_SECONDS_PER_DAY`, `AUTH_FAILURES_PER_MINUTE` and `AUTH_FAILURE_BURST`: give it the
+API's values. The daemons read `TENANT_MAX_RUNNING_JOBS` (the claim),
 `TENANT_MAX_QUEUED_AUDIO_HOURS`, `TENANT_AUDIO_HOURS_PER_DAY` / `_PER_MONTH` and `TENANT_STORAGE_GB` (the media worker checks them
 again once its probe knows a transcription's length, or the size of a conversion's outputs): give
 those the same values on the API and the daemons.
@@ -368,12 +366,11 @@ turn off the libraries' telemetry: they set `PYANNOTE_METRICS_ENABLED=false` and
 ## Webhooks
 
 Added in 0.2.0. Read by the API (it seals a new endpoint's signing secret, checks a URL at
-registration and limits each tenant) and the housekeeper (it delivers, so it reads all of them).
-Give both the same values. The daemons send no webhooks and seal nothing: they neither read nor
-check these settings (since 0.3.0); since 0.4.0 an inference daemon reads `SPEECH_SECRET_KEY` and
+registration and limits each tenant) and the housekeeper (it checks the URL again and delivers).
+Give both the same secret keys and egress rules. The daemons send no webhooks and seal nothing:
+they neither read nor check these settings; an inference daemon reads `SPEECH_SECRET_KEY` and
 `SPEECH_PREVIOUS_SECRET_KEYS` only when a job runs on a [remote engine](remote-engines.md), to
-open the vendor credential. The realtime worker uses none of them either, but it loads the API's
-settings and so still checks them. Give the secret keys to the API and the housekeeper, and to
+open the vendor credential. The realtime worker reads none of them. Give the secret keys to the API and the housekeeper, and to
 the inference daemons only when remote engines are on. The "Read by" column names the processes. See [Webhooks](../integrators/webhooks.md)
 for what clients see and [Outbound requests](../security/egress.md) for the egress rules.
 

@@ -168,7 +168,7 @@ async def _count(clock: _Clock, audio_ms: int) -> uuid.UUID | None:
     call_id = clock.held = new_id()
     call = quota.Call(call_id, audio_ms, clock.deadline_secs, clock.deadline - clock.loop.time())
     try:
-        counted = await quota.reserve(clock.request.state.principal, call)
+        counted = await quota.reserve(clock.request.state.principal, call, clock.request.app.state.settings)
     except ApiError:  # refused: nothing was written
         clock.held = None
         raise

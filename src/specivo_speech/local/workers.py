@@ -29,6 +29,7 @@ class Workers:
     before that sets ``stop`` and calls ``on_failure``: the process must not go on without it."""
 
     settings: DaemonSettings
+    housekeeper: HousekeeperSettings
     config: QueueConfig  # of both pools
     manager: Any
     encoders: frozenset[str] | None
@@ -51,7 +52,7 @@ class Workers:
             member = daemon_main.Registered(worker_id, config, manager, encoders)
             self._members.append(member)
             self._run(pool, lambda member=member: self._work(member))
-        self._run("housekeeper", lambda: housekeeper.serve(HousekeeperSettings(), self.stop))
+        self._run("housekeeper", lambda: housekeeper.serve(self.housekeeper, self.stop))
 
     def _work(self, member: daemon_main.Registered) -> None:
         # The local profile never exits idle (settings_local), so the exit code is not used here.

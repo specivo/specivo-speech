@@ -494,6 +494,11 @@ def test_the_env_file_is_the_data_directorys(local: Local) -> None:
     assert "no-such-model" in _refused(local)
 
 
+def test_a_bad_setting_of_the_housekeeper_ends_the_start(local: Local) -> None:
+    """Its thread runs in this process: refused before anything is served."""
+    assert "WEBHOOK_TIMEOUT_SECS" in _refused(local, WEBHOOK_TIMEOUT_SECS="0")
+
+
 def test_running_without_a_sandbox_is_said(local: Local) -> None:
     local.start(MEDIA_SANDBOX="off")
     assert "Media tools run without a sandbox" in local.output()
