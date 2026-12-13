@@ -412,6 +412,24 @@ def filmed(
     return start_avi_audio(target, late_secs) if suffix == "avi" else target
 
 
+def late_keyframe(target: Path, early_secs: float, cut_secs: float = 0.6) -> Path:
+    """A ``filmed`` whose audio starts ``early_secs`` first, without the first ``cut_secs`` of the
+    picture: it begins with pictures that are no keyframes, and the first one comes a second in."""
+    whole = filmed(target.with_name(f"whole{target.suffix}"), -early_secs)
+    _ffmpeg("-i", str(whole), "-map", "0", "-c", "copy", "-bsf:v", f"noise=drop='lt(n,{round(cut_secs * 25)})'",
+            str(target))  # fmt: skip
+    return target
+
+
+def second_audio(target: Path, first_secs: float, second_secs: float) -> Path:
+    """Two audio streams without a picture, that start at these moments: in each a tone from second 6."""
+    made = [f"aevalsrc='if(gte(t,{6 - at}),0.5*sin(2*PI*500*t),0.001*(2*random(0)-1))':s=48000:d={8 - at}"
+            for at in (first_secs, second_secs)]  # fmt: skip
+    _ffmpeg("-itsoffset", str(first_secs), "-f", "lavfi", "-i", made[0], "-itsoffset", str(second_secs), "-f", "lavfi",
+            "-i", made[1], "-map", "0", "-map", "1", str(target))  # fmt: skip
+    return target
+
+
 def start_avi_audio(source: Path, late_secs: float) -> Path:
     """State in the header of an AVI how much later its audio starts (``dwStart``)."""
     data = bytearray(source.read_bytes())

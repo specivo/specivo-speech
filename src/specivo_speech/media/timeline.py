@@ -147,6 +147,13 @@ class Reading:
     def _opened_at(self) -> float:
         return (self.zero or 0.0) + self.seek_ms / 1000
 
+    def stamp(self, ms: int) -> float:
+        """The timestamp, in seconds, that the decoder gives to this moment of the output, in a run
+        that opens the input at ``seek_ms``."""
+        if self.zero is not None:
+            return self.zero + ms / 1000
+        return (ms - (self.late_ms if self._absolute else self.seek_ms)) / 1000
+
     def length_ms(self, longest_ms: int) -> int:
         """What the run writes at most."""
         if self.start_ms is None or self.end_ms is None:

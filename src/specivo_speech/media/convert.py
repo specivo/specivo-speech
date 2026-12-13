@@ -50,7 +50,7 @@ from specivo_speech.core.conversions import (
 )
 from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused, more_than_its_size
-from specivo_speech.media import packets
+from specivo_speech.media import packets, seek
 from specivo_speech.media import probe as media_probe
 from specivo_speech.media.formats import FILE_DECODE
 from specivo_speech.media.outputs import (
@@ -77,7 +77,7 @@ from specivo_speech.media.runner import (
     run_media_tool,
     take_output,
 )
-from specivo_speech.media.start import measured
+from specivo_speech.media.start import SourceFile, measured
 from specivo_speech.media.timeline import END_TO_END, GAP_FILL, Reading, at_most
 from specivo_speech.media.verify import decoded_ms
 
@@ -480,6 +480,7 @@ def convert(source: Path, workdir: Path, options: Options, policy: MediaPolicy, 
     expect = expect.within(info, options.stream, policy, source.stat().st_size)
     check_fits(expect)
     reading = packets.reading(info, timeline, options.start_ms, options.end_ms)
+    reading = seek.checked(reading, SourceFile(source, info, stop), options.stream, timeline, policy)
     check_start(options.start_ms, reading, timeline, expect)
     hooks.probed(info)
     _check_room(workdir, planned, secs, policy.max_output_bytes)

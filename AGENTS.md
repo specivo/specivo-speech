@@ -346,7 +346,9 @@ Rules:
   for gaps, jitter and clocks that go back (`media/timeline.py`, the only place for such filters;
   `media/packets.py` follows it over the packets: change both together). Time 0 is the moment a player
   shows as 0: `media/start.py` measures how much later the chosen audio starts (`MediaInfo.start`,
-  `offset_ms`) and which frame decodes first, and the filter writes the time before as silence. Bound
+  `offset_ms`) and which frame decodes first, and the filter writes the time before as silence. A clip
+  is opened at its start only when `media/seek.py` finds its first sound there (ffmpeg goes to a
+  keyframe of the picture, which may be later); else the file is read from its beginning. Bound
   a run with its `at_most`, not `-t` (which counts from time 0), and check that nothing was cut
   (`media.convert.check_whole`).
 - **Deleting files:** every deletion of a file's content goes through

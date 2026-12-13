@@ -396,7 +396,7 @@ def test_audio_without_damage_is_not_taken_for_damaged(work: Path) -> None:
     """ffmpeg says something of the picture, whose decoder is not allowed, in any video."""
     for suffix in CONTAINERS:
         source = _filmed(work, suffix, 0.5)
-        file = start._File(source, media_probe.probe(source, work, POLICY), None)
+        file = start.SourceFile(source, media_probe.probe(source, work, POLICY), None)
         frames, damaged = file.first_frames(0, POLICY.probe_limits())
         assert len(frames) > 50 and not damaged
         assert [frame.graph for frame in frames].count(True) == 1 and start._behind(frames)[0] == 0.0

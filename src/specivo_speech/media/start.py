@@ -55,7 +55,7 @@ _SHOWN = (
 )
 # The first frames that decode, however many packets before them are damaged.
 _FRAMES = 1000
-_FIRST_FRAMES = ("-vn", "-sn", "-dn", "-frames:a", str(_FRAMES), "-c:a", "pcm_s16le", "-f", "framecrc", "-")
+_FIRST_FRAMES = ("-vn", "-sn", "-dn", "-c:a", "pcm_s16le", "-f", "framecrc", "-")
 _FRAMES_BYTES = 256 * 1024
 # What ffmpeg says of a packet that its decoder refuses.
 _NO_SOUND = ("Error submitting packet to decoder", "Error processing packet in decoder")
@@ -117,14 +117,14 @@ def _played(stream: dict[str, Any]) -> bool:
 
 
 @dataclass(frozen=True)
-class _Frame:
+class Frame:
     at: float
     secs: float
     graph: bool  # ffmpeg built its filter graph for it
 
 
 @dataclass(frozen=True)
-class _File:
+class SourceFile:
     path: Path
     info: MediaInfo
     stop: Callable[[], bool] | None
@@ -139,15 +139,17 @@ class _File:
         except (ValueError, KeyError, TypeError) as exc:
             raise MediaRefused("unsupported_input", "packet list unreadable") from exc
 
-    def first_frames(self, stream: int, limits: ToolLimits) -> tuple[list[_Frame], bool]:
-        """The first frames of an audio stream that decode, and whether some of
-        its packets do not."""
-        args: list[Arg] = ["-threads", "1", "-max_error_rate", "1", "-copyts", "-i", INPUT, "-map", f"0:a:{stream}"]
+    def first_frames(
+        self, stream: int, limits: ToolLimits, opened: tuple[str, ...] = ("-copyts",), count: int = _FRAMES
+    ) -> tuple[list[Frame], bool]:
+        """The first frames of an audio stream that decode when the file is ``opened`` with these
+        options, and whether some of its packets do not."""
+        args: list[Arg] = ["-threads", "1", "-max_error_rate", "1", *opened, "-i", INPUT, "-map", f"0:a:{stream}"]
         # Timestamps are doubled, so that the last bit tells the first frame of every filter graph.
         rate = self.info.audio[stream].sample_rate or 48_000
         marks = ["-ar", str(rate), "-af", f"aresample=osr={rate}:osf=s16,asetpts='2*PTS+not(N)'"]
         io = ToolIO(workdir=self.path.parent, input_path=self.path)
-        call = ToolCall(Tool.FFMPEG, [*args, *marks, *_FIRST_FRAMES], FILE_DECODE, limits)
+        call = ToolCall(Tool.FFMPEG, [*args, *marks, "-frames:a", str(count), *_FIRST_FRAMES], FILE_DECODE, limits)
         try:
             shown = run_media_tool(call, io, self.stop)
         except ToolFailed as exc:
@@ -158,11 +160,11 @@ class _File:
         for line in shown.stdout.decode(errors="replace").splitlines():
             if line and not line.startswith("#"):
                 _, _, at, length, *_ = line.split(",")  # stream, dts, pts, duration, size, checksum
-                found.append(_Frame((int(at) >> 1) / rate, int(length) / rate, int(at) & 1 == 1))
+                found.append(Frame((int(at) >> 1) / rate, int(length) / rate, int(at) & 1 == 1))
         return found, any(told in shown.stderr for told in _NO_SOUND)
 
 
-def _behind(frames: list[_Frame]) -> tuple[float, float]:
+def _behind(frames: list[Frame]) -> tuple[float, float]:
     """How far the audio is behind its timestamps once they keep step, and from when they do. A
     damaged packet leaves a hole that is too short to be a gap (``media.timeline``), gives more sound
     than it stands for, or changes the format just before a hole: what follows would be at a wrong
@@ -183,7 +185,7 @@ def _behind(frames: list[_Frame]) -> tuple[float, float]:
     return 0.0, 0.0
 
 
-def _find(file: _File, policy: MediaPolicy, stream: int) -> tuple[list[_Stream], float, float]:
+def _find(file: SourceFile, policy: MediaPolicy, stream: int) -> tuple[list[_Stream], float, float]:
     """The streams a player plays with the times of their first packets, the lowest timestamp of
     any stream, and that of the other streams."""
     head, shown = file.packets(["-read_intervals", f"%+#{_HEAD}"], policy.probe_limits())
@@ -226,7 +228,7 @@ def measured(
     alone = info.stream_count == 1 and info.start_ms is not None
     if alone or info.container in WITHOUT_TIMESTAMPS:
         return info
-    file = _File(path, info, stop)
+    file = SourceFile(path, info, stop)
     played, lowest, others = _find(file, policy, stream)
     if any(one.packets and not one.times for one in played):
         raise MediaRefused("media_check_failed", "a stream's packets have no times")
@@ -244,7 +246,7 @@ def measured(
     return replace(info, start=_with_sound(plain, offset, frames, damaged))
 
 
-def _with_sound(plain: Start, offset: int, frames: list[_Frame], damaged: bool) -> Start:
+def _with_sound(plain: Start, offset: int, frames: list[Frame], damaged: bool) -> Start:
     """``plain``, the start by the packets, with the first frame that decodes. Damaged packets give
     no sound, and a codec's first one may give none: the silence lasts until there is some. The
     runs know their first frame by its timestamp."""
