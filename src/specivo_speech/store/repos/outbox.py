@@ -13,11 +13,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, delete, insert, select, update
+from sqlalchemy import ColumnElement, Connection, delete, func, insert, select, update
 
 from specivo_speech.core.ids import new_id, time_bound
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, changed, identity, one_or_none
+from specivo_speech.store.repos._rows import changed, identity, one_or_none, tenant_active, tenant_suspended
 from specivo_speech.store.rows import OutboxEventRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import jobs, outbox_events
@@ -76,16 +76,68 @@ class PendingEvent:
     tenant_id: uuid.UUID
 
 
-@cross_tenant
-def pending(conn: Connection, limit: int = 100) -> list[PendingEvent]:
-    """Undispatched events of every tenant, oldest first (``ix_outbox_events_undispatched``)."""
+def _waiting_tenants(conn: Connection, limit: int) -> list[uuid.UUID]:
+    """Up to ``limit`` active tenants with undispatched events, the one with the oldest first.
+
+    Steps through ``ix_outbox_events_undispatched`` (tenant, id) from the oldest event of one
+    tenant to that of the next, so it reads one or two entries per tenant with such events,
+    however many a tenant has."""
+
+    def step(after: ColumnElement[uuid.UUID] | None) -> ColumnElement[uuid.UUID]:
+        event = outbox_events.alias()
+        stmt = select(event.c.id).where(event.c.dispatched_at.is_(None))
+        if after is not None:
+            stmt = stmt.where(event.c.tenant_id > after)
+        return stmt.order_by(event.c.tenant_id, event.c.id).limit(1).correlate_except(event).scalar_subquery()
+
+    first, following = outbox_events.alias("first"), outbox_events.alias("following")
+    oldest = select(first.c.tenant_id, first.c.id).where(first.c.id == step(None)).cte("oldest", recursive=True)
+    oldest = oldest.union_all(
+        select(following.c.tenant_id, following.c.id).join(oldest, following.c.id == step(oldest.c.tenant_id))
+    )
+    stmt = select(oldest.c.tenant_id).where(tenant_active(oldest.c.tenant_id)).order_by(oldest.c.id).limit(limit)
+    return list(conn.execute(stmt).scalars())
+
+
+def _oldest_of(conn: Connection, tenant_id: uuid.UUID, limit: int) -> list[uuid.UUID]:
+    """The tenant's oldest undispatched events."""
+    # A range of one tenant, not an equality: with that, PostgreSQL may walk the primary key,
+    # through every other tenant's backlog, to find this one's newer events.
+    own = outbox_events.c.tenant_id.between(tenant_id, tenant_id)
     stmt = (
-        select(outbox_events.c.id, outbox_events.c.tenant_id)
-        .where(outbox_events.c.dispatched_at.is_(None))
-        .order_by(outbox_events.c.id)
+        select(outbox_events.c.id)
+        .where(own, outbox_events.c.dispatched_at.is_(None))
+        .order_by(outbox_events.c.tenant_id, outbox_events.c.id)
         .limit(limit)
     )
-    return all_rows(conn, stmt, PendingEvent)
+    return list(conn.execute(stmt).scalars())
+
+
+@cross_tenant
+def pending(conn: Connection, limit: int = 100) -> list[PendingEvent]:
+    """Up to ``limit`` undispatched events of active tenants, in turns: the oldest of each
+    tenant, then the second of each, and so on. So a tenant with a long backlog (one just
+    activated) takes the places the others leave, never theirs, and each tenant's own events
+    keep their order. Those of a suspended tenant wait; those of a tenant being deleted go
+    with it."""
+    tenants = _waiting_tenants(conn, limit)
+    # Every tenant here has one event at least, so no tenant can get more places than this.
+    most = limit - len(tenants) + 1
+    turns = [
+        (turn, event_id, tenant_id)
+        for tenant_id in tenants
+        for turn, event_id in enumerate(_oldest_of(conn, tenant_id, most))
+    ]
+    return [PendingEvent(event_id, tenant_id) for _, event_id, tenant_id in sorted(turns)[:limit]]
+
+
+@cross_tenant
+def count_suspended(conn: Connection, cap: int = 100_000) -> int:
+    """Undispatched events that wait for their suspended tenant's activation, counted up to
+    ``cap``."""
+    mine = outbox_events.c.dispatched_at.is_(None), tenant_suspended(outbox_events.c.tenant_id)
+    waiting = select(outbox_events.c.id).where(*mine).limit(cap).subquery()
+    return int(conn.execute(select(func.count()).select_from(waiting)).scalar_one())
 
 
 @tenant_scoped

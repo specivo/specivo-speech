@@ -158,6 +158,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "deployment_vendor_credentials": g("", select=_CREDENTIAL_META),
         "webhook_deliveries": g("SI"),
         "webhook_endpoints": g("SIUD"),
+        "webhook_send_buckets": g("SI", update=("full_at",)),
         "workers": _READ,
     },
     # A batch daemon with the inference pool (and maybe the media pool): runs jobs, writes
@@ -209,6 +210,7 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "vendor_credentials": g("SD"),
         "webhook_deliveries": g("SIUD"),
         "webhook_endpoints": g("SUD"),
+        "webhook_send_buckets": g("SD"),
         "workers": g("SIUD"),
     },
 }

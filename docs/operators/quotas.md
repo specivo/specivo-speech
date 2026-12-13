@@ -67,14 +67,18 @@ tenant's limit is looked up each time.
 
 `POST /v1/webhook-endpoints/{id}/test` and `POST /v1/webhook-deliveries/{id}/redeliver` have a
 tighter bucket of their own, because they make the deployment call out at once:
-`WEBHOOK_SENDS_PER_MINUTE` (default 10) per tenant and API process.
+`WEBHOOK_SENDS_PER_MINUTE` (default 10) per tenant, for all API processes together. The bucket is a
+row of the tenant in the database, taken in the transaction that queues the delivery, so a call
+that ends without one (`404`, `409`) takes nothing. If the database's clock goes back, a
+tenant waits a minute at most. `0` turns it off, and nothing is written.
 
 ### Which limits hold across processes
 
 | Limit | Across processes |
 |---|---|
-| A key's and a tenant's requests per minute, `WEBHOOK_SENDS_PER_MINUTE`, the [throttle of failed keys](#the-throttle-of-failed-keys) | Per process: up to the number of processes times the limit |
+| A key's and a tenant's requests per minute, the [throttle of failed keys](#the-throttle-of-failed-keys) | Per process: up to the number of processes times the limit |
 | `max_queued_jobs`, `max_queued_audio_hours`, `audio_hours_per_day`, `audio_hours_per_month`, `storage_gb` | Exact when a request is admitted: checked in the database with the tenant's row locked. Audio and outputs not probed yet count with an [estimate](#admission-at-submit) |
+| `WEBHOOK_SENDS_PER_MINUTE` | Exact: one bucket per tenant in the database |
 | `recognize_seconds_per_day` | Exact: reserved in the database before the model runs, [calls in flight](#recognize-calls-in-flight) of every realtime process included |
 | `max_running_jobs`, `POOL_MAX_QUEUED_HOURS` | Counted in the database over all processes, but soft: claims or submits at the same moment may pass them, and [fair shares](#the-pool-ceiling-and-fair-shares) may take a pool above its ceiling |
 

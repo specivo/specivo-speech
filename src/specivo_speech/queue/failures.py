@@ -15,7 +15,7 @@ from typing import Any
 
 from sqlalchemy import Connection
 
-from specivo_speech.core import metrics
+from specivo_speech.core import metrics, webhook_events
 from specivo_speech.core.errors import ToolKilled
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
@@ -124,9 +124,9 @@ def job_failed(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, error
     outbox.add(
         conn,
         tenant,
-        event_type="job.failed",
+        event_type=webhook_events.JOB_FAILED,
         subject_id=job_id,
-        payload={"job_id": str(job_id), "error": {"code": error.get("code"), "message": error.get("message")}},
+        payload=webhook_events.failed(job_id, error),
     )
 
 
@@ -137,7 +137,8 @@ def job_cancelled(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, vi
     safe point), ``hand_back``, ``retry`` (a retry was due) or ``lease_lost``.
     """
     job_events.add(conn, tenant, job_id, "cancelled", {"via": via})
-    outbox.add(conn, tenant, event_type="job.cancelled", subject_id=job_id, payload={"job_id": str(job_id)})
+    payload = webhook_events.cancelled(job_id)
+    outbox.add(conn, tenant, event_type=webhook_events.JOB_CANCELLED, subject_id=job_id, payload=payload)
 
 
 def _count(job: JobRow, status: str, code: str) -> None:

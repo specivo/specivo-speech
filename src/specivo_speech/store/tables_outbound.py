@@ -7,6 +7,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
@@ -142,6 +143,16 @@ webhook_deliveries = Table(
         postgresql_where=text("redelivery_of IS NULL"),
         sqlite_where=text("redelivery_of IS NULL"),
     ),
+    info=TENANT,
+)
+
+# The bucket of `test` and `redeliver` calls (``WEBHOOK_SENDS_PER_MINUTE``; added in 0.4.0): one
+# row per tenant that made one, with the time its bucket is full again (``repos.webhook_sends``).
+webhook_send_buckets = Table(
+    "webhook_send_buckets",
+    metadata,
+    Column("tenant_id", Uuid(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), primary_key=True),
+    Column("full_at", UTCDateTime(), nullable=False),
     info=TENANT,
 )
 

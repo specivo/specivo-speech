@@ -77,6 +77,14 @@ class utcnow(FunctionElement[datetime]):
     inherit_cache = True
 
 
+class utc_wall_clock(FunctionElement[datetime]):
+    """The database's time at this moment, also later in a transaction (``utcnow`` is the
+    transaction's start on PostgreSQL)."""
+
+    type = UTCDateTime()
+    inherit_cache = True
+
+
 class utc_after(FunctionElement[datetime]):
     """The database's current time plus a number of seconds (a bound value)."""
 
@@ -97,6 +105,16 @@ def _utcnow_sqlite(element: utcnow, compiler: SQLCompiler, **kw: Any) -> str:
 @compiles(utcnow)
 def _utcnow_default(element: utcnow, compiler: SQLCompiler, **kw: Any) -> str:
     return "CURRENT_TIMESTAMP"
+
+
+@compiles(utc_wall_clock, "postgresql")
+def _utc_wall_clock_pg(element: utc_wall_clock, compiler: SQLCompiler, **kw: Any) -> str:
+    return "clock_timestamp()"
+
+
+@compiles(utc_wall_clock)
+def _utc_wall_clock_default(element: utc_wall_clock, compiler: SQLCompiler, **kw: Any) -> str:
+    return compiler.process(utcnow(), **kw)
 
 
 @compiles(utc_after, "postgresql")

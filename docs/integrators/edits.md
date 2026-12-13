@@ -354,7 +354,7 @@ yourself when that job is done.
 ### Deletion receipts
 
 Every deletion of files writes a receipt: `DELETE /v1/files/{id}`, `DELETE /v1/jobs/{id}` (for
-its outputs), `delete_source`, and a job's `retention.source: delete_on_success`. Read it with
+its outputs; a transcription's transcript has a receipt of its own since 0.4.0), `delete_source`, and a job's `retention.source: delete_on_success`. Read it with
 `GET /v1/deletion-receipts/{id}` (scope `read`):
 
 ```json

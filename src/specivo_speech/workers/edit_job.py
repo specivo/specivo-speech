@@ -34,7 +34,7 @@ from typing import Any
 from sqlalchemy import Connection
 
 from specivo_speech.blob.base import BlobStore
-from specivo_speech.core import edits, output_sizes, pools, timemap
+from specivo_speech.core import edits, output_sizes, pools, timemap, webhook_events
 from specivo_speech.core.errors import FileInUse, InvalidJobRequest, MediaRefused, SourceMissing
 from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
@@ -186,8 +186,8 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> deletions.Deletio
             device="cpu",
         )
         usage.add(conn, tenant, used)
-        payload = {"job_id": str(job.id), "output_file_ids": result["output_file_ids"]}
-        outbox.add(conn, tenant, event_type="job.succeeded", subject_id=job.id, payload=payload)
+        payload = webhook_events.outputs_made(job.id, result["output_file_ids"])
+        outbox.add(conn, tenant, event_type=webhook_events.JOB_SUCCEEDED, subject_id=job.id, payload=payload)
         job_events.add(conn, tenant, job.id, "succeeded", {**payload, "source_deleted": receipt is not None})
     used.count_processed(tenant)
     return deletion

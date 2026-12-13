@@ -202,14 +202,14 @@ class DeletionReceipt(ResponseModel):
         ("api", "delete_source", "retention", "job_delete", "expiry", "purge"),
         "`api`: `DELETE /v1/files/{id}` or `DELETE /v1/transcripts/{id}`; `delete_source`: an edit; "
         "`retention`: a job's `retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` "
-        "(its outputs); `expiry`: the housekeeper, at the expiry (`expires_at`) of files, transcripts or job "
-        "records; `purge`: the tenant's purge by the operator.",
+        "(its outputs; since 0.4.0 its transcript too, on a receipt of its own); `expiry`: the housekeeper, at the "
+        "expiry (`expires_at`) of files, transcripts or job records; `purge`: the tenant's purge by the operator.",
     )
     file_ids: list[uuid.UUID] = Field(
         description="The files marked deleted: the one asked for first, then those that held the same audio."
     )
     key_id: uuid.UUID | None = Field(description="The key that asked, when a request did.")
-    job_id: uuid.UUID | None = Field(description="The job that deleted them, or whose outputs they were.")
+    job_id: uuid.UUID | None = Field(description="The job that deleted them, or whose outputs or transcript they were.")
     blobs: int = Field(description="Stored contents to remove.")
     blobs_removed: int = Field(
         description="Removed when the receipt was completed; fewer than `blobs`: the rest is removed by the "
@@ -218,7 +218,7 @@ class DeletionReceipt(ResponseModel):
     deleted_at: datetime = Field(description="When the files were marked deleted.")
     completed_at: datetime | None = Field(description="When the blob removal ended; null while it runs.")
     transcript_ids: list[uuid.UUID] = Field(
-        default_factory=list, description="The transcripts deleted (their rows stay as tombstones)."
+        default_factory=list, description="The transcripts deleted (their rows stay as tombstones while the job does)."
     )
     job_ids: list[uuid.UUID] = Field(default_factory=list, description="The job records deleted by expiry.")
     counts: dict[str, int] | None = Field(

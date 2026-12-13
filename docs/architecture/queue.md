@@ -237,11 +237,14 @@ flowchart LR
 
 1. **Outbox.** The transaction that ends a job (`succeeded`, `failed` for good, `cancelled`)
    writes one `outbox_events` row, so an event exists exactly when the job's end is committed.
-   Since 0.3.0 a deletion writes `job.deleted` or `file.deleted` in its own transaction, and the
-   retention sweep writes `file.expiring`. A job's events carry the endpoint the job named
-   (`webhook_endpoint_id`), copied when the event is written, so they keep their routing even
+   Since 0.3.0 a deletion writes `job.deleted` or `file.deleted` (and since 0.4.0
+   `transcript.deleted`) in its own transaction, and the retention sweep writes
+   `file.expiring`. A job's events carry the endpoint the job named (`webhook_endpoint_id`), copied when the event is written, so they keep their routing even
    after the job is deleted.
-2. **Fan-out.** Every `WEBHOOK_POLL_SECS` the dispatcher takes undispatched events one at a time
+2. **Fan-out.** Every `WEBHOOK_POLL_SECS` the dispatcher takes a batch of up to 100 undispatched
+   events. The tenants take turns in it: the oldest event of each, then the second of each, so a
+   tenant's long backlog fills only the places the others leave. After a full batch the next one
+   follows at once, with a claim (step 3) in between. Each event is taken
    with `FOR UPDATE SKIP LOCKED`, renders the job as `GET /v1/jobs/{id}` would, inserts the
    deliveries, and marks the event dispatched, all in one transaction. Since 0.3.0 the
    endpoints are chosen in this order: the endpoint the job named, alone (nothing when it is
@@ -270,8 +273,31 @@ flowchart LR
    outbox events older than `WEBHOOK_DELIVERIES_KEEP_DAYS` in batches. Pending deliveries (of an endpoint
    that is turned off) are kept until they end.
 
+The event names, payloads and bodies are defined once, in `core/webhook_events.py`, for every
+process that writes or sends one.
+
 Delivery is at least once: a request that reached the receiver but whose answer was lost (a
 timeout, a housekeeper killed) is sent again with the same `webhook-id`.
+
+### Webhooks of a suspended tenant
+
+The fan-out and the claim serve active tenants only. While a tenant is suspended its events stay
+undispatched and its deliveries stay `pending` and due, with the attempts they had; they take no
+place in the batches, so other tenants' webhooks are not delayed, also not by the backlog once it
+comes back. An attempt already under way is
+finished and recorded. `tenants activate` sends what waited, without an age limit: the sweep
+deletes only finished deliveries and dispatched events, so these rows stay for as long as the
+suspension lasts. A job's event is rendered at that moment, from the job as it is then. The
+activation also clears `failing_since` of the
+tenant's endpoints, so a run of failures from before the suspension does not turn an endpoint off
+at its first failure afterwards. `speech_webhook_pending` leaves these deliveries out meanwhile, and
+`speech_webhook_suspended` counts them and the events.
+
+Retention runs on for a suspended tenant: files that expire meanwhile are announced with
+`file.deleted` after the activation, but get no `file.expiring`.
+
+A tenant being purged (`deleting`) is never served again: its events and deliveries are deleted
+with it, and the purge itself sends none.
 
 ## The housekeeper
 

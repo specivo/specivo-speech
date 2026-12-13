@@ -37,7 +37,8 @@ one proxy address keep working while someone there sends bad keys.
 
 Buckets live in each process (each API replica and each realtime worker) and are not
 shared, by design: N processes allow up to N times the limit. The limits that must hold
-across processes are the quotas checked in the database (``api.v1.services.admission``).
+across processes are checked in the database: the quotas (``api.v1.services.admission``) and
+the webhook sends (``api.v1.services.webhook_sends``).
 The tables are bounded (``MAX_TRACKED``); the least recently used entry goes first.
 """
 
@@ -132,7 +133,7 @@ class Table[K: Hashable, V]:
 class Limit:
     """One bucket a request draws from: its policy name, whose it is, the rate."""
 
-    name: str  # "key", "tenant" or "webhook_sends" (``api.v1.security``)
+    name: str  # ``KEY_LIMIT`` or ``TENANT_LIMIT``
     owner: Hashable
     per_minute: int
 
@@ -228,13 +229,26 @@ class RefusedKeys[P]:
 
 def headers(buckets: list[tuple[Limit, TokenBucket]]) -> dict[str, str]:
     """``RateLimit-Policy`` and ``RateLimit`` for these buckets."""
-    policy = ", ".join(f'"{limit.name}";q={limit.per_minute};w={WINDOW_SECS}' for limit, _ in buckets)
-    state = ", ".join(f'"{limit.name}";r={int(bucket.tokens)};t={bucket.full_in_secs()}' for limit, bucket in buckets)
-    return {"RateLimit-Policy": policy, "RateLimit": state}
+    shown: dict[str, str] = {}
+    for limit, bucket in buckets:
+        state = bucket_headers(
+            limit.name, limit.per_minute, left=int(bucket.tokens), full_in_secs=bucket.full_in_secs()
+        )
+        shown = merge_headers(shown, state)
+    return shown
+
+
+def bucket_headers(name: str, per_minute: int, *, left: int, full_in_secs: int) -> dict[str, str]:
+    """``RateLimit-Policy`` and ``RateLimit`` of one bucket, whoever keeps it."""
+    return {
+        "RateLimit-Policy": f'"{name}";q={per_minute};w={WINDOW_SECS}',
+        "RateLimit": f'"{name}";r={left};t={full_in_secs}',
+    }
 
 
 def merge_headers(first: Mapping[str, str] | None, second: Mapping[str, str]) -> dict[str, str]:
-    """``RateLimit-Policy`` and ``RateLimit`` of two checks of one request as one list each."""
+    """``RateLimit-Policy`` and ``RateLimit`` of two checks of one request as one list each
+    (neither mapping changes)."""
     merged = dict(first or {})
     for name, value in second.items():
         merged[name] = f"{merged[name]}, {value}" if merged.get(name) else value
@@ -252,6 +266,8 @@ def key_per_minute(rate_limits: Mapping[str, Any] | None) -> int:
 # The names of the request buckets (``speech_rate_limit_refusals_total{limit}``).
 KEY_LIMIT = "key"
 TENANT_LIMIT = "tenant"
+# Webhook `test` and `redeliver` calls: counted in the database (``api.v1.services.webhook_sends``).
+WEBHOOK_SENDS = "webhook_sends"
 
 
 def limits_of(

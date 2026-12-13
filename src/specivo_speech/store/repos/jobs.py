@@ -32,7 +32,7 @@ transcript is still live.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -370,6 +370,19 @@ def list_recent(conn: Connection, tenant: TenantContext, limit: int = 50) -> lis
     """The tenant's jobs, newest first (UUID v7 ids sort by creation)."""
     stmt = select(*COLUMNS).where(jobs.c.tenant_id == tenant.tenant_id).order_by(jobs.c.id.desc()).limit(limit)
     return all_rows(conn, stmt, JobRow)
+
+
+@tenant_scoped
+def webhook_endpoints_of(
+    conn: Connection, tenant: TenantContext, job_ids: Collection[uuid.UUID]
+) -> dict[uuid.UUID, uuid.UUID]:
+    """The webhook endpoint each of these jobs named (those that named none are left out)."""
+    stmt = select(jobs.c.id, jobs.c.webhook_endpoint_id).where(
+        jobs.c.tenant_id == tenant.tenant_id,
+        jobs.c.id.in_(list(job_ids)),
+        jobs.c.webhook_endpoint_id.is_not(None),
+    )
+    return {row.id: row.webhook_endpoint_id for row in conn.execute(stmt)}
 
 
 @tenant_scoped

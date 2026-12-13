@@ -257,6 +257,7 @@ def test_the_housekeeper_primes_its_deliveries_and_deletions() -> None:
     expected = [
         _key("speech_webhook_deliveries_total", result=result) for result in ("delivered", "retry", "failed")
     ] + [_key("speech_retention_deleted_total", kind=kind) for kind in ("files", "usage_records", "blobs_removed")]
+    expected += [_key("speech_webhook_suspended", kind=kind) for kind in ("deliveries", "events")]
     after = _samples()
     assert all(s in after for s in expected), [s for s in expected if s not in after]
     assert all(after[s] == before.get(s, 0) for s in expected)

@@ -53,6 +53,8 @@ class NewFile:
     # from the end of each job that reads it.
     keep_secs: int | None = None
     after_use: bool = False
+    # False: no ``file.expiring`` event about it.
+    notify_before_expiry: bool = True
 
 
 def _expiry(keep_secs: int | None) -> Any:
@@ -87,6 +89,7 @@ _COLUMNS = (
     files.c.media,
     files.c.derived_from_id,
     files.c.keep_after_use_secs,
+    files.c.notify_before_expiry,
     # ``expires_at`` has passed, on the database's clock when the row was read.
     and_(files.c.expires_at.is_not(None), files.c.expires_at <= utcnow()).label("expired"),
 )
@@ -131,6 +134,7 @@ def create(conn: Connection, tenant: TenantContext, new: NewFile) -> FileRow:
             metadata=new.metadata,
             expires_at=_expiry(new.keep_secs),
             keep_after_use_secs=_after_use(new.keep_secs, new.after_use),
+            notify_before_expiry=new.notify_before_expiry,
         )
         .returning(*_COLUMNS)
     )
@@ -147,6 +151,7 @@ class NewPendingFile:
     metadata: dict[str, Any] | None = None
     keep_secs: int | None = None
     after_use: bool = False
+    notify_before_expiry: bool = True
 
 
 @tenant_scoped
@@ -164,6 +169,7 @@ def create_pending(conn: Connection, tenant: TenantContext, new: NewPendingFile)
             metadata=new.metadata,
             expires_at=_expiry(new.keep_secs),
             keep_after_use_secs=_after_use(new.keep_secs, new.after_use),
+            notify_before_expiry=new.notify_before_expiry,
         )
         .returning(*_COLUMNS)
     )
@@ -451,15 +457,16 @@ class Expiring:
 
 @tenant_scoped
 def expiring(conn: Connection, tenant: TenantContext, within_secs: float, limit: int) -> list[Expiring]:
-    """The tenant's live files (not recognition audio) that expire within ``within_secs``
-    and have no notice for that expiry yet, soonest first, locked (skipping those another
-    housekeeper holds)."""
+    """The tenant's live files (not recognition audio, nor one whose client asked for no
+    notice) that expire within ``within_secs`` and have no notice for that expiry yet,
+    soonest first, locked (skipping those another housekeeper holds)."""
     stmt = (
         select(files.c.id, files.c.expires_at)
         .where(
             files.c.tenant_id == tenant.tenant_id,
             files.c.status != "deleted",
             files.c.role != "recognition",
+            files.c.notify_before_expiry,
             files.c.expires_at.is_not(None),
             files.c.expires_at > utcnow(),
             files.c.expires_at <= utc_after(within_secs),

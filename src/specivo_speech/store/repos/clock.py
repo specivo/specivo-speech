@@ -17,13 +17,20 @@ from typing import Literal
 from sqlalchemy import Connection, select
 
 from specivo_speech.store.scope import cross_tenant
-from specivo_speech.store.types import utcnow
+from specivo_speech.store.types import utc_wall_clock, utcnow
 
 
 @cross_tenant
 def now(conn: Connection) -> datetime:
     """The database's current time (timezone-aware UTC)."""
     return conn.execute(select(utcnow())).scalar_one()
+
+
+@cross_tenant
+def wall(conn: Connection) -> datetime:
+    """The database's time at this moment: for a transaction that waited for a lock and compares
+    with a time written by the one it waited for, which ``now`` may be earlier than."""
+    return conn.execute(select(utc_wall_clock())).scalar_one()
 
 
 def _next_period_start(at: datetime, period: Literal["day", "month"]) -> datetime:

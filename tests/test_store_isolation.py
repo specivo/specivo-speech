@@ -52,6 +52,7 @@ from specivo_speech.store.repos import (
     vendor_credentials,
     webhook_deliveries,
     webhook_endpoints,
+    webhook_sends,
     workers,
 )
 from specivo_speech.store.repos._rows import identity
@@ -90,6 +91,7 @@ REPOSITORIES: tuple[ModuleType, ...] = (
     vendor_credentials,
     webhook_deliveries,
     webhook_endpoints,
+    webhook_sends,
     workers,
 )
 
@@ -306,6 +308,7 @@ def test_every_tenant_table_is_marked() -> None:
         "idempotency_keys",
         "webhook_endpoints",
         "webhook_deliveries",
+        "webhook_send_buckets",
         "deletion_receipts",
         "recognize_calls",
         "url_fetches",
@@ -535,6 +538,7 @@ MATRIX = {
     "deletions.complete": (lambda c, t, d: deletions.complete(c, t, d["receipt"], 0), False),
     "jobs.get": (lambda c, t, d: jobs.get(c, t, d["job"]), None),
     "jobs.list_recent": (lambda c, t, d: jobs.list_recent(c, t), []),
+    "jobs.webhook_endpoints_of": (lambda c, t, d: jobs.webhook_endpoints_of(c, t, [d["job"]]), {}),
     "jobs.delete": (lambda c, t, d: jobs.delete(c, t, d["job"]), False),
     "jobs.retry": (lambda c, t, d: jobs.retry(c, t, d["failed"]), None),
     "jobs.set_stage": (lambda c, t, d: jobs.set_stage(c, t, d["running"], worker_id=helpers.WORKER, stage="x"), False),
@@ -723,6 +727,7 @@ WRITERS = {
     "idempotency.claim",
     "webhook_endpoints.create",
     "webhook_deliveries.add",
+    "webhook_sends.take",
     "deletions.record_jobs",
     "deletions.announce_jobs",
     "deletions.record_purge",

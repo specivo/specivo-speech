@@ -15,7 +15,7 @@ import psycopg
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
-from sqlalchemy import Engine, event, insert, inspect, select, text
+from sqlalchemy import Engine, event, insert, inspect, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
@@ -28,7 +28,7 @@ from tests.conftest import database_settings, make_direct_engine, reset_schema
 pytestmark = pytest.mark.pgbouncer
 
 # The newest revision.
-HEAD = "0015_audit_hardening"
+HEAD = "0016_webhook_follow_ups"
 
 CATALOG = {
     "constraints": """
@@ -595,5 +595,53 @@ def test_the_audit_hardening_revision_upgrades_and_downgrades_with_rows(store_en
                 left = "SELECT proname FROM pg_proc WHERE proname LIKE 'audit\\_%' ORDER BY 1"
                 assert conn.execute(text(left)).scalars().all() == ["audit_log_expire"]
         migrate.run_migrations(store_engines)
+    finally:
+        reset_schema(store_engines)
+
+
+@pytest.mark.both_dialects
+def test_the_webhook_follow_ups_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0016 on a database of 0015 with a file: it gets expiry notices as before, and a new file
+    without the field too; the downgrade drops the column and the buckets and keeps the files."""
+    from specivo_speech.core.ids import new_id
+    from specivo_speech.store.repos._rows import identity
+    from specivo_speech.store.tables import files, webhook_send_buckets
+    from specivo_speech.store.tables import tenants as tenants_table
+    from specivo_speech.store.types import utcnow
+
+    tenant_id, old, new = new_id(), new_id(), new_id()
+
+    def add_file(file_id, **values: object) -> None:
+        with guard.unguarded(), store_engines.begin() as conn:
+            row = {"tenant_id": tenant_id, "status": "ready", "blob_key": f"k/{file_id}", **values}
+            conn.execute(insert(files).values(**identity(file_id), **row))
+
+    try:
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(insert(tenants_table).values(**identity(tenant_id), name="north"))
+        migrate.downgrade(store_engines, "0015_audit_hardening")
+        assert "webhook_send_buckets" not in _tables(store_engines)
+        add_file(old)
+        migrate.move_to(HEAD, store_engines)
+        add_file(new)
+        with guard.unguarded(), store_engines.begin() as conn:
+            assert dict(conn.execute(select(files.c.id, files.c.notify_before_expiry)).tuples().all()) == {
+                old: True,
+                new: True,
+            }
+            conn.execute(update(files).where(files.c.id == new).values(notify_before_expiry=False))
+            conn.execute(insert(webhook_send_buckets).values(tenant_id=tenant_id, full_at=utcnow()))
+        migrate.downgrade(store_engines, "0015_audit_hardening")
+        with store_engines.connect() as conn:
+            assert "notify_before_expiry" not in {c["name"] for c in inspect(conn).get_columns("files")}
+        assert "webhook_send_buckets" not in _tables(store_engines)
+        migrate.move_to(HEAD, store_engines)
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert set(conn.execute(select(files.c.id, files.c.notify_before_expiry)).tuples()) == {
+                (old, True),
+                (new, True),
+            }
+            assert conn.execute(select(webhook_send_buckets)).first() is None
+        assert migrate.current_revision(store_engines) == HEAD
     finally:
         reset_schema(store_engines)

@@ -93,7 +93,14 @@ not add up copies from several processes. With two housekeepers, aggregate with 
 | `speech_queue_oldest_wait_seconds` | gauge | `pool` |
 | `speech_job_expired_leases` | gauge | `pool` |
 | `speech_workers_alive` | gauge | `pool`, `kind` (heard from within 5 minutes) |
-| `speech_webhook_pending` | gauge | none |
+| `speech_webhook_pending` | gauge | none (since 0.4.0 without the deliveries of suspended tenants) |
+| `speech_webhook_suspended` | gauge | `kind`: `deliveries` and `events` (not yet turned into deliveries) that wait until their suspended tenant is activated. Added in 0.4.0 |
+
+The webhook gauges count up to 100,000 of each. What waits for a suspended tenant is kept for the
+whole suspension, without an age limit, and the activation sends all of it
+([Webhooks of a suspended tenant](../architecture/queue.md#webhooks-of-a-suspended-tenant)): look at
+`speech_webhook_suspended` first, since a large backlog can then raise `SpeechWebhooksBacklog`
+until it is sent.
 
 **Stages and models:**
 
@@ -155,7 +162,7 @@ knows in advance, and `rate()` works from the first call:
 | Daemon (every pool) | for each job type and pool it claims from: `speech_job_queue_wait_seconds`, `speech_job_duration_seconds`, `speech_jobs_finished_total` with each final status (`succeeded` only in the job type's last pool: a transcription leaves `media` by a hand-over), and `speech_job_failures_total` with every code a failed job of that pool can carry and the outcomes it can have (the pool's generic code `transcription_failed` or `media_failed`, and errors that are retried such as `model_not_installed`: `retry` and `failed`; permanent ones: `failed`); per pool: `speech_job_claims_total` (`aged` both ways), `speech_job_handbacks_total`, `speech_job_retries_total`. Lease recovery runs in every daemon and takes back jobs of every pool, so `speech_job_lease_losses_total`, and `speech_jobs_finished_total` (`failed`, `cancelled`) and `speech_job_failures_total` (`worker_crashed`) of every job type and pool, are primed in every daemon |
 | Daemon with `inference` | for every model it can load: `speech_model_load_seconds`, `speech_stage_duration_seconds` and `speech_stage_rtf` of each stage the model runs (a recogniser that detects the language also for `language_id`), `speech_audio_seconds_processed_total` with `kind="transcription"` per recogniser |
 | Daemon with `media` | the media tool series as on the realtime worker; `speech_media_seconds_total` for `prepare`, `conversion` and `edit`; `speech_audio_seconds_processed_total` for `conversion` and `edit` |
-| Housekeeper | `speech_retention_deleted_total` for every kind; `speech_webhook_deliveries_total` for every result while webhook delivery is on |
+| Housekeeper | `speech_retention_deleted_total` for every kind; `speech_webhook_suspended` for both kinds; `speech_webhook_deliveries_total` for every result while webhook delivery is on |
 
 A few primed pairs never occur in practice (an audio error with `model="none"`, a routing error
 with a model) and stay at 0. Models in `WARM_MODELS` load before the series are primed, so their
@@ -278,7 +285,7 @@ Pin the image versions you run; the tags in the file are examples.
 | `SpeechExpiredLeases` | A pool has expired leases for 10 minutes: no daemon runs the lease sweep |
 | `SpeechJobFailuresHigh` | More than 3 jobs of a pool failed in the last hour, for 15 minutes |
 | `SpeechServerErrors` | More than 5 % of the requests answer `5xx`, for 10 minutes |
-| `SpeechWebhooksBacklog` | More than 1000 webhook deliveries are pending, for 15 minutes |
+| `SpeechWebhooksBacklog` | More than 1000 webhook deliveries are pending, for 15 minutes. Also after the activation of a tenant with a large backlog |
 | `SpeechProcessDown` | A scrape target does not answer, for 5 minutes |
 
 ## Logs

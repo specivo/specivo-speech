@@ -81,6 +81,7 @@ def file_resource(row: FileRow, fetch: FetchState | None = None) -> FileResource
         created_at=row.created_at,
         expires_at=row.expires_at,
         deleted_at=row.deleted_at,
+        notify_before_expiry=row.notify_before_expiry,
         derived_from=row.derived_from_id,
         media=MediaInfo.model_validate(row.media) if row.media else None,
     )
@@ -197,6 +198,7 @@ def webhook_delivery(row: WebhookDeliveryRow) -> WebhookDelivery:
         event_type=row.event_type,
         job_id=row.subject_id if row.event_type.startswith("job.") else None,
         file_id=row.subject_id if row.event_type.startswith("file.") else None,
+        transcript_id=row.subject_id if row.event_type.startswith("transcript.") else None,
         status=row.status,
         attempts=row.attempts,
         next_attempt_at=row.next_attempt_at if row.status == "pending" else None,

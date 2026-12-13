@@ -11,7 +11,7 @@ from sqlalchemy import Connection, insert, select, update
 
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos import parking
+from specivo_speech.store.repos import parking, webhook_endpoints
 from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none
 from specivo_speech.store.rows import TenantRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
@@ -48,9 +48,18 @@ def list_all(conn: Connection) -> list[TenantRow]:
 @cross_tenant
 def set_status(conn: Connection, tenant_id: uuid.UUID, status: str) -> bool:
     """Suspend or reactivate a tenant: its keys stop or start working at once, and its queued
-    jobs are parked or returned to the queue (``parking``) in the same transaction."""
+    jobs are parked or returned to the queue (``parking``) in the same transaction. Its webhook
+    deliveries and events wait while it is suspended (``outbox.pending``,
+    ``webhook_deliveries.claim_due``); the time it was suspended does not count as a time its
+    receivers failed (``webhook_endpoints.forget_failures``).
+
+    The row is locked ``FOR NO KEY UPDATE``, as the UPDATE locks it: inserts that reference the
+    tenant go on. Blocking them would deadlock with a cancel, which holds its job's row (that
+    ``parking.park`` waits for) when it inserts its event."""
     if status not in _SETTABLE_STATUSES:
         raise ValueError(f"status must be one of {', '.join(_SETTABLE_STATUSES)}")
+    own = select(tenants).where(tenants.c.id == tenant_id)
+    before = one_or_none(conn, own.with_for_update(key_share=True), TenantRow)
     stmt = (
         update(tenants)
         .where(tenants.c.id == tenant_id, tenants.c.status.in_(_SETTABLE_STATUSES))
@@ -61,6 +70,8 @@ def set_status(conn: Connection, tenant_id: uuid.UUID, status: str) -> bool:
     # The UPDATE holds the tenant's row, which every submit and retry locks first.
     if status == "active":
         parking.unpark(conn, tenant_id)
+        if before is not None and before.status == "suspended":
+            webhook_endpoints.forget_failures(conn, tenant_id)
     else:
         parking.park(conn, tenant_id)
     return True

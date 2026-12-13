@@ -152,11 +152,12 @@ _HEALTH = {True: "idle", False: "error"}
 
 def prime_metrics(*, webhooks: bool, url_fetch: bool = False) -> None:
     """The series this process exports, at 0 before its first run (``core.metrics.prime``):
-    the retention sweep's deletions and, with delivery on, the webhook attempts; with fetch
-    by URL on, the fetch attempts."""
-    from specivo_speech.housekeeper import retention
+    the retention sweep's deletions, the webhooks of suspended tenants and, with delivery on,
+    the webhook attempts; with fetch by URL on, the fetch attempts."""
+    from specivo_speech.housekeeper import gauges, retention
 
     retention.prime_metrics()
+    gauges.prime_metrics()
     if url_fetch:
         from specivo_speech.housekeeper import url_fetch as fetching
 

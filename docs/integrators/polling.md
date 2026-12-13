@@ -125,7 +125,8 @@ the same way again.
 `DELETE /v1/jobs/{id}` deletes the job, its events and its transcript, and answers `204`. A
 queued or running job answers `409 job_active`: cancel it first. Since 0.3.0 the answer always
 carries a `Deletion-Receipt` header: when no output files went with the job, the receipt lists
-the job itself. A `job.deleted` [webhook](webhooks.md#retention-events) follows. The input file is a resource of
+the job itself. A `job.deleted` [webhook](webhooks.md#retention-events) follows, after
+`transcript.deleted` when the transcript went with it (added in 0.4.0). The input file is a resource of
 its own: delete it with `DELETE /v1/files/{id}`, or submit with
 `"retention": {"source": "delete_on_success"}` to have it deleted when the job succeeds.
 

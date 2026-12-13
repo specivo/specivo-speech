@@ -122,6 +122,7 @@ class _UrlCreate:
                 metadata=self.body.metadata,
                 keep_secs=expiry.keep_secs,
                 after_use=expiry.after_use,
+                notify_before_expiry=self.body.notify_before_expiry,
             ),
         )
         sealed = sealing.seal(self.box, self.body.url, tenant.tenant_id, file_id)
@@ -140,7 +141,8 @@ async def create(request: Request, tenant: TenantContext, settings: Settings, id
     body = await forms.json_body(request, FileFetchRequest)
     target = _target(body.url, settings)
     retention.check_ttl(settings, body.ttl_seconds, location="body")
-    request_hash = fingerprint(idem.operation, body.model_dump(mode="json"))
+    given = body.model_dump(mode="json", exclude={"notify_before_expiry"} if body.notify_before_expiry else None)
+    request_hash = fingerprint(idem.operation, given)  # as before the field, unless it is used
     work = _UrlCreate(tenant, settings, idem, box, body, target, request_hash)
 
     async def known() -> str:

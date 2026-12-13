@@ -60,7 +60,21 @@ def changed(result: Any) -> bool:
     return result.rowcount == 1
 
 
+def _tenant_is(tenant_id: ColumnElement[uuid.UUID], status: str) -> ColumnElement[bool]:
+    found = exists().where(tenants.c.id == tenant_id, tenants.c.status == literal_column(f"'{status}'"))
+    return found.correlate_except(tenants)
+
+
+def tenant_active(tenant_id: ColumnElement[uuid.UUID]) -> ColumnElement[bool]:
+    """The tenant in this column is active (a primary-key probe per row)."""
+    return _tenant_is(tenant_id, "active")
+
+
+def tenant_suspended(tenant_id: ColumnElement[uuid.UUID]) -> ColumnElement[bool]:
+    """The tenant in this column is suspended."""
+    return _tenant_is(tenant_id, "suspended")
+
+
 def of_active_tenant() -> ColumnElement[bool]:
-    """The job's tenant is active (a primary-key probe per row), as the claim requires."""
-    active = literal_column("'active'")
-    return exists().where(tenants.c.id == jobs.c.tenant_id, tenants.c.status == active).correlate(jobs)
+    """The job's tenant is active, as the claim requires."""
+    return tenant_active(jobs.c.tenant_id)

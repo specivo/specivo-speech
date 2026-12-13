@@ -8,7 +8,6 @@ from dataclasses import replace
 
 from sqlalchemy import Connection
 
-from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.v1 import paging
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, bad_request, not_found
 from specivo_speech.api.v1.render import job_event, job_resource, transcript_ids
@@ -173,10 +172,9 @@ def _outputs(conn: Connection, tenant: TenantContext, job: JobRow) -> list[uuid.
 
 def _delete(
     conn: Connection, tenant: TenantContext, job_id: uuid.UUID, key_id: uuid.UUID | None
-) -> tuple[set[str], deletions.Deletion]:
+) -> tuple[deletions.Deletion, deletions.Deletion]:
+    """(its transcript's deletion, its outputs' deletion with the receipt the caller gets)."""
     job = _found(jobs.get(conn, tenant, job_id, lock="update"))
-    transcript_id = (job.result or {}).get("transcript_id")
-    keys = transcripts.blob_keys(conn, tenant, [uuid.UUID(transcript_id)]) if transcript_id else set()
     if job.status in _OPEN:
         raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
     asked = deletions.Asked("job_delete", key_id=key_id, job_id=job_id)
@@ -185,6 +183,7 @@ def _delete(
     except FileInUse:
         message = "A queued or running job reads an output of this job; cancel it first."
         raise ApiError(409, ErrorCode.FILE_IN_USE, message) from None
+    transcript = deletions.delete_transcripts(conn, tenant, transcript_ids([job]), asked)
     if not jobs.delete(conn, tenant, job_id):  # conditional on status: never an open job
         raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
     gone, by_api = [GoneJob(job_id, job.webhook_endpoint_id)], deletions.Asked("api", key_id=key_id)
@@ -195,17 +194,18 @@ def _delete(
     audit_trail.record(
         conn, Action.JOB_DELETED, tenant, ("job", job_id), receipt_id=deletion.receipt_id, files=len(deletion.file_ids)
     )
-    return keys, deletion
+    return transcript, deletion
 
 
 async def delete(
     tenant: TenantContext, job_id: uuid.UUID, store: BlobStore, key_id: uuid.UUID | None = None
 ) -> uuid.UUID | None:
     """The job, its events, its transcript and its output files go; the input file stays
-    (a resource of its own). The receipt: of the outputs' deletion, or else of the job's."""
+    (a resource of its own). The receipt: of the outputs' deletion, or else of the job's; the
+    transcript has its own."""
     async with abegin(tenant) as conn:
-        keys, deletion = await conn.run_sync(_delete, tenant, job_id, key_id)
-    await blob_io(store.for_tenant(tenant).remove, keys)
+        transcript, deletion = await conn.run_sync(_delete, tenant, job_id, key_id)
+    await remove_blobs(tenant, store, transcript)
     await remove_blobs(tenant, store, deletion)
     return deletion.receipt_id
 

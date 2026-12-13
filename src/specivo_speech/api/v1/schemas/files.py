@@ -46,6 +46,11 @@ FileName = Annotated[
 ]
 
 
+NOTIFY_TEXT = (
+    "`false`: no `file.expiring` webhook about this file. The other file events are not affected. Added in 0.4.0."
+)
+
+
 class FileUploadForm(RequestModel):
     """The `multipart/form-data` body of `POST /v1/files`."""
 
@@ -69,6 +74,7 @@ class FileUploadForm(RequestModel):
         "(`RETENTION_SOURCE_HOURS` by default) after its last job ended. At most the deployment's cap "
         "(`RETENTION_SOURCE_MAX_HOURS`; above it: 422 `invalid_params`, `out_of_range`). Added in 0.2.0.",
     )
+    notify_before_expiry: bool = Field(default=True, description=NOTIFY_TEXT)
 
 
 class FileFetchRequest(RequestModel):
@@ -88,6 +94,7 @@ class FileFetchRequest(RequestModel):
     ttl_seconds: int | None = Field(
         default=None, ge=60, description="As for an upload: counted from the create, not from the fetch."
     )
+    notify_before_expiry: bool = Field(default=True, description=NOTIFY_TEXT)
 
 
 class FetchStatus(StrEnum):
@@ -191,6 +198,11 @@ class FileResource(ResponseModel):
         "none: it goes with the file it was made from. Null: kept until deleted. Set since 0.2.0."
     )
     deleted_at: datetime | None
+    notify_before_expiry: bool = Field(
+        default=True,
+        description="Whether a `file.expiring` webhook is sent before it expires: as the upload or fetch asked, "
+        "`true` for job outputs. Added in 0.4.0.",
+    )
     fetch: FileFetch | None = Field(
         default=None, description="Set for a file created from a URL (added in 0.4.0); null for uploads and outputs."
     )

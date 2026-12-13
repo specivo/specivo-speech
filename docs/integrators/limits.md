@@ -70,7 +70,8 @@ RateLimit: "key";r=59;t=1, "tenant";r=599;t=1
 - `RateLimit` gives each bucket's state now: `r` requests left, `t` seconds until it is full
   again.
 - The names are `key`, `tenant`, and `webhook_sends` on the webhook `test` and `redeliver` calls
-  ([Webhooks](webhooks.md#limits-on-test-and-redeliver)).
+  ([Webhooks](webhooks.md#limits-on-test-and-redeliver)). `webhook_sends` is one bucket for the whole
+  deployment, and a call that queues nothing takes nothing from it.
 
 A key without any limit gets no such headers. They are not sent on `403 address_not_allowed` or on
 the failed-key throttle's `429`.

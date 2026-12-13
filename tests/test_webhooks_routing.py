@@ -1,5 +1,5 @@
 """Webhook follow-ups of 0.3.0: a job's own endpoint and the tenant's default, the per-tenant
-egress allowance, the limit of `test` and `redeliver`, the locked endpoint cap, revoking the
+egress allowance, the locked endpoint cap, revoking the
 previous secret, and the retention events (`file.expiring`, `file.deleted`, `job.deleted`)."""
 
 from __future__ import annotations
@@ -283,41 +283,6 @@ async def test_rotation_with_an_empty_body_keeps_the_previous_secret(client):
         f"/v1/webhook-endpoints/{endpoint['id']}/rotate-secret", json={"keep": 1}, headers=auth_headers()
     )
     assert ("body", "keep", "unknown_field") in v1.field_codes(resp)
-
-
-# -- the limit of test and redeliver ----------------------------------------------------
-
-
-async def test_test_and_redeliver_share_a_tighter_limit(client, tmp_path):
-    app.dependency_overrides[get_settings] = lambda: local_settings(tmp_path, webhook_sends_per_minute=2)
-    endpoint = await register(client, RECEIVER)
-    first = await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
-    assert first.status_code == 202
-    assert '"webhook_sends";q=2;w=60' in first.headers["ratelimit-policy"]
-    assert '"webhook_sends";r=1' in first.headers["ratelimit"]
-    dispatch.deliver_due(config(schedule=()))  # nothing listens: the ping fails for good
-    redelivered = await client.post(f"/v1/webhook-deliveries/{first.json()['id']}/redeliver", headers=auth_headers())
-    assert redelivered.status_code == 202
-    third = await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
-    assert v1.error(third, 429)["code"] == "rate_limited"
-    assert int(third.headers["retry-after"]) >= 1 and '"webhook_sends";r=0' in third.headers["ratelimit"]
-    # the other routes are not limited by it
-    assert (await client.get("/v1/webhook-endpoints", headers=auth_headers())).status_code == 200
-
-
-async def test_the_limit_is_per_tenant_and_can_be_off(client, tmp_path):
-    from tests.conftest import other_headers
-
-    app.dependency_overrides[get_settings] = lambda: local_settings(tmp_path, webhook_sends_per_minute=1)
-    mine = await register(client, RECEIVER)
-    theirs = await register(client, RECEIVER, headers=other_headers())
-    assert (await client.post(f"/v1/webhook-endpoints/{mine['id']}/test", headers=auth_headers())).status_code == 202
-    resp = await client.post(f"/v1/webhook-endpoints/{theirs['id']}/test", headers=other_headers())
-    assert resp.status_code == 202
-    app.dependency_overrides[get_settings] = lambda: local_settings(tmp_path, webhook_sends_per_minute=0)
-    for _ in range(3):
-        resp = await client.post(f"/v1/webhook-endpoints/{mine['id']}/test", headers=auth_headers())
-        assert resp.status_code == 202 and "webhook_sends" not in resp.headers.get("ratelimit-policy", "")
 
 
 # -- the per-tenant egress allowance ----------------------------------------------------

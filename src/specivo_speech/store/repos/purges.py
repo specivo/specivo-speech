@@ -30,11 +30,13 @@ from specivo_speech.store.tables import (
     vendor_credentials,
     webhook_deliveries,
     webhook_endpoints,
+    webhook_send_buckets,
 )
 from specivo_speech.store.types import utc_after, utcnow
 
-# Children before parents.
+# Children before parents; the bucket first, as a webhook send takes it before its delivery.
 _ORDER: tuple[Table, ...] = (
+    webhook_send_buckets,
     webhook_deliveries,
     webhook_endpoints,
     outbox_events,

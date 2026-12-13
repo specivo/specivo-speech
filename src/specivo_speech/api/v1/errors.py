@@ -238,6 +238,17 @@ def bad_request(message: str) -> ApiError:
     return ApiError(400, ErrorCode.BAD_REQUEST, message)
 
 
+def rate_limited(retry_after: int, headers: dict[str, str] | None = None) -> ApiError:
+    """429 ``rate_limited``; ``retry_after`` in seconds."""
+    return ApiError(
+        429,
+        ErrorCode.RATE_LIMITED,
+        "Too many requests; retry after the time in Retry-After.",
+        retryable=True,
+        headers={**(headers or {}), "Retry-After": str(retry_after)},
+    )
+
+
 def retry_later(status: int, code: ErrorCode, message: str, secs: int = RETRY_AFTER_SECS) -> ApiError:
     return ApiError(status, code, message, retryable=True, headers={"Retry-After": str(secs)})
 

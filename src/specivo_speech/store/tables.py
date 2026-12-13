@@ -77,6 +77,7 @@ from specivo_speech.store.tables_outbound import url_fetches as url_fetches
 from specivo_speech.store.tables_outbound import vendor_credentials as vendor_credentials
 from specivo_speech.store.tables_outbound import webhook_deliveries as webhook_deliveries
 from specivo_speech.store.tables_outbound import webhook_endpoints as webhook_endpoints
+from specivo_speech.store.tables_outbound import webhook_send_buckets as webhook_send_buckets
 from specivo_speech.store.types import BigInt, JSONType, UTCDateTime, db_role_default, utcnow
 
 JOB_STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
@@ -166,6 +167,8 @@ files = Table(
     # The ``expires_at`` a ``file.expiring`` event was written for (added in 0.3.0): an
     # expiry moved later gets a new notice.
     Column("expiry_notice_for", UTCDateTime(), nullable=True),
+    # False: the client asked for no ``file.expiring`` event about this file (added in 0.4.0).
+    Column("notify_before_expiry", Boolean, nullable=False, server_default=text("true")),
     UniqueConstraint("tenant_id", "id"),
     ForeignKeyConstraint(
         ["tenant_id", "derived_from_id"],
@@ -545,6 +548,7 @@ outbox_events = Table(
     UniqueConstraint("tenant_id", "id"),
     Index(
         "ix_outbox_events_undispatched",
+        "tenant_id",
         "id",
         postgresql_where=text("dispatched_at IS NULL"),
         sqlite_where=text("dispatched_at IS NULL"),

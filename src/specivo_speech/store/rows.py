@@ -110,6 +110,8 @@ class FileRow:
     # An upload kept this long after its last job ended; None: ``expires_at`` is fixed;
     # 0 (``files.KEPT``) with no ``expires_at``: kept until deleted by its period.
     keep_after_use_secs: int | None = None
+    # Whether it gets a ``file.expiring`` event.
+    notify_before_expiry: bool = True
 
 
 @dataclass(frozen=True, slots=True)

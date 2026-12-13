@@ -385,10 +385,10 @@ for what clients see and [Outbound requests](../security/egress.md) for the egre
 | `EGRESS_TENANT_DEFAULT` | `inherit` | API, housekeeper | Added in 0.3.0. What a tenant without its own egress allowance (`tenants set --egress-allow`) may reach of `EGRESS_ALLOW_CIDRS`: `inherit` all of it (as before 0.3.0) or `none` (public addresses only). A tenant's own allowance only narrows the deployment's |
 | `WEBHOOK_ALLOW_HTTP_LOOPBACK` | `false` | API, housekeeper | Accept plain `http` URLs whose host resolves only to loopback addresses (that also need `EGRESS_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |
 | `WEBHOOK_MAX_ENDPOINTS_PER_TENANT` | `20` | API | Endpoints one tenant may register (1 to 1000) |
-| `WEBHOOK_SENDS_PER_MINUTE` | `10` | API | Added in 0.3.0. `POST .../test` and `POST .../redeliver` calls of one tenant together, per minute and API process (0 to 100000; `0`: no limit of its own besides the general request limits) |
+| `WEBHOOK_SENDS_PER_MINUTE` | `10` | API | Added in 0.3.0. `POST .../test` and `POST .../redeliver` calls of one tenant together, per minute, over all API processes (0 to 100000; `0`: no limit of its own besides the general request limits) |
 | `WEBHOOKS_ENABLED` | `true` | API | Added in 0.4.0. `false`: no endpoint can be created and no signing secret rotated (503 `webhooks_unavailable`). [The local profile](local-profile.md) sets it |
 | `WEBHOOK_DELIVERY_ENABLED` | `true` | housekeeper | Housekeeper: deliver webhooks. Since 0.2.0 only the housekeeper reads it; `false` turns delivery off for the deployment (deliveries wait) |
-| `WEBHOOK_FILE_EXPIRING_HOURS` | `24` | housekeeper | Added in 0.3.0. Send `file.expiring` this many hours before a file's `expires_at`, to endpoints subscribed to it (0 to 720; `0`: never) |
+| `WEBHOOK_FILE_EXPIRING_HOURS` | `24` | housekeeper | Added in 0.3.0. Send `file.expiring` this many hours before a file's `expires_at`, to endpoints subscribed to it (0 to 720; `0`: never). Not for a file created with `notify_before_expiry: false` |
 | `WEBHOOK_TIMEOUT_SECS` | `10` | housekeeper | One attempt: resolve, connect, send and read the answer, at most this long (1 to 60) |
 | `WEBHOOK_RETRY_SCHEDULE` | `10,60,300,1800,7200,21600,43200` | housekeeper | Seconds before each retry; one attempt more than delays. 1 to 20 delays, each at most 7 days |
 | `WEBHOOK_CONCURRENCY` | `8` | housekeeper | Requests one housekeeper sends at once; one tenant gets at most half of them |
