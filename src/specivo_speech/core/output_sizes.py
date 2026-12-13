@@ -8,6 +8,8 @@ the high side:
 
 - Opus and AAC: the preset's bit rate per channel, plus a quarter (the rate is a target,
   the encoders pass it on dense audio);
+- a custom format (``core.output_formats``): the bit rate it names, or its default, plus the
+  same quarter; its WAV is the uncompressed samples;
 - FLAC: the uncompressed samples. Real FLAC of speech takes about half of that, but its
   size depends on the content and only this is a bound. An archive of a lossless source is
   also never much larger than the source itself, whole: the smaller of the two counts.
@@ -29,6 +31,7 @@ from typing import Any
 
 from specivo_speech.core import edits
 from specivo_speech.core.conversions import MAX_SPLIT_CHANNELS, Channels, Options, Preset
+from specivo_speech.core.output_formats import Codec, CustomFormat
 
 # The target bit rate of the lossy presets, per channel.
 BITRATE_KBPS = {Preset.PLAYBACK: 32, Preset.PLAYBACK_AAC: 64}
@@ -96,17 +99,33 @@ def _channels(options: Options, source: int | None) -> int:
         return 1
     if options.channels == Channels.MONO:
         return 1
-    many = options.channels == Channels.SPLIT or options.preset == Preset.ARCHIVE
-    return min(source or 2, MAX_SPLIT_CHANNELS if many else 2)
+    return min(source or 2, MAX_SPLIT_CHANNELS if options.channels == Channels.SPLIT else options.keeps_up_to)
 
 
-def _bytes_per_sec(options: Options, stream: Mapping[str, Any]) -> float:
-    """Of one channel."""
+def kept_rate(source: int | None) -> int:
+    """The rate of an output that keeps its source's (``archive``, a lossless custom format)."""
+    return min(source, ARCHIVE_MAX_RATE) if source else ARCHIVE_DEFAULT_RATE
+
+
+def _custom_bytes_per_sec(options: Options, fmt: CustomFormat, stream: Mapping[str, Any], channels: int) -> float:
+    per_output = 1 if options.channels == Channels.SPLIT else channels
+    kbps = fmt.kbps(per_output)
+    if kbps is not None:
+        return kbps * 125 * _LOSSY_MARGIN / per_output
+    codec = _text(stream.get("codec"))
+    wide = fmt.codec == Codec.FLAC and codec is not None and not sixteen_bit(codec)
+    return (fmt.sample_rate or kept_rate(_number(stream.get("sample_rate")))) * (3 if wide else 2)
+
+
+def _bytes_per_sec(options: Options, stream: Mapping[str, Any], channels: int) -> float:
+    """Of one channel. ``channels``: of all outputs together."""
+    if options.format is not None:
+        return _custom_bytes_per_sec(options, options.format, stream, channels)
     if options.preset in BITRATE_KBPS:
         return BITRATE_KBPS[options.preset] * 125 * _LOSSY_MARGIN
     if options.preset == Preset.RECOGNITION:
         return RECOGNITION_RATE * 2
-    rate = min(_number(stream.get("sample_rate")) or ARCHIVE_DEFAULT_RATE, ARCHIVE_MAX_RATE)
+    rate = kept_rate(_number(stream.get("sample_rate")))
     codec = _text(stream.get("codec"))
     return rate * (2 if codec is None or sixteen_bit(codec) else 3)
 
@@ -115,7 +134,9 @@ def _lossless_cap(options: Options, stream: Mapping[str, Any], size: int | None)
     """The most an archive of a lossless source takes. One file per channel (``split``) loses
     what a packed source saved on channels that are alike: up to a whole copy each."""
     codec = _text(stream.get("codec")) or ""
-    if options.preset != Preset.ARCHIVE or not size or not codec.startswith(_LOSSLESS_PREFIXES):
+    fmt = options.format
+    as_it_is = options.preset == Preset.ARCHIVE or (fmt and fmt.codec == Codec.FLAC and fmt.sample_rate is None)
+    if not as_it_is or not size or not codec.startswith(_LOSSLESS_PREFIXES):
         return math.inf
     copies = _number(stream.get("channels")) or 2
     return size * _LOSSLESS_MARGIN * (copies if options.channels == Channels.SPLIT and codec in _PACKED else 1)
@@ -130,15 +151,17 @@ def conversion_bytes(options: Options, source: Source) -> int:
     stream = source.stream(options.stream)
     channels = _channels(options, _number(stream.get("channels")))
     outputs = channels if options.channels == Channels.SPLIT else 1
-    samples = length / 1000 * channels * _bytes_per_sec(options, stream)
+    samples = length / 1000 * channels * _bytes_per_sec(options, stream, channels)
     return int(min(samples, _lossless_cap(options, stream, source.size))) + outputs * _OVERHEAD_BYTES
 
 
 def edit_bytes(options: edits.EditOptions, source: Source) -> int:
-    """The expected size of an edit's output."""
+    """The expected size of an edit's outputs together."""
     stream = source.stream(options.stream)
     if options.output.preset == edits.SAME and not stream:
-        return (source.size or 0) + _OVERHEAD_BYTES
+        # One file per channel: up to a whole copy each, as in ``_lossless_cap``.
+        files = 2 if options.output.channels == Channels.SPLIT else 1
+        return files * ((source.size or 0) + _OVERHEAD_BYTES)
     container = _text((source.media or {}).get("container"))
     chosen = edits.resolve(options.output, _text(stream.get("codec")), container)
     if not stream:

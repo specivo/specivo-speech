@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import Field
 from pydantic.json_schema import SkipJsonSchema
@@ -21,22 +21,32 @@ from specivo_speech.api.v1.schemas.common import (
     RequestModel,
     ResponseModel,
     WebhookEndpointId,
+    no_default,
     open_string,
 )
+from specivo_speech.api.v1.schemas.output_formats import FORMAT_TEXT, CustomFormat, CustomFormatSettings
 from specivo_speech.core import edits
 from specivo_speech.core.conversions import MAX_STREAM_INDEX, Channels, Container
 from specivo_speech.core.edits import Action
+from specivo_speech.core.output_formats import CUSTOM
 
 ACTION_TEXT = (
     "`silence` (default): the range becomes digital silence, the length is kept. `beep`: the range becomes a "
     "tone, the length is kept. `cut`: the range is removed; everything after it moves earlier."
 )
+CHANNELS_TEXT = (
+    "`keep` (default): the source's channels, at most 2 for a lossy codec and 8 for a lossless one. `mono`: mixed down "
+    "to one. `split` (added in 0.4.0): one mono output per channel of the stream (at most 8, else the job fails with "
+    "`too_many_channels`), in channel order. The same ranges are applied to every channel, each output is checked on "
+    "its own, and when one fails its check the job fails without any output."
+)
 OUTPUT_TEXT = (
     "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: "
     "`playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC "
     "for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset "
-    "name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or "
-    "`mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only."
+    "name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, `mono` or, "
+    "since 0.4.0, `split`; recognition audio is mono), or since 0.4.0 one with `format` and `channels`. "
+    "Opus is written in VoIP mode. The output is audio only."
 )
 PAD_TEXT = (
     f"0 to {edits.MAX_PAD_MS}, default 0. Widens every range on both sides, never past the recording's ends and "
@@ -63,7 +73,9 @@ RETIME_TEXT = (
     "touch, and whose words have no usable times is kept whole: it gets the flag `edited_range_overlap` and the job "
     "the warning `text_not_trimmed`. An unknown or deleted transcript, or one of another file, or a `stream` other "
     "than 0: 422 `invalid_params`; "
-    "larger than 32 MB of JSON, or than the deployment reads: 413 `too_large`. Added in 0.4.0."
+    "larger than 32 MB of JSON, or than the deployment reads: 413 `too_large`. With `channels: split` there is one new "
+    "transcript: the outputs share their timeline, its `source.timeline.file_id` names the first, and it is "
+    "taken here and in `operations[].transcript_id` for every one of them. Added in 0.4.0."
 )
 
 
@@ -75,23 +87,18 @@ SEGMENTS_TEXT = (
 )
 
 
-def _no_default(schema: dict[str, Any]) -> None:
-    """An optional integer without a null in the document (it was required before 0.3.0)."""
-    schema.pop("default", None)
-
-
 class EditOperation(RequestModel):
     """One range of the source, in milliseconds of the file given; or (since 0.3.0) segments
     of a transcript of it."""
 
     action: Action = Field(default=Action.SILENCE, description=ACTION_TEXT)
     start_ms: Annotated[int, Field(ge=0, le=edits.MAX_MS - 1)] | SkipJsonSchema[None] = Field(
-        default=None, description="Start, inclusive. Required without `segment_ids`.", json_schema_extra=_no_default
+        default=None, description="Start, inclusive. Required without `segment_ids`.", json_schema_extra=no_default
     )
     end_ms: Annotated[int, Field(ge=1, le=edits.MAX_MS)] | SkipJsonSchema[None] = Field(
         default=None,
         description="End, exclusive; after `start_ms`. Required without `segment_ids`.",
-        json_schema_extra=_no_default,
+        json_schema_extra=no_default,
     )
     segment_ids: list[Annotated[int, Field(ge=0)]] | None = Field(
         default=None, min_length=1, max_length=edits.MAX_OPERATIONS, description=SEGMENTS_TEXT
@@ -110,8 +117,11 @@ class BeepOptions(RequestModel):
 
 class EditOutput(RequestModel):
     preset: str = open_string(edits.OUTPUT_PRESETS, OUTPUT_TEXT, default=edits.SAME)
+    format: CustomFormat | None = Field(
+        default=None, description=FORMAT_TEXT + " Not next to a `preset`, `same` included."
+    )
     container: Container | None = Field(default=None, description="`playback` only: `webm` (default) or `ogg`.")
-    channels: Channels | None = Field(default=None, description="`keep` (default) or `mono`.")
+    channels: Channels | None = Field(default=None, description=CHANNELS_TEXT)
 
 
 class EditOptions(RequestModel):
@@ -167,7 +177,12 @@ class EditBeep(ResponseModel):
 
 
 class EditOutputSettings(ResponseModel):
-    preset: str = open_string(edits.OUTPUT_PRESETS, OUTPUT_TEXT)
+    preset: str = open_string(
+        (*edits.OUTPUT_PRESETS, CUSTOM), OUTPUT_TEXT + " `custom`: the `format` (added in 0.4.0)."
+    )
+    format: CustomFormatSettings | None = Field(
+        default=None, description="The custom format, with `preset: custom`. Added in 0.4.0."
+    )
     container: str | None = open_string(Container, "`playback`: the container asked for.", default=None)
     channels: str | None = open_string(Channels, "The channels asked for; null: the default.", default=None)
 
@@ -194,7 +209,8 @@ class EditSettings(ResponseModel):
 
 
 class EditVerification(ResponseModel):
-    """What the check of the output measured. Added in 0.2.0."""
+    """What the check of the output measured; with several outputs (`channels: split`) each was checked on its own and
+    this is the worst of them. Added in 0.2.0."""
 
     silence_max_dbfs: float = Field(description="The threshold: no sample of a silenced window peaks above it.")
     silence_peak_dbfs: float | None = Field(

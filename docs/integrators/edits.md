@@ -44,7 +44,7 @@ runs, the job's stage is `editing`.
 | `pad_ms` | 0 to 2000: widens every range on both sides | 0 |
 | `fade_ms` | 0 to 500: fades of the kept audio at each range | 20 |
 | `beep` | `{frequency_hz: 200..4000, level_db: -60..-6}` | 1000 Hz at -18 dBFS |
-| `output` | `same`, a preset name, or `{preset, container, channels}` | `same` |
+| `output` | `same`, a preset name, `{preset, container, channels}`, or `{format, channels}` (added in 0.4.0) | `same` |
 | `stream` | Which audio stream, from 0, counting audio streams only | 0 |
 | `delete_source` | Delete the input when the job succeeds | `false` |
 | `retime_transcript_id` | A transcript of this file: the job also makes the output's transcript from it (added in 0.4.0, see [The output's transcript](#the-outputs-transcript)) | None |
@@ -152,34 +152,89 @@ start or end of the recording there is nothing to fade. `fade_ms: 0` switches fa
   nothing more.
 - **A preset** (`playback`, `playback-aac`, `recognition`, `archive`) picks the format as for a
   [conversion](conversions.md#presets). As an object, `container` (`webm` or `ogg`,
-  `playback` only) and `channels` (`keep` or `mono`; recognition audio is always mono) refine it.
-  `split` is not offered.
-- **Channels** are kept by default (at most 2 for the playback presets, 8 for the archive).
-  Every channel is edited.
+  `playback` only) and `channels` (`keep`, `mono` or, since 0.4.0, `split`; recognition audio is
+  always mono) refine it.
+- **A format of your own** (added in 0.4.0), as for a
+  [conversion](conversions.md#a-format-of-your-own): `{"format": {"codec": "mp3"}, "channels": "mono"}`.
+  It stands in place of `preset`, `same` included.
+- **Channels** are kept by default (at most 2 for a lossy codec, 8 for a lossless one).
+  Every channel is edited. `mono` mixes them down to one.
 - The output is audio only, without the source's metadata. Opus is written in VoIP mode, which
   keeps a silenced range silent to its edges.
+
+### One output per channel
+
+*Added in 0.4.0.*
+
+With `channels: split`, the edit writes one mono file per channel of the stream, in channel order,
+for call recordings with one side on each channel:
+
+```json
+{"file_id": "FILE_ID", "operations": [{"start_ms": 61250, "end_ms": 64900}],
+ "output": {"preset": "playback", "channels": "split"}}
+```
+
+- **The same ranges are applied to every channel.** What one side says is often heard faintly on
+  the other's channel, so a range read off one of them is removed from both.
+- Each file is decoded from its own channel and checked on its own. When one fails its check, the job
+  fails and none is kept.
+- `result.output_file_ids` and `result.outputs` list them, `outputs[].channel` says which is which,
+  from 0. They are equally long and share `result.time_map`, whose `output_file_id` is `null`.
+- `result.verification` is the worst of them: the loudest silence, the least pure beep.
+- The usage record counts the audio of all of them, as for a split conversion.
+- A stream of more than 8 channels fails with `too_many_channels`. A mono stream gives one file.
+- While a media worker of a release before 0.4.0 runs, it is refused with `422 preset_unavailable`
+  and `details.channels: "split"`, whatever the preset: such a worker does not know it.
+- It works with every preset, with a `format`, with `same`, with `delete_source` and with
+  `retime_transcript_id`, which makes [one transcript for all of them](#the-outputs-transcript).
 
 ## Verification
 
 The worker decodes the source once, edits the samples, encodes the output, then decodes the
 output again and measures it. The job succeeds only when every check passes:
 
-1. **Format.** One audio stream with the output preset's codec, sample rate and channels, which
+1. **Format.** One audio stream with the output's codec, sample rate and channels, which
    decodes from start to end (`-xerror`), and whose header agrees with what it holds (as for
    [conversions](conversions.md#verification)).
 2. **Silence.** In every `silence` range, no sample of any channel peaks above **-80 dBFS**.
    Lossy codecs spread a little sound over the edge of a range, so the measure leaves out a
-   guard at each edge: **60 ms for Opus, 20 ms for AAC, none for FLAC**.
+   guard at each edge: **60 ms for Opus, 47 ms for AAC, none for FLAC** in the presets. A
+   [format of your own](conversions.md#a-format-of-your-own) has the guard of its codec and sample
+   rate in the table below.
 3. **Beep.** In every `beep` range (inside its tone fades and the guard, at most one second at
    its middle), at least **90 %** of the energy is at the tone's frequency, and the level is
    within **3 dB** of `level_db`.
 4. **Length.** The output's decoded length is the source's decoded length less the cuts,
    within **50 ms**.
 
-A range has to be long enough to measure: twice the guard plus 10 ms (130 ms for Opus, 50 ms
+A range has to be long enough to measure: twice the guard plus 10 ms (130 ms for Opus, 104 ms
 for AAC, 1 ms for FLAC), plus twice the tone fade for a beep. A shorter range fails the job with
 `range_too_short` (or `422 invalid_ranges` at once, when the file was probed before). Pick
 `output: archive`, or a longer `pad_ms`, for very short ranges.
+
+The guards of a format of your own, which may have a lower bit rate than the presets, and the
+shortest `silence` range (added in 0.4.0):
+
+| Codec | Sample rate | Guard | Shortest range |
+|---|---|---|---|
+| `opus` | any | 80 ms | 170 ms |
+| `aac` | 22050 | 93 ms | 196 ms |
+| `aac` | 24000 | 86 ms | 182 ms |
+| `aac` | 32000 | 64 ms | 138 ms |
+| `aac` | 44100 | 47 ms | 104 ms |
+| `aac` | 48000 | 43 ms | 96 ms |
+| `mp3` | 16000 | 80 ms | 170 ms |
+| `mp3` | 22050, 24000 | 60 ms | 130 ms |
+| `mp3` | 32000 | 45 ms | 100 ms |
+| `mp3` | 44100, 48000 | 35 ms | 80 ms |
+| `flac`, `pcm_s16le` | any | none | 1 ms |
+
+The guard is left out of the measurement, not of the edit: the range is silenced from its first
+sample to its last before it is encoded, and what a codec spreads into the guard is the kept sound next to
+it. Stereo Opus at 24 or 32 kbit/s very rarely keeps a trace above -80 dBFS for longer than its
+guard; the edit then fails with `media_check_failed`, and a higher `bitrate_kbps` writes it. At a
+`sample_rate` of 8000
+a beep above 3600 Hz fails the job with `beep_too_high`.
 
 `result.verification` reports what was measured:
 
@@ -216,7 +271,7 @@ A succeeded job's `result`:
 }
 ```
 
-- **`output_file_ids`** names the output, a file of its own (`GET /v1/files/{id}`,
+- **`output_file_ids`** names the output (with `channels: split` one per channel), a file of its own (`GET /v1/files/{id}`,
   `GET /v1/files/{id}/content`): `role: edited`, `derived_from` the input, `media` its probe.
   It expires with the input (the input's `expires_at`).
 - **`applied`** lists the ranges as they ran: sorted, merged, padded and clamped.
@@ -226,7 +281,7 @@ A succeeded job's `result`:
 - **`retimed_transcript_id`** (added in 0.4.0): the output's transcript, with
   `retime_transcript_id`; else `null`. `transcript_expires_at` is when retention deletes it.
 
-Usage records of kind `edit` count the output's audio.
+Usage records of kind `edit` count the audio of the output, or of all outputs together.
 
 ## The time map
 
@@ -260,8 +315,8 @@ shared by edits and [conversions](conversions.md#results).
 - **`cut`** has no length in the output: every `t` in it maps to its `out_start_ms`, the join.
 - **`identity`** is true when the output's timeline is the source's (an edit without cuts, a
   whole conversion): every time stays where it is.
-- `output_file_id` names the output (null for a conversion with several outputs: they share one
-  map); `source_duration_ms` is the source's decoded length.
+- `output_file_id` names the output (null for a job with several outputs, `channels: split`: they
+  share one map); `source_duration_ms` is the source's decoded length.
 
 The worked example above: a source of 10 s with a silence from 2.0 to 3.0 s and a cut from 5.0
 to 6.5 s.
@@ -331,6 +386,10 @@ The new transcript is `result.retimed_transcript_id`. Read it with `GET /v1/tran
 `client_ref` and `metadata`, its own expiry (the transcript period), and goes with
 `DELETE /v1/jobs/{id}`. Its `source.timeline` names the output (`file_id`), the edit (`edit_id`)
 and the transcript it came from (`derived_from`). The old transcript never changes.
+
+An edit with `channels: split` makes one new transcript: its outputs have one timeline.
+`source.timeline.file_id` names the first output, and the service takes the transcript for every
+output of that edit, in `retime_transcript_id` and in `operations[].transcript_id` of the next one.
 
 What happens to a segment, for `silence`, `beep` and `cut` alike, with the ranges as they ran
 (`result.applied`: padded, merged, clamped):
@@ -499,7 +558,8 @@ too large to take segments from or to re-time, see [The output's transcript](#th
 short to verify), `priority_not_allowed`, `preset_unavailable` (added in 0.3.0: an explicit
 output preset whose encoder or muxer the media workers lack, see
 [Conversions](conversions.md#which-presets-this-deployment-can-write); with `output: same` it is
-checked only once the source's codec is known from a stored probe, otherwise by the worker),
+checked only once the source's codec is known from a stored probe, otherwise by the worker; since
+0.4.0 also `channels: split` while a media worker of an older release runs),
 `503 busy` (no free render slot to read a transcript's segments). Added in 0.3.0, the tenant's
 limits: `429 queue_full`, `429 quota_exceeded`, `413 too_large` ([Rate limits and
 quotas](limits.md)).

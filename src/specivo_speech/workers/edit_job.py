@@ -1,24 +1,25 @@
 """An edit job, run by a worker of the ``media`` pool from start to end. Added in 0.2.0.
 
 The worker copies the input into a scratch directory of the job's own, edits it as the
-job's request says (``request.edit``, see ``core.edits``) once its probe shows that the output
-fits in the tenant's storage (``workers.output_room``), and checks the output
+job's request says (``request.edit``, see ``core.edits``) once its probe shows that the outputs
+fit in the tenant's storage (``workers.output_room``), and checks each output
 (``media.edit``: format, decoded length, silent and beeped ranges measured). Then, in
-one transaction: the job's result (conditional on the job still being ours), the output
+one transaction: the job's result (conditional on the job still being ours), each output
 as a file (``role: edited``, ``derived_from`` the input), the decoded duration as the
 input's probe when it had none, a usage record (``kind: edit``), with ``delete_source``
 the deletion of the input and of every file that holds its audio (``store.repos.
 deletions``: tombstones and a receipt), with ``retime_transcript_id`` the input's
-transcript on the output's timeline (``workers.edit_transcript``; with ``delete_source``
+transcript on the outputs' timeline (``workers.edit_transcript``; with ``delete_source``
 the old one goes with the input), the ``job.succeeded`` outbox event and the job event.
 After the commit the deleted files' blobs are removed and the receipt completed
 in a short transaction of its own; a blob that cannot be removed belongs to no live
 file, and the blob sweep removes it. Nothing is reported done that was not checked; a
 failure leaves no output behind and deletes nothing.
 
-The result: ``output_file_ids`` (one), ``outputs`` (its format), ``time_map``
-(``core.timemap``), ``applied`` (the ranges as they ran), ``verification`` (what the
-check measured), ``source_deleted``, ``deletion_receipt`` and ``retimed_transcript_id``.
+The result: ``output_file_ids`` (one, or with ``channels: split`` one per channel in channel
+order), ``outputs`` (their formats), ``time_map`` (``core.timemap``; every output shares it),
+``applied`` (the ranges as they ran), ``verification`` (what the checks measured, the worst of
+them), ``source_deleted``, ``deletion_receipt`` and ``retimed_transcript_id``.
 Warnings: ``range_clamped`` (a range ended after the recording), ``source_in_use`` (another
 job reads the input or a file that goes with it: nothing was deleted), ``text_not_trimmed``
 (segments of the new transcript that may hold what a range removed).
@@ -42,6 +43,7 @@ from specivo_speech.core.errors import FileInUse, InvalidJobRequest, MediaRefuse
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.media.convert import Output
 from specivo_speech.media.edit import Edited, edit
 from specivo_speech.media.policy import Hooks, MediaPolicy
 from specivo_speech.media.room import require_room
@@ -101,9 +103,9 @@ def _warnings(edited: Edited, kept_source: bool, carried: Carried | None) -> lis
     return found
 
 
-def _time_map(job: JobRow, edited: Edited, output_id: uuid.UUID) -> dict[str, Any]:
+def _time_map(job: JobRow, edited: Edited, ids: list[uuid.UUID]) -> dict[str, Any]:
     return timemap.for_edit(
-        timemap.Ids(job.id, job.input_file_id, output_id),
+        timemap.Ids(job.id, job.input_file_id, ids[0] if len(ids) == 1 else None),
         source_duration_ms=edited.source.duration_ms or 0,
         output_duration_ms=edited.output.info.duration_ms or 0,
         ranges=[(str(r.action), r.start_ms, r.end_ms) for r in edited.applied.ranges],
@@ -112,12 +114,19 @@ def _time_map(job: JobRow, edited: Edited, output_id: uuid.UUID) -> dict[str, An
 
 def result_of(done: _Done) -> dict[str, Any]:
     """The job's result before any deletion (``source_deleted`` false)."""
-    edited, stored = done.edited, done.stored
-    out = edited.output
-    described = {"file_id": str(stored.file_id), "channel": None, **out.format.describe()}
+    edited = done.edited
+    outputs = [
+        {
+            "file_id": str(blob.file_id),
+            "channel": out.channel,
+            **out.format.describe(),
+            "duration_ms": out.info.duration_ms,
+        }
+        for out, blob in zip(edited.outputs, done.stored, strict=True)
+    ]
     return {
-        "output_file_ids": [str(stored.file_id)],
-        "outputs": [{**described, "duration_ms": out.info.duration_ms}],
+        "output_file_ids": [str(blob.file_id) for blob in done.stored],
+        "outputs": outputs,
         "time_map": done.time_map,
         "applied": [r.to_json() for r in edited.applied.ranges],
         "verification": edited.verification,
@@ -131,7 +140,7 @@ def result_of(done: _Done) -> dict[str, Any]:
 class _Done:
     options: edits.EditOptions
     edited: Edited
-    stored: StoredOutput
+    stored: list[StoredOutput]  # one per output, in their order
     time_map: dict[str, Any]
     carried: Carried | None = None  # with ``retime_transcript_id``
 
@@ -142,8 +151,9 @@ class _Made:
 
     options: edits.EditOptions
     edited: Edited
+    output_ids: list[uuid.UUID]
     time_map: dict[str, Any]
-    old: transcripts.Source | None = None
+    old: edit_transcript.Found | None = None
     retimed: Retimed | None = None
 
 
@@ -196,7 +206,8 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> deletions.Deletio
             raise SourceMissing("the job's input file was deleted while it was edited")
         if source.media is None:
             files.set_media(conn, tenant, source.id, edited.source.to_json())
-        _create_output(conn, job, source, edited, done.stored)
+        for output, blob in zip(edited.outputs, done.stored, strict=True):
+            _create_output(conn, job, source, output, blob)
         if carried is not None:
             edit_transcript.still_there(conn, tenant, carried.old_id)
             transcripts.create(conn, tenant, carried.new)
@@ -215,7 +226,7 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> deletions.Deletio
             kind=pools.EDIT,
             key_id=job.key_id,
             job_id=job.id,
-            audio_ms=edited.output.info.duration_ms or 0,
+            audio_ms=sum(out.info.duration_ms or 0 for out in edited.outputs),  # as a split conversion
             compute_ms=int(edited.tool_secs * 1000),
             device="cpu",
         )
@@ -228,7 +239,7 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> deletions.Deletio
     return deletion
 
 
-def _create_output(conn: Connection, job: JobRow, source: FileRow, edited: Edited, blob: StoredOutput) -> None:
+def _create_output(conn: Connection, job: JobRow, source: FileRow, output: Output, blob: StoredOutput) -> None:
     files.create_derived(
         conn,
         TenantContext(job.tenant_id),
@@ -239,7 +250,7 @@ def _create_output(conn: Connection, job: JobRow, source: FileRow, edited: Edite
             blob_key=blob.key,
             size=blob.blob.size,
             sha256=blob.blob.sha256,
-            media=edited.output.info.to_json(),
+            media=output.info.to_json(),
             keep_secs=stored_secs(job.request, "output_days"),
         ),
     )
@@ -257,17 +268,19 @@ def _run(
 
 
 def _store(job: JobRow, worker_id: uuid.UUID, blobs: TenantBlobs, made: _Made) -> deletions.Deletion | None:
-    """The output's and the new transcript's content, then the finishing transaction; when
-    that fails neither content stays."""
+    """The outputs' and the new transcript's content, then the finishing transaction; when
+    that fails none of it stays."""
     keys: list[str] = []
     try:
-        stored = store_output(blobs, made.edited.output.path, uuid.UUID(made.time_map["output_file_id"]))
-        keys.append(stored.key)
+        stored: list[StoredOutput] = []
+        for output, file_id in zip(made.edited.outputs, made.output_ids, strict=True):
+            stored.append(store_output(blobs, output.path, file_id))
+            keys.append(stored[-1].key)
         carried = None
         if made.old is not None and made.retimed is not None:
             new = write_transcript(job, blobs, made.retimed.document)
             keys.append(new.blob_key)
-            carried = Carried(made.old.id, new, made.retimed.not_trimmed)
+            carried = Carried(made.old.row.id, new, made.retimed.not_trimmed)
         return _finish(job, worker_id, _Done(made.options, made.edited, stored, made.time_map, carried))
     except BaseException as exc:
         if commit_outcome_unknown(exc):
@@ -297,15 +310,16 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
         copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
         room = OutputRoom(job, worker_id, source, policy, partial(output_sizes.edit_bytes, asked), asked.stream)
         options, edited = _run(job, source, work, room, stop)
-        mapped = _time_map(job, edited, new_id())
+        ids = [new_id() for _ in edited.outputs]
+        mapped = _time_map(job, edited, ids)
         retimed = None
         if old is not None:
             stop.check()
-            retimed = edit_transcript.carry(blobs, old, job, mapped)
+            retimed = edit_transcript.carry(blobs, old, job, (mapped, ids[0]))
         # Finishing: a lost lease or a cancel stops it here, before anything is stored.
         stop.finishing.set()
         stop.check_finishing()
-        deletion = _store(job, worker_id, blobs, _Made(options, edited, mapped, old, retimed))
+        deletion = _store(job, worker_id, blobs, _Made(options, edited, ids, mapped, old, retimed))
     if deletion is not None:
         finish_deletion(blobs, deletion)
     log.info("Job %s edited (%d ranges, %.1fs of tools)", job.id, len(edited.applied.ranges), edited.tool_secs)

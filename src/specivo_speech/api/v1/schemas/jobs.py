@@ -190,8 +190,8 @@ class JobOutput(ResponseModel):
     channel: int | None = Field(
         default=None, description="With `channels: split`: the source channel it holds, from 0; else null."
     )
-    container: str = open_string(("webm", "ogg", "m4a", "flac"), "The output's container.")
-    codec: str = open_string(("opus", "aac", "flac"), "The output's codec, as a probe names it.")
+    container: str = open_string(("webm", "ogg", "m4a", "flac", "mp3", "wav"), "The output's container.")
+    codec: str = open_string(("opus", "aac", "flac", "mp3", "pcm_s16le"), "The output's codec, as a probe names it.")
     sample_rate: int
     channels: int
     bitrate_kbps: int | None = Field(default=None, description="The target bit rate of a lossy codec.")
@@ -222,7 +222,9 @@ class TimeMap(ResponseModel):
     job_id: uuid.UUID
     source_file_id: uuid.UUID | None
     output_file_id: uuid.UUID | None = Field(
-        default=None, description="The output the map is for, when the job wrote one output."
+        default=None,
+        description="The output the map is for, when the job wrote one output; null with several "
+        "(`channels: split`), which share it.",
     )
     source_duration_ms: int | None = Field(description="Null when the source's duration is not known.")
     output_duration_ms: int
@@ -282,7 +284,7 @@ class JobResult(ResponseModel):
     output_file_ids: list[uuid.UUID] | None = Field(
         default=None,
         description="Conversions: the output files (`role: converted`), one, or one per channel in channel order "
-        "with `channels: split`. Edits: the one output (`role: edited`). Added in 0.2.0.",
+        "with `channels: split`. Edits: the same with `role: edited` (several since 0.4.0). Added in 0.2.0.",
     )
     outputs: list[JobOutput] | None = Field(
         default=None,

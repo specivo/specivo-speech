@@ -303,8 +303,9 @@ Read by daemons with the `media` pool. `MEDIA_SANDBOX` is also read by the realt
 [The media sandbox](../security/media-sandbox.md). The same limits apply to the prepare stage of
 a transcription and to [conversion jobs](../integrators/conversions.md) (added in 0.2.0): each
 output of a conversion, and its decode check, gets the time and CPU limits of a conversion; its
-size is capped at the preset's largest size for the file's time budget, and all outputs of a job
-share `MEDIA_MAX_OUTPUT_BYTES` and twice one output's time.
+size is capped at the format's largest size for the file's time budget, and all outputs of a job
+share `MEDIA_MAX_OUTPUT_BYTES` and twice one output's time. The same holds for an edit with one output
+per channel (added in 0.4.0).
 
 | Setting | Default | Meaning |
 |---|---|---|

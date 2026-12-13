@@ -33,7 +33,8 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" "$SPEECH_URL/v1/capabilities"
 
 The answer lists the models the running workers can use, every language with the recognisers
 and aligners that cover it, whether diarization is available, the upload limit, and (added in
-0.3.0) which conversion presets the media workers can write (`conversion_presets`). A request
+0.3.0) which conversion presets the media workers can write (`conversion_presets`), since 0.4.0 also which
+other formats (`conversion_formats`). A request
 that this deployment cannot serve is refused when you submit it, so this call is optional, but
 it lets you show users the right choices.
 

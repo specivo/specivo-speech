@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from specivo_speech.core.conversions import ENCODERS, MUXERS, no_muxer
+from specivo_speech.core.conversions import ENCODERS, MUXERS, TAKES_OUTPUTS, no_muxer
 from specivo_speech.core.settings import DaemonSettings
 from specivo_speech.media import encoders, runner
 from specivo_speech.queue.config import QueueConfig
@@ -60,7 +60,7 @@ def test_a_media_daemon_records_what_its_ffmpeg_has(north: Tenant, base: Path, m
     recorded = _recorded(me.worker_id)
     assert recorded is not None and "flac" in recorded
     assert set(recorded) == me.encoders  # what the worker itself goes by
-    assert set(recorded) <= ENCODERS | {no_muxer(m) for m in MUXERS}
+    assert set(recorded) <= ENCODERS | {no_muxer(m) for m in MUXERS} | {TAKES_OUTPUTS}
 
 
 def test_what_the_daemon_found_is_what_it_records(
@@ -69,6 +69,7 @@ def test_what_the_daemon_found_is_what_it_records(
     monkeypatch.setattr(encoders, "available", lambda workdir: frozenset({"flac", "libopus", no_muxer("webm")}))
     assert _recorded(_start(monkeypatch).worker_id) == ["-webm", "flac", "libopus"]
     assert "are refused: playback, playback-aac" in caplog.text
+    assert "of these formats, which are refused: opus in webm, opus in ogg, aac in m4a" in caplog.text
 
 
 def test_a_daemon_without_the_media_pool_records_nothing(base: Path, monkeypatch: pytest.MonkeyPatch) -> None:

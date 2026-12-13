@@ -5,7 +5,9 @@ The transcript must be the tenant's, still hold its content, be on the edited fi
 parse (413 ``too_large``: ``MAX_RETIME_BYTES``, or ``TRANSCRIPT_RENDER_MAX_MB`` when that is
 less); every other problem is a 422 ``invalid_params``. The media worker parses the document once and checks it again
 (``workers.edit_transcript``); here its timeline comes from the job that made it, so a submit
-reads no transcript.
+reads no transcript. The outputs of an edit with ``channels: split`` share one timeline: its
+new transcript is accepted for every one of them, not only the first, which it names
+(``store.repos.jobs.timeline_files``).
 """
 
 from __future__ import annotations
@@ -20,25 +22,12 @@ from specivo_speech.core import edits
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos import jobs, transcripts
-from specivo_speech.store.rows import TranscriptRow
 
 FIELD = "retime_transcript_id"
 
 
 def _refused(message: str) -> ApiError:
     return invalid_params([field_error(FIELD, message)])
-
-
-def timeline_of(conn: Connection, tenant: TenantContext, row: TranscriptRow) -> uuid.UUID | None:
-    """The file whose playback the transcript's times match (``source.timeline.file_id``): the
-    output of the edit that re-timed it, else the file its job transcribed."""
-    job = jobs.get(conn, tenant, row.job_id)
-    if job is None:
-        return None
-    result = job.result or {}
-    if result.get("retimed_transcript_id") == str(row.id):
-        return uuid.UUID(result["output_file_ids"][0])
-    return job.input_file_id
 
 
 def check(
@@ -54,7 +43,7 @@ def check(
         raise _refused("No such transcript.")
     if row.deleted_at is not None:
         raise _refused("The transcript was deleted.")
-    if timeline_of(conn, tenant, row) != file_id:
+    if file_id not in jobs.timeline_files(conn, tenant, row.id, row.job_id):
         raise _refused("The transcript is not on this file's timeline (`source.timeline.file_id`).")
     limit = min(edits.MAX_RETIME_BYTES, settings.transcript_render_max_mb * 1024 * 1024)
     if row.json_bytes > limit:

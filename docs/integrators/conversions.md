@@ -49,6 +49,66 @@ like transcriptions.
 Metadata (titles, device names, locations), chapters, video, subtitles and data streams are
 never copied into an output.
 
+### A format of your own
+
+*Added in 0.4.0.*
+
+When no preset fits, send a `format` instead of the `preset`. Only `codec` is required:
+
+```json
+{"file_id": "FILE_ID", "format": {"codec": "mp3", "sample_rate": 44100, "bitrate_kbps": 128}, "channels": "keep"}
+```
+
+| `codec` | `container` | Default `sample_rate` | Default `bitrate_kbps` | What it is |
+|---|---|---|---|---|
+| `opus` | `webm` (default), `ogg` | 48000 | 32 per channel | Small, for browsers and chat |
+| `aac` | `m4a` | 44100 | 64 per channel | AAC-LC, index at the front |
+| `mp3` | `mp3` | 44100 | 64 per channel | Constant bit rate, plays everywhere |
+| `flac` | `flac` | the source's | none | Lossless; 16 bit from a 16-bit source, else 24 |
+| `pcm_s16le` | `wav` | the source's | none | Uncompressed, 16 bit |
+
+The bit rates, of all channels of a file together:
+
+| Codec | Sample rate | `bitrate_kbps` |
+|---|---|---|
+| `opus` | 16000 | 24, 32, 48, 64 |
+| `opus` | 24000 | 24, 32, 48, 64, 96 |
+| `opus` | 48000 | 24, 32, 48, 64, 96, 128 |
+| `aac` | 22050 | 48, 64, 96, 128 |
+| `aac` | 24000 | 48, 64, 96, 128 |
+| `aac` | 32000 | 48, 64, 96, 128, 160, 192 |
+| `aac` | 44100 | 64, 96, 128, 160, 192, 256 |
+| `aac` | 48000 | 64, 96, 128, 160, 192, 256 |
+| `mp3` | 16000 | 48, 64, 96, 128, 160 |
+| `mp3` | 22050 | 48, 64, 96, 128, 160 |
+| `mp3` | 24000 | 48, 64, 96, 128, 160 |
+| `mp3` | 32000 | 48, 64, 96, 128, 160, 192, 256, 320 |
+| `mp3` | 44100 | 48, 64, 96, 128, 160, 192, 256, 320 |
+| `mp3` | 48000 | 48, 64, 96, 128, 160, 192, 256, 320 |
+
+`flac` and `pcm_s16le` take a `sample_rate` of 8000, 16000, 22050, 24000, 32000, 44100, 48000 or
+96000 and no bit rate. Left out, it is the source's rate, at most 192000 (48000 when the source
+states none).
+
+- Anything else is `422 invalid_params` on the field (`format.bitrate_kbps`) with the allowed
+  values in the message. So is a `preset` and a `format` together, or neither.
+- **`channels` alone says how many channels a file has**, with a preset and with a format: `mono`
+  and `split` write one, `keep` the source's, at most 2 for `opus`, `aac` and `mp3` (more are
+  mixed down) and 8 for `flac` and `pcm_s16le`. There is no channel count in `format`. The job's
+  `result.outputs[].channels` has the number.
+- **Opus at 16000 or 24000** is encoded from audio at that rate. Every Opus file is decoded at
+  48 kHz, so `result.outputs[].sample_rate` is 48000 all the same.
+- **MP3** files carry the encoder's delay and padding in their header, so a player that reads it
+  starts at the source's first sample. The encoder writes its own name and version into the file;
+  it has no other tags.
+- **AAC** files may be up to one frame (46 ms) longer than the audio: the last frame is full.
+- **WAV** files take 346 MB per hour and channel at 48 kHz. Above 4 GB, where the size no longer fits
+  in a WAV header, the file is written as RF64, which ffmpeg and most editors read. The operator's
+  `MEDIA_MAX_OUTPUT_BYTES` (4 GiB by default) has to allow it.
+- In the job, `request.conversion.preset` is `custom` and `request.conversion.format` is the format
+  with its defaults. An unset `bitrate_kbps` of a lossy codec stays `null` there: it depends on the
+  channels, and `result.outputs[]` has the number.
+
 ### Which presets this deployment can write
 
 Added in 0.3.0. A preset needs an encoder and a container format (a muxer) in the media workers'
@@ -80,14 +140,31 @@ Each media worker looks for them when it starts, and `GET /v1/capabilities` show
 
 Both fields are open strings: treat an unknown value as unknown.
 
+Since 0.4.0 `conversion_formats` does the same for [your own formats](#a-format-of-your-own): one
+entry per codec and container, with the table above and a `status`:
+
+```json
+"conversion_formats": [
+  {"codec": "mp3", "container": "mp3", "status": "available", "default_sample_rate": 44100,
+   "default_kbps_per_channel": 64,
+   "sample_rates": [{"sample_rate": 16000, "bitrates_kbps": [48, 64, 96, 128, 160]}, "..."]}
+]
+```
+
+MP3 needs the encoder `libmp3lame` and the muxer `mp3`, WAV `pcm_s16le` and `wav`; the others
+need what their preset needs. A format is also `unavailable` while a media worker of a release before
+0.4.0 runs. A request for it answers `422 preset_unavailable` with `details.preset: "custom"`,
+`details.codec` and `details.container`.
+
 ## Options
 
 | Field | Values | Default |
 |---|---|---|
-| `preset` | `playback`, `playback-aac`, `recognition`, `archive` | Required |
+| `preset` | `playback`, `playback-aac`, `recognition`, `archive` | Required without a `format` |
+| `format` | `{codec, container, sample_rate, bitrate_kbps}`, instead of `preset` (added in 0.4.0, see [A format of your own](#a-format-of-your-own)) | None |
 | `container` | `webm`, `ogg`; `playback` only | `webm` for `playback` |
 | `channels` | `mono`, `keep`, `split` | `keep` for `archive`, else `mono` |
-| `loudness` | `none`, `speech`; playback presets only | `none` |
+| `loudness` | `none`, `speech`; playback presets and lossy formats only | `none` |
 | `stream` | Which audio stream, from 0, counting audio streams only | 0 |
 | `start_ms`, `end_ms` | A clip, in milliseconds of the source; `end_ms` at least 100 ms after `start_ms` | The whole stream |
 | `priority` | 0 to 9, up to the tenant's maximum | 5 |
@@ -96,14 +173,14 @@ Both fields are open strings: treat an unknown value as unknown.
 | `client_ref`, `metadata` | Your own reference and JSON, returned unchanged | None |
 
 - **`channels`:** `mono` mixes down to one channel. `keep` keeps the source's channels, at
-  most 2 for the playback presets (more are mixed down to stereo, and the bit rate doubles) and
-  8 for the archive; recognition audio is always mono. `split` writes one mono output per
+  most 2 for the playback presets and lossy formats (more are mixed down to stereo, and the default
+  bit rate doubles) and 8 for the archive and lossless formats; recognition audio is always mono. `split` writes one mono output per
   channel of the stream, in channel order, for two-channel call recordings where each side has
   its own channel (at most 8 channels; more fail the job with `too_many_channels`).
 - **`loudness: speech`** normalises to about -16 LUFS (EBU R128, single pass, true peak
   -1.5 dBTP), so quiet and loud recordings play at a similar level. It is not offered for
-  `recognition` (models are trained on unprocessed speech) or `archive` (lossless means
-  unchanged).
+  `recognition` (models are trained on unprocessed speech), `archive` or a lossless format (lossless
+  means unchanged).
 - **A clip** holds the source from `start_ms` to `end_ms`, with the silence of a gap that it starts or
   ends in. Past the end of the recording it ends with it. A clip that starts at or after the end
   fails the job with `clip_out_of_range`. The whole file must still be within the deployment's
@@ -124,7 +201,7 @@ estimates, and since 0.3.0 the API skips them as the media worker does.
 
 Before the job succeeds, every output is checked:
 
-1. **Format.** A probe of the output shows exactly one stream, audio, with the preset's codec,
+1. **Format.** A probe of the output shows exactly one stream, audio, with the output's codec,
    sample rate and channel count.
 2. **It decodes.** The output is decoded from start to end. A file that does not decode fails.
 3. **It holds what its header says.** The decoded duration and the duration the container

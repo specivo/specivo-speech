@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import Field
 
 from specivo_speech.api.v1.schemas.common import ResponseModel, open_string
+from specivo_speech.api.v1.schemas.output_formats import FormatInfo
 
 KINDS = ("recognizer", "aligner", "diarizer", "vad", "language_id", "punctuator")
 
@@ -158,4 +159,9 @@ class Capabilities(ResponseModel):
     conversion_presets: list[PresetInfo] = Field(
         default_factory=list,
         description="The conversion presets and whether the media workers' ffmpeg can write each. Added in 0.3.0.",
+    )
+    conversion_formats: list[FormatInfo] = Field(
+        default_factory=list,
+        description="The custom output formats (`format` of a conversion or an edit's output): what each takes, and "
+        "whether the media workers can write it. Added in 0.4.0.",
     )

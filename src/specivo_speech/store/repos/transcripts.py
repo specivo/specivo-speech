@@ -72,6 +72,7 @@ class Source:
     """What the media worker may read of a transcript (its database role: these columns)."""
 
     id: uuid.UUID
+    job_id: uuid.UUID
     blob_key: str
     json_bytes: int
     deleted_at: datetime | None

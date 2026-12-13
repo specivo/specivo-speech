@@ -2,9 +2,8 @@
 
 Presets and options are ``core.conversions``. Unknown fields are refused with
 ``422 invalid_params`` like everywhere in ``/v1``; so is a combination the preset does
-not take (a `container` for anything but `playback`, `loudness: speech` for a preset
-that is not for playback, `channels: keep` for recognition audio, a clip shorter than
-100 ms).
+not take (a `container` for anything but `playback`, `loudness: speech` for a lossless output,
+`channels: keep` for recognition audio, a clip shorter than 100 ms).
 """
 
 from __future__ import annotations
@@ -19,8 +18,10 @@ from specivo_speech.api.v1.schemas.common import (
     RequestModel,
     ResponseModel,
     WebhookEndpointId,
+    not_null,
     open_string,
 )
+from specivo_speech.api.v1.schemas.output_formats import FORMAT_TEXT, CustomFormat, CustomFormatSettings
 from specivo_speech.api.v1.schemas.transcriptions import RETENTION_SOURCE_TEXT, SourceOnlyRetention, SourceRetention
 from specivo_speech.core.conversions import (
     MAX_CLIP_MS,
@@ -31,6 +32,7 @@ from specivo_speech.core.conversions import (
     Loudness,
     Preset,
 )
+from specivo_speech.core.output_formats import CUSTOM
 
 PRESET_TEXT = (
     "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). "
@@ -40,13 +42,13 @@ PRESET_TEXT = (
 )
 CHANNELS_TEXT = (
     "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the "
-    "source's channels, at most 2 for the playback presets (more are mixed down to stereo) and 8 for the "
-    "archive; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in "
-    "channel order, for two-channel call recordings."
+    "source's channels, at most 2 for the playback presets and lossy formats (more are mixed down to stereo) and 8 "
+    "for the archive and lossless formats; not for `recognition`. `split`: one mono output per channel of the stream "
+    "(at most 8), in channel order, for two-channel call recordings."
 )
 LOUDNESS_TEXT = (
     "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); "
-    "the playback presets only."
+    "the playback presets and, since 0.4.0, the lossy formats (`opus`, `aac`, `mp3`) only."
 )
 CLIP_TEXT = (
     "A clip of the stream, in milliseconds of the source. `start_ms` from 0, `end_ms` at least 100 ms "
@@ -58,7 +60,12 @@ CLIP_TEXT = (
 class ConversionOptions(RequestModel):
     """What to make of the file."""
 
-    preset: Preset = Field(description=PRESET_TEXT)
+    preset: Preset | None = Field(
+        default=None,
+        description=PRESET_TEXT + " Required without a `format`, and refused next to one.",
+        json_schema_extra=not_null,
+    )
+    format: CustomFormat | None = Field(default=None, description=FORMAT_TEXT)
     container: Container | None = Field(
         default=None, description="`playback` only: `webm` (default) or `ogg`; the codec is Opus either way."
     )
@@ -99,8 +106,11 @@ class ConversionRetention(ResponseModel):
 class ConversionSettings(ResponseModel):
     """A conversion as it runs: every default filled in at submit. Added in 0.2.0."""
 
-    preset: str = open_string(Preset, PRESET_TEXT)
-    container: str | None = open_string(Container, "`playback`: the container; null for the other presets.")
+    preset: str = open_string((*Preset, CUSTOM), PRESET_TEXT + " `custom`: the `format` (added in 0.4.0).")
+    format: CustomFormatSettings | None = Field(
+        default=None, description="The custom format, with `preset: custom`. Added in 0.4.0."
+    )
+    container: str | None = open_string(Container, "`playback`: the container; null for anything else.")
     channels: str = open_string(Channels, CHANNELS_TEXT)
     loudness: str = open_string(Loudness, LOUDNESS_TEXT)
     stream: int

@@ -25,7 +25,9 @@ Every error of `/v1` has the same body:
   `insufficient_scope`, `details.max_priority` on `priority_not_allowed`, and since 0.3.0
   `{quota, limit, used, unit}` on the quota and queue answers ([Rate limits and
   quotas](limits.md)), `details.max_bytes` on a transcript too large to render and
-  `details.preset` on `preset_unavailable`.
+  `details.preset` on `preset_unavailable` (since 0.4.0 `custom` for a format of your own, with
+  `details.codec` and `details.container`; and `details.channels` for an edit with `channels: split`
+  that a running media worker of an older release does not know).
 - `fields` lists invalid fields: where (`body`, `query`, `header`, `path`, `form`), which field,
   and a short `code`: `missing`, `unknown_field`, `invalid_type`, `invalid_value`, `too_short`,
   `too_long`, `out_of_range`, `invalid_json`.
@@ -46,7 +48,7 @@ Every error of `/v1` has the same body:
 | 410 | `transcript_expired`: the transcript was deleted by retention; `transcript_deleted`: it was deleted with `DELETE /v1/transcripts/{id}` (both added in 0.2.0, see [Retention](retention.md)) | No |
 | 413 | `too_large`: body, file or transcript rendering above the deployment's limit (`details.max_bytes` for a transcript); added in 0.3.0, with `details.quota`: a job whose audio alone passes an audio quota, a recognize call longer than the whole quota of the day (`recognize_seconds_per_day`), or a tenant's storage quota (`storage_gb`) | No; for `storage_gb` when `retryable` is true: only open conversions and edits are in the way, retry when they have ended |
 | 415 | `unsupported_media_type` | No |
-| 422 | `invalid_params` (with `fields`), `unsupported_language`, `language_detection_unavailable` (added in 0.2.0), `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed`, `invalid_ranges` (edits, added in 0.2.0), `preset_unavailable` (conversions and edits, added in 0.3.0: the media workers' ffmpeg lacks the preset's encoder or muxer; `details.preset`), `policy_forbids_remote` (added in 0.4.0: a pinned remote model the processing policy does not allow; `details.stage`, `details.model`, `details.vendor`, `details.level`: `deployment`, `request`, `key`, `tenant`, `credential` or `region`) | No |
+| 422 | `invalid_params` (with `fields`), `unsupported_language`, `language_detection_unavailable` (added in 0.2.0), `model_unavailable`, `alignment_unavailable`, `diarization_unavailable`, `priority_not_allowed`, `invalid_ranges` (edits, added in 0.2.0), `preset_unavailable` (conversions and edits, added in 0.3.0: the media workers' ffmpeg lacks the encoder or muxer of the preset or, since 0.4.0, of the `format`; `details.preset`), `policy_forbids_remote` (added in 0.4.0: a pinned remote model the processing policy does not allow; `details.stage`, `details.model`, `details.vendor`, `details.level`: `deployment`, `request`, `key`, `tenant`, `credential` or `region`) | No |
 | 429 | Added in 0.3.0. `rate_limited`: the key's or tenant's requests per minute, the webhook `test`/`redeliver` limit, or too many failed keys from your address; `queue_full`: the tenant's or the pool's queue limits (`Retry-After` follows the pace of the tenant's own jobs, 5 seconds to 15 minutes); `quota_exceeded`: the tenant's audio of the UTC day or month, or its recognize seconds of the UTC day (`Retry-After` until the next UTC day or month; about a call's deadline when only recognize calls in progress are in the way). See [Rate limits and quotas](limits.md) | Yes, after `Retry-After` |
 | 500 | `internal_error` | Yes |
 | 503 | `not_ready` (no inference worker, or none of those that have the models the request needs; the database unavailable; recognize: the pinned models are loading), `busy` (too many uploads or renderings at once; no free database connection within the pool's wait; recognize: the model's waiting room is full, or too many calls of a tenant with a daily quota at the same moment), `webhooks_unavailable` (added in 0.2.0: the deployment has no secret key for webhooks, or webhooks are turned off), `remote_engines_unavailable` (added in 0.4.0: vendor credentials cannot be stored without the deployment's secret key) | Yes, after `Retry-After` |
@@ -80,8 +82,8 @@ exception is written only to the server log.
 | `file_too_large` | Larger than the deployment allows | No |
 | `media_limit_exceeded` | Probing or converting hit a time or memory limit | Maybe, on a less busy deployment |
 | `media_check_failed`, `media_failed` | The media step failed | Per `retryable` |
-| `stream_not_found`, `clip_out_of_range`, `too_many_channels` | A [conversion](conversions.md) asked for a stream, clip or split the file does not have (added in 0.2.0) | No |
-| `preset_unavailable` | Added in 0.3.0. The media worker's ffmpeg lacks the encoder or the muxer of the conversion's or edit's preset | No |
+| `stream_not_found`, `clip_out_of_range`, `too_many_channels` | A [conversion](conversions.md) or an [edit](edits.md) asked for a stream, clip or split the file does not have (added in 0.2.0) | No |
+| `preset_unavailable` | Added in 0.3.0. The media worker's ffmpeg lacks the encoder or the muxer of the conversion's or edit's preset or format | No |
 | `quota_exceeded` | Added in 0.3.0. Transcriptions: once probed, the recording's real length took the tenant past its daily or monthly audio quota, or, when it is longer than it counted at submit, past the audio it may have queued. Conversions and edits, since 0.4.0: the outputs expected once the input was probed do not fit in the storage quota; nothing was written ([Rate limits and quotas](limits.md#admission-at-submit)) | Later, with `POST /v1/jobs/{id}/retry` |
 | `range_out_of_bounds`, `range_too_short`, `beep_too_high` | An [edit's](edits.md) range starts after the end of the recording, is too short to verify in the output's codec, or its beep is above the output's band (added in 0.2.0) | No |
 | `handover_limit` | The job moved between worker pools too often | Report it |

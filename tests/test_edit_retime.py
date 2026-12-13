@@ -188,8 +188,8 @@ async def test_everything_removed_is_an_empty_transcript(client: AsyncClient, te
 async def test_an_edit_of_an_edit(client: AsyncClient, test_settings, tmp_path) -> None:
     """The second edit takes the first's transcript, which is on the first's output; the
     submit's idea of a transcript's timeline is the document's own, for both."""
-    from specivo_speech.api.v1.services.edit_retime import timeline_of
     from specivo_speech.core.tenant import TenantContext
+    from specivo_speech.store.repos import jobs as jobs_repo
     from specivo_speech.store.repos import transcripts as repo
 
     store = helpers.store_of(test_settings)
@@ -212,7 +212,8 @@ async def test_an_edit_of_an_edit(client: AsyncClient, test_settings, tmp_path) 
         with begin(tenant) as conn:
             row = repo.get(conn, tenant, uuid.UUID(transcript_id))
             assert row is not None
-            assert str(timeline_of(conn, tenant, row)) == document["source"]["timeline"]["file_id"]
+            (named,) = jobs_repo.timeline_files(conn, tenant, row.id, row.job_id)
+            assert str(named) == document["source"]["timeline"]["file_id"]
 
 
 async def test_what_was_removed_is_nowhere(

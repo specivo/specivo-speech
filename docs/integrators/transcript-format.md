@@ -107,7 +107,7 @@ A short English meeting with two speakers, recognised by `whisper-small`, aligne
 | `id`, `job_id`, `created_at` | The transcript, the job that made it, and when |
 | `complete` | `true` for a finished transcript |
 | `client_ref`, `metadata` | As submitted with the job; the service never reads them |
-| `source` | The file the job transcribed: `file_id`, `duration_ms`, `channels`, and `timeline`, the file whose playback the times refer to. In a re-timed transcript `duration_ms` is the edited file's, `timeline.file_id` that file, `timeline.edit_id` the edit job and `timeline.derived_from` the transcript it was made from |
+| `source` | The file the job transcribed: `file_id`, `duration_ms`, `channels`, and `timeline`, the file whose playback the times refer to. In a re-timed transcript `duration_ms` is the edited file's, `timeline.file_id` that file (of an edit with one output per channel the first; the times are those of all of them), `timeline.edit_id` the edit job and `timeline.derived_from` the transcript it was made from |
 | `request` | The effective options after defaults: language, tier, pins, `word_timings`, `diarization`, retention; with detection also `language_candidates`, `code_switching` and `models.recognition_by_language` (added in 0.2.0) |
 | `languages[]` | Each language with its speech time and share, largest first |
 | `stages[]` | What ran: one record per stage (see below) |

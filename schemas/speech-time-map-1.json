@@ -97,7 +97,7 @@
         }
       ],
       "default": null,
-      "description": "The output this map is for, when the job wrote one output. Null for a conversion with `channels: split` (every output shares the map).",
+      "description": "The output this map is for, when the job wrote one output. Null with several outputs (`channels: split`): every one shares the map.",
       "title": "Output File Id"
     },
     "source_duration_ms": {
