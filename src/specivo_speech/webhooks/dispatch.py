@@ -210,8 +210,8 @@ def claim(config: DeliveryConfig, batch: int, busy_tenants: Counter[uuid.UUID] |
     return claimed
 
 
-def _log_final_failure(delivery_id: uuid.UUID, attempts: int, error: str | None) -> None:
-    log.warning("Webhook delivery %s failed for good after %d attempts (%s)", delivery_id, attempts, error)
+def _log_final_failure(delivery_id: uuid.UUID, attempts: int, code: str | None) -> None:
+    log.warning("Webhook delivery %s failed for good after %d attempts (%s)", delivery_id, attempts, code)
 
 
 def _secrets(claimed: Claimed, box: SecretBox | None) -> list[bytes]:
