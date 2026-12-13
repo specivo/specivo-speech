@@ -262,7 +262,8 @@ def _decode(run: _Run, source: Path, stream: tuple[int, str], layout: Layout) ->
         raise MediaRefused("media_limit_exceeded", f"the decoded audio would take {cap} bytes")
     pcm = run.workdir / "edit-source.pcm"
     longest_ms = round(written_secs(run.secs) * 1000)
-    template = decode_template(stream[0], layout, longest_ms, run.policy.threads, stream[1])
+    # One thread: another takes from the memory that the silence of a gap needs.
+    template = decode_template(stream[0], layout, longest_ms, 1, stream[1])
     seconds = run.tool(ToolCall(Tool.FFMPEG, template, FILE_DECODE, run.pcm_limits(cap)), (source, pcm), "input")
     return edit_audio.adopt(pcm, cap, write=True), seconds
 

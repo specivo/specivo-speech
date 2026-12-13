@@ -153,7 +153,7 @@ failed the FLAC presets with `media_check_failed`, and the WebM and M4A outputs 
 without holding audio for it; such a source now converts on every preset. Transcripts and
 [edits](edits.md#the-files-timeline) count the same silence, so a time means the same moment in all
 three. ffmpeg holds the silence of one gap in memory: a single gap of more than about 10 minutes
-(stereo, sooner with more channels) fails with `media_limit_exceeded` at the default
+(stereo, sooner with more channels) may fail with `media_limit_exceeded` at the default
 `MEDIA_TOOL_MEMORY_MB`.
 
 A failed check fails the job with `media_check_failed` and keeps nothing: no output file, no

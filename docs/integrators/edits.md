@@ -63,7 +63,7 @@ it where the container marks it (an MP4 edit list, Opus pre-skip, MP3's gapless 
 that leaves out packets in silence) counts with its full length and is silence in the output, so a
 time read off a player or a transcript after a gap meets the same audio. An edit never works on a
 part of the recording: one that cannot be read to its end fails, with `media_check_failed` or
-`media_limit_exceeded` (a single gap of more than about 20 minutes, in stereo, at the operator's
+`media_limit_exceeded` (a single gap of more than about 10 minutes, in stereo, at the operator's
 default memory limit). Three cases differ from what a player shows:
 
 - **A video whose audio starts after its picture** (some screen and camera recordings): a player

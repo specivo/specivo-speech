@@ -197,17 +197,26 @@ def test_a_clock_that_goes_back_drops_nothing(work: Path) -> None:
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="macOS ignores the address space limit")
-@pytest.mark.parametrize(("gap_secs", "fits"), [(6900, True), (9000, False)])
-def test_a_gap_of_almost_two_hours_fits_in_the_default_memory(work: Path, gap_secs: int, fits: bool) -> None:
-    source = _input(work, media_samples.gapped(work.parent / "far.mka", 2, gap_secs))
-    with source.open("ab") as file:
-        file.truncate(20_000_000)  # its size allows the length
-    if fits:
-        made = prepare_recognition(source, work, POLICY).output.duration_ms or 0
-        assert abs(made - (gap_secs + 2) * 1000) < 100
-        return
+@pytest.mark.parametrize(("what", "fits", "too_long"), [("transcription", 3600, 9000), ("edit", 600, 1200)])
+def test_the_gaps_that_fit_in_the_default_memory(work: Path, what: str, fits: int, too_long: int) -> None:
+    """As ``MEDIA_TOOL_MEMORY_MB`` documents them, of stereo FLAC: the decoder that takes most."""
+
+    def made_ms(gap_secs: int) -> int:
+        mono = media_samples.gapped(work.parent / "mono.mka", 2, gap_secs)
+        source = work / "input"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(mono), "-ac", "2", "-c:a", "flac", "-f", "matroska", str(source)],
+            check=True,
+        )
+        with source.open("ab") as file:
+            file.truncate(20_000_000)  # its size allows the length
+        if what == "edit":
+            return _edited_ms(source) + 1000
+        return prepare_recognition(source, work, POLICY).output.duration_ms or 0
+
+    assert abs(made_ms(fits) - (fits + 2) * 1000) < 300
     with pytest.raises(MediaRefused) as caught:
-        prepare_recognition(source, work, POLICY)
+        made_ms(too_long)
     assert caught.value.code == "media_limit_exceeded"
 
 
