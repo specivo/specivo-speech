@@ -548,6 +548,7 @@ outbox_events = Table(
     UniqueConstraint("tenant_id", "id"),
     Index(
         "ix_outbox_events_undispatched",
+        "tenant_id",
         "id",
         postgresql_where=text("dispatched_at IS NULL"),
         sqlite_where=text("dispatched_at IS NULL"),

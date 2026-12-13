@@ -22,8 +22,8 @@ Which process exports what:
 - Housekeeper: the deployment-wide gauges read from the database every 15 seconds
   (``speech_jobs_queued``, ``speech_jobs_running``, ``speech_queued_audio_seconds``,
   ``speech_queue_oldest_wait_seconds``, ``speech_job_expired_leases``,
-  ``speech_workers_alive``, ``speech_webhook_pending``), ``speech_webhook_deliveries_total``,
-  ``speech_retention_deleted_total``.
+  ``speech_workers_alive``, ``speech_webhook_pending``, ``speech_webhook_suspended``),
+  ``speech_webhook_deliveries_total``, ``speech_retention_deleted_total``.
 - Every process: ``speech_build_info`` and the ``process_*`` metrics of the Prometheus
   client (memory, CPU, open files; on Linux).
 
@@ -161,7 +161,15 @@ EXPIRED_LEASES = Gauge(
 WORKERS_ALIVE = Gauge(
     "speech_workers_alive", "Workers heard from within 5 minutes.", ("pool", "kind"), registry=REGISTRY
 )
-WEBHOOK_PENDING = Gauge("speech_webhook_pending", "Webhook deliveries not yet sent.", registry=REGISTRY)
+WEBHOOK_PENDING = Gauge(
+    "speech_webhook_pending", "Webhook deliveries of active tenants not yet sent.", registry=REGISTRY
+)
+WEBHOOK_SUSPENDED = Gauge(
+    "speech_webhook_suspended",
+    "Webhook deliveries and events that wait for their suspended tenant.",
+    ("kind",),
+    registry=REGISTRY,
+)
 
 # -- stages and models ---------------------------------------------------------------
 
@@ -297,7 +305,7 @@ def label(value: object) -> str:
     return text if _LABEL.match(text) else OTHER
 
 
-def prime(metric: Counter | Histogram, label_sets: Iterable[Iterable[str]]) -> None:
+def prime(metric: Counter | Gauge | Histogram, label_sets: Iterable[Iterable[str]]) -> None:
     """Create each series of ``metric`` at 0 without counting anything (a histogram's
     ``_bucket``, ``_count`` and ``_sum`` alike), so the first event moves it from 0 to 1."""
     for values in label_sets:

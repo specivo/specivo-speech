@@ -5,7 +5,9 @@ Every ``WEBHOOK_POLL_SECS`` (and as soon as an attempt finishes):
 1. **Fan-out.** Undispatched outbox events are found across tenants; each is then taken
    in a transaction of its tenant (a row lock that skips one another housekeeper holds),
    one delivery is added per enabled endpoint subscribed to its type, with the body
-   rendered once, and the event is marked dispatched in the same transaction.
+   rendered once, and the event is marked dispatched in the same transaction. The tenants
+   take turns in a batch (``outbox.pending``). After a full batch the next pass follows at
+   once, with a claim and a look at the stop signal in between.
 2. **Claim.** Due deliveries of enabled endpoints are claimed with a lease, at most
    ``WEBHOOK_CONCURRENCY`` in flight in this housekeeper and
    ``WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT`` per endpoint over every housekeeper.
@@ -162,17 +164,29 @@ def _fan_out_one(found: PendingEvent) -> int:
     return made
 
 
-def fan_out(batch: int = _FAN_OUT_BATCH) -> int:
-    """One pass over the undispatched events; returns the deliveries made."""
+@dataclass(frozen=True, slots=True)
+class FanOut:
+    made: int  # deliveries
+    more: bool  # the batch was full and got somewhere: there may be more events now
+
+
+def fan_out_batch(batch: int = _FAN_OUT_BATCH) -> FanOut:
+    """One batch of the undispatched events."""
     with begin() as conn:
         found = outbox.pending(conn, batch)
-    made = 0
+    made = failed = 0
     for event in found:
         try:
             made += _fan_out_one(event)
         except Exception as exc:
+            failed += 1
             log.warning("Could not fan out event %s: %s", event.id, type(exc).__name__)
-    return made
+    return FanOut(made, len(found) >= batch and failed < len(found))
+
+
+def fan_out(batch: int = _FAN_OUT_BATCH) -> int:
+    """One batch; returns the deliveries made."""
+    return fan_out_batch(batch).made
 
 
 # -- 2. and 3. claim and attempt ------------------------------------------------------
@@ -357,19 +371,23 @@ class Dispatcher:
             self._thread.join(timeout)
         self._pool.shutdown(wait=True, cancel_futures=True)
 
-    def run_once(self) -> None:
-        fan_out()
+    def run_once(self) -> bool:
+        """One batch of events, then claims for the free slots; whether events are left, so
+        that the next pass should follow at once."""
+        more = fan_out_batch(_FAN_OUT_BATCH).more
         self._in_flight = {f: t for f, t in self._in_flight.items() if not f.done()}
         free = self.config.concurrency - len(self._in_flight)
         if free > 0:
             for claimed in claim(self.config, free, Counter(self._in_flight.values())):
                 self._in_flight[self._pool.submit(_deliver_logged, claimed, self.config)] = claimed.tenant_id
         self.passes += 1
+        return more
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                self.run_once()
+                if self.run_once():
+                    continue
             except Exception as exc:
                 log.warning("Webhook housekeeping failed: %s", type(exc).__name__)
             if self._in_flight:

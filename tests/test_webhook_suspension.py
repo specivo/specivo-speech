@@ -4,24 +4,31 @@ being deleted never go out. Neither holds up the other tenants."""
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import timedelta
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 
+from specivo_speech.core import metrics
 from specivo_speech.core.ids import new_id
+from specivo_speech.housekeeper.gauges import QueueGauges
+from specivo_speech.queue.failures import job_cancelled
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import clock, outbox, tenants, webhook_deliveries, webhook_endpoints
+from specivo_speech.store.repos import clock, jobs, outbox, tenants, webhook_deliveries, webhook_endpoints
 from specivo_speech.store.tables import outbox_events
+from specivo_speech.store.tables import tenants as tenants_table
 from specivo_speech.store.tables import webhook_deliveries as deliveries_table
 from specivo_speech.store.tables import webhook_endpoints as endpoints_table
 from specivo_speech.store.types import utc_after
 from specivo_speech.webhooks import dispatch
+from tests import v1
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.webhook_receiver import Receiver, Reply, running_receiver
 from tests.webhooks_kit import config, local_settings, register, set_delivery, set_endpoint
@@ -30,6 +37,7 @@ from tests.webhooks_kit import config, local_settings, register, set_delivery, s
 pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 EVENTS = ["file.deleted"]
+_ALL = webhook_deliveries.DeliveryFilter()
 
 
 @pytest.fixture
@@ -41,6 +49,14 @@ def test_settings(tmp_path):
 def receiver() -> Iterator[Receiver]:
     with running_receiver() as r:
         yield r
+
+
+@pytest.fixture(autouse=True)
+def _no_purge_left() -> Iterator[None]:
+    """A tenant left ``deleting`` would keep the migration tests from downgrading."""
+    yield
+    with guard.unguarded(), begin() as conn:
+        conn.execute(update(tenants_table).where(tenants_table.c.status == "deleting").values(status="active"))
 
 
 def _status(tenant: Tenant, status: str) -> None:
@@ -99,6 +115,125 @@ async def test_the_pending_gauge_leaves_out_what_waits_for_an_activation(client,
         with begin() as conn:
             counted.append(webhook_deliveries.count_pending(conn))
     assert counted == [2, 1, 2]
+
+
+def test_what_waits_for_an_activation_has_a_gauge_of_its_own(north: Tenant, south: Tenant):
+    new = webhook_endpoints.NewEndpoint(new_id(), "https://example.com/h", None, EVENTS, "v1.k.s")
+    with begin(north.context) as conn:
+        endpoint = webhook_endpoints.create(conn, north.context, new)
+        for _ in range(2):
+            delivery = webhook_deliveries.NewDelivery(endpoint.id, new_id(), "file.deleted", None, "{}")
+            webhook_deliveries.add(conn, north.context, delivery)
+    for tenant in (north, north, north, south):
+        _event(tenant, "x")
+    read = []
+    for status in ("active", "suspended", "deleting"):  # a purge's are deleted, not waiting
+        _status(north, status)
+        assert QueueGauges().refresh()
+        gauge = metrics.WEBHOOK_SUSPENDED
+        read.append(tuple(gauge.labels(kind)._value.get() for kind in ("deliveries", "events")))
+    assert read == [(0, 0), (2, 3), (0, 0)]
+
+
+# -- a backlog that comes back ------------------------------------------------------------
+
+
+def _undispatched(tenant: Tenant) -> list[uuid.UUID]:
+    return [e["id"] for e in _rows(outbox_events, tenant) if e["dispatched_at"] is None]
+
+
+async def test_a_returning_backlog_leaves_the_others_their_places(client, receiver, north, south):
+    await _endpoints(client, receiver)
+    _status(north, "suspended")
+    backlog = [_event(north, f"north-{i}") for i in range(12)]
+    _status(north, "active")
+    first, second = _event(south, "south-0"), _event(south, "south-1")  # newer than all of north's
+    assert dispatch.fan_out(batch=5) == 5
+    assert _undispatched(south) == [] and _undispatched(north) == backlog[3:]  # what south left, in order
+    assert dispatch.fan_out(batch=5) == 5  # alone: the whole batch
+    assert _undispatched(north) == backlog[8:]
+    with begin() as conn:
+        sent = [e.event_id for e in webhook_deliveries.page(conn, south.context, _ALL, before=None, limit=9)]
+    assert sorted(sent) == [first, second]
+
+
+def test_the_tenants_take_turns_in_a_batch(north: Tenant, south: Tenant):
+    for name in ("a", "b", "c"):
+        _event(north, name)
+    _event(south, "d")
+    norths = _undispatched(north)
+    with begin() as conn:
+        whole = outbox.pending(conn)
+        assert [e.tenant_id for e in whole] == [north.id, south.id, north.id, north.id]
+        assert [e.id for e in whole if e.tenant_id == north.id] == norths
+        assert outbox.pending(conn, 3) == whole[:3]
+        assert outbox.pending(conn, 1) == whole[:1]  # more tenants than places: the oldest event
+
+
+async def test_the_loop_goes_on_while_batches_are_full(client, receiver, north, monkeypatch):
+    await register(client, receiver.url, events=EVENTS, headers=auth_headers())
+    for i in range(7):
+        _event(north, str(i))
+    monkeypatch.setattr(dispatch, "_FAN_OUT_BATCH", 2)
+    dispatcher = dispatch.Dispatcher(config(poll_secs=30.0))
+    claims: list[int] = []
+    monkeypatch.setattr(dispatch, "claim", lambda *_: claims.append(len(_undispatched(north))) or [])
+    dispatcher.start()
+    try:
+        deadline = time.monotonic() + 10
+        while len(claims) < 4 and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        dispatcher.stop()
+    assert claims == [5, 3, 1, 0]  # a claim after every batch, and no wait between them
+
+
+async def test_a_batch_that_gets_nowhere_is_not_repeated_at_once(client, receiver, north, monkeypatch):
+    await register(client, receiver.url, events=EVENTS, headers=auth_headers())
+    for i in range(3):
+        _event(north, str(i))
+    assert dispatch.fan_out_batch(1).more
+    assert not dispatch.fan_out_batch(5).more  # not full
+    _event(north, "broken")
+
+    def broken(_: Any) -> int:
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(dispatch, "_fan_out_one", broken)
+    assert not dispatch.fan_out_batch(1).more
+
+
+# -- suspending and activating -------------------------------------------------------------
+
+
+@pytest.mark.pg_only  # row locks
+async def test_a_suspension_and_a_cancel_do_not_deadlock(client, north):
+    """The cancel holds its job, which the suspension parks; its event refers to the tenant,
+    whose row the suspension holds."""
+    job = uuid.UUID((await v1.create_job(client))["id"])
+
+    def suspend() -> None:
+        _status(north, "suspended")
+
+    with ThreadPoolExecutor(1) as pool:
+        with begin(north.context) as conn:
+            cancelled = jobs.cancel(conn, north.context, job)
+            assert cancelled is not None and cancelled[0] == "cancelled"
+            suspended = pool.submit(suspend)
+            assert not wait([suspended], timeout=0.5).done  # it waits for the job's row
+            job_cancelled(conn, north.context, job, "api")
+        suspended.result(timeout=20)
+
+
+@pytest.mark.pg_only
+@pytest.mark.parametrize("status", ["suspended", "active"])
+def test_a_change_of_status_does_not_hold_up_the_tenants_events(north: Tenant, status):
+    with ThreadPoolExecutor(1) as pool, begin() as conn:
+        assert tenants.set_status(conn, north.id, status)
+        assert pool.submit(_event, north, "meanwhile").result(timeout=5)
+
+
+# -- the claim ----------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("status", ["suspended", "deleting"])

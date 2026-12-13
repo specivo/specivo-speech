@@ -1333,6 +1333,15 @@
           },
           "expr": "max (speech_webhook_pending)",
           "legendFormat": "pending"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (kind) (speech_webhook_suspended)",
+          "legendFormat": "suspended tenants: {{kind}}"
         }
       ]
     },

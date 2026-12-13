@@ -51,10 +51,15 @@ def set_status(conn: Connection, tenant_id: uuid.UUID, status: str) -> bool:
     jobs are parked or returned to the queue (``parking``) in the same transaction. Its webhook
     deliveries and events wait while it is suspended (``outbox.pending``,
     ``webhook_deliveries.claim_due``); the time it was suspended does not count as a time its
-    receivers failed (``webhook_endpoints.forget_failures``)."""
+    receivers failed (``webhook_endpoints.forget_failures``).
+
+    The row is locked ``FOR NO KEY UPDATE``, as the UPDATE locks it: inserts that reference the
+    tenant go on. Blocking them would deadlock with a cancel, which holds its job's row (that
+    ``parking.park`` waits for) when it inserts its event."""
     if status not in _SETTABLE_STATUSES:
         raise ValueError(f"status must be one of {', '.join(_SETTABLE_STATUSES)}")
-    before = one_or_none(conn, select(tenants).where(tenants.c.id == tenant_id).with_for_update(), TenantRow)
+    own = select(tenants).where(tenants.c.id == tenant_id)
+    before = one_or_none(conn, own.with_for_update(key_share=True), TenantRow)
     stmt = (
         update(tenants)
         .where(tenants.c.id == tenant_id, tenants.c.status.in_(_SETTABLE_STATUSES))

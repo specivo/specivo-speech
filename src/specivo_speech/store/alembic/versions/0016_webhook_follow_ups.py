@@ -7,9 +7,12 @@ Revises: 0015_audit_hardening
   of ``WEBHOOK_SENDS_PER_MINUTE``. Starts empty; the downgrade drops it.
 - ``files.notify_before_expiry``: whether the file gets a ``file.expiring`` event. True for the
   files already there. The downgrade drops it: every file then gets the event again.
+- ``ix_outbox_events_undispatched`` gains ``tenant_id`` in front, so the fan-out finds the next
+  events of each tenant however many another one has.
 
 Locks (PostgreSQL): adding the column takes ``files`` exclusively for a moment. Its default is
-a constant, so no row is written, however large the table.
+a constant, so no row is written, however large the table. Building the index reads
+``outbox_events`` once and blocks writes to it, dropping the old one reads too, until the commit.
 """
 
 from __future__ import annotations
@@ -22,10 +25,18 @@ down_revision = "0015_audit_hardening"
 branch_labels = None
 depends_on = None
 
+INDEX = "ix_outbox_events_undispatched"
 TIMESTAMP = sa.DateTime(timezone=True).with_variant(sa.String(26), "sqlite")
 
 
+def _index_undispatched(*columns: str) -> None:
+    op.drop_index(op.f(INDEX), table_name="outbox_events")
+    where = sa.text("dispatched_at IS NULL")
+    op.create_index(op.f(INDEX), "outbox_events", [*columns], postgresql_where=where, sqlite_where=where)
+
+
 def upgrade() -> None:
+    _index_undispatched("tenant_id", "id")
     op.create_table(
         "webhook_send_buckets",
         sa.Column("tenant_id", sa.Uuid(as_uuid=True), nullable=False),
@@ -41,5 +52,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    _index_undispatched("id")
     op.drop_column("files", "notify_before_expiry")
     op.drop_table("webhook_send_buckets")

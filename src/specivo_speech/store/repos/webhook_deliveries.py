@@ -17,11 +17,19 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, and_, case, delete, func, insert, select, tuple_, update
+from sqlalchemy import ColumnElement, Connection, and_, case, delete, func, insert, select, tuple_, update
 
 from specivo_speech.core.ids import new_id, time_bound
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, changed, identity, one, one_or_none, tenant_active
+from specivo_speech.store.repos._rows import (
+    all_rows,
+    changed,
+    identity,
+    one,
+    one_or_none,
+    tenant_active,
+    tenant_suspended,
+)
 from specivo_speech.store.rows import WebhookDeliveryRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import jobs, tenants, webhook_deliveries, webhook_endpoints
@@ -309,10 +317,19 @@ def prune(conn: Connection, older_than: datetime, batch: int = 1000) -> int:
     return conn.execute(delete(_D).where(_D.c.id.in_(old.scalar_subquery()))).rowcount
 
 
+def _count(conn: Connection, whose: ColumnElement[bool], cap: int) -> int:
+    pending = select(_D.c.id).where(_D.c.status == _PENDING, whose).limit(cap).subquery()
+    return int(conn.execute(select(func.count()).select_from(pending)).scalar_one())
+
+
 @cross_tenant
 def count_pending(conn: Connection, cap: int = 100_000) -> int:
-    """Pending deliveries of every active tenant (a suspended one's wait for its activation,
-    not for a sender), counted up to ``cap``."""
-    waiting = webhook_deliveries.c.status == "pending", tenant_active(webhook_deliveries.c.tenant_id)
-    pending = select(webhook_deliveries.c.id).where(*waiting).limit(cap).subquery()
-    return int(conn.execute(select(func.count()).select_from(pending)).scalar_one())
+    """Pending deliveries of every active tenant, counted up to ``cap``."""
+    return _count(conn, tenant_active(_D.c.tenant_id), cap)
+
+
+@cross_tenant
+def count_suspended(conn: Connection, cap: int = 100_000) -> int:
+    """Pending deliveries that wait for their suspended tenant's activation, counted up to
+    ``cap``."""
+    return _count(conn, tenant_suspended(_D.c.tenant_id), cap)
