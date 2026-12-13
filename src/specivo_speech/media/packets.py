@@ -63,6 +63,7 @@ class Timeline:
     samples: float
     restarts: int = 0
     returns: int = 0  # jumps ahead by just what the clock went back before
+    unset_end: float = 0.0  # the last timestamp, had the clock not been set back there
     # A timestamp of the file is a time of the output everywhere.
     plain: bool = True
     # The container may hold audio of another format further on.
@@ -78,6 +79,8 @@ class Timeline:
     def flat(self) -> bool:
         """The clock went to and fro, and the samples alone are the timeline."""
         spread = self.stated_end - self.start
+        if self.returns >= _TO_AND_FRO - 1:  # it may have ended before the clock came back
+            spread = max(spread, self.unset_end - self.start)
         return self.restarts >= _TO_AND_FRO and abs(self.samples - spread) <= SLACK + 0.005 * spread
 
     @property
@@ -123,6 +126,7 @@ class Follower:
         self._first: float | None = None
         self._clock = self._before = self._expected = self._highest = 0.0
         self._back, self._restarts, self._returns = 0.0, 0, 0
+        self._behind = 0.0
         self._plain, self._missed = True, False
         self._gaps: list[tuple[float, float]] = []
 
@@ -134,9 +138,11 @@ class Follower:
             self._steps -= ahead
         elif ahead > SLACK:
             self._steps = max(0.0, self._steps - ahead)
-            self._returns += abs(ahead - self._back) <= SLACK
+            if abs(ahead - self._back) <= SLACK:
+                self._returns += 1
+                self._behind = 0.0
         if self._steps >= RESTART:
-            self._back = self._steps
+            self._back = self._behind = self._steps
             self._moved, self._steps, self._restarts = self._moved + self._steps, 0.0, self._restarts + 1
         if self._longest is not None and ahead > self._longest:
             self._moved -= ahead
@@ -167,6 +173,7 @@ class Follower:
             samples=self._samples,
             restarts=self._restarts,
             returns=self._returns,
+            unset_end=self._expected + self._behind,
             plain=self._plain,
             changes=changes,
             gaps=tuple(self._gaps),

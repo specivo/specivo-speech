@@ -143,9 +143,12 @@ def test_one_whose_header_states_a_length(work: Path, states: int, make: Callabl
 
 
 @EVERY
+@pytest.mark.parametrize("every", [3000, 3200], ids=["ends-ahead", "ends-set-back"])
 @pytest.mark.parametrize("back", [300, 900, 1100, 5000])
-def test_a_clock_that_goes_to_and_fro_adds_nothing(work: Path, back: int, make: Callable[[Path], Path]) -> None:
-    source = media_samples.restamp(_talks(work), lambda at: at - back if at // 3000 % 2 else at)
+def test_a_clock_that_goes_to_and_fro_adds_nothing(
+    work: Path, back: int, every: int, make: Callable[[Path], Path]
+) -> None:
+    source = media_samples.restamp(_talks(work), lambda at: at - back if at // every % 2 else at)
     assert _heard(make(source)) == SPOKEN
 
 
