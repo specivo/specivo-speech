@@ -118,10 +118,13 @@ def main(argv: list[str] | None = None) -> int:
 
     from specivo_speech.housekeeper import backfill
     from specivo_speech.store import migrate
+    from specivo_speech.store.errors import missing_privilege
 
     try:
         migrate.require_current_schema()
     except (migrate.MigrationError, SQLAlchemyError) as exc:
+        if missing_privilege(exc):
+            raise  # the command says which role it needs
         print(f"error: {str(exc).strip()[:500]}", file=sys.stderr)
         return 1
     report = backfill.BackfillReport(dry_run=args.dry_run)
@@ -130,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     except SQLAlchemyError as exc:
         report.complete = False
         print("\n".join(render(report)))
+        if missing_privilege(exc):
+            raise
         print(
             f"error: the run stopped: {str(exc).strip()[:500]}\n"
             "What is listed above was done (each page is committed); run the command again to finish.",

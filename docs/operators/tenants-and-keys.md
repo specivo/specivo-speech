@@ -1,8 +1,29 @@
 # Tenants and keys
 
 Clients authenticate with API keys, and every key belongs to a tenant. Tenants and keys are
-managed only with the `specivo-speech` command, run where it can reach the database (in compose:
-`docker compose exec api specivo-speech ...`). There is no key in `.env` and no default key.
+managed only with the `specivo-speech` command, run [as the schema owner](#where-to-run-the-commands).
+There is no key in `.env` and no default key.
+
+## Where to run the commands
+
+`tenants`, `keys`, `remote`, `audit` and `roles` need the schema owner's database role:
+`--create-tenant` inserts a tenant, and every change writes an audit row with the actor `cli`, which
+PostgreSQL accepts from the owner only. In the compose examples each process connects as a role of its
+own with fewer rights, and only the one-off service that migrates the database is the owner. Run the
+commands in that service, not in the API's container:
+
+| Profile | Command |
+|---|---|
+| `local`, `gpu-vm` | `docker compose run --rm --no-deps migrate specivo-speech keys ...` |
+| `cpu-server` | `docker compose run --rm --no-deps speech-migrate specivo-speech keys ...` |
+
+In another container the command ends with exit code 1 and one line that starts with
+`specivo-speech keys: permission denied for table api_keys`. The examples below leave the
+`docker compose` part out.
+
+`docker compose run` reads standard input, also with `-T`. In a script that is itself read from
+standard input (`ssh HOST 'bash -s' < script.sh`) it swallows the rest of the script: end the command
+with `< /dev/null`.
 
 ## Tenants
 
@@ -56,12 +77,6 @@ specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
   `default` to follow `EGRESS_TENANT_DEFAULT` ([Outbound requests](../security/egress.md)).
 
 ## Keys
-
-Which account runs the commands: `--create-tenant` inserts the tenant, which only the schema
-owner's role may do, and every change made with `tenants` or `keys` writes an audit row with the
-actor `cli`, which PostgreSQL accepts only from the schema owner's role. Run them through the
-owner's service of the profile (`migrate`, or `speech-migrate` in `cpu-server`): see
-[Deployment profiles](deployment-profiles.md#every-profile).
 
 ```sh
 specivo-speech keys create --tenant acme --name uploader --scopes batch

@@ -250,6 +250,24 @@ COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
 }
 
 
+# The commands an operator runs as the schema owner (``retention`` also works as the housekeeper).
+OWNER_COMMANDS = frozenset({"migrate", "tenants", "keys", "remote", "retention", "audit", "roles"})
+
+
+def _owner_hint(command: str, error: Exception) -> str | None:
+    """One line for an owner's command that ran as another role; None for any other error."""
+    from specivo_speech.store.errors import missing_privilege
+
+    denied = missing_privilege(error) if command in OWNER_COMMANDS else None
+    if denied is None:
+        return None
+    return (
+        f"specivo-speech {command}: {denied}. Run this command as the schema owner: in the compose examples in the "
+        "service that migrates the database (`migrate`; `speech-migrate` in cpu-server), for example "
+        f"`docker compose run --rm --no-deps migrate specivo-speech {command} ...`"
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
@@ -266,6 +284,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigurationError as exc:
         print(f"specivo-speech: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        hint = _owner_hint(args[0], exc)
+        if hint is None:
+            raise
+        print(hint, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

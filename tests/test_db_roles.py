@@ -579,3 +579,61 @@ def test_a_role_prefix_outside_the_pattern_is_refused(prefix: str) -> None:
 
     with pytest.raises(ValueError, match="DB_ROLE_PREFIX"):
         check_prefix(prefix)
+
+
+@pytest.fixture
+def as_api_role(granted: dict[str, str], store_engines, environ, monkeypatch) -> Iterator[None]:
+    """The process's database settings and engine are the API role's."""
+    role = granted["api"]
+    for name, value in database_env(role, PASSWORD, ENVIRONMENT="development").items():
+        environ.setenv(name, value)
+    eng = _engine_as(role)
+    monkeypatch.setattr("specivo_speech.store.engine._sync", eng)
+    with guard.unguarded():
+        yield
+    eng.dispose()
+
+
+@pytest.mark.parametrize(
+    ("argv", "denied"),
+    [
+        (["keys", "create", "--tenant", "x", "--create-tenant", "--name", "n", "--scopes", "read"], "table tenants"),
+        (["tenants", "create", "somebody"], "table tenants"),
+        (["audit", "list"], "table audit_log"),
+    ],
+)
+def test_an_owner_command_as_a_service_role_names_the_service_to_use(as_api_role, capfd, argv, denied) -> None:
+    from specivo_speech.cli.main import main
+
+    assert main(argv) == 1
+    out, err = capfd.readouterr()
+    assert out == "" and err.count("\n") == 1 and "Traceback" not in err and "INSERT" not in err
+    assert err.startswith(f"specivo-speech {argv[0]}: permission denied for {denied}. ")
+    assert f"run --rm --no-deps migrate specivo-speech {argv[0]}" in err and "`speech-migrate` in cpu-server" in err
+
+
+def test_a_backfill_without_the_rights_gets_the_same_line(as_api_role, monkeypatch, capsys) -> None:
+    from specivo_speech.cli.main import main
+    from specivo_speech.housekeeper import backfill
+    from specivo_speech.store.engine import begin
+
+    def run(limits, **kwargs) -> None:
+        with begin() as conn:
+            conn.execute(text("DELETE FROM usage_records"))
+
+    monkeypatch.setattr(backfill, "run", run)
+    assert main(["retention", "backfill"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("specivo-speech retention: permission denied for table usage_records. ")
+    assert err.count("\n") == 1
+
+
+def test_another_error_of_a_command_keeps_its_traceback(monkeypatch) -> None:
+    from specivo_speech.cli import main as cli
+
+    def fails(argv) -> int:
+        raise ProgrammingError("SELECT 1", {}, Exception("no such table"))
+
+    monkeypatch.setitem(cli.COMMANDS, "keys", fails)
+    with pytest.raises(ProgrammingError):
+        cli.main(["keys", "list"])
