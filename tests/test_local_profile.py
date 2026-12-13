@@ -266,6 +266,14 @@ def test_doctor_checks_the_directory(stored: DataDir) -> None:
     assert (code, found["api_key_file"], "schema" in found) == (1, "fail", False)
 
 
+def test_doctor_refuses_a_setting_that_stops_the_start(stored: DataDir) -> None:
+    env_file = stored.path / ".env"
+    env_file.touch(mode=0o600)
+    for line in ("WEBHOOK_TIMEOUT_SECS=0", "IDEMPOTENCY_TTL_SECS=1"):  # the housekeeper's, the API's
+        env_file.write_text(line + "\n")
+        assert _doctor(stored.path)[0] == 2, line
+
+
 def test_doctor_before_the_first_start(tmp_path: Path) -> None:
     assert _doctor(tmp_path / "nowhere")[0] == 2
     assert not (tmp_path / "nowhere").exists()

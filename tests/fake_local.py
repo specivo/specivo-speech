@@ -29,6 +29,10 @@ class _Host(FakeHost):
         super().__init__(expect_bytes=None, transcribe_secs=float(os.environ.get("FAKE_TRANSCRIBE_SECS", "0")))
         self._adapters["recognizer"] = _Recognizer(self)
 
+    @classmethod
+    def from_settings(cls, *_: Any) -> _Host:
+        return cls()
+
     def load_warm(self) -> None:
         self.load("recognizer", "whisper-small")
 

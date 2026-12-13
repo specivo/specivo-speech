@@ -558,6 +558,19 @@ def test_a_model_that_does_not_fit_beside_the_warm_ones_says_so(rig: Rig) -> Non
     assert assumed.left_out() == p.left_out() and assumed.loaded_ids() == []
 
 
+def test_the_decode_memory_of_a_warm_model_is_named_as_its_own(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    turbo = "whisper-large-v3-turbo"
+    monkeypatch.setattr(
+        "specivo_speech.registry.installed.loadable_ids", lambda cat, models_dir, devices: ["silero-vad-v6", turbo]
+    )
+    p = _whisper_in(tmp_path, 10760, warm=(turbo,))
+    p.assume_warm()
+    (found,) = p.left_out()
+    assert (found.model_id, found.decodes_for) == ("silero-vad-v6", turbo)
+    assert f"{found.decode_mb} MB to keep free for the warm model {turbo} to decode" in str(found)
+    assert found.settings == ("WORKER_MEMORY_BUDGET_MB", "WHISPER_BATCH_SIZE (now 16)", "WARM_MODELS")
+
+
 def test_the_gpu_and_a_large_gigaam_batch_name_their_own_settings(rig: Rig) -> None:
     p = rig.pool(device="cuda", budget=Budget(None, 2000), gigaam_batch_size=8)
     (found,) = [m for m in p.left_out() if m.model_id == "rec-c"]

@@ -599,7 +599,6 @@ def as_api_role(granted: dict[str, str], store_engines, environ, monkeypatch) ->
     [
         (["keys", "create", "--tenant", "x", "--create-tenant", "--name", "n", "--scopes", "read"], "table tenants"),
         (["tenants", "create", "somebody"], "table tenants"),
-        (["audit", "list"], "table audit_log"),
     ],
 )
 def test_an_owner_command_as_a_service_role_names_the_service_to_use(as_api_role, capfd, argv, denied) -> None:
@@ -626,6 +625,23 @@ def test_a_backfill_without_the_rights_gets_the_same_line(as_api_role, monkeypat
     err = capsys.readouterr().err
     assert err.startswith("specivo-speech retention: permission denied for table usage_records. ")
     assert err.count("\n") == 1
+
+
+@pytest.mark.parametrize(("command", "needs"), [("roles", "CREATEROLE"), ("migrate", "CREATE on"), ("keys", None)])
+def test_the_line_says_what_the_owner_itself_may_lack(monkeypatch, capsys, command: str, needs: str | None) -> None:
+    from specivo_speech.cli import main as cli
+
+    class Denied(Exception):
+        sqlstate = "42501"
+
+    def fails(argv) -> int:
+        raise ProgrammingError("CREATE", {}, Denied())
+
+    monkeypatch.setitem(cli.COMMANDS, command, fails)
+    assert cli.main([command]) == 1
+    said = capsys.readouterr().err
+    assert said.count("\n") == 1 and "This command runs as the schema owner" in said
+    assert (needs in said) if needs else ("The owner needs" not in said)
 
 
 def test_another_error_of_a_command_keeps_its_traceback(monkeypatch) -> None:

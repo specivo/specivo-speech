@@ -61,7 +61,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from specivo_speech.core import metrics, tracing
 from specivo_speech.core.error_text import OwnMessage, safe_error
 from specivo_speech.engines import memory
-from specivo_speech.engines.left_out import LeftOut
+from specivo_speech.engines.left_out import LeftOut, size_settings
 from specivo_speech.registry import installed
 from specivo_speech.registry.catalogue import Catalogue, ModelEntry, UnknownModel, primary
 from specivo_speech.stages.errors import PermanentStageError
@@ -324,8 +324,13 @@ class ModelPool:
             need, reserve, room = self._demand(entry)
             budget = self._budget(domain_of(device))
             if room is not None and budget is not None and need + reserve > room:
-                names = self._size_settings(entry, device)
-                found.append(LeftOut(entry.id, device, need, reserve, room, budget, names))
+                own = reserve == self._decode_of(entry, device)
+                decoder = entry if own else self._largest_warm(domain_of(device))
+                batches = {"faster-whisper": self.whisper_batch_size}
+                if self.gigaam_batch_size > GIGAAM_DECODE_BATCH_SIZE:
+                    batches["gigaam"] = self.gigaam_batch_size
+                names = size_settings(decoder.adapter, batches, domain_of(device) == GPU, room < budget)
+                found.append(LeftOut(entry.id, device, need, reserve, room, budget, names, None if own else decoder.id))
         return found
 
     def warn_left_out(self) -> None:
@@ -335,14 +340,10 @@ class ModelPool:
                 self._warned.add(model.model_id)
                 log.warning("%s", model)
 
-    def _size_settings(self, entry: ModelEntry, device: str) -> tuple[str, ...]:
-        """The settings that change what ``entry`` needs on ``device`` or the budget it counts in."""
-        names = ["WORKER_GPU_MEMORY_BUDGET_MB" if domain_of(device) == GPU else "WORKER_MEMORY_BUDGET_MB"]
-        if entry.adapter == "faster-whisper":
-            names.append(f"WHISPER_BATCH_SIZE (now {self.whisper_batch_size})")
-        if entry.adapter == "gigaam" and self.gigaam_batch_size > GIGAAM_DECODE_BATCH_SIZE:
-            names.append(f"GIGAAM_BATCH_SIZE (now {self.gigaam_batch_size})")
-        return tuple(names)
+    def _largest_warm(self, domain: str) -> ModelEntry:
+        """The warm model in ``domain`` with the most decode memory."""
+        warm = (s for s in self._slots.values() if s.pinned and s.domain == domain)
+        return max(warm, key=lambda s: s.decode_mb).entry
 
     def _installed(self) -> list[ModelEntry]:
         """The local models installed here for the device they would load on, whatever their size."""

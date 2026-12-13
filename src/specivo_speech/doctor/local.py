@@ -6,7 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from specivo_speech.core import settings_local
-from specivo_speech.core.settings import DaemonSettings, load_daemon_settings
+from specivo_speech.core.settings import DaemonSettings, HousekeeperSettings, Settings, load_daemon_settings
 from specivo_speech.core.settings_base import ConfigurationError
 from specivo_speech.doctor import Result, failed, passed, warned
 from specivo_speech.local.datadir import DataDir, private_problem
@@ -18,6 +18,7 @@ def settings(data: DataDir) -> DaemonSettings:
     if not data.path.is_dir():
         raise ConfigurationError(f"no data directory at {data.path}: start `specivo-speech local` once, or --data-dir")
     settings_local.apply(data.path, data.secret_key.read_text().strip() if data.secret_key.is_file() else "")
+    Settings(), HousekeeperSettings()  # the one process reads all of them: a bad value stops its start
     return load_daemon_settings()
 
 

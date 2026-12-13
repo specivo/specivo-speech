@@ -247,7 +247,7 @@ Then change one of these:
 | `GIGAAM_BATCH_SIZE` | A GigaAM model, with a batch above 4 |
 | `WORKER_MEMORY_BUDGET_MB` | The CPU or Apple MPS. `0` is 75 % of the container's memory limit or of the machine's memory: raise the limit, or set the budget yourself |
 | `WORKER_GPU_MEMORY_BUDGET_MB` | A CUDA card. `0` is 90 % of it |
-| `WARM_MODELS` | The warning says that warm models hold a part of the budget |
+| `WARM_MODELS` | The warning says that warm models hold a part of the budget, or need memory kept free to decode |
 
 When neither place names the model, some live worker of the pool does not have it: install the same
 models on every worker ([Models the API routes to](../architecture/model-routing.md#installed-and-available)).

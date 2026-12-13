@@ -254,17 +254,25 @@ COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
 OWNER_COMMANDS = frozenset({"migrate", "tenants", "keys", "remote", "retention", "audit", "roles"})
 
 
+# What the owner itself may lack for them.
+OWNER_NEEDS = {
+    "migrate": "The owner needs CREATE on the database and its schema.",
+    "roles": "The owner needs CREATEROLE for `roles grant --create` and `--rotate`.",
+}
+
+
 def _owner_hint(command: str, error: Exception) -> str | None:
-    """One line for an owner's command that ran as another role; None for any other error."""
+    """One line for an owner's command whose role lacks a right; None for any other error."""
     from specivo_speech.store.errors import missing_privilege
 
     denied = missing_privilege(error) if command in OWNER_COMMANDS else None
     if denied is None:
         return None
+    needs = f" {OWNER_NEEDS[command]}" if command in OWNER_NEEDS else ""
     return (
-        f"specivo-speech {command}: {denied}. Run this command as the schema owner: in the compose examples in the "
+        f"specivo-speech {command}: {denied}. This command runs as the schema owner: in the compose examples in the "
         "service that migrates the database (`migrate`; `speech-migrate` in cpu-server), for example "
-        f"`docker compose run --rm --no-deps migrate specivo-speech {command} ...`"
+        f"`docker compose run --rm --no-deps migrate specivo-speech {command} ...`.{needs}"
     )
 
 

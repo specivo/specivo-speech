@@ -217,7 +217,7 @@ def test_the_media_checks(monkeypatch) -> None:
     assert media.landlock("required").status is SKIP and media.landlock("required").strict
 
 
-def test_an_inference_worker_is_warned_of_models_too_large_for_it(monkeypatch) -> None:
+def test_an_inference_worker_is_warned_of_models_too_large_for_it(monkeypatch, environ, tmp_path: Path) -> None:
     from specivo_speech.core.settings import DaemonSettings
 
     monkeypatch.setattr(
@@ -227,12 +227,19 @@ def test_an_inference_worker_is_warned_of_models_too_large_for_it(monkeypatch) -
     def checked(process: str = "daemon", **env: Any) -> list[Result]:
         return cli.model_checks(process, DaemonSettings(DEVICE="cpu", WORKER_MEMORY_BUDGET_MB="2937", **env))
 
+    environ.setenv("MODELS_DIR", str(tmp_path))
     (found,) = checked()
     assert (found.name, found.status) == ("model_budget", WARN)
     assert "whisper-base is installed but does not fit" in found.detail and "WHISPER_BATCH_SIZE" in found.detail
     assert [r.status for r in checked(WHISPER_BATCH_SIZE="4")] == [PASS]
     assert [r.status for r in checked(WARM_MODELS="no-such-model")] == [FAIL]
+    (warm,) = checked(WARM_MODELS="whisper-base")
+    assert warm.status is FAIL and "does not fit" in warm.detail
+    (absent,) = checked(WARM_MODELS="whisper-small")
+    assert absent.status is FAIL and "whisper-small cannot be loaded" in absent.detail
     assert [r.status for r in checked("local")] == [WARN]
+    environ.setenv("MODELS_DIR", str(tmp_path / "missing"))
+    assert [r.status for r in checked()] == [FAIL]
     assert checked("media", WORKER_POOLS="media") == [] == checked(WORKER_POOLS="media")
     assert cli.model_checks("api", object()) == []
 
