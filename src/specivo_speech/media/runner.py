@@ -449,6 +449,8 @@ class ToolIO:
     input_path: Path | None = None
     output_path: Path | None = None
     stdin: bytes | None = None
+    # Given what the tool writes to standard output, as it arrives; the result then holds none.
+    stdout: Callable[[bytes], None] | None = None
 
 
 def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None = None) -> ToolResult:
@@ -472,7 +474,7 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
     started, result = time.monotonic(), str(RunResult.OK)
     with tracing.span("media.tool", media_operation=operation) as span:
         try:
-            return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
+            return _Run(command, call.limits, io, stop or (lambda: False)).run()
         except ToolFailed as exc:
             result = str(exc.reason)
             raise
@@ -553,9 +555,9 @@ class _Command:
 class _Run:
     """One process: its pipes, its watch loop and its result."""
 
-    def __init__(self, command: _Command, limits: ToolLimits, stdin: bytes | None, stop: Callable[[], bool]) -> None:
+    def __init__(self, command: _Command, limits: ToolLimits, io: ToolIO, stop: Callable[[], bool]) -> None:
         self.argv, self.workdir, self.grants = command.argv, command.workdir, command.grants
-        self.limits, self.stdin, self.stop = limits, stdin, stop
+        self.limits, self.stdin, self.sink, self.stop = limits, io.stdin, io.stdout, stop
         # The launcher's failure line carries it: a tool cannot fake one.
         self.token = secrets.token_hex(8)
         self.stdout = bytearray()
@@ -723,12 +725,17 @@ class _Run:
         return threads
 
     def _read_stdout(self, stream: IO[bytes]) -> None:
+        read = 0
         with stream:
             while chunk := stream.read(_STREAM_CHUNK):
-                if len(self.stdout) + len(chunk) > self.limits.output_bytes:
+                read += len(chunk)
+                if read > self.limits.output_bytes:
                     self.output_exceeded.set()
                     return
-                self.stdout += chunk
+                if self.sink is None:
+                    self.stdout += chunk
+                else:
+                    self.sink(chunk)
 
     def _read_stderr(self, stream: IO[bytes]) -> None:
         before = b""

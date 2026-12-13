@@ -35,7 +35,7 @@ from pathlib import Path
 from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused, more_than_its_size
 from specivo_speech.media import packets
-from specivo_speech.media.convert import check_gaps, exact_duration, tolerance_ms, written_secs
+from specivo_speech.media.convert import exact_duration, tolerance_ms, written_secs
 from specivo_speech.media.formats import FILE_DECODE
 from specivo_speech.media.packets import Timeline
 from specivo_speech.media.policy import MediaPolicy
@@ -146,6 +146,8 @@ class Probed:
 
     path: Path
     info: MediaInfo
+    # A source's packets, by which ``info`` is corrected (``media.packets``); None: not known.
+    timeline: Timeline | None = None
 
 
 def convert(
@@ -170,15 +172,14 @@ def convert(
     itself longer (the header is wrong), else the file is refused."""
     size = source.path.stat().st_size
     longest = policy.max_duration_secs + 1
-    timeline = packets.read(source.path, source.info, stream, policy, stop)
-    source = Probed(source.path, packets.corrected(source.info, timeline))
+    timeline = source.timeline
     budget = policy.budget_secs(source.info, size, stream)
     job = _Job(preset, source, policy, stream, stop, budget, packets.reading(source.info, timeline))
     filled = _Pass(min(written_secs(policy.size_secs(source.info, size, stream)), longest), fill=True)
     made = _write(job, filled)
     cut = filled.max_secs < longest and _fills(made.info, filled)
     if not cut and not _grown(source.info, made.info, timeline):
-        _check_gaps(made, timeline)
+        _tell_lost_gap(made.info, timeline)
         return made
     dense = _write(job, _Pass(longest, fill=False))
     if (_fills(dense.info, filled) or not cut) and _times_kept(source.info, dense.info):
@@ -205,12 +206,16 @@ def _grown(source: MediaInfo, out: MediaInfo, timeline: Timeline | None) -> bool
     return timeline is None or (out.duration_ms or 0) > timeline.length_ms + tolerance_ms(timeline.length_ms)
 
 
-def _check_gaps(made: Probed, timeline: Timeline | None) -> None:
-    try:
-        check_gaps(made.info.duration_ms or 0, timeline)
-    except MediaRefused:
-        shutil.rmtree(made.path.parent, ignore_errors=True)
-        raise
+def _tell_lost_gap(made: MediaInfo, timeline: Timeline | None) -> None:
+    """A conversion is refused for it; the words of a transcript are all there without the gap,
+    only their times after it are early."""
+    if timeline is None:
+        return
+    missing = timeline.length_ms - (made.duration_ms or 0)
+    if timeline.unclear:
+        log.warning("The recognition audio lacks the gaps of a source whose clock goes to and fro")
+    elif timeline.lost_a_gap(missing):
+        log.warning("The recognition audio lacks a gap of %d ms where the source changes its format", missing)
 
 
 def _fills(out: MediaInfo, how: _Pass) -> bool:

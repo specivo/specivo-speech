@@ -160,12 +160,20 @@ by one rule, so a time means the same audio in all three:
   joined end to end, an encoder that restarted. The output is then longer than the header states,
   and the source's duration in the time map is the real one. Steps back of less than a second lose
   nothing either, but the next gap is that much shorter; several of them count together. When a
-  clock only goes to and fro, the length of the audio itself counts, without silence.
+  clock only goes to and fro, the length of the audio itself counts, without silence. With a real
+  gap as well, the gap cannot be told from the clock's jumps: a conversion or an edit fails with
+  `media_check_failed`, a transcription has all the words and no gap.
 - **In MPEG-TS a gap of more than 10 seconds is closed**: it is taken for a clock that started again.
-  When the sample rate changes just where a gap is, the file fails with `media_check_failed`: the gap
-  would be lost.
+- **A gap just where the audio changes its format is not seen** (parts joined in MPEG-TS or Ogg,
+  with another sample rate or number of channels). A conversion or an edit fails with
+  `media_check_failed`, and so does a clip that comes out shorter than the packets say. A
+  transcription goes on: no word is lost, but the times after the gap are too early by its length.
+- **A part that an edit list leaves out** (an MP4 or M4A trimmed without writing it anew) is not in
+  the output.
 - **Only what lies between samples is filled.** An audio-only file whose first timestamp is late
-  starts at its first sample, and its length is what it holds.
+  starts at its first sample, and its length is what it holds. In a video the audio may start after
+  the picture: a clip counts from the start of the file, holds no silence before the first sample,
+  and fails with `media_check_failed` when it starts in a later gap.
 
 ffmpeg holds the silence of one gap in memory: a single gap of more than about 10 minutes
 (stereo, sooner with more channels) may fail with `media_limit_exceeded` at the default

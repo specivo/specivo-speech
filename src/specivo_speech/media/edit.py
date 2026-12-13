@@ -63,6 +63,7 @@ from specivo_speech.media.convert import (
     BITEXACT,
     Expectation,
     OutputFormat,
+    check_clear,
     check_fits,
     check_gaps,
     check_output,
@@ -394,6 +395,7 @@ def edit(source: Path, workdir: Path, options: EditOptions, policy: MediaPolicy,
     media_probe.check(info, policy)
     media_convert.choose_stream(info, options.stream)
     timeline = packets.read(source, info, options.stream, policy, hooks.stop)
+    check_clear(info, timeline)
     info = packets.corrected(info, timeline)
     secs = policy.budget_secs(info, source.stat().st_size, options.stream)
     expect = Expectation.of(info, policy.max_duration_secs).within(info, options.stream, policy, source.stat().st_size)

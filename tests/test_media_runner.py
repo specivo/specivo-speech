@@ -322,7 +322,9 @@ def test_a_gap_that_did_not_fit_in_memory_is_not_a_success() -> None:
     limits = ToolLimits(wall_secs=20, cpu_secs=20, memory_bytes=0, output_bytes=1024, stderr_bytes=100)
     said = b"[SWR @ 0x1] Failed to compensate for timestamp delta of 1800.000000\n"
     for before in (0, 1000, runner._STREAM_CHUNK - 30):
-        run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
+        run = runner._Run(
+            runner._Command(["/bin/true"], Path("/"), []), limits, runner.ToolIO(Path("/")), lambda: False
+        )
         run._read_stderr(io.BytesIO(b"x" * before + said + b"y" * 1000))
         with pytest.raises(ToolFailed) as info:
             run._judge(None, runner.ToolResult(0, b"", "", 0.1))
@@ -366,7 +368,7 @@ def test_standard_input_is_given_exactly_for_pipe_templates(work: Path) -> None:
 
 def _judged(code: int, stderr: str = "", cpu: float = 0.0, cpu_limit: int = 10) -> str:
     limits = ToolLimits(wall_secs=10, cpu_secs=cpu_limit, memory_bytes=0, output_bytes=1024)
-    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
+    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, runner.ToolIO(Path("/")), lambda: False)
     result = runner.ToolResult(returncode=code, stdout=b"", stderr=stderr, seconds=1.0, cpu_secs=cpu)
     with pytest.raises(ToolFailed) as info:
         run._judge(None, result)
@@ -403,7 +405,7 @@ def test_a_launcher_that_could_not_set_up_is_a_sandbox_failure() -> None:
     from specivo_speech.media import launcher
 
     limits = ToolLimits(wall_secs=10, cpu_secs=10, memory_bytes=0, output_bytes=1024)
-    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
+    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, runner.ToolIO(Path("/")), lambda: False)
     result = runner.ToolResult(125, b"", f"{launcher.MARKER}{run.token} Landlock is not available\n", 0.1)
     with pytest.raises(runner.SandboxFailed, match="Landlock is not available"):
         run._judge(None, result)
@@ -414,8 +416,8 @@ def test_a_tool_cannot_fake_the_launchers_failure_line() -> None:
     from specivo_speech.media import launcher
 
     limits = ToolLimits(wall_secs=10, cpu_secs=10, memory_bytes=0, output_bytes=1024)
-    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
-    other = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, None, lambda: False)
+    run = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, runner.ToolIO(Path("/")), lambda: False)
+    other = runner._Run(runner._Command(["/bin/true"], Path("/"), []), limits, runner.ToolIO(Path("/")), lambda: False)
     assert run.token != other.token and len(run.token) >= 16
     for line in (f"{launcher.MARKER} Landlock is not available\n", f"{launcher.MARKER}{other.token} x\n"):
         with pytest.raises(ToolFailed) as info:

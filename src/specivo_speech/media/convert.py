@@ -75,7 +75,7 @@ from specivo_speech.media.runner import (
     run_media_tool,
     take_output,
 )
-from specivo_speech.media.timeline import END_TO_END, GAP_FILL, Reading, at_most
+from specivo_speech.media.timeline import END_TO_END, GAP_FILL, SLACK, Reading, at_most
 from specivo_speech.media.verify import decoded_ms
 
 log = logging.getLogger("media.convert")
@@ -373,6 +373,28 @@ def check_gaps(decoded: int, timeline: Timeline | None, start_ms: int = 0, end_m
         raise MediaRefused("media_check_failed", f"decoded {decoded} of {expected} ms: a gap is missing")
 
 
+def check_part(decoded: int, run: _Run, expect: Expectation) -> None:
+    """A clip is as long as the packets say, where ffmpeg may cut it wrong without a sign: in a
+    container whose audio changes its format."""
+    timeline, start, end = run.timeline, run.options.start_ms or 0, run.options.end_ms
+    if timeline is None or not run.options.clipped or not timeline.changes:
+        return
+    expected = timeline.part_ms(start, end)
+    if decoded < expected - tolerance_ms(expected) - expect.page_ms:
+        raise MediaRefused("media_check_failed", f"decoded {decoded} of {expected} ms of the clip")
+
+
+def check_clear(info: MediaInfo, timeline: Timeline | None, start_ms: int | None = None) -> None:
+    """Refuses what would come out wrong without a sign: a clock that went to and fro and left a
+    gap, and a clip that starts in a gap of a video whose audio starts later than the picture."""
+    if timeline is None:
+        return
+    if timeline.unclear:
+        raise MediaRefused("media_check_failed", "the clock goes to and fro, and there is a gap")
+    if info.has_video and timeline.start > SLACK and start_ms and timeline.gap_at(start_ms):
+        raise MediaRefused("media_check_failed", "the clip starts in a gap of audio that starts late")
+
+
 def check_start(start_ms: int | None, reading: Reading, timeline: Timeline | None, expect: Expectation) -> None:
     """The clip starts before the recording's end (``clip_out_of_range``), and a source that has
     to be read from its beginning is not read further than its size allows."""
@@ -550,7 +572,38 @@ def _one(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Ou
         raise _past_end(run, MediaRefused("media_check_failed", "no audio decoded"))
     check_output(fmt, info, decoded, expect)
     check_gaps(decoded, run.timeline, run.options.start_ms or 0, run.options.end_ms)
+    check_part(decoded, run, expect)
     return Output(copy, info.with_duration(decoded), fmt, target.channel), result.seconds
+
+
+def _cut_from_whole(run: _Run, target: Target, index: int, expect: Expectation) -> tuple[Output, float]:
+    """One clip in two steps, where the filters may start again within the source: what they keep
+    count of is then lost, and a start and an end would be applied once more to each part. All of
+    the source is written first, as FLAC in the output's channels, and the clip is cut from that."""
+    policy, options = run.policy, replace(run.options, start_ms=None, end_ms=None, loudness=Loudness.NONE)
+    flac = Target(_flac(target.format.sample_rate, target.format.channels, None), target.channel)
+    _check_room(run.source.parent, [flac], run.secs, policy.max_output_bytes)
+    allowance = _Allowance(policy.max_output_bytes, policy.convert_limits(run.secs, 0).wall_secs)
+    reading = packets.reading(run.info, run.timeline)
+    everything = Expectation.of(run.info, policy.max_duration_secs)
+    everything = everything.within(run.info, options.stream, policy, run.source.stat().st_size)
+    whole, first = _one(replace(run, options=options, allowance=allowance, reading=reading), flac, index, everything)
+    written = whole.path.rename(run.source.parent / f"output-whole-{index}.flac")
+    late = run.reading.late_ms  # the whole output starts with the audio
+    start, end = max(0, (run.options.start_ms or 0) - late), run.options.end_ms
+    if end is not None and end <= late:
+        raise MediaRefused("clip_out_of_range", f"end {end} ms: the audio starts after it")
+    clip = replace(
+        run,
+        source=written,
+        options=replace(run.options, stream=0),
+        timeline=None,
+        reading=packets.reading(whole.info, None, start, end - late if end is not None else None),
+    )
+    output, second = _one(clip, replace(target, channel=None), index, expect)
+    written.unlink()
+    check_part(output.info.duration_ms or 0, run, expect)
+    return output, first + second
 
 
 def probe_output(path: Path, policy: MediaPolicy, stop: Callable[[], bool] | None) -> MediaInfo:
@@ -586,6 +639,7 @@ def convert(source: Path, workdir: Path, options: Options, policy: MediaPolicy, 
     media_probe.check(info, policy)
     stream = choose_stream(info, options.stream)
     timeline = packets.read(source, info, options.stream, policy, stop)
+    check_clear(info, timeline, options.start_ms)
     info = packets.corrected(info, timeline)
     choose_stream(info, options.stream, options.start_ms)
     planned = targets(options, stream)
@@ -603,10 +657,14 @@ def convert(source: Path, workdir: Path, options: Options, policy: MediaPolicy, 
     allowance = _Allowance(policy.max_output_bytes, 2 * policy.convert_limits(secs, 0).wall_secs)
     run = _Run(source, info, options, policy, stop, secs, allowance, timeline, reading)
     outputs: list[Output] = []
+    # The filters start again only where the format changes, and lose what they counted: that
+    # matters when the file's times are not the output's.
+    in_two = options.clipped and timeline is not None and timeline.changes and not timeline.plain
+    write = _cut_from_whole if in_two else _one
     tool_secs = 0.0
     try:
         for index, target in enumerate(planned):
-            output, seconds = _one(run, target, index, expect)
+            output, seconds = write(run, target, index, expect)
             outputs.append(output)
             tool_secs += seconds
     except BaseException:

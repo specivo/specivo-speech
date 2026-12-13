@@ -152,7 +152,10 @@ def test_a_clock_that_goes_to_and_fro_adds_nothing(work: Path, back: int, make: 
 def test_small_steps_back_add_up_to_a_new_start() -> None:
     def clock(times: int) -> packets.Timeline:
         steps = [(at - 0.4 * min(times, at // 5) + (6 if at >= 20 else 0), 0.1) for at in np.arange(0, 300) / 10]
-        found = packets.follow((float(at), secs) for at, secs in steps)
+        follower = packets.Follower()
+        for at, secs in steps:
+            follower.add(float(at), secs)
+        found = follower.timeline()
         assert found is not None
         return found
 
@@ -227,15 +230,131 @@ def test_joined_transport_streams_of_two_sample_rates(work: Path, make: Callable
     assert _heard(m4a.path) == [(5, 300), (5, 800)] and abs((m4a.info.duration_ms or 0) - 10_100) < 100
 
 
-@EVERY
-def test_a_gap_where_the_sample_rate_changes_is_not_lost_in_silence(work: Path, make: Callable[[Path], Path]) -> None:
-    """ffmpeg starts its filters again there and does not see the gap."""
+@pytest.mark.parametrize("make", [_converted, _edited])
+def test_a_gap_where_the_sample_rate_changes_is_not_lost_in_silence(
+    work: Path, make: Callable[[Path], Path], caplog: pytest.LogCaptureFixture
+) -> None:
+    """ffmpeg starts its filters again there and does not see the gap. A transcription goes on:
+    its words are all there."""
     source = work / "input"
     source.write_bytes(_ts(work.parent / "a.ts", 48_000, 300) + _ts(work.parent / "b.ts", 24_000, 800, offset=11))
     with pytest.raises(MediaRefused) as caught:
         make(source)
     assert caught.value.code == "media_check_failed" and "a gap is missing" in caught.value.detail
     assert _heard(_convert(source, start_ms=11_500, end_ms=14_500).outputs[0].path) == [(3, 800)]
+    caplog.clear()
+    assert _heard(_copied(source)) == [(5, 300), (5, 800)]
+    assert [r.getMessage()[:38] for r in caplog.records if r.levelname == "WARNING"] == [
+        "The recognition audio lacks a gap of 5"
+    ]
+
+
+@pytest.mark.parametrize(("start", "end", "heard"), [(2, 8, [(3, 300), (3, 800)]), (7, None, [(3, 800), (5, 1200)])])
+@pytest.mark.parametrize("preset", ["archive", "playback"])
+def test_a_clip_of_joined_parts_of_different_formats(
+    work: Path, preset: str, start: int, end: int | None, heard: list[tuple[int, int]]
+) -> None:
+    """ffmpeg starts its filters again at each change: start and length apply to the whole once."""
+    parts = [
+        media_samples.encoded_tone(work.parent / f"{hertz}.ts", "ac3", 5, "-ac", str(channels), hertz=hertz)
+        for channels, hertz in ((6, 300), (2, 800), (6, 1200))
+    ]
+    source = work / "input"
+    source.write_bytes(b"".join(part.read_bytes() for part in parts))
+    done = _convert(source, preset=preset, start_ms=start * 1000, end_ms=end * 1000 if end else None)
+    assert _heard(done.outputs[0].path) == heard
+    assert abs((done.outputs[0].info.duration_ms or 0) - ((end or 15) - start) * 1000) < 150
+    assert sorted(p.name for p in work.iterdir() if p.is_file()) == ["input"]
+
+
+def test_a_clip_that_lacks_a_part_is_refused(work: Path) -> None:
+    """The gap at the change of format is in the clip, and ffmpeg does not see it."""
+    source = work / "input"
+    source.write_bytes(_ts(work.parent / "a.ts", 48_000, 300) + _ts(work.parent / "b.ts", 24_000, 800, offset=11))
+    with pytest.raises(MediaRefused) as caught:
+        _convert(source, start_ms=2000, end_ms=8000)
+    assert caught.value.code == "media_check_failed"
+
+
+# -- lengths of packets ----------------------------------------------------------------------------
+
+
+@EVERY
+@pytest.mark.parametrize("kept", [((3, 9), (14, 20)), ((14, 20), (3, 9))])
+def test_an_edit_list_that_leaves_a_piece_out(
+    work: Path, kept: tuple[tuple[float, float], ...], make: Callable[[Path], Path]
+) -> None:
+    made = media_samples.recode(_talks(work), work.parent / "cut.m4a", "aac")
+    source = _input(work, media_samples.edit_list(made, *kept))
+    heard: dict[tuple[float, float], list[tuple[int, int]]] = {
+        (3, 9): [(3, 300), (3, 800)],
+        (14, 20): [(4, 1200), (2, 2300)],
+    }
+    assert _heard(make(source)) == [run for part in kept for run in heard[part]]
+    done = _convert(source, start_ms=1000, end_ms=8000)
+    assert abs((done.outputs[0].info.duration_ms or 0) - 7000) < 50
+
+
+@EVERY
+def test_a_trimmed_recording_with_gaps(work: Path, make: Callable[[Path], Path]) -> None:
+    made = media_samples.recode(_talks(work, (6, 300), (8, 0), (6, 800)), work.parent / "gaps.mka", "aac")
+    made = media_samples.recode(made, work.parent / "gaps.m4a", "copy")
+    source = _input(work, media_samples.edit_list(made, (3, 20)))
+    assert _heard(make(source)) == [(3, 300), (8, 0), (6, 800)]
+
+
+@EVERY
+@pytest.mark.parametrize(
+    ("codec", "options"),
+    [
+        ("aac", ("-ar", "48000")),
+        ("aac", ("-ar", "44100")),
+        ("libmp3lame", ("-ar", "44100")),
+        ("libopus", ("-frame_duration", "2.5")),
+    ],
+)
+def test_rounded_lengths_of_packets_do_not_add_up(
+    work: Path, codec: str, options: tuple[str, ...], make: Callable[[Path], Path]
+) -> None:
+    """Matroska states 21 ms for 21.33: the samples would not fill the timestamps' range."""
+    source = _input(work, media_samples.recode(_talks(work), work.parent / "r.mka", codec, *options))
+    media_samples.restamp(source, lambda at: at - 1500 if at // 3000 % 2 else at)
+    assert _heard(make(source)) == SPOKEN
+
+
+def test_a_packet_list_row_by_row() -> None:
+    """Cut anywhere; discarded packets, packets without a timestamp, or without a length."""
+    rows = b"-0.02,0.02,KD_\n0.000,0.021,K__\n0.0213,0.021,K__,\nN/A,0.021,K__\n0.064,N/A,K__\n0.0853,N/A,K__\n"
+    for cut in range(1, 12):
+        follower = packets.Follower()
+        listed = packets.PacketList(0.0, follower)
+        for at in range(0, len(rows), cut):
+            listed.feed(rows[at : at + cut])
+        listed.close()
+        found = follower.timeline()
+        assert found is not None and (found.start, found.gaps) == (0, ())
+        assert found.end == pytest.approx(0.1066, abs=0.0003)
+
+
+@EVERY
+@pytest.mark.parametrize("codec", ["libmp3lame", "ac3", "pcm_alaw"])
+def test_a_live_recording_whose_length_is_a_guess(work: Path, codec: str, make: Callable[[Path], Path]) -> None:
+    """ffprobe takes it from the bit rate, and says nothing of it."""
+    live = ("-ar", "8000", "-live", "1") if codec == "pcm_alaw" else ("-live", "1")
+    source = _input(work, media_samples.recode(_talks(work), work.parent / "live.mkv", codec, *live))
+    assert media_probe.probe(source, work, POLICY).duration_estimated
+    assert _heard(make(source)) == SPOKEN
+
+
+def test_a_clock_that_goes_to_and_fro_and_a_gap(work: Path) -> None:
+    """Which jump is the gap is not known: words in order for a transcription, else refused."""
+    source = _talks(work, (6, 300), (6, 800), (5, 0), (6, 1200), (6, 2300))
+    media_samples.restamp(source, lambda at: at - 1500 if at // 2000 % 2 else at)
+    assert _heard(_copied(source)) == SPOKEN
+    for ask in (_converted, _edited, lambda it: _convert(it, start_ms=2000, end_ms=8000)):
+        with pytest.raises(MediaRefused) as caught:
+            ask(source)
+        assert caught.value.code == "media_check_failed"
 
 
 # -- clips --------------------------------------------------------------------------------------
@@ -319,17 +438,63 @@ def test_a_recording_whose_first_timestamp_is_late(
     """Only audio: its length is what it holds, and everything counts from its first sample."""
     made = media_samples.encoded_tone(work.parent / f"l.{fmt}", codec, secs, "-output_ts_offset", str(late))
     source = _input(work, made)
-    info = media_probe.probe(source, work, POLICY)
-    assert abs((info.duration_ms or 0) - secs * 1000) < 50
+    assert abs((prepare_recognition(source, work, POLICY).source.duration_ms or 0) - secs * 1000) < 50
     assert abs((media_probe.probe(make(source), work, POLICY).duration_ms or 0) - secs * 1000) < 50
 
 
-def test_a_list_of_packets_that_cannot_be_read_costs_only_time(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A clip is then decoded from the start of the file."""
+@EVERY
+@pytest.mark.parametrize("late", [5, 30])
+def test_one_whose_header_states_the_length_and_not_the_end(
+    work: Path, late: int, make: Callable[[Path], Path]
+) -> None:
+    made = media_samples.recode(_talks(work), work.parent / "l.webm", "copy", "-output_ts_offset", str(late))
+    source = _input(work, media_samples.claim(made, 24))
+    assert _heard(make(source)) == SPOKEN
+    assert abs((prepare_recognition(source, work, POLICY).source.duration_ms or 0) - 24_000) < 50
+    assert _heard(_convert(source, start_ms=19_000, end_ms=24_000).outputs[0].path) == [(5, 2300)]
+
+
+@pytest.mark.parametrize("suffix", ["mkv", "ts"])
+def test_a_clip_of_a_video_whose_audio_starts_later(work: Path, suffix: str) -> None:
+    """A clip counts from the start of the file, not from its first sample."""
+    made = media_samples.with_picture(_talks(work), work.parent / f"v.{suffix}", 4, 28)
+    source = _input(work, made)
+    for start, end, heard in ((2, 8, [(4, 300)]), (11, 18, [(5, 800), (2, 1200)])):
+        done = _convert(source, start_ms=start * 1000, end_ms=end * 1000)
+        assert _heard(done.outputs[0].path) == heard
+
+
+def test_a_clip_in_a_gap_of_a_video_whose_audio_starts_later_is_refused(work: Path) -> None:
+    talks = _talks(work, (5, 300), (10, 0), (5, 800))
+    source = _input(work, media_samples.with_picture(talks, work.parent / "v.mkv", 4, 24))
+    with pytest.raises(MediaRefused) as caught:
+        _convert(source, start_ms=12_000, end_ms=22_000)
+    assert caught.value.code == "media_check_failed"
+
+
+# -- a list of packets past its limits -----------------------------------------------------------
+
+
+def test_without_the_list_of_packets_only_a_transcription_goes_on(
+    work: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     source = _talks(work, *GAPS)
     monkeypatch.setattr(packets, "_LIST_BYTES", 1000)
+    for ask in (_converted, _edited, lambda it: _convert(it, start_ms=20_000, end_ms=60_000)):
+        with pytest.raises(MediaRefused) as caught:
+            ask(source)
+        assert caught.value.code == "media_limit_exceeded"
+    assert _heard(_copied(source)) == list(GAPS)
+    assert any("without the packets' timeline" in record.getMessage() for record in caplog.records)
+
+
+def test_a_recording_with_more_gaps_than_are_kept(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its clips are read from the beginning, and have the same silence."""
+    monkeypatch.setattr(packets, "MOST_GAPS", 1)
+    source = _talks(work, *GAPS)
     info = media_probe.probe(source, work, POLICY)
-    assert packets.read(source, info, 0, POLICY) is None
-    assert packets.reading(info, None, 20_000, 60_000).seek_ms == 0
-    done = _convert(source, start_ms=20_000, end_ms=60_000)
-    assert _heard(done.outputs[0].path) == [(15, 0), (5, 800), (15, 0), (5, 1200)]
+    found = packets.read(source, info, 0, POLICY)
+    assert found is not None and (len(found.gaps), found.every_gap) == (1, False)
+    assert abs(found.length_ms - 60_000) < 50
+    assert packets.reading(info, found, 45_000, 60_000).seek_ms == 0
+    assert _heard(_convert(source, start_ms=45_000, end_ms=60_000).outputs[0].path) == [(10, 0), (5, 1200)]

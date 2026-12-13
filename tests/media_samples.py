@@ -264,6 +264,59 @@ def restamp(source: Path, clock: Callable[[int], int]) -> Path:
     return source
 
 
+def recode(source: Path, target: Path, codec: str, *options: str) -> Path:
+    """The audio of ``source`` in another codec, in the container of the suffix."""
+    _ffmpeg("-i", str(source), "-c:a", codec, *options, str(target))
+    return target
+
+
+def _boxes(data: bytes | bytearray, *names: bytes) -> list[int]:
+    """Where each of these nested MP4 boxes starts."""
+    at, end, found = 0, len(data), []
+    for name in names:
+        while data[at + 4 : at + 8] != name:
+            at += int.from_bytes(data[at : at + 4])
+            assert at < end, name
+        found.append(at)
+        at, end = at + 8, at + int.from_bytes(data[at : at + 4])
+    return found
+
+
+def edit_list(source: Path, *kept: tuple[float, float]) -> Path:
+    """Keep only these parts (seconds) of a 48 kHz AAC in MP4, as a trimming app does: the
+    packets stay in the file, an edit list says what plays."""
+    data = bytearray(source.read_bytes())
+    *around, at = _boxes(data, b"moov", b"trak", b"edts")
+    header = _boxes(data, b"moov", b"mvhd")[-1]
+    scale = int.from_bytes(data[header + 20 : header + 24])
+    rows = b"".join(
+        round((end - start) * scale).to_bytes(4) + round(start * 48_000 + 1024).to_bytes(4) + b"\0\1\0\0"
+        for start, end in kept
+    )
+    edits = (16 + len(rows)).to_bytes(4) + b"elst" + bytes(4) + len(kept).to_bytes(4) + rows
+    new = (8 + len(edits)).to_bytes(4) + b"edts" + edits
+    old = int.from_bytes(data[at : at + 4])
+    data[at : at + old] = new
+    for box in around:
+        data[box : box + 4] = (int.from_bytes(data[box : box + 4]) + len(new) - old).to_bytes(4)
+    total = round(sum(end - start for start, end in kept) * scale).to_bytes(4)
+    data[header + 24 : header + 28] = total
+    track = _boxes(data, b"moov", b"trak", b"tkhd")[-1]
+    data[track + 28 : track + 32] = total
+    source.write_bytes(bytes(data))
+    return source
+
+
+def with_picture(audio: Path, target: Path, late_secs: float, secs: float) -> Path:
+    """A video of ``secs`` whose audio starts ``late_secs`` after the picture, gaps kept."""
+    codec = ("-c:a", "mp2") if target.suffix == ".ts" else ("-c:a", "copy")
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"color=size=64x64:rate=5:duration={secs}", "-itsoffset", str(late_secs), "-i", str(audio),
+        "-map", "0:v", "-map", "1:a", "-c:v", "mpeg2video", *codec, str(target),
+    )  # fmt: skip
+    return target
+
+
 def unstated_length(source: Path, target: Path) -> Path:
     """The same packets in a WebM written to a pipe, as a browser records: no duration."""
     made = subprocess.run(

@@ -105,6 +105,9 @@ class Reading:
     # Audio from before this only marks the start of a gap: it is moved up to here, so no more
     # silence is made than the clip needs.
     hold_ms: int | None = None
+    # How much later than the file the audio starts. With ``-start_at_zero`` ffmpeg counts from
+    # the streams it reads, a clip counts from the file's start.
+    late_ms: int = 0
 
     @property
     def _absolute(self) -> bool:
@@ -112,7 +115,8 @@ class Reading:
 
     def options(self) -> tuple[str, ...]:
         """ffmpeg's options before the input."""
-        seek = ("-ss", _secs(self.seek_ms)) if self.seek_ms else ()
+        at = max(0, self.seek_ms - self.late_ms) if self._absolute else self.seek_ms
+        seek = ("-ss", _secs(at)) if at else ()
         return (*(_AS_THEY_ARE if self._absolute else ()), *seek)
 
     def length_ms(self, longest_ms: int) -> int:
@@ -134,7 +138,7 @@ class Reading:
         if self.start_ms is None:
             until = f"asetpts='min(PTS,STARTPTS+{length // 1000 + 2}/TB)'"
             return f"{clock},{until},{GAP_FILL},{at_most(length)}"
-        shift = 0 if self._absolute else self.seek_ms  # ``-ss`` counts from itself
+        shift = self.late_ms if self._absolute else self.seek_ms  # ``-ss`` counts from itself
         start = self.start_ms - shift
         hold = f"asetpts='max(PTS,{_secs(self.hold_ms - shift)}/TB)'," if self.hold_ms is not None else ""
         until = f"asetpts='min(PTS,{(start + length) // 1000 + 2}/TB)'"

@@ -32,7 +32,7 @@ from specivo_speech.media.runner import INPUT, LIMIT_REASONS, Arg, Tool, ToolCal
 log = logging.getLogger("media.probe")
 
 _HEAD_BYTES = 512
-_STATE_THE_END = ("matroska,webm", "ogg")
+_MATROSKA = "matroska,webm"
 _ESTIMATED_DURATION = conversions.ESTIMATED_DURATION_CONTAINERS
 
 
@@ -68,7 +68,8 @@ class MediaInfo:
     # The duration is a guess (from a bit rate): no output is held against it. Not stored.
     duration_estimated: bool = False
     # The file's first timestamp, from which ffmpeg counts (often a few ms below 0). Not stored.
-    start_ms: int = 0
+    # None: the headers do not tell (a video).
+    start_ms: int | None = None
 
     def with_duration(self, duration_ms: int | None) -> MediaInfo:
         return replace(self, duration_ms=duration_ms, duration_estimated=False)
@@ -100,20 +101,12 @@ def _ms(value: object) -> int | None:
     return round(secs * 1000) if math.isfinite(secs) and secs >= 0 else None
 
 
-def _start_ms(value: object) -> int:
+def _start_ms(value: object) -> int | None:
     try:
         secs = float(str(value))
     except (TypeError, ValueError):
-        return 0
-    return round(secs * 1000) if math.isfinite(secs) else 0
-
-
-def _length(duration: int | None, start: int, container: str, *, only_audio: bool) -> int | None:
-    """These containers state where the recording ends, not how long it is: audio that starts
-    at 5 s of 35 is 30 s long. A video keeps what its header says (its audio may start later)."""
-    if duration is None or start <= 0 or not only_audio or container not in _STATE_THE_END:
-        return duration
-    return max(0, duration - start)
+        return None
+    return round(secs * 1000) if math.isfinite(secs) else None
 
 
 def parse(document: bytes) -> MediaInfo:
@@ -140,8 +133,6 @@ def parse(document: bytes) -> MediaInfo:
         known = [s.duration_ms for s in found if s.duration_ms is not None]
         duration = max(known) if known else None
     container = str(fmt.get("format_name") or "unknown")
-    start = _start_ms(fmt.get("start_time"))
-    duration = _length(duration, start, container, only_audio=len(audio) == len(streams))
     return MediaInfo(
         container=container,
         duration_ms=duration,
@@ -149,7 +140,7 @@ def parse(document: bytes) -> MediaInfo:
         audio=found,
         has_video=any(isinstance(s, dict) and s.get("codec_type") == "video" for s in streams),
         duration_estimated=duration is not None and container in _ESTIMATED_DURATION,
-        start_ms=start,
+        start_ms=_start_ms(fmt.get("start_time")),
     )
 
 
@@ -169,7 +160,7 @@ def refuse_playlists(path: Path) -> None:
         raise MediaRefused("format_not_allowed", "playlist or manifest")
 
 
-def _refusal(exc: ToolFailed) -> MediaRefused:
+def refusal(exc: ToolFailed) -> MediaRefused:
     if exc.reason in LIMIT_REASONS:
         return MediaRefused("media_limit_exceeded", f"probe {exc.reason}", limit=exc.reason)
     if exc.reason == "crash":
@@ -195,7 +186,7 @@ def _run(path: Path, workdir: Path, policy: MediaPolicy, stop: Callable[[], bool
         if exc.reason == "signal":
             raise
         log.debug("ffprobe refused a file: %s", safe_error(exc))
-        raise _refusal(exc) from exc
+        raise refusal(exc) from exc
     return result.stdout
 
 
@@ -208,7 +199,11 @@ def probe(path: Path, workdir: Path, policy: MediaPolicy, stop: Callable[[], boo
     headers = _run(path, workdir, policy, stop, full=False)
     if not _only_audio(headers):
         return parse(headers)
-    return parse(_run(path, workdir, policy, stop, full=True))
+    info = parse(_run(path, workdir, policy, stop, full=True))
+    if info.container == _MATROSKA and info.duration_ms is not None and parse(headers).duration_ms is None:
+        # The header states none (a live recording): ffprobe took it from the bit rate.
+        return replace(info, duration_estimated=True)
+    return info
 
 
 def check(info: MediaInfo, policy: MediaPolicy) -> None:
