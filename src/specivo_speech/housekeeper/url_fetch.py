@@ -247,6 +247,7 @@ def attempt(
         return _failure(config, claimed, QUOTA_EXCEEDED if over_quota else "too_large", transient=False), None
     except Exception as exc:  # the blob store, most likely: try again later
         log.warning("Fetch of file %s failed unexpectedly: %s", claimed.id, type(exc).__name__)
+        _discard(claimed, store)  # the store may have kept the content and only its answer was lost
         return _failure(config, claimed, "internal_error", transient=True), None
 
 

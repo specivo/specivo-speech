@@ -18,6 +18,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import select, update
 
+from specivo_speech.blob.base import TenantBlobs
 from specivo_speech.core import url_prefixes
 from specivo_speech.core.secrets import SecretBox
 from specivo_speech.housekeeper import url_fetch
@@ -507,6 +508,39 @@ async def test_a_lost_attempt_moves_the_next_one_along_the_schedule(client: Asyn
     (third,) = url_fetch.fetch_due(config, store)
     assert third is not None and third.final and third.error == "http_status"
     assert _fetch_row(file_id)["attempts"] == 3
+
+
+async def test_a_lower_limit_ends_a_fetch_with_its_own_last_error(client: AsyncClient, test_settings, north, server):
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    server.script = [Reply(503, b"busy")]
+    url_fetch.fetch_due(_config(settings, max_attempts=3), helpers.store_of(settings))
+    _make_due(file_id)
+    assert url_fetch.claim(_config(settings, max_attempts=1), 1) == []
+    row = _fetch_row(file_id)
+    assert (row["status"], row["last_error"], row["last_status_code"]) == ("failed", "http_status", 503)
+
+
+async def test_content_stored_by_a_failed_attempt_is_removed(
+    client: AsyncClient, test_settings, north, server, monkeypatch
+):
+    """The blob store kept the content, but its answer was lost."""
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    server.script = [Reply(200, AUDIO)]
+    put = TenantBlobs.put
+
+    def lost(self: TenantBlobs, *args: Any, **kwargs: Any) -> None:
+        put(self, *args, **kwargs)
+        assert _contents(settings, north, file_id)
+        raise OSError("connection lost")
+
+    monkeypatch.setattr(TenantBlobs, "put", lost)
+    (outcome,) = url_fetch.fetch_due(_config(settings), helpers.store_of(settings))
+    assert outcome is not None and outcome.error == "internal_error" and outcome.retry_in is not None
+    assert _contents(settings, north, file_id) == {}
 
 
 async def test_a_fetch_stopped_on_shutdown_is_tried_again_and_counts(client: AsyncClient, test_settings, north, server):
