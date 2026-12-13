@@ -560,6 +560,7 @@ MATRIX = {
     "jobs.scan": (lambda c, t, d: jobs.scan(c, t, jobs.ScanBounds(), 100), []),
     "jobs.reads_file": (lambda c, t, d: jobs.reads_file(c, t, d["file"]), False),
     "jobs.producer": (lambda c, t, d: jobs.producer(c, t, d["file"], d["file"]), None),
+    "jobs.timeline_files": (lambda c, t, d: jobs.timeline_files(c, t, d["transcript"], d["job"]), ()),
     "jobs.cancel": (lambda c, t, d: jobs.cancel(c, t, d["running"]), None),
     "jobs.end_cancelled": (lambda c, t, d: jobs.end_cancelled(c, t, d["running"], worker_id=helpers.WORKER), False),
     "jobs.set_warnings": (lambda c, t, d: jobs.set_warnings(c, t, d["job"], [{"code": "x", "message": "x"}]), None),
