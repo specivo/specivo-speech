@@ -25,9 +25,12 @@ Refused at submit with `422`:
 | Code | When |
 |---|---|
 | `invalid_params` | `language_candidates` or `code_switching: segments` together with a `language` other than `auto`; more than 5 candidates |
-| `unsupported_language` | A language or candidate that no installed recogniser covers (`details.supported` lists the codes that are), or a pinned recogniser that does not cover every candidate |
+| `unsupported_language` | A language or candidate that no installed recogniser covers (`details.supported` lists the codes that are), or a pinned recogniser that does not cover every candidate. |
 | `language_detection_unavailable` | `language_candidates` or `code_switching: segments`, and no installed recogniser detects the language (among the candidates). A plain `language: auto` gets `unsupported_language` with `details.reason: detection_unavailable` instead, and on a deployment with a single installed language runs that language |
 | `alignment_unavailable` | `word_timings: required` and a language the job may run in (each candidate, or every language detection may find) has no aligner |
+
+`unsupported_language` for a language whose model the operator did install is the operator's to
+solve: [An installed model is not offered](../operators/models.md#an-installed-model-is-not-offered).
 
 ## Detection
 

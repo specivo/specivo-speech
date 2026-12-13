@@ -33,8 +33,9 @@ device caches, then the pool collects garbage and, on Linux with glibc, calls
 
 A model that can never fit (its need above the budget left beside the warm models) is
 not in ``loadable()``, so the worker does not register it and the planner does not route
-to it here. Every model comes from the catalogue and is loaded from its directory under
-``MODELS_DIR``; one that is not installed fails to load with ``ModelNotInstalled``.
+to it here; ``left_out()`` names it and ``warn_left_out()`` logs it once. Every model comes
+from the catalogue and is loaded from its directory under ``MODELS_DIR``; one that is not
+installed fails to load with ``ModelNotInstalled``.
 
 The pool serves one job at a time (the worker runs one). In the local profile recognize
 calls use the same pool as guests of that job (``using``): a guest holds its model loaded
@@ -55,16 +56,20 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from specivo_speech.core import metrics, tracing
 from specivo_speech.core.error_text import OwnMessage, safe_error
 from specivo_speech.engines import memory
+from specivo_speech.engines.left_out import LeftOut
 from specivo_speech.registry import installed
 from specivo_speech.registry.catalogue import Catalogue, ModelEntry, UnknownModel, primary
 from specivo_speech.stages.errors import PermanentStageError
 from specivo_speech.stages.protocols import StageContext
 from specivo_speech.stages.types import AdapterInfo, AudioRef, RecognizerCapabilities, RecSegment
+
+if TYPE_CHECKING:
+    from specivo_speech.core.settings import DaemonSettings
 
 log = logging.getLogger("daemon.model_pool")
 
@@ -266,6 +271,7 @@ class ModelPool:
     gpu_probe: Callable[[str], int | None] = memory.gpu_memory_mb
     stats: PoolStats = field(default_factory=PoolStats)
     _slots: dict[str, _Slot] = field(default_factory=dict)
+    _warned: set[str] = field(default_factory=set)  # ids ``warn_left_out`` has named
     _job: frozenset[str] = frozenset()
     _inflation: float = 0.0
     _gpu_mb: int | None = None
@@ -273,6 +279,26 @@ class ModelPool:
     _lock: threading.RLock = field(default_factory=threading.RLock)
     # Guards ``_Slot.guests`` and the step from loaded to unloaded; held for moments only.
     _guests: threading.Condition = field(default_factory=threading.Condition)
+
+    @classmethod
+    def from_settings(
+        cls, settings: DaemonSettings, catalogue: Catalogue, budget: Budget, remote: tuple[str, ...] = ()
+    ) -> ModelPool:
+        """An inference daemon's pool (``WARM_MODELS`` not loaded yet)."""
+        gigaam = settings.gigaam_batch_size
+        return cls(
+            device=settings.device,
+            compute_type=settings.compute_type,
+            catalogue=catalogue,
+            remote=remote,
+            models_dir=settings.models_dir,
+            diarize_device=settings.diarize_device,
+            budget=budget,
+            warm=settings.warm_model_ids(),
+            aligners_kept=settings.aligners_kept,
+            whisper_batch_size=settings.whisper_batch_size,
+            gigaam_batch_size=gigaam if gigaam is not None else GIGAAM_DECODE_BATCH_SIZE,
+        )
 
     # -- what the worker asks --------------------------------------------------
 
@@ -287,6 +313,39 @@ class ModelPool:
         for the device it would load them on (diarizers: the diarization device;
         everything else: the worker's device), and small enough for the budget left
         beside the warm models; then the remote models this worker may run."""
+        local = [e.id for e in self._installed() if self._fits_ever(e)]
+        return local + [i for i in self.remote if i in self.catalogue and i not in local]
+
+    def left_out(self) -> list[LeftOut]:
+        """The models ``loadable`` would list but for their size."""
+        found = []
+        for entry in self._installed():
+            device = self._device_for(entry.kind)
+            need, reserve, room = self._demand(entry)
+            budget = self._budget(domain_of(device))
+            if room is not None and budget is not None and need + reserve > room:
+                names = self._size_settings(entry, device)
+                found.append(LeftOut(entry.id, device, need, reserve, room, budget, names))
+        return found
+
+    def warn_left_out(self) -> None:
+        """Log each model ``left_out`` names, once (one installed later at the next call)."""
+        for model in self.left_out():
+            if model.model_id not in self._warned:
+                self._warned.add(model.model_id)
+                log.warning("%s", model)
+
+    def _size_settings(self, entry: ModelEntry, device: str) -> tuple[str, ...]:
+        """The settings that change what ``entry`` needs on ``device`` or the budget it counts in."""
+        names = ["WORKER_GPU_MEMORY_BUDGET_MB" if domain_of(device) == GPU else "WORKER_MEMORY_BUDGET_MB"]
+        if entry.adapter == "faster-whisper":
+            names.append(f"WHISPER_BATCH_SIZE (now {self.whisper_batch_size})")
+        if entry.adapter == "gigaam" and self.gigaam_batch_size > GIGAAM_DECODE_BATCH_SIZE:
+            names.append(f"GIGAAM_BATCH_SIZE (now {self.gigaam_batch_size})")
+        return tuple(names)
+
+    def _installed(self) -> list[ModelEntry]:
+        """The local models installed here for the device they would load on, whatever their size."""
         diarize = self.diarize_device or self.device
         found = set(installed.loadable_ids(self.catalogue, self.models_dir, [self.device]))
         if diarize != self.device:
@@ -296,8 +355,7 @@ class ModelPool:
                 for i in installed.loadable_ids(self.catalogue, self.models_dir, [diarize])
                 if self.catalogue.entries[i].kind == "diarizer"
             }
-        local = [e.id for e in self.catalogue if e.id in found and self._fits_ever(e)]
-        return local + [i for i in self.remote if i in self.catalogue and i not in local]
+        return [e for e in self.catalogue if e.id in found]
 
     def loadable_entries(self) -> list[ModelEntry]:
         """The catalogue entries of ``loadable()``."""
@@ -306,6 +364,11 @@ class ModelPool:
     def prime_metrics(self, entries: list[ModelEntry]) -> None:
         """``speech_model_load_seconds`` of each of ``entries`` on the device it loads on, at 0."""
         metrics.prime(metrics.MODEL_LOAD_SECONDS, [(e.id, self._device_for(e.kind)) for e in entries])
+
+    def assume_warm(self) -> None:
+        """Count the warm models as held without loading them (``doctor``)."""
+        for model_id in self.warm:
+            self._slot(self.catalogue.require(model_id).kind, model_id).pinned = True
 
     def load_warm(self) -> None:
         """Load and pin ``warm`` (at start). Raises ``ModelDoesNotFit`` when they do not
@@ -527,6 +590,12 @@ class ModelPool:
         return budget - pinned
 
     def _fits_ever(self, entry: ModelEntry, slot: _Slot | None = None) -> bool:
+        need, reserve, room = self._demand(entry, slot)
+        return room is None or need + reserve <= room
+
+    def _demand(self, entry: ModelEntry, slot: _Slot | None = None) -> tuple[int, int, int | None]:
+        """What ``entry`` holds once loaded, the decode memory to keep free beside it, and the
+        budget left beside the warm models (None: no limit)."""
         device = self._device_for(entry.kind)
         own = slot or self._slots.get(entry.id)
         room = self._room_beside_pinned(domain_of(device), but=own)
@@ -536,8 +605,7 @@ class ModelPool:
             (s.decode_mb for s in self._slots.values() if s.pinned and s is not own and s.domain == domain_of(device)),
             default=0,
         )
-        reserve = max(self._decode_of(entry, device), pinned)
-        return room is None or need_mb(entry, device) + reserve <= room
+        return need_mb(entry, device), max(self._decode_of(entry, device), pinned), room
 
     def _decode_of(self, entry: ModelEntry, device: str) -> int:
         return decode_mb(entry, device, self.whisper_batch_size, self.gigaam_batch_size)

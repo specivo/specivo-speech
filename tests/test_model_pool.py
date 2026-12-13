@@ -517,6 +517,80 @@ def test_loadable_leaves_out_what_never_fits(rig: Rig, monkeypatch: pytest.Monke
     assert seen == [["cpu"], ["mps"]]
 
 
+# -- installed models left out for their size ---------------------------------------
+
+
+def _whisper_in(tmp: Path, budget_mb: int, **kw: Any) -> ModelPool:
+    """``whisper-base`` of the real catalogue, on the CPU."""
+    return ModelPool(device="cpu", compute_type="int8", catalogue=BASE, models_dir=tmp, budget=Budget(budget_mb), **kw)
+
+
+@pytest.fixture
+def only_whisper(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "specivo_speech.registry.installed.loadable_ids", lambda cat, models_dir, devices: ["whisper-base"]
+    )
+
+
+def test_a_model_too_large_for_the_budget_is_named_with_the_settings(only_whisper: None, tmp_path: Path) -> None:
+    p = _whisper_in(tmp_path, 2937)
+    (found,) = p.left_out()
+    assert p.loadable() == []
+    assert (found.model_id, found.device, found.room_mb, found.budget_mb) == ("whisper-base", "cpu", 2937, 2937)
+    assert found.need_mb + found.decode_mb > 2937
+    text = str(found)
+    assert f"it needs {found.need_mb + found.decode_mb} MB on cpu" in text and "the budget is 2937 MB." in text
+    assert "WORKER_MEMORY_BUDGET_MB, WHISPER_BATCH_SIZE (now 16)" in text
+
+    smaller = _whisper_in(tmp_path, 2937, whisper_batch_size=4)
+    assert smaller.left_out() == [] and smaller.loadable() == ["whisper-base"]
+
+
+def test_a_model_that_does_not_fit_beside_the_warm_ones_says_so(rig: Rig) -> None:
+    p = rig.pool(host_mb=3500, warm=("rec-a",))
+    p.load_warm()
+    assert [m.model_id for m in p.left_out()] == ["rec-c"]
+    assert "the budget is 3500 MB, of which warm models hold 1000 MB" in str(p.left_out()[0])
+    assert "WHISPER" not in str(p.left_out()[0]) and "GIGAAM" not in str(p.left_out()[0])  # its batch is the default
+
+    assumed = rig.pool(host_mb=3500, warm=("rec-a",))
+    assumed.assume_warm()
+    assert assumed.left_out() == p.left_out() and assumed.loaded_ids() == []
+
+
+def test_the_gpu_and_a_large_gigaam_batch_name_their_own_settings(rig: Rig) -> None:
+    p = rig.pool(device="cuda", budget=Budget(None, 2000), gigaam_batch_size=8)
+    (found,) = [m for m in p.left_out() if m.model_id == "rec-c"]
+    assert found.settings == ("WORKER_GPU_MEMORY_BUDGET_MB", "GIGAAM_BATCH_SIZE (now 8)")
+
+
+def test_a_left_out_model_is_logged_once(rig: Rig, caplog: pytest.LogCaptureFixture) -> None:
+    p = rig.pool(host_mb=2400)
+    p.warn_left_out()
+    p.warn_left_out()  # the next heartbeat
+    warnings = [r.getMessage().split(" ")[0] for r in caplog.records if r.levelname == "WARNING"]
+    assert sorted(warnings) == ["dec-a", "rec-c"]
+
+
+def test_a_starting_worker_warns_of_what_it_leaves_out(
+    only_whisper: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from contextlib import nullcontext
+
+    from specivo_speech.core.settings import DaemonSettings
+    from specivo_speech.queue.config import QueueConfig
+    from specivo_speech.store.repos import workers
+    from specivo_speech.workers import daemon_main
+
+    rows: list[Any] = []
+    monkeypatch.setattr("specivo_speech.store.engine.begin", lambda: nullcontext())
+    monkeypatch.setattr(workers, "register", lambda conn, worker: rows.append(worker))
+    settings = DaemonSettings(DEVICE="cpu", WORKER_MEMORY_BUDGET_MB="2937")
+    daemon_main.register(QueueConfig(pools=("inference",)), settings, daemon_main._model_pool(settings))
+    assert rows[0].installed == []
+    assert [r.getMessage().split(" ")[0] for r in caplog.records if r.levelname == "WARNING"] == ["whisper-base"]
+
+
 # -- the budget's default ----------------------------------------------------------
 
 

@@ -339,6 +339,7 @@ class Worker:
         if self.manager is None:
             return None
         try:
+            self.manager.warn_left_out()
             return self.manager.loadable()
         except OSError as exc:
             log.warning("Could not list the installed models: %s", safe_error(exc))

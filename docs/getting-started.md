@@ -34,7 +34,8 @@ docker compose -p specivo-speech-dev -f deploy/local/compose.yml \
 The command downloads the pinned files, checks their sha256 and writes a manifest. The voice
 activity model ships inside a library and needs no install. List the whole catalogue with
 `run --rm models list`. The daemon registers the new models on its next heartbeat; then
-`GET /v1/capabilities` shows them.
+`GET /v1/capabilities` shows them. One that is missing there may be too large for the daemon's
+memory ([An installed model is not offered](operators/models.md#an-installed-model-is-not-offered)).
 
 ## 3. Get a key
 

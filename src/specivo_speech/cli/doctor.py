@@ -15,6 +15,8 @@ Checks (each ``pass``, ``warn``, ``fail`` or ``skip``):
   ``scratch_dir`` (daemons: not world-writable), ``upload_spool`` (the API's ``TMPDIR``);
 - the media tools (daemon, media, realtime): ``sandbox_mode``, ``landlock`` (the kernel's
   ABI), ``seccomp_filter`` (the launcher's self-test), ``ffmpeg_version`` (7.1 or later);
+- the models (a daemon of an inference pool, local): ``model_budget`` (each installed model fits
+  the memory budget);
 - the database: ``database`` (reachable), ``schema`` (at this version's head), ``db_role``
   (not a superuser or the schema owner; the process's role, for a daemon the one its
   ``WORKER_POOLS`` need, with exactly the rights of ``store.roles``), ``schema_owner`` (not a superuser),
@@ -48,7 +50,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from specivo_speech.core.pools import MEDIA
+from specivo_speech.core.pools import MEDIA, kind_of
 from specivo_speech.doctor import PROCESSES, Result, Status
 
 _MEDIA_PROCESSES = ("daemon", "media", "realtime", "local")
@@ -139,6 +141,14 @@ def media_checks(process: str, s: Any) -> list[Result]:
 
         sandbox_mode = local.sandbox_off()
     return [sandbox_mode, media.landlock(mode), media.seccomp_filter(mode), media.ffmpeg_version()]
+
+
+def model_checks(process: str, s: Any) -> list[Result]:
+    from specivo_speech.doctor import models
+
+    if process != "local" and all(kind_of(pool) == MEDIA for pool in _pools(process, s)):
+        return []  # no worker of an inference pool
+    return [models.check(s)]
 
 
 def database_checks(process: str, s: Any) -> list[Result]:
@@ -305,13 +315,13 @@ def _groups(args: argparse.Namespace) -> list[Callable[[str, Any], list[Result]]
     server's settings and container; it has no file to check before its first start."""
     if args.process != "local":
         database = [] if args.no_database else [database_checks]
-        return [config_checks, host_checks, media_checks, *database]
+        return [config_checks, host_checks, media_checks, model_checks, *database]
     from specivo_speech.doctor import host, local
     from specivo_speech.local.datadir import DataDir
 
     data = DataDir.at(args.data_dir)
     database = [database_checks] if data.database.exists() and not args.no_database else []
-    return [lambda *_: [host.user(), *local.checks(data)], media_checks, *database]
+    return [lambda *_: [host.user(), *local.checks(data)], media_checks, model_checks, *database]
 
 
 def exit_code(results: list[Result], strict: bool) -> int:

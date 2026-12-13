@@ -6,6 +6,7 @@ import json
 import os
 import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -214,6 +215,26 @@ def test_the_media_checks(monkeypatch) -> None:
     assert media.ffmpeg_version().status is FAIL
     monkeypatch.setattr(media, "_LINUX", False)
     assert media.landlock("required").status is SKIP and media.landlock("required").strict
+
+
+def test_an_inference_worker_is_warned_of_models_too_large_for_it(monkeypatch) -> None:
+    from specivo_speech.core.settings import DaemonSettings
+
+    monkeypatch.setattr(
+        "specivo_speech.registry.installed.loadable_ids", lambda cat, models_dir, devices: ["whisper-base"]
+    )
+
+    def checked(process: str = "daemon", **env: Any) -> list[Result]:
+        return cli.model_checks(process, DaemonSettings(DEVICE="cpu", WORKER_MEMORY_BUDGET_MB="2937", **env))
+
+    (found,) = checked()
+    assert (found.name, found.status) == ("model_budget", WARN)
+    assert "whisper-base is installed but does not fit" in found.detail and "WHISPER_BATCH_SIZE" in found.detail
+    assert [r.status for r in checked(WHISPER_BATCH_SIZE="4")] == [PASS]
+    assert [r.status for r in checked(WARM_MODELS="no-such-model")] == [FAIL]
+    assert [r.status for r in checked("local")] == [WARN]
+    assert checked("media", WORKER_POOLS="media") == [] == checked(WORKER_POOLS="media")
+    assert cli.model_checks("api", object()) == []
 
 
 def test_the_database_checks_without_a_connection() -> None:

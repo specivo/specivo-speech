@@ -197,6 +197,7 @@ def register(
         )
     if manager is not None:
         log.info("Models this worker can load: %s", ", ".join(installed) or "none (install them: models install)")
+        manager.warn_left_out()
     return worker_id
 
 
@@ -204,7 +205,7 @@ def _model_pool(settings: DaemonSettings) -> Any:
     """The model pool over the catalogue (with the deployment's overlay), within the
     memory budget. Models load with the first job that needs them (``WARM_MODELS`` at
     start, see ``_load_warm``); nothing is downloaded."""
-    from specivo_speech.engines.pool import GIGAAM_DECODE_BATCH_SIZE, Budget, ModelPool
+    from specivo_speech.engines.pool import Budget, ModelPool
     from specivo_speech.engines.threads import apply_torch_threads
     from specivo_speech.registry import catalogue
 
@@ -218,21 +219,7 @@ def _model_pool(settings: DaemonSettings) -> Any:
         settings.aligners_kept,
     )
     models = catalogue.load(settings.models_overlay_dir)
-    return ModelPool(
-        device=settings.device,
-        compute_type=settings.compute_type,
-        catalogue=models,
-        remote=_remote_models(settings, models),
-        models_dir=settings.models_dir,
-        diarize_device=settings.diarize_device,
-        budget=budget,
-        warm=settings.warm_model_ids(),
-        aligners_kept=settings.aligners_kept,
-        whisper_batch_size=settings.whisper_batch_size,
-        gigaam_batch_size=settings.gigaam_batch_size
-        if settings.gigaam_batch_size is not None
-        else GIGAAM_DECODE_BATCH_SIZE,
-    )
+    return ModelPool.from_settings(settings, models, budget, _remote_models(settings, models))
 
 
 def _remote_models(settings: DaemonSettings, models: Any) -> tuple[str, ...]:
