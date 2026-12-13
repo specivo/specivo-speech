@@ -22,7 +22,8 @@ Outcomes:
 - a stop request (lost lease, cancel, shutdown) kills the running tool and stops the
   job at once;
 - the input already has recognition audio (another job made it, or the input is
-  recognition audio itself): the job is handed over without any work; when another
+  recognition audio itself): the job is handed over without any work, its length taken
+  from that audio and checked against the audio quotas; when another
   job stored its copy while this one was converting, this job uses that copy and
   removes its own (one live copy per file: ``uq_files_recognition_copy``);
 - the input was deleted meanwhile: ``source_missing``, and the converted audio is not
@@ -39,11 +40,11 @@ from sqlalchemy import Connection
 
 from specivo_speech.blob.base import BlobStore, TenantBlobs
 from specivo_speech.core import metrics, pools, quotas
+from specivo_speech.core.conversions import KnownMedia
 from specivo_speech.core.errors import MediaRefused, SourceMissing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import Prepared, prepare_recognition
-from specivo_speech.media.presets import RECOGNITION
 from specivo_speech.media.room import require_room
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import consumption, files, job_events, jobs, tenants
@@ -60,12 +61,6 @@ log = logging.getLogger("daemon.media")
 PREPARE = "prepare"
 
 PREPARING = "preparing"
-
-
-def _room_needed(size: int, policy: MediaPolicy) -> int:
-    """The input and the largest recognition audio its size can hold."""
-    longest = min(policy.max_duration_secs, size / (policy.min_bitrate_kbps * 125))
-    return size + RECOGNITION.max_output_bytes(longest + 1)
 
 
 def _store(blobs: TenantBlobs, prepared: Prepared) -> StoredOutput:
@@ -89,6 +84,20 @@ def _over_audio_quota(conn: Connection, tenant: TenantContext, policy: MediaPoli
         if consumption.used_audio_ms(conn, tenant, period) + open_ms > hours * 3_600_000:
             return True
     return False
+
+
+def _count_audio(
+    conn: Connection, job: JobRow, worker_id: uuid.UUID, duration_ms: int | None, policy: MediaPolicy
+) -> None:
+    """The job's real length takes the place of what the submit knew, for every limit and
+    figure that counts queued audio from now on; ``quota_exceeded`` when the day or the month
+    has no room for it. The caller locked the tenant's row."""
+    if duration_ms is None:
+        return
+    tenant = TenantContext(job.tenant_id)
+    jobs.set_audio_ms(conn, tenant, job.id, worker_id=worker_id, audio_ms=duration_ms)
+    if _over_audio_quota(conn, tenant, policy):
+        raise MediaRefused("quota_exceeded")
 
 
 def _record(
@@ -126,10 +135,7 @@ def _record(
                 ),
             )
         copy_id = stored.file_id if existing is None else existing.id
-        if prepared.output.duration_ms is not None:  # the quotas count it from now on
-            jobs.set_audio_ms(conn, tenant, job.id, worker_id=worker_id, audio_ms=prepared.output.duration_ms)
-            if _over_audio_quota(conn, tenant, policy):
-                raise MediaRefused("quota_exceeded")
+        _count_audio(conn, job, worker_id, prepared.output.duration_ms, policy)
         job_events.add(
             conn,
             tenant,
@@ -140,12 +146,17 @@ def _record(
         return hand_over(conn, job, worker_id, pools.planned(job.plan)), existing is not None
 
 
-def _already_prepared(job: JobRow, worker_id: uuid.UUID, source: FileRow) -> HandedOver | None:
-    """The job's input has recognition audio already: hand the job over as it is."""
+def _already_prepared(job: JobRow, worker_id: uuid.UUID, source: FileRow, policy: MediaPolicy) -> HandedOver | None:
+    """The job's input has recognition audio already: hand the job over as it is, with that
+    audio's length. The submit may have known only what the file's header claims, so the
+    quotas are checked here as for the job that prepared it (``_record``)."""
     tenant = TenantContext(job.tenant_id)
     with begin(tenant) as conn:
-        if source.role != "recognition" and files.recognition_copy(conn, tenant, source.id) is None:
+        tenants.get_own(conn, tenant, lock=True)
+        copy = source if source.role == "recognition" else files.recognition_copy(conn, tenant, source.id)
+        if copy is None:
             return None
+        _count_audio(conn, job, worker_id, KnownMedia.of_json(copy.media).duration_ms, policy)
         return hand_over(conn, job, worker_id, pools.planned(job.plan))
 
 
@@ -162,14 +173,14 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     blobs = store.for_tenant(tenant)
     with begin(tenant) as conn:
         source = input_file(conn, tenant, job)
-    if (done := _already_prepared(job, worker_id, source)) is not None:
+    if (done := _already_prepared(job, worker_id, source, policy)) is not None:
         raise done
     if (source.bytes or 0) > policy.max_input_bytes:
         raise MediaRefused("file_too_large")
     stop.check()
     set_stage(tenant, job, worker_id, PREPARING, {"file_id": str(source.id)})
     with job_scratch(store.scratch_dir, job.id) as work:
-        require_room(work, _room_needed(source.bytes or 0, policy), "the file")
+        require_room(work, source.bytes or 0, "the file")  # the recognition audio: ``media.presets``, once probed
         _copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
         prepared = _prepare(job, source, work, policy, stop)
         stop.check()

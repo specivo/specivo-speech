@@ -12,6 +12,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import update
 
+from specivo_speech.api.v1.services import reservations
 from specivo_speech.core.ids import new_id
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.queue.config import QueueConfig
@@ -93,13 +94,13 @@ async def test_a_probe_wins_over_the_header(client: AsyncClient, north: Tenant) 
 # -- a header that lies ---------------------------------------------------------------------
 
 
-def _short_wav(directory: Path) -> bytes:
-    """20 s of MP3 in a WAV whose header states the bytes per second of PCM."""
+def _short_wav(directory: Path, rate: int = 16_000) -> bytes:
+    """20 s of MP3 at 24 kbit/s in a WAV whose header states the most MP3 has."""
     made = directory / "lies.wav"
-    media_samples.encoded_tone(made, "libmp3lame", secs=20)
+    media_samples.encoded_tone(made, "libmp3lame", 20, "-b:a", "24k")
     data = bytearray(made.read_bytes())
     at = data.index(b"fmt ") + 8
-    data[at + 8 : at + 12] = (10**9).to_bytes(4, "little")
+    data[at + 4 : at + 12] = rate.to_bytes(4, "little") + (10**9).to_bytes(4, "little")
     return bytes(data)
 
 
@@ -109,6 +110,19 @@ def _short_flac(directory: Path) -> bytes:
     packed = int.from_bytes(data[18:26], "big")
     data[18:26] = (packed >> 36 << 36 | 1).to_bytes(8, "big")
     return bytes(data)
+
+
+def _media_worker(test_settings: Any) -> Worker:
+    worker_id = new_id()
+    with begin() as conn:
+        workers.register(conn, workers.NewWorker(id=worker_id, kind="media", host="node-1", version="0.4.0"))
+    return Worker(
+        worker_id=worker_id,
+        manager=None,
+        blobs=helpers.store_of(test_settings),
+        config=QueueConfig(pools=("media",), heartbeat_secs=0.05, lease_secs=30, poll_secs=0.01),
+        media_policy=MediaPolicy(threads=1),
+    )
 
 
 @pytest.mark.parametrize("lying", [_short_wav, _short_flac])
@@ -123,18 +137,71 @@ async def test_a_lying_header_gets_no_audio_past_the_quota(
     resp = await transcribe(client, file_id)
     assert resp.status_code == 202, resp.text
     assert (_job(north, resp.json()["id"]).audio_ms or 0) < 15_000
-    worker_id = new_id()
-    with begin() as conn:
-        workers.register(conn, workers.NewWorker(id=worker_id, kind="media", host="node-1", version="0.4.0"))
-    worker = Worker(
-        worker_id=worker_id,
-        manager=None,
-        blobs=helpers.store_of(test_settings),
-        config=QueueConfig(pools=("media",), heartbeat_secs=0.05, lease_secs=30, poll_secs=0.01),
-        media_policy=MediaPolicy(threads=1),
-    )
-    assert worker.round(threading.Event())
+    assert _media_worker(test_settings).round(threading.Event())
     job = _job(north, resp.json()["id"])
     assert (job.status, (job.error or {}).get("code")) == ("failed", "quota_exceeded")
     with begin(north.context) as conn:
         assert files.recognition_copy(conn, north.context, uuid.UUID(file_id)) is None
+
+
+async def test_several_jobs_on_one_lying_file_get_no_audio_past_the_quota(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    """The first job prepares the recognition copy; the others find it and take its length,
+    so each is counted and checked as if it had prepared the file itself."""
+    file_id = (await upload(client, content=_short_flac(tmp_path)))["id"]
+    _quota(north, "audio_hours_per_day", 1)
+    with begin(north.context) as conn:  # 45 seconds are left of the day: two of the six
+        usage.add(conn, north.context, usage.Usage(kind="transcription", audio_ms=HOUR_MS - 45_000))
+    ids = []
+    for _ in range(6):
+        resp = await transcribe(client, file_id)
+        assert resp.status_code == 202, resp.text
+        ids.append(resp.json()["id"])
+    said = _job(north, ids[0]).audio_ms or 0
+    assert said * 6 < 45_000
+    worker = _media_worker(test_settings)
+    for _ in ids:
+        assert worker.round(threading.Event())
+    made = [_job(north, job_id) for job_id in ids]
+    passed = [job for job in made if job.status == "queued"]
+    assert len(passed) == 2 and {job.pool for job in passed} == {"inference"}
+    assert all(abs((job.audio_ms or 0) - 20_000) < 100 for job in passed)  # what every limit counts from now on
+    assert {(job.error or {}).get("code") for job in made if job.status == "failed"} == {"quota_exceeded"}
+    assert error(await transcribe(client, file_id), 429)["details"]["quota"] == "audio_hours_per_day"
+
+
+async def test_a_rate_mp3_does_not_have_counts_by_the_size(client: AsyncClient, north: Tenant, tmp_path: Path) -> None:
+    content = _short_wav(tmp_path, rate=768_000)
+    job_id = (await transcribe(client, (await upload(client, content=content))["id"])).json()["id"]
+    assert _job(north, job_id).audio_ms == len(content) // 16
+
+
+@pytest.mark.parametrize("kind", ["conversion", "edit"])
+async def test_a_conversion_and_an_edit_store_the_probed_length(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, kind: str
+) -> None:
+    made = media_samples.encoded_tone(tmp_path / "t.mp3", "libmp3lame", 20, "-b:a", "24k")
+    file_id = (await upload(client, content=made.read_bytes()))["id"]
+    asked = {"preset": "playback"} if kind == "conversion" else {"operations": [{"start_ms": 0, "end_ms": 500}]}
+    resp = await client.post(f"/v1/{kind}s", json={"file_id": file_id, **asked}, headers=auth_headers())
+    assert resp.status_code == 202, resp.text
+    assert (_job(north, resp.json()["id"]).audio_ms or 0) < 15_000
+    assert _media_worker(test_settings).round(threading.Event())
+    job = _job(north, resp.json()["id"])
+    assert abs((job.audio_ms or 0) - 20_000) < 100, job.error
+
+
+async def test_an_upload_is_looked_at_before_it_is_stored(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever ends the request between the two leaves no content without a row."""
+
+    async def gone(upload: object) -> None:
+        raise RuntimeError("the client went away")
+
+    monkeypatch.setattr(reservations, "peek_upload", gone)
+    part = {"file": ("t.wav", media_samples.tone(tmp_path / "t.wav").read_bytes(), "audio/wav")}
+    with pytest.raises(RuntimeError):
+        await client.post("/v1/transcriptions", files=part, headers=auth_headers())
+    assert list(helpers.store_of(test_settings).list("t/")) == []
