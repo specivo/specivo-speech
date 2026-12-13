@@ -107,6 +107,9 @@ def _template(preset: AudioPreset, stream: int, how: _Pass, threads: int, contai
     return [
         "-threads",
         str(threads),
+        # More would take from the memory that the silence of a gap needs (``media.timeline``).
+        "-filter_threads",
+        "1",
         *reading(container),
         "-i",
         INPUT,

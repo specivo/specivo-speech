@@ -4,6 +4,7 @@ still gets no more than its size allows. Real ffmpeg on synthetic audio; no data
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -193,6 +194,21 @@ def test_a_clock_that_goes_back_drops_nothing(work: Path) -> None:
     with pytest.raises(MediaRefused) as caught:
         _edited_ms(source)
     assert caught.value.code == "media_check_failed"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="macOS ignores the address space limit")
+@pytest.mark.parametrize(("gap_secs", "fits"), [(6900, True), (9000, False)])
+def test_a_gap_of_almost_two_hours_fits_in_the_default_memory(work: Path, gap_secs: int, fits: bool) -> None:
+    source = _input(work, media_samples.gapped(work.parent / "far.mka", 2, gap_secs))
+    with source.open("ab") as file:
+        file.truncate(20_000_000)  # its size allows the length
+    if fits:
+        made = prepare_recognition(source, work, POLICY).output.duration_ms or 0
+        assert abs(made - (gap_secs + 2) * 1000) < 100
+        return
+    with pytest.raises(MediaRefused) as caught:
+        prepare_recognition(source, work, POLICY)
+    assert caught.value.code == "media_limit_exceeded"
 
 
 def test_a_clock_that_goes_back_inside_a_file_drops_nothing(work: Path) -> None:
