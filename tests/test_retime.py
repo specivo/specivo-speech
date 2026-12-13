@@ -118,7 +118,7 @@ def test_a_cut_inside_a_segment_moves_what_follows() -> None:
     assert [(w["start_ms"], w["end_ms"]) for w in first["words"]] == [(1000, 1500), (1600, 1900), (2100, 3100)]
     assert (second["id"], second["start_ms"], second["end_ms"]) == (1, 4100, 5100)
     # an untouched segment keeps what it says
-    assert (second["text"], second["text_raw"], second["confidence"], second["flags"]) == ("Bye.", "bye.", 0.8, [])
+    assert (second["text"], second["text_raw"], second["confidence"], second["flags"]) == ("Bye.", None, 0.8, [])
 
 
 @pytest.mark.parametrize("edge", [(2399, 2600), (2400, 2501), (1499, 1600)])
@@ -218,17 +218,98 @@ def test_words_that_are_not_in_the_text_are_not_trusted() -> None:
     assert segment["flags"] == ["edited_range_overlap"] and found.not_trimmed == [0]
 
 
-def test_text_at_no_known_time_counts_as_touched_up_to_the_neighbours() -> None:
-    """A segment is as long as its timed words: a text with an untimed word may have been
-    said outside it."""
-    words = _words(("Call", 3000, 3400), ("now", 3500, 3900))
-    document = _document(
-        _segment(0, 1000, "Hi.", _words(("Hi.", 0, 1000))),
-        _segment(3000, 3900, "Call now Anna", words),
-        _segment(6000, 7000, "Bye.", _words(("Bye.", 6000, 7000))),
+def _kept_whole(document: dict[str, Any], *ranges: tuple[str, int, int], source_ms: int = 100_000) -> list[int]:
+    """The segments of the old document that the ranges leave whole and flagged."""
+    found = _run(document, *ranges, source_ms=source_ms).document["segments"]
+    return [s["id"] for s in found if "edited_range_overlap" in s["flags"]]
+
+
+def test_text_at_no_known_time_may_come_from_anywhere_in_its_chunk() -> None:
+    """A segment is as long as its timed words: an untimed one was said up to a chunk away."""
+    words = _words(("Call", 40_000, 40_400), ("now", 40_500, 41_000))
+    document = _document(_segment(40_000, 41_000, "Call now 4111", words))
+    assert _kept_whole(document, ("silence", 41_000 + 30_499, 80_000)) == [0]
+    assert _kept_whole(document, ("silence", 5000, 40_000 - 30_499)) == [0]
+    assert _kept_whole(document, ("silence", 41_000 + 30_500, 80_000)) == []
+    assert _kept_whole(document, ("silence", 5000, 40_000 - 30_500)) == []
+
+
+def test_a_remote_recognisers_chunk_may_be_as_long_as_the_file() -> None:
+    words = _words(("Call", 1000, 1400), ("now", 1500, 2000))
+    document = _document(_segment(1000, 2000, "Call now 4111", words))
+    document["stages"] = [{"stage": "recognition", "status": "ok", "location": "remote"}]
+    assert _kept_whole(document, ("silence", 90_000, 91_000)) == [0]
+    document["stages"][0]["location"] = "local"
+    assert _kept_whole(document, ("silence", 90_000, 91_000)) == []
+
+
+@pytest.mark.parametrize("first_end", [6000, 9000])
+def test_an_overlapping_neighbour_says_nothing_about_where_untimed_text_was(first_end: int) -> None:
+    untimed = _segment(
+        5500, 6500, "4111 that is it.", _words(("that", 5500, 5700), ("is", 5800, 6000), ("it.", 6100, 6500))
     )
-    assert _run(document, ("silence", 4000, 4500)).not_trimmed == [1]
-    assert _run(document, ("silence", 7500, 8000)).not_trimmed == []
+    first = _segment(0, first_end, "Go on.", _words(("Go", 0, 400), ("on.", first_end - 400, first_end)))
+    assert _kept_whole(_document(first, untimed), ("silence", 4000, 4900)) == [1]
+
+
+def test_untimed_text_may_come_from_the_audio_the_aligner_reads_around_a_segment() -> None:
+    code = _segment(0, 3400, "Read the code.", _words(("Read", 0, 400), ("the", 500, 900), ("code.", 2900, 3400)))
+    number = _segment(3900, 5000, "4111 is it.", _words(("is", 3900, 4200), ("it.", 4300, 5000)))
+    assert _kept_whole(_document(code, number), ("silence", 3000, 3390)) == [1]
+
+
+def test_a_segment_without_words_counts_a_little_longer_than_it_is() -> None:
+    document = _document(_segment(5000, 6000, "Call 4111."))
+    assert _kept_whole(document, ("silence", 6499, 7000)) == _kept_whole(document, ("cut", 4000, 4501)) == [0]
+    assert _kept_whole(document, ("silence", 4000, 4500), ("silence", 6500, 7000)) == []
+
+
+def test_the_reach_of_untimed_text_covers_the_engines_windows() -> None:
+    from specivo_speech.engines import align, gigaam_asr, whisper
+    from specivo_speech.pipeline import assemble
+    from specivo_speech.transcript import retime as module
+    from specivo_speech.workers import inference
+
+    assert align.PAD_MS <= module.AROUND_MS
+    windows = (whisper.MAX_CHUNK_MS, gigaam_asr.MAX_CHUNK_MS, inference.DEFAULT_MAX_CHUNK_MS, assemble.MAX_SEGMENT_MS)
+    assert max(windows) <= module.CHUNK_MS
+
+
+# -- what a segment says of the audio around it ---------------------------------------------------
+
+
+def test_the_raw_text_never_comes_along() -> None:
+    """It can hold a neighbour's word: the recogniser gives it out by times of its own."""
+    document = _document(
+        _segment(100, 600, "Hello there.", _words(("Hello", 100, 300), ("there.", 350, 600)),
+                 text_raw="hello there quillfeather"),
+        _segment(1200, 2200, f"{SECRET} speaks.", _words((SECRET, 1200, 1600), ("speaks.", 1700, 2200))),
+        _segment(8000, 9000, "Bye."),
+    )  # fmt: skip
+    new = _run(document, ("silence", 1200, 1600)).document
+    assert SECRET.lower() not in json.dumps(new).lower()
+    assert [(s["text"], s["text_raw"], s["flags"]) for s in new["segments"]] == [
+        ("Hello there.", None, []), ("speaks.", None, ["edited"]), ("Bye.", None, []),
+    ]  # fmt: skip
+
+
+def test_a_word_of_no_length_on_the_segments_edge_goes() -> None:
+    words = _words(("Call", 0, 80), (SECRET, 90, 90))
+    document = _document(_segment(0, 90, f"Call {SECRET}", words), _segment(95, 170, "Anna."))
+    new = _run(document, ("silence", 90, 172)).document
+    assert SECRET not in json.dumps(new) and new["segments"][0]["flags"] == ["edited"]
+    # before the segment as well, and alone in it
+    first = _document(_segment(500, 900, f"{SECRET} call", _words((SECRET, 500, 500), ("call", 600, 900))))
+    assert _spoken(_run(first, ("silence", 400, 500))) == ["call"]
+    alone = _document(_segment(500, 501, SECRET, _words((SECRET, 500, 500))))
+    assert _spoken(_run(alone, ("silence", 400, 500))) == []
+
+
+def test_a_word_of_no_length_was_said_around_its_time() -> None:
+    words = _words(("Call", 0, 800), (SECRET, 2000, 2000), ("now", 3000, 3400))
+    document = _document(_segment(0, 3400, f"Call {SECRET} now", words))
+    assert _spoken(_run(document, ("silence", 1600, 1900))) == ["Call now"]
+    assert _spoken(_run(document, ("silence", 1000, 1500))) == [f"Call {SECRET} now"]
 
 
 # -- an edit of an edit -------------------------------------------------------------------------------

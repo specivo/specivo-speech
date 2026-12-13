@@ -48,7 +48,7 @@ from specivo_speech.media.room import require_room
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import deletions, files, job_events, jobs, outbox, transcripts, usage
 from specivo_speech.store.repos.usage import Usage
-from specivo_speech.store.rows import DeletionReceiptRow, FileRow, JobRow, TranscriptRow
+from specivo_speech.store.rows import DeletionReceiptRow, FileRow, JobRow
 from specivo_speech.transcript.retime import Retimed
 from specivo_speech.workers import edit_transcript
 from specivo_speech.workers.edit_transcript import Carried
@@ -143,7 +143,7 @@ class _Made:
     options: edits.EditOptions
     edited: Edited
     time_map: dict[str, Any]
-    old: TranscriptRow | None = None
+    old: transcripts.Source | None = None
     retimed: Retimed | None = None
 
 
@@ -198,7 +198,7 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> deletions.Deletio
             files.set_media(conn, tenant, source.id, edited.source.to_json())
         _create_output(conn, job, source, edited, done.stored)
         if carried is not None:
-            edit_transcript.still_there(conn, tenant, carried.old_id, lock=True)
+            edit_transcript.still_there(conn, tenant, carried.old_id)
             transcripts.create(conn, tenant, carried.new)
         deletion = _plan_deletion(conn, tenant, job, carried) if done.options.delete_source else None
         if deletion is not None and deletion.receipt_id is not None:
@@ -287,7 +287,7 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     asked = options_of(job)  # a request that cannot run fails before any work
     with begin(tenant) as conn:
         source = input_file(conn, tenant, job)
-        old = edit_transcript.find(conn, tenant, asked.retime_transcript_id, policy.max_transcript_bytes)
+        old = edit_transcript.find(conn, tenant, asked.retime_transcript_id)
     if (source.bytes or 0) > policy.max_input_bytes:
         raise MediaRefused("file_too_large")
     stop.check()
@@ -301,7 +301,7 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
         retimed = None
         if old is not None:
             stop.check()
-            retimed = edit_transcript.carry(blobs, old, job, mapped, policy.max_transcript_bytes)
+            retimed = edit_transcript.carry(blobs, old, job, mapped)
         # Finishing: a lost lease or a cancel stops it here, before anything is stored.
         stop.finishing.set()
         stop.check_finishing()

@@ -174,7 +174,7 @@ class Segment(BaseModel):
     speaker: str | None = Field(description="An id from `speakers`, or null without diarization.")
     language: str | None = Field(description="The language the segment was routed to and recognised as.")
     text: str = Field(description="Display text, NFC, single spaces.")
-    text_raw: str | None = Field(description="The recogniser's plain form, or null.")
+    text_raw: str | None = Field(description="The recogniser's plain form, or null (always in a re-timed transcript).")
     confidence: float | None = Field(ge=0, le=1, description="Comparable only within one recogniser.")
     words: list[Word] | None = Field(description="Null when unknown; never an empty list standing in for unknown.")
     word_timings: WordTimings = Field(
@@ -185,8 +185,8 @@ class Segment(BaseModel):
         default_factory=list,
         description="`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), "
         "`low_confidence`. Added in 0.4.0, in a re-timed transcript: `edited` (an edited range touches the segment; "
-        "the words in it are gone), `edited_range_overlap` (an edited range touches the segment, whose words could "
-        "not be placed: its text is kept whole and may hold what the range removed).",
+        "the words in it are gone), `edited_range_overlap` (an edited range touches the segment, or may, and "
+        "its words have no usable times: its text is kept whole and may hold what the range removed).",
         json_schema_extra={"items": {"type": "string", "x-known-values": list(SEGMENT_FLAGS)}},
     )
 

@@ -7,7 +7,9 @@ new document. It is therefore built field by field from what is known to be safe
 copied and cleaned: unknown fields, diagnostics and free text of the old document stay
 behind, and everything derived from the segments is computed anew.
 
-A segment that touches an applied range (``_edited``):
+A segment touches an applied range when its time, or the time of one of its words, does
+(a word of no length counts ``AROUND_MS`` longer on both sides: its time is a point where an
+aligner or a clamp put it). Then it is:
 
 - wholly inside: gone;
 - with word times, and every word found in its text: the words that overlap a range by
@@ -17,8 +19,16 @@ A segment that touches an applied range (``_edited``):
   segment is flagged ``edited_range_overlap`` and named by the document's
   ``text_not_trimmed`` warning.
 
-Either way ``text_raw`` (the same words again, without times) and ``confidence`` (about a
-text that is no longer there) become null.
+Either way its ``confidence`` becomes null (it is about a text that is no longer there).
+
+Text at no known time: an aligner leaves words untimed (numbers, often) and makes the
+segment as short as the words it did time. Such a text may come from anywhere in its chunk,
+so it counts as touched by a range up to ``CHUNK_MS`` away. Segments around it say nothing:
+they can overlap. When in doubt a segment is flagged: a needless flag costs a look, a missed
+one leaks.
+
+``text_raw`` is null on every segment, touched or not: the recogniser's plain words are
+given to segments by times of their own, so a segment's can hold a neighbour's word.
 """
 
 from __future__ import annotations
@@ -67,6 +77,12 @@ _STAGE = (
     "candidates",
     "duration_ms",
 )
+# The longest chunk of a local recogniser, which is as far as a segment's untimed text can be
+# from its timed words, and the audio an aligner reads around a segment, which is as far as
+# a word can be from the bounds it was recognised in (the engines' own constants; a test
+# compares them). A remote recogniser's chunk may be as long as the file.
+CHUNK_MS = 30_000
+AROUND_MS = 500
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 # What each warning says in a re-timed transcript: our words, not the old document's. Those
@@ -82,7 +98,7 @@ _MESSAGES = {
     "language_uncertain": "The language was detected with a low share.",
 }
 NOT_TRIMMED_MESSAGE = (
-    "An edited range touches these segments and their words could not be placed in it: their text is kept whole "
+    "An edited range touches these segments, or may: their words have no usable times. Their text is kept whole "
     "and may hold what the range removed."
 )
 
@@ -126,7 +142,7 @@ def retime(old: v1.Transcript, edit: Edit) -> Retimed:
     of the edit's input (else ``RetimeError``)."""
     if old.source.timeline.file_id != edit.source_file_id:
         raise RetimeError("the transcript is not on the edited file's timeline")
-    segments, speakers = _segments(old.segments, _Timeline.of(edit.time_map))
+    segments, speakers = _segments(old.segments, _Timeline.of(edit.time_map), _reach(old.stages))
     new = _document(old, edit, segments, speakers)
     not_trimmed = [s.id for s in segments if v1.EDITED_RANGE_OVERLAP in s.flags]
     return Retimed(new.model_dump(mode="json", exclude_unset=True), not_trimmed)
@@ -161,13 +177,18 @@ class _Timeline:
     def end_ms(self) -> int:
         return self.spans[-1]["src_end_ms"]
 
-    def touches(self, start: int, end: int) -> bool:
+    def touches(self, start: float, end: float) -> bool:
         """An applied range shares time with ``[start, end)``; for a moment (no length)
         its edges count too."""
         moment = start == end
         # The last range that starts before the end: ranges are apart, so it ends last too.
         last = bisect_right(self.ranges, end - (not moment), key=itemgetter(0)) - 1
         return last >= 0 and (self.ranges[last][1] >= start if moment else self.ranges[last][1] > start)
+
+    def touches_word(self, word: v1.Word) -> bool:
+        if word.start_ms == word.end_ms:
+            return self.touches(word.start_ms - AROUND_MS, word.end_ms + AROUND_MS)
+        return self.touches(word.start_ms, word.end_ms)
 
     def covers(self, start: int, end: int) -> bool:
         last = bisect_right(self.ranges, start, key=itemgetter(0)) - 1
@@ -185,13 +206,18 @@ class _Timeline:
 # -- segments -----------------------------------------------------------------------------
 
 
-def _segments(old: Sequence[v1.Segment], timeline: _Timeline) -> tuple[list[v1.Segment], dict[str, str]]:
+def _reach(stages: Sequence[v1.Stage]) -> float:
+    """How far from a segment's timed words its untimed text may have been said."""
+    remote = any(stage.stage == "recognition" and stage.location == "remote" for stage in stages)
+    return math.inf if remote else CHUNK_MS + AROUND_MS
+
+
+def _segments(old: Sequence[v1.Segment], timeline: _Timeline, reach: float) -> tuple[list[v1.Segment], dict[str, str]]:
     """The segments left, and the new id of each speaker left (by first speech)."""
     speakers: dict[str, str] = {}
     segments: list[v1.Segment] = []
-    extents = _extents(old, timeline.end_ms)
-    for segment, extent in zip(old, extents, strict=True):
-        new = _segment(segment, extent, timeline)
+    for segment in old:
+        new = _segment(segment, reach, timeline)
         if new is None:
             continue
         new.id = len(segments)
@@ -202,18 +228,6 @@ def _segments(old: Sequence[v1.Segment], timeline: _Timeline) -> tuple[list[v1.S
     return segments, speakers
 
 
-def _extents(old: Sequence[v1.Segment], end_ms: int) -> list[tuple[int, int]]:
-    """Per segment the time its text may come from when its words do not say: up to the
-    segments around it (a segment can be as short as the words that were timed)."""
-    extents = []
-    before = 0
-    for i, segment in enumerate(old):
-        after = old[i + 1].start_ms if i + 1 < len(old) else end_ms
-        extents.append((min(before, segment.start_ms), max(after, segment.end_ms)))
-        before = max(before, segment.end_ms)
-    return extents
-
-
 @dataclass
 class _Content:
     """What a new segment says: everything of it that can hold words."""
@@ -221,16 +235,15 @@ class _Content:
     text: str
     words: list[v1.Word] | None
     word_timings: v1.WordTimings
-    text_raw: str | None = None
     confidence: float | None = None
     flags: list[str] = field(default_factory=list)
 
 
-def _segment(old: v1.Segment, extent: tuple[int, int], timeline: _Timeline) -> v1.Segment | None:
+def _segment(old: v1.Segment, reach: float, timeline: _Timeline) -> v1.Segment | None:
     """The segment on the new timeline; None when nothing of it is left."""
     if timeline.covers(old.start_ms, old.end_ms):
         return None
-    content = _content(old, extent, timeline)
+    content = _content(old, reach, timeline)
     if content is None:
         return None
     start, end = timeline.moved(old.start_ms, old.end_ms)
@@ -241,7 +254,7 @@ def _segment(old: v1.Segment, extent: tuple[int, int], timeline: _Timeline) -> v
         speaker=None,
         language=old.language,
         text=content.text,
-        text_raw=content.text_raw,
+        text_raw=None,
         confidence=content.confidence,
         words=None if content.words is None else _moved_words(content.words, timeline, (start, end)),
         word_timings=content.word_timings,
@@ -259,17 +272,24 @@ def _moved_words(words: Sequence[v1.Word], timeline: _Timeline, bounds: tuple[in
     return moved
 
 
-def _content(old: v1.Segment, extent: tuple[int, int], timeline: _Timeline) -> _Content | None:
+def _content(old: v1.Segment, reach: float, timeline: _Timeline) -> _Content | None:
     located = locate(old.text, [w.w for w in old.words]) if old.words else None
-    untimed = old.words is not None and located is None  # some of the text is at no known time
-    start, end = extent if untimed else (old.start_ms, old.end_ms)
-    if not timeline.touches(start, end):
+    if not _touched(old, located, reach, timeline):
         flags = [f for f in old.flags if f in v1.SEGMENT_FLAGS and f != "overlap"]  # overlap: computed anew
-        return _Content(old.text, old.words, old.word_timings, old.text_raw, old.confidence, flags)
+        return _Content(old.text, old.words, old.word_timings, old.confidence, flags)
     if old.words is None or located is None:
-        timings = "failed" if untimed else old.word_timings
+        timings = old.word_timings if old.words is None else "failed"
         return _Content(old.text, None, timings, flags=_edited_flags(old, v1.EDITED_RANGE_OVERLAP))
     return _trimmed(old, old.words, located, timeline)
+
+
+def _touched(old: v1.Segment, located: Located | None, reach: float, timeline: _Timeline) -> bool:
+    """A range may have removed something this segment says."""
+    if old.words is None:  # as long as it was recognised
+        return timeline.touches(old.start_ms - AROUND_MS, old.end_ms + AROUND_MS)
+    if located is None:  # as long as its timed words
+        return timeline.touches(old.start_ms - reach, old.end_ms + reach)
+    return timeline.touches(old.start_ms, old.end_ms) or any(map(timeline.touches_word, old.words))
 
 
 def _edited_flags(old: v1.Segment, flag: str) -> list[str]:
@@ -279,7 +299,7 @@ def _edited_flags(old: v1.Segment, flag: str) -> list[str]:
 
 def _trimmed(old: v1.Segment, words: Sequence[v1.Word], located: Located, timeline: _Timeline) -> _Content | None:
     """Without the words in an applied range; None when that leaves nothing said."""
-    removed = {i for i, w in enumerate(words) if timeline.touches(w.start_ms, w.end_ms)}
+    removed = {i for i, w in enumerate(words) if timeline.touches_word(w)}
     text, kept = located.without(removed)
     if not kept:
         return None

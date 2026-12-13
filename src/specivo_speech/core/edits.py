@@ -44,6 +44,10 @@ from specivo_speech.core import conversions
 from specivo_speech.core.conversions import Channels, Container, Preset
 
 MAX_OPERATIONS = 1000
+# The largest transcript (its JSON size) an edit re-times (added in 0.4.0). The worker holds about
+# 25 times its size for a moment, which must fit the media container's memory limit. A day of
+# speech with word times is about 18 MB.
+MAX_RETIME_BYTES = 32 * 1024 * 1024
 MAX_PAD_MS = 2000
 MAX_FADE_MS = 500
 DEFAULT_FADE_MS = 20

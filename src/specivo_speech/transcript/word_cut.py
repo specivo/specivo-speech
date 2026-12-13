@@ -15,7 +15,7 @@ when a word next to it goes.
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 from specivo_speech.transcript.build import clean
@@ -27,11 +27,19 @@ _APOSTROPHES = frozenset("'’")
 _JOINING_MARKS = frozenset("/&·・") | _APOSTROPHES
 
 
+# Invisible characters that only join, part or turn what is around them. Any other (a tag
+# character, say, which can spell a text nobody sees) is content.
+_INVISIBLE = frozenset(
+    "\u00ad\u061c\ufeff"  # soft hyphen, Arabic letter mark, byte order mark
+    "\u200b\u200c\u200d\u200e\u200f\u2060"  # zero-width space and joiners, direction marks, word joiner
+    "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"  # direction embeddings and isolates
+)
+
+
 def _is_content(char: str) -> bool:
     """A letter, mark, number or symbol: something said, not punctuation, space or an
     invisible joiner."""
-    category = unicodedata.category(char)
-    return not (char.isspace() or category.startswith("P") or category == "Cf")
+    return not (char.isspace() or char in _INVISIBLE or unicodedata.category(char).startswith("P"))
 
 
 def has_content(text: str) -> bool:
@@ -56,13 +64,13 @@ class _Gap:
     spaced: bool
 
     @classmethod
-    def of(cls, text: str, start: int, end: int) -> _Gap:
-        gap = text[start:end]
+    def of(cls, gap: str, quotes: int) -> _Gap:
+        """``quotes``: how many straight quotation marks the text has before it."""
         spaces = [i for i, char in enumerate(gap) if char.isspace()]
         if spaces:
             return cls(gap, gap[: spaces[0]], gap[spaces[-1] + 1 :], True)
         cut = len(gap)
-        while cut and _opens_at(text, start + cut - 1):
+        while cut and _opens_after(gap[cut - 1], quotes + gap.count('"', 0, cut - 1)):
             cut -= 1
         return cls(gap, gap[:cut], gap[cut:], False)
 
@@ -85,10 +93,19 @@ class _Gap:
         return "".join(c for c in part if _joins(c) and (not self.spaced or unicodedata.category(c) == "Pd"))
 
 
-def _opens_at(text: str, position: int) -> bool:
+def _opens_after(char: str, quotes: int) -> bool:
     """An opening mark; a straight quotation mark opens when an even number came before."""
-    char = text[position]
-    return text.count('"', 0, position) % 2 == 0 if char == '"' else _opens(char)
+    return quotes % 2 == 0 if char == '"' else _opens(char)
+
+
+def _gaps(text: str, spans: Iterable[tuple[int, int]]) -> Iterator[_Gap]:
+    """The gaps at these places of the text, in order (the quotation marks are counted once:
+    a text can have tens of thousands of words)."""
+    quotes = counted = 0
+    for start, end in spans:
+        quotes += text.count('"', counted, start)
+        counted = start
+        yield _Gap.of(text[start:end], quotes)
 
 
 @dataclass(frozen=True)
@@ -170,4 +187,4 @@ def locate(text: str, words: Sequence[str]) -> Located | None:
     starts.append(len(text))
     if any(has_content(text[end:start]) for end, start in zip(ends, starts, strict=True)):
         return None
-    return Located(tuple(words), tuple(_Gap.of(text, end, start) for end, start in zip(ends, starts, strict=True)))
+    return Located(tuple(words), tuple(_gaps(text, zip(ends, starts, strict=True))))

@@ -15,6 +15,7 @@ from httpx import AsyncClient
 from sqlalchemy import update
 
 from specivo_speech.blob.base import BlobStore
+from specivo_speech.core import edits
 from specivo_speech.stages.types import RecSegment, Word
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
@@ -75,7 +76,7 @@ SAID = (
     _said(
         1400, f"ชื่อ{SECRET_THAI}ครับ", ("ชื่อ", 1400, 1600), (SECRET_THAI, 1600, 1900), ("ครับ", 1900, 2100), language="th"
     ),
-    _said(2300, "Anna speaks.", end=2900),
+    _said(2400, "Anna speaks.", end=2900),
 )
 HIDE = {"start_ms": 600, "end_ms": 1000}
 HIDE_THAI = {"action": "beep", "start_ms": 1650, "end_ms": 1850}
@@ -135,7 +136,7 @@ async def test_the_edit_makes_the_transcript_of_its_output(client: AsyncClient, 
     assert [(s["text"], s["start_ms"], s["end_ms"], s["flags"]) for s in new["segments"]] == [
         ("Call now.", 200, 1300, ["edited"]),
         ("ชื่อครับ", 1400, 1900, ["edited"]),
-        ("Anna speaks.", 2100, 2700, []),
+        ("Anna speaks.", 2200, 2700, []),
     ]
     assert done["warnings"] == []
     # the old one is as it was
@@ -260,6 +261,13 @@ async def test_what_was_removed_is_nowhere(
             assert "anna speaks" not in text, name
 
 
+def _sized(transcript_id: str, json_bytes: int) -> None:
+    with guard.unguarded(), begin() as conn:
+        conn.execute(
+            update(transcripts).where(transcripts.c.id == uuid.UUID(transcript_id)).values(json_bytes=json_bytes)
+        )
+
+
 # -- refused at submit ---------------------------------------------------------------------------------
 
 
@@ -278,11 +286,13 @@ async def test_a_transcript_that_cannot_be_retimed_is_refused_at_submit(
     assert field_codes(await _retime(client, theirs["id"], old_id, headers=other_headers())) == [FIELD]
     # an unknown file is 404 first
     assert (await _retime(client, str(uuid.uuid4()), old_id)).status_code == 404
-    with guard.unguarded(), begin() as conn:
-        conn.execute(
-            update(transcripts).where(transcripts.c.id == uuid.UUID(other_id)).values(json_bytes=65 * 1024 * 1024)
-        )
-    assert error(await _retime(client, other_file, other_id), 413)["code"] == "too_large"
+    for render_mb, too_large in ((64, edits.MAX_RETIME_BYTES + 1), (2, 2 * 1024 * 1024 + 1)):  # the smaller counts
+        monkeypatch.setattr(test_settings, "transcript_render_max_mb", render_mb)
+        _sized(other_id, too_large)
+        refused = error(await _retime(client, other_file, other_id), 413)
+        assert (refused["code"], refused["details"]) == ("too_large", {"max_bytes": too_large - 1})
+        _sized(other_id, too_large - 1)
+        assert (await _retime(client, other_file, other_id)).status_code == 202
     gone = await client.delete(f"/v1/transcripts/{old_id}", headers=auth_headers())
     assert gone.status_code < 300
     assert field_codes(await _retime(client, file_id, old_id)) == [FIELD]
@@ -415,6 +425,7 @@ async def test_a_document_the_worker_cannot_use_fails_the_job(
     tmp_path,
     broken: str,
     captured: _Records,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = helpers.store_of(test_settings)
     file_id, old_id = await _source(client, test_settings, tmp_path)
@@ -432,9 +443,7 @@ async def test_a_document_the_worker_cannot_use_fails_the_job(
         store.for_tenant(north.context).remove([row["blob_key"]])
     worker = _worker(store)
     if broken == "size":
-        from dataclasses import replace
-
-        worker.media_policy = replace(worker.media_policy, max_transcript_bytes=100)
+        monkeypatch.setattr(edits, "MAX_RETIME_BYTES", 100)
     before = _blobs(store, north)
     assert worker.round(threading.Event())
     done = await _get(client, f"/v1/jobs/{resp.json()['id']}")

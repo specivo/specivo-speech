@@ -79,3 +79,20 @@ def test_nothing_removed_changes_nothing() -> None:
 )
 def test_words_that_do_not_describe_the_text_are_not_guessed(text: str, words: list[str]) -> None:
     assert locate(text, words) is None
+
+
+def test_only_known_invisible_characters_are_nothing_said() -> None:
+    located = locate("Call\u200b \u200fJohn\u2060", ["Call", "John"])
+    assert located is not None and located.without({1}) == ("Call\u200b", [0])
+    tagged = "Call now" + "".join(chr(0xE0000 + ord(c)) for c in "John")  # spells a name nobody sees
+    assert locate(tagged, ["Call", "now"]) is None
+    assert _cut("Call " + tagged[8:], "Call|" + tagged[8:], {0}) == tagged[8:]
+
+
+def test_a_long_text_takes_linear_time() -> None:
+    import time
+
+    words = ['"a"'] * 2 + ["b"] * 64_000
+    began = time.monotonic()
+    assert locate(" ".join(words), words) is not None
+    assert time.monotonic() - began < 2

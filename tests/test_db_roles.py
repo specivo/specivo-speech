@@ -139,6 +139,9 @@ def test_a_process_role_migrating_on_start_leaves_the_grants_to_the_owner(grante
 FORBIDDEN = {
     "media": [
         "SELECT * FROM api_keys",
+        "SELECT sha256 FROM transcripts",
+        "SELECT languages FROM transcripts",
+        "UPDATE transcripts SET deleted_at = now() RETURNING sha256",
         "UPDATE transcripts SET expires_at = NULL",
         "INSERT INTO transcripts (id, deleted_at) VALUES (gen_random_uuid(), now())",
         "DELETE FROM transcripts",
@@ -272,6 +275,7 @@ def test_a_worker_stores_a_retimed_transcript_and_deletes_the_old_one(
     0.4.0), as the role itself."""
     from specivo_speech.core.ids import new_id
     from specivo_speech.store.repos import transcripts
+    from specivo_speech.workers import edit_transcript
     from tests import helpers
 
     job_id = helpers.running_conversion(north)
@@ -280,7 +284,7 @@ def test_a_worker_stores_a_retimed_transcript_and_deletes_the_old_one(
     try:
         with eng.begin() as conn:
             transcripts.create(conn, north.context, new)
-            assert transcripts.get(conn, north.context, new.id, lock="update") is not None
+            assert edit_transcript.find(conn, north.context, str(new.id)) is not None
             assert [g.id for g in transcripts.mark_deleted(conn, north.context, [new.id], by="api")] == [new.id]
     finally:
         eng.dispose()

@@ -140,6 +140,9 @@ _TRANSCRIPT_INSERT = (
     "segment_count",
     "expires_at",
 )
+# The media worker reads what finds the content and its state: not the checksum, which could
+# confirm a guessed text.
+_TRANSCRIPT_READ = ("id", "tenant_id", "job_id", "blob_key", "json_bytes", "deleted_at")
 _TRANSCRIPT_TOMBSTONE = ("deleted_at", "deleted_by", "sha256")
 _JOB_WORK = {
     "alembic_version": _READ,
@@ -194,7 +197,10 @@ MATRIX: dict[str, dict[str, Grant]] = {
     # A daemon with the media pool only (it runs ffmpeg on clients' files): jobs, files, and since
     # 0.4.0 transcripts, which an edit carries onto its output. No keys, webhook endpoints or
     # costs of remote calls, and of the audit log only the function that records a killed tool.
-    "media": dict(_JOB_WORK),
+    "media": {
+        **_JOB_WORK,
+        "transcripts": g("", select=_TRANSCRIPT_READ, insert=_TRANSCRIPT_INSERT, update=_TRANSCRIPT_TOMBSTONE),
+    },
     # The realtime worker: checks keys, records usage, and audits throttled key lookups.
     "realtime": {
         "alembic_version": _READ,

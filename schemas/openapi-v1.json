@@ -14302,7 +14302,7 @@
               }
             ],
             "title": "Text Raw",
-            "description": "The recogniser's plain form, or null."
+            "description": "The recogniser's plain form, or null (always in a re-timed transcript)."
           },
           "confidence": {
             "anyOf": [
@@ -14358,7 +14358,7 @@
             },
             "type": "array",
             "title": "Flags",
-            "description": "`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), `low_confidence`. Added in 0.4.0, in a re-timed transcript: `edited` (an edited range touches the segment; the words in it are gone), `edited_range_overlap` (an edited range touches the segment, whose words could not be placed: its text is kept whole and may hold what the range removed)."
+            "description": "`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), `low_confidence`. Added in 0.4.0, in a re-timed transcript: `edited` (an edited range touches the segment; the words in it are gone), `edited_range_overlap` (an edited range touches the segment, or may, and its words have no usable times: its text is kept whole and may hold what the range removed)."
           }
         },
         "additionalProperties": true,
@@ -16780,7 +16780,7 @@
               }
             ],
             "default": null,
-            "description": "A transcript of this file (its `source.timeline.file_id`). The job then also makes a new transcript, on the output's timeline and without what was said in the edited ranges (`result.retimed_transcript_id`); the given one does not change. A word that overlaps an applied range at all is removed. A segment whose words have no usable times is kept whole: it gets the flag `edited_range_overlap` and the job the warning `text_not_trimmed`. An unknown or deleted transcript, or one of another file, or a `stream` other than 0: 422 `invalid_params`; larger than the deployment reads: 413 `too_large`. Added in 0.4.0.",
+            "description": "A transcript of this file (its `source.timeline.file_id`). The job then also makes a new transcript, on the output's timeline and without what was said in the edited ranges (`result.retimed_transcript_id`); the given one does not change. A word that overlaps an applied range at all is removed. A segment that a range touches, or may touch, and whose words have no usable times is kept whole: it gets the flag `edited_range_overlap` and the job the warning `text_not_trimmed`. An unknown or deleted transcript, or one of another file, or a `stream` other than 0: 422 `invalid_params`; larger than 32 MB of JSON, or than the deployment reads: 413 `too_large`. Added in 0.4.0.",
             "title": "Retime Transcript Id"
           },
           "priority": {

@@ -18,35 +18,37 @@ import zstandard
 from sqlalchemy import Connection
 
 from specivo_speech.blob.base import BlobNotFound, TenantBlobs
+from specivo_speech.core import edits
 from specivo_speech.core.errors import RetimeFailed, TranscriptMissing
 from specivo_speech.core.ids import id_time, new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.repos import transcripts
-from specivo_speech.store.rows import JobRow, TranscriptRow
+from specivo_speech.store.rows import JobRow
 from specivo_speech.transcript import storage, v1
 from specivo_speech.transcript.retime import NOT_TRIMMED_MESSAGE, Edit, Retimed, read, retime
 
 
-def still_there(
-    conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID, *, lock: bool = False
-) -> TranscriptRow:
-    row = transcripts.get(conn, tenant, transcript_id, lock="update" if lock else None)
+def still_there(conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID) -> transcripts.Source:
+    """The transcript, locked until the transaction ends."""
+    row = transcripts.source_of_edit(conn, tenant, transcript_id)
     if row is None or row.deleted_at is not None:
         raise TranscriptMissing(str(transcript_id))
     return row
 
 
-def find(conn: Connection, tenant: TenantContext, transcript_id: str | None, max_bytes: int) -> TranscriptRow | None:
-    """The transcript to re-time (None: the edit asks for none), small enough to parse."""
+def find(conn: Connection, tenant: TenantContext, transcript_id: str | None) -> transcripts.Source | None:
+    """The transcript to re-time (None: the edit asks for none), small enough to parse. The lock
+    is let go at once; taking it here makes a database role without the right to mark a
+    transcript deleted fail before the tools run, not after them."""
     if transcript_id is None:
         return None
     row = still_there(conn, tenant, uuid.UUID(transcript_id))
-    if row.json_bytes > max_bytes:
-        raise RetimeFailed(f"the transcript is larger than {max_bytes} bytes")
+    if row.json_bytes > edits.MAX_RETIME_BYTES:
+        raise RetimeFailed(f"the transcript is larger than {edits.MAX_RETIME_BYTES} bytes")
     return row
 
 
-def carry(blobs: TenantBlobs, old: TranscriptRow, job: JobRow, time_map: dict[str, Any], max_bytes: int) -> Retimed:
+def carry(blobs: TenantBlobs, old: transcripts.Source, job: JobRow, time_map: dict[str, Any]) -> Retimed:
     """The new document, of the edit ``time_map`` (its ids name the input and the output)."""
     transcript_id = new_id()
     edit = Edit(
@@ -60,7 +62,7 @@ def carry(blobs: TenantBlobs, old: TranscriptRow, job: JobRow, time_map: dict[st
         metadata=job.metadata,
     )
     try:
-        return retime(read(storage.decompress(blobs.read_bytes(old.blob_key), max_bytes)), edit)
+        return retime(read(storage.decompress(blobs.read_bytes(old.blob_key), edits.MAX_RETIME_BYTES)), edit)
     except BlobNotFound:
         raise TranscriptMissing(str(old.id)) from None
     except (ValueError, zstandard.ZstdError) as exc:  # unreadable, too large, another file's

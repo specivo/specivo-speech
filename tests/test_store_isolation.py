@@ -597,6 +597,7 @@ MATRIX = {
     ),
     "job_events.list_for_job": (lambda c, t, d: job_events.list_for_job(c, t, d["job"]), []),
     "transcripts.get": (lambda c, t, d: transcripts.get(c, t, d["transcript"]), None),
+    "transcripts.source_of_edit": (lambda c, t, d: transcripts.source_of_edit(c, t, d["transcript"]), None),
     "transcripts.blob_keys": (lambda c, t, d: transcripts.blob_keys(c, t, [d["transcript"]]), set()),
     "transcripts.expiries": (lambda c, t, d: transcripts.expiries(c, t, [d["transcript"]]), {}),
     "transcripts.is_stored": (

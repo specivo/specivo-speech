@@ -88,7 +88,6 @@ from specivo_speech.core.settings_limits import (
     MediaBudgetSettings,
     QuotaSettings,
     RunningLimitSettings,
-    TranscriptSizeSettings,
 )
 from specivo_speech.core.settings_observability import ObservabilitySettings
 from specivo_speech.core.settings_pools import InferencePoolSettings
@@ -307,7 +306,6 @@ class Settings(
     InferencePoolSettings,
     QuotaSettings,
     MediaBudgetSettings,
-    TranscriptSizeSettings,
     ApiPoolSettings,
     ObservabilitySettings,
     DatabaseSettings,
@@ -345,6 +343,9 @@ class Settings(
     # Rendered views and exports kept in memory (per API process, least recently used
     # first out); a repeated request is answered from it. 0 turns the cache off.
     transcript_render_cache_mb: int = Field(default=64, ge=0, le=4096, alias="TRANSCRIPT_RENDER_CACHE_MB")
+    # The largest transcript (its JSON size) a view or export is rendered from; a larger
+    # one answers 413 `too_large` (the whole JSON document is still served, streamed).
+    transcript_render_max_mb: int = Field(default=64, ge=1, le=512, alias="TRANSCRIPT_RENDER_MAX_MB")
 
     def render_slots(self) -> int:
         """Transcript renders in progress at once per API process, all tenants together:
@@ -656,7 +657,7 @@ class QueueSettings(RunningLimitSettings, PoolerSettings):
         return tuple(self.worker_pools.split(","))
 
 
-class MediaSettings(SandboxSettings, MediaBudgetSettings, AudioQuotaSettings, TranscriptSizeSettings):
+class MediaSettings(SandboxSettings, MediaBudgetSettings, AudioQuotaSettings):
     """What the media worker accepts and how ffmpeg and ffprobe are limited (``media``).
 
     Every tool run gets a wall-clock limit of ``MEDIA_TOOL_TIMEOUT_SECS`` plus

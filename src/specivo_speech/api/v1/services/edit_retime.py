@@ -2,8 +2,8 @@
 
 The transcript must be the tenant's, still hold its content, be on the edited file's timeline
 (and of the edited stream: transcriptions read a file's first one), and be small enough to
-parse (413 ``too_large``, ``TRANSCRIPT_RENDER_MAX_MB``); every other problem is a 422
-``invalid_params``. The media worker parses the document once and checks it again
+parse (413 ``too_large``: ``MAX_RETIME_BYTES``, or ``TRANSCRIPT_RENDER_MAX_MB`` when that is
+less); every other problem is a 422 ``invalid_params``. The media worker parses the document once and checks it again
 (``workers.edit_transcript``); here its timeline comes from the job that made it, so a submit
 reads no transcript.
 """
@@ -14,9 +14,8 @@ import uuid
 
 from sqlalchemy import Connection
 
-from specivo_speech.api.v1.errors import ApiError, invalid_params
+from specivo_speech.api.v1.errors import ApiError, ErrorCode, invalid_params
 from specivo_speech.api.v1.services.conversions import field_error
-from specivo_speech.api.v1.services.transcripts import check_size
 from specivo_speech.core import edits
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
@@ -57,4 +56,8 @@ def check(
         raise _refused("The transcript was deleted.")
     if timeline_of(conn, tenant, row) != file_id:
         raise _refused("The transcript is not on this file's timeline (`source.timeline.file_id`).")
-    check_size(row, settings)
+    limit = min(edits.MAX_RETIME_BYTES, settings.transcript_render_max_mb * 1024 * 1024)
+    if row.json_bytes > limit:
+        raise ApiError(
+            413, ErrorCode.TOO_LARGE, "The transcript is too large to re-time.", details={"max_bytes": limit}
+        )
