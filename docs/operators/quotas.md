@@ -123,11 +123,16 @@ replay is answered before admission and never refused.
 
 Before the media worker has probed a file, its audio counts with the length that the header of a
 WAV, AIFF or FLAC file tells, and any other file as its size at `ADMISSION_AUDIO_KBPS` (128 kbit/s);
-both are capped at `MEDIA_MAX_DURATION_SECS`. When the media
-worker prepares a transcription's input, its probe gives the real length, which replaces the
-estimate, whatever the header said, and the day and month quotas are checked again; a transcription that no longer fits
-fails with the job error `quota_exceeded`, and can be retried later. For a conversion or an edit
-it checks the [storage](#storage-reserved-for-outputs) again the same way, not the audio quotas.
+both are capped at `MEDIA_MAX_DURATION_SECS`. A header of compressed audio in a WAV (MP3, ADPCM, GSM)
+counts only with a sample rate, channels and a bit rate that the codec has, else the size does.
+
+When the media worker takes a job, its probe gives the real length, which replaces the estimate in
+every limit from then on, whatever the header said. For a transcription the day and month quotas are
+checked again, also when the file's recognition audio exists already and nothing is probed: several
+jobs on one file are counted one by one. One that no longer fits fails with the job error
+`quota_exceeded`, and can be retried later. For a conversion or an edit it checks the
+[storage](#storage-reserved-for-outputs) again the same way, not the audio quotas. The queue limits
+are checked at submit only.
 
 ### Storage reserved for outputs
 
@@ -242,8 +247,8 @@ specivo-speech tenants usage acme --from 2026-11-01 --to 2026-12-01 --group-by d
 ```
 
 sums the tenant's usage records (audio and compute milliseconds per kind and model), in UTC.
-Silence that a conversion or an edit writes into a gap of the recording counts as audio, because the
-output holds it.
+Silence written into a gap of the recording counts as audio, for transcriptions, conversions and
+edits alike: the output, or the audio that is recognised, holds it.
 A client reads its own tenant's figures with `GET /v1/usage` and `GET /v1/quotas`. Records are kept
 for `RETENTION_USAGE_MONTHS` (13) whole months before the current one
 ([Usage records](retention.md#usage-records)).

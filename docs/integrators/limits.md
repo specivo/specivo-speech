@@ -122,8 +122,8 @@ admitted again, like a new one.
 
 A job's audio is its probed duration. Before the media worker has probed the input, it counts as
 the length in the file's header when it is WAV, AIFF or FLAC, and otherwise as the file's size at
-128 kbit/s (the operator's `ADMISSION_AUDIO_KBPS`). When a transcription's input is probed, the media worker checks the day and month quotas again with the real length; a
-job that no longer fits fails with the job error `quota_exceeded` (not retried automatically).
+128 kbit/s (the operator's `ADMISSION_AUDIO_KBPS`). When the media worker has prepared a transcription's
+input, it checks the day and month quotas again with the real length, for every job on the file; a job that no longer fits fails with the job error `quota_exceeded` (not retried automatically).
 Retry it later with `POST /v1/jobs/{id}/retry`. A conversion or an edit whose outputs turn out, once
 the input is probed, not to fit in the storage quota fails with the same code before anything is
 written: delete files, then retry it.
@@ -217,7 +217,8 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" \
 
 A field is `null` when the rows are not grouped by it (`model_id` is also `null` for media
 jobs). `audio_ms` is the audio processed and `compute_ms` the processing time, both in
-milliseconds. Silence that fills a gap in a recording counts, because the output holds it.
+milliseconds. Silence that fills a gap in a recording counts: for conversions and edits because the
+output holds it, for transcriptions because the recording's times include it.
 
 `records_from` (added in 0.4.0) is the start of the period the deployment keeps usage records for: a
 UTC month, by default 13 months before the current one. Older records may already be deleted. A

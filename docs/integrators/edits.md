@@ -59,15 +59,23 @@ after `start_ms`.
 A range's milliseconds count from the first sample of the edited audio stream, the same
 timeline as the service's transcripts of the file. Encoder priming is not counted: ffmpeg drops
 it where the container marks it (an MP4 edit list, Opus pre-skip, MP3's gapless header), so
-`start_ms` is where you hear the sound. Two cases differ from what a player shows:
+`start_ms` is where you hear the sound. A gap in the recording (a recorder that paused, a sender
+that leaves out packets in silence) counts with its full length and is silence in the output, so a
+time read off a player or a transcript after a gap meets the same audio. An edit never works on a
+part of the recording: one that cannot be read to its end fails, with `media_check_failed` or
+`media_limit_exceeded` (a single gap of more than about 20 minutes, in stereo, at the operator's
+default memory limit). Three cases differ from what a player shows:
 
 - **A video whose audio starts after its picture** (some screen and camera recordings): a player
   shows a moment that much later than the edit and the transcript count it. Ranges taken from
   the service's transcript land on the right words; ranges read off a video player are early by
   that offset.
+- **A recording whose clock jumps back** (files joined end to end): nothing is dropped, and what
+  follows the jump counts on from there. The same holds for MPEG-TS with a gap of more than 10
+  seconds, which is closed.
 - **AAC in MPEG-TS** carries no edit list: its priming (about 21 ms) stays at the start.
 
-`pad_ms` 100 to 200 covers both for ranges taken from word times.
+`pad_ms` 100 to 200 covers the first and the last for ranges taken from word times.
 
 ### Operations by transcript segment
 

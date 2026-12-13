@@ -315,9 +315,9 @@ share `MEDIA_MAX_OUTPUT_BYTES` and twice one output's time.
 | `MEDIA_PROBE_TIMEOUT_SECS` | `30` | Wall-clock limit of a probe |
 | `MEDIA_TOOL_TIMEOUT_SECS` | `60` | Base wall-clock limit of a conversion, and its floor |
 | `MEDIA_TOOL_TIMEOUT_FACTOR` | `0.5` | Extra seconds per second of media |
-| `MEDIA_TOOL_MEMORY_MB` | `1024` | Address space of one tool run (Linux). `0` leaves only the container's limit |
+| `MEDIA_TOOL_MEMORY_MB` | `1024` | Address space of one tool run (Linux). `0` leaves only the container's limit. The silence of one gap in a recording is held in it: at 1024 a single gap of about 2 hours in a transcription, 20 minutes in a stereo edit and 10 minutes in a stereo conversion; a longer one fails with `media_limit_exceeded` |
 | `MEDIA_THREADS` | `2` | ffmpeg threads per conversion |
-| `MEDIA_MIN_BITRATE_KBPS` | `16` | Lowest bit rate of a real recording. A conversion or an edit never gets more time, or writes more audio, than the file's size could hold at this rate, and fails with `media_check_failed` when the recording goes on. Opus, AMR and GSM have lower bounds of their own: 0.2 kbit/s when the file states its length, 2 kbit/s when it does not; a setting below those holds for them too |
+| `MEDIA_MIN_BITRATE_KBPS` | `16` | Lowest bit rate of a real recording. A conversion or an edit never gets more time, or writes more audio, than the file's size could hold at this rate, and fails with `media_check_failed` when the recording goes on; a transcription never gets more silence written into its gaps. MP3 has a lower bound of its own, 8 kbit/s; so have Opus, AMR and GSM, 0.2 kbit/s when the file states its length and 2 kbit/s when it does not (per channel above two channels). A setting below those holds for them too |
 | `MEDIA_MAX_OUTPUT_BYTES` | `4294967296` (4 GiB) | Added in 0.2.0. All outputs of one conversion job together; more fails the job with `media_limit_exceeded`. A 6-hour stereo archive copy needs about 3 GB; raise it for long multi-channel archives. For an [edit job](../integrators/edits.md), the raw PCM the edit works on: 16-bit at the output's rate and channels (32-bit for `archive`), sized from the time budget. A 6-hour stereo edit to `playback` needs about 4.2 GB, to `archive` at 48 kHz about 8.3 GB; the scratch disk needs that much free too |
 
 ## Models and engines

@@ -136,10 +136,13 @@ Before the job succeeds, every output is checked:
    than its length. Never longer than the deployment's `MEDIA_MAX_DURATION_SECS`.
 5. **It is whole.** A file is given time for as much audio as its size can hold (see
    [below](#recordings-of-very-low-bit-rate)). An output that fills that time was cut there, and
-   fails instead of losing the rest.
+   fails instead of losing the rest. A file whose exact length is more than that fails before
+   anything is encoded.
 
 The tolerance is 200 ms plus 0.5 % of the duration: encoders add or drop a few milliseconds at
-the edges, and the loudness filter adds up to about 100 ms. The decode counts the samples the
+the edges, and the loudness filter adds up to about 100 ms. An Ogg voice message (Opus) may end up
+to 1.5 s before its stated length: when the sender leaves out packets in silence, the file does not
+tell where its last second starts. The decode counts the samples the
 output holds, not its timestamps.
 
 **Gaps in the source become silence** (since 0.3.0). When the source's timestamps jump (a
@@ -147,7 +150,11 @@ recorder that paused, a damaged stream), the output holds silence for the gap, a
 trimmed, so every output's declared length equals the audio it holds. A sample rate that changes
 mid-stream keeps every sample. Before 0.3.0 an audio-only source of exact length with a gap
 failed the FLAC presets with `media_check_failed`, and the WebM and M4A outputs declared the gap
-without holding audio for it; such a source now converts on every preset.
+without holding audio for it; such a source now converts on every preset. Transcripts and
+[edits](edits.md#the-files-timeline) count the same silence, so a time means the same moment in all
+three. ffmpeg holds the silence of one gap in memory: a single gap of more than about 10 minutes
+(stereo, sooner with more channels) fails with `media_limit_exceeded` at the default
+`MEDIA_TOOL_MEMORY_MB`.
 
 A failed check fails the job with `media_check_failed` and keeps nothing: no output file, no
 blob.
@@ -161,10 +168,15 @@ size allows at the lowest bit rate of a real recording:
 |---|---|
 | Opus, AMR, GSM, when the file states its length | 0.2 kbit/s |
 | Opus, AMR, GSM, when it does not (AMR files, a WebM a browser records) | 2 kbit/s |
+| MP3 | 8 kbit/s |
 | Everything else | 16 kbit/s (the operator's `MEDIA_MIN_BITRATE_KBPS`) |
 
-Voice messages of 5 to 12 kbit/s convert, also when the sender leaves out most packets in long
-silence. Below its bound a file fails with `media_check_failed`; an edit follows the same rule.
+The rates for voice codecs are per channel when the stream has more than two. Voice messages of 5
+to 12 kbit/s convert, also when the sender leaves out most packets in long silence. Below its bound
+a file fails with `media_check_failed`, and the message names the bit rate; a file that states its
+length fails right away. An edit follows the same rule. A transcription does too for the silence it
+fills in, but a recording that really holds more audio than the bound lets expect is transcribed when
+it has no gaps.
 
 ## Results
 

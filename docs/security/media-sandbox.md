@@ -107,7 +107,7 @@ an option name.
 
 An edit job (added in 0.2.0, [Edits](../integrators/edits.md)) builds no filter graph from the
 request. Its ranges never reach ffmpeg: one run decodes the chosen stream to raw PCM (`-map
-0:a:N`, a fixed sample format, rate and channel count from the output preset, `-t` from the
+0:a:N`, a fixed sample format, rate and channel count from the output preset, a length from the
 time budget), the worker applies the ranges to the samples itself (silence, the tone, the
 fades and the cuts, in Python on a memory map of that file), and a second run encodes the
 output from raw PCM. That encode allows only the raw `s16le` and `s32le` demuxers and the
@@ -144,17 +144,25 @@ header: FLAC, 16-bit PCM, 16 kHz, mono. Anything else fails the job with `unsupp
 | An output that fails its checks | `media_check_failed` |
 | Killed from outside (SIGKILL) | Retried once |
 
-The time budget of a conversion or an edit never exceeds what the file's size can hold at
+The time budget of a media job never exceeds what the file's size can hold at
 `MEDIA_MIN_BITRATE_KBPS` (16), so a small file cannot claim hours of CPU, or have hours of silence
-written into a jump of its timestamps. Voice codecs (Opus, AMR, GSM) are used far below that rate,
-so they have lower bounds of their own: 0.2 kbit/s when the file states its length, 2 kbit/s when it
-does not. What a file costs still grows only with its size: 10 KB of Opus get at most 400 seconds of
-audio, and no file more than `MEDIA_MAX_DURATION_SECS`.
+written into a jump of its timestamps. MP3 and the voice codecs (Opus, AMR, GSM) are used below that
+rate, so they have lower bounds of their own: 8 kbit/s for MP3; for a voice codec 0.2 kbit/s when the
+file states its length and 2 kbit/s when it does not, per channel above two channels. What a file
+costs still grows only with its size: 10 KB of Opus get at most 400 seconds of audio, and no file
+more than `MEDIA_MAX_DURATION_SECS`. A file whose exact length does not fit is refused right after
+the probe. The recognition copy of a transcription is bounded the same way; only a recording without
+gaps that really holds more audio is written past it.
+
+ffmpeg keeps the silence it writes into one gap in memory. It is never asked to fill further than the
+run may write, and when a gap does not fit in `MEDIA_TOOL_MEMORY_MB` the job fails with
+`media_limit_exceeded`: ffmpeg itself would go on with a shorter gap and exit with success, so the
+runner looks for its message.
 
 Added in 0.2.0 for conversion jobs:
 
-- **An output holds at most the time budget**, plus its tolerance and a second (`-t` and the
-  output size limit are both set from it, not from `MEDIA_MAX_DURATION_SECS`). A header that
+- **An output holds at most the time budget**, plus its tolerance and a second (the
+  length in samples and the output size limit are both set from it, not from `MEDIA_MAX_DURATION_SECS`). A header that
   understates the length cannot make ffmpeg write hours; the output then fails its check
   against the header (`media_check_failed`). An output that fills the budget fails the same way,
   whatever the header says, so a recording is never cut silently.
