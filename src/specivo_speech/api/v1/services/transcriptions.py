@@ -361,9 +361,9 @@ class _Multipart:
             await conn.run_sync(_plan_now, self.tenant, options, settings, self.remote_allowed)
             await conn.run_sync(webhooks.check_job_endpoint, self.tenant, options.webhook_endpoint_id)
         upload = (await self.reader.read()).file
+        header = await reservations.peek_upload(upload.file)
         stored = await store_upload(self.blobs, upload, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
-        header = await reservations.peek_upload(upload.file, stored.size)
         submit = _Submit(self.key_id, options, settings, self.idem, request_hash, self.remote_allowed, header)
         fields = FileFields(filename, None, None)
         try:

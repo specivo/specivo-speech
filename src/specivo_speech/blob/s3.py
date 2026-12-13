@@ -35,6 +35,8 @@ MIB = 1024 * 1024
 MIN_PART_BYTES = 5 * MIB
 MAX_PARTS = 10_000
 _NOT_FOUND = {"404", "NoSuchKey", "NotFound"}
+# A range of an empty object.
+_EMPTY = {"416", "InvalidRange"}
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,18 @@ class S3BlobStore(BlobStore):
                 raise BlobNotFound(key) from exc
             raise
         return io.BufferedReader(_Body(body), buffer_size=MIB)
+
+    def _read_head(self, key: str, size: int) -> bytes:
+        try:
+            got = self.client.get_object(Bucket=self.bucket, Key=self._k(key), Range=f"bytes=0-{size - 1}")
+        except ClientError as exc:
+            if _not_found(exc):
+                raise BlobNotFound(key) from exc
+            if str(exc.response.get("Error", {}).get("Code")) in _EMPTY:
+                return b""
+            raise
+        with io.BufferedReader(_Body(got["Body"])) as stream:
+            return stream.read(size)  # a server may ignore the range and send everything
 
     def _stat(self, key: str) -> BlobInfo | None:
         try:
