@@ -58,8 +58,7 @@ def _expire_leases() -> None:
 
 
 def _claim_or_none(worker: uuid.UUID = helpers.WORKER, pools: tuple[str, ...] = ("inference",)):
-    with begin() as conn:
-        return claiming.claim_next(conn, pools, claiming.Claimant(worker, 300))
+    return helpers.claim_or_none(worker, pools)
 
 
 def _recover(max_lease_losses: int = 3) -> list:
@@ -129,6 +128,12 @@ class TestClaim:
         for t in threads:
             t.join()
         assert len(taken) == len(set(taken)) == 20
+
+    def test_a_job_queued_before_the_databases_clock_was_set_back_is_claimed(self, north: Tenant) -> None:
+        """The tests' claim waits the step out, as a worker's next poll does."""
+        job_id = _job(north)
+        helpers.set_run_after(job_id, -0.2)
+        assert helpers.claim().id == job_id
 
 
 class TestPools:
