@@ -30,7 +30,7 @@ Every setting comes from the process environment. `.env.example` in the reposito
 with comments, and [Settings](settings.md) lists every one with its default. Whether a `.env` file reaches the containers depends
 on the compose example (see [Deployment profiles](deployment-profiles.md#every-profile)); set at
 least `DATABASE_URL` and `DATABASE_PASSWORD`. The processes refuse to start without them, and the
-development password is accepted only with `ENVIRONMENT=development`.
+development passwords are accepted only with `ENVIRONMENT=development`.
 
 | Group | Main settings |
 |---|---|

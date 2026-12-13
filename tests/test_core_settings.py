@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -270,8 +271,14 @@ def test_invalid_routing_rules_are_refused(clean_env, raw: str) -> None:
 # --- database password rule --------------------------------------------------------
 
 
-@pytest.mark.parametrize("password", [None, "", "devpassword"])
-@pytest.mark.parametrize("cls", [DatabaseSettings, Settings, DaemonSettings])
+def _local_profile_passwords() -> list[str]:
+    """Every default password of deploy/local."""
+    text = (Path(__file__).parents[1] / "deploy" / "local" / "compose.yml").read_text()
+    return sorted(set(re.findall(r"PASSWORD\w*:-([^}]+)\}", text)))
+
+
+@pytest.mark.parametrize("password", [None, "", *_local_profile_passwords()])
+@pytest.mark.parametrize("cls", [DatabaseSettings, Settings, DaemonSettings, HousekeeperSettings, RealtimeSettings])
 def test_outside_development_a_real_password_is_required(clean_env, cls, password: str | None) -> None:
     clean_env.setenv("ENVIRONMENT", "production")
     if password is not None:
@@ -280,13 +287,14 @@ def test_outside_development_a_real_password_is_required(clean_env, cls, passwor
         cls().require_database_password()
 
 
-def test_a_real_password_is_accepted(clean_env: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("password", ["a-real-secret", "dev-api-password-7Qx", "my-dev-api-password"])
+def test_a_real_password_is_accepted(clean_env: pytest.MonkeyPatch, password: str) -> None:
     clean_env.setenv("ENVIRONMENT", "production")
-    clean_env.setenv("DATABASE_PASSWORD", "a-real-secret")
+    clean_env.setenv("DATABASE_PASSWORD", password)
     DatabaseSettings().require_database_password()
 
 
-@pytest.mark.parametrize("password", [None, "devpassword"])
+@pytest.mark.parametrize("password", [None, *_local_profile_passwords()])
 def test_development_accepts_the_development_password(clean_env, password: str | None) -> None:
     clean_env.setenv("ENVIRONMENT", "development")
     if password is not None:
