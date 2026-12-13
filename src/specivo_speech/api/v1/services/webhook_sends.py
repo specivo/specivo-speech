@@ -13,7 +13,6 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 from fastapi import Depends, Request
-from sqlalchemy import Connection
 
 from specivo_speech.api import rate_limit
 from specivo_speech.api.v1.errors import rate_limited
@@ -41,18 +40,15 @@ class SendLimit:
         async with abegin(tenant) as conn:
             if self._per_minute <= 0:
                 return await conn.run_sync(queue, tenant, *args)
-            before = await conn.run_sync(self._take, tenant)
-            made = await conn.run_sync(queue, tenant, *args)
-        self._show(before.after_one())
-        return made
-
-    def _take(self, conn: Connection, tenant: TenantContext) -> Bucket:
-        bucket = webhook_sends.take(conn, tenant, self._per_minute)
-        self._show(bucket)  # as it stays if the transaction rolls back
-        if not bucket.left:
-            metrics.RATE_LIMIT_REFUSALS.labels(rate_limit.WEBHOOK_SENDS).inc()
-            raise rate_limited(bucket.wait_secs)
-        return bucket
+            bucket = await conn.run_sync(webhook_sends.take, tenant, self._per_minute)
+            self._show(bucket)  # as it stays if the transaction rolls back
+            if bucket.left:
+                made = await conn.run_sync(queue, tenant, *args)
+                self._show(bucket.after_one())
+                return made
+        # After the commit (``webhook_sends.take``).
+        metrics.RATE_LIMIT_REFUSALS.labels(rate_limit.WEBHOOK_SENDS).inc()
+        raise rate_limited(bucket.wait_secs)
 
     def _show(self, bucket: Bucket) -> None:
         shown = rate_limit.bucket_headers(

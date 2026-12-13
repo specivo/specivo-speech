@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import timedelta
 from typing import Any
 
@@ -20,11 +21,13 @@ from sqlalchemy import func, select, update
 from specivo_speech.api import rate_limit
 from specivo_speech.api.main import app
 from specivo_speech.core import metrics
+from specivo_speech.core.ids import new_id
 from specivo_speech.core.settings import get_settings
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import clock, webhook_sends
-from specivo_speech.store.repos.webhook_sends import WINDOW, Bucket
+from specivo_speech.store.repos import clock, purges, tenants, webhook_endpoints, webhook_sends
+from specivo_speech.store.repos import webhook_deliveries as webhook_deliveries_repo
+from specivo_speech.store.repos.webhook_sends import Bucket
 from specivo_speech.store.tables import webhook_deliveries, webhook_send_buckets
 from specivo_speech.webhooks import dispatch
 from tests import v1
@@ -139,12 +142,28 @@ async def test_it_is_shown_next_to_the_keys_own_limit(client, tmp_path, north: T
         )
 
 
-async def test_a_changed_limit_applies_to_the_bucket_as_it_is(client, tmp_path):
+async def test_a_changed_limit_applies_to_the_bucket_as_it_is(client, tmp_path, north: Tenant):
     endpoint = await register(client, RECEIVER)
     _limit(tmp_path, 1)
     assert [(await _test(client, endpoint["id"])).status_code for _ in range(2)] == [202, 429]
     _limit(tmp_path, 60)  # one a second from here on, none at once
-    assert (await _test(client, endpoint["id"])).headers["ratelimit-policy"].endswith("q=60;w=60")
+    refused = await _test(client, endpoint["id"])
+    assert refused.status_code == 429 and refused.headers["retry-after"] == "1"
+    assert refused.headers["ratelimit-policy"].endswith("q=60;w=60")
+    _later(north, 1)
+    assert (await _test(client, endpoint["id"])).status_code == 202
+
+
+async def test_a_limit_turned_off_and_on_again_finds_the_bucket_as_it_was(client, tmp_path, north: Tenant):
+    endpoint = await register(client, RECEIVER)
+    _limit(tmp_path, 1)
+    assert [(await _test(client, endpoint["id"])).status_code for _ in range(2)] == [202, 429]
+    _limit(tmp_path, 0)
+    assert [(await _test(client, endpoint["id"])).status_code for _ in range(3)] == [202] * 3
+    _limit(tmp_path, 1)  # what went out meanwhile is not counted
+    assert (await _test(client, endpoint["id"])).status_code == 429
+    _later(north, 60)
+    assert (await _test(client, endpoint["id"])).status_code == 202
 
 
 # -- across processes --------------------------------------------------------------------
@@ -326,9 +345,19 @@ def test_a_full_bucket_holds_the_limit_and_no_more(per_minute):
     assert Bucket(per_minute, empty.behind - bucket.one).left == 1
 
 
-def test_a_bucket_ahead_of_the_clock_has_nothing_and_says_when():
-    assert Bucket(1, WINDOW + 5_000_000).left == 0
-    assert Bucket(1, WINDOW + 5_000_000).wait_secs == 65
+async def test_a_clock_that_went_back_costs_a_minute_at_most(client, tmp_path, north: Tenant):
+    """The bucket's time is then far ahead. The refused call stores the cut, so the next ones
+    do not start the minute again."""
+    _limit(tmp_path, 10)
+    endpoint = await register(client, RECEIVER)
+    with guard.unguarded(), begin() as conn:
+        ahead = clock.now(conn) + timedelta(hours=1)
+        conn.execute(webhook_send_buckets.insert().values(tenant_id=north.id, full_at=ahead))
+    refused = await _test(client, endpoint["id"])
+    assert refused.status_code == 429 and int(refused.headers["retry-after"]) <= 6
+    assert '"webhook_sends";r=0;t=60' in refused.headers["ratelimit"]
+    _later(north, 6.5)
+    assert [(await _test(client, endpoint["id"])).status_code for _ in range(2)] == [202, 429]
 
 
 def test_a_transaction_that_began_before_the_last_send_counts_it_once(north: Tenant, db):
@@ -352,3 +381,30 @@ def test_a_send_moves_the_bucket_on_from_where_it_stands(north: Tenant):
         assert webhook_sends.take(conn, north.context, 60).left == 57
     with guard.unguarded(), begin() as conn:
         assert conn.execute(select(webhook_send_buckets.c.full_at)).scalar_one() == ahead + timedelta(seconds=1)
+
+
+@pytest.mark.pg_only  # row locks
+def test_a_send_and_a_purge_of_its_tenant_do_not_deadlock(north: Tenant):
+    """A request already past its key check when the purge starts: it holds the bucket and its
+    delivery needs the endpoint, so the purge must ask for the bucket before the endpoint."""
+    with begin(north.context) as conn:
+        new = webhook_endpoints.NewEndpoint(new_id(), RECEIVER, None, ["job.succeeded"], "v1.k.s")
+        endpoint = webhook_endpoints.create(conn, north.context, new)
+        webhook_sends.take(conn, north.context, 10)
+    with begin() as conn:
+        assert tenants.mark_deleting(conn, north.id)
+
+    def purge() -> dict[str, int]:
+        with begin(north.context) as conn:
+            assert tenants.lock_deleting(conn, north.id)
+            return purges.delete_data(conn, north.context)
+
+    with ThreadPoolExecutor(1) as pool:
+        with begin(north.context) as conn:
+            webhook_sends.take(conn, north.context, 10)
+            purged = pool.submit(purge)
+            assert not wait([purged], timeout=0.5).done  # it waits for the send
+            delivery = webhook_deliveries_repo.NewDelivery(endpoint.id, new_id(), "ping", None, "{}")
+            webhook_deliveries_repo.add(conn, north.context, delivery)
+        counts = purged.result(timeout=20)
+    assert (counts["webhook_send_buckets"], counts["webhook_deliveries"]) == (1, 1)

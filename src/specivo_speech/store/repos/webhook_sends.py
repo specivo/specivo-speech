@@ -9,6 +9,10 @@ There is nothing to expire, and a changed limit applies to the bucket as it is.
 sends run one after the other (it ends with the transaction, so it holds through a
 transaction pooler; SQLite has one writer at a time anyway), and a send that ends without a
 delivery rolls back, which leaves the bucket as it was.
+
+A bucket is never more than a minute behind, so a time further ahead means that the
+database's clock went back. ``take`` then cuts it to a minute and stores that, also for a
+send it refuses: the caller commits a refusal, or the tenant would wait for the whole step.
 """
 
 from __future__ import annotations
@@ -79,14 +83,15 @@ def _behind(full_at: datetime, now: datetime) -> int:
 @tenant_scoped
 def take(conn: Connection, tenant: TenantContext, per_minute: int) -> Bucket:
     """Take one send; returns the bucket as it was before. Without one left (``left`` 0)
-    nothing is taken."""
+    nothing is taken, and the caller commits all the same."""
     new = upsert_insert(conn)(_B).values(tenant_id=tenant.tenant_id, full_at=utcnow())
     conn.execute(new.on_conflict_do_nothing(index_elements=["tenant_id"]))
     mine = _B.c.tenant_id == tenant.tenant_id
     full_at = conn.execute(select(_B.c.full_at).where(mine).with_for_update()).scalar_one()
     now = clock.wall(conn)  # after the wait for the lock, so never before the last send's
-    bucket = Bucket(per_minute, _behind(full_at, now))
-    if bucket.left:
-        # From now when it was full, else from where it stood.
-        conn.execute(update(_B).where(mine).values(full_at=max(full_at, now) + bucket.one * _MICROSECOND))
+    bucket = Bucket(per_minute, min(_behind(full_at, now), WINDOW))
+    after = bucket.after_one() if bucket.left else bucket
+    stands = now + after.behind * _MICROSECOND
+    if bucket.left or stands < full_at:
+        conn.execute(update(_B).where(mine).values(full_at=stands))
     return bucket
