@@ -144,6 +144,7 @@ async def test_silence_and_cut_come_out_measured_with_a_time_map(
         "stream": 0,
         "delete_source": False,
         "segments": None,
+        "retime_transcript_id": None,
     }
 
     done = await _run(client, store, job["id"])

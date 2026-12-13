@@ -62,13 +62,22 @@ def _permanent_types() -> tuple[type[BaseException], ...]:
 
 
 def _known_failures() -> list[tuple[type[BaseException], str, str]]:
-    from specivo_speech.core.errors import HandOverLimit, InvalidJobRequest, SourceMissing, UnsupportedInput
+    from specivo_speech.core.errors import (
+        HandOverLimit,
+        InvalidJobRequest,
+        RetimeFailed,
+        SourceMissing,
+        TranscriptMissing,
+        UnsupportedInput,
+    )
     from specivo_speech.core.models_dir import ModelNotInstalled
     from specivo_speech.pipeline.planner import InvalidPlan
     from specivo_speech.registry.catalogue import UnknownModel
 
     return [
         (SourceMissing, "source_missing", "The uploaded media is no longer available."),
+        (TranscriptMissing, "transcript_missing", "The transcript to re-time is no longer available."),
+        (RetimeFailed, "retime_failed", "The transcript could not be re-timed for the edited file."),
         (HandOverLimit, "handover_limit", "The job moved between workers too often."),
         (UnsupportedInput, "unsupported_input", "The uploaded file could not be read as audio or video."),
         (UnknownModel, "invalid_request", "The job's plan names a model this worker's catalogue does not have."),

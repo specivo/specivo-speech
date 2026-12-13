@@ -70,6 +70,8 @@ exception is written only to the server log.
 | Code | Meaning | Retry the job |
 |---|---|---|
 | `source_missing` | The input file was deleted before the job ran | No |
+| `transcript_missing` | Added in 0.4.0. The transcript an [edit](edits.md#the-outputs-transcript) was to re-time (`retime_transcript_id`) was deleted or expired before the job ended | No |
+| `retime_failed` | Added in 0.4.0. That transcript could not be read, is larger than 32 MB of JSON, or is on another file's timeline | No |
 | `unsupported_input` | The media cannot be decoded, or crashed the decoder | No |
 | `format_not_allowed` | A container or codec outside the whitelist | No |
 | `no_audio_stream` | No audio in the file | No |
@@ -104,7 +106,9 @@ aligner), `alignment_unavailable`, `alignment_failed`, `diarization_unavailable`
 `diarization_failed`, `punctuation_failed`, and added in 0.2.0 `language_id_failed`,
 `language_uncertain`, `mixed_language_suspected` and `languages_merged` (with `languages`). See
 [Languages](languages.md). An [edit](edits.md) may carry `range_clamped` (with `segments`) and
-`source_in_use` (added in 0.2.0).
+`source_in_use` (added in 0.2.0), and `text_not_trimmed` (added in 0.4.0, with `segments` and
+`segment_ids`: the segments of its transcript whose text was kept whole and may hold what a range
+removed).
 
 ## What's next
 

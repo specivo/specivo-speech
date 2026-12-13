@@ -6,7 +6,8 @@ of different actions that overlap, and, when the file was probed before (its ``m
 is set), a stream it does not have, a range that starts at or after the end of an
 audio-only recording, or a range too short to verify in the output's codec
 (``invalid_ranges``), and an output preset whose encoder or muxer the media workers'
-ffmpeg lacks (``preset_unavailable``, added in 0.3.0). The request is stored with every
+ffmpeg lacks (``preset_unavailable``, added in 0.3.0). ``retime_transcript_id`` (added in
+0.4.0) is checked by ``edit_retime``. The request is stored with every
 default filled in (``request.edit``).
 """
 
@@ -24,7 +25,15 @@ from sqlalchemy import Connection
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldError, invalid_params
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.schemas.edits import EditRequest
-from specivo_speech.api.v1.services import admission, edit_segments, forms, reservations, retention, webhooks
+from specivo_speech.api.v1.services import (
+    admission,
+    edit_retime,
+    edit_segments,
+    forms,
+    reservations,
+    retention,
+    webhooks,
+)
 from specivo_speech.api.v1.services.conversions import check_against_media, check_preset, check_priority, field_error
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_created
 from specivo_speech.api.v1.services.files import readable
@@ -41,7 +50,16 @@ from specivo_speech.store.rows import FileRow, JobRow
 
 OPERATION = "edits.create"
 TYPE = "edit"
-_OPTION_FIELDS = ("operations", "pad_ms", "fade_ms", "beep", "output", "stream", "delete_source")
+_OPTION_FIELDS = (
+    "operations",
+    "pad_ms",
+    "fade_ms",
+    "beep",
+    "output",
+    "stream",
+    "delete_source",
+    "retime_transcript_id",
+)
 
 
 def invalid_ranges(problems: edits.Problems) -> ApiError:
@@ -135,6 +153,7 @@ class _Submit:
         file = readable(files.get(conn, tenant, self.body.file_id, lock="share"))
         _check_source(file, self.options)
         _check_against_media(conn, file, self.options)
+        edit_retime.check(conn, tenant, self.options, file.id, self.idem.settings)
         webhooks.check_job_endpoint(conn, tenant, self.body.webhook_endpoint_id)
         given = reservations.Input(file, self.header, self.idem.settings)
         audio_ms = given.audio_ms

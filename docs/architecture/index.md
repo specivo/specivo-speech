@@ -53,7 +53,7 @@ flowchart LR
 ```
 
 Since 0.3.0 each process connects to PostgreSQL as a role of its own with only the rights it
-needs: a media worker cannot read API keys or transcripts, and no process can change the schema
+needs: a media worker cannot read API keys, and no process can change the schema
 or the audit log. The schema owner runs `migrate` and the operator's commands. See
 [Database roles](../security/database-roles.md).
 

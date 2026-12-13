@@ -16,7 +16,7 @@ from datetime import datetime
 from sqlalchemy import Connection, insert, select, update
 
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.repos._rows import all_rows, identity, one, one_or_none
+from specivo_speech.store.repos._rows import all_rows, identity, one_or_none
 from specivo_speech.store.rows import BlobRef, TranscriptRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import transcripts
@@ -42,10 +42,9 @@ class NewTranscript:
 
 
 @tenant_scoped
-def create(conn: Connection, tenant: TenantContext, new: NewTranscript) -> TranscriptRow:
-    stmt = (
-        insert(transcripts)
-        .values(
+def create(conn: Connection, tenant: TenantContext, new: NewTranscript) -> None:
+    conn.execute(
+        insert(transcripts).values(
             **identity(new.id),
             tenant_id=tenant.tenant_id,
             job_id=new.job_id,
@@ -59,15 +58,33 @@ def create(conn: Connection, tenant: TenantContext, new: NewTranscript) -> Trans
             segment_count=new.segment_count,
             expires_at=None if new.keep_secs is None else utc_after(new.keep_secs),
         )
-        .returning(*_COLUMNS)
     )
-    return one(conn, stmt, TranscriptRow)
 
 
 @tenant_scoped
 def get(conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID) -> TranscriptRow | None:
     stmt = select(*_COLUMNS).where(transcripts.c.tenant_id == tenant.tenant_id, transcripts.c.id == transcript_id)
     return one_or_none(conn, stmt, TranscriptRow)
+
+
+@dataclass(frozen=True)
+class Source:
+    """What the media worker may read of a transcript (its database role: these columns)."""
+
+    id: uuid.UUID
+    blob_key: str
+    json_bytes: int
+    deleted_at: datetime | None
+
+
+@tenant_scoped
+def source_of_edit(conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID) -> Source | None:
+    """The transcript an edit carries onto its output, kept as it is until the transaction
+    ends. Added in 0.4.0."""
+    stmt = select(*(transcripts.c[f] for f in Source.__dataclass_fields__)).where(
+        transcripts.c.tenant_id == tenant.tenant_id, transcripts.c.id == transcript_id
+    )
+    return one_or_none(conn, stmt.with_for_update(), Source)
 
 
 @tenant_scoped

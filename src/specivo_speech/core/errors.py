@@ -32,6 +32,16 @@ class InvalidJobRequest(PermanentFileError):
     """The job's stored request cannot be run (written by another release, or edited)."""
 
 
+class TranscriptMissing(PermanentFileError):
+    """The transcript an edit carries onto its output was deleted since the submit. Added in
+    0.4.0, like ``RetimeFailed``."""
+
+
+class RetimeFailed(OwnMessage, PermanentFileError):
+    """The transcript cannot be carried onto the edit's output: unreadable, larger than this
+    worker reads, or on another file's timeline. The message never quotes it."""
+
+
 class FileInUse(Exception):  # noqa: N818 (an outcome, not a failure)
     """A file to delete, or one that would go with it, is read by a queued or running job."""
 

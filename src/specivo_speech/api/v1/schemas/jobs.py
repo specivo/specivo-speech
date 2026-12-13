@@ -44,6 +44,8 @@ class JobStatus(StrEnum):
 # What a client sees of a failed job (queue.failures, queue.recovery).
 JOB_ERROR_CODES = (
     "source_missing",
+    "transcript_missing",
+    "retime_failed",
     "unsupported_input",
     "format_not_allowed",
     "no_audio_stream",
@@ -111,6 +113,7 @@ WARNING_CODES = (
     "languages_merged",
     "range_clamped",
     "source_in_use",
+    "text_not_trimmed",
 )
 
 
@@ -266,7 +269,8 @@ class JobResult(ResponseModel):
     transcript_id: uuid.UUID | None = Field(default=None, description="Transcriptions: the transcript.")
     transcript_expires_at: datetime | None = Field(
         default=None,
-        description="Transcriptions: when retention deletes the transcript (`request.expiry.transcript_days` after "
+        description="Transcriptions, and since 0.4.0 edits with `retime_transcript_id`: when retention deletes the "
+        "transcript (`request.expiry.transcript_days` after "
         "it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript "
         "is kept until deleted, or is already gone. Added in 0.3.0.",
     )
@@ -300,6 +304,11 @@ class JobResult(ResponseModel):
     deletion_receipt: DeletionReceipt | None = Field(
         default=None, description="Edits with `delete_source`: what was deleted. Added in 0.2.0."
     )
+    retimed_transcript_id: uuid.UUID | None = Field(
+        default=None,
+        description="Edits with `retime_transcript_id`: the new transcript, on the output's timeline; null without "
+        "the option. Added in 0.4.0.",
+    )
 
 
 class JobError(ResponseModel):
@@ -326,6 +335,10 @@ class JobWarning(ResponseModel):
         description="The languages it concerns (`mixed_language_suspected`, `languages_merged`). Added in 0.2.0.",
     )
     segments: int | None = Field(default=None, description="How many segments it concerns. Added in 0.2.0.")
+    segment_ids: list[int] | None = Field(
+        default=None,
+        description="The segments it concerns, by id in the job's transcript (`text_not_trimmed`). Added in 0.4.0.",
+    )
 
 
 class JobStage(ResponseModel):

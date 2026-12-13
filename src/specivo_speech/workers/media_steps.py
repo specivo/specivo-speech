@@ -109,9 +109,9 @@ class StoredOutput:
     blob: StoredBlob
 
 
-def store_output(blobs: TenantBlobs, path: Path) -> StoredOutput:
-    """``path`` as the content of a new file (its id made here)."""
-    file_id = new_id()
+def store_output(blobs: TenantBlobs, path: Path, file_id: uuid.UUID | None = None) -> StoredOutput:
+    """``path`` as the content of a new file (its id made here when not given)."""
+    file_id = file_id or new_id()
     key = blob_keys.file_content(blobs.tenant, file_id)
     with path.open("rb") as content:
         stored = blobs.put(key, content)

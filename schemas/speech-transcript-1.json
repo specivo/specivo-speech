@@ -133,7 +133,7 @@
               "type": "null"
             }
           ],
-          "description": "The recogniser's plain form, or null.",
+          "description": "The recogniser's plain form, or null (always in a re-timed transcript).",
           "title": "Text Raw"
         },
         "confidence": {
@@ -178,13 +178,15 @@
           "type": "string"
         },
         "flags": {
-          "description": "`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), `low_confidence`.",
+          "description": "`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), `low_confidence`. Added in 0.4.0, in a re-timed transcript: `edited` (an edited range touches the segment; the words in it are gone), `edited_range_overlap` (an edited range touches the segment, or may, and its words have no usable times: its text is kept whole and may hold what the range removed).",
           "items": {
             "type": "string",
             "x-known-values": [
               "forced_cut",
               "overlap",
-              "low_confidence"
+              "low_confidence",
+              "edited",
+              "edited_range_overlap"
             ]
           },
           "title": "Flags",
@@ -656,7 +658,8 @@
             "language_id_failed",
             "language_uncertain",
             "mixed_language_suspected",
-            "languages_merged"
+            "languages_merged",
+            "text_not_trimmed"
           ]
         },
         "stage": {
@@ -716,6 +719,22 @@
           "default": null,
           "description": "How many segments it concerns.",
           "title": "Segments"
+        },
+        "segment_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The segments it concerns, by id (`text_not_trimmed`). Added in 0.4.0.",
+          "title": "Segment Ids"
         },
         "ranges": {
           "anyOf": [

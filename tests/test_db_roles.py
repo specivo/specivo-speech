@@ -139,7 +139,12 @@ def test_a_process_role_migrating_on_start_leaves_the_grants_to_the_owner(grante
 FORBIDDEN = {
     "media": [
         "SELECT * FROM api_keys",
-        "SELECT * FROM transcripts",
+        "SELECT sha256 FROM transcripts",
+        "SELECT languages FROM transcripts",
+        "UPDATE transcripts SET deleted_at = now() RETURNING sha256",
+        "UPDATE transcripts SET expires_at = NULL",
+        "INSERT INTO transcripts (id, deleted_at) VALUES (gen_random_uuid(), now())",
+        "DELETE FROM transcripts",
         "SELECT * FROM webhook_endpoints",
         "SELECT * FROM webhook_send_buckets",
         "SELECT * FROM idempotency_keys",
@@ -166,6 +171,8 @@ FORBIDDEN = {
         "SELECT * FROM audit_log",
         "UPDATE tenants SET quotas = '{}'",
         "DELETE FROM jobs",
+        "DELETE FROM transcripts",
+        "UPDATE transcripts SET expires_at = NULL",
         "DELETE FROM usage_records",
         "INSERT INTO usage_records (kind, at) VALUES ('transcription', now())",
         "INSERT INTO outbox_events (id, type, dispatched_at) VALUES (gen_random_uuid(), 'job.succeeded', now())",
@@ -258,6 +265,29 @@ def test_the_column_grants_cover_what_the_remote_engines_read(granted: dict[str,
     finally:
         api.dispose()
         worker.dispose()
+
+
+@pytest.mark.parametrize("role", ["media", "worker"])
+def test_a_worker_stores_a_retimed_transcript_and_deletes_the_old_one(
+    granted: dict[str, str], north, role: str
+) -> None:
+    """The statements of an edit with ``retime_transcript_id`` and ``delete_source`` (added in
+    0.4.0), as the role itself."""
+    from specivo_speech.core.ids import new_id
+    from specivo_speech.store.repos import transcripts
+    from specivo_speech.workers import edit_transcript
+    from tests import helpers
+
+    job_id = helpers.running_conversion(north)
+    new = transcripts.NewTranscript(new_id(), job_id, "k", 1, "ab", 2, 1, ["en"], 10, 1, keep_secs=60)
+    eng = _engine_as(granted[role])
+    try:
+        with eng.begin() as conn:
+            transcripts.create(conn, north.context, new)
+            assert edit_transcript.find(conn, north.context, str(new.id)) is not None
+            assert [g.id for g in transcripts.mark_deleted(conn, north.context, [new.id], by="api")] == [new.id]
+    finally:
+        eng.dispose()
 
 
 def test_the_housekeeper_expires_audit_rows_only_through_the_function(granted: dict[str, str]) -> None:

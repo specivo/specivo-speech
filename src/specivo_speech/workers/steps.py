@@ -13,15 +13,19 @@ from typing import Any
 
 from sqlalchemy import Connection
 
+from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import TenantBlobs
 from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import FileInUse, SourceMissing
+from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue import claims
 from specivo_speech.stages.errors import StageStopped
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import deletions, files, job_events, jobs
+from specivo_speech.store.repos.transcripts import NewTranscript
 from specivo_speech.store.rows import FileRow, JobRow
+from specivo_speech.transcript import storage, v1
 
 log = logging.getLogger("daemon.job")
 
@@ -66,6 +70,27 @@ def set_stage(tenant: TenantContext, job: JobRow, worker_id: uuid.UUID, stage: s
         if not jobs.set_stage(conn, tenant, job.id, worker_id=worker_id, stage=stage):
             raise LostClaim(str(job.id))
         job_events.add(conn, tenant, job.id, stage, data)
+
+
+def write_transcript(job: JobRow, blobs: TenantBlobs, document: dict[str, Any]) -> NewTranscript:
+    """Store the document as a blob (atomically); the row is written later."""
+    transcript_id = uuid.UUID(document["id"])
+    key = blob_keys.transcript(blobs.tenant, transcript_id)
+    encoded = storage.encode(document)
+    stored = blobs.put_bytes(key, encoded.content)
+    return NewTranscript(
+        id=transcript_id,
+        job_id=job.id,
+        blob_key=key,
+        size=stored.size,
+        sha256=stored.sha256,
+        json_bytes=encoded.json_bytes,
+        format_version=v1.VERSION,
+        languages=[lang["code"] for lang in document["languages"]],
+        duration_ms=document["source"]["duration_ms"],
+        segment_count=document["stats"]["segment_count"],
+        keep_secs=stored_secs(job.request, "transcript_days"),
+    )
 
 
 def remove_quietly(blobs: TenantBlobs, key: str) -> None:

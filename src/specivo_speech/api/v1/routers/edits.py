@@ -70,9 +70,11 @@ async def create_edit(
     for lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.
     `result.output_file_ids` names the output (`role: edited`), `result.time_map` maps the source's
     timeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input
-    is deleted when the job succeeds (`result.deletion_receipt`). `DELETE /v1/jobs/{id}` deletes the
-    output, never the input. `GET /v1/edits/{id}/time-map` returns the time map again, also from an
-    earlier file of a chain of edits. Answers 202 with the job and its `Location`."""
+    is deleted when the job succeeds (`result.deletion_receipt`). With `retime_transcript_id` (added in
+    0.4.0) the job also makes the transcript of the output from a transcript of the file, without what was
+    said in the edited ranges (`result.retimed_transcript_id`). `DELETE /v1/jobs/{id}` deletes the
+    output and that new transcript, never the input. `GET /v1/edits/{id}/time-map` returns the
+    time map again, also from an earlier file of a chain of edits. Answers 202 with the job and its `Location`."""
     idem = IdempotentCreate(principal.tenant, edits.OPERATION, idempotency_key, settings)
     answer = await edits.create(request, principal.tenant, principal.key_id, idem, store)
     return answer.response()

@@ -34,6 +34,7 @@ refused (``range_too_short``).
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -43,6 +44,10 @@ from specivo_speech.core import conversions
 from specivo_speech.core.conversions import Channels, Container, Preset
 
 MAX_OPERATIONS = 1000
+# The largest transcript (its JSON size) an edit re-times (added in 0.4.0). The worker holds about
+# 25 times its size for a moment, which must fit the media container's memory limit. A day of
+# speech with word times is about 18 MB.
+MAX_RETIME_BYTES = 32 * 1024 * 1024
 MAX_PAD_MS = 2000
 MAX_FADE_MS = 500
 DEFAULT_FADE_MS = 20
@@ -151,9 +156,13 @@ class EditOptions:
     stream: int = 0
     delete_source: bool = False
     segments: tuple[SegmentRef, ...] = ()  # operations by transcript segment (added in 0.3.0)
+    # The transcript on the source's timeline to carry onto the output's (added in 0.4.0).
+    retime_transcript_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        found = {"segments": [ref.to_json() for ref in self.segments]} if self.segments else {}
+        found: dict[str, Any] = {"segments": [ref.to_json() for ref in self.segments]} if self.segments else {}
+        if self.retime_transcript_id is not None:
+            found["retime_transcript_id"] = self.retime_transcript_id
         return found | {
             "operations": [r.to_json() for r in self.ranges],
             "pad_ms": self.pad_ms,
@@ -259,6 +268,16 @@ def _stored_segments(given: object, problems: Problems) -> tuple[SegmentRef, ...
     return tuple(r for r in found if isinstance(r, SegmentRef))
 
 
+def _transcript_id(given: object, problems: Problems) -> str | None:
+    if given is None:
+        return None
+    try:
+        return str(uuid.UUID(str(given)))
+    except ValueError:
+        problems.append(("retime_transcript_id", "A transcript's id."))
+        return None
+
+
 def _output(given: object, problems: Problems) -> Output:
     """``"same"``, a preset name, or ``{"preset", "container", "channels"}``."""
     if given is None or isinstance(given, str):
@@ -307,6 +326,7 @@ def parse(given: Mapping[str, Any]) -> EditOptions:
         stream=_int(given.get("stream", 0), "stream", (0, conversions.MAX_STREAM_INDEX), problems),
         delete_source=given.get("delete_source") is True,
         segments=segments,
+        retime_transcript_id=_transcript_id(given.get("retime_transcript_id"), problems),
     )
     if problems:
         raise InvalidEdit(problems)

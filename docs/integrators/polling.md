@@ -45,7 +45,8 @@ While it runs:
 time it was stored plus the job's `retention.transcript_days`, or the date the operator's
 retention backfill gave it. Fetch the transcript before then; afterwards
 `GET /v1/transcripts/{id}` answers `410 transcript_expired`. It is `null` when the transcript is
-kept until deleted, or is already gone. While an expired transcript waits for the sweep, it
+kept until deleted, or is already gone. An edit that made a transcript
+(`result.retimed_transcript_id`, added in 0.4.0) shows its expiry there too. While an expired transcript waits for the sweep, it
 shows a past time. See [Retention](retention.md).
 
 ## How often to poll

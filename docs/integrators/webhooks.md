@@ -149,7 +149,7 @@ Added in 0.3.0. These events carry ids, times, a cause and a receipt id, never a
 |---|---|
 | `job.deleted` | `{"job": {"id", "cause", "deleted_at", "receipt_id"}}`. `cause` is `api` (`DELETE /v1/jobs/{id}`) or `expiry` |
 | `file.deleted` | `{"file": {"id", "cause", "deleted_at", "receipt_id"}}`. `cause` is the [deletion receipt's](retention.md#receipts): `api`, `delete_source`, `retention` (a job's source retention), `job_delete` or `expiry` |
-| `transcript.deleted` | Added in 0.4.0. `{"transcript": {"id", "cause", "deleted_at", "receipt_id", "job_id"}}`. `cause` is `api` (`DELETE /v1/transcripts/{id}`), `job_delete` (`DELETE /v1/jobs/{id}` of its job) or `expiry` |
+| `transcript.deleted` | Added in 0.4.0. `{"transcript": {"id", "cause", "deleted_at", "receipt_id", "job_id"}}`. `cause` is `api` (`DELETE /v1/transcripts/{id}`), `job_delete` (`DELETE /v1/jobs/{id}` of its job), `delete_source` (an edit with `delete_source` that re-timed it) or `expiry` |
 | `file.expiring` | `{"file": {"id", "expires_at"}}` |
 
 ```json
@@ -183,7 +183,8 @@ Added in 0.3.0. These events carry ids, times, a cause and a receipt id, never a
 - `DELETE /v1/jobs/{id}` sends what went with the job first: `file.deleted` for each output file
   or `transcript.deleted` for the transcript (cause `job_delete`), then `job.deleted`. A transcript
   is announced once: one deleted earlier is not announced again with its job. Deleting a file
-  leaves the transcripts made from it, so it sends no `transcript.deleted`.
+  leaves the transcripts made from it, so it sends no `transcript.deleted`. An edit with
+  `delete_source` and `retime_transcript_id` deletes that transcript and sends one.
 - The internal recognition copy of an upload is never announced, and a tenant purge sends no
   event.
 
@@ -233,7 +234,7 @@ The body:
   `result.transcript_expires_at` (when retention deletes the transcript; `null` when it is kept
   until deleted), `result.output_file_ids` and `result.time_map` of a succeeded
   [conversion](conversions.md) or [edit](edits.md) (with an edit's `result.source_deleted` and
-  `result.deletion_receipt`, added in 0.2.0), the job's `webhook_endpoint_id` (added in 0.3.0),
+  `result.deletion_receipt`, added in 0.2.0, and `result.retimed_transcript_id`, added in 0.4.0), the job's `webhook_endpoint_id` (added in 0.3.0),
   your `client_ref` and `metadata`.
 - After a [suspension](#answer-retries-and-the-delivery-log) the event is handed over when the
   tenant is active again, so the job is shown as it is then, not as it was when it ended: its

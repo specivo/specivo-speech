@@ -112,6 +112,8 @@ receipt's id and cause, for deletions by you and by expiry alike, and so does
 `transcript.deleted` since 0.4.0. `file.expiring` comes before retention deletes a file. Tenant
 purges are not announced.
 
+An edit's `delete_source` with `retime_transcript_id` (added in 0.4.0) deletes the input and that
+transcript on one receipt.
 `DELETE /v1/jobs/{id}` writes a receipt of its own for the job's transcript (cause `job_delete`,
 added in 0.4.0), next to the one its header names; `transcript.deleted` carries its id.
 
