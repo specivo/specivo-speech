@@ -169,3 +169,61 @@ def click(target: Path, fmt: str) -> Path:
     codec, muxer = {"m4a": ("aac", "mp4"), "mp3": ("libmp3lame", "mp3"), "ogg": ("libopus", "ogg")}[fmt]
     _ffmpeg("-f", "lavfi", "-i", burst, "-c:a", codec, "-f", muxer, str(target))
     return target
+
+
+def voice(target: Path, kbps: int = 8, talk_secs: float = 20.0, silence_secs: float = 0.0) -> Path:
+    """A voice message in Opus (the suffix names the container, ``.ogg`` or ``.webm``):
+    a buzzing tone that comes and goes like speech, then digital silence."""
+    buzz = "(0.3*sin(2*PI*150*t)+0.2*sin(2*PI*450*t)+0.05*(2*random(0)-1))*(0.5+0.5*sin(2*PI*3*t))"
+    total = talk_secs + silence_secs
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"aevalsrc='if(lt(t,{talk_secs}),{buzz},0)':s=16000:d={total}",
+        "-c:a", "libopus", "-application", "voip", "-b:a", f"{kbps}k", str(target),
+    )  # fmt: skip
+    return target
+
+
+def discontinuous(source: Path, target: Path, talk_secs: float) -> Path:
+    """``voice`` as a sender with discontinuous transmission writes it: after ``talk_secs``
+    one packet in 400 ms (20 of 20 ms), the others left out."""
+    kept = f"noise=drop='gt(n,{round(talk_secs * 50)})*gt(mod(n,20),0)'"
+    _ffmpeg("-i", str(source), "-c", "copy", "-bsf:a", kept, str(target))
+    return target
+
+
+def unstated_length(source: Path, target: Path) -> Path:
+    """The same packets in a WebM written to a pipe, as a browser records: no duration."""
+    made = subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-i", str(source), "-c", "copy", "-f", "webm", "-live", "1", "pipe:1"],
+        check=True,
+        capture_output=True,
+    )
+    target.write_bytes(made.stdout)
+    return target
+
+
+def jump(target: Path, gap_secs: int) -> Path:
+    """Two seconds of Opus whose timestamps jump ``gap_secs`` in the middle: a few
+    kilobytes that claim hours."""
+    _ffmpeg(
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+        "-af", f"asetpts='if(gte(N,48000),PTS+{gap_secs}/TB,PTS)'", "-c:a", "libopus", str(target),
+    )  # fmt: skip
+    return target
+
+
+def amr(target: Path, secs: int, wide: bool = False) -> Path:
+    """AMR at its lowest rate (4.75 kbit/s; ``wide``: AMR-WB at 6.6), frame by frame: no
+    encoder needed. The frames' bits are random, so it sounds like nothing."""
+    import random
+
+    bits = random.Random(7)
+    magic, size = (b"#!AMR-WB\n", 17) if wide else (b"#!AMR\n", 12)
+    target.write_bytes(magic + b"".join(b"\x04" + bits.randbytes(size) for _ in range(secs * 50)))
+    return target
+
+
+def encoded_tone(target: Path, codec: str, secs: float = 3.0) -> Path:
+    """A 16 kHz tone in ``codec``, in the container of the suffix."""
+    _ffmpeg("-f", "lavfi", "-i", f"sine=frequency=300:sample_rate=16000:duration={secs}", "-c:a", codec, str(target))
+    return target

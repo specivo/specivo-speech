@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any
 
@@ -45,7 +45,7 @@ from specivo_speech.api.v1.schemas.transcriptions import (
     TranscriptionOptions,
     TranscriptionRequest,
 )
-from specivo_speech.api.v1.services import admission, capabilities, forms, remote, webhooks
+from specivo_speech.api.v1.services import admission, capabilities, forms, remote, reservations, webhooks
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.api.v1.services.creates import (
@@ -62,6 +62,7 @@ from specivo_speech.api.v1.services.creates import (
 from specivo_speech.api.v1.services.files import FileFields, new_file, readable
 from specivo_speech.blob.base import BlobStore, TenantBlobs
 from specivo_speech.core import pools, quotas, tracing
+from specivo_speech.core.audio_header import Header
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.retention import new_job_expiry, source_expiry
 from specivo_speech.core.settings import Settings
@@ -239,6 +240,7 @@ class _Submit:
     idem: IdempotentCreate
     request_hash: str
     remote_allowed: bool = False
+    header: Header | None = None  # of a file nobody probed yet
 
     def __call__(self, conn: Connection, tenant: TenantContext, file: FileRow) -> JobRow:
         """``file``: the input's row as the caller read it (locked, or just created)."""
@@ -247,7 +249,7 @@ class _Submit:
         # made for an earlier job, or the file is recognition audio itself).
         copy = files.recognition_copy(conn, tenant, file_id) if file.role != "recognition" else file
         prepared = copy is not None
-        audio_ms = admission.estimated_audio_ms(copy or file, self.settings)
+        audio_ms = reservations.Input(copy or file, self.header, self.settings).audio_ms
         planning = _Planning(
             lambda: _plan_now(conn, tenant, self.options, self.settings, self.remote_allowed), self.settings
         )
@@ -297,17 +299,17 @@ def _for_file(conn: Connection, tenant: TenantContext, body: TranscriptionReques
     return submit(conn, tenant, file)
 
 
-async def _from_json(
-    request: Request, tenant: TenantContext, key_id: uuid.UUID, idem: IdempotentCreate, remote_allowed: bool
-) -> Answer:
+async def _from_json(request: Request, principal: Principal, store: BlobStore, idem: IdempotentCreate) -> Answer:
+    tenant = principal.tenant
     body = await forms.json_body(request, TranscriptionRequest)
     request_hash = fingerprint(OPERATION, body.model_dump(mode="json"))
     options = TranscriptionOptions.model_validate(body.model_dump(exclude={"file_id"}))
-    submit = _Submit(key_id, options, idem.settings, idem, request_hash, remote_allowed)
+    submit = _Submit(principal.key_id, options, idem.settings, idem, request_hash, principal.remote_allowed)
 
     async def create() -> Answer:
+        headed = replace(submit, header=await reservations.peek(store, tenant, body.file_id))
         async with abegin(tenant) as conn:
-            job = await conn.run_sync(_for_file, tenant, body, submit)
+            job = await conn.run_sync(_for_file, tenant, body, headed)
         return job_created(job)
 
     async def unused() -> str:
@@ -358,9 +360,11 @@ class _Multipart:
         async with abegin(self.tenant) as conn:
             await conn.run_sync(_plan_now, self.tenant, options, settings, self.remote_allowed)
             await conn.run_sync(webhooks.check_job_endpoint, self.tenant, options.webhook_endpoint_id)
-        stored = await store_upload(self.blobs, (await self.reader.read()).file, settings.max_upload_bytes)
+        upload = (await self.reader.read()).file
+        stored = await store_upload(self.blobs, upload, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
-        submit = _Submit(self.key_id, options, settings, self.idem, request_hash, self.remote_allowed)
+        header = await reservations.peek_upload(upload.file, stored.size)
+        submit = _Submit(self.key_id, options, settings, self.idem, request_hash, self.remote_allowed, header)
         fields = FileFields(filename, None, None)
         try:
             async with abegin(self.tenant) as conn:
@@ -394,7 +398,7 @@ async def create(request: Request, principal: Principal, store: BlobStore, idem:
     await idem.precheck()
     media = forms.media_type(request)
     if media == forms.JSON:
-        return await _from_json(request, tenant, key_id, idem, remote_allowed)
+        return await _from_json(request, principal, store, idem)
     if media != forms.MULTIPART:
         raise forms.unsupported(ACCEPTED)
     reader = forms.FormReader(request, FORM_PARTS, upload_body_limit(idem.settings))

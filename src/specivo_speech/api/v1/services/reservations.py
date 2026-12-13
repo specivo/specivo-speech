@@ -1,10 +1,12 @@
-"""What a conversion or an edit reserves: its input's length and the size of its outputs.
+"""What is known of a job's input at submit: its length, which the audio limits count (every
+job), and the size of the outputs a conversion or an edit reserves.
 
 From the file's probe when a media worker had it before. Until then from the header of a
 WAV, AIFF or FLAC file, recognised by content (``core.audio_header``): ``peek`` reads the
-first bytes of the stored file, before the transaction that queues the job (a file's content
-never changes). Anything else counts as its size at ``ADMISSION_AUDIO_KBPS``, which is a guess
-(``core.output_sizes``). The media worker estimates again with its own probe.
+first bytes of the stored file, ``peek_upload`` those of an upload still at hand, before the
+transaction that queues the job (a file's content never changes). Anything else counts as its
+size at ``ADMISSION_AUDIO_KBPS``, which is a guess (``core.output_sizes``). The media worker
+estimates again with its own probe.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import BinaryIO
 
 from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.v1.services import admission
@@ -50,6 +53,16 @@ async def peek(store: BlobStore, tenant: TenantContext, file_id: uuid.UUID) -> H
         log.warning("The header of file %s was not read: %s", file.id, type(exc).__name__)
         return None
     return audio_header.parse(head, file.bytes or 0)
+
+
+def _spooled_head(upload: BinaryIO) -> bytes:
+    upload.seek(0)
+    return upload.read(audio_header.HEAD_BYTES)
+
+
+async def peek_upload(upload: BinaryIO, size: int) -> Header | None:
+    """The header of an upload of ``size`` bytes, from its spooled copy."""
+    return audio_header.parse(await blob_io(_spooled_head, upload), size)
 
 
 @dataclass(frozen=True)

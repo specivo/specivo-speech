@@ -144,10 +144,14 @@ class KnownMedia:
     of audio streams, and the duration when it is exact (audio only, stated, not
     estimated from a bit rate). None: not known, so not checked. The API builds it from
     a file's stored ``media``, the media worker from its fresh probe; both check with
-    ``source_problems``."""
+    ``source_problems``.
+
+    ``duration_ms`` is what the file counts as, also when it is not exact by its container: a
+    worker stores the duration of such a file only once it measured it."""
 
     audio_streams: int | None = None
     exact_duration_ms: int | None = None
+    duration_ms: int | None = None
 
     @classmethod
     def of_json(cls, media: Mapping[str, Any] | None) -> KnownMedia:
@@ -155,15 +159,12 @@ class KnownMedia:
         media = media or {}
         streams = media.get("audio_streams")
         duration = media.get("duration_ms")
-        exact = (
-            isinstance(duration, int)
-            and not isinstance(duration, bool)
-            and not media.get("has_video")
-            and media.get("container") not in ESTIMATED_DURATION_CONTAINERS
-        )
+        known = duration if isinstance(duration, int) and not isinstance(duration, bool) else None
+        exact = not media.get("has_video") and media.get("container") not in ESTIMATED_DURATION_CONTAINERS
         return cls(
             audio_streams=len(streams) if isinstance(streams, list) else None,
-            exact_duration_ms=duration if exact else None,
+            exact_duration_ms=known if exact else None,
+            duration_ms=known,
         )
 
 

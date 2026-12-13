@@ -368,7 +368,7 @@ def known_media(info: MediaInfo) -> KnownMedia:
     """What the probe tells the request's checks (the API checks the same against the
     file's stored probe: ``core.conversions.source_problems``)."""
     exact = info.duration_ms if exact_duration(info) else None
-    return KnownMedia(audio_streams=len(info.audio), exact_duration_ms=exact)
+    return KnownMedia(audio_streams=len(info.audio), exact_duration_ms=exact, duration_ms=info.duration_ms)
 
 
 def choose_stream(info: MediaInfo, index: int, start_ms: int | None = None) -> AudioStream:
