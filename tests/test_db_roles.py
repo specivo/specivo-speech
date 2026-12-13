@@ -255,9 +255,9 @@ def test_the_column_grants_cover_what_the_remote_engines_read(granted: dict[str,
             )
             assert again.sealed_secret is None
             assert vendor_credentials.by_vendor(conn, north.context, own=True)["example-cloud"].id == again.id
-            assert vendor_credentials.effective(conn, north.context, "example-cloud", own=True) is not None
+            assert vendor_credentials.of_scope(conn, north.context, "example-cloud", "tenant") is not None
         with guard.unguarded(), worker.begin() as conn:
-            found = vendor_credentials.effective(conn, north.context, "example-cloud", own=True, sealed=True)
+            found = vendor_credentials.of_scope(conn, north.context, "example-cloud", "tenant", sealed=True)
             assert found is not None and found.sealed_secret == "v1.k.sealed"
             assert keys.remote_still_allowed(conn, north.context, key_id) is False
         with guard.unguarded(), api.begin() as conn:

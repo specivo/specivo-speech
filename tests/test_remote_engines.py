@@ -206,9 +206,9 @@ def _remote_key(tenant: Tenant, allowed: bool = True) -> None:
             assert keys.set_remote_allowed(conn, prefix, True)
 
 
-def _all_on(tenant: Tenant, url: str) -> None:
+def _all_on(tenant: Tenant, url: str, *, own: bool = False) -> None:
     _deployment_credential(url)
-    _allow_tenant(tenant)
+    _allow_tenant(tenant, own=own)
     _remote_key(tenant)
 
 
@@ -440,13 +440,15 @@ def _rows(table) -> list[dict[str, Any]]:
         return [dict(r) for r in conn.execute(select(table)).mappings()]
 
 
-async def _submit_remote(client: AsyncClient, north: Tenant, tmp_path: Path, vendor: Vendor) -> tuple[Settings, str]:
+async def _submit_remote(
+    client: AsyncClient, north: Tenant, tmp_path: Path, vendor: Vendor, *, own: bool = False
+) -> tuple[Settings, str]:
     from specivo_speech.api.main import app
     from specivo_speech.core.settings import get_settings
 
     settings = _api_settings(tmp_path, enabled=True)
     app.dependency_overrides[get_settings] = lambda: settings
-    _all_on(north, vendor.url)
+    _all_on(north, vendor.url, own=own)
     upload = await client.post("/v1/files", headers=_headers(), files={"file": ("a.flac", b"x", "audio/flac")})
     assert upload.status_code == 201
     file_id = uuid.UUID(upload.json()["id"])
@@ -880,10 +882,10 @@ def test_a_tenant_credential_wins_over_the_deployments_only_with_the_flag(north:
     _own_credential(north, LISTED)
     with begin() as conn:
         assert vendor_credentials.by_vendor(conn, north.context, own=False)[VENDOR].scope == "deployment"
-        found = vendor_credentials.effective(conn, north.context, VENDOR, own=True, sealed=True)
+        found = vendor_credentials.of_scope(conn, north.context, VENDOR, "tenant", sealed=True)
         assert found is not None and found.scope == "tenant" and found.sealed_secret is not None
         assert vendor_credentials.by_vendor(conn, north.context, own=True)[VENDOR].endpoint == LISTED
-        found = vendor_credentials.effective(conn, north.context, VENDOR, own=False)
+        found = vendor_credentials.of_scope(conn, north.context, VENDOR, "deployment")
         assert found is not None and found.scope == "deployment" and found.sealed_secret is None
 
 
@@ -1088,8 +1090,15 @@ async def test_a_change_while_chunks_are_sent_stops_the_next_one(
     _allow_tenant(north)
     log.recheck()
     _deployment_credential(vendor.url)
-    with pytest.raises(PermanentStageError, match="credential"):
+    with pytest.raises(PermanentStageError, match="credential") as caught:
         log.dispatching(adapter.describe(), REMOTE_ID, 1, 1500)
+    assert caught.value.code == "policy_forbids_remote"
+    # and so does one that is deleted
+    with begin() as conn:
+        assert vendor_credentials.delete_deployment(conn, VENDOR)
+    with pytest.raises(PermanentStageError, match="credential") as caught:
+        log.recheck()
+    assert caught.value.code == "policy_forbids_remote"
 
 
 async def test_the_worker_names_the_credential_before_the_region(
@@ -1109,12 +1118,56 @@ async def test_the_worker_names_the_credential_before_the_region(
     _allow_tenant(north, regions=["eu-west"])
     with begin() as conn:
         assert vendor_credentials.delete_deployment(conn, VENDOR)
-    with pytest.raises(PermanentStageError, match="credential"):
+    with pytest.raises(PermanentStageError, match="credential"):  # remote_unavailable
         remote_job.check_now(row, remote_catalogue.entries[REMOTE_ID], load_remote_settings())
 
 
-@pytest.mark.parametrize("case", ["fallback", "none"])
-async def test_a_credential_deleted_after_submit(
+# -- 8. the credential recorded at submit ------------------------------------------------------
+
+OTHER_LISTED = "https://us.api.example.com/v1"
+
+
+async def _submit_with_own(
+    client: AsyncClient, north: Tenant, tmp_path: Path, vendor: Vendor
+) -> tuple[Settings, str, uuid.UUID]:
+    """A job submitted while the tenant has a credential of its own, next to a deployment
+    credential that would reach the fake vendor."""
+    _allow_tenant(north, own=True)
+    own_id = _own_credential(north, LISTED)
+    settings, job_id = await _submit_remote(client, north, tmp_path, vendor, own=True)
+    return settings, job_id, own_id
+
+
+def _recorded(tenant: Tenant, job_id: str) -> Any:
+    return _job_row(tenant, job_id).request["remote"].get("credentials")
+
+
+def _change_grant(tenant: Tenant, job_id: str, grant: dict[str, Any]) -> None:
+    from sqlalchemy import update
+
+    row = _job_row(tenant, job_id)
+    with guard.unguarded(), begin() as conn:
+        conn.execute(update(jobs).where(jobs.c.id == row.id).values(request={**row.request, "remote": grant}))
+
+
+async def test_the_submit_records_the_credential_the_job_will_use(
+    client: AsyncClient, north: Tenant, remote_worker: None, tmp_path: Path, vendor: Vendor
+) -> None:
+    _, job_id, own_id = await _submit_with_own(client, north, tmp_path, vendor)
+    assert _recorded(north, job_id) == {VENDOR: {"scope": "tenant", "id": str(own_id), "endpoint": LISTED}}
+    # only for the worker: the API does not show where a credential sends
+    shown = (await client.get(f"/v1/jobs/{job_id}", headers=_headers())).json()
+    assert "remote" not in shown["request"] and LISTED not in json.dumps(shown)
+    # a plan without a remote model records none
+    file_id = await _upload(client, _headers())
+    body = {**_transcription(file_id), "models": {"recognition": "whisper-small"}}
+    resp = await client.post("/v1/transcriptions", headers=_headers(), json=body)
+    assert resp.status_code == 202, resp.text
+    assert _recorded(north, resp.json()["id"]) is None
+
+
+@pytest.mark.parametrize("change", ["deleted", "not allowed", "other endpoint", "no record"])
+async def test_a_waiting_job_never_moves_from_the_tenants_credential_to_another(
     client: AsyncClient,
     north: Tenant,
     remote_worker: None,
@@ -1122,23 +1175,109 @@ async def test_a_credential_deleted_after_submit(
     tmp_path: Path,
     vendor: Vendor,
     worker_env: None,
-    case: str,
+    change: str,
+) -> None:
+    settings, job_id, own_id = await _submit_with_own(client, north, tmp_path, vendor)
+    if change == "deleted":
+        with begin() as conn:
+            assert vendor_credentials.delete_own(conn, north.context, own_id) is not None
+    elif change == "not allowed":
+        _allow_tenant(north, own=False)
+    elif change == "other endpoint":
+        _own_credential(north, OTHER_LISTED)
+    else:
+        _change_grant(north, job_id, {"key_allowed": True})
+    _run_one(settings, remote_catalogue)
+    await _failed_with(client, job_id, "remote_unavailable")
+    assert vendor.calls == []
+    assert not [r for r in _rows(audit_log) if r["action"] == "remote.dispatched"]
+
+
+async def test_a_rotated_key_of_the_same_endpoint_serves_the_waiting_jobs(
+    client: AsyncClient,
+    north: Tenant,
+    remote_worker: None,
+    remote_catalogue: Catalogue,
+    tmp_path: Path,
+    vendor: Vendor,
+    worker_env: None,
+) -> None:
+    from specivo_speech.core.settings import load_remote_settings
+    from specivo_speech.workers import remote_job
+
+    _, job_id, own_id = await _submit_with_own(client, north, tmp_path, vendor)
+    rotated = _own_credential(north, LISTED)
+    entry = remote_catalogue.entries[REMOTE_ID]
+    checked = remote_job.check_now(_job_row(north, job_id), entry, load_remote_settings())
+    assert (checked.row.id, checked.row.scope) == (rotated, "tenant") and rotated != own_id
+
+
+@pytest.mark.parametrize("change", ["own added", "rotated", "deleted", "other endpoint"])
+async def test_a_waiting_job_keeps_the_deployments_credential(
+    client: AsyncClient,
+    north: Tenant,
+    remote_worker: None,
+    remote_catalogue: Catalogue,
+    tmp_path: Path,
+    vendor: Vendor,
+    worker_env: None,
+    change: str,
 ) -> None:
     settings, job_id = await _submit_remote(client, north, tmp_path, vendor)
-    _allow_tenant(north, own=True)
-    own_id = _own_credential(north, LISTED)
-    with begin() as conn:
-        assert vendor_credentials.delete_own(conn, north.context, own_id) is not None
-        if case == "none":
+    if change == "own added":
+        _allow_tenant(north, own=True)
+        _own_credential(north, LISTED)
+    elif change == "rotated":
+        _deployment_credential(vendor.url)
+    elif change == "other endpoint":
+        _deployment_credential(LISTED)
+    else:
+        _allow_tenant(north, own=True)
+        _own_credential(north, LISTED)  # not used instead
+        with begin() as conn:
             assert vendor_credentials.delete_deployment(conn, VENDOR)
     _run_one(settings, remote_catalogue)
-    if case == "fallback":  # the deployment's credential takes over
+    if change in ("own added", "rotated"):
         job = (await client.get(f"/v1/jobs/{job_id}", headers=_headers())).json()
         assert job["status"] == "succeeded", job
-        assert len(vendor.calls) == 1
+        (dispatched,) = [r for r in _rows(audit_log) if r["action"] == "remote.dispatched"]
+        assert dispatched["details"]["credential_scope"] == "deployment" and len(vendor.calls) == 1
     else:
-        await _failed_with(client, job_id, "policy_forbids_remote")
+        await _failed_with(client, job_id, "remote_unavailable")
         assert vendor.calls == []
+
+
+async def test_a_retry_and_a_replay_keep_the_recorded_credential(
+    client: AsyncClient,
+    north: Tenant,
+    remote_worker: None,
+    remote_catalogue: Catalogue,
+    tmp_path: Path,
+    vendor: Vendor,
+    worker_env: None,
+) -> None:
+    settings, job_id, own_id = await _submit_with_own(client, north, tmp_path, vendor)
+    headers = {**_headers(), "Idempotency-Key": "remote-1"}
+    body = _transcription(str(_job_row(north, job_id).input_file_id))
+    first = await client.post("/v1/transcriptions", headers=headers, json=body)
+    assert first.status_code == 202, first.text
+    recorded = _recorded(north, job_id)
+    with begin() as conn:
+        assert vendor_credentials.delete_own(conn, north.context, own_id) is not None
+    again = await client.post("/v1/transcriptions", headers=headers, json=body)
+    assert again.json()["id"] == first.json()["id"] and _recorded(north, again.json()["id"]) == recorded
+    _run_one(settings, remote_catalogue)
+    await _failed_with(client, job_id, "remote_unavailable")
+    assert (await client.post(f"/v1/jobs/{job_id}/retry", headers=_headers())).status_code == 200
+    assert _recorded(north, job_id) == recorded
+    _run_one(settings, remote_catalogue)
+    _run_one(settings, remote_catalogue)
+    await _failed_with(client, job_id, "remote_unavailable")
+    await _failed_with(client, again.json()["id"], "remote_unavailable")
+    assert vendor.calls == []
+    # a new submit plans with what there is now
+    resp = await client.post("/v1/transcriptions", headers=_headers(), json=body)
+    assert _recorded(north, resp.json()["id"])[VENDOR]["scope"] == "deployment"
 
 
 async def test_a_failed_call_after_sending_is_recorded_and_usage_counts_audio_once(

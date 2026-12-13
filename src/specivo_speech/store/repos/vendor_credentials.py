@@ -3,7 +3,9 @@
 A tenant's own credential (``vendor_credentials``, one per vendor) wins over the
 deployment's (``deployment_vendor_credentials``, one per vendor, the operator's) when the
 tenant may use credentials of its own (``own``: ``tenants.policy["remote_own_credentials"]``).
-The secret arrives sealed (``net.vendor_credentials.seal``) and only ``effective`` reads it
+Which one a job uses is decided at its submit (``by_vendor``) and recorded with it; its
+worker looks only in that scope (``of_scope``).
+The secret arrives sealed (``net.vendor_credentials.seal``) and only ``of_scope`` reads it
 back, still sealed, for a worker to open for one job; every other read leaves it out (the
 API's role cannot read that column). Storing one for a vendor that has one replaces it in
 one statement (a new id; ``INSERT ... ON CONFLICT DO UPDATE``). Nothing here logs.
@@ -152,32 +154,25 @@ def _one(conn: Connection, table: Table, *where: Any, sealed: bool) -> VendorCre
 
 
 @tenant_scoped
-def effective(
-    conn: Connection, tenant: TenantContext, vendor: str, *, own: bool, sealed: bool = False
+def of_scope(
+    conn: Connection, tenant: TenantContext, vendor: str, scope: str, *, sealed: bool = False
 ) -> VendorCredentialRow | None:
-    """The credential a job of the tenant uses for ``vendor``: its own (when ``own``: the
-    tenant may use credentials of its own), else the deployment's, else None. ``sealed``:
-    with the sealed secret (the worker's read; the API's role cannot)."""
-    found = None
-    if own:
-        found = _one(
-            conn,
-            vendor_credentials,
-            vendor_credentials.c.tenant_id == tenant.tenant_id,
-            vendor_credentials.c.vendor == vendor,
-            sealed=sealed,
-        )
-    if found is None:
-        found = _one(
-            conn, deployment_vendor_credentials, deployment_vendor_credentials.c.vendor == vendor, sealed=sealed
-        )
-    return found
+    """The credential for ``vendor`` in one ``scope``: the tenant's own (``tenant``) or the
+    deployment's (``deployment``), or None; never the other one instead. ``sealed``: with the
+    sealed secret (the worker's read; the API's role cannot)."""
+    if scope == "tenant":
+        own = vendor_credentials
+        return _one(conn, own, own.c.tenant_id == tenant.tenant_id, own.c.vendor == vendor, sealed=sealed)
+    if scope == "deployment":
+        table = deployment_vendor_credentials
+        return _one(conn, table, table.c.vendor == vendor, sealed=sealed)
+    raise ValueError(f"unknown credential scope: {scope}")
 
 
 @tenant_scoped
 def by_vendor(conn: Connection, tenant: TenantContext, *, own: bool) -> dict[str, VendorCredentialRow]:
-    """The credential per vendor a job of the tenant would use (``effective``), without
-    secrets."""
+    """The credential per vendor a job submitted now would use, without secrets: the tenant's
+    own (when ``own``: the tenant may use credentials of its own), else the deployment's."""
     found = {row.vendor: row for row in list_deployment(conn)}
     if own:
         found.update({row.vendor: row for row in list_own(conn, tenant)})

@@ -693,8 +693,8 @@ MATRIX = {
     ),
     "vendor_credentials.list_own": (lambda c, t, d: vendor_credentials.list_own(c, t), []),
     "vendor_credentials.delete_own": (lambda c, t, d: vendor_credentials.delete_own(c, t, d["credential"]), None),
-    "vendor_credentials.effective": (
-        lambda c, t, d: vendor_credentials.effective(c, t, "example-cloud", own=True, sealed=True),
+    "vendor_credentials.of_scope": (
+        lambda c, t, d: vendor_credentials.of_scope(c, t, "example-cloud", "tenant", sealed=True),
         None,
     ),
     "vendor_credentials.by_vendor": (lambda c, t, d: vendor_credentials.by_vendor(c, t, own=True), {}),
