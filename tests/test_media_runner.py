@@ -163,6 +163,7 @@ def test_a_file_in_the_working_directory_is_probed(work: Path) -> None:
         ["-i", INPUT, "-i", INPUT],
         ["-encoders", "-version"],  # only one build query alone runs without an input
         ["-encoders", "-f", "null", "-"],
+        ["-muxers", "-encoders"],
     ],
 )
 def test_templates_with_paths_urls_or_without_one_input_are_refused(work: Path, args: list) -> None:

@@ -498,18 +498,21 @@ def test_a_sample_rate_change_keeps_every_sample(work: Path, preset: str) -> Non
 def test_a_preset_whose_encoder_the_worker_lacks_is_refused_before_ffmpeg_runs(work: Path) -> None:
     source = _input(work, media_samples.tone(work.parent / "t.wav"))
     flac_only = MediaPolicy(threads=1, encoders=frozenset({"flac"}))
-    for given in ({"preset": "playback"}, {"preset": "playback-aac"}):
+    no_webm = MediaPolicy(threads=1, encoders=frozenset({"flac", "libopus", "-webm"}))
+    cases = (("playback", flac_only), ("playback-aac", flac_only), ("playback", no_webm))
+    for preset, policy in cases:
         with pytest.raises(MediaRefused) as caught:
-            convert(source, work, conversions.parse(given), flac_only)
+            convert(source, work, conversions.parse({"preset": preset}), policy)
         assert caught.value.code == "preset_unavailable"  # not unsupported_input: the file is fine
     assert _left(work) == ["input"]
     assert convert(source, work, conversions.parse({"preset": "archive"}), flac_only).outputs
+    assert convert(source, work, conversions.parse({"preset": "playback", "container": "ogg"}), no_webm).outputs
 
 
 def test_an_unchecked_worker_tries_every_preset(work: Path) -> None:
-    MediaPolicy().require_encoder("libopus")  # encoders None: not checked
+    MediaPolicy().require_writer("libopus", "webm")  # encoders None: not checked
     with pytest.raises(MediaRefused):
-        MediaPolicy(encoders=frozenset()).require_encoder("libopus")
+        MediaPolicy(encoders=frozenset()).require_writer("libopus", "webm")
 
 
 # -- the checks shared with the API -------------------------------------------------------------------

@@ -34,7 +34,7 @@ class NewWorker:
     devices: list[dict[str, Any]] = field(default_factory=list)
     # Catalogue ids this worker can load.
     installed: list[str] = field(default_factory=list)
-    # The preset encoders its ffmpeg has (a media worker); None: not checked.
+    # What its ffmpeg has for the presets (a media worker; ``core.conversions``); None: not checked.
     encoders: list[str] | None = None
 
 
@@ -116,7 +116,7 @@ def last_installed(conn: Connection, pool: str) -> list[str] | None:
 
 @cross_tenant
 def media_encoders(conn: Connection, max_age_secs: float) -> list[list[str] | None]:
-    """The preset encoder lists of the live workers that claim the ``media`` pool (seen
+    """The ``encoders`` lists of the live workers that claim the ``media`` pool (seen
     within ``max_age_secs``, not stopped or failed); None for one that did not check."""
     stmt = select(workers.c.pool, workers.c.encoders).where(
         workers.c.heartbeat_at > utc_after(-max_age_secs),

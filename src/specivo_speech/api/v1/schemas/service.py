@@ -136,7 +136,8 @@ class PresetInfo(ResponseModel):
     )
     status: str = open_string(
         ("available", "unavailable", "unknown"),
-        "`available`: every running media worker that checked its ffmpeg has the preset's encoder. "
+        "`available`: every running media worker that checked its ffmpeg can write the preset: it has the encoder "
+        "and the container format (for `playback`, WebM). "
         "`unavailable`: one of them lacks it; a conversion or edit that writes the preset is refused with "
         "`preset_unavailable`. `unknown`: no running media worker has checked yet; a job waits for one.",
     )

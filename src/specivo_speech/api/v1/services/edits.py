@@ -5,8 +5,8 @@ refused now is refused with 422: a field out of its rules (``invalid_params``), 
 of different actions that overlap, and, when the file was probed before (its ``media``
 is set), a stream it does not have, a range that starts at or after the end of an
 audio-only recording, or a range too short to verify in the output's codec
-(``invalid_ranges``), and an output preset whose encoder the media workers' ffmpeg
-lacks (``preset_unavailable``, added in 0.3.0). The request is stored with every
+(``invalid_ranges``), and an output preset whose encoder or muxer the media workers'
+ffmpeg lacks (``preset_unavailable``, added in 0.3.0). The request is stored with every
 default filled in (``request.edit``).
 """
 
@@ -96,8 +96,8 @@ def _check_source(file: FileRow, options: edits.EditOptions) -> None:
 def _check_against_media(conn: Connection, file: FileRow, options: edits.EditOptions) -> None:
     """What the file's probe already tells: the stream exists, the ranges start inside an
     audio-only recording, the media workers can write the output's preset
-    (``preset_unavailable``; for ``same`` only once the source's codec is known), and each
-    range can be verified in the output's codec."""
+    (``preset_unavailable``; for ``same`` only once the source's codec is known), and each range
+    can be verified in the output's codec."""
     media: dict[str, Any] = file.media or {}
     check_against_media(file, options.stream)
     stream = _stream_of(media, options)
@@ -109,8 +109,9 @@ def _check_against_media(conn: Connection, file: FileRow, options: edits.EditOpt
     if options.output.preset == edits.SAME and stream is None:
         return
     codec = stream.get("codec") if stream else None
-    preset = edits.resolve(options.output, codec if isinstance(codec, str) else None, media.get("container")).preset
-    check_preset(conn, preset)
+    chosen = edits.resolve(options.output, codec if isinstance(codec, str) else None, media.get("container"))
+    preset = chosen.preset
+    check_preset(conn, preset, chosen.container)
     limit = duration if duration is not None else edits.MAX_MS
     applied = edits.apply(options.ranges, options.pad_ms, limit)
     short = edits.too_short(applied.ranges, edits.output_codec(preset), options.fade_ms)

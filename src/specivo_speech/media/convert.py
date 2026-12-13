@@ -513,7 +513,7 @@ def convert(source: Path, workdir: Path, options: Options, policy: MediaPolicy, 
     stream = choose_stream(info, options.stream, options.start_ms)
     planned = targets(options, stream)
     for target in planned:
-        policy.require_encoder(target.format.encoder)
+        policy.require_writer(target.format.encoder, target.format.muxer)
     hooks.probed(info)
     secs = policy.budget_secs(info, source.stat().st_size)
     _check_room(workdir, planned, secs, policy.max_output_bytes)

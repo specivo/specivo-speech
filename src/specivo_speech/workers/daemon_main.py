@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import signal
 import socket
 import sys
@@ -126,22 +127,39 @@ def _harden(settings: DaemonSettings, config: QueueConfig) -> None:
         sys.exit(1)
 
 
-def _encoders(config: QueueConfig) -> frozenset[str] | None:
-    """The preset encoders this worker's ffmpeg has (``media.encoders``; a daemon of the
-    media pool only). None when the check failed: every preset is then tried, as before."""
+def _encoders(settings: DaemonSettings, config: QueueConfig) -> frozenset[str] | None:
+    """What this worker's ffmpeg has for the presets (``media.encoders``; a daemon of the
+    media pool only). None when the check failed: every preset is then tried, as before.
+
+    It runs before the worker has its id, so in a scratch directory with an id of its own:
+    a start killed meanwhile leaves one that the next start removes (``scratch.remove_stale``)."""
     if pools.MEDIA not in config.pools:
         return None
-    from specivo_speech.core.conversions import PRESET_ENCODERS
+    from specivo_speech.blob import scratch
+    from specivo_speech.core.conversions import Preset, can_write
     from specivo_speech.media import encoders
 
+    base = settings.scratch_base()
     try:
-        found = encoders.available()
+        workdir = scratch.worker_dir(base, new_id())
+        try:
+            found = encoders.available(workdir)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
     except Exception as exc:
-        log.warning("Could not list the ffmpeg encoders (%s); every conversion preset is tried", type(exc).__name__)
+        log.warning(
+            "Could not ask ffmpeg for its encoders and muxers in %s: %s; every conversion preset is tried",
+            base,
+            safe_error(exc),
+        )
         return None
-    missing = sorted({str(p) for p, encoder in PRESET_ENCODERS.items() if encoder not in found})
+    missing = sorted(str(preset) for preset in Preset if not can_write(found, preset))
     if missing:
-        log.warning("ffmpeg lacks the encoders of these presets, which are refused: %s", ", ".join(missing))
+        log.warning(
+            "ffmpeg lacks the encoder or the muxer of these presets, which are refused: %s (found: %s)",
+            ", ".join(missing),
+            ", ".join(sorted(found)) or "none",
+        )
     return found
 
 
@@ -149,7 +167,7 @@ def register(
     config: QueueConfig, settings: DaemonSettings, manager: Any, encoders: frozenset[str] | None = None
 ) -> uuid.UUID:
     """A new row in ``workers``: pools, devices, the models this worker can load and the
-    preset encoders its ffmpeg has."""
+    preset encoders its ffmpeg has (``_encoders``)."""
     from specivo_speech.store.engine import begin
     from specivo_speech.store.repos import workers
 
@@ -251,7 +269,7 @@ def prepare(settings: DaemonSettings, config: QueueConfig) -> tuple[Any, frozens
         models_dir.prepare(settings)  # ModelsDirError: the command prints the fix and exits 2
     manager = None if _media_only(config) else _model_pool(settings)
     _load_warm(manager, settings.warm_model_ids())
-    return manager, _encoders(config)
+    return manager, _encoders(settings, config)
 
 
 def _run() -> None:

@@ -337,8 +337,8 @@ Rules:
   codecs, paths only inside the job's scratch directory, limits on wall time, CPU,
   memory, output and stderr, a scrubbed environment, the process group killed on
   every way out; on Linux under Landlock and the launcher's seccomp filter: no socket, no new
-  process). Only `-version` and `-encoders` run without an input (`runner.INFO_QUERIES`); a
-  media daemon lists the preset encoders at start (`media/encoders.py`, `workers.encoders`).
+  process). Only `-version`, `-encoders` and `-muxers` run without an input (`runner.INFO_QUERIES`); a
+  media daemon lists the presets' encoders and missing muxers at start (`media/encoders.py`, `workers.encoders`).
   No other module starts a process (`tests/test_media_runner.py` checks the source).
 - **Deleting files:** every deletion of a file's content goes through
   `store.repos.deletions.delete_files` (the file and what holds its audio, refused while a

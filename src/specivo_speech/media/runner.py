@@ -13,7 +13,8 @@ process (``tests/test_media_runner.py``). Rules:
   ``PIPE_IN`` and ``PIPE_OUT`` read standard input and write standard output.
 - **Input guard:** the protocol, container and decoder lists (``formats.InputGuard``)
   go right before ``-i``; a template without exactly one ``-i`` is refused, except the
-  build queries ``-version`` and ``-encoders`` alone (``INFO_QUERIES``), which read no file.
+  build queries ``-version``, ``-encoders`` and ``-muxers`` alone (``INFO_QUERIES``), which
+  read no file.
 - **Flags:** ``-nostdin`` (files), ``-hide_banner``, ``-nostats``, ``-loglevel error``.
 - **Limits:** wall clock (the process group is killed), CPU time (``RLIMIT_CPU``),
   address space (``RLIMIT_AS``, Linux; macOS ignores it), output file size
@@ -174,9 +175,9 @@ class ToolStopped(Exception):
     """The run was stopped from outside (lease lost, cancel, shutdown)."""
 
 
-class SandboxFailed(RuntimeError):
+class SandboxFailed(OwnMessage, RuntimeError):
     """The launcher could not set up the limits or the sandbox: the tool did not run.
-    Not the input's fault."""
+    Not the input's fault. The message is the launcher's own (the tool cannot fake it)."""
 
 
 class UnsafeInvocation(ValueError):
@@ -368,9 +369,9 @@ class _Paths:
 
 
 # The templates that read no file: ffmpeg's own build information (the version for
-# ``doctor``, the encoders a media worker checks at its start). Nothing else runs without
-# an input.
-INFO_QUERIES: frozenset[tuple[str, ...]] = frozenset({("-version",), ("-encoders",)})
+# ``doctor``, the encoders and muxers a media worker checks at its start). Nothing else runs
+# without an input.
+INFO_QUERIES: frozenset[tuple[str, ...]] = frozenset({("-version",), ("-encoders",), ("-muxers",)})
 
 
 def _fill(args: Sequence[Arg], paths: _Paths, guard: InputGuard) -> list[str]:

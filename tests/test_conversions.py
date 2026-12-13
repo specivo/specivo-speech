@@ -696,6 +696,29 @@ async def test_a_preset_the_media_workers_cannot_write_is_refused_at_submit(clie
     assert (await _convert(client, source["id"], preset="playback-aac")).status_code == 202
 
 
+async def test_a_container_the_media_workers_cannot_write_is_refused_at_submit(
+    client: AsyncClient, test_settings
+) -> None:
+    from tests.conftest import operator_headers
+
+    store = helpers.store_of(test_settings)
+    source = await upload(client)
+    _worker(store, encoders=["aac", "flac", "libopus"])  # also a worker that never looked for muxers
+    assert set((await _presets(client)).values()) == {"available"}
+    _worker(store, encoders=["-webm", "aac", "flac", "libopus"])
+    assert await _presets(client) == {
+        "playback": "unavailable",  # in its default container
+        "playback-aac": "available",
+        "recognition": "available",
+        "archive": "available",
+    }
+    found = error(await _convert(client, source["id"], preset="playback"), 422)
+    assert (found["code"], found["details"]) == ("preset_unavailable", {"preset": "playback"})
+    assert (await _convert(client, source["id"], preset="playback", container="ogg")).status_code == 202
+    status = (await client.get("/v1/admin/status", headers=operator_headers())).json()
+    assert {tuple(w["encoders"]) for w in status["workers"] if w["encoders"]} == {("aac", "flac", "libopus")}
+
+
 async def test_a_queued_job_whose_encoder_is_missing_fails_without_blaming_the_file(
     client: AsyncClient, test_settings, tmp_path: Path
 ) -> None:

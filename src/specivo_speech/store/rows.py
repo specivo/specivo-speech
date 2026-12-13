@@ -217,7 +217,7 @@ class WorkerRow:
     current_job_id: uuid.UUID | None
     started_at: datetime
     heartbeat_at: datetime
-    # The preset encoders its ffmpeg has (a media worker); None: not checked.
+    # What its ffmpeg has for the presets (a media worker; ``core.conversions``); None: not checked.
     encoders: list[str] | None = None
 
     @property

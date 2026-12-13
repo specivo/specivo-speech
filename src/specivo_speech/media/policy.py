@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from specivo_speech.core.conversions import no_muxer
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.settings import MediaSettings
 from specivo_speech.media.runner import ToolLimits
@@ -54,8 +55,9 @@ class MediaPolicy:
     tenant_audio_hours_per_day: float = 0.0
     tenant_audio_hours_per_month: float = 0.0
     tenant_storage_gb: float = 0.0
-    # The preset encoders this worker's ffmpeg has (``media.encoders``, found at the
-    # daemon's start; added in 0.3.0). None: not checked, every encoder is tried.
+    # The preset encoders this worker's ffmpeg has and the muxers it lacks
+    # (``media.encoders``, found at the daemon's start; added in 0.3.0). None: not checked,
+    # every preset is tried.
     encoders: frozenset[str] | None = None
 
     @classmethod
@@ -76,11 +78,16 @@ class MediaPolicy:
             tenant_storage_gb=s.tenant_storage_gb,
         )
 
-    def require_encoder(self, encoder: str) -> None:
+    def require_writer(self, encoder: str, muxer: str) -> None:
         """``preset_unavailable`` when this worker's ffmpeg was checked and lacks
-        ``encoder``: the deployment cannot write the preset, the file is not to blame."""
-        if self.encoders is not None and encoder not in self.encoders:
+        ``encoder`` or ``muxer``: the deployment cannot write the preset, the file is not to
+        blame."""
+        if self.encoders is None:
+            return
+        if encoder not in self.encoders:
             raise MediaRefused("preset_unavailable", f"ffmpeg has no {encoder} encoder")
+        if no_muxer(muxer) in self.encoders:
+            raise MediaRefused("preset_unavailable", f"ffmpeg has no {muxer} muxer")
 
     def probe_limits(self) -> ToolLimits:
         wall = self.probe_timeout_secs

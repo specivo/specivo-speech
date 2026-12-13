@@ -335,7 +335,7 @@ def _remove(workdir: Path) -> None:
 
 def _run_edit(run: _Run, source: Path, info: MediaInfo, options: EditOptions) -> Edited:
     fmt, layout, preset = output_of(options, info)
-    run.policy.require_encoder(fmt.encoder)
+    run.policy.require_writer(fmt.encoder, fmt.muxer)
     if any(r.action == Action.BEEP for r in options.ranges) and options.beep.frequency_hz > layout.sample_rate * 0.45:
         detail = f"{options.beep.frequency_hz} Hz in audio at {layout.sample_rate} Hz"
         raise MediaRefused("beep_too_high", detail)

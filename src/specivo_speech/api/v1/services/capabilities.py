@@ -13,8 +13,8 @@ pool, and ``GET /v1/capabilities`` and ``GET /v1/models`` show them, so the answ
 what runs. Remote models (added in 0.4.0) are narrowed per key by the processing policy
 (``services.remote``) before they are planned or shown.
 
-``conversion_presets`` (added in 0.3.0) comes from the encoders the live workers of the
-``media`` pool found in their ffmpeg at start (``workers.encoders``): a preset is
+``conversion_presets`` (added in 0.3.0) comes from what the live workers of the ``media``
+pool found in their ffmpeg at start, encoders and muxers (``workers.encoders``): a preset is
 ``unavailable`` when one of them lacks its encoder, ``unknown`` while none has checked
 (``core.conversions.availability``). Conversions and edits are refused on the same answer.
 """
@@ -128,9 +128,16 @@ def snapshot(conn: Connection, settings: Settings) -> Snapshot:
 
 
 def preset_availability(conn: Connection) -> dict[conversions.Preset, conversions.Availability]:
-    """Each preset's availability from the encoders the live media workers recorded at
-    their start (``workers.encoders``; see ``core.conversions.availability``)."""
+    """Each preset's availability from what the live media workers recorded of their ffmpeg
+    at their start (``workers.encoders``; see ``core.conversions.availability``)."""
     return conversions.availability(workers.media_encoders(conn, LIVE_WORKER_SECS))
+
+
+def writable(
+    conn: Connection, preset: conversions.Preset, container: conversions.Container | None
+) -> conversions.Availability:
+    """The same of one preset in the container a request names."""
+    return conversions.available(workers.media_encoders(conn, LIVE_WORKER_SECS), preset, container)
 
 
 def _resource(entry: ModelEntry, pools: Sequence[str]) -> ModelResource:
