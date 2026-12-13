@@ -57,6 +57,7 @@ data sits under one prefix:
 | Key | What |
 |---|---|
 | `t/<tenant_id>/files/<file_id>/content` | An upload, or a recognition copy made from one |
+| `t/<tenant_id>/files/<file_id>/content-<attempt_id>` | A file fetched by URL. Each attempt of a fetch writes under its own key; the file's row names the one that won |
 | `t/<tenant_id>/transcripts/<transcript_id>.json.zst` | A transcript: zstd-compressed JSON, never changed once written |
 | `t/<tenant_id>/work/<job_id>/<stage>.json` | A stage checkpoint, deleted when the job ends |
 
@@ -78,7 +79,8 @@ after start, then every `BLOB_SWEEP_SECS` (3600). `0` turns it off.
 
 A run deletes, once they are older than `BLOB_ORPHAN_GRACE_SECS` (24 hours):
 
-- file blobs whose row is gone or `deleted`;
+- file blobs whose row is gone or `deleted`, or names another key (left by a fetch attempt that
+  was cut off);
 - transcript blobs whose row is gone, for example transcripts deleted with their job;
 - checkpoint blobs whose job is no longer queued or running;
 - unfinished writes: local `.tmp` files and open S3 multipart uploads under `<S3_KEY_PREFIX>t/`.

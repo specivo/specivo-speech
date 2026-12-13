@@ -10,20 +10,24 @@ housekeeper, and each runs in a thread:
    rules: ``URL_FETCH_ALLOW_CIDRS``, ``URL_FETCH_ALLOW_HTTP_LOOPBACK``; ``URL_FETCH_MAX_BYTES``
    and the tenant's remaining storage, whichever is smaller: a longer body ends
    ``quota_exceeded`` or ``too_large``; ``URL_FETCH_TIMEOUT_SECS``,
-   ``URL_FETCH_READ_TIMEOUT_SECS``) straight into the blob store, under the file's own key;
+   ``URL_FETCH_READ_TIMEOUT_SECS``) straight into the blob store, under a key of this attempt
+   alone (``blob.keys.file_content`` with the lease's token);
 4. in one transaction of the tenant, with the file and its fetch locked: if the attempt
    still holds the fetch, the storage quota with the real size (the tenant's row locked, as
-   the API's storage check does), the attempt recorded, the file ``ready`` (size, SHA-256)
-   or, after a final failure, ``failed``; a file deleted meanwhile ends ``file_gone``. A transient failure (``timeout``,
-   ``connection_failed``, ``unresolvable``, a 5xx or 429 answer) is tried again after
-   ``RETRY_DELAYS`` until ``URL_FETCH_MAX_ATTEMPTS`` attempts were made.
+   the API's storage check does), the attempt recorded, the file ``ready`` (this attempt's
+   key, size, SHA-256) or, after a final failure, ``failed``; a file deleted meanwhile ends
+   ``file_gone``. A transient failure (``timeout``, ``connection_failed``, ``unresolvable``,
+   a 5xx or 429 answer) is tried again after ``RETRY_DELAYS`` until
+   ``URL_FETCH_MAX_ATTEMPTS`` attempts were made.
 
 An attempt that never reports (the housekeeper died, or was stopped) keeps its lease; when it
 runs out the next attempt follows, or, with all of them used, the fetch and its file fail
-(``interrupted``).
+(``interrupted``). Such an attempt may still be running when the next one starts (only the
+source has a deadline, not the blob store), which is why each writes under its own key.
 
 Stored content that no file took (a failure after the body was stored, a file deleted or
-purged meanwhile) is removed at once. The loop runs only when ``URL_FETCH_ENABLED`` and
+purged meanwhile, a lease that ran out) is removed at once, by the attempt that stored it and
+only its own; what a dead one left goes with the blob sweep. The loop runs only when ``URL_FETCH_ENABLED`` and
 ``SPEECH_SECRET_KEY`` are set. Logs carry file and tenant ids, attempt numbers and error
 codes; never the URL, its host or its query.
 """
@@ -184,12 +188,17 @@ class _Start:
     quota_left: int | None  # bytes the tenant may still store; None: no quota
 
 
+def _content_key(claimed: Claimed) -> str:
+    """Where this attempt, and no other, stores the content."""
+    return blob_keys.file_content(TenantContext(claimed.tenant_id), claimed.id, claimed.lease_token)
+
+
 def _download(
     config: FetchConfig, claimed: Claimed, start: _Start, store: BlobStore, stop: download.Stop
 ) -> StoredBlob:
     tenant = TenantContext(claimed.tenant_id)
     blobs = store.for_tenant(tenant)
-    key = blob_keys.file_content(tenant, claimed.id)
+    key = _content_key(claimed)
     limits = replace(config.limits, quota_bytes=start.quota_left)
     rules = download.Rules(
         allowed=_allowed(config, claimed),
@@ -274,7 +283,7 @@ def _write(
         outcome = _failure(config, claimed, QUOTA_EXCEEDED, transient=False)
     kept = False
     if outcome.ok and stored is not None:
-        content = files.StoredContent(blob_keys.file_content(tenant, claimed.id), stored.size, stored.sha256)
+        content = files.StoredContent(_content_key(claimed), stored.size, stored.sha256)
         kept = files.mark_fetched(conn, tenant, claimed.id, content)
         if not kept:
             outcome = Outcome(error=url_fetches.FILE_GONE)
@@ -285,8 +294,8 @@ def _write(
 
 
 def _discard(claimed: Claimed, store: BlobStore) -> None:
-    tenant = TenantContext(claimed.tenant_id)
-    removed = store.for_tenant(tenant).remove([blob_keys.file_content(tenant, claimed.id)])
+    """Remove what this attempt stored (never another attempt's: each has its own key)."""
+    removed = store.for_tenant(TenantContext(claimed.tenant_id)).remove([_content_key(claimed)])
     if not removed:
         log.warning("Fetch of file %s: stored content left for the blob sweep", claimed.id)
 
@@ -307,12 +316,16 @@ def _log(claimed: Claimed, outcome: Outcome) -> None:
 
 
 def _not_recorded(claimed: Claimed, done: Recorded, stored: StoredBlob | None, store: BlobStore) -> Outcome:
-    """An attempt whose fetch was taken from it: closed or gone, what it stored is no
-    file's (removed now); under another lease, that attempt's (left alone)."""
+    """An attempt whose fetch was taken from it (closed, gone, or under another lease): what
+    it stored is no file's and is removed."""
+    if stored is not None:
+        _discard(claimed, store)
     if done.state in (url_fetches.CLOSED, url_fetches.GONE):
-        if stored is not None:
-            _discard(claimed, store)
-        why = "was deleted" if done.state == url_fetches.GONE else "was closed (file deleted, fetch expired or out of attempts)"
+        why = (
+            "was deleted"
+            if done.state == url_fetches.GONE
+            else "was closed (file deleted, fetch expired or out of attempts)"
+        )
         log.info("Fetch of file %s: the fetch %s meanwhile; nothing kept", claimed.id, why)
         return Outcome(error=url_fetches.FILE_GONE)
     log.warning("Fetch of file %s: the lease ran out before the outcome was recorded", claimed.id)

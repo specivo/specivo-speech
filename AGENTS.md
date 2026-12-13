@@ -286,7 +286,11 @@ Rules:
   secret). Only the housekeeper fetches (`housekeeper/url_fetch.py` through `urlfetch.download`,
   which uses `net.egress.connected`: the same address checks, with the fetch's own
   `URL_FETCH_ALLOW_CIDRS` and `URL_FETCH_ALLOW_HTTP_LOOPBACK`, never the webhooks' allowances);
-  redirects are re-checked against both lists and the egress rules. A deletion closes the
+  redirects are re-checked against both lists and the egress rules. The claim counts an attempt
+  (`url_fetches.claim_due`, as for webhook deliveries), so a crash or a stop uses one up; a row due
+  again with none left is closed by `close_spent`. Attempts can overlap when the blob store stalls:
+  each writes under its own key (`blob.keys.file_content` with the lease's token), the file's row
+  takes the winner's, and an attempt removes only its own. A deletion closes the
   file's fetch in its transaction (URL cleared); the retention sweep fails fetches pending
   longer than `URL_FETCH_MAX_AGE_SECS`. No page parsing, playlists or site extractors, ever.
 - **Remote engines** (added in 0.4.0): a remote model is a catalogue entry with `location:

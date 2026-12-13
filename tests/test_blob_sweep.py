@@ -62,6 +62,24 @@ def _keys(store: BlobStore) -> set[str]:
     return {info.key for info in store.list("t/")}
 
 
+def test_what_a_crashed_fetch_attempt_left_goes(north: Tenant, blob_store: BlobStore) -> None:
+    """Each attempt of a fetch by URL has a key of its own; the row names the one that won."""
+    tenant = north.context
+    kept_id, waiting_id = new_id(), new_id()
+    won, lost = keys.file_content(tenant, kept_id, new_id()), keys.file_content(tenant, kept_id, new_id())
+    waiting = keys.file_content(tenant, waiting_id, new_id())
+    for key in (won, lost, waiting):
+        blob_store.put_bytes(key, b"spoken words")
+    with begin() as conn:
+        files.create(conn, tenant, files.NewFile(id=kept_id, blob_key=won, size=12, sha256="0" * 64))
+        files.create_pending(conn, tenant, files.NewPendingFile(id=waiting_id))
+    assert _sweeper(blob_store, clock=lambda: datetime.now(UTC)).run_once().orphans_deleted == 0  # in flight
+    assert _keys(blob_store) == {won, lost, waiting}
+    report = _sweeper(blob_store).run_once()
+    assert (report.orphans_deleted, report.unknown, report.missing) == (2, 0, [])
+    assert _keys(blob_store) == {won}
+
+
 def test_orphans_go_and_wanted_blobs_stay(north: Tenant, blob_store: BlobStore) -> None:
     kept_file, kept_key = _stored_file(north, blob_store)
     orphan = _orphan(north, blob_store)

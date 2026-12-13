@@ -2,12 +2,14 @@
 
 Every key is made of ids the service generated, under the tenant's prefix::
 
-    t/<tenant_id>/files/<file_id>/content          media: sources (later conversions, edits)
+    t/<tenant_id>/files/<file_id>/content          media: sources, recognition copies, outputs
+    t/<tenant_id>/files/<file_id>/content-<attempt> media fetched by URL: one key per attempt
     t/<tenant_id>/transcripts/<transcript_id>.json.zst transcripts (zstd JSON)
     t/<tenant_id>/work/<job_id>/<name>             a job's scratch output, gone with the job
 
 No client file name, no extension from the client. Everything of one tenant is under
-``t/<tenant_id>/``, so a tenant purge is a prefix delete. ``validate`` is the store's
+``t/<tenant_id>/``, so a tenant purge is a prefix delete. Which key holds a file's content
+is its row's ``blob_key``: never build a key to find content stored earlier. ``validate`` is the store's
 own check on every key it is given: plain segments only, so a key can never name a
 path outside the store's directory or prefix.
 """
@@ -23,6 +25,7 @@ from specivo_speech.core.tenant import TenantContext
 
 ROOT = "t/"
 _CONTENT = "content"
+_ATTEMPT_PREFIX = f"{_CONTENT}-"
 _TRANSCRIPT_SUFFIX = ".json.zst"
 # One key segment: starts with a letter or digit (so never "." or ".."), then letters,
 # digits, ".", "_" and "-".
@@ -44,9 +47,12 @@ def tenant_prefix(tenant: TenantContext) -> str:
     return f"{ROOT}{tenant.tenant_id}/"
 
 
-def file_content(tenant: TenantContext, file_id: uuid.UUID) -> str:
-    """A file's content, alone in a directory of its own (``files/<id>/``)."""
-    return f"{tenant_prefix(tenant)}files/{file_id}/{_CONTENT}"
+def file_content(tenant: TenantContext, file_id: uuid.UUID, attempt: uuid.UUID | None = None) -> str:
+    """Where to store a file's content, in a directory of its own (``files/<id>/``).
+    ``attempt``: the one of several attempts that writes it, which may overlap (a fetch by
+    URL); each gets a key no other writes."""
+    name = _CONTENT if attempt is None else f"{_ATTEMPT_PREFIX}{attempt}"
+    return f"{tenant_prefix(tenant)}files/{file_id}/{name}"
 
 
 def transcript(tenant: TenantContext, transcript_id: uuid.UUID) -> str:
@@ -102,6 +108,12 @@ def _uuid(text: str) -> uuid.UUID | None:
     return value if str(value) == text else None
 
 
+def _is_content(name: str) -> bool:
+    return name == _CONTENT or (
+        name.startswith(_ATTEMPT_PREFIX) and _uuid(name.removeprefix(_ATTEMPT_PREFIX)) is not None
+    )
+
+
 def parse(key: str) -> ParsedKey | None:
     """What a key of the layout points at; None for any key the layout does not make."""
     parts = key.split("/")
@@ -111,7 +123,7 @@ def parse(key: str) -> ParsedKey | None:
     if tenant_id is None:
         return None
     match parts[2:]:
-        case ["files", file_id, "content"]:
+        case ["files", file_id, name] if _is_content(name):
             return _parsed(tenant_id, "file", file_id)
         case ["transcripts", name] if name.endswith(_TRANSCRIPT_SUFFIX):
             return _parsed(tenant_id, "transcript", name.removesuffix(_TRANSCRIPT_SUFFIX))

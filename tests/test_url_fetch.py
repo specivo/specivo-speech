@@ -527,6 +527,39 @@ async def test_a_fetch_stopped_on_shutdown_is_tried_again_and_counts(client: Asy
     assert (await _file(client, file_id))["fetch"]["attempts"] == 2
 
 
+@pytest.mark.parametrize("second_ended", [True, False], ids=["after the second ended", "while the second runs"])
+async def test_a_late_first_attempt_never_touches_the_seconds_content(
+    client: AsyncClient, test_settings, north, server, second_ended: bool
+):
+    """The first attempt's blob store stalls past its lease; a second attempt fetches other
+    bytes (the source changed), and then the first one's write lands."""
+    settings = test_settings
+    _tenant_prefixes(north, [f"{_base(server)}/"])
+    file_id = (await _create(client, f"{_base(server)}/in/a.wav")).json()["id"]
+    config, store = _config(settings), helpers.store_of(settings)
+    older, newer = AUDIO, AUDIO[::-1]
+
+    (first,) = url_fetch.claim(config, 1)
+    _lease_ran_out(file_id)
+    (second,) = url_fetch.claim(config, 1)
+    server.script = [Reply(200, newer), Reply(200, older)]
+    second_done = url_fetch.attempt(second, config, store)
+    if second_ended:
+        assert url_fetch.record(second, *second_done, config, store).ok
+    first_done = url_fetch.attempt(first, config, store)
+    url_fetch.record(first, *first_done, config, store)
+    if not second_ended:
+        assert url_fetch.record(second, *second_done, config, store).ok
+
+    file = await _file(client, file_id)
+    assert (file["status"], file["sha256"]) == ("ready", hashlib.sha256(newer).hexdigest())
+    content = await client.get(f"/v1/files/{file_id}/content", headers=auth_headers())
+    assert content.content == newer
+    assert list(_contents(settings, north, file_id).values()) == [newer]  # nothing left over
+    assert (await client.delete(f"/v1/files/{file_id}", headers=auth_headers())).status_code == 204
+    assert _contents(settings, north, file_id) == {}
+
+
 async def test_a_file_deleted_before_its_fetch_is_not_fetched(client: AsyncClient, test_settings, north, server):
     settings = test_settings
     _tenant_prefixes(north, [f"{_base(server)}/"])
