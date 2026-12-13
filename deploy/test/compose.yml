@@ -18,6 +18,10 @@ services:
       - synchronous_commit=off
       - -c
       - full_page_writes=off
+      # A checkpoint well before the WAL and the files of truncated tables fill the tmpfs
+      # (the default lets the WAL alone grow to 1 GB).
+      - -c
+      - max_wal_size=128MB
       - -c
       - ssl=on
       - -c
