@@ -51,9 +51,17 @@ never copied into an output.
 
 ### Which presets this deployment can write
 
-Added in 0.3.0. A preset needs an encoder in the media workers' ffmpeg (`playback`: `libopus`,
-`playback-aac`: `aac`, `recognition` and `archive`: `flac`). Each media worker lists its
-encoders when it starts, and `GET /v1/capabilities` shows the result in `conversion_presets`:
+Added in 0.3.0. A preset needs an encoder and a container format (a muxer) in the media workers'
+ffmpeg:
+
+| Preset | Encoder | Muxer |
+|---|---|---|
+| `playback` | `libopus` | `webm`, or `ogg` with `container: ogg` |
+| `playback-aac` | `aac` | `mp4` |
+| `recognition`, `archive` | `flac` | `flac` |
+
+Each media worker looks for them when it starts, and `GET /v1/capabilities` shows the result in
+`conversion_presets` (for `playback`, in its default container):
 
 ```json
 "conversion_presets": [
@@ -66,8 +74,8 @@ encoders when it starts, and `GET /v1/capabilities` shows the result in `convers
 
 | `status` | Meaning |
 |---|---|
-| `available` | Every running media worker that checked has the encoder |
-| `unavailable` | At least one running media worker lacks it (any of them may take the job). A request for the preset answers `422 preset_unavailable` with `details.preset` |
+| `available` | Every running media worker that checked has the encoder and the muxer |
+| `unavailable` | At least one running media worker lacks one of them (any worker may take the job). A request for the preset answers `422 preset_unavailable` with `details.preset`. `playback` is judged by the container the request names, so `container: ogg` may be accepted where WebM is not, and the other way round |
 | `unknown` | No running media worker has checked (none runs, all run an older release, or the check failed). Requests are accepted and the job waits, as before |
 
 Both fields are open strings: treat an unknown value as unknown.
@@ -126,6 +134,9 @@ Before the job succeeds, every output is checked:
    or a source whose duration is only an estimate (raw AAC, MP3 without an index, MPEG-TS),
    the output must hold at least half of what the source's header claims, and a clip no more
    than its length. Never longer than the deployment's `MEDIA_MAX_DURATION_SECS`.
+5. **It is whole.** A file is given time for as much audio as its size can hold (see
+   [below](#recordings-of-very-low-bit-rate)). An output that fills that time was cut there, and
+   fails instead of losing the rest.
 
 The tolerance is 200 ms plus 0.5 % of the duration: encoders add or drop a few milliseconds at
 the edges, and the loudness filter adds up to about 100 ms. The decode counts the samples the
@@ -140,6 +151,20 @@ without holding audio for it; such a source now converts on every preset.
 
 A failed check fails the job with `media_check_failed` and keeps nothing: no output file, no
 blob.
+
+### Recordings of very low bit rate
+
+A few kilobytes can claim to last hours, so a file is believed to hold only as much audio as its
+size allows at the lowest bit rate of a real recording:
+
+| Audio | Lowest average bit rate |
+|---|---|
+| Opus, AMR, GSM, when the file states its length | 0.2 kbit/s |
+| Opus, AMR, GSM, when it does not (AMR files, a WebM a browser records) | 2 kbit/s |
+| Everything else | 16 kbit/s (the operator's `MEDIA_MIN_BITRATE_KBPS`) |
+
+Voice messages of 5 to 12 kbit/s convert, also when the sender leaves out most packets in long
+silence. Below its bound a file fails with `media_check_failed`; an edit follows the same rule.
 
 ## Results
 
@@ -202,17 +227,17 @@ A failed job's `error.code`:
 | `stream_not_found` | The `stream` does not exist in the file |
 | `clip_out_of_range` | `start_ms` is after the end of the recording |
 | `too_many_channels` | `split` of a stream with more than 8 channels |
-| `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder for the preset |
+| `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder or no muxer for the preset |
 | `media_limit_exceeded` | A time, CPU, memory or size limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for all outputs together |
 | `quota_exceeded` | Added in 0.4.0. Once the input was probed, the expected outputs did not fit in the tenant's [storage quota](limits.md#admission-at-submit). Delete files, then retry the job |
-| `media_check_failed` | An output did not pass its checks |
+| `media_check_failed` | An output did not pass its checks, or the file claims or holds more audio than its size lets expect ([bit rates](#recordings-of-very-low-bit-rate)) |
 | `media_failed` | A tool was killed twice, or no attempt was left |
 | `source_missing` | The input was deleted while the job ran |
 | `invalid_request` | The stored request cannot be run by this worker (an older worker during an upgrade) |
 
 None is retried automatically (`retryable: false`). The same request fails the same way again,
 except `quota_exceeded` (once there is room), `media_failed` and `media_limit_exceeded` (on a less busy deployment, or after the
-operator raised a limit). A deployment whose ffmpeg lacks a preset's encoder shows it in
+operator raised a limit). A deployment whose ffmpeg lacks a preset's encoder or muxer shows it in
 `conversion_presets` and refuses the request at submit; before 0.3.0 such a job failed with
 `unsupported_input`.
 

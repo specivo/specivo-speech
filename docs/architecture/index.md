@@ -93,7 +93,7 @@ row in PostgreSQL:
 | `transcripts` | One row per transcript, with its expiry; the document itself is a zstd-compressed blob. An expired or deleted transcript stays as a tombstone (`410`) until its job record goes |
 | `usage_records` | One row per succeeded job and per answered realtime call: key, model, audio and compute time. Kept when a tenant is purged, deleted after `RETENTION_USAGE_MONTHS` (13). Since 0.3.0 they feed the audio quotas and `GET /v1/usage` |
 | `recognize_calls` | The audio of recognize calls in flight, for tenants with a daily recognize quota; a call's usage record replaces its row |
-| `workers` | Live workers, their pools, state and models; since 0.3.0 the encoders a media worker's ffmpeg has, which decide whether a conversion preset is available |
+| `workers` | Live workers, their pools, state and models; since 0.3.0 the encoders a media worker's ffmpeg has and the muxers it lacks, which decide whether a conversion preset is available |
 | `idempotency_keys` | Responses of creates, replayed for 24 hours |
 | `outbox_events` | `job.succeeded`, `job.failed` and `job.cancelled`, written in the transaction that ends the job; the housekeeper's webhook dispatcher fans each one out (added in 0.2.0). Since 0.3.0 also `job.deleted`, `file.deleted` and `file.expiring`, and the endpoint a job named; since 0.4.0 `transcript.deleted` |
 | `webhook_endpoints`, `webhook_deliveries` | Added in 0.2.0. Each tenant's receivers (URL, events, sealed secret, health) and one row per event and endpoint: status, attempts, next attempt, lease, last answer. See [The queue](queue.md#webhook-delivery) |

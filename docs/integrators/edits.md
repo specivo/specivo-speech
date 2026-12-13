@@ -402,7 +402,7 @@ At submit: `404` (no such file of your tenant), `409` `file_not_ready`, `file_de
 that cannot be resolved), `413 too_large` (a transcript too large to take segments from), `invalid_ranges`
 (overlapping ranges of different actions; once the file was probed, a range after its end or too
 short to verify), `priority_not_allowed`, `preset_unavailable` (added in 0.3.0: an explicit
-output preset whose encoder the media workers lack, see
+output preset whose encoder or muxer the media workers lack, see
 [Conversions](conversions.md#which-presets-this-deployment-can-write); with `output: same` it is
 checked only once the source's codec is known from a stored probe, otherwise by the worker),
 `503 busy` (no free render slot to read a transcript's segments). Added in 0.3.0, the tenant's
@@ -417,9 +417,9 @@ A failed job's `error.code`:
 | `range_out_of_bounds` | A range starts at or after the end of the recording |
 | `range_too_short` | A range is too short to verify in the output's codec |
 | `beep_too_high` | `beep.frequency_hz` is above 45 % of the output's sample rate (a telephone recording at 8 kHz edited to `archive` takes at most 3600 Hz) |
-| `media_check_failed` | The output did not pass its checks (format, silence, beep, length) |
+| `media_check_failed` | The output did not pass its checks (format, silence, beep, length), or the recording holds more audio than its size lets expect ([bit rates](conversions.md#recordings-of-very-low-bit-rate)): an edit never drops the rest |
 | `stream_not_found` | The `stream` does not exist in the file |
-| `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder for the output's preset |
+| `preset_unavailable` | Added in 0.3.0. The media worker that took the job has no encoder or no muxer for the output's preset |
 | `unsupported_input`, `format_not_allowed`, `no_audio_stream`, `too_many_streams`, `duration_too_long`, `file_too_large` | As for [conversions](conversions.md#errors) |
 | `media_limit_exceeded` | A limit of the deployment, including `MEDIA_MAX_OUTPUT_BYTES` for the decoded audio the edit works on |
 | `media_failed`, `source_missing`, `invalid_request` | As for conversions |

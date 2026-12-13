@@ -22,10 +22,10 @@ ffmpeg and ffprobe run only through `media.runner.run_media_tool`. No other modu
 process, and a test checks the source for it. Every run uses:
 
 - argument templates with slots, never a shell, with exactly one input (`-i`). The only runs
-  without an input are the two queries `ffmpeg -version` and `ffmpeg -encoders` (since 0.3.0),
-  which read no file: a media worker runs `-encoders` once at start to record which conversion
-  presets its ffmpeg can write, and `doctor` reads the version. They go through the same runner,
-  launcher and sandbox;
+  without an input are the queries `ffmpeg -version`, `ffmpeg -encoders` (since 0.3.0) and
+  `ffmpeg -muxers`, which read no file: a media worker runs the last two once at start, in a
+  directory of its own under `SCRATCH_DIR`, to record which conversion presets its ffmpeg can
+  write, and `doctor` reads the version. They go through the same runner, launcher and sandbox;
 - whitelists of protocols (`file` for jobs, `pipe` for the realtime worker; no network
   protocols, no playlists or concat scripts), of containers and of codecs;
 - paths only inside the job's own scratch directory (made with mode 0700, removed on every way
@@ -144,15 +144,20 @@ header: FLAC, 16-bit PCM, 16 kHz, mono. Anything else fails the job with `unsupp
 | An output that fails its checks | `media_check_failed` |
 | Killed from outside (SIGKILL) | Retried once |
 
-The time budget of a conversion never exceeds what the file's size can hold at
-`MEDIA_MIN_BITRATE_KBPS`, so a small file cannot claim hours of CPU.
+The time budget of a conversion or an edit never exceeds what the file's size can hold at
+`MEDIA_MIN_BITRATE_KBPS` (16), so a small file cannot claim hours of CPU, or have hours of silence
+written into a jump of its timestamps. Voice codecs (Opus, AMR, GSM) are used far below that rate,
+so they have lower bounds of their own: 0.2 kbit/s when the file states its length, 2 kbit/s when it
+does not. What a file costs still grows only with its size: 10 KB of Opus get at most 400 seconds of
+audio, and no file more than `MEDIA_MAX_DURATION_SECS`.
 
 Added in 0.2.0 for conversion jobs:
 
 - **An output holds at most the time budget**, plus its tolerance and a second (`-t` and the
   output size limit are both set from it, not from `MEDIA_MAX_DURATION_SECS`). A header that
   understates the length cannot make ffmpeg write hours; the output then fails its check
-  against the header (`media_check_failed`).
+  against the header (`media_check_failed`). An output that fills the budget fails the same way,
+  whatever the header says, so a recording is never cut silently.
 - **The outputs of one job share one allowance:** `MEDIA_MAX_OUTPUT_BYTES` (4 GiB) of output
   in all, and twice one output's wall time. Each output's limits are capped by what is left,
   so `split` into 8 channels cannot multiply them. A job past it fails with
