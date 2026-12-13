@@ -97,7 +97,7 @@ class MediaPolicy:
 
     def require_writer(self, encoder: str, muxer: str) -> None:
         """``preset_unavailable`` when this worker's ffmpeg was checked and lacks
-        ``encoder`` or ``muxer``: the deployment cannot write the preset, the file is not to
+        ``encoder`` or ``muxer``: the deployment cannot write the format, the file is not to
         blame."""
         if self.encoders is None:
             return

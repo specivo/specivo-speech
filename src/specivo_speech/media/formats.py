@@ -140,8 +140,22 @@ PCM_INPUT = InputGuard(protocols=("file",), demuxers=("s16le", "s32le"), decoder
 # The check of an output the service wrote (added in 0.3.0): only the demuxer of the
 # muxer that wrote it and the decoder of its codec. The output was written from the
 # client's audio, so it is decoded under a list as narrow as its format.
-_OUTPUT_DEMUXERS = {"webm": ("matroska", "webm"), "ogg": ("ogg",), "mp4": ("mov", "mp4", "m4a"), "flac": ("flac",)}
-_OUTPUT_DECODERS = {"opus": ("opus", "libopus"), "aac": ("aac",), "flac": ("flac",)}
+_OUTPUT_DEMUXERS = {
+    "webm": ("matroska", "webm"),
+    "ogg": ("ogg",),
+    "mp4": ("mov", "mp4", "m4a"),
+    "flac": ("flac",),
+    "wav": ("wav",),
+    "mp3": ("mp3",),
+}
+_OUTPUT_DECODERS = {
+    "opus": ("opus", "libopus"),
+    "aac": ("aac",),
+    "flac": ("flac",),
+    "pcm_s16le": ("pcm_s16le",),
+    # ``mp3float`` is ffmpeg's default; ``mp3`` the one of a build without it.
+    "mp3": ("mp3float", "mp3"),
+}
 
 
 def output_guard(muxer: str, codec: str) -> InputGuard:

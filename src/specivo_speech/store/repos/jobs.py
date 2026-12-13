@@ -40,7 +40,7 @@ from typing import Any
 from sqlalchemy import Connection, case, func, insert, literal_column, select, union_all, update
 from sqlalchemy import delete as sql_delete
 
-from specivo_speech.core import pools, tracing
+from specivo_speech.core import edits, pools, tracing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.notify import wake
 from specivo_speech.store.repos._rows import (
@@ -319,6 +319,20 @@ def producer(conn: Connection, tenant: TenantContext, output: uuid.UUID, input_f
         if wanted in ((job.result or {}).get("output_file_ids") or []):
             return job
     return None
+
+
+@tenant_scoped
+def timeline_files(
+    conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID, job_id: uuid.UUID
+) -> tuple[uuid.UUID, ...]:
+    """The files whose playback the times of a transcript match, from the job that made it: every
+    output of the edit that re-timed it (``source.timeline.file_id`` names the first), else the
+    file the job transcribed. Empty when the job is gone. Added in 0.4.0."""
+    job = get(conn, tenant, job_id)
+    if job is None:
+        return ()
+    retimed = edits.retimed_files(job.result, transcript_id)
+    return retimed or ((job.input_file_id,) if job.input_file_id else ())
 
 
 @tenant_scoped

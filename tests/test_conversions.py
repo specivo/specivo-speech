@@ -193,6 +193,7 @@ async def test_a_video_goes_in_and_a_verified_playback_copy_comes_out(
     )
     assert job["request"]["conversion"] == {
         "preset": "playback",
+        "format": None,
         "container": "webm",
         "channels": "mono",
         "loudness": "speech",

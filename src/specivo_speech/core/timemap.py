@@ -81,8 +81,8 @@ class TimeMap(BaseModel):
     source_file_id: uuid.UUID | None = Field(description="The file the job read.")
     output_file_id: uuid.UUID | None = Field(
         default=None,
-        description="The output this map is for, when the job wrote one output. Null for a conversion with "
-        "`channels: split` (every output shares the map).",
+        description="The output this map is for, when the job wrote one output. Null with several outputs "
+        "(`channels: split`): every one shares the map.",
     )
     source_duration_ms: int | None = Field(
         ge=0, description="The source's length; null when it was not measured (a clip of a video)."

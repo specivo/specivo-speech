@@ -117,8 +117,6 @@ def test_defaults_are_filled_in() -> None:
         ({"operations": [{"start_ms": 0, "end_ms": 20}], "output": "mp3"}, "output.preset"),
         ({"operations": [{"start_ms": 0, "end_ms": 20}], "output": {"preset": "archive", "container": "ogg"}},
          "output.container"),
-        ({"operations": [{"start_ms": 0, "end_ms": 20}], "output": {"preset": "playback", "channels": "split"}},
-         "output.channels"),
         ({"operations": [{"start_ms": 0, "end_ms": 20}], "output": {"preset": "recognition", "channels": "keep"}},
          "output.channels"),
     ],
@@ -207,7 +205,9 @@ def test_commands_carry_only_fixed_strings_and_numbers() -> None:
     assert decode[decode.index("-i") + 1] is INPUT and decode[-1] is OUTPUT
     assert ["-map", "0:a:1"] == decode[decode.index("-map") : decode.index("-map") + 2]
     assert ["-f", "s16le"] == decode[-3:-1] and "atrim=duration=60.500" in str(decode[decode.index("-af") + 1])
-    fmt, _, _ = media_edit.output_of(_options({"start_ms": 0, "end_ms": 10}, output="playback"), _info("opus"))
+    fmt = media_edit.plan(_options({"start_ms": 0, "end_ms": 10}, output="playback"), _info("opus")).fmt
+    one = decode_template(0, Layout(48000, 1, 2), 60_500, Reading(), channel=1)
+    assert str(one[one.index("-af") + 1]).startswith("pan=mono|c0=c1,")
     encode = encode_template(fmt, layout, 1)
     assert encode[:6] == ["-threads", "1", "-f", "s16le", "-ar", "48000"]
     assert ["-application", "voip"] == encode[encode.index("-application") : encode.index("-application") + 2]

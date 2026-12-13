@@ -55,13 +55,13 @@ REQUEST_BODY = {
 async def create_conversion(
     request: Request, principal: Writer, settings: ApiSettings, store: Blobs, idempotency_key: IdempotencyKey = None
 ) -> JSONResponse:
-    """Convert one audio stream of an uploaded file (`file_id`) to a preset: `playback` (Opus in WebM or
-    Ogg), `playback-aac` (AAC-LC in M4A), `recognition` (FLAC 16 kHz mono) or `archive` (lossless FLAC),
-    with optional `channels`, `loudness`, `stream` and a clip (`start_ms`, `end_ms`). A media worker
-    writes the outputs and checks each one (format, decoded duration, expected duration) before the job
-    succeeds; `result.output_file_ids` names them (`role: converted`), `result.time_map` maps the source's
-    timeline onto them. `DELETE /v1/jobs/{id}` deletes the outputs, never the input. Answers 202 with the
-    job and its `Location`."""
+    """Convert one audio stream of an uploaded file (`file_id`) to a preset: `playback` (Opus in WebM or Ogg),
+    `playback-aac` (AAC-LC in M4A), `recognition` (FLAC 16 kHz mono) or `archive` (lossless FLAC), or to a
+    `format` of your own (codec, container, sample rate, bit rate; added in 0.4.0), with optional `channels`,
+    `loudness`, `stream` and a clip (`start_ms`, `end_ms`). A media worker writes the outputs and checks each
+    one (format, decoded duration, expected duration) before the job succeeds; `result.output_file_ids` names
+    them (`role: converted`), `result.time_map` maps the source's timeline onto them. `DELETE /v1/jobs/{id}`
+    deletes the outputs, never the input. Answers 202 with the job and its `Location`."""
     idem = IdempotentCreate(principal.tenant, conversions.OPERATION, idempotency_key, settings)
     answer = await conversions.create(request, principal.tenant, principal.key_id, idem, store)
     return answer.response()

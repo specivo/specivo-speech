@@ -140,7 +140,7 @@ async def test_silence_and_cut_come_out_measured_with_a_time_map(
         "pad_ms": 0,
         "fade_ms": 20,
         "beep": {"frequency_hz": 1000, "level_db": -18},
-        "output": {"preset": "playback", "container": None, "channels": None},
+        "output": {"preset": "playback", "format": None, "container": None, "channels": None},
         "stream": 0,
         "delete_source": False,
         "segments": None,
@@ -225,9 +225,8 @@ async def test_requests_that_break_a_rule_are_refused(client: AsyncClient, tmp_p
     assert field_codes(await _edit(client, source["id"], {"start_ms": 0, "end_ms": 10}, unknown=1))
     assert field_codes(await _edit(client, source["id"]))  # no operations
     assert field_codes(await _edit(client, source["id"], {"start_ms": 0, "end_ms": 10}, output="mp3"))
-    split_output = {"preset": "playback", "channels": "split"}
-    split = await _edit(client, source["id"], {"start_ms": 0, "end_ms": 10}, output=split_output)
-    assert field_codes(split)
+    keep = {"preset": "recognition", "channels": "keep"}
+    assert field_codes(await _edit(client, source["id"], {"start_ms": 0, "end_ms": 10}, output=keep))
     form = await client.post("/v1/edits", data={"file_id": source["id"]}, headers=auth_headers())
     assert form.status_code == 415
     missing = await _edit(client, str(uuid.uuid4()), {"start_ms": 0, "end_ms": 10})

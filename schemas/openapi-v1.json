@@ -1973,7 +1973,7 @@
           "conversions"
         ],
         "summary": "Create a conversion job",
-        "description": "Convert one audio stream of an uploaded file (`file_id`) to a preset: `playback` (Opus in WebM or\nOgg), `playback-aac` (AAC-LC in M4A), `recognition` (FLAC 16 kHz mono) or `archive` (lossless FLAC),\nwith optional `channels`, `loudness`, `stream` and a clip (`start_ms`, `end_ms`). A media worker\nwrites the outputs and checks each one (format, decoded duration, expected duration) before the job\nsucceeds; `result.output_file_ids` names them (`role: converted`), `result.time_map` maps the source's\ntimeline onto them. `DELETE /v1/jobs/{id}` deletes the outputs, never the input. Answers 202 with the\njob and its `Location`.",
+        "description": "Convert one audio stream of an uploaded file (`file_id`) to a preset: `playback` (Opus in WebM or Ogg),\n`playback-aac` (AAC-LC in M4A), `recognition` (FLAC 16 kHz mono) or `archive` (lossless FLAC), or to a\n`format` of your own (codec, container, sample rate, bit rate; added in 0.4.0), with optional `channels`,\n`loudness`, `stream` and a clip (`start_ms`, `end_ms`). A media worker writes the outputs and checks each\none (format, decoded duration, expected duration) before the job succeeds; `result.output_file_ids` names\nthem (`role: converted`), `result.time_map` maps the source's timeline onto them. `DELETE /v1/jobs/{id}`\ndeletes the outputs, never the input. Answers 202 with the job and its `Location`.",
         "operationId": "create_conversion_v1_conversions_post",
         "security": [
           {
@@ -2297,7 +2297,7 @@
           "edits"
         ],
         "summary": "Create an edit job",
-        "description": "Remove parts of an uploaded file (`file_id`) by time range: `silence` (default), `beep` or `cut`,\nwith `pad_ms` and `fade_ms`, into one audio output (`output`: `same` or a conversion preset). An\noperation may name segments of a transcript of the file instead of a range (`segment_ids` with\n`transcript_id`, added in 0.3.0). A media\nworker decodes the stream once, edits the samples, encodes, and checks the output before the job\nsucceeds: every silenced range measures silent (no sample above -80 dBFS, less a guard at each edge\nfor lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.\n`result.output_file_ids` names the output (`role: edited`), `result.time_map` maps the source's\ntimeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input\nis deleted when the job succeeds (`result.deletion_receipt`). With `retime_transcript_id` (added in\n0.4.0) the job also makes the transcript of the output from a transcript of the file, without what was\nsaid in the edited ranges (`result.retimed_transcript_id`). `DELETE /v1/jobs/{id}` deletes the\noutput and that new transcript, never the input. `GET /v1/edits/{id}/time-map` returns the\ntime map again, also from an earlier file of a chain of edits. Answers 202 with the job and its `Location`.",
+        "description": "Remove parts of an uploaded file (`file_id`) by time range: `silence` (default), `beep` or `cut`,\nwith `pad_ms` and `fade_ms`, into one audio output (`output`: `same`, a conversion preset or, since\n0.4.0, a `format` of your own), or one per channel with `channels: split` (added in 0.4.0). An\noperation may name segments of a transcript of the file instead of a range (`segment_ids` with\n`transcript_id`, added in 0.3.0). A media\nworker decodes the stream once, edits the samples, encodes, and checks the output before the job\nsucceeds: every silenced range measures silent (no sample above -80 dBFS, less a guard at each edge\nfor lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.\n`result.output_file_ids` names the output or outputs (`role: edited`), `result.time_map` maps the source's\ntimeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input\nis deleted when the job succeeds (`result.deletion_receipt`). With `retime_transcript_id` (added in\n0.4.0) the job also makes the transcript of the output from a transcript of the file, without what was\nsaid in the edited ranges (`result.retimed_transcript_id`). `DELETE /v1/jobs/{id}` deletes the\noutputs and that new transcript, never the input. `GET /v1/edits/{id}/time-map` returns the\ntime map again, also from an earlier file of a chain of edits. Answers 202 with the job and its `Location`.",
         "operationId": "create_edit_v1_edits_post",
         "security": [
           {
@@ -10846,6 +10846,14 @@
             "type": "array",
             "title": "Conversion Presets",
             "description": "The conversion presets and whether the media workers' ffmpeg can write each. Added in 0.3.0."
+          },
+          "conversion_formats": {
+            "items": {
+              "$ref": "#/components/schemas/FormatInfo"
+            },
+            "type": "array",
+            "title": "Conversion Formats",
+            "description": "The custom output formats (`format` of a conversion or an edit's output): what each takes, and whether the media workers can write it. Added in 0.4.0."
           }
         },
         "type": "object",
@@ -10879,13 +10887,25 @@
           "preset": {
             "type": "string",
             "title": "Preset",
-            "description": "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). `playback-aac`: AAC-LC, 64 kbit/s per channel, 44.1 kHz, mono, in M4A with the index at the front. `recognition`: FLAC, 16 kHz, mono, 16 bit (what the recognisers take). `archive`: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the source states none) and channels (at most 8). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). `playback-aac`: AAC-LC, 64 kbit/s per channel, 44.1 kHz, mono, in M4A with the index at the front. `recognition`: FLAC, 16 kHz, mono, 16 bit (what the recognisers take). `archive`: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the source states none) and channels (at most 8). `custom`: the `format` (added in 0.4.0). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "playback",
               "playback-aac",
               "recognition",
-              "archive"
+              "archive",
+              "custom"
             ]
+          },
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustomFormatSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The custom format, with `preset: custom`. Added in 0.4.0."
           },
           "container": {
             "anyOf": [
@@ -10897,7 +10917,7 @@
               }
             ],
             "title": "Container",
-            "description": "`playback`: the container; null for the other presets. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`playback`: the container; null for anything else. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "webm",
               "ogg"
@@ -10906,7 +10926,7 @@
           "channels": {
             "type": "string",
             "title": "Channels",
-            "description": "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the source's channels, at most 2 for the playback presets (more are mixed down to stereo) and 8 for the archive; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in channel order, for two-channel call recordings. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the source's channels, at most 2 for the playback presets and lossy formats (more are mixed down to stereo) and 8 for the archive and lossless formats; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in channel order, for two-channel call recordings. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "mono",
               "keep",
@@ -10916,7 +10936,7 @@
           "loudness": {
             "type": "string",
             "title": "Loudness",
-            "description": "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); the playback presets only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); the playback presets and, since 0.4.0, the lossy formats (`opus`, `aac`, `mp3`) only. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "none",
               "speech"
@@ -10965,6 +10985,68 @@
         ],
         "title": "ConversionSettings",
         "description": "A conversion as it runs: every default filled in at submit. Added in 0.2.0."
+      },
+      "CustomFormatSettings": {
+        "properties": {
+          "codec": {
+            "type": "string",
+            "title": "Codec",
+            "description": "`opus`, `aac` (AAC-LC), `mp3` (constant bit rate), `flac` (lossless; 16 bit from a source of 16 bits, else 24) or `pcm_s16le` (uncompressed, 16 bit). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "opus",
+              "aac",
+              "mp3",
+              "flac",
+              "pcm_s16le"
+            ]
+          },
+          "container": {
+            "type": "string",
+            "title": "Container",
+            "description": "`opus`: `webm` (default) or `ogg`. The others have one: `aac` in `m4a`, `mp3` in `mp3`, `flac` in `flac`, `pcm_s16le` in `wav`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "webm",
+              "ogg",
+              "m4a",
+              "mp3",
+              "flac",
+              "wav"
+            ]
+          },
+          "sample_rate": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Rate",
+            "description": "In Hz; null: the source's (`flac` and `pcm_s16le`)."
+          },
+          "bitrate_kbps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bitrate Kbps",
+            "description": "In kbit/s, of all channels; null: the codec's default per channel, or a lossless codec."
+          }
+        },
+        "type": "object",
+        "required": [
+          "codec",
+          "container",
+          "sample_rate",
+          "bitrate_kbps"
+        ],
+        "title": "CustomFormatSettings",
+        "description": "The custom format as it runs. Added in 0.4.0."
       },
       "DatabaseHealth": {
         "properties": {
@@ -11220,14 +11302,26 @@
           "preset": {
             "type": "string",
             "title": "Preset",
-            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or `mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, `mono` or, since 0.4.0, `split`; recognition audio is mono), or since 0.4.0 one with `format` and `channels`. Opus is written in VoIP mode. The output is audio only. `custom`: the `format` (added in 0.4.0). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "same",
               "playback",
               "playback-aac",
               "recognition",
-              "archive"
+              "archive",
+              "custom"
             ]
+          },
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustomFormatSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The custom format, with `preset: custom`. Added in 0.4.0."
           },
           "container": {
             "anyOf": [
@@ -11457,7 +11551,7 @@
           "decoded_duration_ms"
         ],
         "title": "EditVerification",
-        "description": "What the check of the output measured. Added in 0.2.0."
+        "description": "What the check of the output measured; with several outputs (`channels: split`) each was checked on its own and\nthis is the worst of them. Added in 0.2.0."
       },
       "ErrorBody": {
         "properties": {
@@ -11992,6 +12086,110 @@
         ],
         "title": "FileStatus"
       },
+      "FormatInfo": {
+        "properties": {
+          "codec": {
+            "type": "string",
+            "title": "Codec",
+            "description": "`opus`, `aac` (AAC-LC), `mp3` (constant bit rate), `flac` (lossless; 16 bit from a source of 16 bits, else 24) or `pcm_s16le` (uncompressed, 16 bit). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "opus",
+              "aac",
+              "mp3",
+              "flac",
+              "pcm_s16le"
+            ]
+          },
+          "container": {
+            "type": "string",
+            "title": "Container",
+            "description": "The container. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "webm",
+              "ogg",
+              "m4a",
+              "mp3",
+              "flac",
+              "wav"
+            ]
+          },
+          "sample_rates": {
+            "items": {
+              "$ref": "#/components/schemas/FormatRate"
+            },
+            "type": "array",
+            "title": "Sample Rates"
+          },
+          "default_sample_rate": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Sample Rate",
+            "description": "Null: the source's."
+          },
+          "default_kbps_per_channel": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Kbps Per Channel",
+            "description": "Null: a lossless codec."
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "`available`: every running media worker that checked its ffmpeg can write it. `unavailable`: one of them lacks the encoder or the container format, or is of a release before 0.4.0; a conversion or edit that asks for it is refused with `preset_unavailable`. `unknown`: no running media worker has checked yet; a job waits for one. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "available",
+              "unavailable",
+              "unknown"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "codec",
+          "container",
+          "sample_rates",
+          "default_sample_rate",
+          "default_kbps_per_channel",
+          "status"
+        ],
+        "title": "FormatInfo",
+        "description": "A custom output format and whether the media workers can write it. Added in 0.4.0."
+      },
+      "FormatRate": {
+        "properties": {
+          "sample_rate": {
+            "type": "integer",
+            "title": "Sample Rate"
+          },
+          "bitrates_kbps": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Bitrates Kbps",
+            "description": "The bit rates allowed, of all channels; empty for a lossless codec."
+          }
+        },
+        "type": "object",
+        "required": [
+          "sample_rate",
+          "bitrates_kbps"
+        ],
+        "title": "FormatRate",
+        "description": "What a codec takes at one sample rate. Added in 0.4.0."
+      },
       "JobError": {
         "properties": {
           "code": {
@@ -12265,7 +12463,9 @@
               "webm",
               "ogg",
               "m4a",
-              "flac"
+              "flac",
+              "mp3",
+              "wav"
             ]
           },
           "codec": {
@@ -12275,7 +12475,9 @@
             "x-known-values": [
               "opus",
               "aac",
-              "flac"
+              "flac",
+              "mp3",
+              "pcm_s16le"
             ]
           },
           "sample_rate": {
@@ -12676,7 +12878,7 @@
               }
             ],
             "title": "Output File Ids",
-            "description": "Conversions: the output files (`role: converted`), one, or one per channel in channel order with `channels: split`. Edits: the one output (`role: edited`). Added in 0.2.0."
+            "description": "Conversions: the output files (`role: converted`), one, or one per channel in channel order with `channels: split`. Edits: the same with `role: edited` (several since 0.4.0). Added in 0.2.0."
           },
           "outputs": {
             "anyOf": [
@@ -14819,7 +15021,7 @@
               }
             ],
             "title": "Output File Id",
-            "description": "The output the map is for, when the job wrote one output."
+            "description": "The output the map is for, when the job wrote one output; null with several (`channels: split`), which share it."
           },
           "source_duration_ms": {
             "anyOf": [
@@ -16423,6 +16625,17 @@
         "title": "CodeSwitching",
         "type": "string"
       },
+      "Codec": {
+        "enum": [
+          "opus",
+          "aac",
+          "mp3",
+          "flac",
+          "pcm_s16le"
+        ],
+        "title": "Codec",
+        "type": "string"
+      },
       "Container": {
         "enum": [
           "webm",
@@ -16437,7 +16650,19 @@
         "properties": {
           "preset": {
             "$ref": "#/components/schemas/Preset",
-            "description": "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). `playback-aac`: AAC-LC, 64 kbit/s per channel, 44.1 kHz, mono, in M4A with the index at the front. `recognition`: FLAC, 16 kHz, mono, 16 bit (what the recognisers take). `archive`: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the source states none) and channels (at most 8)."
+            "description": "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). `playback-aac`: AAC-LC, 64 kbit/s per channel, 44.1 kHz, mono, in M4A with the index at the front. `recognition`: FLAC, 16 kHz, mono, 16 bit (what the recognisers take). `archive`: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the source states none) and channels (at most 8). Required without a `format`, and refused next to one."
+          },
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustomFormat"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A format of your own instead of a preset: a `codec` and, when the defaults do not fit, its `container`, `sample_rate` and `bitrate_kbps`. How many channels an output has is said by `channels` alone: `mono` and `split` write one, `keep` the source's, at most 2 for `opus`, `aac` and `mp3` and 8 for `flac` and `pcm_s16le`. A value the table does not have: 422 `invalid_params` with the allowed ones. `GET /v1/capabilities` lists every combination in `conversion_formats`. Added in 0.4.0."
           },
           "container": {
             "anyOf": [
@@ -16461,12 +16686,12 @@
               }
             ],
             "default": null,
-            "description": "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the source's channels, at most 2 for the playback presets (more are mixed down to stereo) and 8 for the archive; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in channel order, for two-channel call recordings."
+            "description": "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the source's channels, at most 2 for the playback presets and lossy formats (more are mixed down to stereo) and 8 for the archive and lossless formats; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in channel order, for two-channel call recordings."
           },
           "loudness": {
             "$ref": "#/components/schemas/Loudness",
             "default": "none",
-            "description": "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); the playback presets only."
+            "description": "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); the playback presets and, since 0.4.0, the lossy formats (`opus`, `aac`, `mp3`) only."
           },
           "stream": {
             "default": 0,
@@ -16576,10 +16801,64 @@
           }
         },
         "required": [
-          "preset",
           "file_id"
         ],
         "title": "ConversionRequest",
+        "type": "object"
+      },
+      "CustomFormat": {
+        "additionalProperties": false,
+        "description": "One custom output format. Added in 0.4.0.",
+        "properties": {
+          "codec": {
+            "$ref": "#/components/schemas/Codec",
+            "description": "`opus`, `aac` (AAC-LC), `mp3` (constant bit rate), `flac` (lossless; 16 bit from a source of 16 bits, else 24) or `pcm_s16le` (uncompressed, 16 bit)."
+          },
+          "container": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FormatContainer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`opus`: `webm` (default) or `ogg`. The others have one: `aac` in `m4a`, `mp3` in `mp3`, `flac` in `flac`, `pcm_s16le` in `wav`."
+          },
+          "sample_rate": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "In Hz. Default: 48000 for `opus`, 44100 for `aac` and `mp3`, the source's rate for `flac` and `pcm_s16le` (at most 192000; 48000 when the source states none). An Opus file always plays at 48000 Hz and its result says so: here it is the rate the audio is encoded at, which bounds its band.",
+            "title": "Sample Rate"
+          },
+          "bitrate_kbps": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "In kbit/s, of all channels of an output together. Default: per channel 32 for `opus`, 64 for `aac` and `mp3`. Not for `flac` and `pcm_s16le`. Allowed, by sample rate, for one channel and for two: `opus`: 16000 Hz: 24, 32, 48, 64; 24000 Hz: 24, 32, 48, 64, 96; 48000 Hz: 24, 32, 48, 64, 96, 128. `aac`: 22050 Hz: 48, 64, 96, 128; 24000 Hz: 48, 64, 96, 128; 32000 Hz: 48, 64, 96, 128, 160, 192; 44100 Hz: 64, 96, 128, 160, 192, 256; 48000 Hz: 64, 96, 128, 160, 192, 256. `mp3`: 16000 Hz: 48, 64, 96, 128, 160; 22050 Hz: 48, 64, 96, 128, 160; 24000 Hz: 48, 64, 96, 128, 160; 32000 Hz: 48, 64, 96, 128, 160, 192, 256, 320; 44100 Hz: 48, 64, 96, 128, 160, 192, 256, 320; 48000 Hz: 48, 64, 96, 128, 160, 192, 256, 320. `flac`: 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000 Hz. `pcm_s16le`: 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000 Hz.",
+            "title": "Bitrate Kbps"
+          }
+        },
+        "required": [
+          "codec"
+        ],
+        "title": "CustomFormat",
         "type": "object"
       },
       "Diarization": {
@@ -16661,7 +16940,7 @@
         "properties": {
           "preset": {
             "default": "same",
-            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or `mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, `mono` or, since 0.4.0, `split`; recognition audio is mono), or since 0.4.0 one with `format` and `channels`. Opus is written in VoIP mode. The output is audio only. Values are added inside `/v1`; treat an unknown one as unknown.",
             "title": "Preset",
             "type": "string",
             "x-known-values": [
@@ -16671,6 +16950,18 @@
               "recognition",
               "archive"
             ]
+          },
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustomFormat"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A format of your own instead of a preset: a `codec` and, when the defaults do not fit, its `container`, `sample_rate` and `bitrate_kbps`. How many channels an output has is said by `channels` alone: `mono` and `split` write one, `keep` the source's, at most 2 for `opus`, `aac` and `mp3` and 8 for `flac` and `pcm_s16le`. A value the table does not have: 422 `invalid_params` with the allowed ones. `GET /v1/capabilities` lists every combination in `conversion_formats`. Added in 0.4.0. Not next to a `preset`, `same` included."
           },
           "container": {
             "anyOf": [
@@ -16694,7 +16985,7 @@
               }
             ],
             "default": null,
-            "description": "`keep` (default) or `mono`."
+            "description": "`keep` (default): the source's channels, at most 2 for a lossy codec and 8 for a lossless one. `mono`: mixed down to one. `split` (added in 0.4.0): one mono output per channel of the stream (at most 8, else the job fails with `too_many_channels`), in channel order. The same ranges are applied to every channel, each output is checked on its own, and when one fails its check the job fails without any output."
           }
         },
         "title": "EditOutput",
@@ -16752,7 +17043,7 @@
               }
             ],
             "default": "same",
-            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or `mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only.",
+            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, `mono` or, since 0.4.0, `split`; recognition audio is mono), or since 0.4.0 one with `format` and `channels`. Opus is written in VoIP mode. The output is audio only.",
             "title": "Output"
           },
           "stream": {
@@ -16780,7 +17071,7 @@
               }
             ],
             "default": null,
-            "description": "A transcript of this file (its `source.timeline.file_id`). The job then also makes a new transcript, on the output's timeline and without what was said in the edited ranges (`result.retimed_transcript_id`); the given one does not change. A word that overlaps an applied range at all is removed. A segment that a range touches, or may touch, and whose words have no usable times is kept whole: it gets the flag `edited_range_overlap` and the job the warning `text_not_trimmed`. An unknown or deleted transcript, or one of another file, or a `stream` other than 0: 422 `invalid_params`; larger than 32 MB of JSON, or than the deployment reads: 413 `too_large`. Added in 0.4.0.",
+            "description": "A transcript of this file (its `source.timeline.file_id`). The job then also makes a new transcript, on the output's timeline and without what was said in the edited ranges (`result.retimed_transcript_id`); the given one does not change. A word that overlaps an applied range at all is removed. A segment that a range touches, or may touch, and whose words have no usable times is kept whole: it gets the flag `edited_range_overlap` and the job the warning `text_not_trimmed`. An unknown or deleted transcript, or one of another file, or a `stream` other than 0: 422 `invalid_params`; larger than 32 MB of JSON, or than the deployment reads: 413 `too_large`. With `channels: split` there is one new transcript: the outputs share their timeline, its `source.timeline.file_id` names the first, and it is taken here and in `operations[].transcript_id` for every one of them. Added in 0.4.0.",
             "title": "Retime Transcript Id"
           },
           "priority": {
@@ -17013,6 +17304,18 @@
         ],
         "title": "FileUploadForm",
         "type": "object"
+      },
+      "FormatContainer": {
+        "enum": [
+          "webm",
+          "ogg",
+          "m4a",
+          "mp3",
+          "flac",
+          "wav"
+        ],
+        "title": "FormatContainer",
+        "type": "string"
       },
       "Loudness": {
         "enum": [

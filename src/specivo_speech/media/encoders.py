@@ -1,14 +1,15 @@
-"""Which presets the installed ffmpeg can write: checked once at a media worker's start.
+"""Which formats the installed ffmpeg can write: checked once at a media worker's start.
 
 A deployment's ffmpeg may be built without an encoder (``libopus`` of the ``playback``
-preset, the native ``aac`` of ``playback-aac``) or a muxer (``webm``, ``ogg``, ``mp4``,
-``flac``). Without this check such a conversion fails in ffmpeg and reads as
+preset, the native ``aac`` of ``playback-aac``, ``libmp3lame``) or a muxer (``webm``, ``ogg``,
+``mp4``, ``flac``, ``wav``, ``mp3``). Without this check such a conversion fails in ffmpeg and reads as
 ``unsupported_input``, which blames the file. The media worker runs ``ffmpeg -encoders`` and
 ``ffmpeg -muxers`` through the runner (the same launcher and sandbox as every tool run, no
 input file), keeps the encoders of ``core.conversions.ENCODERS`` it found and the
 ``MUXERS`` it did not (``no_muxer``), refuses a preset it cannot write with
 ``preset_unavailable`` (``MediaPolicy.require_writer``) and records the list on its worker
-row, from which the API answers ``GET /v1/capabilities`` and refuses such a request at submit.
+row, with ``TAKES_FORMATS``: this release runs custom formats (added in 0.4.0). From the row the
+API answers ``GET /v1/capabilities`` and refuses such a request at submit.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from pathlib import Path
 
-from specivo_speech.core.conversions import ENCODERS, MUXERS, no_muxer
+from specivo_speech.core.conversions import ENCODERS, MUXERS, TAKES_FORMATS, no_muxer
 from specivo_speech.media import formats, runner
 
 _LIMITS = runner.ToolLimits(wall_secs=15, cpu_secs=10, memory_bytes=0, output_bytes=1024 * 1024)
@@ -49,8 +50,8 @@ def parse_muxers(listing: bytes) -> frozenset[str]:
 
 
 def available(workdir: Path) -> frozenset[str]:
-    """What the installed ffmpeg has for the presets: its encoders, and ``no_muxer`` of each
-    muxer it lacks. The tool runs in ``workdir``. Raises what the runner raises
+    """What the installed ffmpeg has for the presets and custom formats: its encoders, ``no_muxer``
+    of each muxer it lacks, and ``TAKES_FORMATS``. The tool runs in ``workdir``. Raises what the runner raises
     (``ToolFailed``, ``SandboxFailed``, ``FileNotFoundError`` without ffmpeg)."""
 
     def ask(query: str) -> bytes:
@@ -58,4 +59,4 @@ def available(workdir: Path) -> frozenset[str]:
         return runner.run_media_tool(call, runner.ToolIO(workdir)).stdout
 
     lacking = MUXERS - parse_muxers(ask("-muxers"))
-    return parse(ask("-encoders")) | {no_muxer(muxer) for muxer in lacking}
+    return parse(ask("-encoders")) | {no_muxer(muxer) for muxer in lacking} | {TAKES_FORMATS}

@@ -14,9 +14,11 @@ what runs. Remote models (added in 0.4.0) are narrowed per key by the processing
 (``services.remote``) before they are planned or shown.
 
 ``conversion_presets`` (added in 0.3.0) comes from what the live workers of the ``media``
-pool found in their ffmpeg at start, encoders and muxers (``workers.encoders``): a preset is
+pool found in their ffmpeg at start, encoders and muxers (``media.encoders``): a preset is
 ``unavailable`` when one of them lacks its encoder, ``unknown`` while none has checked
-(``core.conversions.availability``). Conversions and edits are refused on the same answer.
+(``core.conversions.availability``); ``conversion_formats`` (added in 0.4.0) says the same of the
+custom formats, ``unavailable`` also while a live worker of an older release does not know them.
+Conversions and edits are refused on the same answer.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from functools import cached_property
 
 from sqlalchemy import Connection
 
+from specivo_speech.api.v1.schemas.output_formats import FormatInfo, FormatRate
 from specivo_speech.api.v1.schemas.service import (
     Capabilities,
     Features,
@@ -41,7 +44,7 @@ from specivo_speech.api.v1.schemas.service import (
     PoolInfo,
     PresetInfo,
 )
-from specivo_speech.core import conversions
+from specivo_speech.core import conversions, output_formats
 from specivo_speech.core.pools import MEDIA, ON_DEMAND
 from specivo_speech.core.settings import Settings
 from specivo_speech.pipeline.planner import Available
@@ -71,6 +74,10 @@ class Snapshot:
     # Each conversion preset's availability on the live media workers (added in 0.3.0).
     presets: dict[conversions.Preset, conversions.Availability] = field(
         default_factory=lambda: conversions.availability([])
+    )
+    # Each custom format's, by codec and container (added in 0.4.0).
+    formats: dict[conversions.FormatKey, conversions.Availability] = field(
+        default_factory=lambda: conversions.format_availability([])
     )
 
     @cached_property
@@ -118,26 +125,38 @@ def snapshot(conn: Connection, settings: Settings) -> Snapshot:
         if ids is not None:  # else it never had a worker: nothing is known of it
             models_of = PoolModels(pool.name, Available.of(e for e in catalogue if e.id in ids), workers=len(live))
             (found if live or pool.on_demand else away).append(models_of)
+    media = workers.media_encoders(conn, LIVE_WORKER_SECS)
     return Snapshot(
         live={name: len(lists) for name, lists in installed.items()},
         pools=tuple(found),
         away=tuple(away),
         catalogue=catalogue,
-        presets=preset_availability(conn),
+        presets=conversions.availability(media),
+        formats=conversions.format_availability(media),
     )
 
 
-def preset_availability(conn: Connection) -> dict[conversions.Preset, conversions.Availability]:
-    """Each preset's availability from what the live media workers recorded of their ffmpeg
-    at their start (``workers.encoders``; see ``core.conversions.availability``)."""
-    return conversions.availability(workers.media_encoders(conn, LIVE_WORKER_SECS))
+def writable(conn: Connection, chosen: conversions.Options) -> conversions.Availability:
+    """Whether the live media workers can write one preset, in the container a request names, or
+    one custom format (``core.conversions``)."""
+    return conversions.writable(workers.media_encoders(conn, LIVE_WORKER_SECS), chosen)
 
 
-def writable(
-    conn: Connection, preset: conversions.Preset, container: conversions.Container | None
-) -> conversions.Availability:
-    """The same of one preset in the container a request names."""
-    return conversions.available(workers.media_encoders(conn, LIVE_WORKER_SECS), preset, container)
+def _formats(found: dict[conversions.FormatKey, conversions.Availability]) -> list[FormatInfo]:
+    return [
+        FormatInfo(
+            codec=str(codec),
+            container=str(container),
+            sample_rates=[
+                FormatRate(sample_rate=rate, bitrates_kbps=list(allowed.bitrates_kbps))
+                for rate, allowed in output_formats.CODECS[codec].rates.items()
+            ],
+            default_sample_rate=output_formats.CODECS[codec].default_rate,
+            default_kbps_per_channel=output_formats.CODECS[codec].kbps_per_channel,
+            status=str(status),
+        )
+        for (codec, container), status in found.items()
+    ]
 
 
 def _resource(entry: ModelEntry, pools: Sequence[str]) -> ModelResource:
@@ -206,6 +225,7 @@ def capabilities(snap: Snapshot, settings: Settings) -> Capabilities:
         ),
         limits=Limits(max_upload_bytes=settings.max_upload_bytes),
         conversion_presets=[PresetInfo(name=str(p), status=str(a)) for p, a in snap.presets.items()],
+        conversion_formats=_formats(snap.formats),
     )
 
 

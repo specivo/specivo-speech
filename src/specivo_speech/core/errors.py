@@ -77,8 +77,9 @@ MEDIA_REFUSALS: dict[str, str] = {
     # 0.4.0) the outputs it lets expect past its storage quota.
     "quota_exceeded": "The recording's real length takes this tenant past its audio or storage quota; "
     "retry when it allows.",
-    # Added in 0.3.0: the deployment's ffmpeg lacks the preset's encoder or muxer (not the file's fault).
-    "preset_unavailable": "This deployment cannot write the requested preset (its ffmpeg lacks the "
+    # Added in 0.3.0: the deployment's ffmpeg lacks the encoder or the muxer of the preset or, since
+    # 0.4.0, the custom format (not the file's fault).
+    "preset_unavailable": "This deployment cannot write the requested preset or format (its ffmpeg lacks the "
     "encoder or the container format).",
     # Not a refusal: the media stage failed (a tool killed twice, or no attempt left).
     "media_failed": "Preparing the media failed.",

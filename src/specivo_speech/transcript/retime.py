@@ -119,6 +119,9 @@ class Edit:
     time_map: Mapping[str, Any]
     client_ref: str | None = None
     metadata: dict[str, Any] | None = None
+    # The files on the old transcript's timeline (``store.repos.jobs.timeline_files``): an edit
+    # with several outputs wrote them all, and the transcript names the first.
+    same_timeline: tuple[uuid.UUID, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -140,7 +143,9 @@ def read(raw: bytes) -> v1.Transcript:
 def retime(old: v1.Transcript, edit: Edit) -> Retimed:
     """The transcript of the edit's output made from ``old``, the transcript on the timeline
     of the edit's input (else ``RetimeError``)."""
-    if old.source.timeline.file_id != edit.source_file_id:
+    named = old.source.timeline.file_id
+    shared = named in edit.same_timeline and edit.source_file_id in edit.same_timeline
+    if named != edit.source_file_id and not shared:
         raise RetimeError("the transcript is not on the edited file's timeline")
     segments, speakers = _segments(old.segments, _Timeline.of(edit.time_map), _reach(old.stages))
     new = _document(old, edit, segments, speakers)

@@ -13,17 +13,24 @@ Presets and what they write:
 - ``archive``: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the
   source does not state one) with the source's channels (at most 8).
 
+Instead of a preset, ``format`` (added in 0.4.0) names a codec and, when wanted, its container,
+sample rate and bit rate (``core.output_formats``): exactly one of the two.
+
 Options: ``stream`` (which audio stream, from 0), ``channels`` (``mono``, ``keep``,
-``split``: one mono file per channel), ``loudness`` (``none``, ``speech``: EBU R128 to
-about -16 LUFS, playback presets only), ``start_ms`` and ``end_ms`` (a clip).
+``split``: one mono file per channel; it decides how many channels an output has, also with a
+``format``, which has no channel count of its own), ``loudness`` (``none``, ``speech``: EBU R128 to
+about -16 LUFS, playback presets and lossy formats only), ``start_ms`` and ``end_ms`` (a clip).
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
+
+from specivo_speech.core import output_formats
+from specivo_speech.core.output_formats import CODECS, CUSTOM, Codec, CustomFormat, FormatContainer
 
 
 class Preset(StrEnum):
@@ -77,14 +84,18 @@ PRESET_ENCODERS: dict[Preset, str] = {
     Preset.RECOGNITION: "flac",
     Preset.ARCHIVE: "flac",
 }
-ENCODERS = frozenset(PRESET_ENCODERS.values())
+ENCODERS = frozenset(PRESET_ENCODERS.values()) | output_formats.ENCODERS
 _PRESET_MUXERS: dict[Preset, str] = {
     Preset.PLAYBACK_AAC: "mp4",
     Preset.RECOGNITION: "flac",
     Preset.ARCHIVE: "flac",
 }
-MUXERS = frozenset({*_PRESET_MUXERS.values(), *(str(c) for c in Container)})
+MUXERS = frozenset({*_PRESET_MUXERS.values(), *(str(c) for c in Container)}) | output_formats.MUXERS
 _NO_MUXER = "-"
+# A worker that can run a request with a custom ``format`` (added in 0.4.0) says so in its list.
+# One of an older release has the encoder of most formats, but would fail the job.
+TAKES_FORMATS = "+formats"
+_NOT_ENCODERS = (_NO_MUXER, "+")
 
 
 def muxer_of(preset: Preset, container: Container | None = None) -> str:
@@ -98,13 +109,18 @@ def no_muxer(muxer: str) -> str:
 
 
 def encoders_only(found: Iterable[str]) -> list[str]:
-    """A worker's list without what it says about muxers."""
-    return [name for name in found if not name.startswith(_NO_MUXER)]
+    """A worker's list without what it says about muxers and formats."""
+    return [name for name in found if not name.startswith(_NOT_ENCODERS)]
 
 
 def can_write(found: Collection[str], preset: Preset, container: Container | None = None) -> bool:
     """Whether the ffmpeg that a worker's list describes can write the preset."""
     return PRESET_ENCODERS[preset] in found and no_muxer(muxer_of(preset, container)) not in found
+
+
+def can_write_format(found: Collection[str], fmt: CustomFormat) -> bool:
+    """The same of a custom format."""
+    return TAKES_FORMATS in found and fmt.encoder in found and no_muxer(fmt.muxer) not in found
 
 
 class Availability(StrEnum):
@@ -117,19 +133,47 @@ class Availability(StrEnum):
     UNKNOWN = "unknown"
 
 
-def available(
-    reports: Iterable[Collection[str] | None], preset: Preset, container: Container | None = None
-) -> Availability:
-    """A preset's availability from the live media workers' lists (None: a worker that did
-    not check, which is left out). Any media worker may claim a job, so it is available
-    only when **every** worker that checked can write it."""
+Reports = Iterable[Collection[str] | None]
+
+
+def _on_every_worker(reports: Reports, writes: Callable[[Collection[str]], bool]) -> Availability:
+    """From the live media workers' lists (None: a worker that did not check, which is left
+    out). Any media worker may claim a job, so what it writes is available only when **every**
+    worker that checked can write it."""
     known = [r for r in reports if r is not None]
     if not known:
         return Availability.UNKNOWN
-    return Availability.AVAILABLE if all(can_write(r, preset, container) for r in known) else Availability.UNAVAILABLE
+    return Availability.AVAILABLE if all(writes(r) for r in known) else Availability.UNAVAILABLE
 
 
-def availability(reports: Iterable[Collection[str] | None]) -> dict[Preset, Availability]:
+def available(reports: Reports, preset: Preset, container: Container | None = None) -> Availability:
+    """A preset's availability."""
+    return _on_every_worker(reports, lambda found: can_write(found, preset, container))
+
+
+def format_available(reports: Reports, fmt: CustomFormat) -> Availability:
+    """A custom format's availability."""
+    return _on_every_worker(reports, lambda found: can_write_format(found, fmt))
+
+
+def writable(reports: Reports, options: Options) -> Availability:
+    """What a request writes: its preset or its custom format."""
+    if options.format is not None:
+        return format_available(reports, options.format)
+    return available(reports, options.preset or Preset.ARCHIVE, options.container)
+
+
+FormatKey = tuple[Codec, FormatContainer]
+
+
+def format_availability(reports: Reports) -> dict[FormatKey, Availability]:
+    """Every custom format's, by codec and container (``GET /v1/capabilities``)."""
+    seen = list(reports)
+    keys = [(codec, container) for codec, spec in CODECS.items() for container in spec.containers]
+    return {key: format_available(seen, CustomFormat(*key, sample_rate=None, bitrate_kbps=None)) for key in keys}
+
+
+def availability(reports: Reports) -> dict[Preset, Availability]:
     """``available`` of each preset, in its default container."""
     known = list(reports)
     return {preset: available(known, preset) for preset in Preset}
@@ -192,30 +236,39 @@ def source_problems(known: KnownMedia, stream: int, start_ms: int | None = None)
     return problems
 
 
-def default_channels(preset: Preset) -> Channels:
-    """``keep`` for the archive, ``mono`` for every other preset."""
+def default_channels(preset: Preset | None) -> Channels:
+    """``keep`` for the archive, ``mono`` for every other preset and a custom format."""
     return Channels.KEEP if preset == Preset.ARCHIVE else Channels.MONO
 
 
 @dataclass(frozen=True)
 class Options:
-    """A conversion as it runs: every default filled in."""
+    """A conversion as it runs: every default filled in. Either ``preset`` or ``format``."""
 
-    preset: Preset
+    preset: Preset | None
     container: Container | None = None
     channels: Channels = Channels.MONO
     loudness: Loudness = Loudness.NONE
     stream: int = 0
     start_ms: int | None = None
     end_ms: int | None = None
+    format: CustomFormat | None = None
+
+    @property
+    def keeps_up_to(self) -> int:
+        """``keep``: the most channels of one output. A lossless one keeps them all."""
+        lossless = self.preset == Preset.ARCHIVE or (self.format is not None and not self.format.lossy)
+        return MAX_SPLIT_CHANNELS if lossless else 2
 
     @property
     def clipped(self) -> bool:
         return self.start_ms is not None or self.end_ms is not None
 
     def to_json(self) -> dict[str, Any]:
-        return {
-            "preset": str(self.preset),
+        # A worker of an older release does not know ``custom`` and refuses the job.
+        custom = {"format": self.format.to_json()} if self.format is not None else {}
+        return custom | {
+            "preset": str(self.preset) if self.preset is not None else CUSTOM,
             "container": str(self.container) if self.container is not None else None,
             "channels": str(self.channels),
             "loudness": str(self.loudness),
@@ -254,9 +307,10 @@ def _combination(options: Options, problems: list[tuple[str, str]]) -> None:
     """The rules between fields."""
     preset = options.preset
     if options.container is not None and preset != Preset.PLAYBACK:
-        problems.append(("container", "Only the `playback` preset has a choice of container."))
-    if options.loudness == Loudness.SPEECH and preset not in PLAYBACK_PRESETS:
-        problems.append(("loudness", "`speech` is for the playback presets only."))
+        problems.append(("container", CONTAINER_MESSAGE))
+    lossy = options.format.lossy if options.format is not None else preset in PLAYBACK_PRESETS
+    if options.loudness == Loudness.SPEECH and not lossy:
+        problems.append(("loudness", "`speech` is for the playback presets and lossy formats only."))
     if options.channels == Channels.KEEP and preset == Preset.RECOGNITION:
         problems.append(("channels", "Recognition audio is mono: `mono` or `split`."))
     start, end = options.start_ms or 0, options.end_ms
@@ -264,19 +318,32 @@ def _combination(options: Options, problems: list[tuple[str, str]]) -> None:
         problems.append(("end_ms", f"At least {MIN_CLIP_MS} ms after `start_ms`."))
 
 
+CONTAINER_MESSAGE = "Only the `playback` preset has a choice of container; a custom format names it in `format`."
+ONE_OF_THE_TWO = "Either a preset or a `format`, not both."
+
+
+def _preset_or_format(given: dict[str, Any], problems: list[tuple[str, str]]) -> tuple[Preset | None, Any]:
+    preset = given.get("preset")
+    if given.get("format") is None:
+        return _enum(Preset, preset, "preset", problems), None
+    if preset not in (None, CUSTOM):
+        problems.append(("format", ONE_OF_THE_TWO))
+    return None, output_formats.parse(given["format"], "format", problems)
+
+
 def parse(given: dict[str, Any]) -> Options:
     """The options of a request (``request.conversion`` of a job, or the API body as
     plain values) with the defaults filled in; ``InvalidOptions`` lists every problem.
     Unknown keys are ignored (the API refuses them before this)."""
     problems: list[tuple[str, str]] = []
-    preset = _enum(Preset, given.get("preset"), "preset", problems)
+    preset, fmt = _preset_or_format(given, problems)
     container = _enum(Container, given["container"], "container", problems) if given.get("container") else None
     channels = _enum(Channels, given["channels"], "channels", problems) if given.get("channels") else None
     loudness = _enum(Loudness, given.get("loudness") or Loudness.NONE, "loudness", problems)
     stream = _int(given.get("stream", 0), "stream", 0, MAX_STREAM_INDEX, problems)
     start = _int(given.get("start_ms"), "start_ms", 0, MAX_CLIP_MS, problems)
     end = _int(given.get("end_ms"), "end_ms", 1, MAX_CLIP_MS, problems)
-    if problems or preset is None or loudness is None:
+    if problems or loudness is None:
         raise InvalidOptions(problems)
     if preset == Preset.PLAYBACK and container is None:
         container = DEFAULT_CONTAINER
@@ -288,6 +355,7 @@ def parse(given: dict[str, Any]) -> Options:
         stream=stream or 0,
         start_ms=start,
         end_ms=end,
+        format=fmt,
     )
     _combination(options, problems)
     if problems:

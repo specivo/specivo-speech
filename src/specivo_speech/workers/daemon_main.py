@@ -128,7 +128,7 @@ def _harden(settings: DaemonSettings, config: QueueConfig) -> None:
 
 
 def _encoders(settings: DaemonSettings, config: QueueConfig) -> frozenset[str] | None:
-    """What this worker's ffmpeg has for the presets (``media.encoders``; a daemon of the
+    """What this worker's ffmpeg has for the presets and custom formats (``media.encoders``; a daemon of the
     media pool only). None when the check failed: every preset is then tried, as before.
 
     It runs before the worker has its id, so in a scratch directory with an id of its own:
@@ -136,7 +136,7 @@ def _encoders(settings: DaemonSettings, config: QueueConfig) -> frozenset[str] |
     if pools.MEDIA not in config.pools:
         return None
     from specivo_speech.blob import scratch
-    from specivo_speech.core.conversions import Preset, can_write
+    from specivo_speech.core.conversions import Availability, Preset, can_write, format_availability
     from specivo_speech.media import encoders
 
     base = settings.scratch_base()
@@ -148,12 +148,15 @@ def _encoders(settings: DaemonSettings, config: QueueConfig) -> frozenset[str] |
             shutil.rmtree(workdir, ignore_errors=True)
     except Exception as exc:
         log.warning(
-            "Could not ask ffmpeg for its encoders and muxers in %s: %s; every conversion preset is tried",
+            "Could not ask ffmpeg for its encoders and muxers in %s: %s; every conversion preset and format is tried",
             base,
             safe_error(exc),
         )
         return None
     missing = sorted(str(preset) for preset in Preset if not can_write(found, preset))
+    formats = [f"{c} in {m}" for (c, m), can in format_availability([found]).items() if can != Availability.AVAILABLE]
+    if formats:
+        log.warning("ffmpeg lacks the encoder or the muxer of these formats, which are refused: %s", ", ".join(formats))
     if missing:
         log.warning(
             "ffmpeg lacks the encoder or the muxer of these presets, which are refused: %s (found: %s)",

@@ -5,7 +5,7 @@ refused now is refused with 422: a field out of its rules (``invalid_params``), 
 of different actions that overlap, and, when the file was probed before (its ``media``
 is set), a stream it does not have, a range that starts at or after the end of an
 audio-only recording, or a range too short to verify in the output's codec
-(``invalid_ranges``), and an output preset whose encoder or muxer the media workers'
+(``invalid_ranges``), and an output preset or custom format whose encoder or muxer the media workers'
 ffmpeg lacks (``preset_unavailable``, added in 0.3.0). ``retime_transcript_id`` (added in
 0.4.0) is checked by ``edit_retime``. The request is stored with every
 default filled in (``request.edit``).
@@ -24,7 +24,7 @@ from sqlalchemy import Connection
 
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldError, invalid_params
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
-from specivo_speech.api.v1.schemas.edits import EditRequest
+from specivo_speech.api.v1.schemas.edits import EditOutput, EditRequest
 from specivo_speech.api.v1.services import (
     admission,
     edit_retime,
@@ -34,7 +34,7 @@ from specivo_speech.api.v1.services import (
     retention,
     webhooks,
 )
-from specivo_speech.api.v1.services.conversions import check_against_media, check_preset, check_priority, field_error
+from specivo_speech.api.v1.services.conversions import check_against_media, check_priority, check_writable, field_error
 from specivo_speech.api.v1.services.creates import JOB, Answer, idempotent, job_created
 from specivo_speech.api.v1.services.files import readable
 from specivo_speech.blob.base import BlobStore
@@ -81,8 +81,11 @@ def _refusing_bad_edits() -> Generator[None]:
 
 def options_of(body: EditRequest) -> edits.EditOptions:
     """The edit with its defaults, or 422 naming every field that breaks a rule."""
+    given = body.model_dump(mode="json", include=set(_OPTION_FIELDS))
+    if isinstance(body.output, EditOutput):  # as sent: a preset named next to a ``format`` is refused
+        given["output"] = body.output.model_dump(mode="json", exclude_unset=True)
     with _refusing_bad_edits():
-        return edits.parse(body.model_dump(mode="json", include=set(_OPTION_FIELDS)))
+        return edits.parse(given)
 
 
 async def with_segments(
@@ -113,7 +116,7 @@ def _check_source(file: FileRow, options: edits.EditOptions) -> None:
 
 def _check_against_media(conn: Connection, file: FileRow, options: edits.EditOptions) -> None:
     """What the file's probe already tells: the stream exists, the ranges start inside an
-    audio-only recording, the media workers can write the output's preset
+    audio-only recording, the media workers can write the output's format
     (``preset_unavailable``; for ``same`` only once the source's codec is known), and each range
     can be verified in the output's codec."""
     media: dict[str, Any] = file.media or {}
@@ -128,11 +131,10 @@ def _check_against_media(conn: Connection, file: FileRow, options: edits.EditOpt
         return
     codec = stream.get("codec") if stream else None
     chosen = edits.resolve(options.output, codec if isinstance(codec, str) else None, media.get("container"))
-    preset = chosen.preset
-    check_preset(conn, preset, chosen.container)
+    check_writable(conn, chosen)
     limit = duration if duration is not None else edits.MAX_MS
     applied = edits.apply(options.ranges, options.pad_ms, limit)
-    short = edits.too_short(applied.ranges, edits.output_codec(preset), options.fade_ms)
+    short = edits.too_short(applied.ranges, edits.output_codec(chosen), options.fade_ms, edits.guard_ms(chosen))
     if short:
         raise invalid_ranges(short)
 
