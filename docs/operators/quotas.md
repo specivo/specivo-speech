@@ -129,10 +129,15 @@ counts only with a sample rate, channels and a bit rate that the codec has, else
 When the media worker takes a job, its probe gives the real length, which replaces the estimate in
 every limit from then on, whatever the header said. For a transcription the day and month quotas are
 checked again, also when the file's recognition audio exists already and nothing is probed: several
-jobs on one file are counted one by one. One that no longer fits fails with the job error
-`quota_exceeded`, and can be retried later. For a conversion or an edit it checks the
-[storage](#storage-reserved-for-outputs) again the same way, not the audio quotas. The queue limits
-are checked at submit only.
+jobs on one file are counted one by one. `max_queued_audio_hours` is checked again for a transcription
+that is longer than its submit counted (by more than 200 ms and 0.5 %, which an encoder may add):
+otherwise a file of low bit rate or with an untrue header could put any number of hours in the queue.
+A job whose length did not grow is never refused there, also when others filled the queue while it was
+prepared. One that no longer fits fails with the job error `quota_exceeded`. It keeps its real length,
+so a retry is refused right away, with no work done, until there is room. For a conversion or an edit it checks the
+[storage](#storage-reserved-for-outputs) again the same way, not the audio quotas.
+`max_queued_jobs` and the pool ceiling (`POOL_MAX_QUEUED_HOURS`) are checked at submit only: the
+ceiling is shared, and the job of one tenant must not fail for what others queued.
 
 ### Storage reserved for outputs
 

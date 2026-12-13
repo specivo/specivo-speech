@@ -123,8 +123,11 @@ admitted again, like a new one.
 A job's audio is its probed duration. Before the media worker has probed the input, it counts as
 the length in the file's header when it is WAV, AIFF or FLAC, and otherwise as the file's size at
 128 kbit/s (the operator's `ADMISSION_AUDIO_KBPS`). When the media worker has prepared a transcription's
-input, it checks the day and month quotas again with the real length, for every job on the file; a job that no longer fits fails with the job error `quota_exceeded` (not retried automatically).
-Retry it later with `POST /v1/jobs/{id}/retry`. A conversion or an edit whose outputs turn out, once
+input, it checks the day and month quotas again with the real length, for every job on the file, and
+`max_queued_audio_hours` for a job that is longer than it counted at submit. A job that no longer fits
+fails with the job error `quota_exceeded` (not retried automatically). Retry it later with
+`POST /v1/jobs/{id}/retry`: it counts with its real length from then on, so a retry is refused while
+there is no room. A conversion or an edit whose outputs turn out, once
 the input is probed, not to fit in the storage quota fails with the same code before anything is
 written: delete files, then retry it.
 

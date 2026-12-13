@@ -67,6 +67,7 @@ class MediaPolicy:
     # The deployment's batch audio quotas (``core.quotas``; 0: none), checked again
     # with the probed duration (added in 0.3.0), and its storage quota, with the outputs the
     # probe lets expect (added in 0.4.0).
+    tenant_max_queued_audio_hours: float = 0.0
     tenant_audio_hours_per_day: float = 0.0
     tenant_audio_hours_per_month: float = 0.0
     tenant_storage_gb: float = 0.0
@@ -88,6 +89,7 @@ class MediaPolicy:
             threads=s.media_threads,
             min_bitrate_kbps=s.media_min_bitrate_kbps,
             max_output_bytes=s.media_max_output_bytes,
+            tenant_max_queued_audio_hours=s.tenant_max_queued_audio_hours,
             tenant_audio_hours_per_day=s.tenant_audio_hours_per_day,
             tenant_audio_hours_per_month=s.tenant_audio_hours_per_month,
             tenant_storage_gb=s.tenant_storage_gb,

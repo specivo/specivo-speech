@@ -106,7 +106,7 @@ marks those "checked".
 | [Connection pools](#connection-pools) | `API_DB_POOL_*` | `WORKER_DB_POOL_*` | `WORKER_DB_POOL_*` | `REALTIME_DB_POOL_*` (checks `API_DB_POOL_*`) | `WORKER_DB_POOL_*` |
 | [API](#api) | yes | `MODELS_OVERLAY_DIR` | `INFERENCE_POOLS` | checked; uses `MODELS_OVERLAY_DIR` | `models`: `MODELS_OVERLAY_DIR` |
 | [Behind a reverse proxy](#behind-a-reverse-proxy) | yes | | | yes | |
-| [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_AUDIO_HOURS_*`, `TENANT_STORAGE_GB` | | yes | |
+| [Quotas and limits](#quotas-and-limits) | yes | `TENANT_MAX_RUNNING_JOBS`, `TENANT_MAX_QUEUED_AUDIO_HOURS`, `TENANT_AUDIO_HOURS_*`, `TENANT_STORAGE_GB` | | yes | |
 | [Blob store](#blob-store) | yes | yes | yes | checked | |
 | [Blob sweep](#blob-sweep) | | | yes | | |
 | [Job queue](#job-queue) | | yes | | | |
@@ -209,7 +209,7 @@ limit is 0 to 10^9. [Quotas and limits](quotas.md) explains how they work togeth
 them as described in [Rate limits and quotas](../integrators/limits.md).
 
 Read by the API and the realtime worker. The daemons read `TENANT_MAX_RUNNING_JOBS` (the claim),
-`TENANT_AUDIO_HOURS_PER_DAY` / `_PER_MONTH` and `TENANT_STORAGE_GB` (the media worker checks them
+`TENANT_MAX_QUEUED_AUDIO_HOURS`, `TENANT_AUDIO_HOURS_PER_DAY` / `_PER_MONTH` and `TENANT_STORAGE_GB` (the media worker checks them
 again once its probe knows a transcription's length, or the size of a conversion's outputs): give
 those the same values on the API and the daemons.
 

@@ -18,9 +18,10 @@ from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import files, jobs, tenants, usage, workers
+from specivo_speech.store.repos import consumption, files, jobs, tenants, usage, workers
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.tables import files as files_table
+from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.workers.daemon import Worker
 from tests import helpers, media_samples
 from tests.conftest import Tenant, auth_headers
@@ -43,6 +44,16 @@ def _job(tenant: Tenant, job_id: str) -> JobRow:
         found = jobs.get(conn, tenant.context, uuid.UUID(job_id))
     assert found is not None
     return found
+
+
+def _counted(tenant: Tenant, job_id: str, audio_ms: int) -> None:
+    """The job counts as this much since its submit."""
+    with guard.unguarded(), begin(tenant.context) as conn:
+        conn.execute(update(jobs_table).where(jobs_table.c.id == uuid.UUID(job_id)).values(audio_ms=audio_ms))
+
+
+async def _retry(client: AsyncClient, job_id: str) -> Any:
+    return await client.post(f"/v1/jobs/{job_id}/retry", headers=auth_headers())
 
 
 async def _uploaded(client: AsyncClient, content: bytes, says: int) -> str:
@@ -168,6 +179,74 @@ async def test_several_jobs_on_one_lying_file_get_no_audio_past_the_quota(
     assert len(passed) == 2 and {job.pool for job in passed} == {"inference"}
     assert all(abs((job.audio_ms or 0) - 20_000) < 100 for job in passed)  # what every limit counts from now on
     assert {(job.error or {}).get("code") for job in made if job.status == "failed"} == {"quota_exceeded"}
+    assert error(await transcribe(client, file_id), 429)["details"]["quota"] == "audio_hours_per_day"
+
+
+async def test_jobs_that_turn_out_longer_do_not_pass_the_queues_limit(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    """Each counts as nothing at submit. Once its real length is known, the queue has room for
+    two of the six."""
+    file_id = (await upload(client, content=_short_flac(tmp_path)))["id"]
+    _quota(north, "max_queued_audio_hours", 50 / 3600)
+    ids = [(await transcribe(client, file_id)).json()["id"] for _ in range(6)]
+    worker = _media_worker(test_settings)
+    for _ in ids:
+        assert worker.round(threading.Event())
+    made = [_job(north, job_id) for job_id in ids]
+    assert sorted(job.status for job in made) == ["failed"] * 4 + ["queued"] * 2
+    assert {(job.error or {}).get("code") for job in made if job.status == "failed"} == {"quota_exceeded"}
+    refused = next(str(job.id) for job in made if job.status == "failed")
+    with begin(north.context) as conn:
+        assert abs(consumption.open_jobs(conn, north.context).queued_audio_ms - 40_000) < 200
+    for again in (await _retry(client, refused), await transcribe(client, file_id)):
+        assert error(again, 429)["details"]["quota"] == "max_queued_audio_hours"
+    _quota(north, "max_queued_audio_hours", 70 / 3600)
+    assert (await _retry(client, refused)).status_code == 200
+    assert worker.round(threading.Event())
+    assert (_job(north, refused).status, _job(north, refused).pool) == ("queued", "inference")
+
+
+async def test_a_job_as_long_as_it_said_is_not_refused_for_the_queue(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    """While it is prepared it is not in the queue, so others may take its place there."""
+    content = media_samples.encoded_tone(tmp_path / "t.wav", "pcm_s16le", 20).read_bytes()
+    file_id = (await upload(client, content=content))["id"]
+    ids = [(await transcribe(client, file_id)).json()["id"] for _ in range(2)]
+    for job_id in ids:
+        _counted(north, job_id, 19_995)  # what an encoder adds is no growth
+    _quota(north, "max_queued_audio_hours", 20 / 3600)
+    assert _media_worker(test_settings).round(threading.Event())
+    made = {(job.status, job.pool, job.audio_ms) for job in (_job(north, job_id) for job_id in ids)}
+    assert made == {("queued", "inference", 20_000), ("queued", "media", 19_995)}
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+async def test_a_refused_job_keeps_its_length_so_a_retry_costs_nothing(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, prepared: bool
+) -> None:
+    file_id = (await upload(client, content=_short_flac(tmp_path)))["id"]
+    worker = _media_worker(test_settings)
+    ids = [(await transcribe(client, file_id)).json()["id"] for _ in range(1 + prepared)]
+    if prepared:  # the other job makes the recognition copy
+        assert worker.round(threading.Event())
+    job_id = next(each for each in ids if _job(north, each).pool == "media")
+    _quota(north, "audio_hours_per_day", 1)
+    with begin(north.context) as conn:
+        usage.add(conn, north.context, usage.Usage(kind="transcription", audio_ms=HOUR_MS - 15_000))
+    assert worker.round(threading.Event())
+    job = _job(north, job_id)
+    assert (job.status, (job.error or {}).get("code")) == ("failed", "quota_exceeded")
+    assert abs((job.audio_ms or 0) - 20_000) < 100
+    with begin(north.context) as conn:
+        kept = files.get(conn, north.context, uuid.UUID(file_id))
+        copy = files.recognition_copy(conn, north.context, uuid.UUID(file_id))
+    assert kept is not None and abs((kept.media or {})["duration_ms"] - 20_000) < 100
+    assert (copy is not None) is prepared
+    for _ in range(3):
+        refused = error(await _retry(client, job_id), 429)
+        assert refused["details"]["quota"] == "audio_hours_per_day"
     assert error(await transcribe(client, file_id), 429)["details"]["quota"] == "audio_hours_per_day"
 
 

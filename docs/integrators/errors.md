@@ -80,7 +80,7 @@ exception is written only to the server log.
 | `media_check_failed`, `media_failed` | The media step failed | Per `retryable` |
 | `stream_not_found`, `clip_out_of_range`, `too_many_channels` | A [conversion](conversions.md) asked for a stream, clip or split the file does not have (added in 0.2.0) | No |
 | `preset_unavailable` | Added in 0.3.0. The media worker's ffmpeg lacks the encoder or the muxer of the conversion's or edit's preset | No |
-| `quota_exceeded` | Added in 0.3.0. Transcriptions: once probed, the recording's real length took the tenant past its daily or monthly audio quota. Conversions and edits, since 0.4.0: the outputs expected once the input was probed do not fit in the storage quota; nothing was written ([Rate limits and quotas](limits.md#admission-at-submit)) | Later, with `POST /v1/jobs/{id}/retry` |
+| `quota_exceeded` | Added in 0.3.0. Transcriptions: once probed, the recording's real length took the tenant past its daily or monthly audio quota, or, when it is longer than it counted at submit, past the audio it may have queued. Conversions and edits, since 0.4.0: the outputs expected once the input was probed do not fit in the storage quota; nothing was written ([Rate limits and quotas](limits.md#admission-at-submit)) | Later, with `POST /v1/jobs/{id}/retry` |
 | `range_out_of_bounds`, `range_too_short`, `beep_too_high` | An [edit's](edits.md) range starts after the end of the recording, is too short to verify in the output's codec, or its beep is above the output's band (added in 0.2.0) | No |
 | `handover_limit` | The job moved between worker pools too often | Report it |
 | `model_not_installed` | A worker lacks a model the plan needs | After the operator installs it |

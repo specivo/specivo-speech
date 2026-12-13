@@ -23,7 +23,8 @@ Outcomes:
   job at once;
 - the input already has recognition audio (another job made it, or the input is
   recognition audio itself): the job is handed over without any work, its length taken
-  from that audio and checked against the audio quotas; when another
+  from that audio and checked against the audio quotas (a refusal keeps that length on the
+  job, so a retry is refused before any work while the quota is full); when another
   job stored its copy while this one was converting, this job uses that copy and
   removes its own (one live copy per file: ``uq_files_recognition_copy``);
 - the input was deleted meanwhile: ``source_missing``, and the converted audio is not
@@ -43,6 +44,7 @@ from specivo_speech.core import metrics, pools, quotas
 from specivo_speech.core.conversions import KnownMedia
 from specivo_speech.core.errors import MediaRefused, SourceMissing
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.media.convert import tolerance_ms
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.prepare import Prepared, prepare_recognition
 from specivo_speech.media.room import require_room
@@ -50,7 +52,15 @@ from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import consumption, files, job_events, jobs, tenants
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.workers.media_steps import StoredOutput, copy_in, run_tools, store_output
-from specivo_speech.workers.steps import HandedOver, hand_over, input_file, job_scratch, remove_quietly, set_stage
+from specivo_speech.workers.steps import (
+    HandedOver,
+    LostClaim,
+    hand_over,
+    input_file,
+    job_scratch,
+    remove_quietly,
+    set_stage,
+)
 from specivo_speech.workers.supervisor import StopSignal
 
 _copy_in = copy_in  # a module name of its own: tests replace it
@@ -62,55 +72,64 @@ PREPARE = "prepare"
 
 PREPARING = "preparing"
 
+_HOUR_MS = 3_600_000
+
 
 def _store(blobs: TenantBlobs, prepared: Prepared) -> StoredOutput:
     return store_output(blobs, prepared.path)
 
 
-def _over_audio_quota(conn: Connection, tenant: TenantContext, policy: MediaPolicy) -> bool:
+def _over_audio_quota(conn: Connection, tenant: TenantContext, policy: MediaPolicy, queued_ms: int) -> bool:
     """With the job's probed audio recorded: the tenant's batch audio of the UTC day or
-    month (usage plus every open job) is past its quota. The submit counted an estimate
+    month (usage plus every open job) is past its quota, or ``queued_ms`` (0: not asked) more
+    in the queue is past ``max_queued_audio_hours``. The submit counted an estimate
     from the size; a low bit rate holds more than it, so the real length is checked here.
     The tenant's row is locked by the caller."""
     own = tenants.get_own(conn, tenant, lock=True)
     held = own.quotas if own else None
-    open_ms: int | None = None
+    found = consumption.open_jobs(conn, tenant)
+    hours = quotas.limit(held, quotas.MAX_QUEUED_AUDIO_HOURS, policy)
+    if hours and queued_ms and found.queued_audio_ms + queued_ms > hours * _HOUR_MS:
+        return True
     for name, period in ((quotas.AUDIO_HOURS_PER_DAY, "day"), (quotas.AUDIO_HOURS_PER_MONTH, "month")):
         hours = quotas.limit(held, name, policy)
-        if not hours:
-            continue
-        if open_ms is None:
-            open_ms = consumption.open_jobs(conn, tenant).open_audio_ms
-        if consumption.used_audio_ms(conn, tenant, period) + open_ms > hours * 3_600_000:
+        if hours and consumption.used_audio_ms(conn, tenant, period) + found.open_audio_ms > hours * _HOUR_MS:
             return True
     return False
 
 
 def _count_audio(
     conn: Connection, job: JobRow, worker_id: uuid.UUID, duration_ms: int | None, policy: MediaPolicy
-) -> None:
+) -> bool:
     """The job's real length takes the place of what the submit knew, for every limit and
-    figure that counts queued audio from now on; ``quota_exceeded`` when the day or the month
-    has no room for it. The caller locked the tenant's row."""
+    figure that counts queued audio from now on. False when the tenant's quotas have no room
+    for it: the caller commits that length, so the next submit or retry is refused at once, and
+    then fails the job with ``quota_exceeded``. The caller locked the tenant's row.
+
+    The queue is checked only for a job that is longer than the submit counted. This one is
+    running, so others may have filled the queue in the meantime: the few milliseconds that an
+    encoder adds must not fail it."""
     if duration_ms is None:
-        return
+        return True
     tenant = TenantContext(job.tenant_id)
-    jobs.set_audio_ms(conn, tenant, job.id, worker_id=worker_id, audio_ms=duration_ms)
-    if _over_audio_quota(conn, tenant, policy):
-        raise MediaRefused("quota_exceeded")
+    if not jobs.set_audio_ms(conn, tenant, job.id, worker_id=worker_id, audio_ms=duration_ms):
+        raise LostClaim(str(job.id))
+    counted = job.audio_ms or 0
+    grew = duration_ms > counted + tolerance_ms(counted)
+    return not _over_audio_quota(conn, tenant, policy, duration_ms if grew else 0)
 
 
 def _record(
     job: JobRow, worker_id: uuid.UUID, prepared: Prepared, stored: StoredOutput, policy: MediaPolicy
-) -> tuple[HandedOver, bool]:
+) -> tuple[HandedOver, bool] | None:
     """One transaction: the probe on the input, the derived file, the event, and the
     hand-over to the inference pool; the outcome, and whether an existing copy was used.
     The input is locked (``FOR UPDATE``: against a delete, and against another job of
     the same file recording at the same time, which waits here and then sees this
     copy) and must still be ``ready``. When another job stored the file's recognition
     audio meanwhile, that copy is used and ``stored`` is not recorded (the caller
-    removes it). Rolled back when the job is no longer ours, or when the probed audio
-    takes the tenant past its audio quota (``MediaRefused("quota_exceeded")``). The
+    removes it). Rolled back when the job is no longer ours. None when the audio takes the
+    tenant past an audio quota: only the length is recorded, on the job and on the input. The
     tenant's row is locked first (tenant, then file: the order of every submit)."""
     tenant = TenantContext(job.tenant_id)
     with begin(tenant) as conn:
@@ -119,6 +138,8 @@ def _record(
         if source is None or source.status != "ready":
             raise SourceMissing("the job's input file was deleted while it was prepared")
         files.set_media(conn, tenant, source.id, prepared.source.to_json())
+        if not _count_audio(conn, job, worker_id, prepared.output.duration_ms, policy):
+            return None
         existing = files.recognition_copy(conn, tenant, source.id)
         if existing is None:
             files.create_derived(
@@ -135,7 +156,6 @@ def _record(
                 ),
             )
         copy_id = stored.file_id if existing is None else existing.id
-        _count_audio(conn, job, worker_id, prepared.output.duration_ms, policy)
         job_events.add(
             conn,
             tenant,
@@ -156,8 +176,9 @@ def _already_prepared(job: JobRow, worker_id: uuid.UUID, source: FileRow, policy
         copy = source if source.role == "recognition" else files.recognition_copy(conn, tenant, source.id)
         if copy is None:
             return None
-        _count_audio(conn, job, worker_id, KnownMedia.of_json(copy.media).duration_ms, policy)
-        return hand_over(conn, job, worker_id, pools.planned(job.plan))
+        if _count_audio(conn, job, worker_id, KnownMedia.of_json(copy.media).duration_ms, policy):
+            return hand_over(conn, job, worker_id, pools.planned(job.plan))
+    raise MediaRefused("quota_exceeded")
 
 
 def _prepare(job: JobRow, source: FileRow, work: Path, policy: MediaPolicy, stop: StopSignal) -> Prepared:
@@ -186,11 +207,14 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
         stop.check()
         stored = _store(blobs, prepared)
         try:
-            outcome, reused = _record(job, worker_id, prepared, stored, policy)
+            recorded = _record(job, worker_id, prepared, stored, policy)
+            if recorded is None:  # after the commit: the length is kept
+                raise MediaRefused("quota_exceeded")
         except BaseException as exc:
             if not commit_outcome_unknown(exc):
                 remove_quietly(blobs, stored.key)
             raise
+        outcome, reused = recorded
         if reused:
             remove_quietly(blobs, stored.key)  # another job's copy holds the same audio
     log.info("Job %s prepared (%s ms of audio)", job.id, prepared.output.duration_ms)
