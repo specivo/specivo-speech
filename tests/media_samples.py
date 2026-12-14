@@ -31,8 +31,8 @@ def _ffmpeg_is_8_0() -> bool:
 
 # ffmpeg 8.0 (7.1 and 8.1 do not): at the end of a file with Opus in WebM or Matroska it writes "Error
 # parsing Opus packet header", so undamaged audio counts as damaged and starts up to 7 ms later; a clip
-# over a change of the sample rate is refused; a long gap takes more memory. The images have 7.1, and
-# the CI job ``test-media`` runs every media test on it.
+# over a change of the sample rate is refused. The images have 7.1, and the CI job ``test-media`` runs
+# the media tests on it, without those of the media job.
 FFMPEG_8_0 = pytest.mark.xfail(_ffmpeg_is_8_0(), reason="known differences of ffmpeg 8.0", strict=False)
 
 

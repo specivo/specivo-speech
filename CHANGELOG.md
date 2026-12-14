@@ -84,6 +84,7 @@ services, take the new compose files and settings, run `specivo-speech migrate` 
 - Fixed wrong times in transcripts, conversions and edits of videos with late audio and recordings with gaps, late packets or a clock that jumps back.
 - Fixed conversions and edits that could succeed without the end of a recording of unknown length.
 - Fixed voice messages with very low bit rates failing with `media_check_failed`.
+- Fixed media jobs running out of memory on machines with a thread stack limit above 8 MB.
 - Fixed correct AAC edits failing their own check.
 - Fixed two housekeepers sweeping at the same time behind a transaction pooler.
 - Fixed webhook deliveries being tried without end when the housekeeper stopped during an attempt.

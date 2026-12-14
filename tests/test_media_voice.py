@@ -3,8 +3,10 @@ still gets no more than its size allows. Real ffmpeg on synthetic audio; no data
 
 from __future__ import annotations
 
+import resource
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -193,8 +195,20 @@ def test_a_clock_that_goes_back_drops_nothing(work: Path) -> None:
     assert abs(_edited_ms(source) - 9000) < 100 and abs(_converted_ms(source) - 10_000) < 100
 
 
-@media_samples.FFMPEG_8_0
+@pytest.fixture(params=[8, 64])
+def thread_stack_mb(request: pytest.FixtureRequest) -> Iterator[None]:
+    """The stack limit of the machine: usually 8 MB, more on some (16 MB on GitHub's runners)."""
+    before = resource.getrlimit(resource.RLIMIT_STACK)
+    wanted = request.param << 20
+    if before[1] != resource.RLIM_INFINITY:
+        wanted = min(wanted, before[1])
+    resource.setrlimit(resource.RLIMIT_STACK, (wanted, before[1]))
+    yield
+    resource.setrlimit(resource.RLIMIT_STACK, before)
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="macOS ignores the address space limit")
+@pytest.mark.usefixtures("thread_stack_mb")
 @pytest.mark.parametrize(("what", "fits", "too_long"), [("transcription", 3600, 9000), ("edit", 600, 1200)])
 def test_the_gaps_that_fit_in_the_default_memory(work: Path, what: str, fits: int, too_long: int) -> None:
     """As ``MEDIA_TOOL_MEMORY_MB`` documents them, of stereo FLAC: the decoder that takes most."""
