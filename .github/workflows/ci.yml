@@ -108,6 +108,34 @@ jobs:
       - name: Run tests
         run: uv run --frozen pytest -q
 
+  # Every media test on the ffmpeg that the images have: the base image of the Dockerfile
+  # (PYTHON_IMAGE; update both together) with its distribution's ffmpeg. The runner's own ffmpeg,
+  # which the other jobs use, is another version.
+  test-media:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+    env:
+      ENVIRONMENT: development
+      SPEECH_TEST_DB: sqlite
+    steps:
+      - name: Install ffmpeg and git
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ffmpeg git ca-certificates > /dev/null
+          ffmpeg -version | head -1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          # The uv of the Dockerfile's UV_IMAGE; update both together.
+          version: "0.10.4"
+      - run: uv sync --frozen --extra server --extra local --extra daemon-cpu --extra s3 --extra dev
+      - name: Media tests
+        run: uv run --frozen pytest -q tests/test_media_*.py
+
   # The tests marked both_dialects again, on SQLite (the single-user local profile): a file in
   # a temporary directory, no database server and no S3 server.
   test-sqlite:

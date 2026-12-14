@@ -133,6 +133,7 @@ def test_a_short_first_frame_before_damaged_packets(
 HOLES = [(), (1, 4, 7), (0, 1, 2), (6, 10), (0, 3, 5, 6, 12)]
 
 
+@media_samples.FFMPEG_8_0
 @pytest.mark.parametrize("holes", HOLES)
 @pytest.mark.parametrize(
     ("suffix", "codec"),
