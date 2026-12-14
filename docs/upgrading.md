@@ -76,6 +76,9 @@ the end. Each has a downgrade.
 
 ### Steps
 
+Before you stop the service in step 7, change the database settings as
+[below](#the-database-settings): 0.4.0 does not start with the old ones.
+
 1. **Build the new images** from the tag and scan them.
 2. **Copy the new compose files** of your profile and apply your edits again: compare them with what
     runs, do not overwrite blindly. What changed:
@@ -156,6 +159,54 @@ the end. Each has a downgrade.
     count from the moment a player shows as 0. Such an edit can hit the wrong moment and still succeed. Before
     you edit one, delete its recognition copy (`GET /v1/files?role=recognition` lists them) or upload
     the video again, and transcribe it again.
+
+### The database settings
+
+The `POSTGRES_*` settings are no longer read. Replace them in every `.env`, also in the one of a GPU
+machine that runs `compose.pool.yml`:
+
+| 0.3.0 | 0.4.0 |
+|---|---|
+| `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB` | `DATABASE_URL=postgresql://HOST:PORT/DATABASE`. A URL with a user or password in it is refused |
+| `POSTGRES_USER` | `DATABASE_USER` |
+| `POSTGRES_PASSWORD`, `POSTGRES_PASSWORD_FILE` | `DATABASE_PASSWORD`, `DATABASE_PASSWORD_FILE` |
+
+`compose.pool.yml` takes only `DATABASE_URL` of these; its role and password come from
+`DB_ROLE_PREFIX` and `SPEECH_DB_PASSWORD_WORKER` as before.
+
+**The bundled PostgreSQL** (`gpu-vm` and `local`) moved out of `compose.yml` into a file of its own.
+To keep it and its data, name both files, and keep the old user and database names. These are the
+0.3.0 defaults; use your own values when you had changed them:
+
+```sh
+COMPOSE_FILE=compose.yml:compose.postgres.yml
+DATABASE_USER=transcribe
+DATABASE_NAME=transcribe
+DATABASE_PASSWORD=...          # the old POSTGRES_PASSWORD
+```
+
+`DATABASE_URL` is not needed then. Keep the compose project's name, or the new stack starts with an
+empty volume. `doctor` warns that the owner is a superuser (`schema_owner`): everything works, and
+[The database](operators/database.md#the-bundled-server) says how to move to a plain owner.
+
+**Your own PostgreSQL** (`cpu-server`, or `gpu-vm` without the second file): set `DATABASE_URL` to a
+host name the database has on the Docker networks of the profile. They are external and must exist
+before `up` ([Your own server](operators/database.md#your-own-server)). The network that `cpu-server`
+called `db_net` in 0.3.0 is now `speech_db` by default. To keep the old one:
+
+```sh
+SPEECH_DB_NETWORK=db_net
+```
+
+**Behind a pooler**, such as PgBouncer, also set:
+
+```sh
+DATABASE_POOLER=transaction    # or session: the pooler's mode
+MIGRATION_DATABASE_URL=postgresql://db.example.test:5432/speech   # the server itself, for migrate
+```
+
+With `transaction`, remove `QUEUE_LISTEN=true`, which the 0.3.0 `.env.example` had: the daemons
+refuse to start with both ([Poolers](operators/database.md#poolers)).
 
 ### What changes without a step
 
