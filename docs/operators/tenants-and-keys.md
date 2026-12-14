@@ -39,6 +39,7 @@ specivo-speech tenants set acme --quota max_queued_jobs=200 --quota audio_hours_
 specivo-speech tenants quotas acme                      # added in 0.3.0
 specivo-speech tenants usage acme --from 2026-11-01 --group-by day,kind   # added in 0.3.0
 specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
+specivo-speech tenants set acme --url-fetch-prefixes https://media.example.com/in/acme/   # added in 0.4.0
 ```
 
 - `--default-language` is used when a job names no language.
@@ -65,7 +66,7 @@ specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
   `recognize_seconds_per_day` or `storage_gb`. `0` means no limit, `default` removes the
   tenant's own value so the deployment's default applies. A tenant's own value wins, also when
   it is higher than the default ([Quotas and limits](quotas.md)).
-- `tenants quotas` prints the tenant's own quotas and its egress allowance; an unset quota has
+- `tenants quotas` prints the tenant's own quotas, its egress allowance and its fetch prefixes; an unset quota has
   the deployment's default.
 - `tenants usage` sums the tenant's usage records: `--from` (default: the start of this UTC
   month) and `--to` (exclusive, default: now) take an ISO date or time in UTC, `--group-by` a
@@ -75,6 +76,9 @@ specivo-speech tenants set acme --egress-allow 10.20.0.0/24   # added in 0.3.0
 - `--egress-allow` (added in 0.3.0) narrows the private networks the tenant's webhooks may call:
   a comma list of CIDRs inside `EGRESS_ALLOW_CIDRS`, `none` for public addresses only, or
   `default` to follow `EGRESS_TENANT_DEFAULT` ([Outbound requests](../security/egress.md)).
+- `--url-fetch-prefixes` (added in 0.4.0) lists the URL prefixes the tenant may create files from: a
+  comma list, each inside `URL_FETCH_PREFIXES`, `none`, or `default` to follow
+  `URL_FETCH_TENANT_DEFAULT` ([Fetch by URL](fetch-by-url.md)).
 
 ## Keys
 

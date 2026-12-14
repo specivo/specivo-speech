@@ -310,6 +310,7 @@ job. It loads no model and claims no job. Its threads:
 | `retention-sweep` | `HOUSEKEEPER_SWEEP_SECS` (300 s) | Deletes expired files, transcripts, job records, old file tombstones, receipts, `Idempotency-Key` records, expired `recognize_calls`, old webhook deliveries, and carries out tenant purges ([Retention and deletion](../operators/retention.md)). Since 0.3.0 it also writes the `file.expiring` events (step `expiry_notices`) and, as its last step, expires the audit log ([The audit log](../security/audit-log.md)) |
 | `blob-sweep` | `BLOB_SWEEP_SECS` (3600 s) | Removes blobs without a row ([Blob storage](../operators/blob-storage.md)) |
 | `webhooks` | `WEBHOOK_POLL_SECS` (2 s) | The dispatcher above |
+| `url-fetch` | `URL_FETCH_POLL_SECS` (5 s) | Added in 0.4.0, with `URL_FETCH_ENABLED`. Claims due rows of `url_fetches` with a lease and downloads each into a blob of its own attempt; the claim counts the attempt, and only the holder of the lease records the outcome ([Fetch by URL](../operators/fetch-by-url.md)) |
 | heartbeat | 15 s | Keeps its `workers` row (`kind: housekeeper`) alive and, since 0.3.0, refreshes the deployment-wide queue gauges (`speech_jobs_queued`, `speech_queue_oldest_wait_seconds`, ...): only the housekeeper exports them, so a dashboard never sums the same queue from several processes ([Monitoring](../operators/monitoring.md)) |
 
 Each sweep takes a run lease for its run (`store/leases.py`: rows `retention_sweep` and

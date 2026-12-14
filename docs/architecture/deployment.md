@@ -160,7 +160,8 @@ flowchart LR
 - The API publishes one port (`HTTP_PORT`, 8000 by default) on `127.0.0.1` (`HTTP_BIND`); put TLS
   in front of it.
 - The media worker and the inference daemon reach only PostgreSQL, each over an `internal`
-  network. The housekeeper is the only service that reaches out (webhooks).
+  network. The housekeeper is the only service that reaches out (webhooks, and fetches by URL when
+  they are on).
 - No realtime worker in this profile.
 - The queue lives on the machine: while it is switched off, nothing is accepted.
 - A one-off `migrate` service (added in 0.3.0) migrates and creates the process roles; the

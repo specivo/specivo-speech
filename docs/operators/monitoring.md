@@ -157,6 +157,7 @@ until it is sent.
 | Metric | Type | Labels |
 |---|---|---|
 | `speech_webhook_deliveries_total` | counter | `result` (`delivered`, `retry`, `failed`) |
+| `speech_url_fetches_total` | counter | `result` of each attempt of a [fetch by URL](fetch-by-url.md) (`fetched`, `retry`, `failed`). Added in 0.4.0 |
 | `speech_retention_deleted_total` | counter | `kind` (`files`, `transcripts`, `jobs`, `tombstones`, `receipts`, `idempotency_keys`, `webhook_deliveries`, `usage_records`, `tenants_purged`, `blobs_removed`) |
 | `speech_build_info` | gauge | `version`, `process` ([process names](#process-names)) |
 
@@ -180,7 +181,7 @@ knows in advance, and `rate()` works from the first call:
 | Daemon (every pool) | for each job type and pool it claims from: `speech_job_queue_wait_seconds`, `speech_job_duration_seconds`, `speech_jobs_finished_total` with each final status (`succeeded` only in the job type's last pool: a transcription leaves `media` by a hand-over), and `speech_job_failures_total` with every code a failed job of that pool can carry and the outcomes it can have (the pool's generic code `transcription_failed` or `media_failed`, and errors that are retried such as `model_not_installed`: `retry` and `failed`; permanent ones: `failed`); per pool: `speech_job_claims_total` (`aged` both ways), `speech_job_handbacks_total`, `speech_job_retries_total`. Lease recovery runs in every daemon and takes back jobs of every pool, so `speech_job_lease_losses_total`, and `speech_jobs_finished_total` (`failed`, `cancelled`) and `speech_job_failures_total` (`worker_crashed`) of every job type and pool, are primed in every daemon |
 | Daemon with `inference` | for every model it can load: `speech_model_load_seconds`, `speech_stage_duration_seconds` and `speech_stage_rtf` of each stage the model runs (a recogniser that detects the language also for `language_id`), `speech_audio_seconds_processed_total` with `kind="transcription"` per recogniser |
 | Daemon with `media` | the media tool series as on the realtime worker; `speech_media_seconds_total` for `prepare`, `conversion` and `edit`; `speech_audio_seconds_processed_total` for `conversion` and `edit` |
-| Housekeeper | `speech_retention_deleted_total` for every kind; `speech_webhook_suspended` for both kinds; `speech_webhook_deliveries_total` for every result while webhook delivery is on |
+| Housekeeper | `speech_retention_deleted_total` for every kind; `speech_webhook_suspended` for both kinds; `speech_webhook_deliveries_total` for every result while webhook delivery is on; `speech_url_fetches_total` for every result while fetching by URL is on |
 
 A few primed pairs never occur in practice (an audio error with `model="none"`, a routing error
 with a model) and stay at 0. Models in `WARM_MODELS` load before the series are primed, so their

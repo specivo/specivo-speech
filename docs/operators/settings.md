@@ -26,7 +26,7 @@ from (all but `DATABASE_PASSWORD_FILE` and `SPEECH_DB_PASSWORD_<ROLE>_FILE` adde
 | `DATABASE_PASSWORD_FILE` | again for every new connection |
 | `SPEECH_SECRET_KEY_FILE`, `SPEECH_PREVIOUS_SECRET_KEYS_FILE` | at start |
 | `S3_ACCESS_KEY_ID_FILE`, `S3_SECRET_ACCESS_KEY_FILE` | at start |
-| `SPEECH_DB_PASSWORD_<ROLE>_FILE` | by `roles grant`, when it sets that role's password |
+| `SPEECH_DB_PASSWORD_API_FILE`, `SPEECH_DB_PASSWORD_WORKER_FILE`, `SPEECH_DB_PASSWORD_MEDIA_FILE`, `SPEECH_DB_PASSWORD_REALTIME_FILE`, `SPEECH_DB_PASSWORD_HOUSEKEEPER_FILE` | by `roles grant`, when it sets that role's password |
 | `HF_TOKEN_FILE` | by `models install`, when it needs the token |
 
 The rules are the same for all of them. The file wins over the variable without `_FILE`. A trailing
@@ -107,6 +107,7 @@ value it does not read, valid or not, never stops it. So one `.env` can serve ev
 | [Media](#media) | | media pool | | `MEDIA_SANDBOX` | |
 | [Models and engines](#models-and-engines) | | inference pool | | yes | `models` |
 | [Webhooks](#webhooks) | the secret key, the egress rules, `WEBHOOKS_ENABLED` and the per-tenant limits | | the secret key, the egress rules and delivery | | `tenants set --egress-allow`: `EGRESS_ALLOW_CIDRS` |
+| [Fetch by URL](#fetch-by-url) | yes | | yes | | `tenants set --url-fetch-prefixes`: `URL_FETCH_PREFIXES`, `URL_FETCH_ALLOW_HTTP_LOOPBACK` |
 | [Remote engines](#remote-engines) | yes | inference pool | | | `remote` |
 | [Retention](#retention) | yes | | yes | | `tenants set` |
 | [Housekeeper](#housekeeper) | | | yes | | |
@@ -397,6 +398,28 @@ for what clients see and [Outbound requests](../security/egress.md) for the egre
 
 The secret key is a secret: give it like `DATABASE_PASSWORD`, never in an image. Losing it makes
 the stored signing secrets unreadable: set a new key and rotate every endpoint's secret.
+
+## Fetch by URL
+
+Added in 0.4.0; see [Fetch by URL](fetch-by-url.md). Read by the API (it checks a URL when a file is
+created) and the housekeeper (it checks again and downloads). Give both the same values, and
+`SPEECH_SECRET_KEY`, which seals the URL. Without the key the API answers `503
+url_fetch_unavailable` and the housekeeper fetches nothing.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `URL_FETCH_ENABLED` | `false` | Accept a URL on `POST /v1/files` and fetch it. Off: `422 url_not_allowed` |
+| `URL_FETCH_PREFIXES` | empty | What may be fetched: comma-separated prefixes such as `https://media.example.com/in/`, each ending in `/`. Empty: nothing |
+| `URL_FETCH_TENANT_DEFAULT` | `none` | What a tenant without its own list (`tenants set --url-fetch-prefixes`) may fetch: `none` nothing, `inherit` every prefix above |
+| `URL_FETCH_ALLOW_CIDRS` | empty | Private, loopback or link-local networks (comma-separated CIDRs) a fetch may reach. Separate from `EGRESS_ALLOW_CIDRS`. Cloud metadata addresses stay refused |
+| `URL_FETCH_ALLOW_HTTP_LOOPBACK` | `false` | Accept `http://` prefixes whose host is loopback (that also need `URL_FETCH_ALLOW_CIDRS=127.0.0.0/8` or `::1/128`). For development |
+| `URL_FETCH_MAX_BYTES` | `2147483648` | The largest file, in bytes (at least 1024) |
+| `URL_FETCH_TIMEOUT_SECS` | `1800` | One whole attempt (5 to 21600) |
+| `URL_FETCH_READ_TIMEOUT_SECS` | `30` | One step of an attempt: connect, TLS, the answer's head, each read (1 to 600) |
+| `URL_FETCH_MAX_ATTEMPTS` | `3` | Attempts before the fetch fails (1 to 10) |
+| `URL_FETCH_CONCURRENCY` | `2` | Fetches one housekeeper runs at once (1 to 32) |
+| `URL_FETCH_POLL_SECS` | `5` | How often the housekeeper looks for due fetches (above 0, at most 300) |
+| `URL_FETCH_MAX_AGE_SECS` | `86400` | The retention sweep fails a fetch still pending after this long (3600 to 2592000). Never less than all attempts with their waits can take |
 
 ## Remote engines
 

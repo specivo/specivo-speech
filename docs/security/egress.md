@@ -2,14 +2,15 @@
 
 Added in 0.2.0. The requests the service makes on a client's behalf are
 [webhook](../integrators/webhooks.md) deliveries (a tenant chooses a URL and the housekeeper POSTs to
-it), fetches by URL (since 0.4.0, also by the housekeeper) and, only when the operator turns them
+it), [fetches by URL](#fetches-by-url) (since 0.4.0, also by the housekeeper) and, only when the operator turns them
 on, the inference daemon's calls to [remote engines](#remote-engines) (since 0.4.0). A URL chosen by a client is an invitation to server-side request forgery (SSRF): aiming the
 housekeeper at the database, the cloud's metadata service or an admin page on the private network.
 These rules keep a webhook on the public internet unless the operator says otherwise.
 
 ## The rules
 
-They are checked when an endpoint is registered or its URL changed (a refusal is `422` on
+The rules of webhooks; [fetches by URL](#fetches-by-url) and [remote engines](#remote-engines) build
+on them. They are checked when an endpoint is registered or its URL changed (a refusal is `422` on
 `url`), and again before every attempt, because DNS answers and settings change.
 
 - **`https` only.** Plain `http` only with `WEBHOOK_ALLOW_HTTP_LOOPBACK=true`, and only when
@@ -17,7 +18,7 @@ They are checked when an endpoint is registered or its URL changed (a refusal is
 - **Every resolved address must be public.** The host is resolved once, within the attempt's
   deadline, and every address it resolves to is checked. Refused: loopback, private ranges
   (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), link-local, carrier-grade NAT
-  (`100.64/10`), multicast, reserved, documentation and unspecified addresses, and the same
+  (`100.64/10`), multicast, reserved, documentation, unspecified and IPv6 site-local (`fec0::/10`) addresses, and the same
   hidden inside IPv6 (IPv4-mapped, IPv4-compatible, 6to4, Teredo, NAT64), which are judged by
   the IPv4 address they carry.
 - **Connect to the checked address.** The connection goes to one of the addresses just checked,
@@ -40,9 +41,9 @@ They are checked when an endpoint is registered or its URL changed (a refusal is
   housekeeper's `WEBHOOK_CONCURRENCY` for one tenant, so one tenant's slow or hanging receivers
   cannot hold every other tenant's deliveries. Host lookups run in a pool of their own, with
   the attempt's deadline.
-
-Not limited yet: how often a key calls `POST .../test` or `POST .../redeliver` (each makes one
-request to the tenant's own endpoint). Give the `webhooks` scope to the keys that need it.
+- **Bounded test sends.** `POST .../test` and `POST .../redeliver` each make a request to the tenant's
+  own endpoint. One tenant gets `WEBHOOK_SENDS_PER_MINUTE` (10) of them together, over all API
+  processes. Give the `webhooks` scope only to the keys that need it.
 
 Errors never name the addresses the host resolved to. At registration, a host that does not
 resolve and one that resolves to a refused address get the same answer, so a client cannot use
@@ -92,14 +93,14 @@ specivo-speech tenants set north --egress-allow default        # back to the dep
 ## Where the requests come from
 
 Since 0.2.0, deliveries are sent only by the housekeeper (`specivo-speech housekeeper`), never
-by the API, the inference daemon or the media worker. The housekeeper loads no model and reads
-no audio, so the one process that reaches out holds the least. The compose examples give only
+by the API, the inference daemon or the media worker. The housekeeper loads no model and
+decodes no audio, so the one process that reaches out holds the least. The compose examples give only
 the housekeeper a way out (the `default` network); the inference daemon and the media worker sit
 on internal networks with PostgreSQL only (with S3, also a network that reaches the store). The
 one exception is the inference daemon with remote engines on (below): it then needs a way out
 to the vendors, and only to them.
 Firewall rules for the housekeeper should allow outbound `443` (and whatever ports your
-receivers use), and nothing on the private networks it does not need.
+receivers and fetch prefixes use), and nothing on the private networks it does not need.
 `WEBHOOK_DELIVERY_ENABLED=false` on the housekeeper turns delivery off for the deployment.
 
 ## Signed and content-free
@@ -117,10 +118,31 @@ The delivery log keeps the status code, an error code and the first 200 characte
 answer, never the request headers or signatures. Server logs carry delivery, endpoint and
 tenant ids, never URLs, bodies or secrets.
 
-## What's next
+## Fetches by URL
 
-- [Webhooks](../integrators/webhooks.md)
-- [Settings](../operators/settings.md#webhooks)
+Added in 0.4.0, off by default (`URL_FETCH_ENABLED`). A client names a URL on `POST /v1/files` and
+the housekeeper downloads it ([Fetch by URL](../operators/fetch-by-url.md)). Here the answer is kept
+and the client can read it, so the rules are stricter than for a webhook:
+
+- **Two allow-lists.** A URL must lie under a prefix the operator lists for the deployment and under
+  one of the tenant. Both lists are empty by default. The URL is checked when it is submitted,
+  before every attempt and after every redirect.
+- **The same address checks.** `https` only, the host resolved once, every address checked, the
+  connection made to a checked address, metadata addresses always refused. Private networks are
+  opened by `URL_FETCH_ALLOW_CIDRS` alone: what `EGRESS_ALLOW_CIDRS` and `--egress-allow` open for
+  webhooks stays closed to fetches. The API does not resolve the host, so its answers say nothing
+  about internal names.
+- **At most 3 redirects**, each checked like the first URL and never to another scheme.
+- **Nothing of the deployment is sent.** No cookies, credentials or proxy settings: only the URL and
+  a `User-Agent` with the service's name and version.
+- **Bounded.** Time per attempt and per step, size and attempts have limits, and the tenant's
+  storage quota holds while the body arrives. A compressed body is refused, so nothing is unpacked.
+- **The URL is kept secret**, since it may hold a token: sealed with a key derived from
+  `SPEECH_SECRET_KEY`, erased when the fetch ends, and never in an answer, a log line or the audit
+  log.
+
+The stored file is as untrusted as an upload: only the media worker's
+[sandbox](media-sandbox.md) opens it.
 
 ## Remote engines
 
@@ -135,3 +157,10 @@ reach `REMOTE_ENGINES_ALLOW_CIDRS`. Give the inference daemons a network with a 
 TCP 443 of the vendors only (`deploy/cpu-server/compose.remote-engines.yml` is an optional
 overlay with such a network, `speech-remote0`, to narrow in the host's firewall). See
 [Remote engines](../operators/remote-engines.md).
+
+## What's next
+
+- [Webhooks](../integrators/webhooks.md)
+- [Fetch by URL](../operators/fetch-by-url.md)
+- [Remote engines](../operators/remote-engines.md)
+- [Settings](../operators/settings.md#webhooks)

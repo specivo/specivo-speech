@@ -18,4 +18,7 @@ quotas](integrators/limits.md)), `GET /v1/edits/{id}/time-map` ([Edits](integrat
 `GET /metrics` on the service port with an `operator` key. The `RateLimit` and `RateLimit-Policy`
 response headers are described once, as components of the document.
 
+Added in 0.4.0: a JSON body on `POST /v1/files` ([Fetch by URL](integrators/fetch-by-url.md)) and the
+`/v1/vendor-credentials` routes ([Remote engines](operators/remote-engines.md#credentials)).
+
 <!-- openapi-reference -->

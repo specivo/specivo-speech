@@ -28,7 +28,7 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" \
 | The first request failed (any 4xx or 5xx) | Nothing is remembered: the key is free, and a retry runs afresh |
 
 "The same request" means the same route, the same fields and, for an upload, the same content
-size and SHA-256.
+size and SHA-256 (for a [fetch by URL](fetch-by-url.md), the same URL).
 
 ## Retrying well
 

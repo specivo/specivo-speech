@@ -8,8 +8,8 @@ explains it. The reasons behind the rules are on [Security model](../security/in
 No images are published. Build them from a release tag, never from a branch:
 
 ```sh
-git checkout v0.3.0
-docker build --target cpu -t specivo/specivo-speech:0.3.0-cpu .
+git checkout v0.4.0
+docker build --target cpu -t specivo/specivo-speech:0.4.0-cpu .
 ```
 
 - **Check the release.** Each GitHub release carries signed CycloneDX SBOMs with build
@@ -23,7 +23,7 @@ docker build --target cpu -t specivo/specivo-speech:0.3.0-cpu .
 
     ```sh
     trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
-      --exit-code 1 specivo/specivo-speech:0.3.0-cpu
+      --exit-code 1 specivo/specivo-speech:0.4.0-cpu
     ```
 
     `make trivy-image TARGET=api` (or `cpu`, or `cuda`) builds one target with its default
@@ -49,6 +49,8 @@ docker build --target cpu -t specivo/specivo-speech:0.3.0-cpu .
   list it in `FORWARDED_ALLOW_IPS`, so the failed-key throttle sees each client's address.
 - A deployment shared by several tenants: set `EGRESS_TENANT_DEFAULT=none` and give each tenant
   that needs a private webhook receiver its own allowance ([Outbound requests](../security/egress.md)).
+- Keep [fetch by URL](fetch-by-url.md) off unless you need it. With it on, list narrow prefixes, and
+  give each tenant its own instead of `URL_FETCH_TENANT_DEFAULT=inherit`.
 - Settings: [Settings](settings.md).
 
 ## Database

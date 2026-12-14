@@ -33,7 +33,9 @@ is deleted.
 ## Choosing a period per request
 
 - **`ttl_seconds`** (a form field of `POST /v1/files`): delete the upload this many seconds after
-  the upload, at least 60. Use it for files you must not keep longer than a fixed time.
+  the upload, at least 60. Use it for files you must not keep longer than a fixed time. For a
+  [fetch by URL](fetch-by-url.md) it is a field of the JSON body, and the count starts with the
+  request, not with the end of the download.
 
   ```sh
   curl -s -H "Authorization: Bearer $SPEECH_KEY" \

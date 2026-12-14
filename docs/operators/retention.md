@@ -45,7 +45,8 @@ get the new cap.
 Clients can choose a period per request, also up to the cap:
 
 - `ttl_seconds` on `POST /v1/files`: the upload is deleted that many seconds after the upload,
-  whether jobs used it or not (60 seconds at least).
+  whether jobs used it or not (60 seconds at least). For a [fetch by URL](fetch-by-url.md) the count
+  starts with the request.
 - `retention.transcript_days` on `POST /v1/transcriptions`.
 
 A value above the cap is refused with `422 invalid_params`, code `out_of_range`. See
@@ -56,7 +57,8 @@ A value above the cap is refused with `422 invalid_params`, code `out_of_range`.
 `specivo-speech housekeeper` is the process that deletes by time. Every compose example runs one
 (`housekeeper`, or `speech-housekeeper` in `cpu-server`). It loads no model, runs no job, and
 needs the database, the blob store (the `blobs` volume with `BLOB_STORE=local`) and a way out to
-webhook receivers. It also delivers webhooks ([Outbound requests](../security/egress.md)).
+webhook receivers. It also delivers webhooks and, since 0.4.0, fetches files by URL
+([Outbound requests](../security/egress.md)).
 
 Every `HOUSEKEEPER_SWEEP_SECS` (300 by default) its retention sweep does these steps in order.
 Each step works through everything due, `HOUSEKEEPER_SWEEP_BATCH` rows at a time. A run stops
@@ -67,7 +69,8 @@ rest of the run, and the others go on.
 1. **Tenant purges** are carried out first (see below), so a tenant being deleted never waits
    behind a backlog of expiries.
 2. **Files** whose expiry has passed are deleted with their recognition audio, and then their
-   blobs.
+   blobs. Fetches by URL pending for longer than `URL_FETCH_MAX_AGE_SECS` are then ended, with
+   their stored URL ([Fetch by URL](fetch-by-url.md); added in 0.4.0).
 3. **Transcripts** whose expiry has passed lose their content. The row stays as a tombstone, so
    reading the transcript answers `410 transcript_expired`.
 4. **Job records** whose expiry has passed and whose transcript is gone are deleted, with

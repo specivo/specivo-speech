@@ -49,7 +49,8 @@ curl -s -H "Authorization: Bearer $SPEECH_KEY" \
 
 The answer is `201` with the file resource; keep its `id`. Any audio or video container that
 ffmpeg reads with an audio stream works. The file is probed by a worker when a job first uses
-it, not at upload.
+it, not at upload. When the file already lies on a server, the deployment may download it for you:
+send its URL instead of its bytes ([Fetch by URL](fetch-by-url.md), added in 0.4.0).
 
 ## 3. Create a transcription job
 
@@ -154,6 +155,7 @@ The complete contract is the [API reference](../api-reference.md), generated fro
 - [Following a job](polling.md)
 - [Webhooks](webhooks.md): be told when a job ends
 - [Rate limits and quotas](limits.md): limits, `429` answers, your usage (added in 0.3.0)
+- [Fetch by URL](fetch-by-url.md): create a file from a URL (added in 0.4.0)
 - [Conversions](conversions.md): playback copies, recognition audio, archive copies (added in 0.2.0)
 - [Retention](retention.md): how long uploads, outputs and transcripts are kept; deleting early (added in 0.2.0)
 - [Edits](edits.md): silence, beep or cut time ranges, verified; time maps; deleting the source
