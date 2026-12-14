@@ -16,7 +16,7 @@ where the figures come from, per device:
 - `measured: true` on the model you measured on that device;
 - `measured_as: <id>` on the other models of its class, naming the model you measured (the
   catalogue refuses an id that is not another entry measured on the same device);
-- neither for an estimate (the CUDA figures today).
+- neither for an estimate (on CUDA today: GigaAM, the voice activity model, the 1B aligners).
 
 `GET /v1/capabilities` shows both fields for every device of a model.
 
@@ -65,6 +65,11 @@ over the loaded model). The catalogue's `memory_mb` is `after_load_mb` plus a ma
   worker also returns freed memory after each job (`malloc_trim`), so the resident memory between
   jobs is lower than on macOS.
 - **CUDA.** The script reads the process's resident memory, which does not show a card's memory:
-  it measures the CPU. The CUDA figures of the catalogue are estimates (not marked `measured`)
-  until someone reads them from the card (`nvidia-smi`, or `torch.cuda.max_memory_allocated`)
-  with the same two steps, loaded and decoding.
+  it measures the CPU. For a card, read `nvidia-smi` every few hundredths of a second while the
+  model loads and decodes, with nothing else on the card. `memory_mb` is what the process still
+  holds after its first inputs, because torch keeps what it once took until the model is unloaded;
+  `decode_mb` is the highest reading above that. For a torch model that shares its process with a
+  Whisper model, take off the CUDA context (about 530 MB), which Whisper's figure already has. The
+  catalogue's figures come from an H100 with float16 and Whisper's default batch of 16, on up to
+  ten minutes of speech (pyannote: an hour), plus about 10 %. Measure a Whisper model on a language
+  with many tokens per second of speech, such as Thai: English alone gives too low a figure.

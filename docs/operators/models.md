@@ -262,7 +262,7 @@ system, so its resident memory between jobs is lower. An overlay that corrects t
 `measured_as` the overlay writes itself must name a model measured on that device. Each device of a model in
 `GET /v1/capabilities` says where its figures come from: `measured` true for the model that was
 measured, `measured_as` (added in 0.3.0) naming that model for the others of its class, neither
-for an estimate. The CUDA figures are estimates. In MB, loaded plus decode (Whisper's decode is for a batch of 16):
+for an estimate. In MB on a CPU, loaded plus decode (Whisper's decode is for a batch of 16):
 
 | Model class | Entries | Loaded | Decode |
 |---|---|---|---|
@@ -290,6 +290,31 @@ uses up the figure's margin at an hour. For longer recordings with speakers, add
 budget. A recogniser's decode
 figure includes the voice activity pass before it. How to measure a model of your own:
 [Measuring a model's memory](../development/measuring-model-memory.md).
+
+On a CUDA card the figures are measured on an NVIDIA H100 with float16 and a Whisper batch of 16,
+with the same margin:
+
+| Model class | Loaded | Decode |
+|---|---|---|
+| `whisper-base` | 950 | 750 |
+| `whisper-small` | 1450 | 2550 |
+| `whisper-medium` | 2850 | 4300 |
+| `whisper-large-v3-turbo` | 3050 | 3800 |
+| `whisper-large-v3` | 4850 | 7350 |
+| `whisper-th-large-v3-combined` | 4850 | 7350 |
+| `pyannote-community-1` | 2450 | 0 |
+| base wav2vec2 aligner | 1150 | 0 |
+| large and XLS-R 300M aligners | 2150 | 0 |
+
+Whisper's decode memory also depends on the language: Thai needs more tokens than English for the
+same speech, and large-v3 took about 1.8 GB more for it. The figures of large-v3 and the Thai model
+are for Thai; the others were measured on English and carry a calculated allowance.
+
+The aligners and pyannote keep their working memory on the card until they are unloaded, so it
+counts as loaded. Their figures leave out the CUDA context, which a Whisper model on the same card
+already counts: add about 0.5 GB when none shares it. GigaAM (2000), the voice activity model (50) and the 1B aligners (5000) are
+estimates on CUDA. [The GPU machine](gpu-machine.md#memory-on-the-gpu-machine) says what fits which
+card.
 
 A job whose language is detected may need several recognisers (each detected language is routed
 to its own, for example Thai to `whisper-th-large-v3-combined` when it is installed). They load

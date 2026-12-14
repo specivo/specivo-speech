@@ -83,6 +83,25 @@ that names both revisions and the command to run.
   (`remote tenant NAME --own-credentials on`); a tenant's credential can only use a listed
   endpoint, and its region is the listed one.
 
+### Memory on a CUDA card
+
+The catalogue's CUDA figures are now measured, and state the decode memory too
+([the figures](operators/models.md#the-catalogues-memory-figures)). A model is offered only when both
+together fit the budget, 90 % of the card by default, and every Whisper model now counts for more than
+its old estimate. At the default `WHISPER_BATCH_SIZE` of 16 the daemon leaves out, and names in its
+log:
+
+- `whisper-large-v3` and `whisper-th-large-v3-combined` on a card of 12 GB or less: set
+  `WHISPER_BATCH_SIZE=12` on 12 GB, `8` on 11 GB;
+- `whisper-medium` and `whisper-large-v3-turbo` on a 6 GB card, `whisper-small` on 4 GB: set `8`.
+
+On a 16 GB card, `whisper-large-v3` with a large aligner and the speaker model no longer stays loaded
+together, so each job loads models again; `WHISPER_BATCH_SIZE=8` avoids that. An overlay that sets a
+CUDA `memory_mb` from the old estimates must be checked: add its `decode_mb`.
+
+The model pool now also keeps the decode memory free for a model that is already loaded, on every
+device, so a worker whose budget is tight may unload idle models more often.
+
 ## Upgrading to 0.3.0
 
 0.3.0 adds quotas and admission control, metrics and tracing, the audit log, a database role

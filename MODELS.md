@@ -59,8 +59,8 @@ A transcription that no installed model can serve is refused when it is submitte
 
 `whisper-th-large-v3-combined` is a Transformers checkpoint: `models install` converts it to
 CTranslate2 (int8 for CPU, float16 for CUDA; give `--device` of the workers that run it). The
-conversion needs about 4 GB of memory beyond the download (3.2 GB); the model needs about 10 GB of
-GPU memory, like Whisper large-v3. Its chunks are at most 20 s (`max_chunk_ms: 20000`), not
+conversion needs about 4 GB of memory beyond the download (3.2 GB); the model needs about 12 GB of
+GPU memory while it decodes, with the default batch. Its chunks are at most 20 s (`max_chunk_ms: 20000`), not
 Whisper's full 30 s window: when speech fills a whole window to its end, this model drops or
 invents the last sentence.
 
@@ -86,12 +86,12 @@ A rule whose model no running worker has is passed over. Pins (`models.recogniti
 | Id | Languages | Tier | Size | Memory (loaded + decode) | Weights licence | Use |
 |---|---|---|---|---|---|---|
 | `gigaam-v4-ctc` | ru | balanced | 472 MB | cuda 2.0 GB, cpu 1.45 GB + 0.95 GB decode (measured) | MIT | commercial |
-| `whisper-th-large-v3-combined` | th | accurate | 3.22 GB | cuda 10.0 GB, cpu 2.9 GB + 10.2 GB decode (measured as large-v3) | Apache-2.0 | commercial |
-| `whisper-base` | 99 languages | fast | 148 MB | cuda 1.0 GB, cpu 0.65 GB + 5.0 GB decode (measured) | MIT | commercial |
-| `whisper-small` | 99 languages | fast | 486 MB | cuda 2.0 GB, cpu 1.15 GB + 8.4 GB decode (measured) | MIT | commercial |
-| `whisper-medium` | 99 languages | balanced | 1.53 GB | cuda 4.0 GB, cpu 1.95 GB + 8.9 GB decode (measured) | MIT | commercial |
-| `whisper-large-v3-turbo` | 100 languages | balanced | 1.62 GB | cuda 6.0 GB, cpu 2.05 GB + 8.7 GB decode (measured) | MIT | commercial |
-| `whisper-large-v3` | 100 languages | accurate | 3.09 GB | cuda 10.0 GB, cpu 2.9 GB + 10.2 GB decode (measured) | MIT | commercial |
+| `whisper-th-large-v3-combined` | th | accurate | 3.22 GB | cuda 4.85 GB + 7.35 GB decode (measured), cpu 2.9 GB + 10.2 GB decode (measured as large-v3) | Apache-2.0 | commercial |
+| `whisper-base` | 99 languages | fast | 148 MB | cuda 0.95 GB + 0.75 GB decode (measured), cpu 0.65 GB + 5.0 GB decode (measured) | MIT | commercial |
+| `whisper-small` | 99 languages | fast | 486 MB | cuda 1.45 GB + 2.55 GB decode (measured), cpu 1.15 GB + 8.4 GB decode (measured) | MIT | commercial |
+| `whisper-medium` | 99 languages | balanced | 1.53 GB | cuda 2.85 GB + 4.3 GB decode (measured), cpu 1.95 GB + 8.9 GB decode (measured) | MIT | commercial |
+| `whisper-large-v3-turbo` | 100 languages | balanced | 1.62 GB | cuda 3.05 GB + 3.8 GB decode (measured), cpu 2.05 GB + 8.7 GB decode (measured) | MIT | commercial |
+| `whisper-large-v3` | 100 languages | accurate | 3.09 GB | cuda 4.85 GB + 7.35 GB decode (measured), cpu 2.9 GB + 10.2 GB decode (measured) | MIT | commercial |
 
 ### Voice activity
 
@@ -103,7 +103,7 @@ A rule whose model no running worker has is passed over. Pins (`models.recogniti
 
 | Id | Languages | Tier | Size | Memory (loaded + decode) | Weights licence | Use |
 |---|---|---|---|---|---|---|
-| `pyannote-community-1` | - | - | 33 MB | cuda 1.5 GB, cpu 0.15 GB + 5.2 GB decode (measured) | CC-BY-4.0 | commercial |
+| `pyannote-community-1` | - | - | 33 MB | cuda 2.45 GB (measured), cpu 0.15 GB + 5.2 GB decode (measured) | CC-BY-4.0 | commercial |
 
 ### Aligners (word timings)
 
@@ -165,7 +165,8 @@ wav2vec2 aligners: 1.15 GB loaded + 0.65 GB decode; the 1.26 GB large and XLS-R 
 1.85 GB + 0.9 GB; the 3.85 GB 1B aligners: 4.6 GB + 0.9 GB). One model per class was measured
 (`wav2vec2-base-960h-en`, `wav2vec2-large-xlsr-53-russian`, `nb-wav2vec2-1b-bokmaal-v2`,
 `whisper-large-v3`); the catalogue marks the others of the class with `measured_as`, naming it.
-The CUDA figures are estimates.
+The CUDA figures marked measured come from an H100 with float16; the base aligners hold 1.15 GB
+there and the large ones 2.15 GB. The others are estimates.
 [Measuring a model's memory](docs/development/measuring-model-memory.md) says how. A deployment changes
 or adds entries with a catalogue overlay (`MODELS_OVERLAY_DIR`).
 
