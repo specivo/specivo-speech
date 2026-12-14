@@ -242,10 +242,6 @@ class Stack:
             "SPEECH_SECRET_KEY": secrets.token_urlsafe(48),
             "MODELS_HOST_DIR": str(self.models_dir),
             "REALTIME_MODELS": MODELS[0],
-            # At the catalogue's batch of 16, whisper-base's decode (5000 MB on the CPU) does not fit
-            # the 3.9 GB Docker VM's budget, so the worker would not register it. The cpu-server
-            # example sets the same batch.
-            "WHISPER_BATCH_SIZE": "4",
             # Every fixed network name of the examples, moved under the run's project name.
             "SPEECH_DB_NETWORK": self.network_name("db"),
             "SPEECH_DAEMON_DB_NETWORK": self.network_name("daemon_db"),

@@ -1,8 +1,8 @@
 # Getting started
 
 This page runs Specivo Speech on your machine with the development stack from the repository,
-installs two small models, and transcribes a file. You need Docker with Compose, `make`, `curl`
-and about 5 GB of disk for the images and models.
+installs two small models, and transcribes a file. You need Docker with Compose, `make`, `curl`,
+8 GB of memory and about 5 GB of disk for the images and models.
 
 ## 1. Start the stack
 

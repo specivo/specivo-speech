@@ -634,7 +634,7 @@ OVERRIDES: dict[tuple[str, str], dict[str, frozenset[str]]] = {
         "2": frozenset({"cpu-server"}),
     },
     ("daemon", "WHISPER_BATCH_SIZE"): {
-        "4": frozenset({"cpu-server"}),
+        "4": frozenset({"cpu-server", "local"}),
     },
     ("daemon", "WHISPER_THREADS"): {
         "2": frozenset({"cpu-server"}),
@@ -758,7 +758,10 @@ REASONS: dict[str, str] = {
     ),
     "TORCH_NUM_THREADS": "the torch threads of the cpu-server's cpus limit: fixed with the limit",
     "REALTIME_MEMORY_BUDGET_MB": "the memory budget of the realtime worker under its mem_limit: fixed with the limit",
-    "WHISPER_BATCH_SIZE": "the batch of the daemon's Whisper under its mem_limit: fixed with the limit",
+    "WHISPER_BATCH_SIZE": (
+        "the batch of the daemon's Whisper on a CPU: more needs much memory and gives no speed; on the "
+        "cpu-server it is fixed with the mem_limit"
+    ),
     "WORKER_MEMORY_BUDGET_MB": "the budget of the daemon under its mem_limit: fixed with the limit",
     "METRICS_PORT": "the probe port of every process: on its internal metrics network only",
     "METRICS_HOST": "the probe port listens on every interface of its container",

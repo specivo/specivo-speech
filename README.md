@@ -49,8 +49,8 @@ inference workers, or a GPU machine that joins an always-on deployment.
 
 ## Quick start on a CPU
 
-You need Docker with Compose, `make`, `curl`, and about 5 GB of disk for the images and two small
-models. The first build of the images takes a while.
+You need Docker with Compose, `make`, `curl`, 8 GB of memory, and about 5 GB of disk for the images
+and two small models. The first build of the images takes a while.
 
 ```sh
 git clone https://github.com/specivo/specivo-speech.git
