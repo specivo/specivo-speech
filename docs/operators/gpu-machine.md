@@ -185,10 +185,10 @@ a live worker waits. A new one is accepted only while its models are known: with
 
 ## Memory on the GPU machine
 
-The CUDA budget is `WORKER_GPU_MEMORY_BUDGET_MB` (0: 90 % of the card). Whether CTranslate2
-releases a model's CUDA memory when the pool unloads it has not been checked on a card for this
-release; if the card's memory does not go down after `MODEL_IDLE_UNLOAD_SECS`, restarting the
-daemon frees it.
+The CUDA budget is `WORKER_GPU_MEMORY_BUDGET_MB` (0: 90 % of the card). A model that is unloaded,
+after `MODEL_IDLE_UNLOAD_SECS` or to make room for another, gives its memory on the card back. What
+stays until the daemon ends is the CUDA context of the process and its libraries, about 0.5 to
+0.8 GB: `nvidia-smi` shows it although no model is loaded.
 
 ## What's next
 

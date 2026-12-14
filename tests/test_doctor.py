@@ -139,6 +139,18 @@ def test_mounted_sockets(tmp_path: Path, monkeypatch, mounted_socket) -> None:
     assert host.mounted_sockets(tmp_path / "none").status is SKIP
 
 
+def test_the_nvidia_drivers_sockets_are_no_failure(tmp_path: Path, monkeypatch, mounted_socket) -> None:
+    """The NVIDIA container runtime mounts its daemon's socket into every container with a card."""
+    top, mounts = mounted_socket
+    driver = top / "run" / "s.sock"
+    monkeypatch.setattr(host, "_RUNTIME_SOCKETS", frozenset({str(driver)}))
+    mounts(driver)
+    assert host.mounted_sockets(tmp_path).status is PASS
+    (top / "other").symlink_to(driver)  # another path to a socket still counts
+    mounts(driver, top / "other")
+    assert host.mounted_sockets(tmp_path).status is FAIL
+
+
 def test_a_plain_hosts_own_sockets_are_no_failure(tmp_path: Path, monkeypatch, mounted_socket) -> None:
     top, mounts = mounted_socket
     _as_user(monkeypatch, os.geteuid() + 1)
