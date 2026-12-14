@@ -74,7 +74,8 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 22 to 30 minutes, by the runner GitHub gives.
+    timeout-minutes: 60
     # The test database of deploy/test/compose.yml (TLS on, port 5455), as `make test-db-up`:
     # a service container cannot take the server's command-line settings.
     env:
@@ -113,7 +114,7 @@ jobs:
   # which the other jobs use, is another version.
   test-media:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     container:
       image: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
     env:
