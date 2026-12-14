@@ -274,6 +274,10 @@ services:
       MODELS_READ_ONLY: "true"
       DEVICE: cpu
       COMPUTE_TYPE: int8
+      # Chunks Whisper decodes at once. The default, 16, needs about 8 GB of working memory with
+      # whisper-small, so a machine with 8 GB would not offer the model at all. 4 needs about
+      # 2 GB and costs a CPU no speed.
+      WHISPER_BATCH_SIZE: 4
       WORKER_POOLS: ${DAEMON_WORKER_POOLS:-inference}   # no ffmpeg here: uploads are decoded in the media service
     # Read-only root. Models are read from /models, results go to the blob store; with S3 the
     # copy of a job's input is on this disk-backed volume. /tmp: small library caches.
