@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import gc
+import importlib
+import importlib.abc
+import importlib.machinery
 import sys
 import types
 import weakref
@@ -51,10 +54,38 @@ def _whisper(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, _FrameKeeper]:
     return whisper.WhisperRecognizer(), library
 
 
+class _KeepingFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Finds an empty module ``name``, and keeps the frames of its first import for ever."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.kept: list[types.FrameType] = []
+
+    def find_spec(self, name: str, path: Any = None, target: Any = None) -> Any:
+        if name != self.name:
+            return None
+        self.kept.append(sys._getframe())
+        return importlib.machinery.ModuleSpec(name, self)
+
+    def create_module(self, spec: Any) -> None:
+        return None
+
+    def exec_module(self, module: Any) -> None:
+        return None
+
+
 def _aligner(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, _FrameKeeper]:
-    library = _FrameKeeper("whisperx", load_align_model=lambda **kw: (_Weights(), {}))
+    name = "whisperx.alignment"
+
+    def load_align_model(**kwargs: Any) -> Any:
+        importlib.import_module(name)  # as whisperx does: not before its first use
+        return _Weights(), {}
+
+    library = _FrameKeeper("whisperx", load_align_model=load_align_model)
     monkeypatch.setitem(sys.modules, "whisperx", library)
-    monkeypatch.setitem(sys.modules, "whisperx.alignment", types.ModuleType("whisperx.alignment"))
+    monkeypatch.setitem(sys.modules, name, types.ModuleType(name))  # so that the end of the test removes it
+    monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_KeepingFinder(name), *sys.meta_path])
     monkeypatch.setattr(align.installed, "require", lambda model, where: "/unused")
     monkeypatch.setattr(align.models_dir, "ensure_punkt", lambda settings: "")
     return align.Wav2Vec2Aligner(), library

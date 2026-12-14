@@ -54,6 +54,7 @@ def _load_backend(model: ModelEntry, device: str) -> DiarizeBackend:
     # The pipeline's directory (config.yaml and its models) installed by `models install`.
     path = installed.require(model, settings.models_dir)
     with models_dir.loading(f"the diarization pipeline {model.id}", model.id, settings):
+        # Never in a local variable here: the import's frames stay alive (``engines.whisper._load_backend``).
         return _Pipeline(DiarizationPipeline(model_name=str(path), token=None, device=device))
 
 

@@ -29,7 +29,7 @@ Each is `pass`, `warn`, `fail` or `skip` (not applicable here, e.g. not Linux).
 | `capabilities` | all | effective capabilities | the bounding set is not empty |
 | `seccomp_profile` | all | | the container runs without a seccomp filter |
 | `read_only_root` | all | | the root file system is writable |
-| `mounted_sockets` | all | a Unix socket is mounted in, or a mounted directory holds one (looked for three levels down; sockets of the process's own user do not count, unless it is root) | a mounted directory has more than 20,000 entries and none of the first 20,000 is a socket. Skipped outside a container |
+| `mounted_sockets` | all | a Unix socket is mounted in, or a mounted directory holds one (looked for three levels down; sockets of the process's own user do not count, unless it is root; nor do those of the NVIDIA driver's services, `/run/nvidia-persistenced/socket` and `/run/nvidia-fabricmanager/socket`, which come with the card) | a mounted directory has more than 20,000 entries and none of the first 20,000 is a socket. Skipped outside a container |
 | `network_reach` | all (shows interfaces and the default route) | | a media worker has a default route |
 | `scratch_dir` | daemon, media | `SCRATCH_DIR` is world-writable | |
 | `upload_spool` | api | `TMPDIR` is not a directory the process may write to (the API would not start) | less free room than one upload of `MAX_UPLOAD_BYTES` |
