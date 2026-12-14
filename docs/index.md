@@ -2,10 +2,12 @@
 
 Specivo Speech is a self-hosted speech-to-text HTTP service: batch transcription of audio and
 video files, and realtime recognition of short phrases, on a CPU or a GPU, with the models
-running on your own hardware. No audio leaves your deployment.
+running on your own hardware. No audio leaves your deployment unless you turn on a remote engine
+yourself.
 
 - **Batch transcription.** Upload a file, create a job, follow it, read the transcript as JSON
   with word times and speakers, or as WebVTT, SubRip or plain text.
+- **Upload or fetch.** Send the file, or give a URL from a list the operator allows.
 - **Languages detected and routed.** A file in an unknown language, or one that switches
   language, is identified and each language goes to its own recogniser and aligner.
 - **Realtime recognition** of short audio in one synchronous call (`POST /v1/recognize`), with
@@ -45,7 +47,7 @@ it works inside as much as how to call it.
 
 ## Status
 
-0.3.0 is the current release. Since 0.1.0, the first release, the `/v1` API and the transcript format only grow:
+0.4.0 is the current release. Since 0.1.0, the first release, the `/v1` API and the transcript format only grow:
 fields, endpoints and values are added, never removed or renamed, and the database schema
 changes only through new migrations ([Upgrading](upgrading.md)). Deployment, configuration and
 the compose examples may still change between releases. No container images are published: you
@@ -65,6 +67,42 @@ commit carries a `Signed-off-by` line (DCO). Report a vulnerability privately as
 [`SECURITY.md`](https://github.com/specivo/specivo-speech/blob/main/SECURITY.md) describes. The
 project follows a
 [code of conduct](https://github.com/specivo/specivo-speech/blob/main/CODE_OF_CONDUCT.md).
+
+## New in 0.4.0
+
+- **Fetch by URL:** create a file from a URL instead of an upload, from places the operator lists for
+  the deployment and for each tenant ([Fetch by URL](integrators/fetch-by-url.md)).
+- **Remote engines:** optional recognition at a vendor's speech API, off by default and allowed
+  separately for the deployment, the tenant, the key and the request
+  ([Remote engines](operators/remote-engines.md)).
+- **The local profile:** `specivo-speech local` runs the whole service in one process on SQLite, for
+  one person on one computer ([The local profile](operators/local-profile.md)).
+- **Your own database:** any PostgreSQL 19 server or the bundled one, directly or behind PgBouncer,
+  with TLS checks ([The database](operators/database.md)).
+- **Inference pools:** a GPU machine and a CPU server can each have a pool, and every transcription is
+  planned for the one that fits it best
+  ([A pool of its own](operators/gpu-machine.md#a-pool-of-its-own)).
+- **Conversions and edits:** custom output formats, one edited output per channel, and a transcript
+  for the edited file made from the original's ([Conversions](integrators/conversions.md#a-format-of-your-own),
+  [Edits](integrators/edits.md#the-outputs-transcript)).
+- **One timeline:** transcripts, conversions and edits count from the moment a player shows as 0, and
+  gaps count with their full length.
+- **Quotas:** storage reserved for expected outputs, fair shares of a full pool, parked jobs and kept
+  webhooks of a suspended tenant, and a `Retry-After` that follows the queue's pace
+  ([Quotas and limits](operators/quotas.md)).
+- **Retention:** usage records are deleted after 13 months by default
+  ([Usage records](operators/retention.md#usage-records)); a `transcript.deleted` event; files that
+  ask for no expiry notice.
+- **Hardening:** every secret can come from a file, read-only containers for the API and the CPU
+  workers, audit rows of operator commands that only the schema owner can write, and error log lines
+  without messages ([Hardening checklist](operators/hardening.md)).
+- **Observability:** a metrics network per service, series that start at 0, tracing in every image and
+  a span per webhook attempt ([Monitoring](operators/monitoring.md)).
+- **Measured memory** for models on CUDA cards ([Models](operators/models.md#the-catalogues-memory-figures)).
+
+Clients need no change. Operators stop the service for the migration and replace the compose files:
+read [Upgrading to 0.4.0](upgrading.md#upgrading-to-040) first, and the
+[changelog](https://github.com/specivo/specivo-speech/blob/main/CHANGELOG.md) for the full list.
 
 ## New in 0.3.0
 

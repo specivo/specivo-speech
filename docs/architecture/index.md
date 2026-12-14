@@ -13,7 +13,7 @@ routing, the realtime worker and the deployment profiles.
 | `specivo-speech api` | The HTTP API (`/v1`) | `speech_api` | PostgreSQL, blob store | Runs no model, ffmpeg or ffprobe |
 | `specivo-speech daemon` | Batch worker: claims jobs of its pools (`WORKER_POOLS`) | `speech_worker`; `speech_media` with the media pool only | PostgreSQL, blob store, models directory (read only) | ffmpeg for the `media` pool (a transcription's prepare stage, conversion and edit jobs), the engines and the model pool for the `inference` pool |
 | `specivo-speech realtime` | Synchronous recognition of short audio (`POST /v1/recognize`) with several pinned models | `speech_realtime` | PostgreSQL (key lookup and usage records), models directory (read only) | The engines of its pinned models, ffmpeg for decoding through pipes |
-| `specivo-speech housekeeper` | Added in 0.2.0. Webhook delivery, the retention sweep (expiry, tenant purges, `file.expiring` notices, the audit log's expiry), the blob sweep and the queue gauges | `speech_housekeeper` | PostgreSQL, blob store, webhook receivers (the only process that calls addresses chosen by tenants) | No model, no ffmpeg |
+| `specivo-speech housekeeper` | Added in 0.2.0. Webhook delivery, the retention sweep (expiry, tenant purges, `file.expiring` notices, the audit log's expiry), the blob sweep, the queue gauges and, since 0.4.0, fetches by URL | `speech_housekeeper` | PostgreSQL, blob store, webhook receivers and file servers (the only process that calls addresses chosen by tenants) | No model, no ffmpeg |
 | `specivo-speech local` | Added in 0.4.0. The API, recognize, an inference and a media worker and the housekeeper in one process, for one person on one computer ([One process on one computer](deployment.md#one-process-on-one-computer)) | none (SQLite) | its data directory | |
 | `specivo-speech migrate` | Applies the database schema (Alembic) and grants the process roles their rights again | schema owner | PostgreSQL | |
 | `specivo-speech tenants`, `keys`, `audit`, `roles` | Operator commands for tenants (including `tenants purge`, quotas and usage), API keys, the audit log and the process roles | schema owner | PostgreSQL | |
@@ -48,6 +48,7 @@ flowchart LR
   H["housekeeper<br/>webhooks, expiry,<br/>purges, blob sweep<br/>role speech_housekeeper"] --> D
   H --> B
   H -->|"signed HTTPS POST"| WR["Webhook receivers"]
+  FS["File servers<br/>(fetch by URL)"] -->|"HTTPS GET"| H
   OP["specivo-speech models install"] -->|"the only writer"| MD
   MIG["migrate, operator commands<br/>schema owner"] --> D
 ```
@@ -89,6 +90,7 @@ row in PostgreSQL:
 | `jobs` | The queue: status, pool, plan, stage records, lease, attempts, hand-backs, lease losses, cancel flag, result or error; since 0.3.0 its audio length for the quotas (`audio_ms`), the trace context of the request that made it (`trace_parent`) and the webhook endpoint it names |
 | `job_events` | A job's history (`created`, `claimed`, `prepared`, `handed_over`, `stage_finished`, `handed_back`, `lease_lost`, ...), shown by `GET /v1/jobs/{id}/events` |
 | `files` | Uploads, the prepared recognition copies derived from them and the outputs of conversion and edit jobs (added in 0.2.0), with the probe result and the expiry; deleted files stay as tombstones without name, client reference, metadata or checksum |
+| `url_fetches` | Added in 0.4.0. One row per [fetch by URL](../operators/fetch-by-url.md): the sealed URL (until the fetch ends), its host, the attempts, the next attempt, the lease of the housekeeper that runs it, and the last failure |
 | `deletion_receipts` | Added in 0.2.0. One row per deletion: cause (`api`, `job_delete`, `delete_source`, `retention`, `expiry`, `purge`), key or job, the file, transcript and job ids, counts, blobs to remove and removed. The audit trail of deletions |
 | `transcripts` | One row per transcript, with its expiry; the document itself is a zstd-compressed blob. An expired or deleted transcript stays as a tombstone (`410`) until its job record goes |
 | `usage_records` | One row per succeeded job and per answered realtime call: key, model, audio and compute time. Kept when a tenant is purged, deleted after `RETENTION_USAGE_MONTHS` (13). Since 0.3.0 they feed the audio quotas and `GET /v1/usage` |
@@ -119,8 +121,8 @@ row in PostgreSQL:
 - **Every tenant's data is filtered by tenant.** Repository functions take a tenant context and
   a statement guard checks every query in the tests. See
   [Tenants, keys and scopes](../security/tenants-and-keys.md).
-- **Only the housekeeper calls addresses tenants choose.** Since 0.2.0 webhook deliveries go out
-  from the housekeeper alone; the API, the daemons and the realtime worker reach only PostgreSQL
+- **Only the housekeeper calls addresses tenants choose.** Since 0.2.0 webhook deliveries, and
+  since 0.4.0 fetches by URL, go out from the housekeeper alone; the API, the daemons and the realtime worker reach only PostgreSQL
   and the blob store (an S3 endpoint when `BLOB_STORE=s3`), and only `models install` reaches the
   model hub. So the compose examples keep the daemons on internal networks. See
   [Outbound requests](../security/egress.md).

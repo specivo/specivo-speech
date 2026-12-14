@@ -34,10 +34,10 @@ Check out the release tag and build the three targets of the one `Dockerfile`:
 ```sh
 git clone https://github.com/specivo/specivo-speech.git
 cd specivo-speech
-git checkout v0.3.0
-docker build --target api  -t specivo/specivo-speech:0.3.0-api  .
-docker build --target cpu  -t specivo/specivo-speech:0.3.0-cpu  .
-docker build --target cuda -t specivo/specivo-speech:0.3.0-cuda .   # GPU hosts only
+git checkout v0.4.0
+docker build --target api  -t specivo/specivo-speech:0.4.0-api  .
+docker build --target cpu  -t specivo/specivo-speech:0.4.0-cpu  .
+docker build --target cuda -t specivo/specivo-speech:0.4.0-cuda .   # GPU hosts only
 ```
 
 | Target | Contains | Runs |
@@ -74,7 +74,7 @@ and ffmpeg on the `PATH`:
 ```sh
 git clone https://github.com/specivo/specivo-speech.git
 cd specivo-speech
-git checkout v0.3.0
+git checkout v0.4.0
 uv sync --frozen --extra server --extra s3 --extra daemon-cpu
 uv run specivo-speech --help
 ```

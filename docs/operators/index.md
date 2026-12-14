@@ -13,7 +13,7 @@ on [Security model](../security/index.md#what-the-operator-must-provide).
 | Media worker | `specivo-speech daemon` with `WORKER_POOLS=media` | One per few cores |
 | Inference worker | `specivo-speech daemon` with `WORKER_POOLS=inference` | One per GPU, or per few CPU cores |
 | Realtime worker | `specivo-speech realtime` | Optional, for synchronous recognition |
-| Housekeeper | `specivo-speech housekeeper` (added in 0.2.0): webhook delivery, retention and blob sweeps, tenant purges ([Retention and deletion](retention.md)) | One (a second one is safe) |
+| Housekeeper | `specivo-speech housekeeper` (added in 0.2.0): webhook delivery, retention and blob sweeps, tenant purges ([Retention and deletion](retention.md)), since 0.4.0 also fetches by URL ([Fetch by URL](fetch-by-url.md)) | One (a second one is safe) |
 | Everything in one process | `specivo-speech local` (added in 0.4.0): instead of all of the above and PostgreSQL, for one person on one computer ([The local profile](local-profile.md)) | One per data directory |
 | PostgreSQL | Version 19: your own server, or the bundled one of the compose examples, optionally behind PgBouncer ([The database](database.md)) | One server, shared by all processes |
 | Blob store | A directory every process mounts (one host), or an S3-compatible bucket | |
@@ -47,6 +47,8 @@ development passwords are accepted only with `ENVIRONMENT=development`.
 | Transcripts | `TRANSCRIPT_RENDERS_PER_TENANT`, `TRANSCRIPT_RENDER_CACHE_MB`, `TRANSCRIPT_RENDER_MAX_MB` |
 | Languages | `LANGUAGE_UNCERTAIN_SHARE`, `LANGUAGE_MIXED_SHARE`, `LANGUAGE_MIN_RUN_MS`, `LANGUAGE_MIN_CONFIDENCE`, `LANGUAGE_ISLAND_MS`, `LANGUAGE_ISLAND_CONFIDENCE`, `MAX_LANGUAGES` (added in 0.2.0) |
 | Webhooks | `SPEECH_SECRET_KEY`, `SPEECH_PREVIOUS_SECRET_KEYS`, `EGRESS_ALLOW_CIDRS`, `EGRESS_TENANT_DEFAULT`, `WEBHOOK_SENDS_PER_MINUTE`, `WEBHOOK_FILE_EXPIRING_HOURS` (added in 0.3.0), `WEBHOOK_DELIVERY_ENABLED`, `WEBHOOK_TIMEOUT_SECS`, `WEBHOOK_RETRY_SCHEDULE`, `WEBHOOK_CONCURRENCY`, `WEBHOOK_MAX_ENDPOINTS_PER_TENANT`, `WEBHOOK_DISABLE_AFTER_DAYS`, `WEBHOOK_DELIVERIES_KEEP_DAYS` (added in 0.2.0) |
+| Fetch by URL | `URL_FETCH_ENABLED`, `URL_FETCH_PREFIXES`, `URL_FETCH_TENANT_DEFAULT`, `URL_FETCH_ALLOW_CIDRS`, `URL_FETCH_MAX_BYTES`, `URL_FETCH_TIMEOUT_SECS`, `URL_FETCH_MAX_ATTEMPTS`, `URL_FETCH_CONCURRENCY` (added in 0.4.0; [Fetch by URL](fetch-by-url.md)) |
+| Remote engines | `REMOTE_ENGINES_ENABLED`, `REMOTE_ENGINES_ALLOW_CIDRS` (added in 0.4.0; [Remote engines](remote-engines.md)) |
 | Retention and the housekeeper | `RETENTION_SOURCE_HOURS`, `RETENTION_OUTPUT_DAYS`, `RETENTION_TRANSCRIPT_DAYS`, `RETENTION_JOB_DAYS`, `RETENTION_RECEIPT_DAYS` and their `_MAX_` caps, `HOUSEKEEPER_SWEEP_SECS`, `HOUSEKEEPER_SWEEP_BATCH`, `HOUSEKEEPER_SWEEP_MAX_SECS` (added in 0.2.0), `RETENTION_USAGE_MONTHS` (added in 0.4.0) |
 | Realtime | `REALTIME_MODELS`, `REALTIME_MEMORY_BUDGET_MB`, `REALTIME_GPU_MEMORY_BUDGET_MB`, `REALTIME_COMPUTE_TYPE`, `RECOGNIZE_MAX_SECONDS`, `RECOGNIZE_MAX_BYTES`, `RECOGNIZE_DEADLINE_SECONDS`, `RECOGNIZE_MAX_WAITING`, `REALTIME_SHARED_GATE` (added in 0.3.0) |
 | Reverse proxy | `ROOT_PATH`, `PROXY_HEADERS`, `FORWARDED_ALLOW_IPS` |
@@ -161,6 +163,7 @@ throttled key lookups, migrations, role grants) are kept apart from the logs, in
 - [Models](models.md)
 - [Blob storage](blob-storage.md)
 - [Retention and deletion](retention.md) (added in 0.2.0)
+- [Fetch by URL](fetch-by-url.md) (added in 0.4.0)
 - [Remote engines](remote-engines.md) (added in 0.4.0)
 - [Tenants and keys](tenants-and-keys.md)
 - [Production checklist](production.md)

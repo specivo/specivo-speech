@@ -39,6 +39,155 @@ that names both revisions and the command to run.
 
 ## Upgrading to 0.4.0
 
+0.4.0 adds files fetched by URL, remote engines, custom output formats, transcripts that follow an
+edit, several inference pools, a local profile, secrets from files, and stricter containers
+([New in 0.4.0](index.md#new-in-040)). Clients need no change. Operators replace the compose files,
+stop the service for the migration, and check settings that had no effect before. Read the whole
+section before you start.
+
+### Before you start
+
+- **Back up** the database (`pg_dump`) and the blob store. To go back to 0.3.0, restore both, or run
+  `specivo-speech migrate --to 0009_worker_encoders` with the 0.4.0 image, all services stopped,
+  before an older image starts. The second way loses the stored vendor credentials and fetches that
+  still wait.
+- **Plan a stop of the whole service.** The migration locks tables of running services (below). On a
+  deployment with many jobs or usage records it can take minutes.
+- **Check Docker Compose:** the compose files need 2.24.4 or newer (`docker compose version`).
+- **Export old usage sums you still need.** The new setting `RETENTION_USAGE_MONTHS` (13) deletes
+  usage records older than 13 whole months at the housekeeper's first sweep, for good. `0` keeps all
+  ([Usage records](operators/retention.md#usage-records)).
+- **Note the image tags** you run now, for a rollback.
+
+### The migrations
+
+Seven revisions, all run by one `specivo-speech migrate` in one transaction, so a lock is held until
+the end. Each has a downgrade.
+
+| Revision | Adds |
+|---|---|
+| `0010_url_fetches` | `url_fetches`, the files being fetched by URL |
+| `0011_remote_engines` | `vendor_credentials`, `deployment_vendor_credentials`, `api_keys.remote_allowed` (false for every existing key), `usage_records.vendor_request_id` and `usage_records.call_failed` |
+| `0012_service_leases` | `service_leases`, which let one housekeeper sweep at a time |
+| `0013_reservations_and_parking` | `jobs.reserved_bytes`, `jobs.parked_at` and `recognize_calls`. Locks `jobs`. Parks the queued jobs of suspended tenants; conversions and edits already open reserve no storage |
+| `0014_usage_sums_index` | A wider index on `usage_records`. Blocks writes to it while it is built |
+| `0015_audit_hardening` | A trigger that lets only the schema owner write `cli` rows, and the functions that clear addresses and record a killed media tool. Clears the client addresses of tenants purged earlier; a downgrade does not bring them back |
+| `0016_webhook_follow_ups` | `webhook_send_buckets`, `files.notify_before_expiry` (true for existing files) and a rebuilt index on `outbox_events`, locked meanwhile |
+
+### Steps
+
+1. **Build the new images** from the tag and scan them.
+2. **Copy the new compose files** of your profile and apply your edits again: compare them with what
+    runs, do not overwrite blindly. What changed:
+    - the API and the CPU daemons have a read-only root and disk volumes for temporary files
+      (`api-scratch`, `daemon-scratch`). The API keeps uploads there while they arrive: up to 16 GiB
+      with the default limits (8 uploads of 2 GiB);
+    - each service has a metrics network of its own ([below](#the-metrics-networks));
+    - `gpu-vm` publishes the API on `127.0.0.1` only. When clients on other machines reach it
+      directly, set `HTTP_BIND` to the address of a private interface
+      ([GPU machine](operators/deployment-profiles.md#gpu-machine));
+    - each service is blanked of the secrets it must not hold, and of their `_FILE` settings.
+
+    **A compose file of your own** with a read-only root needs `TMPDIR` for the API, set to a writable
+    directory on a disk volume with that room. The API does not start when `TMPDIR` is not a writable
+    directory ([Uploads](operators/blob-storage.md#uploads)).
+
+3. **On a GPU machine with idle exit, replace three files together:** `compose.pool.yml`,
+    `run-gpu-daemon.sh` and `speech-gpu.service`, then run `systemctl daemon-reload`. The daemon now
+    marks an idle exit with code 99. The old script takes that for a failure, and the old unit then
+    starts the daemon again instead of letting the machine stop
+    ([Idle exit](operators/gpu-machine.md#idle-exit)).
+4. **Read your `.env` line by line** (`local` and `gpu-vm`). Both examples passed only some settings
+    to the containers; now the whole file reaches them, as in `cpu-server`. A line that had no effect
+    until now takes effect, such as a `TENANT_*` quota, a `RETENTION_*` period, `UPLOAD_*`,
+    `RECOGNIZE_*`, `WEBHOOK_*` or `LOG_LEVEL`. Remove what you do not want. Sizes that a compose file
+    sets itself are not read from `.env`: `WHISPER_BATCH_SIZE` is 4 in the compose files of `local`
+    and `cpu-server`; change it there.
+5. **Check the secrets:**
+    - every file that a `*_FILE` setting or `S3_CA_BUNDLE` names must be mounted into the services that
+      read it;
+    - a secret file must not be empty, readable by others, or writable by anyone but its owner. Else
+      the process stops with a message that names the setting
+      ([Secrets from files](operators/settings.md#secrets-from-files));
+    - `SPEECH_DB_PASSWORD_<ROLE>_FILE` now wins when `SPEECH_DB_PASSWORD_<ROLE>` is set too. Before, the
+      variable won. Make sure both hold the same password, or remove one;
+    - the development passwords of the `local` example, `dev-<role>-password`, are refused unless
+      `ENVIRONMENT=development`.
+6. **Give the media workers the API's quotas.** `TENANT_STORAGE_GB` and
+    `TENANT_MAX_QUEUED_AUDIO_HOURS` are now checked by the media worker too, once a file's real length
+    is known. Set the same values for both, and restart both when you change them. With one `.env` for
+    all services they already match.
+7. **Stop every service**, the API and the housekeeper included, with the compose file that runs now.
+    The daemons hand their jobs back to the queue.
+8. **Migrate and grant the roles** as the schema owner:
+
+    ```sh
+    specivo-speech migrate
+    specivo-speech roles grant
+    specivo-speech roles list        # every role "ok"
+    ```
+
+    With the compose examples, run the migrate service alone, which does both:
+    `docker compose run --rm speech-migrate` in `cpu-server`, `docker compose run --rm migrate` in
+    `local` and `gpu-vm`. The grants are needed: the media worker now reads and writes transcripts,
+    and the inference worker reads vendor credentials.
+
+9. **Start everything on 0.4.0**, the API and the media workers together. A media worker of 0.3.0 next
+    to a new API ignores `retime_transcript_id`, so the edit has no transcript, and custom formats and
+    edits with one output per channel are refused with `422 preset_unavailable`.
+10. **Check.**
+    - `GET /readyz`, then `GET /v1/admin/status` with the operator's key: every worker reports `0.4.0`.
+    - `specivo-speech doctor --process <name>` in each container
+      ([The doctor command](operators/doctor.md)). Fix every `fail`.
+    - `GET /v1/capabilities`: the models you use are still listed. On a CUDA card some may need a
+      smaller batch ([below](#memory-on-a-cuda-card)).
+    - One upload with a transcript.
+11. **Update what watches the service:**
+    - the process name of the media worker is `media`, no longer `daemon`, in `speech_build_info`, in
+      JSON log lines and in traces (`specivo-speech-media`); a worker of both pools is
+      `daemon+media`. Change filters and dashboards
+      ([Process names](operators/monitoring.md#process-names));
+    - log lines name an error's type and code, no longer its message. Alerts that search for the old
+      text stay silent ([Errors in log lines](operators/monitoring.md#errors-in-log-lines));
+    - with `LOG_FORMAT=json` the HTTP server's lines are JSON too;
+    - recreate the observability example ([below](#the-metrics-networks)).
+12. **Videos whose audio starts after the picture**, only when you edit them by transcript segment or
+    with `retime_transcript_id`: their stored transcripts count from the first sound, and edits now
+    count from the moment a player shows as 0. Such an edit can hit the wrong moment and still succeed. Before
+    you edit one, delete its recognition copy (`GET /v1/files?role=recognition` lists them) or upload
+    the video again, and transcribe it again.
+
+### What changes without a step
+
+- **Times in transcripts.** A pause in a recording's timestamps, and the time before audio that
+  starts late, now count as silence. New transcripts of such recordings have later times than old
+  ones, and the silence counts as audio in quotas and usage
+  ([The source's timeline](integrators/conversions.md#the-sources-timeline)). ffmpeg holds the
+  silence of one gap in memory: at the default `MEDIA_TOOL_MEMORY_MB` of 1024 about one hour fits in a
+  transcription and 10 minutes in a stereo edit or conversion. Raise it for recordings with longer
+  gaps, together with the container's memory limit.
+- **Quotas.** Conversions and edits reserve the expected size of their outputs, so a tenant close to
+  `storage_gb` is refused earlier. A job can fail with `quota_exceeded` after it was accepted, when its
+  file is longer than it seemed. A full pool refuses only tenants that already have their fair share
+  of it. `Retry-After` of `queue_full` follows the tenant's own pace, from 5 seconds to 15 minutes
+  ([Quotas and limits](operators/quotas.md)).
+- **Suspended tenants.** Their queued jobs are parked and their webhooks are kept until `activate`, and
+  then go out.
+- **Webhooks.** `WEBHOOK_SENDS_PER_MINUTE` counts a tenant's `test` and `redeliver` calls over all API
+  processes, no longer per process. The new event `transcript.deleted` reaches only endpoints that
+  subscribe to it.
+- **The failed-key throttle** lets a key that has worked pass for 24 hours, also from an address with
+  many failures.
+- **JSON bodies** are at most 64 KiB (`413 too_large`).
+- **Short silences with `playback-aac`:** an edit range under 104 ms now fails with `range_too_short`.
+- **Usage.** `audio_ms` of `GET /v1/usage` leaves out the calls to remote engines unless the sums are
+  grouped by `kind`.
+- **Metrics.** The API exports about a thousand `speech_http_*` series at 0 from its start, so
+  `rate()` sees the first event ([Monitoring](operators/monitoring.md#series-that-exist-from-the-start)).
+- **New features stay off** until you turn them on: [fetch by URL](operators/fetch-by-url.md), and
+  [remote engines](operators/remote-engines.md#turning-it-on). No key and no tenant may use a vendor
+  yet, and every job runs on your own workers as before.
+
 ### The metrics networks
 
 - **Every profile** gives each service a metrics network of its own (`metrics_<service>`:
@@ -54,34 +203,6 @@ that names both revisions and the command to run.
   queries that used the target's `process` label. With your own `SPEECH_METRICS_NETWORKS` in
   the deployment's `.env`, pass the same value when you start the observability stack: it does
   not read that file.
-
-### Remote engines
-
-- **Migration `0011_remote_engines`** (run by `specivo-speech migrate` or `MIGRATE_ON_START`):
-  the tables `vendor_credentials` and `deployment_vendor_credentials`, `api_keys.remote_allowed`
-  (false for every existing key), `usage_records.vendor_request_id` and
-  `usage_records.call_failed` (false). Its downgrade drops them.
-- **Database roles:** run `specivo-speech roles grant` (or let `migrate` grant): the inference
-  worker's role now reads the credential tables, five columns of `api_keys` (`id`,
-  `tenant_id`, `remote_allowed`, `revoked_at`, `expires_at`: the key is checked again before
-  audio leaves) and inserts audit rows; the API's role writes tenant credentials and reads both
-  credential tables without their sealed secrets (column grants); the housekeeper deletes them
-  in a purge.
-- **`GET /v1/usage`:** `audio_ms` leaves out the audio of `remote_call` records unless the sums
-  are grouped by `kind`, so a remote job's audio counts once. Before any remote call exists
-  nothing changes.
-- **Nothing changes until you turn it on:** `REMOTE_ENGINES_ENABLED` is off, no key has
-  `remote_allowed`, no tenant lists a vendor, and no remote model is built in, so every job runs
-  locally as before. To use one, follow [Remote engines](operators/remote-engines.md#turning-it-on).
-- With remote engines on, the inference daemons make outbound HTTPS calls to the vendors. The
-  compose examples keep the daemon on internal networks: add a network with a way out for it,
-  allowing only TCP 443 to your vendors (`deploy/cpu-server/compose.remote-engines.yml` is an
-  optional overlay for that, with firewall examples), and give it `SPEECH_SECRET_KEY` (and
-  `SPEECH_PREVIOUS_SECRET_KEYS`). Elsewhere, allow that in your firewall for those daemons only.
-- List each vendor's endpoints and regions in the remote model's catalogue entry
-  (`options.endpoints`) if tenants are to bring their own credentials
-  (`remote tenant NAME --own-credentials on`); a tenant's credential can only use a listed
-  endpoint, and its region is the listed one.
 
 ### Memory on a CUDA card
 

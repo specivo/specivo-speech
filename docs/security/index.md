@@ -20,7 +20,7 @@ flowchart LR
     API["api<br/>key throttle, scopes,<br/>tenant filter, rate limits,<br/>quotas, upload limits"]
     MW["media worker<br/>ffmpeg under Landlock<br/>and seccomp, limits"]
     IW["inference worker<br/>header check, no ffmpeg,<br/>offline models"]
-    HK["housekeeper<br/>expiry, purges,<br/>webhook delivery"]
+    HK["housekeeper<br/>expiry, purges,<br/>webhook delivery,<br/>fetch by URL"]
   end
   subgraph operator["Operator-owned"]
     MD[("Models directory<br/>and overlay")]
@@ -39,6 +39,7 @@ flowchart LR
   HK --> DB
   HK --> BS
   HK -->|"egress-checked, signed"| WR["Webhook receivers<br/>(chosen by tenants)"]
+  HK -->|"egress-checked, allow-listed"| FS["File servers<br/>(fetch by URL, off by default)"]
 ```
 
 Since 0.3.0 each of these processes connects to PostgreSQL as a role of its own
@@ -56,6 +57,7 @@ limits as the API does.
 | Floods of uploads, slow uploads, huge transcripts | Size limits before the body is read, concurrency limits per process and tenant, a minimum upload rate, bounded transcript rendering | [Using the API](../integrators/index.md) |
 | One tenant crowds out the others | Since 0.3.0: requests per minute per key and tenant, admission limits at submit (queued jobs and audio, daily and monthly audio, storage, realtime seconds), priority ageing, a running limit per tenant and pool, tenant turns in the media pool, a fair waiting room in the realtime worker | [Quotas and limits](../operators/quotas.md), [The queue](../architecture/queue.md#claim), [Realtime recognition inside](../architecture/realtime.md) |
 | A webhook URL aimed at the deployment's own network (SSRF) | `https` only, every resolved address checked and connected to directly (no second lookup), private and metadata addresses refused, no redirects, bounded time and answer size | [Outbound requests](egress.md) |
+| A file URL aimed at the deployment's own network, or at another tenant's files | Fetch by URL is off by default; the URL must lie under a prefix of the deployment and one of the tenant, also after a redirect; the same address checks as for webhooks; the URL stored sealed and erased after the fetch | [Outbound requests](egress.md#fetches-by-url) |
 | Audio sent to a vendor nobody allowed, or to an endpoint a tenant chose | Remote engines off by default; four levels (deployment, tenant, key, request) each only narrowing, checked at submit and again while the job runs; endpoints and regions are the operator's catalogue data; a tenant's own credentials only when the operator allows them; secrets sealed with their own derived key and unreadable by the API's role | [Remote engines](../operators/remote-engines.md), [Outbound requests](egress.md#remote-engines) |
 | Forged or replayed webhook calls | Standard Webhooks signatures (HMAC-SHA256 over id, timestamp and body), per-endpoint secrets shown once and stored sealed with a key derived from `SPEECH_SECRET_KEY` (AES-256-GCM), so a database dump alone does not reveal them | [Webhooks](../integrators/webhooks.md#verify-the-signature), [Outbound requests](egress.md#signed-and-content-free) |
 | Recordings and transcripts kept longer than needed | Every upload, output, transcript and job record expires by default; caps per deployment; the housekeeper deletes on time; deleted files keep no name or metadata | [Retention and deletion](retention-and-deletion.md) |
