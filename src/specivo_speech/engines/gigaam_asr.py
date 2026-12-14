@@ -116,11 +116,16 @@ def _load_backend(model: ModelEntry, device: str) -> GigaAMBackend:
     import gigaam  # import-guarded: only reached when the package exists
     import torch
 
+    torch_device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
+    return _load_model(gigaam.load_model, model, torch_device)
+
+
+def _load_model(load_model: Any, model: ModelEntry, torch_device: str) -> GigaAMBackend:
+    """Apart from the import, whose frames stay alive (see ``engines.whisper._load_backend``)."""
     settings = load_engine_settings()
     root = checkpoint_dir(model, settings)
-    torch_device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
     with models_dir.loading(f"GigaAM model {model.id}", model.id, settings):
-        loaded = gigaam.load_model(checkpoint_name(model), device=torch_device, download_root=root)
+        loaded = load_model(checkpoint_name(model), device=torch_device, download_root=root)
     return _Model(loaded, torch_device)
 
 

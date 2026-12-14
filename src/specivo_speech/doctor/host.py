@@ -75,6 +75,9 @@ def read_only_root(root: str = "/") -> Result:
 _RUNTIME_MOUNTS = ("/proc", "/sys", "/dev")
 # Files a container runtime mounts one by one, which a host does not.
 _RUNTIME_FILES = frozenset({"/etc/hosts", "/etc/hostname", "/etc/resolv.conf"})
+# Sockets the NVIDIA container runtime mounts into every container that gets a card: the driver's
+# own daemons, not a way to the host's containers or data.
+_RUNTIME_SOCKETS = frozenset({"/run/nvidia-persistenced/socket", "/run/nvidia-fabricmanager/socket"})
 # How far into a mounted directory to look, and at how many entries of one at most.
 _SOCKET_DEPTH = 3
 _SOCKET_ENTRIES = 20_000
@@ -89,7 +92,8 @@ class _Mount:
 def mounted_sockets(proc: Path = PROC) -> Result:
     """A Unix socket mounted into the container (a Docker socket, a database's) gives whoever
     takes the process over what that socket offers: the socket itself as a mount, or one inside
-    a mounted directory (``/var/run``, the host's root), up to ``_SOCKET_DEPTH`` levels down. In
+    a mounted directory (``/var/run``, the host's root), up to ``_SOCKET_DEPTH`` levels down. The
+    sockets of the NVIDIA driver's daemons, which come with the card, do not count. In
     a directory, sockets of the process's own user are its own, unless that user is root.
 
     Skipped outside a container: nothing was mounted in there, and the system's own services
@@ -101,6 +105,7 @@ def mounted_sockets(proc: Path = PROC) -> Result:
         return skipped(name, "no mountinfo")
     if not _in_container(mounts):
         return skipped(name, "not in a container")
+    mounts = [mount for mount in mounts if mount.point not in _RUNTIME_SOCKETS]
     direct = [mount for mount in mounts if _is_socket(mount.point)]
     if direct:
         return failed(name, f"{len(direct)} Unix sockets are mounted in (e.g. a Docker socket)")

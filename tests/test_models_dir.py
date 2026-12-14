@@ -288,6 +288,7 @@ def fake_whisperx(monkeypatch):
 
     pkg.load_align_model = load_align_model
     monkeypatch.setitem(sys.modules, "whisperx", pkg)
+    monkeypatch.setitem(sys.modules, "whisperx.alignment", types.ModuleType("whisperx.alignment"))
     monkeypatch.setattr(md, "ensure_punkt", lambda settings: "present")  # covered below
     return calls
 

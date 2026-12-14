@@ -137,21 +137,31 @@ class _Model:
 
 
 def _load_backend(model: ModelEntry, device: str, compute_type: str) -> WhisperBackend:
+    """The libraries first, the model in a call of its own. Their first import runs optuna's (a
+    dependency of pyannote), which keeps the error of an optional import that failed, and with its
+    traceback every frame that was running, this one included. A model in a local variable here
+    would stay in memory after ``unload`` for the life of the process (4.4 GB of a card)."""
     from faster_whisper.transcribe import TranscriptionOptions
     from whisperx.asr import WhisperModel
 
+    return _load_model(WhisperModel, TranscriptionOptions, model, device, compute_type)
+
+
+def _load_model(
+    model_class: Any, options_class: Any, model: ModelEntry, device: str, compute_type: str
+) -> WhisperBackend:
     settings = load_engine_settings()
     # The CTranslate2 files installed in MODELS_DIR/<id>/ (`models install`); never a download.
     path = installed.require(model, settings.models_dir)
     with models_dir.loading(f"Whisper model {model.id}", model.id, settings):
-        loaded = WhisperModel(
+        loaded = model_class(
             str(path),
             device=device,
             compute_type=compute_type,
             cpu_threads=settings.whisper_threads,
             local_files_only=True,
         )
-    options = TranscriptionOptions(**{**_OPTIONS, "multilingual": loaded.model.is_multilingual})
+    options = options_class(**{**_OPTIONS, "multilingual": loaded.model.is_multilingual})
     return _Model(loaded, options)
 
 
