@@ -61,9 +61,13 @@ over the loaded model). The catalogue's `memory_mb` is `after_load_mb` plus a ma
   own activations would be counted as the model: its weights are small, and the rest is
   `decode_mb`.
 - **The platform.** The figures in the catalogue come from an arm64 laptop CPU with int8
-  CTranslate2. A Linux amd64 image differs a little (another allocator and kernels); on Linux the
-  worker also returns freed memory after each job (`malloc_trim`), so the resident memory between
-  jobs is lower than on macOS.
+  CTranslate2. Linux on amd64 needs less (another allocator and kernels), so the figures are on
+  the safe side there. Measured in the `cpu` image on a 4 vCPU server with real recordings:
+  GigaAM 909 MB loaded and at most 354 MB to decode 30 minutes, with a batch of 1, 4 or 8
+  (catalogue: 1450 and 950); pyannote 1734, 1851 and 1962 MB for 20, 40 and 60 minutes
+  (catalogue: 5200); `whisper-small` 620 MB loaded and 3800 MB to decode 10 minutes with a batch
+  of 16 (catalogue: 1150 and 8400). On Linux the worker also returns freed memory after each job
+  (`malloc_trim`), so the resident memory between jobs is lower than on macOS.
 - **CUDA.** The script reads the process's resident memory, which does not show a card's memory:
   it measures the CPU. For a card, read `nvidia-smi` every few hundredths of a second while the
   model loads and decodes, with nothing else on the card. `memory_mb` is what the process still
